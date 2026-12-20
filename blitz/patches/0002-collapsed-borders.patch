@@ -1,0 +1,1136 @@
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index f591d72..e5e9336 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -448,7 +448,9 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues)
+                 | DisplayInside::TableCell
+         ) && (old.get_position() != new.get_position()
+             || old.get_padding() != new.get_padding()
+-            || old.get_border() != new.get_border())
++            || old.get_border() != new.get_border()
++            || old.clone_border_collapse() != new.clone_border_collapse()
++            || old.clone_border_spacing() != new.clone_border_spacing())
+     };
+ 
+     #[allow(
+diff --git a/packages/blitz-dom/src/layout/paint_tree.rs b/packages/blitz-dom/src/layout/paint_tree.rs
+index c12f561..976f989 100644
+--- a/packages/blitz-dom/src/layout/paint_tree.rs
++++ b/packages/blitz-dom/src/layout/paint_tree.rs
+@@ -342,7 +342,11 @@ impl BaseDocument {
+                     let paint_order = node_to_paint_order(child, is_flex_or_grid);
+                     if is_sc_root && z_index != 0 {
+                         entries.push(HoistedPaintChild::new(child_id, z_index))
+-                    } else if !is_layer_root && child.is_in_flow_positioned() {
++                    } else if !is_layer_root && child.is_in_flow_positioned()
++                        // Keep the cell background underneath its shared edges.
++                        && !(self.nodes[node_id].flags.is_table_root()
++                            && child.layout_data().collapsed_border.is_some())
++                    {
+                         // Positioned boxes paint above all in-flow content of
+                         // the nearest positioned (or clipping) ancestor, not just
+                         // of their parent: lift them out of this static box.
+diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/layout/table.rs
+index cbeabcd..24dd7e1 100644
+--- a/packages/blitz-dom/src/layout/table.rs
++++ b/packages/blitz-dom/src/layout/table.rs
+@@ -6,12 +6,10 @@ use stylo_taffy::CopyStyleGetters;
+ 
+ use atomic_refcell::AtomicRefCell;
+ use markup5ever::local_name;
+-use style::properties::style_structs::Border;
+-use style::servo_arc::Arc as ServoArc;
+ use style::values::specified::box_::{DisplayInside, DisplayOutside};
+ use style::{
+     Atom, computed_values::border_collapse::T as BorderCollapse,
+-    computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
++    computed_values::table_layout::T as TableLayout,
+ };
+ use taffy::{
+     CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
+@@ -24,6 +22,7 @@ use crate::layout::LayoutPassState;
+ use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+ use super::resolve_calc_value;
+ 
++mod collapsed;
+ mod servo_columns;
+ 
+ pub struct TableTreeWrapper<'a, 'doc> {
+@@ -43,7 +42,7 @@ pub struct TableContext {
+     pub rows: Vec<TableRow>,
+     pub columns: Vec<TableColumn>,
+     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
+-    pub border_style: Option<ServoArc<Border>>,
++    pub collapsed_borders: Option<collapsed::CollapsedBorders>,
+     pub border_collapse: BorderCollapse,
+     is_fixed: bool,
+     column_count: usize,
+@@ -67,7 +66,7 @@ pub struct TableCell {
+     colspan: u16,
+     // The original width is consumed by the column solver before Grid stretches the cell.
+     width: taffy::Dimension,
+-    collapsed_border: f32,
++    rowspan: u16,
+     style: taffy::Style<Atom>,
+ }
+ 
+@@ -136,9 +135,6 @@ pub struct TableRow {
+     pub is_constrained: bool,
+ }
+ 
+-/// The used width of one border side: border widths are not adjusted for
+-/// border-style in computed styles, so a border with `none`/`hidden` style
+-/// must be treated as zero-width.
+ /// The writing mode the table's grid runs in (the table's own)
+ #[cfg_attr(not(feature = "writing-mode"), allow(unused_variables))]
+ fn table_wm(doc: &BaseDocument, table_root_node_id: NodeId) -> WritingMode {
+@@ -161,14 +157,6 @@ fn table_taffy_style(style: &ComputedValues, table_wm: WritingMode) -> taffy::St
+     stylo_taffy::to_taffy_style_in(style, table_wm)
+ }
+ 
+-fn side_width(width: app_units::Au, style: BorderStyle) -> f32 {
+-    if style.none_or_hidden() {
+-        0.0
+-    } else {
+-        width.to_f32_px()
+-    }
+-}
+-
+ pub(crate) fn build_table_context(
+     doc: &mut BaseDocument,
+     table_root_node_id: NodeId,
+@@ -231,37 +219,33 @@ pub(crate) fn build_table_context(
+     for child_id in children.iter().copied() {
+         collect_columns(doc, child_id, wm, &mut columns);
+     }
+-    let mut first_cell_border: Option<ServoArc<Border>> = None;
+-    // Header row groups are laid out before other rows, and footer row groups after
+-    let row_group_order = |doc: &BaseDocument, child_id: NodeId| -> u8 {
+-        let display = doc.nodes[child_id]
+-            .primary_styles()
+-            .map(|s| s.clone_display());
+-        match display.map(|d| d.inside()) {
+-            Some(DisplayInside::TableHeaderGroup) => 0,
+-            Some(DisplayInside::TableFooterGroup) => 2,
+-            _ => 1,
+-        }
++    // Only the first header and footer groups move. The other groups
++    // participate in border conflicts in their normal document order.
++    let first_group = |kind| {
++        children.iter().copied().find(|&id| {
++            doc.nodes[id]
++                .display_style()
++                .is_some_and(|display| display.inside() == kind)
++        })
+     };
+-    for order in 0..3 {
+-        for child_id in children.iter().copied() {
+-            if row_group_order(doc, child_id) != order {
+-                continue;
+-            }
+-            collect_table_cells(
+-                doc,
+-                child_id,
+-                wm,
+-                is_fixed,
+-                border_collapse,
+-                &mut row,
+-                &mut cursor,
+-                &mut cells,
+-                &mut oof_children,
+-                &mut rows,
+-                &mut first_cell_border,
+-            );
+-        }
++    let header = first_group(DisplayInside::TableHeaderGroup);
++    let footer = first_group(DisplayInside::TableFooterGroup);
++    let body = children
++        .iter()
++        .copied()
++        .filter(|&id| Some(id) != header && Some(id) != footer);
++    for child_id in header.into_iter().chain(body).chain(footer) {
++        collect_table_cells(
++            doc,
++            child_id,
++            wm,
++            is_fixed,
++            &mut row,
++            &mut cursor,
++            &mut cells,
++            &mut oof_children,
++            &mut rows,
++        );
+     }
+     // In auto layout, trailing empty auto columns do not add border spacing.
+     while !is_fixed
+@@ -313,32 +297,12 @@ pub(crate) fn build_table_context(
+                 height: style_helpers::length(spacing_y),
+             }
+         }
+-        BorderCollapse::Collapse => first_cell_border
+-            .as_ref()
+-            .map(|border| {
+-                let x = side_width(border.border_left_width.0, border.border_left_style).max(
+-                    side_width(border.border_right_width.0, border.border_right_style),
+-                );
+-                let y = side_width(border.border_top_width.0, border.border_top_style).max(
+-                    side_width(border.border_bottom_width.0, border.border_bottom_style),
+-                );
+-                taffy::Size {
+-                    width: style_helpers::length(x),
+-                    height: style_helpers::length(y),
+-                }
+-            })
+-            .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),
++        BorderCollapse::Collapse => {
++            style.padding = taffy::Rect::ZERO.map(style_helpers::length);
++            taffy::Size::ZERO.map(style_helpers::length)
++        }
+     };
+ 
+-    if border_collapse == BorderCollapse::Collapse {
+-        style.border = taffy::Rect {
+-            left: style.gap.width,
+-            right: style.gap.width,
+-            top: style.gap.height,
+-            bottom: style.gap.height,
+-        };
+-    }
+-
+     let layout_children = cells
+         .iter()
+         .map(|cell| cell.node_id)
+@@ -347,22 +311,21 @@ pub(crate) fn build_table_context(
+     let root_node = &mut doc.nodes[table_root_node_id];
+     root_node.children = children;
+ 
+-    (
+-        TableContext {
+-            style,
+-            cells,
+-            oof_children,
+-            rows,
+-            columns,
+-            computed_grid_info: AtomicRefCell::new(None),
+-            border_collapse,
+-            border_style: first_cell_border,
+-            column_count,
+-            nested_in_cell,
+-            is_fixed,
+-        },
+-        layout_children,
+-    )
++    let mut table = TableContext {
++        style,
++        cells,
++        oof_children,
++        rows,
++        columns,
++        computed_grid_info: AtomicRefCell::new(None),
++        border_collapse,
++        collapsed_borders: None,
++        column_count,
++        nested_in_cell,
++        is_fixed,
++    };
++    table.resolve_borders(doc, table_root_node_id, wm);
++    (table, layout_children)
+ }
+ 
+ fn column_span(node: &crate::Node) -> u16 {
+@@ -467,13 +430,11 @@ fn collect_table_cells(
+     node_id: NodeId,
+     wm: WritingMode,
+     is_fixed: bool,
+-    border_collapse: BorderCollapse,
+     row: &mut u16,
+     cursor: &mut ColumnCursor,
+     cells: &mut Vec<TableCell>,
+     oof_children: &mut Vec<(NodeId, taffy::Position)>,
+     rows: &mut Vec<TableRow>,
+-    first_cell_border: &mut Option<ServoArc<Border>>,
+ ) {
+     let node = &mut doc.nodes[node_id];
+ 
+@@ -506,6 +467,7 @@ fn collect_table_cells(
+         | DisplayInside::TableFooterGroup
+         | DisplayInside::Contents => {
+             let first_row = rows.len();
++            let first_cell = cells.len();
+             let children = std::mem::take(&mut doc.nodes[node_id].children);
+             for child_id in children.iter().copied() {
+                 doc.nodes[child_id]
+@@ -515,17 +477,22 @@ fn collect_table_cells(
+                     child_id,
+                     wm,
+                     is_fixed,
+-                    border_collapse,
+                     row,
+                     cursor,
+                     cells,
+                     oof_children,
+                     rows,
+-                    first_cell_border,
+                 );
+             }
+             doc.nodes[node_id].children = children;
+             if display.inside() != DisplayInside::Contents {
++                // Rowspans stop at the group boundary. Keep the Grid span,
++                // the border perimeter and the next group's cursor in sync.
++                for cell in &mut cells[first_cell..] {
++                    cell.rowspan = cell.rowspan.min((*row).saturating_sub(cell.row).max(1));
++                    cell.style.grid_row.end = style_helpers::span(cell.rowspan);
++                }
++                cursor.rowspans.clear();
+                 for row in &mut rows[first_row..] {
+                     row.group.get_or_insert(node_id);
+                 }
+@@ -554,13 +521,11 @@ fn collect_table_cells(
+                     child_id,
+                     wm,
+                     is_fixed,
+-                    border_collapse,
+                     row,
+                     cursor,
+                     cells,
+                     oof_children,
+                     rows,
+-                    first_cell_border,
+                 );
+             }
+             doc.nodes[node_id].children = children;
+@@ -570,7 +535,8 @@ fn collect_table_cells(
+             let stylo_style = &node.primary_styles().unwrap();
+             let colspan: u16 = node
+                 .attr(local_name!("colspan"))
+-                .and_then(|val| val.parse().ok())
++                .and_then(|val| val.parse::<u16>().ok())
++                .map(|v| v.clamp(1, 1000))
+                 .unwrap_or(1);
+             let rowspan: u16 = node
+                 .attr(local_name!("rowspan"))
+@@ -580,19 +546,6 @@ fn collect_table_cells(
+             let mut style = table_taffy_style(stylo_style, wm);
+             let col = cursor.next_free();
+ 
+-            // In the collapsed borders model the borders are laid out as gutters between
+-            // the cells (see the table's `gap`) rather than as part of the cells
+-            let mut collapsed_border = 0.;
+-            if border_collapse == BorderCollapse::Collapse {
+-                let b = style.border.resolve_or_zero(None, resolve_calc_value);
+-                collapsed_border = b.left + b.right;
+-                style.border = taffy::Rect::ZERO.map(style_helpers::length);
+-            }
+-
+-            if first_cell_border.is_none() {
+-                *first_cell_border = Some(stylo_style.clone_border());
+-            }
+-
+             // In the fixed table layout algorithm the widths of columns are not
+             // affected by cell contents, so cells must not impose a min-content
+             // floor on their tracks.
+@@ -629,7 +582,7 @@ fn collect_table_cells(
+                 row: row.saturating_sub(1),
+                 column: col,
+                 width,
+-                collapsed_border,
++                rowspan,
+                 colspan,
+                 style,
+             });
+diff --git a/packages/blitz-dom/src/layout/table/collapsed.rs b/packages/blitz-dom/src/layout/table/collapsed.rs
+new file mode 100644
+index 0000000..71b0e73
+--- /dev/null
++++ b/packages/blitz-dom/src/layout/table/collapsed.rs
+@@ -0,0 +1,292 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++// Adapted from Servo's CollapsedBorder and TableLayout border resolution.
++// https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs
++use super::{
++    BaseDocument, BorderCollapse, CopyStyleGetters, NodeId, TableCell, TableContext, WritingMode,
++};
++use app_units::Au;
++use std::{collections::BTreeMap, ops::Range};
++use style::{color::AbsoluteColor, logical_geometry::PhysicalSide, values::computed::BorderStyle};
++use stylo_taffy::WritingModeExt;
++use taffy::{Rect, style_helpers::length};
++
++#[derive(Clone, Copy, Debug)]
++pub struct Border {
++    pub style: BorderStyle,
++    pub width: Au,
++    source: Option<(NodeId, PhysicalSide)>,
++}
++
++impl Border {
++    const NONE: Self = Self {
++        style: BorderStyle::None,
++        width: Au(0),
++        source: None,
++    };
++    const HIDDEN: Self = Self {
++        style: BorderStyle::Hidden,
++        ..Self::NONE
++    };
++
++    fn new(style: BorderStyle, width: Au, id: NodeId, side: PhysicalSide) -> Self {
++        Self {
++            style,
++            width: if style.none_or_hidden() { Au(0) } else { width },
++            source: Some((id, side)),
++        }
++    }
++
++    /// Resolve currentColor at paint time, even for restyles that skip layout.
++    pub fn color(self, doc: &BaseDocument) -> Option<AbsoluteColor> {
++        if self.width == Au(0) {
++            return None;
++        }
++        let (id, side) = self.source?;
++        let style = doc.get_node(id)?.primary_styles()?;
++        let b = style.get_border();
++        let color = match side {
++            PhysicalSide::Top => &b.border_top_color,
++            PhysicalSide::Right => &b.border_right_color,
++            PhysicalSide::Bottom => &b.border_bottom_color,
++            PhysicalSide::Left => &b.border_left_color,
++        };
++        Some(color.resolve_to_absolute(&style.clone_color()))
++    }
++
++    // CSS Tables 3, border specificity. Exact ties keep the first candidate,
++    // including when the colors differ. Stylo orders the visible styles.
++    fn priority(self) -> (bool, Au, BorderStyle) {
++        (self.style == BorderStyle::Hidden, self.width, self.style)
++    }
++}
++
++// Boundaries are stored as runs. A large colspan needn't allocate an entire
++// matrix of identical border records for every other row of the table.
++#[derive(Clone, Debug, Default)]
++struct Line(BTreeMap<usize, Border>);
++
++impl Line {
++    fn at(&self, i: usize) -> Border {
++        self.0
++            .range(..=i)
++            .next_back()
++            .map_or(Border::NONE, |(_, b)| *b)
++    }
++
++    fn apply(&mut self, range: Range<usize>, candidate: Border) {
++        if candidate.style == BorderStyle::None || range.is_empty() {
++            return;
++        }
++        for index in [range.start, range.end] {
++            let old = self.at(index);
++            self.0.entry(index).or_insert(old);
++        }
++        for (_, edge) in self.0.range_mut(range) {
++            if candidate.priority() > edge.priority() {
++                *edge = candidate;
++            }
++        }
++    }
++
++    fn half_width(&self, range: Range<usize>) -> f32 {
++        let start = self.at(range.start).width;
++        let width = self.0.range(range).fold(start, |w, (_, b)| w.max(b.width));
++        width.to_f32_px() / 2.
++    }
++}
++
++#[derive(Debug)]
++pub struct CollapsedBorders {
++    block: Vec<Line>,
++    inline: Vec<Line>,
++    pub wm: WritingMode,
++    pub rtl: bool,
++}
++
++impl CollapsedBorders {
++    fn taffy_order<T>(&self, mut sides: Rect<T>) -> Rect<T> {
++        if self.rtl {
++            std::mem::swap(&mut sides.left, &mut sides.right);
++        }
++        sides
++    }
++
++    fn apply(&mut self, doc: &BaseDocument, id: NodeId, rows: Range<usize>, cols: Range<usize>) {
++        let Some(style) = doc.nodes[id].primary_styles() else {
++            return;
++        };
++        let b = style.get_border();
++        let sides = Rect {
++            top: Border::new(
++                b.border_top_style,
++                b.border_top_width.0,
++                id,
++                PhysicalSide::Top,
++            ),
++            bottom: Border::new(
++                b.border_bottom_style,
++                b.border_bottom_width.0,
++                id,
++                PhysicalSide::Bottom,
++            ),
++            left: Border::new(
++                b.border_left_style,
++                b.border_left_width.0,
++                id,
++                PhysicalSide::Left,
++            ),
++            right: Border::new(
++                b.border_right_style,
++                b.border_right_width.0,
++                id,
++                PhysicalSide::Right,
++            ),
++        };
++        let sides = self.taffy_order(self.wm.logical_rect(sides));
++        self.block[rows.start].apply(cols.clone(), sides.top);
++        self.block[rows.end].apply(cols.clone(), sides.bottom);
++        self.inline[cols.start].apply(rows.clone(), sides.left);
++        self.inline[cols.end].apply(rows, sides.right);
++    }
++
++    fn widths(&self, rows: Range<usize>, cols: Range<usize>) -> Rect<f32> {
++        self.taffy_order(Rect {
++            top: self.block[rows.start].half_width(cols.clone()),
++            bottom: self.block[rows.end].half_width(cols.clone()),
++            left: self.inline[cols.start].half_width(rows.clone()),
++            right: self.inline[cols.end].half_width(rows),
++        })
++    }
++
++    /// Physical sides for the slot in logical row and column order.
++    pub fn slot(&self, row: usize, col: usize) -> Rect<Border> {
++        self.wm.physical_rect(self.taffy_order(Rect {
++            top: self.block[row].at(col),
++            bottom: self.block[row + 1].at(col),
++            left: self.inline[col].at(row),
++            right: self.inline[col + 1].at(row),
++        }))
++    }
++
++    pub fn dimensions(&self) -> (usize, usize) {
++        (self.block.len() - 1, self.inline.len() - 1)
++    }
++}
++
++fn set_widths(doc: &mut BaseDocument, id: NodeId, widths: Option<Rect<f32>>) {
++    let node = &mut doc.nodes[id];
++    if node.layout_data().collapsed_border != widths {
++        node.layout_data_mut().collapsed_border = widths;
++        node.clear_layout_cache();
++    }
++}
++
++impl TableContext {
++    pub(super) fn resolve_borders(
++        &mut self,
++        doc: &mut BaseDocument,
++        root: NodeId,
++        wm: WritingMode,
++    ) {
++        // Direct table-cell children occupy an implicit row.
++        let rows = 0..self.rows.len().max(usize::from(!self.cells.is_empty()));
++        let cols = 0..self.column_count;
++        if self.border_collapse != BorderCollapse::Collapse {
++            set_widths(doc, root, None);
++            for cell in &self.cells {
++                set_widths(doc, cell.node_id, None);
++            }
++            return;
++        }
++
++        // A grid with no slots has no shared edges, even on the outside.
++        if rows.is_empty() || cols.is_empty() {
++            self.style.border = Rect::ZERO.map(length);
++            set_widths(doc, root, Some(Rect::ZERO));
++            return;
++        }
++
++        let mut edges = CollapsedBorders {
++            block: vec![Line::default(); rows.end + 1],
++            inline: vec![Line::default(); cols.end + 1],
++            rtl: self.style.direction == taffy::Direction::Rtl,
++            wm,
++        };
++        let area = |cell: &TableCell| {
++            let r = cell.row as usize;
++            let c = cell.column as usize;
++            (
++                r..(r + cell.rowspan as usize).min(rows.end),
++                c..(c + cell.colspan as usize).min(cols.end),
++            )
++        };
++
++        // Apply in descending origin precedence and then in table order.
++        // A spanning cell suppresses even wide row and column borders inside it.
++        for cell in &self.cells {
++            let (r, c) = area(cell);
++            for y in r.start + 1..r.end {
++                edges.block[y].apply(c.clone(), Border::HIDDEN);
++            }
++            for x in c.start + 1..c.end {
++                edges.inline[x].apply(r.clone(), Border::HIDDEN);
++            }
++            edges.apply(doc, cell.node_id, r, c);
++        }
++        for (i, row) in self.rows.iter().enumerate() {
++            edges.apply(doc, row.node_id, i..i + 1, cols.clone());
++        }
++        let mut start = 0;
++        for group in self.rows.chunk_by(|a, b| a.group == b.group) {
++            if let Some(id) = group[0].group {
++                edges.apply(doc, id, start..start + group.len(), cols.clone());
++            }
++            start += group.len();
++        }
++        // A childless colgroup supplies its own repeated tracks. Apply its
++        // perimeter once, after individual columns have competed.
++        let group_of = |col: &super::TableColumn| {
++            col.group.or_else(|| {
++                doc.nodes[col.node_id]
++                    .display_style()
++                    .is_some_and(|d| d.inside() == super::DisplayInside::TableColumnGroup)
++                    .then_some(col.node_id)
++            })
++        };
++        for (i, col) in self.columns.iter().enumerate() {
++            if group_of(col) != Some(col.node_id) {
++                edges.apply(doc, col.node_id, rows.clone(), i..i + 1);
++            }
++        }
++        let mut start = 0;
++        for group in self.columns.chunk_by(|a, b| group_of(a) == group_of(b)) {
++            if let Some(id) = group_of(&group[0]) {
++                edges.apply(doc, id, rows.clone(), start..start + group.len());
++            }
++            start += group.len();
++        }
++        edges.apply(doc, root, rows.clone(), cols.clone());
++
++        for cell in &mut self.cells {
++            let (r, c) = area(cell);
++            let widths = edges.widths(r, c);
++            cell.style.border = widths.map(length);
++            set_widths(doc, cell.node_id, Some(wm.physical_rect(widths)));
++        }
++        let widths = edges.widths(rows, cols);
++        self.style.border = widths.map(length);
++        set_widths(doc, root, Some(wm.physical_rect(widths)));
++        // A borderless collapsed table still overrides the CSS widths,
++        // but does not need to visit any slots during painting.
++        if edges
++            .block
++            .iter()
++            .chain(&edges.inline)
++            .any(|l| l.0.values().any(|b| b.width > Au(0)))
++        {
++            self.collapsed_borders = Some(edges);
++        }
++    }
++}
+diff --git a/packages/blitz-dom/src/layout/table/servo_columns.rs b/packages/blitz-dom/src/layout/table/servo_columns.rs
+index f7892ed..dccb5dd 100644
+--- a/packages/blitz-dom/src/layout/table/servo_columns.rs
++++ b/packages/blitz-dom/src/layout/table/servo_columns.rs
+@@ -526,10 +526,9 @@ fn measure_auto_cell(
+                 ..LayoutInput::HIDDEN
+             },
+         );
+-        // Intrinsic measurements include the DOM cell borders. Collapsed
+-        // borders are already represented by the table gaps. Round up so
+-        // converting a text width to app units cannot force a line break.
+-        let measured = (result.size.width - cell.collapsed_border).max(0.);
++        // The cell already includes its share of the collapsed borders.
++        // Round up so conversion to app units cannot force a line break.
++        let measured = result.size.width.max(0.);
+         if cell.colspan == 1 && width == AvailableSpace::MaxContent {
+             *natural_width = natural_width.max(measured);
+         }
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index 697ecc7..2bcf2f2 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -144,6 +144,8 @@ pub struct ElementData {
+ /// nodes on text-heavy pages never allocate one.
+ #[derive(Debug, Clone)]
+ pub struct LayoutData {
++    /// Physical half-widths from the enclosing collapsed table, if any.
++    pub collapsed_border: Option<taffy::Rect<f32>>,
+     pub cache: Cache,
+     pub unrounded_layout: Layout,
+     pub final_layout: Layout,
+@@ -158,6 +160,7 @@ pub struct LayoutData {
+ impl LayoutData {
+     pub const fn new() -> Self {
+         Self {
++            collapsed_border: None,
+             cache: Cache::new(),
+             unrounded_layout: Layout::new(),
+             final_layout: Layout::new(),
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 08cc20a..e59a2bf 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -1272,15 +1272,20 @@ impl Node {
+         }
+ 
+         #[cfg(feature = "writing-mode")]
+-        {
++        let mut style = {
+             // Own-layout_wm by default: the node's own algorithm reads its style in its own axes
+             let layout_wm = styles.writing_mode;
+             stylo_taffy::TaffyStyloStyle::new_in(styles, flags, layout_wm)
+-        }
++        };
+         #[cfg(not(feature = "writing-mode"))]
+-        {
+-            stylo_taffy::TaffyStyloStyle::new(styles, flags)
++        let mut style = stylo_taffy::TaffyStyloStyle::new(styles, flags);
++        if matches!(
++            style.effective_display().inside(),
++            DisplayInside::Table | DisplayInside::TableCell
++        ) {
++            style.collapsed_border = self.layout_data().collapsed_border;
+         }
++        style
+     }
+ 
+     /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing
+@@ -2043,6 +2048,10 @@ impl Node {
+     /// borders and scrollbar)
+     pub fn client_width(&self) -> f32 {
+         let layout = self.final_layout();
++        // Collapsed borders belong to the grid inside the table wrapper.
++        if self.flags.is_table_root() && self.layout_data().collapsed_border.is_some() {
++            return layout.size.width;
++        }
+         layout.size.width - layout.border.left - layout.border.right - layout.scrollbar_size.width
+     }
+ 
+@@ -2050,6 +2059,10 @@ impl Node {
+     /// borders and scrollbar)
+     pub fn client_height(&self) -> f32 {
+         let layout = self.final_layout();
++        // Collapsed borders belong to the grid inside the table wrapper.
++        if self.flags.is_table_root() && self.layout_data().collapsed_border.is_some() {
++            return layout.size.height;
++        }
+         layout.size.height - layout.border.top - layout.border.bottom - layout.scrollbar_size.height
+     }
+ 
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index ed6cc62..02bf7ea 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -58,62 +58,6 @@ use taffy::Layout;
+ /// element's own content.
+ pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
+ 
+-/// A view of the track positions reported by taffy in physical (left-to-right /
+-/// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid
+-/// containers is physically reversed.
+-#[derive(Clone, Copy)]
+-pub(crate) struct PhysicalTracks<'a> {
+-    positions: &'a [taffy::Line<f32>],
+-    reversed: bool,
+-}
+-
+-impl<'a> PhysicalTracks<'a> {
+-    pub(crate) fn from_tracks<S: taffy::CheapCloneStr>(
+-        tracks: &'a taffy::DetailedGridTracksInfo<S>,
+-    ) -> Self {
+-        let positions = tracks.positions.as_slice();
+-        let reversed = positions
+-            .first()
+-            .zip(positions.last())
+-            .is_some_and(|(first, last)| first.start > last.start);
+-        Self {
+-            positions,
+-            reversed,
+-        }
+-    }
+-
+-    fn get(self, index: usize) -> taffy::Line<f32> {
+-        if self.reversed {
+-            self.positions[self.positions.len() - 1 - index]
+-        } else {
+-            self.positions[index]
+-        }
+-    }
+-
+-    /// Iterate track positions in physical order
+-    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = taffy::Line<f32>> + 'a {
+-        (0..self.positions.len()).map(move |index| self.get(index))
+-    }
+-
+-    /// The physical start position of the first track
+-    pub(crate) fn origin(self) -> f32 {
+-        if self.positions.is_empty() {
+-            0.0
+-        } else {
+-            self.get(0).start
+-        }
+-    }
+-
+-    /// Total distance from the start of the first track to the end of the last track
+-    pub(crate) fn span(self) -> f32 {
+-        if self.positions.is_empty() {
+-            0.0
+-        } else {
+-            self.get(self.positions.len() - 1).end - self.get(0).start
+-        }
+-    }
+-}
+-
+ /// A short-lived struct which holds a bunch of parameters for rendering a scene so
+ /// that we don't have to pass them down as parameters
+ pub struct BlitzDomPainter<'dom, 'a> {
+@@ -708,8 +652,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                             cx.draw_inset_box_shadow(scene);
+                         }
+                         cx.draw_table_row_backgrounds(scene);
+-                        cx.draw_table_borders(scene);
+-                        if paints_own_box {
++                        if paints_own_box
++                            && !(node.layout_data().collapsed_border.is_some()
++                                && matches!(
++                                    cx.style.clone_display().inside(),
++                                    DisplayInside::Table | DisplayInside::TableCell
++                                ))
++                        {
+                             cx.draw_border(scene);
+                         }
+                         cx.stroke_devtools(scene);
+@@ -1244,6 +1193,10 @@ impl ElementCx<'_, '_> {
+             }
+         }
+ 
++        // Paint the shared edges over the in-flow cell backgrounds and
++        // below any positioned descendants lifted into the table's layer.
++        let mut borders_pending =
++            self.node.flags.is_table_root() && self.node.layout_data().collapsed_border.is_some();
+         // Regular children
+         if let Some(children) = &*self.node.paint_children.borrow() {
+             for child_id in children {
+@@ -1252,6 +1205,12 @@ impl ElementCx<'_, '_> {
+                 // scroll (applied in `paint_scene`). A fixed box contained by a
+                 // transformed ancestor scrolls with it like any out-of-flow box.
+                 let child = &self.context.dom.as_ref().tree()[*child_id];
++                if borders_pending
++                    && (child.layout_parent.get() != Some(self.node.id) || child.is_out_of_flow())
++                {
++                    self.draw_table_borders(scene);
++                    borders_pending = false;
++                }
+                 let child_transform = if child.position() == Position::Fixed
+                     && Some(self.node.id) == self.context.root_element_id
+                 {
+@@ -1272,6 +1231,10 @@ impl ElementCx<'_, '_> {
+             }
+         }
+ 
++        if borders_pending {
++            self.draw_table_borders(scene);
++        }
++
+         // Positive z_index hoisted nodes
+         if let Some(hoisted) = &self.node.stacking_context {
+             for hoisted_child in hoisted.pos_z_hoisted_children() {
+diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-paint/src/render/background.rs
+index 5a3e0cf..903da48 100644
+--- a/packages/blitz-paint/src/render/background.rs
++++ b/packages/blitz-paint/src/render/background.rs
+@@ -8,7 +8,6 @@ use blitz_dom::node::{ImageData, ImageResourceData, SpecialElementData};
+ use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
+ use peniko::{self, BlendMode, Compose, Fill, Mix};
+ use style::{
+-    computed_values::border_collapse::T as BorderCollapse,
+     properties::{
+         generated::longhands::{
+             background_attachment::single_value::computed_value::T as StyloBackgroundAttachment,
+@@ -328,25 +327,6 @@ impl ElementCx<'_, '_> {
+             ))
+         };
+ 
+-        // In the collapsed borders model the borders are laid out as gutters between the
+-        // cells, but a cell's border box (and so its background) extends to the middle of
+-        // the borders around it. The gutter is split on a whole pixel so that the
+-        // backgrounds of adjacent cells tile exactly.
+-        let collapsed = table.border_collapse == BorderCollapse::Collapse;
+-        let (gutter, bounds) = if collapsed {
+-            let gap = table.style.gap.map(|gap| gap.into_raw().value() as f64);
+-            let bounds = table
+-                .cells
+-                .iter()
+-                .filter_map(|cell| cell_rect(cell.node_id))
+-                .reduce(|a, b| a.union(b));
+-            (Size::new(gap.width, gap.height), bounds)
+-        } else {
+-            (Size::ZERO, None)
+-        };
+-        let before = Size::new((gutter.width / 2.0).ceil(), (gutter.height / 2.0).ceil());
+-        let after = gutter - before;
+-
+         for cell in &table.cells {
+             let no_colors = [None, None];
+             let column = column_colors
+@@ -357,19 +337,9 @@ impl ElementCx<'_, '_> {
+             if colors.peek().is_none() {
+                 continue;
+             }
+-            let Some(mut rect) = cell_rect(cell.node_id) else {
++            let Some(rect) = cell_rect(cell.node_id) else {
+                 continue;
+             };
+-            if let Some(bounds) = bounds {
+-                rect = Rect::new(
+-                    rect.x0 - before.width,
+-                    rect.y0 - before.height,
+-                    rect.x1 + after.width,
+-                    rect.y1 + after.height,
+-                )
+-                .intersect(bounds);
+-            }
+-
+             let shape = rect.scale_from_origin(self.scale);
+             for color in colors {
+                 scene.fill(
+diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/src/render/border.rs
+index aa1597d..4ed2bbb 100644
+--- a/packages/blitz-paint/src/render/border.rs
++++ b/packages/blitz-paint/src/render/border.rs
+@@ -4,15 +4,12 @@ use blitz_dom::node::SpecialElementData;
+ use kurbo::{BezPath, Cap, Circle, Insets, Join, PathEl, Point, Rect, Shape as _, Stroke, Vec2};
+ use peniko::{Color, Fill};
+ use smallvec::SmallVec;
+-use style::{
+-    computed_values::border_collapse::T as BorderCollapse,
+-    values::computed::{BorderStyle, Color as StyloColor, OutlineStyle},
+-};
++use style::values::computed::{BorderStyle, Color as StyloColor, OutlineStyle};
+ 
+ use crate::{
+     color::{ToColorColor as _, contrast_ratio},
+     kurbo_css::{CssBox, Edge},
+-    render::{ElementCx, PhysicalTracks},
++    render::ElementCx,
+ };
+ 
+ /// A darker version of a colour (mirrors WebKit/Blink's `Color::Dark`): the
+@@ -546,84 +543,84 @@ impl ElementCx<'_, '_> {
+         let SpecialElementData::TableRoot(table) = &self.element.special_data else {
+             return;
+         };
+-        // Borders are only handled at the table level when BorderCollapse::Collapse
+-        if table.border_collapse != BorderCollapse::Collapse {
+-            return;
+-        }
+-
+-        let Some(grid_info) = &mut *table.computed_grid_info.borrow_mut() else {
++        let Some(edges) = &table.collapsed_borders else {
+             return;
+         };
+-        let Some(border_style) = table.border_style.as_deref() else {
++        let Some(grid) = &*table.computed_grid_info.borrow() else {
+             return;
+         };
+-
+-        let outer_border_style = self.style.get_border();
+-
+-        let cols = PhysicalTracks::from_tracks(&grid_info.columns);
+-        let rows = PhysicalTracks::from_tracks(&grid_info.rows);
+-
+-        // TODO: support different colors for different borders
+-        let current_color = self.style.clone_color();
+-        let border_color = border_style
+-            .border_top_color
+-            .resolve_to_absolute(&current_color)
+-            .as_srgb_color();
+-
+-        // No need to draw transparent borders (as they won't be visible anyway)
+-        if border_color == Color::TRANSPARENT {
+-            return;
+-        }
+-
+-        // Border widths are not adjusted for border-style in computed styles,
+-        // so a border with `none`/`hidden` style must be treated as zero-width.
+-        if border_style.border_top_style.none_or_hidden() {
++        let (rows, cols) = edges.dimensions();
++        if grid.rows.positions.len() < rows || grid.columns.positions.len() < cols {
+             return;
+         }
+ 
+-        // The borders are laid out as the gutters between the tracks, and as the border
+-        // of the table around them. Track positions are relative to the table's border box.
+-        let border_width = table.style.gap.map(|gap| gap.into_raw().value() as f64);
+-        let left = cols.origin() as f64 - border_width.width;
+-        let right = (cols.origin() + cols.span()) as f64 + border_width.width;
+-        let top = rows.origin() as f64 - border_width.height;
+-        let bottom = (rows.origin() + rows.span()) as f64 + border_width.height;
+-
+-        let mut fill = |x0: f64, y0: f64, x1: f64, y1: f64| {
+-            let shape = Rect::new(x0, y0, x1, y1).scale_from_origin(self.scale);
+-            scene.fill(
+-                Fill::NonZero,
+-                self.transform,
+-                border_color,
+-                None,
+-                &shape,
+-                AntiAliasing::Enabled,
+-            );
+-        };
+-
+-        // Horizontal borders: the outer edges, then the gutters between adjacent row tracks.
+-        // The vertical borders are drawn between them so that no corner is painted twice.
+-        if outer_border_style.border_top_style != BorderStyle::Hidden {
+-            fill(left, top, right, top + border_width.height);
+-        }
+-        if outer_border_style.border_bottom_style != BorderStyle::Hidden {
+-            fill(left, bottom - border_width.height, right, bottom);
+-        }
+-        for (prev, next) in rows.iter().zip(rows.iter().skip(1)) {
+-            fill(left, prev.end as f64, right, next.start as f64);
+-        }
+-
+-        // Vertical borders, one segment per row
+-        for row in rows.iter() {
+-            let (y0, y1) = (row.start as f64, row.end as f64);
+-            if outer_border_style.border_left_style != BorderStyle::Hidden {
+-                fill(left, y0, left + border_width.width, y1);
+-            }
+-            if outer_border_style.border_right_style != BorderStyle::Hidden {
+-                fill(right - border_width.width, y0, right, y1);
+-            }
+-            for (prev, next) in cols.iter().zip(cols.iter().skip(1)) {
+-                fill(prev.end as f64, y0, next.start as f64, y1);
++        // Servo's display list builds one frame per slot. Each interior
++        // border belongs to the slot above or to its physical left.
++        // https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/display_list/mod.rs
++        let vertical = edges.wm.is_vertical();
++        let reverse_block = vertical && !edges.wm.is_vertical_lr();
++        let width = self.node.final_layout().size.width;
++        for (r, row) in grid.rows.positions.iter().take(rows).enumerate() {
++            let first_block = if reverse_block { r + 1 == rows } else { r == 0 };
++            let (v0, v1) = if reverse_block {
++                (width - row.end, width - row.start)
++            } else {
++                (row.start, row.end)
++            };
++            for (c, col) in grid.columns.positions.iter().take(cols).enumerate() {
++                let first_inline = if edges.rtl { c + 1 == cols } else { c == 0 };
++                let (x0, y0, x1, y1, left, top) = if vertical {
++                    (v0, col.start, v1, col.end, first_block, first_inline)
++                } else {
++                    (col.start, v0, col.end, v1, first_inline, first_block)
++                };
++                let b = edges.slot(r, c);
++                let widths = b.map(|edge| edge.width.to_f32_px());
++                let w = Insets::new(
++                    if left { widths.left as f64 } else { 0. },
++                    if top { widths.top as f64 } else { 0. },
++                    widths.right as f64,
++                    widths.bottom as f64,
++                ) * self.scale;
++                if w == Insets::ZERO {
++                    continue;
++                }
++                let rect = Rect::new(
++                    (x0 + if left { -0.5 } else { 0.5 } * widths.left) as f64,
++                    (y0 + if top { -0.5 } else { 0.5 } * widths.top) as f64,
++                    (x1 + widths.right * 0.5) as f64,
++                    (y1 + widths.bottom * 0.5) as f64,
++                )
++                .scale_from_origin(self.scale);
++                // Zero-width sides are owned by another slot. In particular
++                // dashed/dotted edge rendering requires a nonzero stroke.
++                let sides = [
++                    (b.top, w.y0),
++                    (b.right, w.x1),
++                    (b.bottom, w.y1),
++                    (b.left, w.x0),
++                ]
++                .map(|(border, width)| {
++                    if width == 0. {
++                        BorderSide {
++                            style: BorderStyle::None,
++                            color: Color::TRANSPARENT,
++                        }
++                    } else {
++                        BorderSide {
++                            style: match border.style {
++                                BorderStyle::Inset => BorderStyle::Ridge,
++                                BorderStyle::Outset => BorderStyle::Groove,
++                                s => s,
++                            },
++                            color: border
++                                .color(self.context.dom.as_ref())
++                                .map_or(Color::TRANSPARENT, |color| color.as_srgb_color()),
++                        }
++                    }
++                });
++                let frame = CssBox::new(rect, w, Insets::ZERO, Default::default());
++                self.draw_border_frame(scene, &frame, sides);
+             }
+         }
+     }
+diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrapper.rs
+index b189d5a..c36c0c3 100644
+--- a/packages/stylo_taffy/src/wrapper.rs
++++ b/packages/stylo_taffy/src/wrapper.rs
+@@ -44,6 +44,8 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
+     pub style: T,
+     /// Extra node-derived flags that are not part of the stylo style
+     pub flags: StyleFlags,
++    /// Used physical widths supplied by a collapsed table's border resolver.
++    pub collapsed_border: Option<taffy::Rect<f32>>,
+     /// The writing mode of the algorithm laying this box out, whose inline/block axes the Taffy
+     /// getters are expressed in (see [`crate::writing_mode`]). Defaults to the style's own.
+     #[cfg(feature = "writing-mode")]
+@@ -80,6 +82,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
+         Self {
+             style,
+             flags,
++            collapsed_border: None,
+             #[cfg(feature = "writing-mode")]
+             layout_wm,
+             #[cfg(feature = "writing-mode")]
+@@ -96,6 +99,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
+         Self {
+             style,
+             flags,
++            collapsed_border: None,
+             #[cfg(feature = "writing-mode")]
+             layout_wm,
+             #[cfg(feature = "writing-mode")]
+@@ -293,6 +297,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T>
+ 
+     #[inline]
+     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
++        // Empty tables can take the leaf layout path without a table context.
++        if convert::is_table(self.effective_display())
++            && self.style.clone_border_collapse()
++                == style::computed_values::border_collapse::T::Collapse
++        {
++            return taffy::Rect::ZERO.map(taffy::style_helpers::length);
++        }
+         let padding_styles = self.style.get_padding();
+         if let Some(basis) = self.percent_basis() {
+             let resolve = |value: &stylo::LengthPercentage| {
+@@ -318,6 +329,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T>
+ 
+     #[inline]
+     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
++        if let Some(widths) = self.collapsed_border {
++            return self.rect(widths.map(taffy::style_helpers::length));
++        }
+         let border_styles = self.style.get_border();
+         self.rect(taffy::Rect {
+             left: convert::border(
