@@ -1,0 +1,69 @@
+"""Fetch only the pinned engine and WPT paths needed for the experiments."""
+import csv
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "blitz"
+PINS = json.loads((DATA / "pins.json").read_text())
+CACHE = ROOT / ".cache"
+BLITZ = "https://github.com/DioxusLabs/blitz.git"
+WPT = "https://github.com/web-platform-tests/wpt.git"
+TABLES = ["css/CSS2/tables", "css/css-tables"]
+RESOURCES = ["fonts", "images", "resources", "common"]
+
+
+def affected():
+    with (DATA / "results/changes.csv").open() as stream:
+        paths = {row["test"] for row in csv.DictReader(stream)}
+    paths.update((DATA / "controls.txt").read_text().splitlines())
+    return sorted(paths)
+
+
+def git(cwd, *args):
+    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+
+def checkout(dest, url, revision, sparse=False):
+    dest.mkdir()
+    git(dest, "init", "-q")
+    git(dest, "remote", "add", "origin", str(url))
+    options = []
+    if sparse:
+        git(dest, "sparse-checkout", "set", "css", *RESOURCES)
+        git(dest, "config", "remote.origin.promisor", "true")
+        git(dest, "config", "remote.origin.partialclonefilter", "blob:none")
+        options.append("--filter=blob:none")
+    git(dest, "fetch", "--depth=1", *options, "origin", revision)
+    git(dest, "checkout", "-q", "--detach", "FETCH_HEAD")
+    return git(dest, "rev-parse", "HEAD")
+
+
+def cached(name, url, revision):
+    target = CACHE / f"{name}-{revision}"
+    if not target.exists():
+        CACHE.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+            src = Path(tmp) / name
+            checkout(src, url, revision, sparse=name == "wpt")
+            src.rename(target)
+    return target
+
+
+def check_wpt(wpt, revision):
+    if git(wpt, "rev-parse", "HEAD") != revision or git(wpt, "status", "--porcelain"):
+        raise SystemExit(f"Expected a clean WPT checkout at {revision}")
+    for directory in TABLES + RESOURCES:
+        if not (wpt / directory).is_dir():
+            raise SystemExit(f"Missing WPT directory {directory}")
+    return wpt
+
+
+if __name__ == "__main__":
+    engine = cached("blitz", BLITZ, PINS["blitz"])
+    if git(engine, "rev-parse", "HEAD") != PINS["blitz"] or git(engine, "status", "--porcelain"):
+        raise SystemExit(f"Unexpected checkout at {engine}")
+    print(engine)
+    print(check_wpt(cached("wpt", WPT, PINS["wpt"]), PINS["wpt"]))

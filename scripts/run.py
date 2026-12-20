@@ -1,0 +1,138 @@
+"""Replay Blitz on a clean checkout."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from setup import BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, affected, cached, check_wpt, checkout, git
+
+
+def stages(engine, tracked):
+    yield "upstream"
+    for patch in PINS["patches"]:
+        file = DATA / "patches" / patch["file"]
+        print(f"Applying {file.name}", flush=True)
+        git(engine, "apply", "--index", "--whitespace=error-all", str(file))
+        git(engine, "diff", "--cached", "--check")
+        tree = git(engine, "write-tree")
+        if not tracked and tree != patch["tree"]:
+            raise SystemExit(f"Unexpected tree for {file.name}: {tree}")
+        yield patch["stage"]
+
+
+def replay(args, out, work):
+    engine = work / "blitz"
+    source = str(args.blitz_source.resolve()) if args.blitz_source else BLITZ
+    if not args.blitz_source and not args.track:
+        source = cached("blitz", BLITZ, PINS["blitz"])
+    base = checkout(engine, source, "main" if args.track else PINS["blitz"])
+    pin = (engine / "wpt/WPT_COMMIT").read_text().strip()
+    if not args.track and (base != PINS["blitz"] or pin != PINS["wpt"]):
+        raise SystemExit("Unexpected Blitz or WPT revision")
+    revision = PINS["wpt"] if args.fixed_wpt else pin
+    print(f"Blitz {base}  WPT {revision}", flush=True)
+    if args.apply_only:
+        for name in stages(engine, args.track):
+            print(name, git(engine, "write-tree"))
+        return
+
+    wpt = args.wpt_dir.resolve() if args.wpt_dir else cached("wpt", WPT, revision)
+    check_wpt(wpt, revision)
+    env = dict(os.environ, WPT_DIR=str(wpt), RAYON_NUM_THREADS="8",
+               CARGO_TARGET_DIR=str(CACHE / "target"), CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
+               CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
+    build = ["cargo", "build", "--release", "--locked", "-p", "wpt",
+             "--no-default-features", "--features", "cpu"]
+    runner = [str(CACHE / "target/release/wpt"), "--renderer", "vello-cpu"]
+    meta = {"blitz": base, "wpt": revision, "platform": platform.platform(),
+            "rust": subprocess.check_output(["rustc", "-V"], text=True, cwd=engine).strip(),
+            "trees": {}}
+    suites = {"tables": TABLES, "related": (DATA / "related.txt").read_text().splitlines()}
+    if args.suite == "affected":
+        suites = {"affected": affected()}
+    elif args.suite != "all":
+        suites = {args.suite: suites[args.suite]}
+
+    for stage in stages(engine, args.track):
+        meta["trees"][stage] = git(engine, "write-tree")
+        (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
+        if stage != "upstream":
+            files = git(engine, "diff", "--cached", "--name-only", "--", "*.rs").splitlines()
+            subprocess.run(["rustfmt", "--edition", "2024", "--check", "--config",
+                            "skip_children=true", *files], cwd=engine, check=True)
+        print(f"Building {stage}", flush=True)
+        subprocess.run(build, cwd=engine, env=env, check=True)
+        for suite, paths in suites.items():
+            dest = out / "reports" / suite
+            dest.mkdir(parents=True, exist_ok=True)
+            log = dest / (stage + ".log")
+            print(f"Running {suite} ({log})", flush=True)
+            with log.open("w") as stream:
+                subprocess.run(runner + paths, cwd=engine, env=env, stdout=stream,
+                               stderr=subprocess.STDOUT, check=True)
+            # Blitz deletes wpt/output at the beginning of every invocation.
+            output = engine / "wpt/output"
+            shutil.copyfile(output / "wptreport.json", dest / (stage + ".json"))
+            if args.images and suite in ("tables", "affected"):
+                output.rename(out / stage)
+    if args.lint:
+        lint(engine, env, files)
+    compare = [sys.executable, str(ROOT / "scripts/compare.py"), str(out)]
+    if args.exact:
+        compare.append("--exact")
+    return subprocess.call(compare)
+
+
+def lint(engine, env, files):
+    # Blitz already has warnings outside the patch. Keep diagnostics on changed files strict.
+    cmd = ["cargo", "clippy", "--release", "--locked", "--no-deps", "--no-default-features",
+           "-p", "wpt", "-p", "blitz-dom", "-p", "blitz-paint", "-p", "stylo_taffy",
+           "--features", "wpt/cpu", "--message-format=json"]
+    result = subprocess.run(cmd, cwd=engine, env=env, stdout=subprocess.PIPE, text=True)
+    warnings = []
+    for line in result.stdout.splitlines():
+        msg = json.loads(line).get("message")
+        if msg and (msg["level"] == "error" or (msg["level"] == "warning" and
+                any(span["file_name"] in files for span in msg["spans"] if span["is_primary"]))):
+            warnings.append(msg["rendered"])
+    if result.returncode or warnings:
+        raise SystemExit("Clippy failed. " + "".join(warnings))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, help="new directory, defaults to .runs/<id>")
+    parser.add_argument("--suite", choices=["affected", "tables", "related", "all"], default="affected")
+    parser.add_argument("--apply-only", action="store_true", help="leave a patched Blitz checkout")
+    parser.add_argument("--blitz-source", type=Path, help="fetch from a local Git repo")
+    parser.add_argument("--wpt-dir", type=Path, help="reuse a clean WPT checkout")
+    parser.add_argument("--track", action="store_true", help="test Blitz main with its WPT pin")
+    parser.add_argument("--fixed-wpt", action="store_true", help="keep the historical WPT on main")
+    parser.add_argument("--lint", action="store_true", help="run Clippy on affected crates")
+    parser.add_argument("--images", action="store_true", help="keep table images for each stage")
+    parser.add_argument("--exact", action="store_true", help="match all saved statuses")
+    args = parser.parse_args()
+    if args.fixed_wpt and not args.track:
+        parser.error("--fixed-wpt requires --track")
+    if args.track and args.exact:
+        parser.error("Use --exact only for historical replay")
+    if args.out:
+        out = args.out.resolve()
+        out.mkdir(parents=True, exist_ok=False)
+    else:
+        (ROOT / ".runs").mkdir(exist_ok=True)
+        out = Path(tempfile.mkdtemp(dir=ROOT / ".runs"))
+    print(f"Output {out}", flush=True)
+    if args.apply_only:
+        return replay(args, out, out)
+    with tempfile.TemporaryDirectory(dir=out) as work:
+        return replay(args, out, Path(work))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
