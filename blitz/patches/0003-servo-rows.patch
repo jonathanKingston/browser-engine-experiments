@@ -1,0 +1,777 @@
+diff --git a/packages/blitz-dom/src/layout/round.rs b/packages/blitz-dom/src/layout/round.rs
+index 8dfe128..915b56a 100644
+--- a/packages/blitz-dom/src/layout/round.rs
++++ b/packages/blitz-dom/src/layout/round.rs
+@@ -135,6 +135,12 @@ impl LayoutPassState<'_> {
+         let unrounded = self.get_unrounded_layout(node_id);
+         let rounded = round_node_layout(unrounded, parent_pos, rounded_parent_device_pos, scale);
+         self.set_final_layout(node_id, &rounded.layout);
++        self.finish_table_rows(
++            crate::dom_node_id(node_id),
++            rounded.pos,
++            rounded.rounded_device_pos,
++            scale,
++        );
+         set_content_box_subpixel_offset(
+             self.node_from_id_mut(node_id),
+             rounded.content_box_subpixel_offset,
+diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/layout/table.rs
+index 24dd7e1..f5f40f4 100644
+--- a/packages/blitz-dom/src/layout/table.rs
++++ b/packages/blitz-dom/src/layout/table.rs
+@@ -23,12 +23,14 @@ use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+ use super::resolve_calc_value;
+ 
+ mod collapsed;
++mod rows;
+ mod servo_columns;
++mod servo_rows;
+ 
+ pub struct TableTreeWrapper<'a, 'doc> {
+     pub(crate) doc: &'a mut LayoutPassState<'doc>,
+     pub(crate) ctx: Arc<TableContext>,
+-    // Column tracks depend on the available inline size for this layout pass.
++    // Both sets of tracks depend on the available size for this layout pass.
+     pub(crate) style: taffy::Style<Atom>,
+ }
+ 
+@@ -40,6 +42,7 @@ pub struct TableContext {
+     /// table itself). They take no part in the table grid.
+     pub oof_children: Vec<(NodeId, taffy::Position)>,
+     pub rows: Vec<TableRow>,
++    sections: Vec<Section>,
+     pub columns: Vec<TableColumn>,
+     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
+     pub collapsed_borders: Option<collapsed::CollapsedBorders>,
+@@ -66,6 +69,7 @@ pub struct TableCell {
+     colspan: u16,
+     // The original width is consumed by the column solver before Grid stretches the cell.
+     width: taffy::Dimension,
++    height: taffy::Dimension,
+     rowspan: u16,
+     style: taffy::Style<Atom>,
+ }
+@@ -121,6 +125,13 @@ pub struct TableColumn {
+     pub group: Option<NodeId>,
+ }
+ 
++#[derive(Debug)]
++struct Section {
++    rows: std::ops::Range<usize>,
++    height: taffy::Dimension,
++    body: bool,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct TableRow {
+     // kind: TableItemKind,
+@@ -129,6 +140,8 @@ pub struct TableRow {
+     pub group: Option<NodeId>,
+     /// The row's specified `height`, if it is a length
+     pub height: Option<f32>,
++    percent: f32,
++    collapsed: bool,
+     /// Whether the row or any cell originating in it (and spanning only this row) has a
+     /// specified length `height`. Such rows do not receive excess table height when there
+     /// are unconstrained rows to receive it instead.
+@@ -230,6 +243,7 @@ pub(crate) fn build_table_context(
+     };
+     let header = first_group(DisplayInside::TableHeaderGroup);
+     let footer = first_group(DisplayInside::TableFooterGroup);
++    let first_body = first_group(DisplayInside::TableRowGroup);
+     let body = children
+         .iter()
+         .copied()
+@@ -247,6 +261,37 @@ pub(crate) fn build_table_context(
+             &mut rows,
+         );
+     }
++    // A table containing just an empty group can still give it a height.
++    // Give that group one empty Grid track, without introducing a DOM node.
++    if rows.is_empty()
++        && cells.is_empty()
++        && let Some(id) = first_body.or(header).or(footer)
++    {
++        rows.push(TableRow {
++            node_id: id,
++            group: Some(id),
++            height: None,
++            percent: 0.,
++            collapsed: doc.nodes[id].primary_styles().is_some_and(|s| {
++                s.clone_visibility() == style::computed_values::visibility::T::Collapse
++            }),
++            is_constrained: false,
++        });
++    }
++    let sections = rows::section_ranges(&rows)
++        .map(|(group, rows)| {
++            let height = group
++                .and_then(|id| doc.nodes[id].primary_styles())
++                .map_or_else(style_helpers::auto, |s| {
++                    table_taffy_style(&s, wm).size.height
++                });
++            Section {
++                rows,
++                height,
++                body: group.is_none() || (group != header && group != footer),
++            }
++        })
++        .collect();
+     // In auto layout, trailing empty auto columns do not add border spacing.
+     while !is_fixed
+         && columns.len() > cursor.num_columns as usize
+@@ -258,33 +303,22 @@ pub(crate) fn build_table_context(
+     }
+     let column_count = columns.len().max(cursor.num_columns as usize);
+     style.grid_template_columns.clear();
+-    // A row's `height` is a minimum: the row grows to fit the content of its cells.
+-    // Excess table height is distributed to unconstrained rows (via the stretching of
+-    // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
+-    // use a `max-content` (rather than `auto`) maximum when there are unconstrained rows.
+-    let has_unconstrained_rows = rows.iter().any(|row| !row.is_constrained);
+-    style.grid_template_rows = rows
+-        .iter()
+-        .map(|row| {
+-            let min = match row.height {
+-                Some(height) => style_helpers::length(height),
+-                None => style_helpers::auto(),
+-            };
+-            let max = if row.is_constrained && has_unconstrained_rows {
+-                style_helpers::max_content()
+-            } else {
+-                style_helpers::auto()
+-            };
+-            style_helpers::minmax(min, max)
+-        })
+-        .collect();
++    style.grid_template_rows.clear();
+ 
+     style.gap = match border_collapse {
+         BorderCollapse::Separate => {
+             // In the separated borders model, `border-spacing` also applies between
+             // the table border and the outermost cells, in addition to between cells.
+-            let spacing_x = border_spacing.width.px();
+-            let spacing_y = border_spacing.height.px();
++            let spacing_x = if column_count == 0 {
++                0.
++            } else {
++                border_spacing.width.px()
++            };
++            let spacing_y = if column_count == 0 && style.size.height.is_auto() {
++                0.
++            } else {
++                border_spacing.height.px()
++            };
+             let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
+             style.padding = taffy::Rect {
+                 left: style_helpers::length(padding.left + spacing_x),
+@@ -316,6 +350,7 @@ pub(crate) fn build_table_context(
+         cells,
+         oof_children,
+         rows,
++        sections,
+         columns,
+         computed_grid_info: AtomicRefCell::new(None),
+         border_collapse,
+@@ -493,7 +528,11 @@ fn collect_table_cells(
+                     cell.style.grid_row.end = style_helpers::span(cell.rowspan);
+                 }
+                 cursor.rowspans.clear();
++                let collapsed = doc.nodes[node_id].primary_styles().is_some_and(|s| {
++                    s.clone_visibility() == style::computed_values::visibility::T::Collapse
++                });
+                 for row in &mut rows[first_row..] {
++                    row.collapsed |= collapsed;
+                     row.group.get_or_insert(node_id);
+                 }
+             }
+@@ -503,16 +542,19 @@ fn collect_table_cells(
+             *row += 1;
+             cursor.start_row();
+ 
+-            let height = node.primary_styles().and_then(|style| {
+-                let height = stylo_taffy::convert::dimension(style.get_height());
+-                (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
+-            });
++            let computed = node.primary_styles().unwrap();
++            let size = table_taffy_style(&computed, wm).size.height;
++            let height = (size.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.value());
+             rows.push(TableRow {
+                 node_id,
+                 group: None,
+                 height,
+                 is_constrained: height.is_some(),
++                percent: servo_rows::percentage(size),
++                collapsed: computed.clone_visibility()
++                    == style::computed_values::visibility::T::Collapse,
+             });
++            drop(computed);
+ 
+             let children = std::mem::take(&mut doc.nodes[node_id].children);
+             for child_id in children.iter().copied() {
+@@ -576,12 +618,18 @@ fn collect_table_cells(
+             }
+ 
+             let width = style.size.width;
++            let height = style.size.height;
+             style.size.width = style_helpers::auto();
++            // The row takes the specified height as a minimum, then the cell stretches.
++            if !rows.is_empty() {
++                style.size.height = style_helpers::auto();
++            }
+             cells.push(TableCell {
+                 node_id,
+                 row: row.saturating_sub(1),
+                 column: col,
+                 width,
++                height,
+                 rowspan,
+                 colspan,
+                 style,
+diff --git a/packages/blitz-dom/src/layout/table/rows.rs b/packages/blitz-dom/src/layout/table/rows.rs
+new file mode 100644
+index 0000000..f103a92
+--- /dev/null
++++ b/packages/blitz-dom/src/layout/table/rows.rs
+@@ -0,0 +1,94 @@
++use super::{LayoutPassState, NodeId, TableRow};
++use crate::node::SpecialElementData;
++use std::sync::Arc;
++use taffy::{Layout, Point, Size};
++
++pub(super) fn section_ranges(
++    rows: &[TableRow],
++) -> impl Iterator<Item = (Option<NodeId>, std::ops::Range<usize>)> {
++    rows.chunk_by(|a, b| a.group == b.group)
++        .scan(0, |start, section| {
++            let first = *start;
++            *start += section.len();
++            Some((section[0].group, first..*start))
++        })
++}
++
++impl LayoutPassState<'_> {
++    // Grid lays out the cells directly. Publish the intervening row and
++    // section boxes for CSSOM without adding extra items to the grid.
++    pub(in crate::layout) fn finish_table_rows(
++        &mut self,
++        table: NodeId,
++        table_pos: Point<f32>,
++        rounded_pos: Point<f32>,
++        scale: f32,
++    ) {
++        if !self.nodes[table].flags.is_table_root() {
++            return;
++        }
++        let Some(SpecialElementData::TableRoot(ctx)) =
++            self.nodes[table].element_data().map(|e| &e.special_data)
++        else {
++            return;
++        };
++        let ctx = Arc::clone(ctx);
++        let grid = ctx.computed_grid_info.borrow();
++        let Some(grid) = grid.as_ref() else { return };
++        let tracks = &grid.rows.positions;
++        let columns = &grid.columns.positions;
++        let (x, width) = match (columns.first(), columns.last()) {
++            (Some(a), Some(b)) => (
++                a.start.min(b.start),
++                a.end.max(b.end) - a.start.min(b.start),
++            ),
++            _ => (0., 0.),
++        };
++        #[cfg(feature = "writing-mode")]
++        let wm = self.layout_wm_of(table);
++        #[cfg(feature = "writing-mode")]
++        let table_size = self.nodes[table].final_layout().size;
++        let mut record = |id: NodeId, first: usize, last: usize| {
++            let (Some(a), Some(b)) = (tracks.get(first), tracks.get(last)) else {
++                return;
++            };
++            let node = &self.nodes[id];
++            // Replaced boxes never generate internal table tracks.
++            if node.element_data().is_some_and(|el| {
++                super::super::replaced::is_replaced_element(&el.name.local)
++                    || el.name.local == markup5ever::local_name!("input")
++            }) {
++                return;
++            }
++            let layout = Layout {
++                location: Point { x, y: a.start },
++                size: Size {
++                    width,
++                    height: b.end - a.start,
++                },
++                ..Layout::new()
++            };
++            #[cfg(feature = "writing-mode")]
++            let physical =
++                super::super::writing_mode::physical_layout(layout, wm, table_size, false);
++            #[cfg(not(feature = "writing-mode"))]
++            let physical = layout;
++            let rounded =
++                super::super::round::round_node_layout(physical, table_pos, rounded_pos, scale);
++            let node = &mut self.nodes[id];
++            node.layout_parent.set(Some(table));
++            *node.unrounded_layout_mut() = layout;
++            *node.final_layout_mut() = rounded.layout;
++        };
++        for (i, row) in ctx.rows.iter().enumerate() {
++            if row.group != Some(row.node_id) {
++                record(row.node_id, i, i);
++            }
++        }
++        for (group, range) in section_ranges(&ctx.rows) {
++            if let Some(group) = group {
++                record(group, range.start, range.end - 1);
++            }
++        }
++    }
++}
+diff --git a/packages/blitz-dom/src/layout/table/servo_columns.rs b/packages/blitz-dom/src/layout/table/servo_columns.rs
+index dccb5dd..e80b92b 100644
+--- a/packages/blitz-dom/src/layout/table/servo_columns.rs
++++ b/packages/blitz-dom/src/layout/table/servo_columns.rs
+@@ -447,7 +447,7 @@ impl TableLayout {
+     }
+ }
+ 
+-// Blitz adapter. Keep Taffy in charge of row sizing, placement and final cell layout.
++// Blitz adapter. Taffy places the cells once both axes have been sized.
+ use super::{
+     BorderCollapse, LayoutPassState, TableCell, TableContext, TableTreeWrapper, resolve_calc_value,
+ };
+@@ -708,6 +708,7 @@ impl TableTreeWrapper<'_, '_> {
+         let ctx = &self.ctx;
+         let count = ctx.column_count;
+         if count == 0 {
++            self.size_rows(inputs, &[]);
+             return;
+         }
+         let fixed = ctx.is_fixed;
+@@ -813,11 +814,13 @@ impl TableTreeWrapper<'_, '_> {
+                 .collect()
+         };
+         style.grid_template_columns = widths
+-            .into_iter()
++            .iter()
++            .copied()
+             .map(|w| {
+                 let track: TrackSizingFunction = style_helpers::length(w);
+                 track.into()
+             })
+             .collect();
++        self.size_rows(inputs, &widths);
+     }
+ }
+diff --git a/packages/blitz-dom/src/layout/table/servo_rows.rs b/packages/blitz-dom/src/layout/table/servo_rows.rs
+new file mode 100644
+index 0000000..a96b0fe
+--- /dev/null
++++ b/packages/blitz-dom/src/layout/table/servo_rows.rs
+@@ -0,0 +1,331 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++// Adapted from Servo's do_first_row_layout, calculate_row_sizes_after_first_layout,
++// distribute_extra_size_to_rows and compute_table_height_and_final_row_heights.
++// https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs#L1204-L1517
++use super::{Section, TableTreeWrapper, resolve_calc_value};
++use taffy::{
++    AvailableSpace, BoxSizing, CompactLength, Dimension, LayoutInput, LayoutPartialTree,
++    MaybeResolve, RequestedAxis, ResolveOrZero, RunMode, Size, SizingMode, TrackSizingFunction,
++    style_helpers,
++};
++
++#[derive(Default, Clone, Copy)]
++struct Row {
++    size: f32,
++    percent: f32,
++    constrained: bool,
++    starts_span: bool,
++    ascent: f32,
++    descent: f32,
++}
++
++pub(super) fn percentage(size: Dimension) -> f32 {
++    if size.tag() == CompactLength::PERCENT_TAG {
++        size.value().clamp(0., 1.)
++    } else {
++        0.
++    }
++}
++
++fn used(rows: &[Row], gap: f32) -> f32 {
++    rows.iter().map(|r| r.size).sum::<f32>() + gap * rows.len().saturating_sub(1) as f32
++}
++
++// Servo's priority order. Work on just the affected rows for each span.
++// Keep fractional CSS pixels until Blitz rounds the final layout.
++fn distribute(rows: &mut [Row], extra: f32, basis: Option<f32>) {
++    if rows.is_empty() || extra <= 0. {
++        return;
++    }
++    let mut extra = extra;
++    if let Some(basis) = basis {
++        let deficit = |r: &Row| (r.percent * basis - r.size).max(0.);
++        let total = rows.iter().map(deficit).sum::<f32>();
++        if total > 0. {
++            let fraction = (extra / total).min(1.);
++            for r in rows.iter_mut() {
++                r.size += deficit(r) * fraction;
++            }
++            extra -= total;
++            if extra <= 0. {
++                return;
++            }
++        }
++    } else {
++        // When resolving a rowspan, first grow other rows that start a span.
++        let count = rows[1..].iter().filter(|r| r.starts_span).count();
++        if count > 0 {
++            for r in rows[1..].iter_mut().filter(|r| r.starts_span) {
++                r.size += extra / count as f32;
++            }
++            return;
++        }
++    }
++    let free_total = rows
++        .iter()
++        .filter(|r| !r.constrained)
++        .map(|r| r.size)
++        .sum::<f32>();
++    if free_total > 0. {
++        for r in rows.iter_mut().filter(|r| !r.constrained) {
++            r.size += extra * (r.size / free_total);
++        }
++        return;
++    }
++    let empty = rows.iter().filter(|r| r.size == 0.).count();
++    if empty == rows.len() && basis.is_none() {
++        rows.last_mut().unwrap().size += extra;
++    } else if empty > 0 {
++        let free = rows
++            .iter()
++            .filter(|r| r.size == 0. && !r.constrained)
++            .count();
++        let count = if free > 0 { free } else { empty };
++        for r in rows
++            .iter_mut()
++            .filter(|r| r.size == 0. && (free == 0 || !r.constrained))
++        {
++            r.size += extra / count as f32;
++        }
++    } else {
++        let total = used(rows, 0.);
++        for r in rows {
++            r.size += extra * (r.size / total);
++        }
++    }
++}
++
++// Blitz-specific section allocation. Nonempty unconstrained rows can share
++// space across groups. Otherwise prefer the body, then auto over fixed over
++// percentage-sized groups.
++fn size_sections(rows: &mut [Row], sections: &[Section], target: f32, gap: f32) {
++    let mut sizes = Vec::with_capacity(sections.len());
++    let mut remaining = 1_f32;
++    let mut available = target - gap * sections.len().saturating_sub(1) as f32;
++    let mut priority = (false, false, false);
++    for section in sections {
++        let tracks = &rows[section.rows.clone()];
++        let percent = percentage(section.height).min(remaining);
++        remaining -= percent;
++        let height = if percent > 0. {
++            percent * target
++        } else {
++            section
++                .height
++                .maybe_resolve(None, resolve_calc_value)
++                .unwrap_or(0.)
++        };
++        let size = height.max(used(tracks, gap));
++        let can_grow = section.body
++            || (section.height.is_auto()
++                && tracks
++                    .iter()
++                    .any(|r| !r.constrained && r.size > 0. && r.percent == 0.));
++        let rank = (can_grow, section.height.is_auto(), percent == 0.);
++        priority = priority.max(rank);
++        sizes.push((rank, size));
++        available -= size;
++    }
++    let mut count = 0;
++    let mut total = 0.;
++    for &(rank, size) in &sizes {
++        if rank == priority {
++            count += 1;
++            total += size;
++        }
++    }
++    for (section, (rank, mut size)) in sections.iter().zip(sizes) {
++        if available > 0. && rank == priority {
++            size += available
++                * if total > 0. {
++                    size / total
++                } else {
++                    1. / count as f32
++                };
++        }
++        let tracks = &mut rows[section.rows.clone()];
++        let extra = size - used(tracks, gap);
++        let mut remaining = 1_f32;
++        for row in tracks.iter_mut() {
++            row.percent = row.percent.min(remaining);
++            remaining -= row.percent;
++            row.constrained |= row.percent > 0.;
++        }
++        distribute(tracks, extra, Some(size));
++    }
++}
++
++impl TableTreeWrapper<'_, '_> {
++    pub(super) fn size_rows(&mut self, inputs: &mut LayoutInput, widths: &[f32]) {
++        if self.ctx.rows.is_empty()
++            || (widths.is_empty() && self.ctx.rows.iter().all(|r| r.group.is_none()))
++            || (inputs.run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal)
++        {
++            return;
++        }
++        let style = &mut self.style;
++        let gap = style
++            .gap
++            .resolve_or_zero(inputs.parent_size, resolve_calc_value);
++        // Measure the cell's block size at its final inline size. A spanning
++        // cell contributes a minimum to the whole span, not its first row.
++        let mut rows: Vec<Row> = self
++            .ctx
++            .rows
++            .iter()
++            .map(|r| Row {
++                size: r.height.unwrap_or(0.),
++                constrained: r.is_constrained,
++                percent: r.percent,
++                ..Row::default()
++            })
++            .collect();
++        let mut spans = Vec::new();
++        for cell in &self.ctx.cells {
++            let x = cell.column as usize;
++            let y = cell.row as usize;
++            let Some(cols) = widths.get(x..x + cell.colspan as usize) else {
++                continue;
++            };
++            let end = (y + cell.rowspan as usize).min(rows.len());
++            let Some(row) = rows.get_mut(y) else {
++                continue;
++            };
++            let width = cols.iter().sum::<f32>() + gap.width * cols.len().saturating_sub(1) as f32;
++            let measured = self.doc.compute_child_layout(
++                crate::taffy_node_id(cell.node_id),
++                LayoutInput {
++                    axis: RequestedAxis::Vertical,
++                    run_mode: RunMode::ComputeSize,
++                    sizing_mode: SizingMode::ContentSize,
++                    known_dimensions: Size {
++                        width: Some(width),
++                        height: None,
++                    },
++                    parent_size: Size {
++                        width: Some(width),
++                        height: None,
++                    },
++                    available_space: Size {
++                        width: AvailableSpace::Definite(width),
++                        height: AvailableSpace::MaxContent,
++                    },
++                    ..LayoutInput::HIDDEN
++                },
++            );
++            let padding = cell
++                .style
++                .padding
++                .resolve_or_zero(Some(width), resolve_calc_value);
++            let border = cell
++                .style
++                .border
++                .resolve_or_zero(Some(width), resolve_calc_value);
++            let pb = padding.top + padding.bottom + border.top + border.bottom;
++            let adjust = if cell.style.box_sizing == BoxSizing::ContentBox {
++                pb
++            } else {
++                0.
++            };
++            let height = cell
++                .height
++                .maybe_resolve(None, resolve_calc_value)
++                .unwrap_or(0.)
++                + adjust;
++            let size = measured.size.height.max(height).max(pb);
++            row.percent = row.percent.max(percentage(cell.height));
++            let spanning = end > y + 1;
++            if let Some(baseline) = measured.baselines.first
++                && self.doc.nodes[cell.node_id]
++                    .primary_styles()
++                    .is_some_and(|s| stylo_taffy::convert::table_cell_vertical_align(&s).is_none())
++            {
++                row.ascent = row.ascent.max(baseline);
++                if !spanning {
++                    row.descent = row.descent.max(measured.size.height - baseline);
++                }
++            }
++            if spanning {
++                row.starts_span = true;
++                spans.push((y, end, size));
++            } else {
++                row.size = row.size.max(size);
++            }
++        }
++
++        for row in &mut rows {
++            row.size = row.size.max(row.ascent + row.descent);
++        }
++        // Nested spans first. For overlapping spans the earlier one ends first.
++        spans.sort_by(|(a, b, h), (c, d, k)| b.cmp(d).then(c.cmp(a)).then(h.total_cmp(k)));
++        for (start, end, height) in spans {
++            let tracks = &mut rows[start..end];
++            let extra = height - used(tracks, gap.height);
++            distribute(tracks, extra, None);
++        }
++
++        // Clamp the requested height before applying the content floor.
++        // The resulting tracks may legitimately exceed max-height.
++        let padding = style
++            .padding
++            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
++        let border = style
++            .border
++            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
++        let edges = padding.top + padding.bottom + border.top + border.bottom;
++        let adjust = if style.box_sizing == BoxSizing::ContentBox {
++            edges
++        } else {
++            0.
++        };
++        let basis = inputs.parent_size.height;
++        let preferred = inputs.known_dimensions.height.or_else(|| {
++            style
++                .size
++                .height
++                .maybe_resolve(basis, resolve_calc_value)
++                .map(|px| px + adjust)
++        });
++        let preferred = preferred.or_else(|| {
++            let ratio = style.aspect_ratio.filter(|ratio| *ratio > 0.)?;
++            let width = inputs.known_dimensions.width?;
++            let inset = if style.box_sizing == BoxSizing::ContentBox {
++                padding.left + padding.right + border.left + border.right
++            } else {
++                0.
++            };
++            Some((width - inset).max(0.) / ratio + adjust)
++        });
++        let maximum = style
++            .max_size
++            .height
++            .maybe_resolve(basis, resolve_calc_value)
++            .unwrap_or(f32::INFINITY)
++            + adjust;
++        let minimum = style
++            .min_size
++            .height
++            .maybe_resolve(basis, resolve_calc_value)
++            .unwrap_or(0.)
++            + adjust;
++        let target = (preferred.unwrap_or(0.).min(maximum).max(minimum) - edges).max(0.);
++        size_sections(&mut rows, &self.ctx.sections, target, gap.height);
++        for (row, info) in rows.iter_mut().zip(&self.ctx.rows) {
++            if info.collapsed {
++                row.size = 0.;
++            }
++        }
++        let height = used(&rows, gap.height) + edges;
++        inputs.known_dimensions.height = Some(height);
++        style.max_size.height = style_helpers::auto();
++        style.grid_template_rows = rows
++            .into_iter()
++            .map(|row| {
++                let track: TrackSizingFunction = style_helpers::length(row.size);
++                track.into()
++            })
++            .collect();
++    }
++}
+diff --git a/packages/blitz-dom/src/layout/writing_mode.rs b/packages/blitz-dom/src/layout/writing_mode.rs
+index 4dcbcae..f757dbc 100644
+--- a/packages/blitz-dom/src/layout/writing_mode.rs
++++ b/packages/blitz-dom/src/layout/writing_mode.rs
+@@ -263,6 +263,12 @@ impl LayoutPassState<'_> {
+         // `unrounded_layout` is left in the placer's writing mode: Taffy's cache may skip re-placing
+         // this node on a later layout, and only `final_layout` is read downstream.
+         self.set_final_layout(node_id, &rounded.layout);
++        self.finish_table_rows(
++            crate::dom_node_id(node_id),
++            rounded.pos,
++            rounded.rounded_device_pos,
++            scale,
++        );
+ 
+         let wm = self.layout_wm_of(dom_node_id(node_id));
+         let node = self.node_from_id_mut(node_id);
+@@ -437,7 +443,7 @@ mod tests {
+ 
+ /// `logical`, written by a placing algorithm running in `placer_wm` within a box of physical size
+ /// `placer_size`, in physical coordinates.
+-fn physical_layout(
++pub(super) fn physical_layout(
+     logical: Layout,
+     placer_wm: WritingMode,
+     placer_size: Size<f32>,
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index e59a2bf..f0b3e1d 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -1870,6 +1870,16 @@ impl Node {
+             || self.data.is_element_with_tag_name(&local_name!("th"))
+     }
+ 
++    // CSSOM View also measures static descendants (including row boxes)
++    // from the nearest HTML table's padding edge.
++    fn is_offset_parent_for(&self, descendant: &Node) -> bool {
++        self.is_offset_parent()
++            || (self.data.is_element_with_tag_name(&local_name!("table"))
++                && descendant
++                    .primary_styles()
++                    .is_some_and(|s| s.get_box().position == Position::Static))
++    }
++
+     /// Whether this node is a non-positioned `body` element. When such an element is the
+     /// `offsetParent`, `offsetLeft`/`offsetTop` are measured from the initial containing
+     /// block origin rather than from the `body`'s padding edge.
+@@ -1886,7 +1896,7 @@ impl Node {
+         let mut node = self;
+         loop {
+             node = self.with(node.containing_block()?);
+-            if node.is_offset_parent() {
++            if node.is_offset_parent_for(self) {
+                 return Some(node);
+             }
+         }
+@@ -2014,7 +2024,7 @@ impl Node {
+             let Some(inline_root) = self.inline_root_ancestor() else {
+                 return crate::util::Point { x, y };
+             };
+-            if inline_root.is_offset_parent() && !inline_root.is_static_body() {
++            if inline_root.is_offset_parent_for(self) && !inline_root.is_static_body() {
+                 let border = inline_root.final_layout().border;
+                 return crate::util::Point {
+                     x: x - border.left,
+@@ -2033,7 +2043,7 @@ impl Node {
+                 break;
+             };
+             let parent = self.with(parent_id);
+-            if parent.is_offset_parent() && !parent.is_static_body() {
++            if parent.is_offset_parent_for(self) && !parent.is_static_body() {
+                 let border = parent.final_layout().border;
+                 x -= border.left;
+                 y -= border.top;

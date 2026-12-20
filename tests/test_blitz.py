@@ -5,23 +5,27 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from compare import KNOWN, SAVED, compare, load_suite, losses
+from compare import KNOWN, SAVED, STAGES, checks, compare, load_suite, losses
 from setup import DATA, PINS, affected
 
 
 class BlitzTests(unittest.TestCase):
     def test_saved_results_and_focused_selection(self):
         changed = set()
-        for suite, total, expected in [("tables", 732, [347, 367, 439]),
-                                       ("related", 1768, [954, 983, 1094])]:
+        for suite, total, expected, passed_checks in [
+            ("tables", 732, [347, 367, 439, 465], [883, 1024, 1097, 1205]),
+            ("related", 1768, [954, 983, 1094, 1110], [1577, 1605, 1718, 1738]),
+        ]:
             runs = load_suite(SAVED, suite, PINS)
             self.assertEqual(len(runs[0]), total)
             if suite == "related":
                 self.assertEqual(set(runs[0]), set((DATA / "related.txt").read_text().splitlines()))
             self.assertEqual([sum(r[0] == "PASS" for r in run.values()) for run in runs], expected)
+            self.assertEqual([sum(checks(r).count("PASS") for r in run.values()) for run in runs],
+                             passed_checks)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(compare(suite, runs, runs), [])
-            changed.update(p for p in runs[0] if not runs[0][p] == runs[1][p] == runs[2][p])
+            changed.update(p for p in runs[0] if any(run[p] != runs[0][p] for run in runs[1:]))
         controls = (DATA / "controls.txt").read_text().splitlines()
         self.assertEqual(set(affected()), changed.union(controls))
 
@@ -50,5 +54,5 @@ class BlitzTests(unittest.TestCase):
     def test_redundant_patches_are_flagged(self):
         fixed = {"test": ("PASS", [])}
         with contextlib.redirect_stdout(io.StringIO()):
-            errors = compare("tables", [fixed] * 3, [fixed] * 3)
-        self.assertEqual(len(errors), 2)
+            errors = compare("tables", [fixed] * len(STAGES), [fixed] * len(STAGES))
+        self.assertEqual(len(errors), len(STAGES) - 1)

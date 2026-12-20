@@ -118,7 +118,7 @@ def main():
         errors.extend(compare(suite, reports, saved, args.exact))
         for path in sorted(reports[0]):
             rows = [r[path] for r in reports]
-            if rows[0] != rows[1] or rows[1] != rows[2]:
+            if any(row != rows[0] for row in rows[1:]):
                 changes.append([suite, path, *[r[0] for r in rows],
                                 *[checks(r).count("PASS") for r in rows], len(checks(rows[0]))])
     if args.run:
