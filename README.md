@@ -26,7 +26,11 @@ python3 scripts/setup.py
 python3 scripts/run.py
 ```
 
-Setup caches a shallow Blitz checkout and a sparse WPT checkout. The runner can do setup itself. It works in a fresh copy, reuses Cargo builds and writes logs, reports and a CSV under `.runs/`. The default runs 243 files whose results changed and six controls. This selection is deliberately biased. Use the full suites for pass rates.
+Setup caches a shallow Blitz checkout and a sparse WPT checkout. The runner can do setup itself. It works in a fresh copy, reuses Cargo builds and writes logs, reports and a CSV under `.runs/`.
+
+The default and pull request runs cover 310 files. They include the 243 files whose results changed and [67 controls](blitz/controls.txt). The controls include 61 files that passed at every saved stage but regressed in the WPT results for Blitz PRs [#783](https://github.com/DioxusLabs/blitz/pull/783), [#1370](https://github.com/DioxusLabs/blitz/actions/runs/49779344972/job/153358201905) or [#1700](https://github.com/DioxusLabs/blitz/pull/1700).
+
+Every Monday [CI](.github/workflows/blitz.yml) tracks Blitz main and runs both full samples. At the pinned WPT revision these cover 732 table files and 1,768 related CSS files. Use those samples for pass rates. The focused selection is deliberately biased.
 
 | When | Command |
 |---|---|
@@ -37,7 +41,9 @@ Setup caches a shallow Blitz checkout and a sparse WPT checkout. The runner can 
 | Check for patch conflicts on current Blitz | `python3 scripts/run.py --track --apply-only` |
 | Reassess both patches on current Blitz | `python3 scripts/run.py --track --suite all --lint` |
 
-The saved runs used macOS on Apple silicon, Rust 1.99.1 and Vello CPU. Exact mode compares every status and subtest name, ignoring timing. Fonts and platform differences can affect rendering. For other machines, omit `--exact` to compare builds on the same host.
+Each patch must preserve earlier passes and reproduce its saved file and subtest gains, including assertions in files that still fail. A missing gain fails the run even if another test starts passing or a later patch recovers it. The comparison and CI summary list gains that already pass upstream. A patch that adds no passing files in the table or focused suite still needs review.
+
+The saved runs used macOS on Apple silicon, Rust 1.99.1 and Vello CPU. Exact mode also compares every status and subtest name, ignoring timing. Fonts and platform differences can affect rendering. Check missing gains on the same host before attributing them to a patch.
 
 ## Keep the patches useful
 

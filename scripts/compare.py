@@ -36,19 +36,33 @@ def load_suite(folder, suite, meta):
             for name in STAGES]
 
 
-def losses(stage, path, before, after):
-    old, a = before
-    new, b = after
-    if [s[0] for s in a] != [s[0] for s in b]:
-        raise ValueError(f"Subtest list changed for {path}")
-    if (old == "PASS" and new != "PASS") or (new not in ("PASS", "FAIL") and new != old):
-        yield f"{path} {old} -> {new}"
+def outcomes(path, row):
+    status, subs = row
+    # Occurrence zero identifies the file, even if a subtest has an empty name.
+    yield (path, "", 0), status
     seen = {}
-    for (name, left), (_, right) in zip(a, b):
+    for name, status in subs:
         seen[name] = seen.get(name, 0) + 1
+        yield (path, name, seen[name]), status
+
+
+def label(key):
+    path, name, occurrence = key
+    return f"{path} [{name} #{occurrence}]" if occurrence else path
+
+
+def passing(report):
+    return {key for path, row in report.items()
+            for key, status in outcomes(path, row) if status == "PASS"}
+
+
+def losses(stage, path, before, after):
+    if [s[0] for s in before[1]] != [s[0] for s in after[1]]:
+        raise ValueError(f"Subtest list changed for {path}")
+    for (key, left), (_, right) in zip(outcomes(path, before), outcomes(path, after)):
         if left != right and (left == "PASS" or right not in ("PASS", "FAIL")):
-            issue = f"{path} [{name} #{seen[name]}] {left} -> {right}"
-            if (stage, path, name, seen[name]) == KNOWN and (left, right) == ("PASS", "FAIL"):
+            issue = f"{label(key)} {left} -> {right}"
+            if (stage, *key) == KNOWN and (left, right) == ("PASS", "FAIL"):
                 print("  Known loss:", issue)
             else:
                 yield issue
@@ -73,6 +87,8 @@ def compare(suite, reports, reference, exact=False):
                 if run.get(path) != saved.get(path):
                     errors.append(f"{stage} differs from saved results for {path}")
 
+    upstream = passing(reports[0])
+    previous = passing(reference[0])
     for i, stage in enumerate(STAGES[1:], 1):
         before, after = reports[i-1:i+1]
         gained = lost = 0
@@ -80,14 +96,19 @@ def compare(suite, reports, reference, exact=False):
             errors.extend(f"{stage}: {e}" for e in losses(stage, path, before[path], after[path]))
             gained += before[path][0] != "PASS" and after[path][0] == "PASS"
             lost += before[path][0] == "PASS" and after[path][0] != "PASS"
-        previous = {p for p in reference[0] if reference[i-1][p][0] != "PASS"
-                    and reference[i][p][0] == "PASS"}
-        covered = sum(reports[0][p][0] == "PASS" for p in previous & paths)
-        missing = {p for p in previous & paths if after[p][0] != "PASS"}
-        print(f"  {stage}: +{gained} -{lost} files. Of {len(previous & paths)} previous wins, "
-              f"{covered} pass upstream, {len(missing)} still fail after patch.")
-        if missing:
-            print("  Missing wins:", ", ".join(sorted(missing)))
+        # A different win or a fix in a later patch cannot replace a saved gain.
+        saved = passing(reference[i])
+        wins = saved - previous
+        previous = saved
+        missing = wins - passing(after)
+        covered = wins & upstream
+        files = sum(occurrence == 0 for _, _, occurrence in wins)
+        print(f"  {stage}: +{gained} -{lost} files. Saved gains include {files} files "
+              f"and {len(wins) - files} subtests. {len(covered)} pass upstream, {len(missing)} missing.")
+        for key in sorted(covered):
+            print("    Already passing upstream:", label(key))
+        for key in sorted(missing):
+            errors.append(f"{stage}: missing saved gain for {label(key)}")
         if suite in ("tables", "affected") and gained == 0:
             errors.append(f"Review {stage}: no additional files passed")
     return errors

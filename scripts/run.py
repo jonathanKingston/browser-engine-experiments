@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 from setup import BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, affected, cached, check_wpt, checkout, git
 
@@ -85,7 +86,15 @@ def replay(args, out, work):
     compare = [sys.executable, str(ROOT / "scripts/compare.py"), str(out)]
     if args.exact:
         compare.append("--exact")
-    return subprocess.call(compare)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return subprocess.call(compare)
+    result = subprocess.run(compare, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(result.stdout, end="")
+    with open(summary, "a") as stream:
+        print("### Blitz WPT comparison\n", file=stream)
+        stream.write(textwrap.indent(result.stdout, "    "))
+    return result.returncode
 
 
 def lint(engine, env, files):
