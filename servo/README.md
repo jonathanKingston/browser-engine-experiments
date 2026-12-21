@@ -337,6 +337,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 276. **Retained column styles** shares the current computed values with continuations across repaint-only changes.
 277. **Sliced column decorations** paints repeated backgrounds and shadows using the joined geometry of the original box.
 278. **Root filter groups** paint the authored canvas background and the root foreground in one isolated group.
+279. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -656,6 +657,14 @@ Seven of 1,335 CSS Break URLs gained a full pass, all shared by Chrome and Firef
 The [root element group](https://drafts.csswg.org/compositing-1/#pagebackdrop) contains the authored canvas background. Apply [root and body propagation](https://drafts.csswg.org/css-backgrounds-3/#special-backgrounds) before painting it inside the root effect group. Preserve the parent canvas coordinates, the viewport attachment of fixed layers and the placement of top-layer siblings outside root effects. This applies filters and opacity once to the group. The [propagated background](https://drafts.csswg.org/css-transforms-1/#transform-rendering) stays in canvas coordinates under root transforms. Retire this path when upstream places the propagated background in the root group.
 
 In 560 matched filter and rendering URLs, the [HiDPI invert test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/filter-effects/hidpi-invert-filter-background.html) and seven compositing controls gained a full pass. No page or assertion regressed. The [group](bench/root-filter-group.html) and [boundary](bench/root-filter-edges.html) fixtures include root transforms, propagated backgrounds, clipping, opacity and fixed scrolling. Across both 512 × 384 frames, 296,960 pixels match Chromium exactly and the remaining 96,256 differ by one channel level from opacity rounding.
+
+### Single-inset area alignment
+
+[CSS Anchor Positioning](https://drafts.csswg.org/css-anchor-position-1/#position-area-alignment) requires unsafe alignment toward the one specified inset on an axis. Read each pair in the containing block’s writing mode after resolving anchor functions. The [sizing rules](https://drafts.csswg.org/css-anchor-position-1/#position-area) still resolve automatic insets to zero. Keep explicit alignment and the existing area defaults when both insets are automatic or both are specified.
+
+The [writing-mode test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/position-area-alignment-inset-001.html) exercises both axes. The [implicit pseudo-element case](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/position-anchor-normal-pseudo-element-implicit-003.html) combines a centered area with a top inset at the origin’s bottom edge. Retire this change when upstream preserves that distinction through sizing and placement.
+
+The [standalone probe](bench/anchor-inset.html) improved from 9 to 26 of 26 checks. In 103 matched WPT URLs, three new passes brought the total from 71 to 74 without losses. All three pass Chrome, Firefox and Safari.
 
 ## Replay a patch
 
