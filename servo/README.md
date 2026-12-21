@@ -701,6 +701,10 @@ The first cursor optimization improved forward and reverse cursor times but slow
 
 Two pages in the 376-URL reader pair lost the complete-event assertion. Four reruns of the three affected variants recorded one loss, in a different worker. The test submits a cursor request and a count on [separate read-only transactions](https://w3c.github.io/IndexedDB/#transaction-lifetime). In 384 fresh databases per build, the count returned first 57 times before and 13 times after. Upgrade completion order was correct in all 768. The original losses stay in the report.
 
+### Source formatting and measured revisions
+
+For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
+
 ## Replay a patch
 
 Use dedicated directories, Servo's [build prerequisites](https://book.servo.org/building/building.html) and a full WPT checkout at the revision in [pins.json](pins.json). The recorded builds used macOS arm64, Rust 1.99.1, Python 3.11, the dummy media backend and Servo's experimental WPT configuration. The runner uses the WPT project's Servo product with its temporary profile and test-only certificate settings. Use it only on a local WPT server. It leaves browser defaults alone.
