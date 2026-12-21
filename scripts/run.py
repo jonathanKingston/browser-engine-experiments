@@ -10,7 +10,8 @@ import sys
 import tempfile
 import textwrap
 
-from setup import BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, affected, cached, check_wpt, checkout, git
+from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_PATHS,
+                   affected, cached, check_wpt, checkout, git)
 
 
 def stages(engine, tracked):
@@ -24,6 +25,15 @@ def stages(engine, tracked):
         if not tracked and tree != patch["tree"]:
             raise SystemExit(f"Unexpected tree for {file.name}: {tree}")
         yield patch["stage"]
+
+
+def suites_for(name):
+    if name == "wpt":
+        return {"wpt": WPT_PATHS}
+    if name == "affected":
+        return {"affected": affected()}
+    samples = {"tables": TABLES, "related": (DATA / "related.txt").read_text().splitlines()}
+    return samples if name == "all" else {name: samples[name]}
 
 
 def replay(args, out, work):
@@ -42,22 +52,20 @@ def replay(args, out, work):
             print(name, git(engine, "write-tree"))
         return
 
-    wpt = args.wpt_dir.resolve() if args.wpt_dir else cached("wpt", WPT, revision)
-    check_wpt(wpt, revision)
+    full = args.suite == "wpt"
+    cache = "wpt-full" if full else "wpt"
+    wpt = args.wpt_dir.resolve() if args.wpt_dir else cached(cache, WPT, revision)
+    check_wpt(wpt, revision, full=full)
     env = dict(os.environ, WPT_DIR=str(wpt), RAYON_NUM_THREADS="8",
                CARGO_TARGET_DIR=str(CACHE / "target"), CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
     build = ["cargo", "build", "--release", "--locked", "-p", "wpt",
              "--no-default-features", "--features", "cpu"]
-    runner = [str(CACHE / "target/release/wpt"), "--renderer", "vello-cpu"]
+    suites = suites_for(args.suite)
     meta = {"blitz": base, "wpt": revision, "platform": platform.platform(),
             "rust": subprocess.check_output(["rustc", "-V"], text=True, cwd=engine).strip(),
-            "trees": {}}
-    suites = {"tables": TABLES, "related": (DATA / "related.txt").read_text().splitlines()}
-    if args.suite == "affected":
-        suites = {"affected": affected()}
-    elif args.suite != "all":
-        suites = {args.suite: suites[args.suite]}
+            "trees": {}, "suites": suites, "renderer": "vello-cpu"}
+    runner = [str(CACHE / "target/release/wpt"), "--renderer", meta["renderer"]]
 
     for stage in stages(engine, args.track):
         meta["trees"][stage] = git(engine, "write-tree")
@@ -79,7 +87,7 @@ def replay(args, out, work):
             # Blitz deletes wpt/output at the beginning of every invocation.
             output = engine / "wpt/output"
             shutil.copyfile(output / "wptreport.json", dest / (stage + ".json"))
-            if args.images and suite in ("tables", "affected"):
+            if args.images and suite in ("tables", "affected", "wpt"):
                 output.rename(out / stage)
     if args.lint:
         lint(engine, env, files)
@@ -116,14 +124,15 @@ def lint(engine, env, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="new directory, defaults to .runs/<id>")
-    parser.add_argument("--suite", choices=["affected", "tables", "related", "all"], default="affected")
+    parser.add_argument("--suite", choices=["affected", "tables", "related", "all", "wpt"],
+                        default="affected", help="all runs both table samples, wpt runs CSS and SVG")
     parser.add_argument("--apply-only", action="store_true", help="leave a patched Blitz checkout")
     parser.add_argument("--blitz-source", type=Path, help="fetch from a local Git repo")
     parser.add_argument("--wpt-dir", type=Path, help="reuse a clean WPT checkout")
     parser.add_argument("--track", action="store_true", help="test Blitz main with its WPT pin")
     parser.add_argument("--fixed-wpt", action="store_true", help="keep the historical WPT on main")
     parser.add_argument("--lint", action="store_true", help="run Clippy on affected crates")
-    parser.add_argument("--images", action="store_true", help="keep table images for each stage")
+    parser.add_argument("--images", action="store_true", help="keep images except for the related sample")
     parser.add_argument("--exact", action="store_true", help="match all saved statuses")
     args = parser.parse_args()
     if args.fixed_wpt and not args.track:

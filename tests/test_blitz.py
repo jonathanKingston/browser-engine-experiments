@@ -1,15 +1,65 @@
 import contextlib
+import csv
 import io
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from compare import KNOWN, SAVED, compare, load_suite, losses
+from compare import KNOWN, SAVED, compare, load_suite, losses, write_areas
+from run import suites_for
 from setup import DATA, PINS, affected
 
 
 class BlitzTests(unittest.TestCase):
+    def test_wpt_selects_upstream_directories_separately_from_table_samples(self):
+        self.assertEqual(suites_for("wpt"), {"wpt": ["css", "svg"]})
+        self.assertEqual(set(suites_for("all")), {"tables", "related"})
+        self.assertEqual(suites_for("affected"), {"affected": affected()})
+
+    def test_saved_wpt_baseline(self):
+        folder = SAVED / "wpt"
+        meta = json.loads((folder / "run.json").read_text())
+        self.assertEqual(meta["suites"], suites_for("wpt"))
+        self.assertEqual(meta["blitz"], PINS["blitz"])
+        self.assertEqual(meta["wpt"], PINS["wpt"])
+        for patch in PINS["patches"]:
+            self.assertEqual(meta["trees"][patch["stage"]], patch["tree"])
+        runs = load_suite(SAVED, "wpt", PINS)
+        self.assertEqual(len(runs[0]), 38113)
+        self.assertEqual(sum(p.startswith("css/") for p in runs[0]), 36487)
+        self.assertEqual(sum(p.startswith("svg/") for p in runs[0]), 1626)
+        self.assertTrue(set(affected()).issubset(runs[0]))
+        self.assertEqual([sum(r[0] == "PASS" for r in run.values()) for run in runs],
+                         [20398, 20447, 20632])
+        with (folder / "changes.csv").open() as stream:
+            changed = {row["test"] for row in csv.DictReader(stream)}
+        self.assertEqual(changed, {p for p in runs[0] if any(r[p] != runs[0][p] for r in runs[1:])})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(compare("wpt", runs, runs), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "areas.csv"
+            write_areas(file, runs)
+            self.assertEqual(file.read_bytes(), (folder / "areas.csv").read_bytes())
+
+    def test_area_counts_preserve_variants_and_partial_results(self):
+        report = {"css/css-grid/sub/a.html?x": ("FAIL", [("a", "FAIL"), ("a", "PASS")]),
+                  "css/css-grid/sub/a.html?y": ("PASS", []),
+                  "svg/test.html?path=a/b": ("SKIP", []),
+                  "svg/types/test.html": ("TIMEOUT", [])}
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "areas.csv"
+            write_areas(file, [report])
+            with file.open() as stream:
+                rows = {r["area"]: r for r in csv.DictReader(stream)}
+        grid = rows["css/css-grid"]
+        self.assertEqual([grid[k] for k in ("files", "pass", "fail", "checks", "checks_passed")],
+                         ["2", "1", "1", "3", "2"])
+        self.assertEqual(rows["svg"]["skip"], "1")
+        self.assertEqual(rows["svg/types"]["timeout"], "1")
+
     def test_saved_results_and_focused_selection(self):
         changed = set()
         upstream = {}

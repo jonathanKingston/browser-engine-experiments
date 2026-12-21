@@ -1,9 +1,12 @@
 """Compare paired Blitz runs. The default input is the checked-in evidence."""
 import argparse
+from collections import Counter, defaultdict
 import csv
+import gzip
 import json
 from pathlib import Path
 import sys
+from urllib.parse import urlsplit
 
 from setup import DATA, PINS, affected
 
@@ -14,7 +17,9 @@ KNOWN = ("columns", "css/css-values/calc-size/calc-size-table.html",
 
 
 def read_report(file, base, wpt):
-    report = json.loads(file.read_text())
+    opener = gzip.open if file.suffix == ".gz" else open
+    with opener(file, "rb") as stream:
+        report = json.load(stream)
     info = report["run_info"]
     if (info["product"], info["browser_version"], info["revision"]) != ("blitz", base, wpt):
         raise ValueError(f"Wrong engine or WPT revision in {file}")
@@ -32,7 +37,8 @@ def read_report(file, base, wpt):
 
 
 def load_suite(folder, suite, meta):
-    return [read_report(folder / suite / (name + ".json"), meta["blitz"], meta["wpt"])
+    suffix = ".json.gz" if suite == "wpt" and folder == SAVED else ".json"
+    return [read_report(folder / suite / (name + suffix), meta["blitz"], meta["wpt"])
             for name in STAGES]
 
 
@@ -73,6 +79,29 @@ def checks(row):
     return [s for _, s in subs] or [status]
 
 
+def write_areas(file, reports):
+    """Group URLs by CSS module or SVG directory, keeping skips and timeouts visible."""
+    with file.open("w", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(["stage", "area", "files", "pass", "fail", "skip", "timeout", "crash",
+                         "checks", "checks_passed"])
+        for stage, report in zip(STAGES, reports):
+            areas = defaultdict(Counter)
+            for path, row in report.items():
+                directory = urlsplit(path).path.rpartition("/")[0]
+                area = "/".join(directory.split("/")[:2])
+                totals = areas[area]
+                totals["files"] += 1
+                totals[row[0]] += 1
+                statuses = checks(row)
+                totals["checks"] += len(statuses)
+                totals["passed"] += statuses.count("PASS")
+            for area, totals in sorted(areas.items()):
+                writer.writerow([stage, area, totals["files"], totals["PASS"], totals["FAIL"],
+                                 totals["SKIP"], totals["TIMEOUT"], totals["CRASH"],
+                                 totals["checks"], totals["passed"]])
+
+
 def compare(suite, reports, reference, exact=False):
     paths = set(reports[0])
     if any(set(r) != paths for r in reports):
@@ -109,7 +138,7 @@ def compare(suite, reports, reference, exact=False):
             print("    Already passing upstream:", label(key))
         for key in sorted(missing):
             errors.append(f"{stage}: missing saved gain for {label(key)}")
-        if suite in ("tables", "affected") and gained == 0:
+        if suite in ("tables", "affected", "wpt") and gained == 0:
             errors.append(f"Review {stage}: no additional files passed")
     return errors
 
@@ -121,21 +150,26 @@ def main():
     args = parser.parse_args()
     meta = json.loads((args.run / "run.json").read_text()) if args.run else PINS
     folder = args.run / "reports" if args.run else SAVED
-    suites = [s for s in ("tables", "related", "affected") if (folder / s).is_dir()]
+    suites = [s for s in ("tables", "related", "affected", "wpt") if (folder / s).is_dir()]
     if not suites:
         raise ValueError("Missing results")
     errors = []
     changes = []
     for suite in suites:
         reports = load_suite(folder, suite, meta)
-        if suite == "affected":
+        if not args.run:
+            saved = reports
+        elif suite == "affected":
             tables = load_suite(SAVED, "tables", PINS)
             related = load_suite(SAVED, "related", PINS)
             saved = [{p: (a if p in a else b)[p] for p in affected()} for a, b in zip(tables, related)]
         else:
             saved = load_suite(SAVED, suite, PINS)
-        if (suite != "tables" or meta["wpt"] == PINS["wpt"]) and set(reports[0]) != set(saved[0]):
+        fixed = suite in ("affected", "related") or meta["wpt"] == PINS["wpt"]
+        if fixed and set(reports[0]) != set(saved[0]):
             raise ValueError(f"{suite} differs from expected test inventory")
+        if args.run and suite == "wpt":
+            write_areas(args.run / "areas.csv", reports)
         errors.extend(compare(suite, reports, saved, args.exact))
         for path in sorted(reports[0]):
             rows = [r[path] for r in reports]
