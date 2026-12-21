@@ -38,7 +38,7 @@ The table and related samples retain every previously passing file. Column sizin
 
 ### Track and cell fixes
 
-Patches 5–10 add **31 passing table files** (83.3% to 87.6%), **69 passing table checks** and **30 passing related CSS files**. Every file and named subtest that passed after anonymous table construction kept passing at each step. The related sample reached 1,895 of 2,832 checks. The earlier losses remain visible in the full comparison.
+Patches 5–10 add **31 passing table files** (83.3% to 87.6%), **69 passing table checks** and **30 passing related CSS files**. Every file and named subtest that passed after anonymous table construction kept passing at each step. The related sample reached 1,898 of 2,832 checks. The comparison still reports the earlier column-sizing assertion loss.
 
 | Patch, in application order | Table files passing | New table checks | New related files |
 |---|---:|---:|---:|
