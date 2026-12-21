@@ -1,0 +1,575 @@
+Subject: [PATCH] servo: Sample script effects into the existing animation cascade
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 9a0670129a2a67c78d83d2e3571cdd1b300ab54d..9db20009f59a999211d742bb69b431097f158936 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -24,6 +24,7 @@ use style::selector_parser::PseudoElement;
+ use stylo_atoms::Atom;
+ use time::Duration;
+ 
++use crate::dom::NodeFlags;
+ use crate::dom::animationeffect::{AnimationEffect, SpecifiedTimingProperties};
+ use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+@@ -110,6 +111,10 @@ pub(crate) struct Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#global-animation-list>
+     sequence: u64,
+     registered_target: MutNullableDom<Element>,
++    /// None means no sample. A present sample applies either to the element
++    /// itself (no pseudo) or to one of its generated pseudo-elements.
++    #[no_trace]
++    sampled_pseudo: Cell<Option<Option<PseudoElement>>>,
+     /// The owning element of a CSS animation is independent of its current effect target.
+     style_association: DomRefCell<Option<Box<StyleAssociation>>>,
+ 
+@@ -164,6 +169,7 @@ impl Animation {
+                 sequence
+             }),
+             registered_target: Default::default(),
++            sampled_pseudo: Cell::new(None),
+             style_association: Default::default(),
+             id: DomRefCell::new(DOMString::default().traced()),
+             timeline: Default::default(),
+@@ -330,6 +336,7 @@ impl Animation {
+         if old_effect.as_deref() == effect {
+             return;
+         }
++        self.remove_script_sample(cx.no_gc());
+         if let Some(old_effect) = old_effect {
+             old_effect.set_associated_animation(None);
+         }
+@@ -359,8 +366,10 @@ impl Animation {
+                 effect.downcast::<KeyframeEffect>()?.GetTarget()
+             });
+         if self.registered_target == target.as_deref() {
++            self.sample_script_effect(no_gc);
+             return;
+         }
++        self.remove_script_sample(no_gc);
+         if let Some(previous) = self.registered_target.get_unrooted(no_gc) {
+             let mut data = previous.ensure_rare_data(no_gc);
+             if let Some(list) = data.relevant_animations.as_mut() {
+@@ -371,6 +380,9 @@ impl Animation {
+             }
+         }
+         if let Some(target) = &target {
++            target
++                .upcast::<Node>()
++                .set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
+             target
+                 .ensure_rare_data(no_gc)
+                 .relevant_animations
+@@ -378,6 +390,59 @@ impl Animation {
+                 .insert(Dom::from_ref(self));
+         }
+         self.registered_target.set(target.as_deref());
++        self.sample_script_effect(no_gc);
++    }
++
++    fn remove_script_sample(&self, no_gc: &NoGC) {
++        let Some(pseudo) = self.sampled_pseudo.take() else {
++            return;
++        };
++        if let Some(target) = self.registered_target.get_unrooted(no_gc) {
++            target
++                .owner_document_unrooted(no_gc)
++                .animation_manager()
++                .remove_script_sample(no_gc, &target, pseudo, self.sequence);
++        }
++    }
++
++    fn sample_script_effect(&self, no_gc: &NoGC) {
++        let Some(target) = self.registered_target.get_unrooted(no_gc) else {
++            return;
++        };
++        // CSS animations and transitions retain their own scheduling in Stylo.
++        if self.style_association.borrow().is_some() ||
++            !target
++                .upcast::<Node>()
++                .is_connected_with_browsing_context(no_gc)
++        {
++            return;
++        }
++        let Some(effect) = self.associated_effect.get_unrooted(no_gc) else {
++            return;
++        };
++        let Some(effect) = effect.downcast::<KeyframeEffect>() else {
++            return;
++        };
++        let Some(sample) = self
++            .current_time()
++            .and_then(|time| effect.sample(time, self.effective_playback_rate()))
++        else {
++            self.remove_script_sample(no_gc);
++            return;
++        };
++        target
++            .owner_document_unrooted(no_gc)
++            .animation_manager()
++            .update_script_sample(no_gc, &target, self.sequence, effect, sample);
++        self.sampled_pseudo.set(Some(effect.sampled_pseudo()));
++    }
++
++    /// Rebuild the effect after a keyframe change or a new document binding.
++    /// The list of relevant animations does not change during this operation.
++    pub(crate) fn refresh_script_effect(&self, no_gc: &NoGC) {
++        self.remove_script_sample(no_gc);
++        self.sample_script_effect(no_gc);
++        self.maybe_request_ticks();
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
+@@ -498,6 +563,10 @@ impl Animation {
+         }
+         self.update_target_registration(cx.no_gc());
+         self.update_finish_notification(cx);
++        self.maybe_request_ticks();
++    }
++
++    fn maybe_request_ticks(&self) {
+         if self.needs_tick() &&
+             let Some(document) = self.timeline.get().and_then(|timeline| timeline.document()) &&
+             document.is_active()
+@@ -555,8 +624,26 @@ impl Animation {
+             // At normal speed Stylo samples CSS effects. Other rates need
+             // explicit samples even when they have no playback boundary.
+             let rate = *self.playback_rate.get();
+-            let needs_sample = rate != 1.0 && self.style_association.borrow().is_some();
+-            return rate < 0.0 || (rate > 0.0 && (needs_sample || self.effect_end().is_finite()));
++            if rate == 0.0 {
++                return false;
++            }
++            if rate < 0.0 || self.effect_end().is_finite() {
++                return true;
++            }
++            if self.style_association.borrow().is_some() {
++                return rate != 1.0;
++            }
++            // A running script effect with no end still needs style samples.
++            // Avoid keeping detached subtrees alive indefinitely.
++            return self
++                .registered_target
++                .get()
++                .is_some_and(|target| target.upcast::<Node>().is_connected()) &&
++                self.associated_effect.get().is_some_and(|effect| {
++                    effect
++                        .downcast::<KeyframeEffect>()
++                        .is_some_and(KeyframeEffect::has_properties)
++                });
+         }
+         // An effect targeting a document with no browsing context cannot
+         // become ready, even when its timeline belongs to an active document.
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index 8bc0e645178e66df2f0098b1099ed0d709303d39..b9367540e043769ee6296ceed23c6c9c0c41763a 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -16,7 +16,9 @@ use script_bindings::num::Finite;
+ use script_bindings::reflector::Reflector;
+ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
+-use style::animation::{Animation as StyleAnimation, KeyframesIterationState, Transition};
++use style::animation::{
++    Animation as StyleAnimation, KeyframesIterationState, ScriptSample, Transition,
++};
+ use style::parser::Parse;
+ use style::properties::longhands::animation_direction::computed_value::single_value::T as AnimationDirection;
+ use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+@@ -85,6 +87,7 @@ enum EffectPhase {
+ struct IterationProgress {
+     iteration: f64,
+     progress: Finite<f64>,
++    before: bool,
+ }
+ 
+ impl SpecifiedTimingProperties {
+@@ -226,16 +229,22 @@ impl SpecifiedTimingProperties {
+         };
+         let reverse = self.reverse_iteration(iteration);
+         let directed = if reverse { 1.0 - simple } else { simple };
+-        let before = match (phase, reverse) {
+-            (EffectPhase::Before, false) | (EffectPhase::After, true) => BeforeFlag::Set,
+-            _ => BeforeFlag::Unset,
++        let before = matches!(
++            (phase, reverse),
++            (EffectPhase::Before, false) | (EffectPhase::After, true)
++        );
++        let flag = if before {
++            BeforeFlag::Set
++        } else {
++            BeforeFlag::Unset
+         };
+         let value = self
+             .easing_function
+-            .calculate_output(directed, before, f32::EPSILON.into());
++            .calculate_output(directed, flag, f32::EPSILON.into());
+         Some(IterationProgress {
+             iteration,
+             progress: Finite::new(value)?,
++            before,
+         })
+     }
+ }
+@@ -285,6 +294,27 @@ impl AnimationEffect {
+             timing.active_time(time, phase).is_some()
+     }
+ 
++    pub(super) fn script_sample(
++        &self,
++        time: f64,
++        rate: f64,
++        accumulate: bool,
++    ) -> Option<ScriptSample> {
++        let sample = self
++            .specified_timing_properties
++            .borrow()
++            .iteration_progress(time, rate < 0.)?;
++        Some(ScriptSample {
++            progress: *sample.progress,
++            before: sample.before,
++            accumulations: if accumulate {
++                sample.iteration as u64
++            } else {
++                0
++            },
++        })
++    }
++
+     pub(super) fn copy_timing_from(&self, source: &Self) {
+         *self.specified_timing_properties.borrow_mut() =
+             source.specified_timing_properties.borrow().clone();
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index ee9bf7c0c7862904fd4dc3e1a92f2e87d33dbd40..b19e40bd6e95142dd6b42abd2331da069efe2deb 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -11,7 +11,7 @@ use std::sync::LazyLock;
+ 
+ use cssparser::Parser;
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use js::conversions::{
+     ConversionResult, FromJSValConvertible, ToJSValConvertible, jsstr_to_string,
+ };
+@@ -43,8 +43,10 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
+ use script_bindings::utils::define_dictionary_property;
++use style::animation::{ScriptKeyframe, ScriptSample};
+ use style::parser::{Parse, ParserContext};
+ use style::properties::generated::PropertyDeclaration;
++use style::properties::longhands::animation_composition::computed_value::single_value::T as AnimationComposition;
+ use style::properties::{
+     Importance, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
+     SourcePropertyDeclaration,
+@@ -153,10 +155,81 @@ pub(crate) struct KeyframeEffect {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
+     keyframes: DomRefCell<Vec<Keyframe>>,
++    /// Avoid scanning the keyframes or creating style state for timing-only effects.
++    has_properties: Cell<bool>,
+ }
+ 
+ impl KeyframeEffect {
+-    pub(super) fn target_pseudo(&self) -> Option<AnimationPseudo> {
++    pub(super) fn has_properties(&self) -> bool {
++        self.has_properties.get()
++    }
++
++    pub(super) fn sample(&self, time: f64, rate: f64) -> Option<ScriptSample> {
++        if !self.has_properties() ||
++            !matches!(
++                &*self.target_pseudo.borrow(),
++                None | Some(AnimationPseudo::Style(
++                    PseudoElement::Before | PseudoElement::After
++                ))
++            )
++        {
++            return None;
++        }
++        self.animationeffect.script_sample(
++            time,
++            rate,
++            self.iteration_composite.get() == IterationCompositeOperation::Accumulate,
++        )
++    }
++
++    pub(crate) fn style_keyframes(&self) -> Vec<ScriptKeyframe> {
++        let default_composition = match self.composite.get() {
++            CompositeOperation::Replace => AnimationComposition::Replace,
++            CompositeOperation::Add => AnimationComposition::Add,
++            CompositeOperation::Accumulate => AnimationComposition::Accumulate,
++        };
++        self.keyframes
++            .borrow()
++            .iter()
++            .filter(|frame| !frame.declarations.is_empty())
++            .map(|frame| {
++                let mut declarations = PropertyDeclarationBlock::new();
++                for property in &frame.declarations {
++                    for declaration in property.block.normal_declaration_iter() {
++                        declarations.push(declaration.clone(), Importance::Normal);
++                    }
++                }
++                ScriptKeyframe {
++                    offset: *frame.computed_offset,
++                    easing: frame.easing_function.clone(),
++                    composition: match frame.composite {
++                        CompositeOperationOrAuto::Auto => default_composition,
++                        CompositeOperationOrAuto::Replace => AnimationComposition::Replace,
++                        CompositeOperationOrAuto::Add => AnimationComposition::Add,
++                        CompositeOperationOrAuto::Accumulate => AnimationComposition::Accumulate,
++                    },
++                    declarations,
++                }
++            })
++            .collect()
++    }
++
++    fn keyframes_changed(&self, no_gc: &NoGC) {
++        if let Some(animation) = self.animationeffect.associated_animation() {
++            animation.refresh_script_effect(no_gc);
++        }
++    }
++
++    /// Only used after a successful sample. Named pseudo-elements have
++    /// no native style target and must not sample the originating element.
++    pub(crate) fn sampled_pseudo(&self) -> Option<PseudoElement> {
++        self.target_pseudo
++            .borrow()
++            .as_ref()
++            .and_then(AnimationPseudo::style)
++    }
++
++    pub(crate) fn target_pseudo(&self) -> Option<AnimationPseudo> {
+         self.target_pseudo.borrow().clone()
+     }
+ 
+@@ -168,6 +241,7 @@ impl KeyframeEffect {
+             composite: Cell::new(CompositeOperation::Replace),
+             iteration_composite: Cell::new(IterationCompositeOperation::Replace),
+             keyframes: Default::default(),
++            has_properties: Cell::new(false),
+         }
+     }
+ 
+@@ -211,7 +285,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         // Step 3. Use the same pseudo-selector validation as the setter.
+         let compositing = match &options {
+             UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+-                effect.SetPseudoElement(options.pseudoElement.clone())?;
++                effect.SetPseudoElement(cx.no_gc(), options.pseudoElement.clone())?;
+                 Some((options.composite, options.iterationComposite))
+             },
+             _ => None,
+@@ -245,8 +319,8 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+ 
+         // Step 6. Set the compositing operations independently of each keyframe.
+         if let Some((composite, iteration_composite)) = compositing {
+-            effect.SetComposite(composite);
+-            effect.SetIterationComposite(iteration_composite);
++            effect.SetComposite(cx.no_gc(), composite);
++            effect.SetIterationComposite(cx.no_gc(), iteration_composite);
+         }
+ 
+         // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
+@@ -279,6 +353,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         // Preserve the specified declarations, including variables and CSS-wide
+         // keywords. Animation ownership and CSS event dispatch remain separate.
+         *effect.keyframes.borrow_mut() = source.keyframes.borrow().clone();
++        effect.has_properties.set(source.has_properties());
+         Ok(effect)
+     }
+ 
+@@ -307,11 +382,14 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-pseudoelement>
+-    fn SetPseudoElement(&self, pseudo: Option<DOMString>) -> Fallible<()> {
++    fn SetPseudoElement(&self, no_gc: &NoGC, pseudo: Option<DOMString>) -> Fallible<()> {
+         let pseudo = pseudo
+             .map(|selector| AnimationPseudo::parse(self.animationeffect.window(), &selector.str()))
+             .transpose()?;
+-        *self.target_pseudo.borrow_mut() = pseudo;
++        if *self.target_pseudo.borrow() != pseudo {
++            *self.target_pseudo.borrow_mut() = pseudo;
++            self.keyframes_changed(no_gc);
++        }
+         Ok(())
+     }
+ 
+@@ -321,8 +399,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+-    fn SetComposite(&self, composite: CompositeOperation) {
+-        self.composite.set(composite);
++    fn SetComposite(&self, no_gc: &NoGC, composite: CompositeOperation) {
++        if self.composite.replace(composite) != composite {
++            self.keyframes_changed(no_gc);
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-2/#dom-keyframeeffect-iterationcomposite>
+@@ -331,8 +411,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-2/#dom-keyframeeffect-iterationcomposite>
+-    fn SetIterationComposite(&self, composite: IterationCompositeOperation) {
+-        self.iteration_composite.set(composite);
++    fn SetIterationComposite(&self, no_gc: &NoGC, composite: IterationCompositeOperation) {
++        if self.iteration_composite.replace(composite) != composite {
++            self.keyframes_changed(no_gc);
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes>
+@@ -421,7 +503,10 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         // > keyframes are not modified.
+         let document = self.upcast::<AnimationEffect>().window().Document();
+         let keyframes = process_a_keyframes_argument(cx, &document, keyframes)?;
++        self.has_properties
++            .set(keyframes.iter().any(|frame| !frame.declarations.is_empty()));
+         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
++        self.keyframes_changed(cx.no_gc());
+         Ok(())
+     }
+ }
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index a8b0acdccf1e36e73e49da90843d5c500a3d37ab..732366769d297f13a80e8bb6f20435c633123db8 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -30,9 +30,10 @@ use servo_constellation_traits::ScriptToConstellationMessage;
+ use smallvec::SmallVec;
+ use style::animation::{
+     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
+-    KeyframesIterationState, Transition,
++    KeyframesIterationState, ScriptSample, ScriptUpdate, Transition,
+ };
+ use style::dom::OpaqueNode;
++use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use style::selector_parser::PseudoElement;
+ use stylo_atoms::Atom;
+@@ -53,7 +54,7 @@ use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::event::Event;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+ use crate::dom::transitionevent::TransitionEvent;
+-use crate::dom::types::{Animation as WebAnimation, Document, Element};
++use crate::dom::types::{Animation as WebAnimation, Document, Element, KeyframeEffect};
+ use crate::dom::window::Window;
+ use crate::event_loop::script_thread::with_script_thread;
+ 
+@@ -256,6 +257,10 @@ impl AnimationManager {
+         for key in animation_keys {
+             if let Some(set) = animations.get_mut(&key) {
+                 set.cancel_all_animations();
++                set.clear_script_animations();
++                if set.is_empty() {
++                    animations.remove(&key);
++                }
+             }
+         }
+ 
+@@ -636,6 +641,65 @@ impl AnimationManager {
+         owner.dirty(no_gc, NodeDamage::Style);
+     }
+ 
++    pub(crate) fn update_script_sample(
++        &self,
++        no_gc: &NoGC,
++        target: &Element,
++        sequence: u64,
++        effect: &KeyframeEffect,
++        sample: ScriptSample,
++    ) {
++        let node = target.upcast::<Node>();
++        let pseudo = effect.sampled_pseudo();
++        let key = AnimationSetKey::new(node.to_opaque(), pseudo);
++        let update = self
++            .sets
++            .sets
++            .write()
++            .entry(key)
++            .or_default()
++            .update_script_animation(sequence, sample, || effect.style_keyframes());
++        match update {
++            ScriptUpdate::Unchanged => {},
++            ScriptUpdate::Progress if pseudo.is_none() => {
++                // Replace only the animation rule on an ordinary tick. Keep any
++                // other pending invalidation (e.g. a CSSOM edit) intact.
++                node.rev_version(no_gc);
++                let document = node.owner_document_unrooted(no_gc);
++                document
++                    .ensure_pending_restyle(target)
++                    .hint
++                    .insert(RestyleHint::RESTYLE_CSS_ANIMATIONS);
++            },
++            ScriptUpdate::Progress | ScriptUpdate::Keyframes => {
++                node.dirty(no_gc, NodeDamage::Style)
++            },
++        }
++    }
++
++    pub(crate) fn remove_script_sample(
++        &self,
++        no_gc: &NoGC,
++        target: &Element,
++        pseudo: Option<PseudoElement>,
++        sequence: u64,
++    ) {
++        let node = target.upcast::<Node>();
++        let key = AnimationSetKey::new(node.to_opaque(), pseudo);
++        let mut sets = self.sets.sets.write();
++        let Some(set) = sets.get_mut(&key) else {
++            return;
++        };
++        if !set.remove_script_animation(sequence) {
++            return;
++        }
++        if set.is_empty() {
++            sets.remove(&key);
++        }
++        drop(sets);
++        node.dirty(no_gc, NodeDamage::Style);
++    }
++
+     pub(crate) fn track_web_animation(&self, window: &Window, animation: &WebAnimation) {
+         let was_empty = {
+             let mut tracked = self.web_animations.borrow_mut();
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index fe85efddda03b37103681ab45864aa1ce7a6cc5a..b3fc64b536c4d18fed40ad7b1566dacd68427e6e 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5858,6 +5858,17 @@ impl VirtualMethods for Element {
+         }
+ 
+         self.register_current_id_and_name_attribute(cx);
++
++        if self.node.get_flag(NodeFlags::HAS_EVER_ANIMATED) &&
++            let Some(animations) = self
++                .rare_data()
++                .as_ref()
++                .and_then(|data| data.relevant_animations.as_ref())
++        {
++            for animation in animations.iter() {
++                animation.refresh_script_effect(cx.no_gc());
++            }
++        }
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 317f498bc39b19cce9c7eb3a69a73b8102457d35..01a63feb040f0f8d1472a0ff04e80899ee85d8ec 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1241,7 +1241,8 @@ DOMInterfaces = {
+ },
+ 
+ 'KeyframeEffect': {
+-    'cx': ['GetKeyframes', 'SetKeyframes', 'SetTarget']
++    'cx': ['GetKeyframes', 'SetKeyframes', 'SetTarget'],
++    'no_gc': ['SetComposite', 'SetIterationComposite', 'SetPseudoElement']
+ },
+ 
+ 'LargestContentfulPaint': {
