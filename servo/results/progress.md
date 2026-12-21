@@ -8,12 +8,13 @@ Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com
 | Servo nightly | 80,728 / 95,184 (84.81%) | 92,411 / 120,442 (76.73%) | 92,788 / 128,648 (72.13%) | -13,217 | 1,612 | 53 | 319 |
 | Local [base](full/base.json.xz) | 80,623 / 95,184 (84.70%) | 92,265 / 120,442 (76.61%) | 92,640 / 128,648 (72.01%) | -13,365 | 1,908 | 276 | 319 |
 | Local [builtin](full/builtin.json.xz) | 81,793 / 95,184 (85.93%) | 93,632 / 120,442 (77.74%) | 94,003 / 128,648 (73.07%) | -12,002 | 1,894 | 275 | 319 |
+| Local [flowedges](full/flowedges.json.xz) | 82,158 / 95,184 (86.31%) | 94,373 / 120,442 (78.36%) | 95,279 / 128,648 (74.06%) | -10,726 | 1,892 | 280 | 319 |
 
-## Local [builtin](full/builtin.json.xz)
+## Local [flowedges](full/flowedges.json.xz)
 
-Servo passes 2,510 URLs that Ladybird misses. Ladybird passes 14,512 that Servo misses. Servo needs **12,003** more net passes to lead.
+Servo passes 2,790 URLs that Ladybird misses. Ladybird passes 13,516 that Servo misses. Servo needs **10,727** more net passes to lead.
 
-Of the 13,391 priority gaps, 9,525 also pass in Ladybird. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
+Of the 13,026 priority gaps, 9,184 also pass in Ladybird. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
 
 ## Local runs
 
