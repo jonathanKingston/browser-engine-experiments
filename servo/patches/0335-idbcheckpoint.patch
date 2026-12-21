@@ -1,0 +1,200 @@
+Subject: [PATCH] servo: Schedule one transaction cleanup at the originating task boundary
+
+diff --git a/components/script/dom/indexeddb/idbfactory.rs b/components/script/dom/indexeddb/idbfactory.rs
+index 92493faf3019f24ee40bae22bd9b91a81db674c0..9464d8a2bf69aaa3e3b70885b59ff88bff6c6f95 100644
+--- a/components/script/dom/indexeddb/idbfactory.rs
++++ b/components/script/dom/indexeddb/idbfactory.rs
+@@ -52,9 +52,9 @@ pub struct IDBFactory {
+     connections:
+         DomRefCell<HashMapTracedValues<DBName, HashMapTracedValues<Uuid, Dom<IDBOpenDBRequest>>>>,
+ 
+-    /// <https://www.w3.org/TR/IndexedDB-3/#transaction>
+-    /// Active transactions associated with this factory's global.
+-    indexeddb_transactions: DomRefCell<HashMapTracedValues<DBName, Vec<Dom<IDBTransaction>>>>,
++    /// Transactions created by IDBDatabase.transaction() need one
++    /// cleanup at the end of the task that created them.
++    pending_transaction_cleanup: DomRefCell<Vec<Dom<IDBTransaction>>>,
+ 
+     #[no_trace]
+     callback: DomRefCell<Option<GenericCallback<ConnectionMsg>>>,
+@@ -65,96 +65,49 @@ impl IDBFactory {
+         IDBFactory {
+             reflector_: Reflector::new(),
+             connections: Default::default(),
+-            indexeddb_transactions: Default::default(),
++            pending_transaction_cleanup: Default::default(),
+             callback: Default::default(),
+         }
+     }
+ 
+     pub(crate) fn register_indexeddb_transaction(&self, txn: &IDBTransaction) {
+-        let db_name = DBName(String::from(txn.get_db_name()));
+-        let mut map = self.indexeddb_transactions.borrow_mut();
+-        let bucket = map.entry(db_name).or_default();
+-        if !bucket.iter().any(|entry| &**entry == txn) {
+-            bucket.push(Dom::from_ref(txn));
+-        }
+-        txn.set_registered_in_global();
+-    }
+-
+-    pub(crate) fn unregister_indexeddb_transaction(&self, txn: &IDBTransaction) {
+-        let db_name = DBName(String::from(txn.get_db_name()));
+-        let mut map = self.indexeddb_transactions.borrow_mut();
+-        if let Some(bucket) = map.get_mut(&db_name) {
+-            bucket.retain(|entry| &**entry != txn);
+-            if bucket.is_empty() {
+-                map.remove(&db_name);
+-            }
+-        }
+-        txn.clear_registered_in_global();
++        self.pending_transaction_cleanup
++            .borrow_mut()
++            .push(Dom::from_ref(txn));
+     }
+ 
++    /// <https://w3c.github.io/IndexedDB/#cleanup-indexed-database-transactions>
+     pub(crate) fn cleanup_indexeddb_transactions(&self, cx: &mut JSContext) -> bool {
+-        // We implement the HTML-triggered deactivation effect by tracking script-created
+-        // transactions on the global and deactivating them at the microtask checkpoint.
+-        let snapshot: Vec<DomRoot<IDBTransaction>> = {
+-            let mut map = self.indexeddb_transactions.safe_borrow_mut(cx.no_gc());
+-
+-            // Transactions are normally unregistered when they finish (commit/abort),
+-            // but unregister can occur in a queued task (e.g. finalize_abort), so we can
+-            // briefly observe finished transactions here. Prune them defensively.
+-            let keys: Vec<DBName> = map.iter().map(|(k, _)| k.clone()).collect();
+-            for key in keys {
+-                if let Some(bucket) = map.get_mut(&key) {
+-                    bucket.retain(|txn| !txn.is_finished());
+-                    if bucket.is_empty() {
+-                        map.remove(&key);
+-                    }
++        // Step 1. Only collect transactions created on this event loop
++        // since its last cleanup. Pending request and commit callbacks
++        // retain their own references after the first checkpoint.
++        let mut matching = Vec::new();
++        self.pending_transaction_cleanup
++            .safe_borrow_mut(cx.no_gc())
++            .retain(|txn| {
++                if txn.is_finished() {
++                    return false;
+                 }
+-            }
+-
+-            map.iter()
+-                .flat_map(|(_db, bucket)| bucket.iter())
+-                .map(|txn| DomRoot::from_ref(&**txn))
+-                .collect()
+-        };
+-        // https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint
+-        // https://w3c.github.io/IndexedDB/#cleanup-indexed-database-transactions
+-        // To cleanup Indexed Database transactions, run the following steps.
+-        // They will return true if any transactions were cleaned up, or false otherwise.
+-        // Step 1: If there are no transactions with cleanup event loop matching the current event loop, return false.
+-        // Step 2: For each transaction transaction with cleanup event loop matching the current event loop:
+-        // Step 2.1: Set transaction’s state to inactive.
+-        // Step 2.2: Clear transaction’s cleanup event loop.
+-        // Step 3: Return true.
+-        let any_matching = snapshot
+-            .iter()
+-            .any(|txn| txn.cleanup_event_loop_matches_current());
+-
+-        if !any_matching {
+-            return false;
+-        }
+-
+-        for txn in snapshot {
+-            if txn.cleanup_event_loop_matches_current() {
+-                txn.set_active_flag(false);
+-                txn.clear_cleanup_event_loop();
+-                if txn.is_usable() {
+-                    txn.maybe_commit(cx);
++                if !txn.cleanup_event_loop_matches_current() {
++                    return true;
+                 }
+-            }
++                matching.push(txn.as_rooted());
++                false
++            });
++        if matching.is_empty() {
++            return false;
+         }
+ 
+-        // Prune finished transactions again after maybe_commit() progress.
+-        let mut map = self.indexeddb_transactions.safe_borrow_mut(cx.no_gc());
+-        let keys: Vec<DBName> = map.iter().map(|(k, _)| k.clone()).collect();
+-        for key in keys {
+-            if let Some(bucket) = map.get_mut(&key) {
+-                bucket.retain(|txn| !txn.is_finished());
+-                if bucket.is_empty() {
+-                    map.remove(&key);
+-                }
++        // Step 2. Deactivate each transaction and clear its cleanup
++        // event loop. Release the borrow before attempting to commit.
++        for txn in matching {
++            txn.set_active_flag(false);
++            txn.clear_cleanup_event_loop();
++            if txn.is_usable() {
++                txn.maybe_commit(cx);
+             }
+         }
+-
++        // Step 3. At least one transaction was cleaned up.
+         true
+     }
+ 
+diff --git a/components/script/dom/indexeddb/idbtransaction.rs b/components/script/dom/indexeddb/idbtransaction.rs
+index 3885647fa94e8653f480963fa27a3d5fbca8d81e..52866ed0bce442093c90eb17aba1f2de2bf0d41e 100644
+--- a/components/script/dom/indexeddb/idbtransaction.rs
++++ b/components/script/dom/indexeddb/idbtransaction.rs
+@@ -74,7 +74,6 @@ pub struct IDBTransaction {
+     // “A transaction optionally has a cleanup event loop which is an event loop.”
+     #[no_trace]
+     cleanup_event_loop: Cell<Option<ScriptEventLoopId>>,
+-    registered_in_global: Cell<bool>,
+     // Tracks how many IDBRequest instances are still pending for this
+     // transaction. The value is incremented when a request is added to the
+     // transaction’s request list and decremented once the request has
+@@ -126,7 +125,6 @@ impl IDBTransaction {
+                 }),
+             ),
+             cleanup_event_loop: Cell::new(None),
+-            registered_in_global: Cell::new(false),
+             pending_request_count: Cell::new(0),
+             next_request_id: Cell::new(0),
+             next_unhandled_request_id: Cell::new(0),
+@@ -268,14 +266,6 @@ impl IDBTransaction {
+         }
+     }
+ 
+-    pub(crate) fn set_registered_in_global(&self) {
+-        self.registered_in_global.set(true);
+-    }
+-
+-    pub(crate) fn clear_registered_in_global(&self) {
+-        self.registered_in_global.set(false);
+-    }
+-
+     pub(crate) fn set_versionchange_old_version(&self, version: u64) {
+         self.version_change_old_version.set(Some(version));
+     }
+@@ -655,9 +645,6 @@ impl IDBTransaction {
+                 this.version_change_old_version.set(None);
+                 this.version_change_old_object_store_names.safe_borrow_mut(cx.no_gc()).take();
+                 this.notify_backend_transaction_finished();
+-                if this.registered_in_global.get() {
+-                    this.global().ensure_indexeddb_factory(cx).unregister_indexeddb_transaction(&this);
+-                }
+             }));
+     }
+ 
+@@ -730,9 +717,6 @@ impl IDBTransaction {
+                     ));
+                 }
+                 this.notify_backend_transaction_finished();
+-                if this.registered_in_global.get() {
+-                    this.global().ensure_indexeddb_factory(cx).unregister_indexeddb_transaction(&this);
+-                }
+             }),
+         );
+     }

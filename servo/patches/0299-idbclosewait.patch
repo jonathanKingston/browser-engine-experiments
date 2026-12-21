@@ -1,0 +1,247 @@
+Subject: [PATCH] servo: Wait only for transactions belonging to a closing connection
+
+diff --git a/components/script/dom/indexeddb/idbdatabase.rs b/components/script/dom/indexeddb/idbdatabase.rs
+index a9d6800c5e303ec825f1d0fb8de17c01dc094f0f..b1c58fd39147848cdb681571cba55a78c5d14555 100644
+--- a/components/script/dom/indexeddb/idbdatabase.rs
++++ b/components/script/dom/indexeddb/idbdatabase.rs
+@@ -187,6 +187,11 @@ impl IDBDatabase {
+         old_version: u64,
+         new_version: Option<u64>,
+     ) {
++        // Another connection's versionchange handler may have closed
++        // this one after its notification was queued.
++        if self.close_pending.get() {
++            return;
++        }
+         let global = self.global();
+         let _ = IDBVersionChangeEvent::fire_version_change_event(
+             cx,
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 2e0a6420ed4e6904de6d848b0508677b5c17b4ff..c8189e971fe033b6be125a161a3ace2c4ddbf6ae 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -1179,7 +1179,9 @@ struct VersionUpgrade {
+ #[derive(MallocSizeOf)]
+ struct Connection {
+     /// <https://w3c.github.io/IndexedDB/#connection-close-pending-flag>
+-    close_pending: bool,
++    /// When closing, the number of ordinary transactions still outstanding.
++    /// No new transactions can start on a closing connection.
++    close_pending: Option<usize>,
+ 
+     /// The callback used to send a result to script.
+     sender: GenericCallback<ConnectionMsg>,
+@@ -1381,10 +1383,9 @@ impl IndexedDBManager {
+         let Some(connections) = self.connections.get(&key) else {
+             return;
+         };
++        // A closing connection still needs commit notifications until
++        // the last of its transactions has finished.
+         for connection in connections.values() {
+-            if connection.close_pending {
+-                continue;
+-            }
+             let _ = connection.sender.send(ConnectionMsg::TxnMaybeCommit {
+                 db_name: db_name.clone(),
+                 txn,
+@@ -2187,7 +2188,7 @@ impl IndexedDBManager {
+         // Step 8: Let connection be a new connection to db.
+         // Step 9: Set connection’s version to version.
+         let connection = Connection {
+-            close_pending: false,
++            close_pending: None,
+             sender: sender.clone(),
+         };
+         let entry = self.connections.entry(key.clone()).or_default();
+@@ -2197,10 +2198,12 @@ impl IndexedDBManager {
+         if db_version < version {
+             // Step 10.1: Let openConnections be the set of all connections,
+             // except connection, associated with db.
+-            let open_connections = entry
+-                .iter_mut()
+-                .filter(|(other_id, conn)| !conn.close_pending && *other_id != id);
++            let open_connections = entry.iter_mut().filter(|(other_id, _)| *other_id != id);
+             for (id_to_close, conn) in open_connections {
++                pending_close.insert(*id_to_close);
++                if conn.close_pending.is_some() {
++                    continue;
++                }
+                 // Step 10.2: For each entry of openConnections
+                 // queue a database task to fire a version change event
+                 // named versionchange at entry with db’s version and version.
+@@ -2216,11 +2219,21 @@ impl IndexedDBManager {
+                 {
+                     error!("Failed to send ConnectionMsg::Connection to script.");
+                 };
+-                pending_close.insert(*id_to_close);
+                 pending_versionchange.insert(*id_to_close);
+             }
++            // Step 10.3: Wait for all of the events to be fired.
++            if !pending_versionchange.is_empty() {
++                return;
++            }
++            // Steps 10.4–5. All remaining connections already requested
++            // close, so no versionchange handler will resume this request.
+             if !pending_close.is_empty() {
+-                // Step 10.3: Wait for all of the events to be fired.
++                let _ = sender.send(ConnectionMsg::Blocked {
++                    name: db_name.clone(),
++                    id: *id,
++                    version,
++                    old_version: db_version,
++                });
+                 return;
+             }
+ 
+@@ -2327,7 +2340,7 @@ impl IndexedDBManager {
+                 let mut pending_versionchange = HashSet::new();
+                 if let Some(connections) = self.connections.get_mut(&key) {
+                     connections.retain(|id, connection| {
+-                        if connection.close_pending {
++                        if connection.close_pending.is_some() {
+                             return true;
+                         }
+                         let sent = connection.sender.send(ConnectionMsg::VersionChange {
+@@ -2428,23 +2441,32 @@ impl IndexedDBManager {
+ 
+     /// <https://w3c.github.io/IndexedDB/#closing-connection>
+     fn close_database(&mut self, origin: ImmutableOrigin, id: Uuid, name: String) {
+-        // Step 1: Set connection’s close pending flag to true.
+-        // TODO: seems like a script only flag.
+-
+-        // Step 2: If the forced flag is true,
+-        // then for each transaction created using connection
+-        // run abort a transaction with transaction and newly created "AbortError" DOMException.
+-        // Step 3: Wait for all transactions created using connection to complete.
+-        // Once they are complete, connection is closed.
+-        // TODO: transaction lifecycle.
+-
+-        // Step 4: If the forced flag is true, then fire an event named close at connection.
+-        // TODO: implement, probably only on the script side of things.
+-
+-        // Note: below we are continuing
+-        // <https://w3c.github.io/IndexedDB/#open-a-database-connection>
+-        // in the case that an open request is waiting for connections to close.
+         let key = IndexedDBDescription { origin, name };
++        // Steps 1–3. Script rejects new transactions as soon as close()
++        // is called. Count those already registered once, at close time.
++        // The connection queue tracks the exclusive upgrade separately.
++        if let Some(connection) = self
++            .connections
++            .get_mut(&key)
++            .and_then(|connections| connections.get_mut(&id))
++        {
++            let remaining = self.databases.get(&key).map_or(0, |db| {
++                db.txn_info
++                    .values()
++                    .filter(|info| info.connection_id == Some(id))
++                    .count()
++            });
++            if remaining != 0 {
++                connection.close_pending = Some(remaining);
++                return;
++            }
++        }
++        // Forced shutdown can remove the connection before the close
++        // message. It may still be holding up a queued open request.
++        self.finish_closing_connection(key, id);
++    }
++
++    fn finish_closing_connection(&mut self, key: IndexedDBDescription, id: Uuid) {
+         let (can_upgrade, version) = {
+             self.remove_connection(&key, &id);
+ 
+@@ -2470,7 +2492,9 @@ impl IndexedDBManager {
+                 proxy_map: _,
+             } = open_request
+             {
+-                pending_close.remove(&id);
++                if !pending_close.remove(&id) {
++                    return;
++                }
+                 (
+                     // Note: need to exclude requests that have already started upgrading.
+                     pending_close.is_empty() &&
+@@ -2682,9 +2706,26 @@ impl IndexedDBManager {
+                 db_name,
+                 txn,
+             } => {
+-                if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
++                let key = IndexedDBDescription {
++                    origin,
++                    name: db_name,
++                };
++                if let Some(db) = self.databases.get_mut(&key) {
++                    let owner = db.txn_info.get(&txn).and_then(|info| info.connection_id);
+                     db.finish_transaction(txn);
+-                    self.resume_transactions(origin, db_name);
++                    if let Some(id) = owner &&
++                        let Some(connection) = self
++                            .connections
++                            .get_mut(&key)
++                            .and_then(|connections| connections.get_mut(&id)) &&
++                        let Some(remaining) = &mut connection.close_pending
++                    {
++                        *remaining -= 1;
++                        if *remaining == 0 {
++                            self.finish_closing_connection(key.clone(), id);
++                        }
++                    }
++                    self.resume_transactions(key.origin, key.name);
+                 }
+             },
+             SyncOperation::CreateTransaction {
+@@ -2850,6 +2891,53 @@ mod tests {
+         (directory, IndexedDBEnvironment::new(engine, sender))
+     }
+ 
++    #[test]
++    fn test_close_waits_only_for_transactions_on_that_connection() {
++        use profile_traits::generic_callback::GenericCallback;
++        use storage_traits::indexeddb::SyncOperation;
++
++        let (_directory, mut env) = test_environment();
++        let (sender, port) = generic_channel::channel().unwrap();
++        let mut manager = super::IndexedDBManager::new(port, sender);
++        let key = IndexedDBDescription {
++            origin: test_origin(),
++            name: "test_db".into(),
++        };
++        let owner = uuid::Uuid::from_u128(1);
++        let other = uuid::Uuid::from_u128(2);
++        for (txn, id) in [(1, owner), (2, other), (3, owner)] {
++            env.register_transaction(
++                txn,
++                IndexedDBTxnMode::Readonly,
++                vec!["store".into()],
++                Some(id),
++                None,
++            );
++        }
++        manager.databases.insert(key.clone(), env);
++        for id in [owner, other] {
++            manager.connections.entry(key.clone()).or_default().insert(
++                id,
++                super::Connection {
++                    close_pending: None,
++                    sender: GenericCallback::new(|_| {}).unwrap(),
++                },
++            );
++        }
++        manager.close_database(key.origin.clone(), owner, key.name.clone());
++        assert_eq!(manager.connections[&key][&owner].close_pending, Some(2));
++        let finish = |txn| SyncOperation::TransactionFinished {
++            origin: key.origin.clone(),
++            db_name: key.name.clone(),
++            txn,
++        };
++        manager.handle_sync_operation(finish(3));
++        assert_eq!(manager.connections[&key][&owner].close_pending, Some(1));
++        manager.handle_sync_operation(finish(1));
++        assert!(!manager.connections[&key].contains_key(&owner));
++        assert_eq!(manager.connections[&key][&other].close_pending, None);
++    }
++
+     #[test]
+     fn test_detach_waits_for_running_worker_batches() {
+         let (_directory, mut env) = test_environment();

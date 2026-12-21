@@ -1,0 +1,149 @@
+Subject: [PATCH] servo: Invalidate decoded inline SVG text after font loading
+
+diff --git a/components/script/dom/css/fontfaceset.rs b/components/script/dom/css/fontfaceset.rs
+index 174b933fa3fc581c5ffb29c6a44b4b18cc1ff0e3..1cd92df2195a2fa5f09e6eff4265204ce9322f2b 100644
+--- a/components/script/dom/css/fontfaceset.rs
++++ b/components/script/dom/css/fontfaceset.rs
+@@ -135,7 +135,9 @@ impl FontFaceSet {
+                         .font_context()
+                         .add_template_to_font_context(family_name, template);
+                     if let Some(window) = global.downcast::<Window>() {
+-                        window.Document().dirty_all_nodes(cx.no_gc());
++                        window
++                            .Document()
++                            .dirty_all_nodes_after_font_change(cx.no_gc());
+                     }
+                 }
+                 self.maybe_switch_worker_set_to_loaded(cx);
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index eebc1fc403c066ce49ae240f6b88b5fbf96ed83b..acfcd6de6a50f406e32df14921bdbc667b9200ca 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -1813,6 +1813,18 @@ impl Document {
+     }
+ 
+     pub(crate) fn dirty_all_nodes(&self, no_gc: &NoGC) {
++        self.dirty_all_nodes_with(no_gc, |_| {});
++    }
++
++    pub(crate) fn dirty_all_nodes_after_font_change(&self, no_gc: &NoGC) {
++        self.dirty_all_nodes_with(no_gc, |node| {
++            if let Some(svg) = node.downcast::<SVGSVGElement>() {
++                svg.evict_font_dependent_image();
++            }
++        });
++    }
++
++    fn dirty_all_nodes_with(&self, no_gc: &NoGC, update: impl Fn(&Node)) {
+         let root = match self.GetDocumentElement() {
+             Some(root) => root,
+             None => return,
+@@ -1821,7 +1833,8 @@ impl Document {
+             .upcast::<Node>()
+             .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+         {
+-            node.dirty(no_gc, NodeDamage::Other)
++            update(&node);
++            node.dirty(no_gc, NodeDamage::Other);
+         }
+     }
+ 
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 4a1d304ed279c3786b325ffc315c6c6acd56a216..2b274bdb50bc2cec2a7ed184ce75574d1746cb25 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -46,6 +46,8 @@ pub(crate) struct SVGSVGElement {
+     #[no_trace]
+     uuid: Uuid,
+     view_box_size: Cell<Option<(f32, f32)>>,
++    /// Text is shaped by the image decoder, outside normal text layout.
++    serialized_subtree_has_text: Cell<bool>,
+     // The XML source of subtree rooted at this SVG element, serialized into
+     // a base64 encoded `data:` url. This is cached to avoid recomputation
+     // on each layout and must be invalidated when the subtree changes.
+@@ -63,6 +65,7 @@ impl SVGSVGElement {
+             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
+             uuid: Uuid::new_v4(),
+             view_box_size: Default::default(),
++            serialized_subtree_has_text: Default::default(),
+             cached_serialized_data_url: Default::default(),
+         }
+     }
+@@ -119,11 +122,17 @@ impl SVGSVGElement {
+     }
+ 
+     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
++        self.serialized_subtree_has_text.set(false);
+         for node in root_node.traverse_preorder(ShadowIncluding::No) {
+-            if let Some(element) = node.downcast::<Element>() &&
+-                element.local_name() == &local_name!("use")
+-            {
+-                self.process_single_use_element(cx, element, root_node)
++            let Some(element) = node.downcast::<Element>() else {
++                continue;
++            };
++            match *element.local_name() {
++                local_name!("use") => self.process_single_use_element(cx, element, root_node),
++                local_name!("text") if element.namespace() == &ns!(svg) => {
++                    self.serialized_subtree_has_text.set(true);
++                },
++                _ => {},
+             }
+         }
+     }
+@@ -171,7 +180,17 @@ impl SVGSVGElement {
+         let _ = root_node.AppendChild(cx, &cloned_node);
+     }
+ 
+-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
++    /// A changed font can invalidate the decoded tree and all raster sizes,
++    /// but the serialized XML remains valid.
++    pub(crate) fn evict_font_dependent_image(&self) {
++        if self.serialized_subtree_has_text.get() &&
++            matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(_)))
++        {
++            self.evict_decoded_image();
++        }
++    }
++
++    fn evict_decoded_image(&self) {
+         let owner_window = self.owner_window();
+         owner_window
+             .image_cache()
+@@ -184,7 +203,10 @@ impl SVGSVGElement {
+                 &None,
+             );
+         }
++    }
+ 
++    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
++        self.evict_decoded_image();
+         *self.cached_serialized_data_url.borrow_mut() = None;
+         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+     }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index ae7075c84ed403ca01437975a6dc3eb9f331eebc..600871bb9e68192237d5e72d43fd9530f31cbd63 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3989,7 +3989,7 @@ impl Window {
+         {
+             // TODO: This should only dirty nodes that are rendered using any of the removed
+             // web fonts!
+-            document.dirty_all_nodes(cx.no_gc());
++            document.dirty_all_nodes_after_font_change(cx.no_gc());
+         }
+ 
+         // Adding each `FontFace` switches the set to loading if needed.
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index bf27718fe6a1181614c096a88ba50af9d0b8ee28..00d7cb1fa86c4748d9eded275f3a0d6ae995407b 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3504,7 +3504,7 @@ impl ScriptThread {
+         };
+ 
+         // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
+-        document.dirty_all_nodes(no_gc);
++        document.dirty_all_nodes_after_font_change(no_gc);
+ 
+         document
+             .window()

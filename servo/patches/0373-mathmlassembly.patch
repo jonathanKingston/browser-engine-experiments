@@ -1,0 +1,371 @@
+Subject: [PATCH] servo: Assemble large math operators from OpenType glyph parts
+
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index f3afd66413fd6e58eacc4d163c5f2fee2230bcd1..fc90b17ac2be32740337b909bc20903322ad0d0d 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -54,6 +54,7 @@ use webrender_api::{
+ 
+ use crate::font_context::SkrifaFontCache;
+ use crate::font_feature_values::ResolvedFontVariantAlternates;
++use crate::math::MathShape;
+ use crate::platform::font::{FontTable, PlatformFont};
+ use crate::platform::font_list::fallback_font_families;
+ use crate::{
+@@ -185,16 +186,22 @@ pub struct FontMetrics {
+     pub space_advance: Au,
+ }
+ 
+-/// A precomposed variant in the font's OpenType MATH table.
++/// A variant or assembly in the font's OpenType MATH table.
+ /// Its ink bounds are relative to the glyph's own alphabetic baseline.
+-#[derive(Clone, Copy, Debug, MallocSizeOf)]
++#[derive(Debug)]
+ pub struct MathGlyph {
+-    pub id: u32,
++    pub(crate) shape: MathShape,
+     pub advance: Au,
+     pub ascent: Au,
+     pub descent: Au,
+ }
+ 
++impl MathGlyph {
++    pub fn is_single_glyph(&self, id: GlyphId) -> bool {
++        matches!(self.shape, MathShape::Single(glyph) if glyph == id)
++    }
++}
++
+ /// Layout constants for MathML subscripts and superscripts, in app units.
+ /// <https://w3c.github.io/mathml-core/#layout-constants-mathconstants>
+ #[derive(Clone, Copy, Debug, Default)]
+@@ -890,8 +897,8 @@ impl Font {
+         )
+     }
+ 
+-    /// Select the first precomposed variant that reaches the target, or the
+-    /// largest available one. The variant records are ordered by advance.
++    /// Prefer the original glyph or a precomposed variant. Assemble
++    /// larger shapes from parts if none of those reach the target.
+     /// <https://w3c.github.io/mathml-core/#stretching-a-glyph>
+     pub fn math_glyph_variant(
+         &self,
+@@ -906,9 +913,32 @@ impl Font {
+         let records = construction.math_glyph_variant_records();
+         let scale =
+             self.horizontal_metrics().em_size.to_f64_px() / f64::from(font.units_per_em().max(1));
++        if glyph == 0 || glyph >= font.num_glyphs() {
++            return None;
++        }
++        let original = self.math_glyph_metrics(glyph);
++        let size = match axis {
++            StretchAxis::Horizontal => original.advance,
++            StretchAxis::Vertical => original.ascent + original.descent,
++        };
++        if size >= target {
++            return Some(original);
++        }
+         let index = records.partition_point(|record| {
+             Au::from_f64_px(f64::from(record.advance_measurement().to_u16()) * scale) < target
+         });
++        if index == records.len() &&
++            let Some(Ok(assembly)) = construction.glyph_assembly() &&
++            let Some(shape) = self.assemble_math_glyph(
++                assembly,
++                axis,
++                variants.min_connector_overlap().to_u16(),
++                target,
++                scale,
++            )
++        {
++            return Some(shape);
++        }
+         let variant = records
+             .get(index)
+             .or_else(|| records.last())?
+@@ -917,17 +947,22 @@ impl Font {
+         if variant.to_u16() == 0 || variant.to_u32() >= font.num_glyphs() {
+             return None;
+         }
+-        let id = variant.to_u32();
++        Some(self.math_glyph_metrics(variant.to_u32()))
++    }
++
++    pub(crate) fn math_glyph_metrics(&self, id: GlyphId) -> MathGlyph {
+         let bounds = self.typographic_bounds(id);
+         // DirectWrite returns design units for the ink bounds.
+         #[cfg(target_os = "windows")]
+-        let bounds = bounds * (scale as f32);
+-        Some(MathGlyph {
+-            id,
++        let bounds = bounds *
++            (self.horizontal_metrics().em_size.to_f32_px() /
++                f32::from(self.skrifa_font().units_per_em().max(1)));
++        MathGlyph {
++            shape: MathShape::Single(id),
+             advance: Au::from_f64_px(self.glyph_h_advance(id)),
+             ascent: Au::from_f32_px(bounds.max_y()),
+             descent: Au::from_f32_px(-bounds.min_y()),
+-        })
++        }
+     }
+ 
+     /// Only look up these constants when positioning scripts. A missing
+diff --git a/components/fonts/glyph.rs b/components/fonts/glyph.rs
+index 455f8449f9ebdeddc3a84721b0210b7e116adafe..3e88fc9bc775317a9d2419e7ff84f5de7e79e70f 100644
+--- a/components/fonts/glyph.rs
++++ b/components/fonts/glyph.rs
+@@ -15,6 +15,7 @@ use log::{debug, error};
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_base::text::Utf32CodeUnits;
+ 
++use crate::math::MathShape;
+ use crate::{GlyphShapingResult, MathGlyph, ShapedGlyph, ShapingOptions};
+ 
+ /// GlyphEntry is a port of Gecko's CompressedGlyph scheme for storing glyph data compactly.
+@@ -594,25 +595,54 @@ pub struct ShapedTextSlice {
+ }
+ 
+ impl ShapedTextSlice {
+-    /// Replace a single operator with a precomposed MATH variant. Keep
+-    /// the source character in the normal glyph and selection machinery.
++    /// A MATH variant or assembly represents one character, even when it
++    /// paints many parts. All glyph offsets are relative to its baseline.
+     pub fn math_variant(
+         character: char,
+-        glyph: MathGlyph,
++        glyph: &MathGlyph,
+         baseline_offset: Au,
+         is_rtl: bool,
+     ) -> Option<Arc<Self>> {
+         let mut text = ShapedText::new(1, is_rtl);
+-        text.add_glyph(
+-            character,
+-            &ShapedGlyph {
+-                glyph_id: glyph.id,
+-                string_byte_offset: 0,
+-                advance: glyph.advance,
+-                offset: (baseline_offset != Au::zero())
+-                    .then_some(Point2D::new(Au::zero(), baseline_offset)),
++        match &glyph.shape {
++            MathShape::Single(id) => {
++                text.add_glyph(
++                    character,
++                    &ShapedGlyph {
++                        glyph_id: *id,
++                        string_byte_offset: 0,
++                        advance: glyph.advance,
++                        offset: (baseline_offset != Au::zero())
++                            .then_some(Point2D::new(Au::zero(), baseline_offset)),
++                    },
++                );
+             },
+-        );
++            MathShape::Assembly(parts) => {
++                // In logical order the last glyph consumes the source character.
++                // Give it the full advance to keep carets outside the assembly.
++                for (index, part) in parts.iter().enumerate() {
++                    let last = if is_rtl {
++                        index == 0
++                    } else {
++                        index + 1 == parts.len()
++                    };
++                    let shaped = ShapedGlyph {
++                        glyph_id: part.id,
++                        string_byte_offset: 0,
++                        advance: if last { glyph.advance } else { Au::zero() },
++                        offset: Some(Point2D::new(
++                            part.offset.x - text.total_advance,
++                            part.offset.y + baseline_offset,
++                        )),
++                    };
++                    if last {
++                        text.add_glyph(character, &shaped);
++                    } else {
++                        text.add_detailed_glyph(&shaped, None, Utf32CodeUnits(0));
++                    }
++                }
++            },
++        }
+         ShapedTextSlicer::new(Arc::new(text)).slice_until_character_offset(
+             Utf32CodeUnits(1),
+             TrailingWhiteSpace::default(),
+diff --git a/components/fonts/lib.rs b/components/fonts/lib.rs
+index c70b68777b528776468a4f99884a203d87596abc..08093258d0035e2bd7d10f0ef01d8157c9645320 100644
+--- a/components/fonts/lib.rs
++++ b/components/fonts/lib.rs
+@@ -9,6 +9,7 @@ mod font_context;
+ pub mod font_feature_values;
+ mod font_store;
+ mod glyph;
++mod math;
+ #[expect(unsafe_code)]
+ pub mod platform; // Public because integration tests need this
+ mod shapers;
+diff --git a/components/fonts/math.rs b/components/fonts/math.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bebef440d13e250fbccef4b7ff66879a813751e
+--- /dev/null
++++ b/components/fonts/math.rs
+@@ -0,0 +1,140 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Bounded assembly of OpenType MATH glyph parts.
++//! <https://w3c.github.io/mathml-core/#the-glyphassembly-table>
++//! <https://learn.microsoft.com/en-us/typography/opentype/spec/math#glyphassembly-table>
++
++use app_units::Au;
++use euclid::default::Point2D;
++use euclid::num::Zero;
++use read_fonts::tables::math::{GlyphAssembly, PartFlags, StretchAxis};
++
++use crate::{Font, MathGlyph};
++
++/// Keep the amount of work and glyph storage independent of CSS sizes and
++/// arbitrary repeat counts supplied by an untrusted font. Beyond this limit
++/// use the largest precomposed variant.
++const MAX_ASSEMBLY_GLYPHS: usize = 1024;
++
++#[derive(Debug)]
++pub(crate) enum MathShape {
++    Single(u32),
++    Assembly(Vec<AssemblyPart>),
++}
++
++#[derive(Debug)]
++pub(crate) struct AssemblyPart {
++    pub(crate) id: u32,
++    pub(crate) offset: Point2D<Au>,
++}
++
++impl Font {
++    pub(crate) fn assemble_math_glyph(
++        &self,
++        assembly: GlyphAssembly<'_>,
++        axis: StretchAxis,
++        minimum_overlap: u16,
++        target: Au,
++        scale: f64,
++    ) -> Option<MathGlyph> {
++        let records = assembly.part_records();
++        if records.is_empty() || records.len() > MAX_ASSEMBLY_GLYPHS || scale <= 0. {
++            return None;
++        }
++
++        // Calculate in design units. Round cumulative positions, not each
++        // small advance, so errors don't accumulate along the construction.
++        let minimum = f64::from(minimum_overlap);
++        let mut maximum = f64::INFINITY;
++        let mut fixed_advance = 0.;
++        let mut extender_advance = 0.;
++        let mut extenders = 0;
++        let glyph_count = self.skrifa_font().num_glyphs();
++        for (index, part) in records.iter().enumerate() {
++            let id = part.glyph_id().to_u32();
++            let advance = f64::from(part.full_advance().to_u16());
++            let start = f64::from(part.start_connector_length().to_u16());
++            let end = f64::from(part.end_connector_length().to_u16());
++            let extender = part.part_flags().contains(PartFlags::EXTENDER_FLAG);
++            if id == 0 || id >= glyph_count || start > advance || end > advance {
++                return None;
++            }
++            // The two outside ends need no connector. An extender can
++            // meet another copy of itself, so both its connectors count.
++            if index > 0 || extender {
++                maximum = maximum.min(start);
++            }
++            if index + 1 < records.len() || extender {
++                maximum = maximum.min(end);
++            }
++            if extender {
++                extenders += 1;
++                extender_advance += advance;
++            } else {
++                fixed_advance += advance;
++            }
++        }
++        let growth = extender_advance - extenders as f64 * minimum;
++        if growth <= 0. || maximum < minimum {
++            return None;
++        }
++
++        let fixed = records.len() - extenders;
++        let target = target.to_f64_px() / scale;
++        let needed = target - fixed_advance + minimum * (fixed as f64 - 1.);
++        let repeat = (needed / growth).max(0.).ceil() as usize;
++        let count = fixed.checked_add(repeat.checked_mul(extenders)?)?;
++        if count == 0 || count > MAX_ASSEMBLY_GLYPHS {
++            return None;
++        }
++
++        let total = fixed_advance + repeat as f64 * extender_advance;
++        let joins = (count - 1) as f64;
++        let overlap = if joins > 0. {
++            ((total - target) / joins).clamp(minimum, maximum)
++        } else {
++            0.
++        };
++        let size = Au::from_f64_px((total - joins * overlap) * scale);
++        let horizontal = axis == StretchAxis::Horizontal;
++        let mut advance = if horizontal { size } else { Au::zero() };
++        let mut ascent = if horizontal { Au::zero() } else { size };
++        let mut descent = Au::zero();
++        let mut parts = Vec::with_capacity(count);
++        let mut position = 0.;
++        for part in records {
++            let id = part.glyph_id().to_u32();
++            let glyph = self.math_glyph_metrics(id);
++            if horizontal {
++                ascent = ascent.max(glyph.ascent);
++                descent = descent.max(glyph.descent);
++            } else {
++                advance = advance.max(glyph.advance);
++            }
++            let copies = if part.part_flags().contains(PartFlags::EXTENDER_FLAG) {
++                repeat
++            } else {
++                1
++            };
++            for _ in 0..copies {
++                let distance = Au::from_f64_px(position * scale);
++                let offset = if horizontal {
++                    Point2D::new(distance, Au::zero())
++                } else {
++                    // Vertical parts are placed bottom to top.
++                    Point2D::new(Au::zero(), -distance - glyph.descent)
++                };
++                parts.push(AssemblyPart { id, offset });
++                position += f64::from(part.full_advance().to_u16()) - overlap;
++            }
++        }
++        Some(MathGlyph {
++            advance,
++            ascent,
++            descent,
++            shape: MathShape::Assembly(parts),
++        })
++    }
++}
+diff --git a/components/layout/flow/inline/math/glyph.rs b/components/layout/flow/inline/math/glyph.rs
+index 2c0fc218e6acbed15c7d6e9f95e53e2c6c28c341..7a525a331b8387f6ee2298bc119561f05574025e 100644
+--- a/components/layout/flow/inline/math/glyph.rs
++++ b/components/layout/flow/inline/math/glyph.rs
+@@ -76,7 +76,7 @@ impl<'a> OperatorGlyph<'a> {
+         };
+         let original = slice.glyphs().next()?.id();
+         let glyph = font.math_glyph_variant(original, axis, target)?;
+-        if glyph.id == original || glyph.ascent + glyph.descent <= Au::zero() {
++        if glyph.is_single_glyph(original) || glyph.ascent + glyph.descent <= Au::zero() {
+             return None;
+         }
+ 
+@@ -127,7 +127,7 @@ impl<'a> OperatorGlyph<'a> {
+             orientation,
+             shaped_text_slice: ShapedTextSlice::math_variant(
+                 self.character,
+-                self.glyph,
++                &self.glyph,
+                 offset,
+                 self.rtl,
+             ),

@@ -324,6 +324,307 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 263. **Transform roots** are released in reverse order if component construction fails.
 264. **Grid padding** chooses once between normal and orthogonal percentage resolution for all four sides.
 265. **Grid axes** borrow the original size constraints in the item’s writing mode. Only measurement inputs and the padding and border sums need to be transposed.
+266. **Resolve link relations for MathML anchors.** MathML links use the same opener and referrer checks as HTML links at activation time.
+267. **Enable MathML Core in experimental servoshell.** The experimental feature switch activates Servo’s existing MathML preference.
+268. **Include MathML hyperlinks in sequential focus.** Focusable MathML links participate in keyboard navigation and default tab order.
+269. **Parse MathML displaystyle and scriptlevel hints.** Explicit signs on script levels change the inherited depth, and updates invalidate the corresponding hints.
+270. **Load the MathML user agent stylesheet with MathML Core.** The extra stylesheet supplies element defaults only when MathML is enabled.
+271. **Use math-auto for MathML identifiers.** Identifiers use mathematical italics by default and respect the normal variant.
+272. **Parse length hints on MathML boxes.** MathML width hints accept lengths and leave percentages and intrinsic keywords to CSS.
+273. **Preserve the requested ascent of mspace.** The height attribute provides a sizing hint and keeps the original ascent when CSS overrides the height.
+274. **Resolve the mspace baseline during layout.** Font and viewport relative ascents use the layout context for the space.
+275. **Clamp computed math depth to its signed range.** Large positive and negative values saturate at the representable limits.
+276. **Read the font’s MATH script scale factors.** The font provides the two script scales when the OpenType table defines them.
+277. **Scale script fonts across math depth changes.** Depth transitions account for the separate first and second script sizes and the fallback scale.
+278. **Apply compact math styling to tables.** Math tables use compact style with centered cells and MathML cell padding.
+279. **Resolve MathML cell spans through table layout.** The table grid uses the same span limits for HTML and MathML cells.
+280. **Center the contents of block math.** A formula that is wider than its block keeps its inline start reachable.
+281. **Ignore inter-element space in native math layout.** The layout builder filters whitespace in formula rows while retaining ordinary CSS layout for display overrides.
+282. **Handle key generator exhaustion asynchronously.** The request reports a constraint error when the next key is out of range.
+283. **Compare string keys by UTF-16 code unit.** Script comparisons agree with the ordering of the stored keys.
+284. **Use the database’s sorted store names in version changes.** Upgrade transactions reuse the database list of object stores.
+285. **Reject an open closed during its upgrade.** Committed changes survive the close, and the open request receives an error.
+286. **Expose the upgraded version after commit.** Connections outside the upgrade transaction observe the last committed version.
+287. **Read OpenType subscript and superscript metrics.** Script layout converts the relevant font constants to app units on demand.
+288. **Share atomic inline placement with math layout.** Formula children reuse the existing baseline and positioned descendant bookkeeping.
+289. **Lay out horizontal formula rows on a common baseline.** Atomic children contribute their intrinsic widths and vertical extents to a single row.
+290. **Position MathML subscripts and superscripts.** The row places a base and its script pairs using shared shift and clearance rules.
+291. **Lay out an implicit row in each MathML cell.** A cell keeps table sizing while its formula children share a baseline.
+292. **Track pending requests until dispatch or abort.** Removing the current request before dispatch lets a cursor reuse it during a success handler.
+293. **Preserve the exception that aborted a transaction.** An explicit abort leaves the cause null, and an uncanceled request error retains its exception.
+294. **Release transactions when a database global is discarded.** The backend can resume queued work when script can no longer report completion.
+295. **Roll back one failed operation within a live transaction.** A canceled constraint error leaves earlier changes available.
+296. **Keep one write transaction across asynchronous batches.** SQLite rolls back uncommitted records and index changes together.
+297. **Recheck generated keys at write time.** Earlier failed requests and other writers can change the next key after the value was cloned.
+298. **Queue deletion behind active connections.** Delete requests wait until the outstanding connections allow deletion.
+299. **Wait only for transactions belonging to a closing connection.** The version change path accounts for connections closed during another handler.
+300. **Capitalize the Dutch IJ digraph as a unit.** ICU’s Dutch mapping preserves source offsets for both letters.
+301. **Use language and surrounding text when mapping case.** Language-sensitive upper and lower case handling includes final sigma and combining marks.
+302. **Resolve flex justification in main-axis order.** The physical sides of a reversed main axis stay distinct from flex start and end.
+303. **Respect safe alignment on an overflowing flex cross axis.** Auto margins retain precedence over the overflow fallback.
+304. **Resolve flex self alignment using the item writing mode.** The existing grid conversion supplies the physical side for self-start and self-end.
+305. **Apply hanging and each-line indentation during measurement and layout.** The two text-indent keywords use the same line and continuation conditions in both paths.
+306. **Visit math children through their line fragments.** Paint and hit testing follow the existing line traversal for atomic children.
+307. **Keep positioned descendants out of the formula argument list.** Out-of-flow children retain their positioning context without occupying a script or base slot.
+308. **Read font metrics for math accents and limits.** Font design units are converted at the current size when a stack needs the constants.
+309. **Place over and under limits around a math base.** The row uses the base and the existing upper and lower arguments to size the stack.
+310. **Read OpenType radical and degree metrics.** Radicals use the font’s spacing and degree raise values when available.
+311. **Position the index of a radical.** The index and base share one placement calculation that limits negative kern.
+312. **Keep normal inline layout for MathML text and CSS children.** Rows composed entirely of ordinary inline boxes use the text layout path.
+313. **Align a failed space distribution at flex start.** Space-between and stretch preserve the reversed main axis, while explicit safe alignment keeps its own fallback.
+314. **Skip first-letter generation in math formatting contexts.** The pseudo-element requires a first formatted line.
+315. **Keep floated math children in their formula row.** Math arguments stay in flow even when a float has changed their computed display.
+316. **Apply the inline padding of a fraction.** The default stylesheet reserves a pixel on each inline edge.
+317. **Clean up database handles on worker termination.** The worker termination path releases handles even when the owner requested the shutdown.
+318. **Share the upgrade writer with index population.** Index extraction can span asynchronous batches without leaving an occupied worker.
+319. **Commit the database version with schema and record changes.** An upgrade publishes its schema, data and version together.
+320. **Drain an abandoned upgrade before starting another.** The next open waits until the outstanding worker releases its SQLite connection.
+321. **Use SQLite rollback for aborted upgrades.** The transaction restores previous records and index identifiers without duplicating the database.
+322. **Retire discarded version change waiters.** A discarded connection no longer leaves the open queue blocked.
+323. **Reject operations submitted after a transaction aborts.** Late script messages cannot reopen a failed transaction.
+324. **Send the commit once script has finished queuing work.** The backend completes outstanding batches and observes the ordering of earlier transactions.
+325. **Resolve math lengths against their originating style.** Percentage bases remain available to the operator layout algorithm.
+326. **Invalidate cached math space ascent after attribute changes.** A changed ascent takes effect even under an overriding CSS height.
+327. **Rebuild table slots after a MathML cell span changes.** Slot changes invalidate neighboring cell placement through the table grid.
+328. **Include math line padding in scrollable overflow.** Overflow follows the line to the container’s inline-end padding.
+329. **Apply mpadded dimensions and offsets to its inner row.** Only padded boxes store the additional inner dimensions.
+330. **Wake the worker event loop during termination.** An idle worker can observe shutdown and release its database connections.
+331. **Abort the upgrade on a schema error.** Changes without a cancelable request roll back with the rest of the upgrade.
+332. **Restore index handles on a schema rollback.** The original handles and names remain available after an aborted deletion.
+333. **Share the first matching key lookup between get and getKey.** The SQL query reads only the requested column from the lowest matching record.
+334. **Reuse a database reader across cursor batches.** The database releases the cached connection once idle.
+335. **Schedule one transaction cleanup at the originating task boundary.** Creating a transaction no longer schedules redundant cleanup work.
+336. **Use the connection ID to find a pending open.** The open request and connection share an identifier, and failed requests no longer need connection callbacks.
+337. **Measure intrinsic columns again when percentage height transfers through a ratio.** Row size can determine a nested grid’s inline contribution even during a width-only measurement.
+338. **Clip named area ends to the shared subgrid lines.** An overlapping area ends at the last shared line, while an area wholly outside the subgrid supplies no implicit name there.
+339. **Resolve MathML operator form and spacing.** The operator dictionary and explicit lengths supply spacing for the inferred or specified form.
+340. **Find the core operator through embellished expressions.** Changes to nested operators update the surrounding row’s spacing and space-like classification.
+341. **Move limits to script positions in compact math.** Eligible operators use the same subscript and superscript placement as explicit scripts.
+342. **Choose limit metrics for the base operator.** The stretch direction of the base affects how the upper and lower gaps are measured.
+343. **Include element IDs from all namespaces in Window named access.** One element matching by both name and ID yields a single object.
+344. **Retain resource timing when the media backend rejects a response.** A successful fetch still supplies timing information when playback cannot start.
+345. **Escape angle brackets when serializing XML attributes.** SVG images containing markup in attribute values round trip through the XML serializer.
+346. **Invalidate decoded inline SVG text after font loading.** Text-bearing images reuse their serialized source and shape their contents with the newly available font.
+347. **Dispatch the outer SVG document load event.** The document sends a non-bubbling load event to its SVG root.
+348. **Follow the reversed path for text on its right side.** The per-run path changes direction before resolving the offset, leaving the shared path intact.
+349. **Keep non-rendering SVG descendants out of CSS box construction.** The outer viewport paints the image while descendant computed display values remain observable.
+350. **Exclude non-rendered SVG subtrees from focus.** The SVG focus path checks rendering eligibility before honoring links and tab order.
+351. **Invalidate the enclosing SVG image when its subtree changes.** Attribute and child updates use the existing serialization invalidation path.
+352. **Use the laid-out viewport of an SVG without a viewBox.** Changes to the outer content size invalidate the serialized percentage basis.
+353. **Read OpenType fraction and stack metrics.** Display and compact formulas select the appropriate numerator and denominator clearances.
+354. **Resolve relative fraction line thickness.** A percentage of the font’s default rule thickness supplies the requested line weight.
+355. **Place numerators and denominators about the math axis.** Stacked fractions share the row machinery and handle a missing bar.
+356. **Paint fraction rules with formula contents.** Fraction lines use the formula’s scrolling and clipping context.
+357. **Paint in-flow math children in block order.** Child backgrounds paint before text so overlapping items do not hide earlier glyphs.
+358. **Preserve natural dimensions when decoding SVG images.** The decoder passes optional lengths and the natural ratio to layout before choosing a concrete viewport.
+359. **Resolve DOM image dimensions from the available SVG metadata.** The default object size supplies missing dimensions for the image getters.
+360. **Fit an embedded SVG viewBox to the requested viewport.** The renderer reuses the SVG aspect-ratio transform when the requested size changes.
+361. **Preserve zero natural dimensions for external SVG images.** Layout can stretch the image while canvas still observes the zero source size.
+362. **Use optional SVG dimensions for background tiles.** The existing background tiler receives the natural ratio and keeps raster image-set density correction.
+363. **Complete outstanding rasterization waits when an SVG is evicted.** A canceled task releases its listeners outside the cache locks, including registrations that race eviction.
+364. **Read precomposed operator variants from OpenType MATH.** Font lookups return available glyph sizes and bounds for an operator.
+365. **Preserve source offsets in a math glyph substitution.** A substituted single glyph keeps the text slice and its original character mapping.
+366. **Select a display-size variant for a large math operator.** A single-glyph operator uses the MATH table of its shaped font, including fallback.
+367. **Use the width of the widest non-stretching limit.** Stretchable limit operators use the same target for measurement and placement.
+368. **Saturate raster dimensions at the device integer limits.** Extreme cover tiles and border images convert each axis independently before the cache applies its pixmap limit.
+369. **Disable painting of an empty SVG viewBox.** Zero-sized viewports skip content conversion while malformed and negative values keep their original handling.
+370. **Resolve object-fit from partial natural dimensions.** The default sizing algorithm accounts for width-only, height-only and ratio-only sources.
+371. **Paint the external SVG background across its viewport.** The root color fills the viewport before the viewBox transform positions the content.
+372. **Transfer a natural block size through the preferred ratio.** A missing inline size can be computed before falling back to the default object size.
+373. **Assemble large math operators from OpenType glyph parts.** The assembly checks the connector geometry and bounds the number of repeated parts.
+374. **Resolve math operator size limits.** The original glyph supplies the percentage basis for minimum and maximum stretch.
+375. **Stretch vertical math operators to their row.** The target uses sibling ascents and descents and respects the operator’s symmetry and size constraints.
+376. **Defer line breaks inside avoiding inline boxes.** The line breaker retains an avoided segment until it fits or must be split.
+377. **Use Greek uppercasing rules for accents and vowels.** The uppercase pass uses surrounding characters and ICU data for the Greek locale.
+378. **Retain word context for rendered text capitalization.** The rendered text query reuses an inline boundary from layout when deciding which character to capitalize.
+379. **Reuse intact glyph slices when trimming line ends.** Lines with no removable whitespace keep their original text slice.
+380. **Reset trailing whitespace levels before bidi reordering.** Mixed-direction lines split the trailing whitespace from the last text slice when needed.
+381. **Exclude retained line-end spaces from justification.** The advance adjustment follows the same boundaries as the count of justification opportunities.
+382. **Choose a font for nonbreaking spaces using unicode-range.** No-break spaces retain their own glyph metrics and existing line-break behavior.
+383. **Connect the motion path preference to Stylo.** The existing offset properties use one opt-in switch in Servo.
+384. **Position and rotate boxes along paths.** The offset distance, anchor and tangent contribute to the same transform used for painting and CSS geometry.
+385. **Resolve ray lengths and starting positions.** The containing block supplies the reference sides and corners.
+386. **Share basic shapes with motion paths.** Use the existing CSS shape resolution for paths, polygons and ellipses.
+387. **Follow rounded edges and inset paths.** Resolve inset offsets and normalize corner radii before traversing the outline.
+388. **Expose motion paths in experimental builds.** The default shell preference remains off.
+389. **Reuse one idle database reader for read-only batches.** The cache retains a connection without a live transaction. Concurrent readers still open their own connections.
+390. **Resolve grid track flags while computing item indices.** Fold the aspect ratio and baseline checks into the existing item traversal and share index resolution with grid lanes.
+391. **Paint Canvas 2D shadows from the source alpha in bitmap space.** Use the source alpha and the bitmap shadow offset before painting the foreground. See the [shadow checks](bench/canvas-shadows.html) and [stress test](bench/canvas-shadow-stress.html).
+392. **Composite bounded Canvas patterns after applying source alpha.** Preserve transparent samples beyond a bounded pattern when applying the composite operator. The [pattern](bench/canvas-pattern.html) and [alpha](bench/canvas-pattern-alpha.html) checks cover those edges.
+393. **Match and invalidate nth-child and nth-last-child with selector lists.** Use Stylo dependency flags to refresh affected siblings. The [index checks](bench/nth-of.html) include a [mutation workload](bench/nth-of-mutations.html).
+394. **Restyle descendant subjects after sibling changes in DOM and shadow trees.** Recheck descendants when a sibling changes in the [document](bench/sibling-subtrees.html) or [shadow tree](bench/sibling-shadow-roots.html).
+395. **Round inline SVG viewports to the nearest device pixel.** Match the rasterizer’s viewport rounding so fractional boxes avoid a second scaling step.
+396. **Respect definite stretch sizes when sizing grid items.** Let a definite grid size take precedence over an authored aspect ratio. Keep the ratio when it determines a missing dimension.
+397. **Resolve replacement ratios in the replaced content sizing path.** Let a natural ratio override the fallback in `aspect-ratio: auto <ratio>`. Remove the duplicate stretch checks in the grid adapter.
+398. **Reuse deferred inline segments between wrapping decisions.** Keep the emptied buffers for later spans and track how many entries still contain uncommitted segments.
+399. **Add inter-script spacing to inline text.** Use Stylo’s experimental text-autospace property and Unicode character properties to determine eligible character boundaries across inline boxes.
+400. **Resolve transform lengths and origins against the selected box.** Account for the content box offset when positioning a transform relative to the border box.
+401. **Set the SVG transform origin in the user agent sheet.** Use the SVG origin for graphics and nested viewports. Retain the CSS initial value on outer roots and roots inside foreignObject.
+402. **Resolve SVG transforms using the geometry of the selected box.** Compute shape and group reference boxes in usvg before applying the origin and transform.
+403. **Transfer computed transform properties when serializing SVG.** Preserve styles from the containing document when rendering a detached SVG image.
+404. **Pass CSS transforms to the SVG renderer as matrices.** Keep the SVG attribute syntax intact when there is no overriding CSS transform.
+405. **Resolve replaced item block constraints during grid measurement.** Apply the existing minimum and maximum size resolver before transferring the size through the item’s ratio.
+406. **Treat vertically combined text as upright for text spacing.** Use the computed writing mode and text-combine-upright value at spacing boundaries.
+407. **Use the specified geometry box for CSS clips.** Resolve fill-box to the content edge and stroke-box and view-box to the border edge for elements with CSS layout boxes.
+408. **Share corner calculations for inner clip edges.** Use the same border and padding adjustments for rounded content and padding clips.
+409. **Resolve inset shapes inside the clip reference box.** Use the shared inset geometry helper for offsets and corner radii at the selected edge.
+410. **Measure the preferred width of a math glyph.** Use the unextended source glyph as a fallback when no MATH table is present.
+411. **Measure and place radical signs.** Select a glyph for the radicand height and include its advance in the preferred width.
+412. **Reserve a sign for an empty square root.** Construct the radical geometry even when the anonymous radicand has no children.
+413. **Paint the radical and its overbar from layout metrics.** Reuse glyph placement and rule geometry for square roots and indexed roots.
+414. **Skip unused formula paint geometry.** Collect paint data only for formulas that have graphical items.
+415. **Implement SVG length values and unit conversions.** Parse and serialize length units, preserving the distinction between CSS units and legacy numeric SVG unit codes.
+416. **Connect animated SVG lengths to their owner elements.** Create reflected objects on demand and resolve percentage lengths against their current viewport.
+417. **Expose shape lengths on SVG geometry elements.** Route the shape attributes through the shared live length implementation.
+418. **Expose SVG lengths on gradients and patterns.** Use the appropriate axis and default value for each paint server coordinate.
+419. **Construct SVG points, matrices and rectangles.** Reuse the existing geometry objects for the SVG root factories.
+420. **Clear the selection from SVG roots.** Expose the SVG deselection method through the existing document selection.
+421. **Scope SVG root ID lookups to descendants.** Handle duplicate IDs and detached subtrees without returning a match from outside the queried root.
+422. **Expose the containing SVG viewport element.** Walk to the nearest ancestor that establishes an SVG viewport.
+423. **Reflect SVG class names through a live animated string.** Route base value changes through the regular attribute setter and retain object identity.
+424. **Expose animated href strings on SVG elements.** Preserve the namespace when changing an existing legacy XLink reference.
+425. **Expose SVG anchor link properties.** Use the shared animated string implementation on SVG links.
+426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence across SVG reference consumers.
+427. **Provide DOM interfaces for descriptive SVG elements.** Construct the dedicated title, description and metadata element types.
+428. **Expose the SVG switch element interface.** Use the SVG graphics element inheritance chain for switch.
+429. **Reflect the dimensions of SVG foreignObject.** Expose x, y, width and height through the existing animated length machinery.
+430. **Expose live SVG conditional processing lists.** Synchronize the string lists for requiredExtensions and systemLanguage with their attributes and preserve entries supplied by script.
+431. **Replace the most recent matching history diff.** Search from the active end of the past and future history lists when replacing an entry.
+432. **Share history update steps with fragment navigation.** Reuse URL, state, and popstate handling for same-document changes.
+433. **Support null defaults on optional WebIDL enum arguments.** Distinguish an explicit null from an omitted default in generated bindings and their test interface.
+434. **Expose same-origin Navigation API history entries.** Keep entry identity and state in sync with the document’s session history and expose the active entry.
+435. **Dispatch navigation events before history changes.** Expose the destination and cancellation signal and leave the history intact when the event is canceled.
+436. **Handle navigation observers during document changes.** Notify existing observers and abort superseded events without creating Navigation objects for an unobserved load.
+437. **Preserve the initiating element on navigation.** Retain the source for eligible element navigations and check the initiator before exposing it.
+438. **Distinguish empty input patterns from absent patterns.** Validate the empty string as a pattern when the attribute is present.
+439. **Use linear matching for compatible repeated input groups.** Check JavaScript syntax first. Use the existing regex library only for the shared ASCII grammar and leave other patterns to SpiderMonkey.
+440. **Measure glyph ink relative to the math baseline.** Collect ink bounds from the glyph selected for layout.
+441. **Use ink bounds when positioning fraction children.** Measure the visible numerator and denominator separately from the CSS line box.
+442. **Center math limits and fraction contents.** Keep the formula centered within the space reserved by the layout.
+443. **Give the prescript marker an empty row.** Prevent the marker from contributing the metrics of an ordinary line of text.
+444. **Use visible ink when placing math scripts.** Calculate the clearance between scripts from the ink of their contents.
+445. **Clear the radicand ink with the radical rule.** Retain the CSS line metrics for the outer box.
+446. **Size stretchy operators against visible math ink.** Use the row’s ink extents when measuring the target.
+447. **Position limits relative to glyph ink.** Use visible edges when computing gaps above and below the operator.
+448. **Resolve the form of embellished MathML operators.** Let the surrounding row determine how the core operator uses the dictionary for spacing, limits and stretching.
+449. **Read the italic correction of a selected math glyph.** Use the selected variant when consulting the font’s MATH table.
+450. **Apply the base glyph’s italic correction to scripts.** Adjust script offsets and the space needed around a large operator.
+451. **Apply opposite italic offsets to upper and lower limits.** Measure the resulting inline extents before centering the operator.
+452. **Measure the preferred width of stretchy operators.** Obtain the source glyph and direction from the shaped operator once.
+453. **Resolve the generic math font family.** Reuse the system font family index for the experimental math family.
+454. **Recognize the math family in legacy font attributes.** Respect the same preference as the CSS parser.
+455. **Use the document encoding for base URLs.** Resolve the base through the document URL parser.
+456. **Resolve legacy background attributes using the document encoding.** Share the encoding-aware URL path for HTML background hints.
+457. **Expose URL reflection for object data and embed src.** Reuse the URL getter and setter macros with custom element reactions.
+458. **Reflect link ping lists without normalizing their text.** Keep whitespace and relative URLs intact on anchors and image map areas.
+459. **Round rendered image dimensions to CSS pixels.** Use the existing nearest-pixel conversion for image and image input dimensions.
+460. **Use the CSS medium font size for external SVG images.** Configure the image parser’s initial size before resolving font-relative lengths.
+461. **Use the selected image-set candidate in generated content.** Share Stylo’s image selection with list markers and apply density correction to raster images.
+462. **Rebuild text segments when automatic spacing changes.** Mark the inline boxes for reconstruction when spacing or vertical text combination changes.
+463. **Refresh text segments when line breaking changes.** Recompute segment boundaries when the line-break policy changes dynamically.
+464. **Propagate flex item baselines from the content box.** Include the final block offset when exposing a child baseline to its container.
+465. **Choose flex baselines in visual line order.** Use the lines at the flow edges when wrapping is reversed.
+466. **Exclude auto cross margins from baseline alignment.** Let margin distribution take precedence over joining an alignment group.
+467. **Measure flex baselines from the correct cross edge.** Convert the item’s block-relative distance to the container’s cross direction.
+468. **Align first and last flex baseline groups separately.** Calculate the extent of each group and keep its baseline relative to the line.
+469. **Expose Navigation API navigate and reload methods.** Keep method promises and the supplied info value alive until the matching navigation commits or fails.
+470. **Handle intercepted navigations in the active document.** Use the shared URL and history steps for commits and wait for interception handlers.
+471. **Expose the active navigation transition.** Complete the matching transition without clearing a replacement started by a success or error handler.
+472. **Scroll intercepted navigations to their fragment.** Use the document’s indicated part for both automatic scrolling and explicit scroll requests.
+473. **Reset focus after intercepted navigation.** Use the focus sequence to detect handler changes even if focus returns to the original element.
+474. **Resolve Navigation API traversal targets.** Map same-document history entries to joint history steps and settle traversal promises.
+475. **Parse history state URLs using the document encoding.** Keep the current URL for an empty argument.
+476. **Convert negative history offsets without negation.** Use the unsigned magnitude for backward traversal, including the smallest signed offset.
+477. **Restore scroll positions on same-document traversal.** Respect the entry’s scroll restoration mode and saved offset before falling back to fragment scrolling.
+478. **Observe classic history traversal through the Navigation API.** Account for joint history offsets when dispatching traversal events for script-driven history changes.
+479. **Normalize form data while encoding the submission.** Leave the original entry list intact for consumers of the navigation event.
+480. **Pass form submissions to navigation observers.** Carry the originating form controls and submission data through the appropriate navigation steps.
+481. **Preserve automatic history handling for links.** Let navigation decide whether an existing target should replace its entry.
+482. **Distinguish declarative reloads from redirects.** Keep a timer with no redirect target tied to its original page when the active URL changes.
+483. **Expose the source and destination of navigation activation.** Keep the activation’s original entry available even if script replaces it before first reading navigation.
+484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary.
+485. **Resolve flex cross sizes in the item’s writing mode.** Use the corresponding logical axis for each child when resolving cross constraints.
+486. **Synthesize a central baseline for vertical flex lines.** Use the middle of the box when the child has no matching central baseline.
+487. **Use the originating box as a pseudo-element’s implicit anchor.** Resolve the default anchor for a pseudo-element against its [originating box](bench/pseudo-anchor.html).
+488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result.
+489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
+490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
+491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing.
+492. **Use the computed line gap for MathML baselines.** Align the math strut with the same optional gap used by normal line height.
+493. **Carry same-origin initial history through document replacement.** Keep exposed entries when the initial blank document is replaced without sharing them across origins.
+494. **Dispatch navigation for inline frame documents.** Apply replacement rules to srcdoc loads and recheck the frame after running navigation handlers.
+495. **Replace the sole initial blank entry on history updates.** Use the document’s initial state even if an earlier history update changed the displayed URL.
+496. **Cancel pending navigation when a child frame is removed.** Notify the constellation before callbacks can reconnect the frame and settle outstanding navigation promises.
+497. **Keep the original navigation timing type.** Report the load that created the document independently of subsequent same-document traversals.
+498. **Preserve exception details on navigation errors.** Reuse the script error report to populate the navigation error event.
+499. **Use replacement semantics for JavaScript URL loads.** Keep the active entry in place when a JavaScript navigation replaces its document.
+500. **Retain the document URL for deferred navigation errors.** Fall back to the active URL for asynchronous aborts without a scripted caller.
+501. **Partition embedded image lookups by request destination.** Keep pending, successful and failed object loads distinct from ordinary image requests to the same URL.
+502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure.
+503. **Load raster image resources for embed elements.** Reuse the embedded image request state and ignore stale callbacks after a source change.
+504. **Update rendered embed elements after reflow.** Track connected elements and respond to visibility changes without forcing a style flush during setup.
+505. **Honor named views in external SVG images.** Carry the fragment through image decoding and select a matching view in the parsed SVG.
+506. **Use the embedding viewport for SVG view selection.** Use the default object size when the document supplies no dimensions.
+507. **Compose explicit SVG view transforms.** Resolve the fragment transform in view coordinates before the final viewport fit.
+508. **Count visible lines in a clamped inline formatting context.** Stop producing lines at the requested limit while excluding phantom lines.
+509. **Make room for the block ellipsis on the last visible line.** Use the existing text shaping and placement logic for the anonymous marker.
+510. **Connect line clamping to Servo’s experimental preferences.** Enable Stylo’s line clamp values for the experimental configuration.
+511. **Wait for navigation precommit handlers before updating history.** Resume the pending history operation only after the handler promises settle.
+512. **Abort interrupted navigation on a JavaScript URL load.** Use the existing cancellation path even though the new URL does not dispatch a navigate event.
+513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto.
+514. **Restrict animation duration declarations to style rules.** Apply Stylo’s rule type check when parsing keyframe declarations.
+515. **Relate constructed timelines to the document clock.** Offset the document time sample by each timeline’s origin.
+516. **Update animation timeline time with each rendering sample.** Share the frame’s timestamp across time queries during an update.
+517. **Expose unresolved duration on document timelines.** Return the nullable duration defined for timelines without a fixed end.
+518. **Retain the animation identifier and supplied timeline.** Root the supplied timeline while reading script-controlled keyframe options.
+519. **Validate effect timing through the existing timing update path.** Use the same defaults, easing parser and range checks during construction and updates.
+520. **Calculate active duration and effect end time.** Handle zero durations and iteration counts before multiplying by an infinite value.
+521. **Preserve nullable WebIDL union elements in native sequences.** Wrap the element type before constructing the native sequence type.
+522. **Read and replace effect keyframes.** Use the existing CSS parsing machinery and distribute missing offsets when exposing the frames.
+523. **Connect keyframe effects to targets and pseudo-elements.** Validate pseudo selectors when constructing or retargeting an effect.
+524. **Expose effect and iteration composite operations.** Retain the selected compositing modes across effect updates.
+525. **Copy keyframe effect timing and declarations.** Preserve specified CSS values when constructing an effect from an existing one.
+526. **Maintain the association between an animation and its effect.** Detach the prior animation before assigning a shared effect to a new owner.
+527. **Associate the reflected document with its default timeline.** Use document activity to determine whether a timeline can supply a sample.
+528. **Resolve animation time from start and hold times.** Account for inactive timelines and playback direction during seeks.
+529. **Calculate effect phase and iteration progress.** Apply fill, direction and endpoint rules when computing the active time.
+530. **Track object image visibility alongside embed elements.** Use the post-layout update path for both elements so hidden objects retain their fallback behavior.
+531. **Resolve math font size on offscreen canvases.** Use the unchanged inherited size when there is no change in math depth. This avoids treating the math keyword as an absolute font size.
+532. **Keep anonymous form control contents independent of outer line limits.** Exclude fieldsets, native controls and single-line inputs from the inline limit.
+533. **Ignore trailing phantom lines when deciding whether to truncate.** Treat a forced break with only phantom lines remaining as the final break.
+534. **Respect the legacy line clamp declaration in the cascade.** Keep the distinction between the two spellings so a legacy declaration can clear a standard clamp on an ordinary block.
+535. **Run play and pause tasks on the animation timeline.** Schedule pending tasks on animation ticks and update start and hold times at the ready sample.
+536. **Preserve the current animation sample across rate changes.** Track pending playback rates and apply them at the corresponding ready time.
+537. **Keep ready and finished promises in sync with play state.** Retain promise identity until the corresponding state transition and store the new state before invoking callbacks.
+538. **Expose playback event timing to script.** Construct playback events with current and timeline times using the existing event bindings.
+539. **Queue finish and cancel events for playback updates.** Use the sampled timeline time when collecting events for delivery.
+540. **Collect current animations for documents and elements.** Maintain target registrations and sort query results in composite order.
+541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names.
+542. **Preserve script identity across CSS animation updates.** Keep a lazily assigned identifier and expose the easing used for sampling.
+543. **Expose live CSS animations and transitions to script.** Create DOM objects when queried and keep the existing style-driven effects synchronized with them.
+544. **Parse string offsets with CSS numeric syntax.** Use the numeric parser for offsets and reject invalid strings before replacing keyframes.
+545. **Validate pseudo-element targets independently of rendering.** Use the pseudo-selector grammar to check targets even when they have no generated box.
+546. **Send pagehide before replacing the active document.** Dispatch the event against the outgoing document while its realm is still available.
+547. **Distinguish a new history navigation from an old pending load.** Carry the request sequence through callbacks so an older response cannot supersede a new navigation.
+548. **Refresh destination state when an intercepted navigation redirects.** Use the redirected entry state for the destination exposed to script.
+549. **Discard forward history consistently after a new entry.** Use a shared truncation path for same-document pushes and new documents.
+550. **Notify affected frames when forward entries are discarded.** Queue disposal events after updating each frame’s exposed entries.
+551. **Respect script scrolls made during history traversal.** Check the viewport scroll generation before applying a pending restoration.
+552. **Synchronize script playback changes with style effects.** Propagate seeks and pause changes while retaining the original style effect.
+553. **Return computed values for CSS-generated keyframes.** Expose computed declarations for style effects without changing the authored keyframes of script effects.
+554. **Sample script effects into the existing animation cascade.** Apply interpolated properties to the registered target and remove prior samples when the effect stops applying.
+555. **Expose the computed endpoints of CSS transitions.** Retain both endpoint values for keyframe queries.
+556. **Refresh CSS keyframes after pending style changes.** Synchronize style before reading keyframe rules from script.
+557. **Maintain composite order when script replaces a style effect.** Use the effect’s source for its declarations while retaining the original animation class for sorting.
+558. **Expose starting style rules in the CSS object model.** Connect nested rule lists, serialization and mutation to the existing grouping rule machinery.
+559. **Compute starting styles when a box first renders.** Use the previous rendering state to decide when starting declarations participate in style calculation.
+560. **Resolve starting styles for generated pseudo-elements.** Use the originating element’s starting style when resolving the inherited values of a new pseudo-element.
+561. **Enable starting styles in the experimental configuration.** Use the existing preference so ordinary builds keep their current default.
+562. **Resolve the root line strut after shaping ordinary text.** Look up the root font early only when text autospace needs its advance during segmentation.
+563. **Schedule animation work on otherwise idle frames.** Check tracked effects and pending events in the existing frame scheduling path without changing its cadence.
+564. **Apply line limits to button content.** Reuse the distinction between compressible controls and buttons when checking the line limit.
+565. **Report missing structured clone objects as read failures.** Reject missing object tables, absent entries and invalid indices through the existing clone error path.
+566. **Keep serialized platform objects with classic history entries.** Retain the object tables on the document and read a fresh copy on each traversal. Plain JavaScript state continues to use the resource thread.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -546,6 +847,72 @@ Against the rebuilt stage 144, the pair reduced instructions by 0.54%. The media
 
 The WPT pair compares stages 263 and 265 on 5,257 grid, alignment and flex URLs. No pass or assertion was lost. The single apparent gain in `flexbox-align-self-baseline-horiz-001a.xhtml` passed on both builds in a nine-page reverse repeat. There is no confirmed support gain from this change.
 
+### MathML layout and link handling
+
+The [789-page comparison](results/batches/gridaxes-mathmlblockstretch.json.gz) runs the same selection at stages 265 and 375. Passes rose from 316 to 692 (40.05% to 87.71%). There were 382 new page passes, six losses and 3,948 new assertion passes against three losses. Timeouts fell from 37 to four. The selection includes link and referrer controls. All 86 referrer-policy pages passed at the end.
+
+Four page losses involve operator spacing. The [MathML Core dictionary](https://www.w3.org/TR/mathml-core/#operator-dictionary) places an infix slash in class K, with no added spacing. The pinned test still expects 4/18 em. U+223F uses the default 5/18 em, while the reference uses 3/18 em. Both `stretchy-munderover` cases compare explicit zero spacing to a reference that acquires spacing from its arrow. Chrome and Safari both fail those two.
+
+Two other page losses, `stretchy-mover-2a` and `stretchy-mover-3`, appeared when a nested row started stretching its core operator. A reduced 25px test grew to 50px and 75px respectively, with unchanged overscript positions. Chrome fails both and Safari passes both. Two additional assertions in `display-2` still disagree on the size of a table under script sizing on macOS. These all count as losses.
+
+### SVG rendering and external image sizes
+
+The [97-page SVG repeat](results/batches/mediabackendtiming-svgwaiters.json.gz) gained 14 pages and lost one. The ten new timeout reports in the first pair cleared. Finishing a canceled raster request now wakes its listeners even if a replacement has already been queued. Before that change, 18 of 39 repeated navigations timed out. After it, 39 of 39 passed. A direct check captured 48 painted frames without a stall. The remaining `textpath-shape-001` mismatch varied between runs.
+
+The [external-image comparison](results/batches/mathmlitempaint-ratiowidth.json.gz) improved from 462 to 594 of 786 with 196 additional assertion passes. A first attempt introduced eight losses including four crashes on extreme tile sizes. Keeping the existing raster size cap and using saturating conversions removed those crashes. The follow-ups cover empty viewports, partial natural dimensions, background painting and aspect ratio transfer. All eight page losses cleared. One unrelated form-control test lost two assertions on the wider selection and passed three times on each build in isolation.
+
+[Viewport controls](results/batches/svgtextside-spacefont.json.gz) still show two skew reference losses. A separate raster trial restored the first. In the second, the box geometry is unchanged. A reduction with only a white rectangle behind a transformed green box reproduced the two extra edge pixels even before the SVG change, one above the allowed channel difference. The comparison keeps both losses. No reference tolerances changed.
+
+### Text, grid and motion paths
+
+The [flex and text repeat](results/batches/idbclosewait-flexdistribution.json.gz) gained 36 of 1,043 pages and 133 assertions, with no losses. The first pair lost a space distribution case. The follow-up preserves the browser behavior for an overflowing reversed axis, with separate handling for explicit safe alignment. The later text batch gained 35 of 1,190 pages and 14 assertions. Motion paths gained 77 of 1,112 pages and 3,789 assertions. Both pairs retained all prior passes.
+
+The grid placement and ratio pair gained eight pages and five assertions on 1,591 URLs. Independent checks improved from 200 to 216 of 216 named placements and from 24 to 72 of 72 orthogonal ratio cases. Folding grid item checks into a single traversal retained all 5,558 previous outcomes except one extra flexbox pass. That case passed on both binaries in three repeats. On the [nested grid workload](bench/grid-resize.html), the median for eight resizes went from 4.188 to 4.160 ms in 30 paired rounds against stage 338. This recovered the cost of the named-area change. It does not establish parity with unpatched Servo.
+
+### IndexedDB transactions and worker lifetimes
+
+The storage tests passed 61 of 61 on both sides of the idle reader change. Reuse is limited to one idle connection per database. Transactions and snapshots end between batches. A two-connection check covered 130 reads, 32 commits and 16 aborts per run. An idle worker can be woken for termination without polling. Media initiator timing now records both audio and video on a dummy backend error. The range-header test still waits for an audio progress event. A request probe recorded both the expected range and identity encoding.
+
+The first cursor optimization improved forward and reverse cursor times but slowed a [burst of 128 reads](bench/indexeddb-readers.html) over 16 simultaneous read-only transactions. Serve the page over localhost with a fresh profile and check for a sum of 576 on each line. Across 22 interleaved rounds, reusing the reader cut the burst from 6.595 to 2.315 ms versus stage 338, retaining the cursor gains. This comparison applies the reader change alone to the same stage. Times are local to this host.
+
+Two pages in the 376-URL reader pair lost the complete-event assertion. Four reruns of the three affected variants recorded one loss, in a different worker. The test submits a cursor request and a count on [separate read-only transactions](https://w3c.github.io/IndexedDB/#transaction-lifetime). In 384 fresh databases per build, the count returned first 57 times before and 13 times after. Upgrade completion order was correct in all 768. The original losses stay in the report.
+
+### Rechecking stages 395–486 together
+
+The 26 matched selections cover 6,222 distinct URLs. The [combined replay](results/batches/siblingsubtree-flexcentral.json.gz) checks the 608 pages with a newly passing or lost page or assertion, or a new timeout, error or crash. This deliberately selects changed outcomes. Across that selection, passes went from 7 to 537, with 532 gains and two losses. Assertions gained 1,599 passes and lost three. The full comparison still counts every URL once.
+
+The combined run kept the grid constraint and vertical spacing fixes. Flex baseline checks against the 243 cases where Chromium and WebKit agreed rose from 116 matches to 243. The first attempt lost four assertions on orthogonal items. Resolving each cross size in the item’s writing mode and synthesizing the central baseline recovered them.
+
+One page loss concerns overflow-hidden flex baselines. A separate nowrap min-content assertion also varied. Both pages use Ahem. The [font check](bench/flex-font-load.html) compares geometry before and after loading it. In the controlled flex check all eight boxes measured 43px with the fallback font and 42px with Ahem. The WPT can read both heights during the same script. The other page loss, legacy-mrow-like-elements-002, involves the optional line gap of the generic math family.
+
+The input pattern test that previously exceeded the runner watchdog now finishes. JavaScript still validates the pattern syntax and handles expressions outside the linear matcher’s supported grammar. A separate comparison of 47,520 matches agreed with JavaScript. Two independent reruns on stage 439 passed in 54 and 77 ms around a 22-second watchdog report on stage 437.
+
+Navigation is experimental. The combined run recorded 29 new timeouts on pages with failing assertions at stage 394. The tests include cross-window events, interrupted navigation and traversal after restoration. A timeout remains a failure even when other assertions improve.
+
+### Rechecking stages 492–564
+
+The [stage 492 comparison](results/batches/siblingsubtree-mathmlleading.json.gz) returned to the same 608 URLs selected for the earlier comparison. It gained 532 page passes and 1,600 assertion passes from stage 394 with no lost passes in that run. It still recorded 29 new timeouts on previously failing pages. These selected results do not estimate the full score.
+
+The MathML font correction fixed both offscreen Canvas crashes. On the [12 new crash reports at stage 394](results/batches/siblingsubtree-canvasmath.json.gz), only these two repeated before the fix. Both passed afterwards. With the experimental MathML setting unchanged, repeated page and worker probes also measured the same text widths and alpha values as an explicit 10px font.
+
+The [embedded image comparison](results/batches/naverrorurl-objectrender.json.gz) covered 425 URLs, including CSP and image loading checks. It gained 38 page and 69 assertion passes with no losses. The first object change started loading an image on a hidden object. Waiting for the rendered state restored that assertion. The cache keeps destination-specific results separate. The image cache suite passed 17 tests before and 18 after, including the added partition check.
+
+The [line clamp comparison](results/batches/svgviewfragment-clampbutton.json.gz) gained 72 page and 30 assertion passes on 1,206 URLs with no losses. Counting phantom lines and applying outer limits to control contents had caused five page losses in the first attempt. Three button passes returned when button text was allowed to wrap normally. Two intermediate matches involving legacy vertical boxes still fail. Implementing the legacy cascade alone does not implement their layout.
+
+The [font timing repeat](results/batches/startingstyleexperimentalautospace-strutfont.json.gz) isolates a regression introduced at stage 399. The root font lookup moved before shaping even without text autospace. Stage 562 delays that lookup for ordinary text. In 27 paired launches with controlled font delivery, the number of mixed-height results fell from ten to zero. An additional eight single-threaded trials all went from mixed to consistent. The original flex test recovered both assertions in four paired reruns. Four other flex reference pages varied in the broad pair, then matched on each build in all four smaller comparisons.
+
+The precommit traversal test involving window.stop lost an assertion in the first frame removal run. Three isolated pairs passed on both builds. A nowrap assertion varied during the button run and kept its prior result in all three repeats.
+
+The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
+
+### Source formatting and measured revisions
+
+For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
+
+### Cross-platform checks
+
+[Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
+
 ## Replay a patch
 
 Use dedicated directories, Servo's [build prerequisites](https://book.servo.org/building/building.html) and a full WPT checkout at the revision in [pins.json](pins.json). The recorded builds used macOS arm64, Rust 1.99.1, Python 3.11, the dummy media backend and Servo's experimental WPT configuration. The runner uses the WPT project's Servo product with its temporary profile and test-only certificate settings. Use it only on a local WPT server. It leaves browser defaults alone.
@@ -592,6 +959,8 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact.
+
 ### First 22 patches
 
 The first full comparison went from 92,640 to 94,003 passing URLs. There were 1,406 gains and 43 losses. The Chrome and Safari priority set gained 1,192 and lost 22. Individual assertions gained 5,433 passes and lost 251.
@@ -635,3 +1004,27 @@ The [full gridaxes run](results/full/gridaxes.json.xz) passed 97,522 of 128,648 
 The [paired rerun](results/batches/svgroot-gridaxes.json.gz) covers all 43 pages with a lost pass or a newly reported error, timeout or crash. Seven of 25 lost page passes repeated, along with eight of 65 lost assertions. The page losses were four reversed flex cases, two wrap-inside cases and one iframe timing case. The assertion losses involved the iframe, four encoding checks and three SVG path checks. The path test reuses element IDs and leaves a stylesheet behind when an earlier assertion fails. All original outcomes remain in the score.
 
 Six URLs reported a crash, down from 40. Three also crashed at stage 159. None of the three newly reported crashes repeated on the paired selection. Two of the recurring reports are [watchdog timeouts](results/recurring.csv) involving mutation during unload and form validation. These still count as crashes.
+
+### First 394 patches
+
+The [full siblingsubtree run](results/full/siblingsubtree.json.xz) passed 98,575 of 128,648 URLs (76.62%). From stage 265, 1,095 pages gained a pass and 42 lost one. The Chrome and Safari intersection gained 783 and lost 19, reaching 84,668 of 95,184 (88.95%). Individual assertions gained 9,085 passes and lost 97. Both builds use the same Servo and WPT revisions. The [support table](results/progress.md) counts each URL once, using the macOS run.
+
+The [paired rerun](results/batches/gridaxes-siblingsubtree.json.gz) covered all 67 pages that lost a pass at either level or newly reported an error, timeout or crash. It reproduced 24 of the 42 page losses and 21 of the 97 assertion losses. In three Canvas layer tests the test pixels never changed. Both builds lack `beginLayer`, and the reference started painting shadows. Those losses remain in the score.
+
+Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred at stage 265. Two of the 12 new reports reproduced in the paired run. Both involve `font-size: math` on an offscreen canvas, on the page and in a worker. Toggling the MathML preference at the boundary reproduced the failure independently of the Canvas shadow and pattern patches.
+
+### First 531 patches
+
+The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135. Servo needs 6,565 more net passes to exceed the pinned Ladybird score.
+
+All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
+
+The [paired rerun](results/batches/siblingsubtree-canvasmath-losses.json.gz) covered all 97 pages that lost a pass at either level or newly reported an error, timeout or crash. Fourteen of 28 page losses and 59 of 135 assertion losses repeated. Another 30 assertion losses appeared on the rerun. Thirteen previous crash reports cleared and eight new ones appeared, for nine total. Only the history traversal crash repeated among the eight new reports.
+
+Later focused checks recovered the file input and popover inside clamped lines, the flex baseline during font loading and two shape gradient cases. Dynamic MathML operator spacing and an SVG paragraph background still need corrections. The [support table](results/progress.md) keeps every original full result, including failures subsequently resolved in focused runs.
+
+### History object restoration
+
+Stage 432 lets the history traversal test reach a state containing ImageData. Reading that state without its object table could stop Servo. Stages 565 and 566 handle missing data as a clone read failure and retain the tables with the live document. State after a full document eviction remains outside this change.
+
+The [77-page comparison](results/focused/historyobjects.json.gz) kept all 70 URL passes and gained 28 passing assertions. The history test now reaches 28 of 29 assertions before timing out on traversal order. It receives no URL pass credit. In a separate same-origin iframe check, the guard alone restored the original pixel values on 0 of 8 traversals. Retaining the table restored them on all 8, including after an earlier result was mutated.

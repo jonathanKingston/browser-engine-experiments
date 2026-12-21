@@ -1,0 +1,926 @@
+Subject: [PATCH] servo: Expose live CSS animations and transitions to script
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index caf4afa6d826cf55b96a6a61ee44a4ab27d60d48..77a4b5f2a3aa61fc8ddd5e9f951ca676510a2109 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::cmp::Ordering;
+ 
+ use dom_struct::dom_struct;
+ use js::context::{JSContext, NoGC};
+@@ -21,14 +22,16 @@ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
+ use style::selector_parser::PseudoElement;
+ use stylo_atoms::Atom;
++use time::Duration;
+ 
+-use crate::dom::animationeffect::AnimationEffect;
++use crate::dom::animationeffect::{AnimationEffect, SpecifiedTimingProperties};
+ use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+     AnimationMethods, AnimationPlayState,
+ };
+ use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::event::Event;
+@@ -36,8 +39,11 @@ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::{Node, NodeTraits};
++use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+-use crate::dom::types::{AnimationTimeline, Document, Element, KeyframeEffect};
++use crate::dom::types::{
++    AnimationTimeline, CSSAnimation, CSSTransition, Document, Element, KeyframeEffect,
++};
+ use crate::dom::window::Window;
+ use crate::realms::enter_auto_realm;
+ use crate::runtime::job_queue::MicrotaskRunnable;
+@@ -53,6 +59,34 @@ thread_local! {
+     static ANIMATION_SEQUENCE: Cell<u64> = const { Cell::new(0) };
+ }
+ 
++pub(crate) enum StyleAnimationKind {
++    Animation(Atom),
++    Transition(Atom),
++}
++
++/// A snapshot taken under the style lock, before reflecting any DOM objects.
++pub(crate) struct StyleAnimation {
++    pub(crate) id: u64,
++    pub(crate) kind: StyleAnimationKind,
++    pub(crate) order: usize,
++    pub(crate) start: f64,
++    pub(crate) paused_at: Option<f64>,
++    pub(crate) timing: SpecifiedTimingProperties,
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct StyleAssociation {
++    id: u64,
++    /// Style IDs belong to a particular document, even after the owner is adopted.
++    document: Dom<Document>,
++    owner: Dom<Element>,
++    #[no_trace]
++    pseudo: Option<PseudoElement>,
++    order: usize,
++    paused_by_style: bool,
++}
++
+ enum PlaybackEvent {
+     Finish,
+     Cancel,
+@@ -66,6 +100,8 @@ pub(crate) struct Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#global-animation-list>
+     sequence: u64,
+     registered_target: MutNullableDom<Element>,
++    /// The owning element of a CSS animation is independent of its current effect target.
++    style_association: DomRefCell<Option<Box<StyleAssociation>>>,
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-id>
+     id: DomRefCell<TracedDOMString>,
+@@ -118,6 +154,7 @@ impl Animation {
+                 sequence
+             }),
+             registered_target: Default::default(),
++            style_association: Default::default(),
+             id: DomRefCell::new(DOMString::default().traced()),
+             timeline: Default::default(),
+             associated_effect: Default::default(),
+@@ -134,6 +171,129 @@ impl Animation {
+         }
+     }
+ 
++    pub(crate) fn from_style(
++        cx: &mut JSContext,
++        owner: &Element,
++        pseudo: Option<PseudoElement>,
++        style: StyleAnimation,
++    ) -> DomRoot<Self> {
++        let window = owner.owner_window();
++        let animation: DomRoot<Self> = match style.kind {
++            StyleAnimationKind::Animation(name) => {
++                DomRoot::upcast(CSSAnimation::new(cx, &window, name))
++            },
++            StyleAnimationKind::Transition(property) => {
++                DomRoot::upcast(CSSTransition::new(cx, &window, property))
++            },
++        };
++        let effect = KeyframeEffect::new_for_style(cx, &window, owner, pseudo);
++        let effect = effect.upcast::<AnimationEffect>();
++        effect.set_style_timing(style.timing);
++        effect.set_associated_animation(Some(&animation));
++        animation.associated_effect.set(Some(effect));
++        let timeline = owner.owner_document().Timeline();
++        animation.timeline.set(Some(timeline.upcast()));
++        *animation.style_association.safe_borrow_mut(cx.no_gc()) =
++            Some(Box::new(StyleAssociation {
++                id: style.id,
++                document: Dom::from_ref(&*owner.owner_document()),
++                owner: Dom::from_ref(owner),
++                pseudo,
++                order: style.order,
++                paused_by_style: style.paused_at.is_some(),
++            }));
++        if let Some(time) = style.paused_at {
++            animation.hold_time.set(Some(time * 1000.0));
++            animation.pending_task.set(Some(PendingTask::Pause));
++        } else {
++            // Keep the same clock resolution as the document timeline.
++            let start = *Duration::saturating_seconds_f64(style.start).to_dom_high_res_time_stamp();
++            animation.start_time.set(Some(start));
++            if animation.timeline_time().is_some_and(|now| start >= now) {
++                animation.pending_task.set(Some(PendingTask::Play));
++            }
++        }
++        animation.update_finished_state(cx, false);
++        animation
++    }
++
++    pub(crate) fn update_from_style(&self, cx: &mut JSContext, style: StyleAnimation) {
++        let paused = style.paused_at.is_some();
++        let changed_play_state = {
++            let mut association = self.style_association.borrow_mut();
++            let Some(binding) = association.as_mut() else {
++                return;
++            };
++            if binding.id != style.id {
++                return;
++            }
++            binding.order = style.order;
++            std::mem::replace(&mut binding.paused_by_style, paused) != paused
++        };
++        if let Some(effect) = self.associated_effect.get() {
++            effect.set_style_timing(style.timing);
++        }
++        if changed_play_state {
++            let task = if paused {
++                PendingTask::Pause
++            } else {
++                PendingTask::Play
++            };
++            self.schedule_task(cx, task);
++        } else {
++            self.update_finished_state(cx, false);
++        }
++    }
++
++    pub(crate) fn canceled_by_style(&self, cx: &mut JSContext) {
++        *self.style_association.borrow_mut() = None;
++        self.Cancel(cx);
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#animation-composite-order>
++    pub(crate) fn composite_order(&self, no_gc: &NoGC, other: &Self) -> Ordering {
++        let a = self.style_association.borrow();
++        let b = other.style_association.borrow();
++        let (a, b) = match (a.as_ref(), b.as_ref()) {
++            (Some(a), Some(b)) => (a, b),
++            (Some(_), None) => return Ordering::Less,
++            (None, Some(_)) => return Ordering::Greater,
++            (None, None) => return self.sequence.cmp(&other.sequence),
++        };
++        let transition = self.downcast::<CSSTransition>();
++        let other_transition = other.downcast::<CSSTransition>();
++        if transition.is_some() != other_transition.is_some() {
++            return other_transition.is_some().cmp(&transition.is_some());
++        }
++        if a.owner != b.owner {
++            let position = a
++                .owner
++                .upcast::<Node>()
++                .CompareDocumentPosition(no_gc, b.owner.upcast());
++            return if position & NodeConstants::DOCUMENT_POSITION_FOLLOWING != 0 {
++                Ordering::Less
++            } else {
++                Ordering::Greater
++            };
++        }
++        let pseudo_order = |pseudo| match pseudo {
++            None => 0,
++            Some(PseudoElement::Marker) => 1,
++            Some(PseudoElement::Before) => 2,
++            Some(PseudoElement::After) => 3,
++            _ => 4,
++        };
++        pseudo_order(a.pseudo)
++            .cmp(&pseudo_order(b.pseudo))
++            .then_with(|| a.order.cmp(&b.order))
++            .then_with(|| match (transition, other_transition) {
++                (Some(left), Some(right)) => {
++                    str::cmp(left.transition_property(), right.transition_property())
++                },
++                _ => self.sequence.cmp(&other.sequence),
++            })
++    }
++
+     fn new_with_proto(
+         cx: &mut JSContext,
+         global: &GlobalScope,
+@@ -217,11 +377,14 @@ impl Animation {
+         subtree: bool,
+         pseudo: Option<PseudoElement>,
+     ) -> Vec<DomRoot<Self>> {
++        let include_descendants = subtree && pseudo.is_none();
+         if root.is_connected() && root.owner_document().is_active() {
+             root.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
++            root.owner_document()
++                .animation_manager()
++                .expose_style_animations(cx, root, include_descendants, pseudo);
+         }
+         let mut result = Vec::new();
+-        let include_descendants = subtree && pseudo.is_none();
+         for element in root
+             .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+             .take(if include_descendants { usize::MAX } else { 1 })
+@@ -245,7 +408,7 @@ impl Animation {
+                 result.push(animation.as_rooted());
+             }
+         }
+-        result.sort_unstable_by_key(|animation| animation.sequence);
++        result.sort_unstable_by(|a, b| a.composite_order(cx.no_gc(), b));
+         result
+     }
+ 
+@@ -636,6 +799,11 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
+     fn GetStartTime(&self) -> Option<Finite<f64>> {
++        if self.pending_task.get() == Some(PendingTask::Play) &&
++            self.style_association.borrow().is_some()
++        {
++            return None;
++        }
+         self.start_time.get().and_then(Finite::new)
+     }
+ 
+@@ -873,6 +1041,15 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
+     fn Cancel(&self, cx: &mut JSContext) {
++        if let Some(style) = self.style_association.borrow_mut().take() {
++            let owner = style.owner.upcast::<Node>();
++            style.document.animation_manager().cancel_style_animation(
++                cx.no_gc(),
++                owner,
++                style.pseudo,
++                style.id,
++            );
++        }
+         if self.PlayState() != AnimationPlayState::Idle {
+             if self.pending_task.take().is_some() {
+                 self.apply_pending_playback_rate();
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index f7524132757d998b77b989a72b8fd9d57257b2bb..8bc0e645178e66df2f0098b1099ed0d709303d39 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -16,7 +16,10 @@ use script_bindings::num::Finite;
+ use script_bindings::reflector::Reflector;
+ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
++use style::animation::{Animation as StyleAnimation, KeyframesIterationState, Transition};
+ use style::parser::Parse;
++use style::properties::longhands::animation_direction::computed_value::single_value::T as AnimationDirection;
++use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use style::stylesheets::CssRuleType;
+ use style::values::computed::TimingFunction;
+ use style::values::generics::easing::{BeforeFlag, TimingKeyword};
+@@ -45,7 +48,7 @@ pub(crate) struct AnimationEffect {
+ }
+ 
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+-struct SpecifiedTimingProperties {
++pub(crate) struct SpecifiedTimingProperties {
+     /// <https://drafts.csswg.org/web-animations-1/#start-delay>
+     start_delay: Finite<f64>,
+ 
+@@ -85,6 +88,50 @@ struct IterationProgress {
+ }
+ 
+ impl SpecifiedTimingProperties {
++    pub(crate) fn from_css_animation(animation: &StyleAnimation) -> Self {
++        let fill_mode = match animation.fill_mode {
++            AnimationFillMode::None => FillMode::None,
++            AnimationFillMode::Backwards => FillMode::Backwards,
++            AnimationFillMode::Forwards => FillMode::Forwards,
++            AnimationFillMode::Both => FillMode::Both,
++        };
++        let playback_direction = match animation.direction {
++            AnimationDirection::Normal => PlaybackDirection::Normal,
++            AnimationDirection::Reverse => PlaybackDirection::Reverse,
++            AnimationDirection::Alternate => PlaybackDirection::Alternate,
++            AnimationDirection::AlternateReverse => PlaybackDirection::Alternate_reverse,
++        };
++        let iteration_count = match animation.iteration_state {
++            KeyframesIterationState::Infinite(_) => f64::INFINITY,
++            KeyframesIterationState::Finite(_, count) => count,
++        };
++        Self {
++            start_delay: Finite::new(animation.delay * 1000.0).unwrap_or_default(),
++            iteration_duration: IterationDurationOrAuto::Duration(animation.duration * 1000.0),
++            end_delay: Default::default(),
++            fill_mode,
++            iteration_count,
++            iteration_start: Default::default(),
++            playback_direction,
++            // CSS animation timing functions apply between keyframes.
++            easing_function: TimingFunction::Keyword(TimingKeyword::Linear),
++        }
++    }
++
++    pub(crate) fn from_transition(transition: &Transition) -> Self {
++        let property = &transition.property_animation;
++        Self {
++            start_delay: Finite::new(transition.delay * 1000.0).unwrap_or_default(),
++            iteration_duration: IterationDurationOrAuto::Duration(property.duration * 1000.0),
++            end_delay: Default::default(),
++            fill_mode: FillMode::Backwards,
++            iteration_count: 1.0,
++            iteration_start: Default::default(),
++            playback_direction: PlaybackDirection::Normal,
++            easing_function: property.timing_function().clone(),
++        }
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#active-duration>
+     fn active_duration(&self) -> f64 {
+         let duration = self.iteration_duration.computed_value();
+@@ -221,6 +268,10 @@ impl AnimationEffect {
+         }
+     }
+ 
++    pub(super) fn set_style_timing(&self, timing: SpecifiedTimingProperties) {
++        *self.specified_timing_properties.borrow_mut() = timing;
++    }
++
+     pub(super) fn end_time(&self) -> f64 {
+         self.specified_timing_properties.borrow().end_time()
+     }
+diff --git a/components/script/dom/animations/cssanimation.rs b/components/script/dom/animations/cssanimation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c1dfb8fe91899403d1943d0351de78858e81492
+--- /dev/null
++++ b/components/script/dom/animations/cssanimation.rs
+@@ -0,0 +1,42 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::domstring::TracedDOMString;
++use script_bindings::reflector::reflect_dom_object;
++use script_bindings::root::DomRoot;
++use script_bindings::str::DOMString;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::CSSAnimationBinding::CSSAnimationMethods;
++use crate::dom::types::{Animation, Window};
++
++/// <https://drafts.csswg.org/css-animations-2/#cssanimation>
++#[dom_struct]
++pub(crate) struct CSSAnimation {
++    animation: Animation,
++    #[no_trace]
++    animation_name: Atom,
++}
++
++impl CSSAnimation {
++    pub(super) fn new(cx: &mut JSContext, window: &Window, animation_name: Atom) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                animation: Animation::new_inherited(),
++                animation_name,
++            }),
++            window,
++        )
++    }
++}
++
++impl CSSAnimationMethods<crate::DomTypeHolder> for CSSAnimation {
++    /// <https://drafts.csswg.org/css-animations-2/#dom-cssanimation-animationname>
++    fn AnimationName(&self) -> DOMString {
++        TracedDOMString::from(self.animation_name.clone()).root()
++    }
++}
+diff --git a/components/script/dom/animations/csstransition.rs b/components/script/dom/animations/csstransition.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a044d53087e1fb727e2ca62a6ae56eb20488ab7b
+--- /dev/null
++++ b/components/script/dom/animations/csstransition.rs
+@@ -0,0 +1,50 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::domstring::TracedDOMString;
++use script_bindings::reflector::reflect_dom_object;
++use script_bindings::root::DomRoot;
++use script_bindings::str::DOMString;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::CSSTransitionBinding::CSSTransitionMethods;
++use crate::dom::types::{Animation, Window};
++
++/// <https://drafts.csswg.org/css-transitions-2/#csstransition>
++#[dom_struct]
++pub(crate) struct CSSTransition {
++    animation: Animation,
++    #[no_trace]
++    transition_property: Atom,
++}
++
++impl CSSTransition {
++    pub(super) fn transition_property(&self) -> &Atom {
++        &self.transition_property
++    }
++
++    pub(super) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        transition_property: Atom,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                animation: Animation::new_inherited(),
++                transition_property,
++            }),
++            window,
++        )
++    }
++}
++
++impl CSSTransitionMethods<crate::DomTypeHolder> for CSSTransition {
++    /// <https://drafts.csswg.org/css-transitions-2/#dom-csstransition-transitionproperty>
++    fn TransitionProperty(&self) -> DOMString {
++        TracedDOMString::from(self.transition_property.clone()).root()
++    }
++}
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index 5bf7a8c16d1c3250e0bcf849bd1a778ddd6bac17..fc9ea026eeb841cc36c1bfbca15962ede26b9b2c 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -99,6 +99,18 @@ impl KeyframeEffect {
+         }
+     }
+ 
++    pub(super) fn new_for_style(
++        cx: &mut JSContext,
++        window: &Window,
++        target: &Element,
++        pseudo: Option<PseudoElement>,
++    ) -> DomRoot<Self> {
++        let effect = Self::new_with_proto(cx, window, None);
++        effect.target_element.set(Some(target));
++        effect.target_pseudo.set(pseudo);
++        effect
++    }
++
+     fn new_with_proto(
+         cx: &mut JSContext,
+         window: &Window,
+diff --git a/components/script/dom/animations/mod.rs b/components/script/dom/animations/mod.rs
+index cd5b60494e642594ac13bf392f383b9eb4add68a..d507b065ab6ff2aabec4657b4e58e3d838593384 100644
+--- a/components/script/dom/animations/mod.rs
++++ b/components/script/dom/animations/mod.rs
+@@ -5,5 +5,7 @@
+ pub(crate) mod animation;
+ pub(crate) mod animationeffect;
+ pub(crate) mod animationtimeline;
++pub(crate) mod cssanimation;
++pub(crate) mod csstransition;
+ pub(crate) mod documenttimeline;
+ pub(crate) mod keyframeeffect;
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index f25798185d4c45b7a62afbb91db9e49d3f4caf03..06524f93407f461113588cdbbb1afa9567a66aaa 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -33,11 +33,14 @@ use style::animation::{
+     KeyframesIterationState, Transition,
+ };
+ use style::dom::OpaqueNode;
++use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use style::selector_parser::PseudoElement;
+ use stylo_atoms::Atom;
+ use timers::TimerId;
+ 
+ use crate::dom::NodeFlags;
++use crate::dom::animation::{StyleAnimation, StyleAnimationKind};
++use crate::dom::animationeffect::SpecifiedTimingProperties;
+ use crate::dom::animationevent::AnimationEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
+@@ -50,7 +53,7 @@ use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::event::Event;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+ use crate::dom::transitionevent::TransitionEvent;
+-use crate::dom::types::{Animation as WebAnimation, Document};
++use crate::dom::types::{Animation as WebAnimation, Document, Element};
+ use crate::dom::window::Window;
+ use crate::event_loop::script_thread::with_script_thread;
+ 
+@@ -74,6 +77,10 @@ pub(crate) struct AnimationManager {
+     /// Lazily allocated while script-triggered playback needs a frame.
+     web_animations: DomRefCell<Option<Box<IndexSet<Dom<WebAnimation>>>>>,
+ 
++    /// Only CSS animations observed by script have associated DOM objects.
++    style_objects: DomRefCell<Option<Box<FxHashMap<u64, Dom<WebAnimation>>>>>,
++    next_style_id: Cell<u64>,
++
+     /// A map of nodes with in-progress CSS transitions or pending events.
+     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
+ 
+@@ -105,6 +112,42 @@ struct PendingPlaybackEvent {
+     scheduled_time: Option<Finite<f64>>,
+ }
+ 
++impl StyleAnimation {
++    fn from_animation(animation: &Animation, index: usize) -> Self {
++        let iteration = match animation.iteration_state {
++            KeyframesIterationState::Finite(iteration, _) |
++            KeyframesIterationState::Infinite(iteration) => iteration,
++        };
++        let paused_at = match animation.state {
++            AnimationState::Paused(progress) => {
++                Some(animation.delay + (iteration + progress) * animation.duration)
++            },
++            _ => None,
++        };
++        Self {
++            id: animation.script_id,
++            kind: StyleAnimationKind::Animation(animation.name.clone()),
++            order: index,
++            start: animation.started_at - animation.delay - iteration * animation.duration,
++            paused_at,
++            timing: SpecifiedTimingProperties::from_css_animation(animation),
++        }
++    }
++
++    fn from_transition(transition: &Transition) -> Self {
++        Self {
++            id: transition.script_id,
++            kind: StyleAnimationKind::Transition(
++                transition.property_animation.property_id().name().into(),
++            ),
++            order: transition.generation as usize,
++            start: transition.start_time - transition.delay,
++            paused_at: None,
++            timing: SpecifiedTimingProperties::from_transition(transition),
++        }
++    }
++}
++
+ impl AnimationManager {
+     pub(crate) fn new() -> Self {
+         AnimationManager {
+@@ -112,6 +155,8 @@ impl AnimationManager {
+             animating_images: Default::default(),
+             has_running_animations: Cell::new(false),
+             web_animations: Default::default(),
++            style_objects: Default::default(),
++            next_style_id: Default::default(),
+             rooted_animation_nodes: Default::default(),
+             rooted_image_nodes: Default::default(),
+             pending_events: Default::default(),
+@@ -132,6 +177,7 @@ impl AnimationManager {
+     pub(crate) fn clear(&self) {
+         self.sets.sets.write().clear();
+         *self.web_animations.borrow_mut() = None;
++        *self.style_objects.borrow_mut() = None;
+         self.animating_images.write().node_to_state_map.clear();
+         self.rooted_animation_nodes.borrow_mut().clear();
+         self.rooted_image_nodes.borrow_mut().clear();
+@@ -225,7 +271,7 @@ impl AnimationManager {
+     ///  - Collect pending events for any animations that changed state.
+     ///  - Root any nodes with newly animating images
+     ///  - Schedule an image update for newly animating images
+-    pub(crate) fn do_post_reflow_update(&self, window: &Window, now: f64) {
++    pub(crate) fn do_post_reflow_update(&self, cx: &mut JSContext, window: &Window, now: f64) {
+         let mut sets = self.sets.sets.write();
+         {
+             let rooted_nodes = self.rooted_animation_nodes.borrow();
+@@ -241,7 +287,12 @@ impl AnimationManager {
+         let pipeline_id = window.pipeline_id();
+         self.root_newly_animating_dom_nodes(&sets);
+ 
++        let mut changes = Vec::new();
++        let has_objects = self.style_objects.borrow().is_some();
+         for (key, set) in sets.iter_mut() {
++            if has_objects {
++                self.collect_style_changes(set, &mut changes);
++            }
+             self.handle_canceled_animations(key, set, now, pipeline_id);
+             self.handle_new_animations(key, set, now, pipeline_id);
+         }
+@@ -269,6 +320,49 @@ impl AnimationManager {
+             self.root_nodes_with_newly_animating_images();
+             self.maybe_schedule_image_animation_update(window, now);
+         }
++        drop(sets);
++        for (object, style) in changes {
++            if let Some(style) = style {
++                object.update_from_style(cx, style);
++            } else {
++                object.canceled_by_style(cx);
++            }
++        }
++    }
++
++    fn collect_style_changes(
++        &self,
++        set: &ElementAnimationSet,
++        changes: &mut Vec<(DomRoot<WebAnimation>, Option<StyleAnimation>)>,
++    ) {
++        for (index, animation) in set.animations.iter().enumerate() {
++            if animation.script_id == 0 {
++                continue;
++            }
++            if animation.state == AnimationState::Canceled {
++                if let Some(object) = self.forget_style_animation(animation.script_id) {
++                    changes.push((object, None));
++                }
++            } else if animation.is_new &&
++                let Some(object) = self
++                    .style_objects
++                    .borrow()
++                    .as_ref()
++                    .and_then(|map| map.get(&animation.script_id))
++            {
++                changes.push((
++                    object.as_rooted(),
++                    Some(StyleAnimation::from_animation(animation, index)),
++                ));
++            }
++        }
++        for transition in &set.transitions {
++            if transition.state == AnimationState::Canceled &&
++                let Some(object) = self.forget_style_animation(transition.script_id)
++            {
++                changes.push((object, None));
++            }
++        }
+     }
+ 
+     pub(crate) fn update_active_image_animation_frames(&self, window: &Window, now: f64) {
+@@ -376,6 +470,151 @@ impl AnimationManager {
+         ));
+     }
+ 
++    fn allocate_style_id(&self) -> u64 {
++        let id = self.next_style_id.get().wrapping_add(1).max(1);
++        self.next_style_id.set(id);
++        id
++    }
++
++    /// Reflect CSS animations on demand, resolving every target through the
++    /// document's existing set of rooted nodes. Never run JS under the style lock.
++    pub(crate) fn expose_style_animations(
++        &self,
++        cx: &mut JSContext,
++        root: &Node,
++        subtree: bool,
++        pseudo: Option<PseudoElement>,
++    ) {
++        let mut pending = Vec::new();
++        {
++            let mut sets = self.sets.sets.write();
++            if sets.is_empty() {
++                return;
++            }
++            let nodes = self.rooted_animation_nodes.borrow();
++            let mut collect = |key: &AnimationSetKey, set: &mut ElementAnimationSet| {
++                let Some(node) = nodes.get(&NoTrace(key.node)) else {
++                    return;
++                };
++                if key.pseudo_element.is_some_and(|pseudo| {
++                    pseudo.is_anon_box() ||
++                        matches!(
++                            pseudo,
++                            PseudoElement::ServoTextControlInnerContainer |
++                                PseudoElement::ServoTextControlInnerEditor
++                        )
++                }) {
++                    return;
++                }
++                if subtree && !root.is_inclusive_ancestor_of(cx.no_gc(), node) {
++                    return;
++                }
++                let Some(element) = node.downcast::<Element>() else {
++                    return;
++                };
++                for transition in &mut set.transitions {
++                    if transition.script_id != 0 ||
++                        matches!(
++                            transition.state,
++                            AnimationState::Canceled | AnimationState::Finished
++                        )
++                    {
++                        continue;
++                    }
++                    transition.script_id = self.allocate_style_id();
++                    pending.push((
++                        DomRoot::from_ref(element),
++                        key.pseudo_element,
++                        StyleAnimation::from_transition(transition),
++                    ));
++                }
++                for (index, animation) in set.animations.iter_mut().enumerate() {
++                    if animation.script_id != 0 || animation.state == AnimationState::Canceled {
++                        continue;
++                    }
++                    if animation.state == AnimationState::Finished &&
++                        !matches!(
++                            animation.fill_mode,
++                            AnimationFillMode::Forwards | AnimationFillMode::Both
++                        )
++                    {
++                        continue;
++                    }
++                    animation.script_id = self.allocate_style_id();
++                    pending.push((
++                        DomRoot::from_ref(element),
++                        key.pseudo_element,
++                        StyleAnimation::from_animation(animation, index),
++                    ));
++                }
++            };
++            if subtree {
++                for (key, set) in sets.iter_mut() {
++                    collect(key, set);
++                }
++            } else {
++                let key = AnimationSetKey::new(root.to_opaque(), pseudo);
++                if let Some(set) = sets.get_mut(&key) {
++                    collect(&key, set);
++                }
++            }
++        }
++        for (target, pseudo, style) in pending {
++            let id = style.id;
++            let animation = WebAnimation::from_style(cx, &target, pseudo, style);
++            self.style_objects
++                .safe_borrow_mut(cx.no_gc())
++                .get_or_insert_with(Default::default)
++                .insert(id, Dom::from_ref(&*animation));
++        }
++    }
++
++    fn forget_style_animation(&self, id: u64) -> Option<DomRoot<WebAnimation>> {
++        if id == 0 {
++            return None;
++        }
++        let mut objects = self.style_objects.borrow_mut();
++        let map = objects.as_mut()?;
++        let object = map.remove(&id)?.as_rooted();
++        if map.is_empty() {
++            *objects = None;
++        }
++        Some(object)
++    }
++
++    pub(crate) fn cancel_style_animation(
++        &self,
++        no_gc: &NoGC,
++        owner: &Node,
++        pseudo: Option<PseudoElement>,
++        id: u64,
++    ) {
++        let _ = self.forget_style_animation(id);
++        let key = AnimationSetKey::new(owner.to_opaque(), pseudo);
++        let mut sets = self.sets.sets.write();
++        let Some(set) = sets.get_mut(&key) else {
++            return;
++        };
++        if let Some(animation) = set
++            .animations
++            .iter_mut()
++            .find(|entry| entry.script_id == id)
++        {
++            animation.state = AnimationState::Canceled;
++        } else if let Some(transition) = set
++            .transitions
++            .iter_mut()
++            .find(|entry| entry.script_id == id)
++        {
++            transition.state = AnimationState::Canceled;
++        } else {
++            return;
++        }
++        set.dirty = true;
++        drop(sets);
++        owner.dirty(no_gc, NodeDamage::Style);
++    }
++
+     pub(crate) fn track_web_animation(&self, window: &Window, animation: &WebAnimation) {
+         let was_empty = {
+             let mut tracked = self.web_animations.borrow_mut();
+@@ -500,6 +739,14 @@ impl AnimationManager {
+         for animation in set.animations.iter_mut() {
+             if animation.state == AnimationState::Running && animation.has_ended(now) {
+                 animation.state = AnimationState::Finished;
++                if animation.script_id != 0 &&
++                    !matches!(
++                        animation.fill_mode,
++                        AnimationFillMode::Forwards | AnimationFillMode::Both
++                    )
++                {
++                    let _ = self.forget_style_animation(animation.script_id);
++                }
+                 self.add_animation_event(
+                     key,
+                     animation,
+@@ -513,6 +760,7 @@ impl AnimationManager {
+         for transition in set.transitions.iter_mut() {
+             if transition.state == AnimationState::Running && transition.has_ended(now) {
+                 transition.state = AnimationState::Finished;
++                let _ = self.forget_style_animation(transition.script_id);
+                 self.add_transition_event(
+                     key,
+                     transition,
+@@ -747,7 +995,11 @@ impl AnimationManager {
+         // >       order.
+         //
+         // TODO: Interleave the CSS events once they carry scheduled times.
+-        playback_events.sort_by(|left, right| left.0.total_cmp(&right.0));
++        playback_events.sort_by(|left, right| {
++            left.0
++                .total_cmp(&right.0)
++                .then_with(|| left.1.composite_order(cx.no_gc(), &right.1))
++        });
+ 
+         // 7. Dispatch each of the events in events to dispatch at their corresponding
+         // target using the order established in the previous step.
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 5bcf473cd311e5b2c04b8bcbdfb8aae2ca6b234a..4dd7ff42ee2796c15127d0e2e01674e5c11d60bc 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5666,10 +5666,10 @@ impl Document {
+         &self.animation_manager
+     }
+ 
+-    pub(crate) fn update_animations_post_reflow(&self) {
++    pub(crate) fn update_animations_post_reflow(&self, cx: &mut JSContext) {
+         let current_timeline_value = self.current_animation_timeline_value();
+         self.animation_manager
+-            .do_post_reflow_update(&self.window, current_timeline_value);
++            .do_post_reflow_update(cx, &self.window, current_timeline_value);
+     }
+ 
+     pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index fc4bc4788dbb44b354f55603613913a398c0d00d..ca846d8ebbe9e744e1e4c265f951fbe551c13aae 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2988,7 +2988,7 @@ impl Window {
+             document.update_embeds_post_reflow(cx);
+         }
+ 
+-        document.update_animations_post_reflow();
++        document.update_animations_post_reflow(cx);
+ 
+         (
+             reflow_result.reflow_phases_run,
+diff --git a/components/script_bindings/webidls/CSSAnimation.webidl b/components/script_bindings/webidls/CSSAnimation.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..648bc5628c1d91d2bc6f91927f4a0dc098b1bc44
+--- /dev/null
++++ b/components/script_bindings/webidls/CSSAnimation.webidl
+@@ -0,0 +1,10 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/css-animations-2/#cssanimation
++
++[Exposed=Window, Pref="dom_web_animations_enabled"]
++interface CSSAnimation : Animation {
++  readonly attribute CSSOMString animationName;
++};
+diff --git a/components/script_bindings/webidls/CSSTransition.webidl b/components/script_bindings/webidls/CSSTransition.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..94d2b4e09cfcfe5fc6d0916ee61aa8c1bb21c70d
+--- /dev/null
++++ b/components/script_bindings/webidls/CSSTransition.webidl
+@@ -0,0 +1,10 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/css-transitions-2/#csstransition
++
++[Exposed=Window, Pref="dom_web_animations_enabled"]
++interface CSSTransition : Animation {
++  readonly attribute CSSOMString transitionProperty;
++};

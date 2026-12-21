@@ -11,17 +11,19 @@ Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com
 | Local [tryorder](full/tryorder.json.xz) | 82,620 / 95,184 (86.80%) | 94,949 / 120,442 (78.83%) | 95,884 / 128,648 (74.53%) | 1,919 | 273 | 319 |
 | Local [svgroot](full/svgroot.json.xz) | 83,369 / 95,184 (87.59%) | 95,872 / 120,442 (79.60%) | 96,836 / 128,648 (75.27%) | 1,942 | 40 | 319 |
 | Local [gridaxes](full/gridaxes.json.xz) | 83,904 / 95,184 (88.15%) | 96,535 / 120,442 (80.15%) | 97,522 / 128,648 (75.81%) | 1,939 | 6 | 319 |
+| Local [siblingsubtree](full/siblingsubtree.json.xz) | 84,668 / 95,184 (88.95%) | 97,512 / 120,442 (80.96%) | 98,575 / 128,648 (76.62%) | 1,898 | 14 | 319 |
+| Local [canvasmath](full/canvasmath.json.xz) | 85,307 / 95,184 (89.62%) | 98,305 / 120,442 (81.62%) | 99,441 / 128,648 (77.30%) | 1,890 | 9 | 319 |
 
-## Local [gridaxes](full/gridaxes.json.xz)
+## Local [canvasmath](full/canvasmath.json.xz)
 
 Each column counts that engine’s passes on the same URLs. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
 
 | Sample | URLs | Servo | Chrome | Safari | Firefox | Ladybird |
 |---|---:|---:|---:|---:|---:|---:|
-| Chrome and Safari | 95,184 | 83,904 (88.15%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
-| All three stable browsers | 92,701 | 82,965 (89.50%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
-| Any stable browser | 120,442 | 96,535 (80.15%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
-| All URLs | 128,648 | 97,522 (75.81%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
+| Chrome and Safari | 95,184 | 85,307 (89.62%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
+| All three stable browsers | 92,701 | 84,297 (90.93%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
+| Any stable browser | 120,442 | 98,305 (81.62%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
+| All URLs | 128,648 | 99,441 (77.30%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
 
 ## Focused rebase comparison
 
