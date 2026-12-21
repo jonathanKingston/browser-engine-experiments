@@ -1042,3 +1042,9 @@ Serve the [two-request check](bench/http-status.html) with a 200 response over H
 [Element Click](https://w3c.github.io/webdriver/#element-click) fires `input` before it reads the option’s selectedness. A single-select control selects the target option. A multi-select control toggles it. The `singleoption` patch reads both properties after synchronous listeners run.
 
 In the [required select](bench/webdriver-option.html), send two WebDriver Element Click commands to `#target`. The first click should log `input 0 false` followed by `change 1 true`. The second click should leave the selection unchanged without another `change` event. The [Linux comparison](results/focused/singleoption.json.gz) improved from five to six passing URLs and gained five passing assertions in `element_click/select.py`.
+
+### Object name reflection
+
+[HTMLObjectElement.name](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-object-name) reflects the `name` attribute as a DOMString with custom element reactions. The [object name check](bench/object-name.html) covers missing and empty values, string conversion, mutations and the child window. The initial name applies when creating the child. Later attribute changes leave its existing window name alone.
+
+In the [Linux comparison](results/focused/objectname.json.gz), `object-attributes.html` gained its last assertion and the reflection suite gained 38 more. Four of the ten URLs now pass. Document named access is separate and `nameditem-07.html` still fails.
