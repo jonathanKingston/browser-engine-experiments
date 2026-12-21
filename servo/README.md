@@ -324,6 +324,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 263. **Transform roots** are released in reverse order if component construction fails.
 264. **Grid padding** chooses once between normal and orthogonal percentage resolution for all four sides.
 265. **Grid axes** borrow the original size constraints in the item’s writing mode. Only measurement inputs and the padding and border sums need to be transposed.
+266. **Canvas shadows** paint a colored, offset copy of the source alpha before the source. Limit Gaussian blur to the renderer’s available coordinates and preserve existing pixels and clips across flushes.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -546,9 +547,17 @@ Against the rebuilt stage 144, the pair reduced instructions by 0.54%. The media
 
 The WPT pair compares stages 263 and 265 on 5,257 grid, alignment and flex URLs. No pass or assertion was lost. The single apparent gain in `flexbox-align-self-baseline-horiz-001a.xhtml` passed on both builds in a nine-page reverse repeat. There is no confirmed support gain from this change.
 
+### Canvas shadows
+
+[HTML’s drawing model](https://html.spec.whatwg.org/multipage/canvas.html#drawing-model) applies global alpha before [making the shadow](https://html.spec.whatwg.org/multipage/canvas.html#when-shadows-are-drawn). Apply offsets and blur in bitmap coordinates, then clip and composite the shadow and the source separately. The old rectangle and image path allocated an intermediate surface sized to the transformed object and discarded its drawing. The [Gaussian tolerance test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/html/canvas/element/manual/shadows/shadowBlur_gaussian_tolerance.1.html) crashed on a 60,000 × 60,000 rectangle outside a 400 × 400 canvas. It now passes.
+
+The [paired run](results/focused/shadowpaint.json.gz) compares stages 265 and 266 on 1,450 URLs. Complete passes rose from 1,192 to 1,312. Of the 120 gains, 114 also pass in Chrome, Safari and Firefox, and six in Chrome and Firefox. There were 116 newly passing assertions and no lost pages or assertions. The [drawing checks](bench/canvas-shadows.html) cover both sides of the renderer’s worker threshold. The [stress page](bench/canvas-shadow-stress.html) checks 100 blurred draws under a transformed clip. Use its `#bounds`, `#overscan`, `#limits` and `#paths` variants for thin canvases near the tile limits. These direct checks are separate from WPT.
+
+Vello CPU 0.4 requires single-threaded filtering. The first positive blur switches that target to a single thread. The renderer flushes accumulated filtered layers using an estimated 128 MiB budget, which allows one larger layer and excludes scratch and backing memory. The blur standard deviation is capped at 128 pixels and reduced further near the renderer’s coordinate limits. Recheck these bounds when Vello changes. Existing limits on very large unfiltered canvases and on destination-out through an isolated clip remain. Drop this patch when upstream handles clipped, transformed and off-canvas shadows for images, shapes and text.
+
 ## Replay a patch
 
-Use dedicated directories, Servo's [build prerequisites](https://book.servo.org/building/building.html) and a full WPT checkout at the revision in [pins.json](pins.json). The recorded builds used macOS arm64, Rust 1.99.1, Python 3.11, the dummy media backend and Servo's experimental WPT configuration. The runner uses the WPT project's Servo product with its temporary profile and test-only certificate settings. Use it only on a local WPT server. It leaves browser defaults alone.
+Use dedicated directories, Servo's [build prerequisites](https://book.servo.org/building/building.html) and a full WPT checkout at the revision in [pins.json](pins.json). The historical full runs and focused pairs through stage 265 used macOS arm64. Focused comparisons starting with 265 against 266 use Linux x86-64 and four WPT processes. Both use Rust 1.99.1, Python 3.11, the dummy media backend and Servo's experimental WPT configuration. Each before and after pair uses the same host and WPT revision. Keep scores from different platforms separate. The runner uses the WPT project's Servo product with its temporary profile and test-only certificate settings. Use it only on a local WPT server. It leaves browser defaults alone.
 
 ```sh
 out=.runs/servo-pair

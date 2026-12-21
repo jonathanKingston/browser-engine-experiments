@@ -1,0 +1,872 @@
+Subject: [PATCH] servo: Paint Canvas 2D shadows from the source alpha in bitmap space
+
+diff --git a/components/canvas/backend.rs b/components/canvas/backend.rs
+index c7f21984bd78427678b17c08b597a50df5f84362..2159fc29ead64c066c42b16f4505abbbabb89552 100644
+--- a/components/canvas/backend.rs
++++ b/components/canvas/backend.rs
+@@ -7,7 +7,8 @@ use paint_api::SerializableImageData;
+ use pixels::Snapshot;
+ use profile_traits::mem::ReportKind;
+ use servo_canvas_traits::canvas::{
+-    CompositionOptions, FillOrStrokeStyle, FillRule, LineOptions, Path, ShadowOptions, TextRun,
++    CompositionOptions, CompositionOrBlending, FillOrStrokeStyle, FillRule, LineOptions, Path,
++    ShadowOptions, TextRun,
+ };
+ use webrender_api::ImageDescriptor;
+ 
+@@ -22,7 +23,7 @@ pub(crate) struct CanvasStoreSizesPerType {
+ // This defines required methods for a DrawTarget. The prototypes are derived from the now-removed
+ // Azure backend's methods.
+ pub(crate) trait GenericDrawTarget {
+-    type SourceSurface;
++    type SourceSurface: Clone;
+ 
+     fn new(size: Size2D<u32>) -> Self;
+     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self;
+@@ -48,12 +49,11 @@ pub(crate) trait GenericDrawTarget {
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     );
+-    fn draw_surface_with_shadow(
+-        &self,
+-        surface: Self::SourceSurface,
+-        dest: &Point2D<f32>,
+-        shadow_options: ShadowOptions,
+-        composition_options: CompositionOptions,
++    fn draw_shadow(
++        &mut self,
++        shadow: ShadowOptions,
++        operation: CompositionOrBlending,
++        draw_source: impl FnOnce(&mut Self),
+     );
+     fn fill(
+         &mut self,
+@@ -65,7 +65,7 @@ pub(crate) trait GenericDrawTarget {
+     );
+     fn fill_text(
+         &mut self,
+-        text_runs: Vec<TextRun>,
++        text_runs: &[TextRun],
+         style: FillOrStrokeStyle,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+@@ -85,15 +85,15 @@ pub(crate) trait GenericDrawTarget {
+         &mut self,
+         path: &Path,
+         style: FillOrStrokeStyle,
+-        line_options: LineOptions,
++        line_options: &LineOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     );
+     fn stroke_text(
+         &mut self,
+-        text_runs: Vec<TextRun>,
++        text_runs: &[TextRun],
+         style: FillOrStrokeStyle,
+-        line_options: LineOptions,
++        line_options: &LineOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     );
+@@ -101,11 +101,10 @@ pub(crate) trait GenericDrawTarget {
+         &mut self,
+         rect: &Rect<f32>,
+         style: FillOrStrokeStyle,
+-        line_options: LineOptions,
++        line_options: &LineOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     );
+-    fn surface(&mut self) -> Self::SourceSurface;
+     fn image_descriptor_and_serializable_data(
+         &mut self,
+     ) -> (ImageDescriptor, SerializableImageData);
+diff --git a/components/canvas/canvas_data.rs b/components/canvas/canvas_data.rs
+index c39f34a1585b6f9912b6047a00e5c62a5acadf23..f4dcbda380a65b8626b87332f41d852e1bf14964 100644
+--- a/components/canvas/canvas_data.rs
++++ b/components/canvas/canvas_data.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use euclid::default::{Point2D, Rect, Size2D, Transform2D};
++use euclid::vec2;
+ use malloc_size_of::MallocSizeOfOps;
+ use paint_api::CrossProcessPaintApi;
+ use pixels::Snapshot;
+@@ -95,33 +96,31 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             snapshot
+         };
+ 
+-        let writer = |draw_target: &mut DrawTarget, transform| {
+-            write_image::<DrawTarget>(
+-                draw_target,
+-                snapshot,
+-                dest_rect,
+-                smoothing_enabled,
+-                composition_options,
+-                transform,
+-            );
++        if snapshot.size().is_empty() {
++            return;
++        }
++        let image_rect = Rect::from_size(snapshot.size().cast());
++        let surface = self
++            .draw_target
++            .create_source_surface_from_data(snapshot)
++            .unwrap();
++        // <https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-drawimage>
++        // Use nearest-neighbor interpolation when image smoothing is disabled.
++        let filter = if smoothing_enabled {
++            Filter::Bilinear
++        } else {
++            Filter::Nearest
+         };
+ 
+-        if shadow_options.need_to_draw_shadow() {
+-            let rect = Rect::new(
+-                Point2D::new(dest_rect.origin.x as f32, dest_rect.origin.y as f32),
+-                Size2D::new(dest_rect.size.width as f32, dest_rect.size.height as f32),
+-            );
+-
+-            self.draw_with_shadow(
+-                &rect,
+-                shadow_options,
+-                composition_options,
+-                transform,
+-                writer,
+-            );
+-        } else {
+-            writer(&mut self.draw_target, transform);
+-        }
++        self.draw_with_shadow(
++            surface,
++            shadow_options,
++            composition_options,
++            transform,
++            |target, surface, options, transform| {
++                target.draw_surface(surface, dest_rect, image_rect, filter, options, transform);
++            },
++        );
+     }
+ 
+     pub(crate) fn fill_text(
+@@ -129,19 +128,18 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+         text_bounds: Rect<f64>,
+         text_runs: Vec<TextRun>,
+         fill_or_stroke_style: FillOrStrokeStyle,
+-        _shadow_options: ShadowOptions,
++        shadow_options: ShadowOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     ) {
+-        self.maybe_bound_shape_with_pattern(
++        self.draw_shape(
+             fill_or_stroke_style,
++            shadow_options,
+             composition_options,
+             &text_bounds,
+             transform,
+-            |self_, style| {
+-                self_
+-                    .draw_target
+-                    .fill_text(text_runs, style, composition_options, transform);
++            |target, style, options, transform| {
++                target.fill_text(&text_runs, style, options, transform);
+             },
+         );
+     }
+@@ -152,23 +150,18 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+         text_runs: Vec<TextRun>,
+         fill_or_stroke_style: FillOrStrokeStyle,
+         line_options: LineOptions,
+-        _shadow_options: ShadowOptions,
++        shadow_options: ShadowOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     ) {
+-        self.maybe_bound_shape_with_pattern(
++        self.draw_shape(
+             fill_or_stroke_style,
++            shadow_options,
+             composition_options,
+             &text_bounds,
+             transform,
+-            |self_, style| {
+-                self_.draw_target.stroke_text(
+-                    text_runs,
+-                    style,
+-                    line_options,
+-                    composition_options,
+-                    transform,
+-                );
++            |target, style, options, transform| {
++                target.stroke_text(&text_runs, style, &line_options, options, transform);
+             },
+         );
+     }
+@@ -185,29 +178,16 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             return; // Paint nothing if gradient size is zero.
+         }
+ 
+-        if shadow_options.need_to_draw_shadow() {
+-            self.draw_with_shadow(
+-                rect,
+-                shadow_options,
+-                composition_options,
+-                transform,
+-                |new_draw_target, transform| {
+-                    new_draw_target.fill_rect(rect, style, composition_options, transform);
+-                },
+-            );
+-        } else {
+-            self.maybe_bound_shape_with_pattern(
+-                style,
+-                composition_options,
+-                &rect.cast(),
+-                transform,
+-                |self_, style| {
+-                    self_
+-                        .draw_target
+-                        .fill_rect(rect, style, composition_options, transform);
+-                },
+-            );
+-        }
++        self.draw_shape(
++            style,
++            shadow_options,
++            composition_options,
++            &rect.cast(),
++            transform,
++            |target, style, options, transform| {
++                target.fill_rect(rect, style, options, transform);
++            },
++        );
+     }
+ 
+     pub(crate) fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
+@@ -227,39 +207,16 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             return; // Paint nothing if gradient size is zero.
+         }
+ 
+-        if shadow_options.need_to_draw_shadow() {
+-            self.draw_with_shadow(
+-                rect,
+-                shadow_options,
+-                composition_options,
+-                transform,
+-                |new_draw_target, transform| {
+-                    new_draw_target.stroke_rect(
+-                        rect,
+-                        style,
+-                        line_options,
+-                        composition_options,
+-                        transform,
+-                    );
+-                },
+-            );
+-        } else {
+-            self.maybe_bound_shape_with_pattern(
+-                style,
+-                composition_options,
+-                &rect.cast(),
+-                transform,
+-                |self_, style| {
+-                    self_.draw_target.stroke_rect(
+-                        rect,
+-                        style,
+-                        line_options,
+-                        composition_options,
+-                        transform,
+-                    );
+-                },
+-            )
+-        }
++        self.draw_shape(
++            style,
++            shadow_options,
++            composition_options,
++            &rect.cast(),
++            transform,
++            |target, style, options, transform| {
++                target.stroke_rect(rect, style, &line_options, options, transform);
++            },
++        );
+     }
+ 
+     pub(crate) fn fill_path(
+@@ -267,7 +224,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+         path: &Path,
+         fill_rule: FillRule,
+         style: FillOrStrokeStyle,
+-        _shadow_options: ShadowOptions,
++        shadow_options: ShadowOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     ) {
+@@ -275,15 +232,14 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             return; // Paint nothing if gradient size is zero.
+         }
+ 
+-        self.maybe_bound_shape_with_pattern(
++        self.draw_shape(
+             style,
++            shadow_options,
+             composition_options,
+             &path.bounding_box(),
+             transform,
+-            |self_, style| {
+-                self_
+-                    .draw_target
+-                    .fill(path, fill_rule, style, composition_options, transform)
++            |target, style, options, transform| {
++                target.fill(path, fill_rule.clone(), style, options, transform);
+             },
+         )
+     }
+@@ -293,7 +249,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+         path: &Path,
+         style: FillOrStrokeStyle,
+         line_options: LineOptions,
+-        _shadow_options: ShadowOptions,
++        shadow_options: ShadowOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     ) {
+@@ -301,15 +257,14 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+             return; // Paint nothing if gradient size is zero.
+         }
+ 
+-        self.maybe_bound_shape_with_pattern(
++        self.draw_shape(
+             style,
++            shadow_options,
+             composition_options,
+             &path.bounding_box(),
+             transform,
+-            |self_, style| {
+-                self_
+-                    .draw_target
+-                    .stroke(path, style, line_options, composition_options, transform);
++            |target, style, options, transform| {
++                target.stroke(path, style, &line_options, options, transform);
+             },
+         )
+     }
+@@ -367,72 +322,73 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
+         );
+     }
+ 
+-    fn create_draw_target_for_shadow(&self, source_rect: &Rect<f32>) -> DrawTarget {
+-        self.draw_target.create_similar_draw_target(&Size2D::new(
+-            source_rect.size.width as i32,
+-            source_rect.size.height as i32,
+-        ))
+-    }
+-
+-    fn draw_with_shadow<F>(
+-        &self,
+-        rect: &Rect<f32>,
+-        shadow_options: ShadowOptions,
+-        composition_options: CompositionOptions,
++    /// <https://html.spec.whatwg.org/multipage/canvas.html#drawing-model>
++    fn draw_with_shadow<Source: Clone>(
++        &mut self,
++        source: Source,
++        shadow: ShadowOptions,
++        options: CompositionOptions,
+         transform: Transform2D<f64>,
+-        draw_shadow_source: F,
+-    ) where
+-        F: FnOnce(&mut DrawTarget, Transform2D<f64>),
+-    {
+-        let shadow_src_rect = transform.outer_transformed_rect(&rect.cast());
+-        // Because this comes from the rect on f32 precision, casting it down should be ok.
+-        let mut new_draw_target = self.create_draw_target_for_shadow(&shadow_src_rect.cast());
+-        let shadow_transform = transform
+-            .then(&Transform2D::identity().pre_translate(-shadow_src_rect.origin.to_vector()));
+-        draw_shadow_source(&mut new_draw_target, shadow_transform);
+-        self.draw_target.draw_surface_with_shadow(
+-            new_draw_target.surface(),
+-            &Point2D::new(
+-                shadow_src_rect.origin.x as f32,
+-                shadow_src_rect.origin.y as f32,
+-            ),
+-            shadow_options,
+-            composition_options,
+-        );
++        draw: impl Fn(&mut DrawTarget, Source, CompositionOptions, Transform2D<f64>),
++    ) {
++        if shadow.need_to_draw_shadow() {
++            // Shift the source in bitmap space, before any clipping. This also lets
++            // geometry outside the canvas cast a shadow inside the canvas.
++            let shifted = transform.then_translate(vec2(shadow.offset_x, shadow.offset_y));
++            // Use global alpha on the source, but only composite the resulting shadow.
++            let source_options = CompositionOptions {
++                composition_operation: CompositionOrBlending::Composition(
++                    CompositionStyle::SourceOver,
++                ),
++                ..options
++            };
++            self.draw_target
++                .draw_shadow(shadow, options.composition_operation, |target| {
++                    draw(target, source.clone(), source_options, shifted);
++                });
++        }
++        draw(&mut self.draw_target, source, options, transform);
+     }
+ 
+-    /// Push a clip to the draw target to respect the non-repeating bound (either x, y, or both)
+-    /// of the given pattern.
+-    fn maybe_bound_shape_with_pattern<F>(
++    fn draw_shape(
+         &mut self,
+         style: FillOrStrokeStyle,
+-        composition_options: CompositionOptions,
++        shadow: ShadowOptions,
++        options: CompositionOptions,
+         path_bound_box: &Rect<f64>,
+         transform: Transform2D<f64>,
+-        draw_shape: F,
+-    ) where
+-        F: FnOnce(&mut Self, FillOrStrokeStyle),
+-    {
++        draw: impl Fn(&mut DrawTarget, FillOrStrokeStyle, CompositionOptions, Transform2D<f64>),
++    ) {
++        // A non-repeating pattern bounds the source, including its shadow mask.
+         let x_bound = style.x_bound();
+         let y_bound = style.y_bound();
+-        // Clear operations are also unbounded.
+-        if matches!(
+-            composition_options.composition_operation,
+-            CompositionOrBlending::Composition(CompositionStyle::Clear)
+-        ) || (x_bound.is_none() && y_bound.is_none())
+-        {
+-            draw_shape(self, style);
++        let unbounded = (x_bound.is_none() && y_bound.is_none()) ||
++            options.composition_operation ==
++                CompositionOrBlending::Composition(CompositionStyle::Clear);
++        if unbounded {
++            self.draw_with_shadow(style, shadow, options, transform, draw);
+             return;
+         }
+-        let rect = Rect::from_size(Size2D::new(
++
++        let bounds = Rect::from_size(Size2D::new(
+             x_bound.unwrap_or(path_bound_box.size.width.ceil() as u32),
+             y_bound.unwrap_or(path_bound_box.size.height.ceil() as u32),
+         ))
+         .cast();
+-        let rect = transform.outer_transformed_rect(&rect);
+-        self.draw_target.push_clip_rect(&rect.cast());
+-        draw_shape(self, style);
+-        self.draw_target.pop_clip();
++        self.draw_with_shadow(
++            style,
++            shadow,
++            options,
++            transform,
++            |target, style, options, transform| {
++                let Some(rect) = transform.outer_transformed_rect(&bounds).try_cast() else {
++                    return;
++                };
++                target.push_clip_rect(&rect);
++                draw(target, style, options, transform);
++                target.pop_clip();
++            },
++        );
+     }
+ 
+     /// It reads image data from the canvas
+@@ -472,51 +428,6 @@ impl<D: GenericDrawTarget> Drop for CanvasData<D> {
+     }
+ }
+ 
+-/// It writes an image to the destination target
+-/// draw_target: the destination target where the image_data will be copied
+-/// image_data: Pixel information of the image to be written. It takes RGBA8
+-/// image_size: The size of the image to be written
+-/// dest_rect: Area of the destination target where the pixels will be copied
+-/// smoothing_enabled: It determines if smoothing is applied to the image result
+-/// premultiply: Determines whenever the image data should be premultiplied or not
+-fn write_image<DrawTarget: GenericDrawTarget>(
+-    draw_target: &mut DrawTarget,
+-    snapshot: Snapshot,
+-    dest_rect: Rect<f64>,
+-    smoothing_enabled: bool,
+-    composition_options: CompositionOptions,
+-    transform: Transform2D<f64>,
+-) {
+-    if snapshot.size().is_empty() {
+-        return;
+-    }
+-
+-    let image_rect = Rect::new(Point2D::zero(), snapshot.size().cast());
+-
+-    // From spec https://html.spec.whatwg.org/multipage/#dom-context-2d-drawimage
+-    // When scaling up, if the imageSmoothingEnabled attribute is set to true, the user agent should attempt
+-    // to apply a smoothing algorithm to the image data when it is scaled.
+-    // Otherwise, the image must be rendered using nearest-neighbor interpolation.
+-    let filter = if smoothing_enabled {
+-        Filter::Bilinear
+-    } else {
+-        Filter::Nearest
+-    };
+-
+-    let source_surface = draw_target
+-        .create_source_surface_from_data(snapshot)
+-        .unwrap();
+-
+-    draw_target.draw_surface(
+-        source_surface,
+-        dest_rect,
+-        image_rect,
+-        filter,
+-        composition_options,
+-        transform,
+-    );
+-}
+-
+ pub(crate) trait RectToi32 {
+     fn ceil(&self) -> Rect<f64>;
+ }
+diff --git a/components/canvas/peniko_conversions.rs b/components/canvas/peniko_conversions.rs
+index 91e80f2af65226e05afa7869e4d75f2ef651ac16..c42ba575bbeb67fd632dd72a9ee46c9caf740cf9 100644
+--- a/components/canvas/peniko_conversions.rs
++++ b/components/canvas/peniko_conversions.rs
+@@ -104,24 +104,16 @@ impl Convert<peniko::Mix> for BlendingStyle {
+     }
+ }
+ 
+-impl Convert<kurbo::Stroke> for LineOptions {
++impl Convert<kurbo::Stroke> for &LineOptions {
+     fn convert(self) -> kurbo::Stroke {
+-        let LineOptions {
+-            width,
+-            cap_style,
+-            join_style,
+-            miter_limit,
+-            dash,
+-            dash_offset,
+-        } = self;
+         kurbo::Stroke {
+-            width,
+-            join: join_style.convert(),
+-            miter_limit,
+-            start_cap: cap_style.convert(),
+-            end_cap: cap_style.convert(),
+-            dash_pattern: dash.iter().map(|x| *x as f64).collect(),
+-            dash_offset,
++            width: self.width,
++            join: self.join_style.convert(),
++            miter_limit: self.miter_limit,
++            start_cap: self.cap_style.convert(),
++            end_cap: self.cap_style.convert(),
++            dash_pattern: self.dash.iter().map(|x| *x as f64).collect(),
++            dash_offset: self.dash_offset,
+         }
+     }
+ }
+diff --git a/components/canvas/vello_cpu_backend.rs b/components/canvas/vello_cpu_backend.rs
+index 22cc63041d520da7df24467642bf1ded1a77d4d4..6ce5286602c5a6054e275ac4172830bd52832cce 100644
+--- a/components/canvas/vello_cpu_backend.rs
++++ b/components/canvas/vello_cpu_backend.rs
+@@ -19,6 +19,7 @@ use servo_canvas_traits::canvas::{
+     LineOptions, Path, ShadowOptions, TextRun,
+ };
+ use servo_config::pref;
++use vello_cpu::filter_effects::{Filter as VelloFilter, FilterPrimitive};
+ use vello_cpu::{RenderSettings, kurbo, peniko};
+ use webrender_api::{ImageDescriptor, ImageDescriptorFlags};
+ 
+@@ -52,7 +53,9 @@ pub(crate) struct VelloCPUDrawTarget {
+     ctx: vello_cpu::RenderContext,
+     resources: vello_cpu::Resources,
+     pixmap: vello_cpu::Pixmap,
+-    clips: Vec<(Path, kurbo::Affine)>,
++    clips: Vec<(Path, kurbo::Affine, peniko::Fill)>,
++    /// Upper bound on the filter pixmaps needed to render the pending scene.
++    pending_filter_bytes: u64,
+     state: State,
+ }
+ 
+@@ -80,10 +83,12 @@ impl VelloCPUDrawTarget {
+         }
+         f(self);
+         // push all clip layers back
+-        for (path, affine) in &self.clips {
++        for (path, affine, fill_rule) in &self.clips {
+             self.ctx.set_transform(*affine);
++            self.ctx.set_fill_rule(*fill_rule);
+             self.ctx.push_clip_layer(&path.0);
+         }
++        self.ctx.set_fill_rule(peniko::Fill::NonZero);
+     }
+ 
+     fn ensure_drawing(&mut self) {
+@@ -111,19 +116,74 @@ impl VelloCPUDrawTarget {
+         }
+     }
+ 
++    fn flush(&mut self, settings: RenderSettings) {
++        self.ignore_clips(|target| {
++            if target.state == State::Drawing {
++                target.ctx.flush();
++                target.ctx.render(&mut target.pixmap, &mut target.resources);
++                target.state = State::Rendered;
++            }
++            target.ctx = vello_cpu::RenderContext::new_with(
++                target.ctx.width(),
++                target.ctx.height(),
++                settings,
++            );
++            target.pending_filter_bytes = 0;
++        });
++    }
++
+     fn pixmap(&mut self) -> &[u8] {
+         if self.state == State::Drawing {
+-            self.ignore_clips(|self_| {
+-                self_.ctx.flush();
+-                self_.ctx.render(&mut self_.pixmap, &mut self_.resources);
+-                self_.ctx.reset_and_shrink();
+-                self_.state = State::Rendered;
+-            });
++            self.flush(*self.ctx.render_settings());
+         }
+ 
+         self.pixmap.data_as_u8_slice()
+     }
+ 
++    fn prepare_shadow_blur(&mut self, blur: f64) -> f32 {
++        // Vello CPU 0.4 uses 4×4 tiles and u16 coordinates. It pads the
++        // viewport on both sides by 3σ, then further expands the layer's
++        // bounds by 3σ. Each padding is rounded up to a whole tile.
++        // Vello's fast rectangle rasterizer emits the tile containing
++        // the right edge inclusively, even at a tile boundary. Horizontal
++        // extents also round up to 128 px depth buckets.
++        const TILE: u32 = 4;
++        const DEPTH_BUCKET_WIDTH: u32 = 128;
++        const MAX_SIGMA: f32 = 128.0;
++        let width = (u32::from(self.ctx.width()) + 1).next_multiple_of(TILE);
++        let height = u32::from(self.ctx.height()).next_multiple_of(TILE);
++        let max_width = u32::from(u16::MAX) / DEPTH_BUCKET_WIDTH * DEPTH_BUCKET_WIDTH;
++        let available = max_width
++            .saturating_sub(width)
++            .min(u32::from(u16::MAX).saturating_sub(height));
++        let max_padding = available / (3 * TILE) * TILE;
++        let sigma = ((blur / 2.0) as f32)
++            .min(MAX_SIGMA)
++            .min(max_padding as f32 / 3.0);
++        if sigma == 0.0 {
++            return 0.0;
++        }
++
++        // Vello retains every filtered layer until the scene is rendered.
++        // Batch them conservatively, allowing a single larger layer.
++        const MAX_FILTER_BYTES: u64 = 128 * 1024 * 1024;
++        let padding = ((3.0 * sigma).ceil() as u32).next_multiple_of(TILE);
++        let bytes = u64::from(width + 3 * padding) * u64::from(height + 3 * padding) * 4;
++        if self.ctx.is_multi_threaded() ||
++            (self.pending_filter_bytes > 0 &&
++                self.pending_filter_bytes + bytes > MAX_FILTER_BYTES)
++        {
++            // Filters require a single-threaded context. Keep using it
++            // after the first blur, preserving the backing pixels and clips.
++            self.flush(RenderSettings {
++                num_threads: 0,
++                ..*self.ctx.render_settings()
++            });
++        }
++        self.pending_filter_bytes += bytes;
++        sigma
++    }
++
+     fn size(&self) -> Size2D<u32> {
+         Size2D::new(self.ctx.width(), self.ctx.height()).cast()
+     }
+@@ -134,11 +194,15 @@ impl VelloCPUDrawTarget {
+             return false;
+         }
+         let viewport: Rect<f64> = Rect::from_size(self.get_size().cast());
+-        let Some(clip) = self.clips.iter().try_fold(viewport, |acc, (path, affine)| {
+-            let mut bez = path.0.clone();
+-            bez.apply_affine(*affine);
+-            acc.intersection(&bez.bounding_box().into())
+-        }) else {
++        let Some(clip) = self
++            .clips
++            .iter()
++            .try_fold(viewport, |acc, (path, affine, _)| {
++                let mut bez = path.0.clone();
++                bez.apply_affine(*affine);
++                acc.intersection(&bez.bounding_box().into())
++            })
++        else {
+             // clip makes no visible side effects
+             return false;
+         };
+@@ -175,6 +239,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+             resources: vello_cpu::Resources::new(),
+             pixmap: vello_cpu::Pixmap::new(size.width, size.height),
+             clips: Vec::new(),
++            pending_filter_bytes: 0,
+             state: State::Rendered,
+         }
+     }
+@@ -195,6 +260,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         // so we need to use every opportunity to shrink it
+         if self.is_viewport_cleared(rect, transform) {
+             self.ctx.reset_and_shrink();
++            self.pending_filter_bytes = 0;
+             self.clips.clear(); // no clips are affecting rendering
+             self.state = State::Drawing;
+             return;
+@@ -272,20 +338,45 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         })
+     }
+ 
+-    fn draw_surface_with_shadow(
+-        &self,
+-        _surface: Self::SourceSurface,
+-        _dest: &Point2D<f32>,
+-        _shadow_options: ShadowOptions,
+-        _composition_options: CompositionOptions,
++    /// <https://html.spec.whatwg.org/multipage/canvas.html#when-shadows-are-drawn>
++    fn draw_shadow(
++        &mut self,
++        shadow: ShadowOptions,
++        operation: CompositionOrBlending,
++        draw_source: impl FnOnce(&mut Self),
+     ) {
+-        log::warn!("no support for drawing shadows");
+-        /*
+-        We will need to do some changes to support drawing shadows with vello, as current abstraction is made for azure.
+-        In vello we do not need new draw target (we will use layers) and we need to pass whole rect.
+-        offsets will be applied to rect directly. shadow blur will be passed directly to let backend do transforms.
+-        */
+-        // self_.scene.draw_blurred_rounded_rect(self_.transform, rect, color, 0.0, sigma);
++        let sigma = self.prepare_shadow_blur(shadow.blur);
++        self.ensure_drawing();
++        let color: peniko::Color = shadow.color.convert();
++        if sigma == 0.0 {
++            // Isolate the shifted source from the destination, then replace
++            // its color while retaining its alpha, including globalAlpha.
++            self.ctx.push_blend_layer(operation.convert());
++            draw_source(self);
++            self.ctx.push_blend_layer(peniko::Compose::SrcIn.into());
++            self.ctx.set_transform(kurbo::Affine::IDENTITY);
++            self.ctx.set_paint(color);
++            self.ctx
++                .fill_rect(&kurbo::Rect::from_origin_size((0., 0.), self.size().cast()));
++            self.ctx.pop_layer();
++            self.ctx.pop_layer();
++            return;
++        }
++
++        let filter = VelloFilter::from_primitive(FilterPrimitive::DropShadowOnly {
++            dx: 0.0,
++            dy: 0.0,
++            std_deviation: sigma,
++            color,
++            edge_mode: Default::default(),
++        });
++        self.with_composition(operation, |target| {
++            // The blur radius is independent of the current transform.
++            target.ctx.set_transform(kurbo::Affine::IDENTITY);
++            target.ctx.push_filter_layer(filter);
++            draw_source(target);
++            target.ctx.pop_layer();
++        });
+     }
+ 
+     fn fill(
+@@ -308,7 +399,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+ 
+     fn fill_text(
+         &mut self,
+-        text_runs: Vec<TextRun>,
++        text_runs: &[TextRun],
+         style: FillOrStrokeStyle,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+@@ -317,7 +408,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         self.ctx.set_paint(paint(style, composition_options.alpha));
+         self.ctx.set_transform(transform.cast().into());
+         self.with_composition(composition_options.composition_operation, |self_| {
+-            for text_run in text_runs.iter() {
++            for text_run in text_runs {
+                 SHARED_FONT_CACHE.with(|font_cache| {
+                     let identifier = &text_run.font.identifier;
+                     if !font_cache.borrow().contains_key(identifier) {
+@@ -379,9 +470,10 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+     fn push_clip(&mut self, path: &Path, fill_rule: FillRule, transform: Transform2D<f64>) {
+         let affine = transform.cast().into();
+         self.ctx.set_transform(affine);
+-        self.ctx.set_fill_rule(fill_rule.convert());
++        let fill_rule = fill_rule.convert();
++        self.ctx.set_fill_rule(fill_rule);
+         self.ctx.push_clip_layer(&path.0);
+-        self.clips.push((path.clone(), affine));
++        self.clips.push((path.clone(), affine, fill_rule));
+         self.ctx.set_fill_rule(peniko::Fill::NonZero);
+     }
+ 
+@@ -401,7 +493,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         &mut self,
+         path: &Path,
+         style: FillOrStrokeStyle,
+-        line_options: LineOptions,
++        line_options: &LineOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     ) {
+@@ -416,9 +508,9 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+ 
+     fn stroke_text(
+         &mut self,
+-        text_runs: Vec<TextRun>,
++        text_runs: &[TextRun],
+         style: FillOrStrokeStyle,
+-        line_options: LineOptions,
++        line_options: &LineOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     ) {
+@@ -427,7 +519,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         self.ctx.set_stroke(line_options.convert());
+         self.ctx.set_transform(transform.cast().into());
+         self.with_composition(composition_options.composition_operation, |self_| {
+-            for text_run in text_runs.iter() {
++            for text_run in text_runs {
+                 SHARED_FONT_CACHE.with(|font_cache| {
+                     let identifier = &text_run.font.identifier;
+                     if !font_cache.borrow().contains_key(identifier) {
+@@ -465,7 +557,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         &mut self,
+         rect: &Rect<f32>,
+         style: FillOrStrokeStyle,
+-        line_options: LineOptions,
++        line_options: &LineOptions,
+         composition_options: CompositionOptions,
+         transform: Transform2D<f64>,
+     ) {
+@@ -503,18 +595,6 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
+         )
+     }
+ 
+-    fn surface(&mut self) -> Self::SourceSurface {
+-        self.pixmap(); // sync pixmap
+-        Arc::new(vello_cpu::Pixmap::from_parts(
+-            self.pixmap
+-                .clone()
+-                .take_rgba8(peniko::ImageAlphaType::AlphaPremultiplied),
+-            self.pixmap.width(),
+-            self.pixmap.height(),
+-            vello_cpu::PixelMetadata::new(peniko::ImageAlphaType::AlphaPremultiplied, true),
+-        ))
+-    }
+-
+     fn create_source_surface_from_data(&self, data: Snapshot) -> Option<Self::SourceSurface> {
+         Some(snapshot_as_pixmap(data))
+     }
