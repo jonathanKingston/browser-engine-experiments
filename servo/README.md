@@ -1013,6 +1013,16 @@ The [paired rerun](results/batches/gridaxes-siblingsubtree.json.gz) covered all 
 
 Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred at stage 265. Two of the 12 new reports reproduced in the paired run. Both involve `font-size: math` on an offscreen canvas, on the page and in a worker. Toggling the MathML preference at the boundary reproduced the failure independently of the Canvas shadow and pattern patches.
 
+### First 531 patches
+
+The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135. Servo needs 6,565 more net passes to exceed the pinned Ladybird score.
+
+All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
+
+The [paired rerun](results/batches/siblingsubtree-canvasmath-losses.json.gz) covered all 97 pages that lost a pass at either level or newly reported an error, timeout or crash. Fourteen of 28 page losses and 59 of 135 assertion losses repeated. Another 30 assertion losses appeared on the rerun. Thirteen previous crash reports cleared and eight new ones appeared, for nine total. Only the history traversal crash repeated among the eight new reports.
+
+Later focused checks recovered the file input and popover inside clamped lines, the flex baseline during font loading and two shape gradient cases. Dynamic MathML operator spacing and an SVG paragraph background still need corrections. The [support table](results/progress.md) keeps every original full result, including failures subsequently resolved in focused runs.
+
 ### History object restoration
 
 Stage 432 lets the history traversal test reach a state containing ImageData. Reading that state without its object table could stop Servo. Stages 565 and 566 handle missing data as a clone read failure and retain the tables with the live document. State after a full document eviction remains outside this change.
