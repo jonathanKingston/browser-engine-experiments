@@ -329,6 +329,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 268. **Filtered child indices** expose Stylo’s `:nth-child(An+B of S)` and `:nth-last-child()` matching in experimental builds and recheck sibling groups whose membership can change.
 269. **Sibling-dependent styles** recheck descendant subjects after a sibling mutation and track structural dependencies for direct children of a shadow root.
 270. **Implicit anchors on pseudo-elements** use the originating element’s box for automatic anchor queries and for normal queries with a position area.
+271. **Clipping of filtered groups** preserves source pixels outside an inherited clip until the filter has computed the group’s output.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -588,6 +589,14 @@ The [same 882 URLs](results/focused/siblingsubtree.json.gz) on stages 268 and 26
 The [paired Linux comparison](results/focused/pseudoorigin.json.gz) went from 37 to 46 complete passes on 61 URLs, with 235 of 263 assertions passing, up two. All nine new passes also pass in stable Chrome, Firefox and Safari. No passes were lost. The [dynamic offset test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/anchor-function-pseudo-element-implicit-anchor.html) checks both pseudo-elements after movement. Open the [direct check](bench/pseudo-anchor.html) with experimental features enabled for 14 geometry, fallback and hit-test checks. Seven passed before and all pass after.
 
 Combining a centered position area with an explicit anchor inset still fails in `position-anchor-normal-pseudo-element-implicit-003.html`. Popover anchors, remembered scroll offsets and `match-parent` remain separate. Drop this patch when upstream supports implicit origins across movement, sizing and both keyword modes.
+
+### Clipping of filtered groups
+
+[Filter Effects](https://drafts.csswg.org/filter-effects-1/#FilterProperty) applies clipping after filtering the group. Servo passed the inherited clip to WebRender on the output and again on the source. A box beyond the visible edge could no longer [cast a shadow into view](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/filter-effects/drop-shadow-clipped-001.html). Start a fresh clip chain for a filtered group’s contents and keep its own overflow clips. Hit testing still walks the captured clips, including those from reference frames.
+
+The [495-URL Linux comparison](results/focused/filteroutsets.json.gz) went from 269 to 275 complete passes with no losses. Five visual references now match, including two with passes in all three comparison browsers and three with passes in Chrome and Firefox. An additional fixed-position inline hit test gained one assertion and completed its page in this pair. It had already passed on the earlier Linux baseline, so it contributes no new coverage to the historical gap count.
+
+Open the [clipping fixture](bench/filter-clipping.html) at 640 × 640 CSS pixels and device scale 1. Each tile’s small marker should be lime. The larger samples check horizontal and vertical shadows, blur, nested opacity, clip paths, rounded clips and dynamic changes. Rendering improved from 3 to 16 passing tiles, with all 16 hit tests passing in both builds. Transformed shadow scaling is a separate issue. Drop this patch when upstream preserves filter source pixels and applies the inherited clip to the output with the same hit-test behavior.
 
 ## Replay a patch
 

@@ -1,0 +1,149 @@
+Subject: [PATCH] servo: Apply inherited clips to the output of filtered groups
+
+diff --git a/components/layout/display_list/hit_test.rs b/components/layout/display_list/hit_test.rs
+index 719dbe753545af0c6ae5af3022faf67c8893b811..6a6de2924e9a61f2f8b36a0c12d14ac0c72a3fe2 100644
+--- a/components/layout/display_list/hit_test.rs
++++ b/components/layout/display_list/hit_test.rs
+@@ -50,10 +50,9 @@ pub(crate) struct HitTest<'a> {
+     dom_position_candidate: Option<DomPositionCandidate>,
+     /// A cache of hit test results for shared clip nodes.
+     clip_hit_test_results: FxHashMap<ClipId, bool>,
+-    /// Collected reference frame clips. For painting, reference frame clips are handled
+-    /// by enclosing reference frames in stacking contexts, but we don't have that option
+-    /// here, so we must handle them manually.
+-    collected_reference_frame_clips: Vec<ClipId>,
++    /// Clips applied by enclosing WebRender stacking contexts during paint.
++    /// Hit testing must apply these even though the inner clip chain was reset.
++    captured_clips: Vec<ClipId>,
+ }
+ 
+ impl<'a> HitTest<'a> {
+@@ -70,7 +69,7 @@ impl<'a> HitTest<'a> {
+             items: Vec::new(),
+             dom_position_candidate: None,
+             clip_hit_test_results: FxHashMap::default(),
+-            collected_reference_frame_clips: Default::default(),
++            captured_clips: Default::default(),
+         };
+ 
+         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut hit_test);
+@@ -119,8 +118,8 @@ impl<'a> HitTest<'a> {
+     /// true if it is not clipped out or false if is clipped out.
+     fn hit_test_clip_id(&mut self, clip_id: ClipId) -> bool {
+         // Using the index here is necessary to avoid a double borrow of `self`.
+-        for index in 0..self.collected_reference_frame_clips.len() {
+-            if !self.hit_test_individual_clip_id(self.collected_reference_frame_clips[index]) {
++        for index in 0..self.captured_clips.len() {
++            if !self.hit_test_individual_clip_id(self.captured_clips[index]) {
+                 return false;
+             }
+         }
+@@ -176,31 +175,28 @@ impl<'a> HitTest<'a> {
+ }
+ 
+ impl PaintTraversalHandler for HitTest<'_> {
+-    /// `true` if we pushed a reference frame clip and `false` otherwise.
+-    type StackingContextState = bool;
++    /// Number of captured clips before entering the stacking context.
++    type StackingContextState = usize;
+ 
+     fn visit_stacking_context(
+         &mut self,
+         stacking_context: &StackingContext,
+     ) -> Self::StackingContextState {
++        let old_len = self.captured_clips.len();
+         if let Some(reference_frame_info) = stacking_context.reference_frame_info.as_ref() &&
+             reference_frame_info.captured_clip_id != ClipId::INVALID
+         {
+-            self.collected_reference_frame_clips
++            self.captured_clips
+                 .push(reference_frame_info.captured_clip_id);
+-            return true;
+         }
+-        false
++        if stacking_context.captures_filter_clip() {
++            self.captured_clips.push(stacking_context.clip_id);
++        }
++        old_len
+     }
+ 
+-    fn leave_stacking_context(
+-        &mut self,
+-        _: &TraversalState,
+-        pushed_reference_frame_clip: Self::StackingContextState,
+-    ) {
+-        if pushed_reference_frame_clip {
+-            self.collected_reference_frame_clips.pop();
+-        }
++    fn leave_stacking_context(&mut self, _: &TraversalState, old_len: Self::StackingContextState) {
++        self.captured_clips.truncate(old_len);
+     }
+ 
+     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
+diff --git a/components/layout/display_list/paint_traversal.rs b/components/layout/display_list/paint_traversal.rs
+index f209ac67379e986a593aad9f01fc1a4fe50011a6..ff5712754ef8a90a980f7aba3e7e9c5411453990 100644
+--- a/components/layout/display_list/paint_traversal.rs
++++ b/components/layout/display_list/paint_traversal.rs
+@@ -708,7 +708,11 @@ impl TraversalState {
+         Self {
+             origin: stacking_context.containing_block_origin,
+             spatial_id: stacking_context.scroll_tree_node_id,
+-            clip_id: stacking_context.clip_id,
++            clip_id: if stacking_context.captures_filter_clip() {
++                ClipId::INVALID
++            } else {
++                stacking_context.clip_id
++            },
+             text_decorations: stacking_context.text_decorations.clone(),
+             accumulated_opacity: self.accumulated_opacity *
+                 stacking_context
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 80f26f7f1bb28d1e4493e4be523476ed5c5f3bfa..e7273fafc647ee2b17b378b4defbfa4ef66bd4bd 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -576,6 +576,15 @@ impl StackingContext {
+         self.children.sort_by_key(|child| child.z_index)
+     }
+ 
++    /// The stacking context clips the filtered group as a whole. Its source
++    /// pixels can lie beyond that clip, e.g. a shadow cast back into view.
++    /// <https://drafts.csswg.org/filter-effects-1/#FilterProperty>
++    pub(crate) fn captures_filter_clip(&self) -> bool {
++        self.clip_id != ClipId::INVALID &&
++            self.fragment()
++                .is_some_and(|fragment| !fragment.style().get_effects().filter.0.is_empty())
++    }
++
+     fn print(&self, tree: &mut PrintTree) {
+         let fragment_string = match &self.fragment {
+             StackingContextFragments::Root => "Root".into(),
+@@ -926,7 +935,9 @@ impl BoxFragment {
+             .or(clip_id);
+ 
+         let containing_block = if clip_id.is_some() || spatial_id.is_some() {
+-            if let Some(clip_id) = clip_id {
++            if let Some(clip_id) = clip_id &&
++                style.get_effects().filter.0.is_empty()
++            {
+                 self.set_generated_clip_id(clip_id);
+             }
+             if let Some(spatial_id) = spatial_id {
+@@ -951,6 +962,18 @@ impl BoxFragment {
+             reference_frame_info,
+             parent_info,
+         );
++
++        // WebRender applies the stacking context's clip to the filter output.
++        // Start a fresh chain for the source, including any overflow clip that
++        // the filtered box itself establishes for its descendants.
++        let containing_block = if child_stacking_context.captures_filter_clip() {
++            &ContainingBlock {
++                clip_id: ClipId::INVALID,
++                ..*containing_block
++            }
++        } else {
++            containing_block
++        };
+         with_style.build_stacking_context_tree_for_children(
+             stacking_context_tree,
+             containing_block,
