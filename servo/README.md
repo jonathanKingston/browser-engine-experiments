@@ -1060,3 +1060,11 @@ With anchor positioning enabled, the [fixed box check](bench/anchor-visible.html
 [Conditional hiding](https://drafts.csswg.org/css-anchor-position-1/#position-visibility) with `anchor-valid` depends on a reference to the default anchor. The [reduction](bench/anchor-valid.html) changes anchor names, supplies fallback lengths and uses an explicitly named anchor. A fallback can resolve the size while a missing default still hides the box.
 
 The [Linux comparison](results/focused/validanchor.json.gz) improved from 19 to 21 of 22 URLs. The remaining `position-visibility-anchor-valid.tentative.html` expects hiding for an unused missing default in its fifth case. That case specifies a different anchor explicitly, so the patch follows the current draft and the newer `position-visibility-anchor-valid-001.html` cases 7 and 11. All original references remain in place.
+
+### Continue nested floats in columns
+
+[CSS Fragmentation](https://www.w3.org/TR/css-break-3/#parallel-flows) lets a float continue independently of a following block. Preserve the containing block’s ordinary height and the float’s paint order when splitting at a column boundary. The shared column walk can now handle nested floats whose contents fit its existing break rules.
+
+The [nested float reduction](bench/floatcolumns.html) checks the collapsed wrapper, overlapping backgrounds, resizing and hit testing. Run with CSS columns enabled. All seven checks pass. The broader direct controls passed 45/45 with all 4,176 float pixels matching their reference. The matched WPT run rose from 38 to 47 passing pages out of 65, with nine gains shared by all three major browsers and no losses. The extra [Class C break](https://www.w3.org/TR/css-break-3/#possible-breaks) in a clearance gap matched Chromium’s geometry and hit targets in a separate colored reduction.
+
+Direct multicolumn children, inline floats and floats that need their own break calculations remain outside this splitter. Clearance on a following sibling is a separate step.
