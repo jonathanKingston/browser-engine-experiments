@@ -1,0 +1,193 @@
+Subject: [PATCH] servo: Use Greek uppercasing rules for accents and vowels
+
+diff --git a/components/layout/flow/inline/text_transform.rs b/components/layout/flow/inline/text_transform.rs
+index a52318c43f27c2afacf9d619be5ab3f832b4f258..55dcacf90b0a1a5358876bdf700acaff7feb8b95 100644
+--- a/components/layout/flow/inline/text_transform.rs
++++ b/components/layout/flow/inline/text_transform.rs
+@@ -375,10 +375,139 @@ fn needs_context(text: &str, lang: &str, case: TextTransformCase) -> bool {
+     primary.eq_ignore_ascii_case("tr") ||
+         primary.eq_ignore_ascii_case("az") ||
+         primary.eq_ignore_ascii_case("lt") ||
+-        (case == TextTransformCase::Uppercase && primary.eq_ignore_ascii_case("hy")) ||
++        (case == TextTransformCase::Uppercase &&
++            (primary.eq_ignore_ascii_case("hy") || primary.eq_ignore_ascii_case("el"))) ||
+         (case == TextTransformCase::Lowercase && text.contains('Σ'))
+ }
+ 
++/// ICU's Greek uppercasing uses the accents of the preceding vowel and
++/// the presence of cased neighbours. Preserve those contexts while still
++/// delivering edits at the original character offsets.
++/// <https://icu.unicode.org/design/case/greek-upper>
++#[derive(Default)]
++struct GreekUppercase {
++    following_greek: bool,
++    preceding_letter: Option<(char, bool, usize)>,
++}
++
++impl GreekUppercase {
++    fn map(
++        &mut self,
++        c: char,
++        before: &str,
++        after: &str,
++        language: &LanguageIdentifier,
++    ) -> CharacterTransformIteration {
++        use arrayvec::ArrayString;
++        use icu_properties::props::Script;
++        const IOTA_SUBSCRIPT: char = '\u{345}';
++        let accent = |c| matches!(c, '\u{300}'..='\u{303}' | '\u{311}' | '\u{342}' | '\u{344}');
++        let diaeresis = |c| matches!(c, '\u{308}' | '\u{344}');
++        let is_mark = |c| {
++            accent(c) ||
++                diaeresis(c) ||
++                matches!(
++                    c,
++                    '\u{304}' | '\u{306}' | '\u{313}' | '\u{314}' | '\u{343}' | IOTA_SUBSCRIPT
++                )
++        };
++
++        if self.following_greek && is_mark(c) {
++            if c == IOTA_SUBSCRIPT {
++                return CharacterTransformIteration::one_to_one('Ι');
++            }
++            return CharacterTransformIteration::collapse(Utf32CodeUnits(1), None);
++        }
++        self.following_greek = matches!(c, '\u{370}'..='\u{3ff}' | '\u{1f00}'..='\u{1fff}' | 'Ω') &&
++            Script::for_char(c) == Script::Greek &&
++            CodePointSetData::new::<Cased>().contains(c);
++        let previous = self.preceding_letter.take();
++        if !self.following_greek {
++            return CharacterTransformIteration::case_mapped(c.to_uppercase());
++        }
++
++        // Only the presence of each kind of mark matters. Fold repetitions
++        // to bound the input window even for long sequences of combining marks.
++        let mut tonos = false;
++        let mut dialytika = false;
++        let mut subscript = false;
++        for mark in after.chars().take_while(|&m| is_mark(m)) {
++            tonos |= accent(mark);
++            dialytika |= diaeresis(mark);
++            subscript |= mark == IOTA_SUBSCRIPT;
++        }
++        let isolated = map_case(c, language, TextTransformCase::Uppercase);
++        let base = isolated.characters[0];
++        self.preceding_letter =
++            (!dialytika && !subscript).then_some((c, tonos, isolated.characters.len()));
++        let mut window = ArrayString::<24>::new();
++        let mut skip = 0;
++        // An accented vowel may add a diaeresis to the next iota or
++        // upsilon. Give ICU the pair and discard the already emitted prefix.
++        if matches!(base, 'Ι' | 'Υ') &&
++            let Some((previous, previous_accent, count)) = previous
++        {
++            skip = count;
++            window.push(previous);
++            if previous_accent {
++                window.push('\u{301}');
++            }
++        }
++        let mut trim = 0;
++        window.push(c);
++        if tonos {
++            window.push('\u{301}');
++        }
++        if dialytika {
++            window.push('\u{308}');
++        }
++        if subscript {
++            // It affects the vowel, but each subscript has its own DOM
++            // offset and emits a separate capital iota at that offset.
++            window.push(IOTA_SUBSCRIPT);
++            trim += 1;
++        }
++
++        // Only a standalone eta retains its accent. One cased neighbour
++        // supplies all the context needed to distinguish it from a word.
++        if matches!(base, 'Η' | 'Ή') {
++            let significant = |&c: &char| !CodePointSetData::new::<CaseIgnorable>().contains(c);
++            let cased = |c| CodePointSetData::new::<Cased>().contains(c);
++            if before.chars().rev().find(significant).is_some_and(cased) ||
++                after.chars().find(significant).is_some_and(cased)
++            {
++                window.push('Α');
++                trim += 1;
++            }
++        }
++
++        if window.len() == c.len_utf8() {
++            return isolated;
++        }
++        let mut mapped = ArrayString::<32>::new();
++        if CaseMapper::new()
++            .uppercase(&window, language)
++            .write_to(&mut mapped)
++            .is_err()
++        {
++            return isolated;
++        }
++        let mut letters = mapped.chars();
++        for _ in 0..trim {
++            letters.next_back();
++        }
++        for _ in 0..skip {
++            letters.next();
++        }
++        let mut output = CaseMappingSink::default();
++        if std::fmt::Write::write_str(&mut output, letters.as_str()).is_err() || output.0.is_empty()
++        {
++            return isolated;
++        }
++        CharacterTransformIteration::case_mapped(output.0.into_iter())
++    }
++}
++
+ /// The conditional entries in Unicode SpecialCasing.txt depend on nearby
+ /// characters. Work in source order so expansions and removed marks update
+ /// the same offset map as ordinary case changes, without buffering the run.
+@@ -401,6 +530,7 @@ fn contextual_case<'a>(
+         language
+             .script
+             .is_none_or(|script| script.as_str() == "Armn");
++    let mut greek = (!lower && language.language.as_str() == "el").then(GreekUppercase::default);
+     let mut source = text.chars();
+     let stops_dot_search =
+         |&c: &char| matches!(Class::for_char(c), Class::NotReordered | Class::Above);
+@@ -415,10 +545,16 @@ fn contextual_case<'a>(
+             source.next();
+         }
+         if !iteration.is_one_to_one() {
++            if let Some(greek) = &mut greek {
++                *greek = GreekUppercase::default();
++            }
+             return iteration;
+         }
+         let c = iteration.characters[0];
+         let after = source.as_str();
++        if let Some(greek) = &mut greek {
++            return greek.map(c, before, after, &language);
++        }
+         match c {
+             'Σ' if lower &&
+                 before.chars().rev().find(significant).is_some_and(cased) &&
+@@ -490,6 +626,20 @@ fn case_mapping_context_and_offsets() {
+             &[1, 0, 1, 1],
+         ),
+         ("el", TextTransformCase::Lowercase, "ΣΑΣ", "σας", &[1, 1, 1]),
++        (
++            "el",
++            TextTransformCase::Uppercase,
++            "άι ή ήμουν",
++            "ΑΪ Ή ΗΜΟΥΝ",
++            &[1; 10],
++        ),
++        (
++            "el-GR",
++            TextTransformCase::Uppercase,
++            "α\u{301}υ",
++            "ΑΥ\u{308}",
++            &[1, 0, 2],
++        ),
+     ] {
+         let iterations = contextual_case(
+             text.chars().map(CharacterTransformIteration::one_to_one),
