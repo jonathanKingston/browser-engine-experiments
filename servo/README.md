@@ -659,6 +659,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 593. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
 594. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
 595. **Reflect the embed name.** Connect `HTMLEmbedElement.name` to the element’s name attribute.
+596. **Include embedded elements in document named access.** Use the same eligibility rules for property lookup and enumeration, with an element’s ID before its name.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1148,3 +1149,9 @@ The [standalone test](bench/svg-object-size.html) places a 120 × 60 SVG in a 17
 [HTML’s legacy interfaces](https://html.spec.whatwg.org/multipage/obsolete.html#dom-embed-name) require `HTMLEmbedElement.name` to reflect the name attribute. Use the normal DOMString reflection helpers with custom element reactions. An absent attribute reads as the empty string. Assigning the empty string creates the attribute.
 
 The [standalone test](bench/embed-name.html) improved from 1/11 to 11/11. It covers mutations, live name collections, value conversion and detached elements. The [five-page Linux comparison](results/focused/embedname.json.gz) gained 38 assertions on `html/dom/reflection-embedded.html`. One of the five pages passed in full on each build. Named properties on the document are handled separately.
+
+### Object and embed document names
+
+[HTML’s named element filter](https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem-filter) includes embeds by name and objects by name or ID. An image needs a nonempty name for its ID to match. Use the same filter for document property lookup and collection membership. Follow the [specified order](https://html.spec.whatwg.org/multipage/dom.html#dom-document-namedItem-which) when a single element contributes both keys. Preserve the window result for a single iframe.
+
+[Named lookup](bench/document-named-items.html) improved from 5/27 to 27/27 and [adoption](bench/document-name-adoption.html) from 12/30 to 30/30. HTML uses membership in the document tree even for documents created with `createHTMLDocument()`. Chromium 156 missed some of those checks. The [Linux comparison](results/focused/nameditem.json.gz) improved from 14 to 21 passing pages out of 25, with 38 more assertions passing. Returning the same collection for repeated lookups is a separate change.
