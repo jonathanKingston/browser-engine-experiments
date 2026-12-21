@@ -7,11 +7,11 @@ from pathlib import Path
 
 from parity import changes, same_urls
 from servo_results import HEADER, encode, read, summary
-from servo_score import FULL, PINS, check_inventory, local_runs, reference, source_pins, targets
+from servo_score import FULL, PINS, check_inventory, full_sources, local_runs, reference, targets
 
 
 def record(stage, paths, directory=FULL):
-    sources = source_pins()
+    sources = full_sources()
     if stage not in sources:
         raise ValueError(f"Unknown stage {stage}")
     if len(paths) != 6:

@@ -72,3 +72,31 @@ class FullRunTests(unittest.TestCase):
             record("selectors", self.reports("selectors", os="linux"), self.folder)
         with self.assertRaisesRegex(ValueError, "order"):
             record("base", parts, self.folder)
+
+
+class ServoRebaseTests(unittest.TestCase):
+    def test_replay_pins_are_distinct_and_full_history_keeps_its_sources(self):
+        from servo_score import PREVIOUS, full_sources, previous_pins, source_pins
+        historical = previous_pins()
+        stage = PREVIOUS["comparison"]
+        old = source_pins(historical)
+        new = source_pins()
+        self.assertNotEqual(old[stage]["servo"], new[stage]["servo"])
+        self.assertEqual(old[stage]["stylo"], new[stage]["stylo"])
+        self.assertEqual(old[stage]["taffy"], new[stage]["taffy"])
+        for name in PREVIOUS["full_runs"]:
+            self.assertEqual(full_sources()[name], old[name])
+        self.assertEqual(full_sources()[PREVIOUS["through"]], new[PREVIOUS["through"]])
+
+    def test_rebase_preserves_each_selection_and_separates_changes(self):
+        from servo_score import rebase_runs
+        runs = dict(rebase_runs())
+        for name, (base, patched, upstream, rebased) in runs.items():
+            with self.subTest(name=name):
+                self.assertEqual(base.keys(), patched.keys())
+                self.assertEqual(base.keys(), upstream.keys())
+                self.assertEqual(base.keys(), rebased.keys())
+                self.assertEqual(list(changes(base, patched)), list(changes(upstream, rebased)))
+                self.assertEqual(list(changes(base, upstream)), list(changes(patched, rebased)))
+        self.assertTrue(list(changes(*runs["pincontrol"][:2])))
+        self.assertTrue(list(changes(*runs["rtcconfig"][::2])))

@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from servo_score import DATA, PINS, source_pins
+from servo_score import DATA, PINS, previous_pins, source_pins
 from setup import checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
@@ -38,19 +38,19 @@ def verify(repo, revision, tree):
         raise ValueError(f"Unstaged changes in {repo}")
 
 
-def prepare(out, sources=None, through=None):
+def prepare(out, sources=None, through=None, pins=PINS):
     """Resume only from known Git trees. Never reset a checkout."""
-    stages = PINS["patches"]
+    stages = pins["patches"]
     names = ["base"] + [stage["name"] for stage in stages]
     end = names.index(through) if through else len(stages)
     repos = SOURCES.copy()
-    if "taffy" in source_pins()[names[end]]:
+    if "taffy" in source_pins(pins)[names[end]]:
         repos["taffy"] = TAFFY_URL
     trees = {}
     for name, url in repos.items():
         repo = out / name
         if not repo.exists():
-            checkout(repo, sources / name if sources else url, PINS[name])
+            checkout(repo, sources / name if sources else url, pins[name])
         trees[name] = git(repo, "write-tree")
 
     base = {name: git(out / name, "rev-parse", "HEAD^{tree}") for name in repos}
@@ -60,13 +60,13 @@ def prepare(out, sources=None, through=None):
     if start > end:
         raise ValueError("Use a new directory for an earlier stage")
     for name in repos:
-        verify(out / name, PINS[name], trees[name])
+        verify(out / name, pins[name], trees[name])
     for index, stage in enumerate(stages[start:end], start + 1):
         for name, patch in stage["files"].items():
             git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
             git(out / name, "diff", "--cached", "--check")
         for name in repos:
-            verify(out / name, PINS[name], expected[index][name])
+            verify(out / name, pins[name], expected[index][name])
         print("Verified", stage["name"])
     return names[end]
 
@@ -118,12 +118,14 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sources", type=Path, help="read pins from local source clones")
     parser.add_argument("--through", choices=["base", *(s["name"] for s in PINS["patches"])])
+    parser.add_argument("--previous", action="store_true", help="use the original Servo pin and trees")
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--jobs", type=int, default=12)
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    stage = prepare(out, args.sources.resolve() if args.sources else None, args.through)
+    pins = previous_pins() if args.previous else PINS
+    stage = prepare(out, args.sources.resolve() if args.sources else None, args.through, pins)
     if args.build:
         build(out, stage, args.jobs)
 

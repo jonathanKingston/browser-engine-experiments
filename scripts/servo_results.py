@@ -8,7 +8,7 @@ from pathlib import Path
 
 from parity import changes, same_urls, score
 from replay_interop import status_digest
-from servo_score import PINS, RESULTS, reference, url_status
+from servo_score import PINS, PREVIOUS, RESULTS, reference, url_status
 
 FOCUS = RESULTS / "focused"
 HEADER = (
@@ -103,6 +103,9 @@ def render():
         "Each row compares adjacent builds on identical URLs. The runs overlap and vary in scope. "
         "Use the [full support table](progress.md) for the Ladybird comparison. "
         "Priority counts URLs that Chrome Stable and Safari Stable both pass.", "",
+        f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. "
+        f"Later pairs use `{PINS['servo'][:10]}`. "
+        "See the [separate upstream comparison](progress.md#focused-rebase-comparison).", "",
         *HEADER,
     ]
     previous = "base"

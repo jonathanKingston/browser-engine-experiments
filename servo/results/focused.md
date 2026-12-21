@@ -2,6 +2,8 @@
 
 Each row compares adjacent builds on identical URLs. The runs overlap and vary in scope. Use the [full support table](progress.md) for the Ladybird comparison. Priority counts URLs that Chrome Stable and Safari Stable both pass.
 
+Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db411`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
+
 | Patch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | [selectors](focused/selectors.json.gz) | 689 / 968 (71.18%) | 774 / 968 (79.96%) | 85 | 0 | 75 | 0 | 1,522 | 0 |

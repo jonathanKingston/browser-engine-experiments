@@ -10,7 +10,7 @@ The pin includes all 128,648 URLs selected by the Servo WPT runner for testharne
 
 A passing URL requires a standalone `PASS`, or `OK` with at least one subtest and every subtest passing. Timeouts, errors, crashes, missing implementations and skips remain in the denominator. A focused pair never updates the full score. A lead in a single area or priority column does not meet the overall target.
 
-The public nightly is a comparison point. The [Servo revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) for local changes matches the Servo source used in the Blitz experiments. Compare local patches to an unpatched build of that same revision on the same machine.
+The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [current revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. Compare local patches on the same machine and revision.
 
 ## Reproduce the comparison
 
@@ -31,6 +31,29 @@ To rebuild the reference, download each `raw_results_url` in [browsers.json](res
 python3 scripts/servo_score.py --import-reports .runs/servo-reports
 python3 scripts/servo_score.py --check
 ```
+
+## Comparing the Servo revisions
+
+The [rebase table](results/progress.md#focused-rebase-comparison) holds the same 144 local stages through `columnlegend` constant. The [four upstream changes](https://github.com/servo/servo/compare/eeea6a92549526fd70a8550caf68e0695ec1256f...d7997db4110b8e2e0470c4d8ee2c73c67105bad5) affect WebRTC configuration, WebGL extension handling and an opt-in storage SQL check. The two files shared with our patches at the cutoff are `Bindings.conf` and `ports/servoshell/prefs.rs`. They change different entries. None of the 159 stages through `svgroot` was superseded. Both pins use the same Stylo, Taffy and WPT revisions.
+
+Use separate output directories for each revision. Add `--build` to each replay command to save the four binaries.
+
+```sh
+for stage in base columnlegend
+do
+  python3 scripts/replay_servo.py --previous --out .runs/servo-old --through "$stage"
+  python3 scripts/replay_servo.py --out .runs/servo-new --through "$stage"
+done
+python3 scripts/servo_score.py --rebase-urls upstreamfocus > .runs/upstream.txt
+python3 scripts/servo_score.py --rebase-urls pincontrol > .runs/overlap.txt
+python3 scripts/servo_score.py --rebase-changes rtcconfig
+```
+
+Pass each URL list to the [focused runner](#replay-a-patch) for each binary. The 123 upstream cases cover WebRTC, WebGL, WebXR, storage, Web Storage and IndexedDB. The 75 overlap cases come from the eight stages that touch the two shared files. For each stage we took the ten URLs with the lowest SHA-256 of the UTF-8 path without its leading slash, then removed duplicates. Our series retains 37 extra pages and 181 extra assertions on both pins in this selection.
+
+Two diagnostics use different settings. `rtcconfig` reruns the WebRTC subset with `--binary-arg=--pref=dom_webrtc_enabled=true`, matching Servo's WebRTC test preference. `glfocus` mounts `tests/wpt/webgl/tests` from Servo under `/_webgl/` as an additional wptrunner manifest with empty metadata. The new storage check passed all 16 cases on both new binaries with `--headless --temporary-storage --exit --check-storage-sql-conformance about:blank`. The old pin lacks this command. None of these diagnostics counts toward the full score.
+
+The [original trees](previous.json) also preserve replay of the first 159 patch pairs. On a separate 590-page control through `svgroot`, the old and new patched builds each passed 376 pages with identical assertion results. Full runs from `base` through `tryorder` use the original pin. Later runs measure the combined change in upstream and local code.
 
 ## Patch series
 
