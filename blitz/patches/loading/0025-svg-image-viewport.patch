@@ -1,0 +1,260 @@
+Subject: Resolve viewport-relative SVG content in CSS pixels without a viewBox
+
+diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/svg.rs
+index 652e2d3..114a049 100644
+--- a/packages/blitz-dom/src/node/svg.rs
++++ b/packages/blitz-dom/src/node/svg.rs
+@@ -1,6 +1,7 @@
+ //! SVG image data and CSS intrinsic sizing for SVG.
+ 
+-use std::sync::Arc;
++use std::fmt::Write;
++use std::sync::{Arc, Mutex};
+ 
+ use usvg::roxmltree;
+ 
+@@ -108,12 +109,32 @@ pub struct SvgImageData {
+     pub tree: Arc<usvg::Tree>,
+     /// The dimensions declared on the root `<svg>` element.
+     pub intrinsic_dimensions: SvgIntrinsicDimensions,
++    viewport: Option<Box<ViewportSource>>,
++}
++
++// Only external SVGs without a viewBox and with relative lengths need
++// percentage resolution against the concrete object size. Share the
++// source but keep one most recent viewport per use of the image.
++#[derive(Debug)]
++struct ViewportSource {
++    source: Arc<str>,
++    root_start: usize,
++    cached: Mutex<Option<(usvg::Size, Arc<usvg::Tree>)>>,
++}
++
++impl Clone for ViewportSource {
++    fn clone(&self) -> Self {
++        Self {
++            source: self.source.clone(),
++            root_start: self.root_start,
++            cached: Mutex::default(),
++        }
++    }
+ }
+ 
+ impl SvgImageData {
+     /// Parse an SVG image from raw data, capturing both the rendered
+-    /// [`usvg::Tree`] and the declared root dimensions from a single XML
+-    /// parse.
++    /// [`usvg::Tree`] and the declared root dimensions.
+     ///
+     /// Like [`usvg::Tree::from_data`], gzip-compressed data (SVGZ) is
+     /// decompressed first.
+@@ -121,6 +142,15 @@ impl SvgImageData {
+         data: &[u8],
+         options: &usvg::Options,
+         resolvers: &usvg::Resolvers,
++    ) -> Result<Self, usvg::Error> {
++        Self::parse(data, options, resolvers, false)
++    }
++
++    pub(crate) fn parse(
++        data: &[u8],
++        options: &usvg::Options,
++        resolvers: &usvg::Resolvers,
++        external: bool,
+     ) -> Result<Self, usvg::Error> {
+         // Gzip magic bytes, matching the SVGZ detection in `usvg::Tree::from_data`.
+         let decompressed;
+@@ -139,6 +169,26 @@ impl SvgImageData {
+         let doc = roxmltree::Document::parse_with_options(text, xml_options)
+             .map_err(usvg::Error::ParsingFailed)?;
+         let intrinsic_dimensions = SvgIntrinsicDimensions::from_xmltree(&doc);
++        // Bound the extra source retained for resizing. Match the
++        // ordinary decode path for larger images.
++        const MAX_VIEWPORT_SOURCE: usize = 1024 * 1024;
++        let viewport = (external
++            && intrinsic_dimensions.view_box.is_none()
++            && !intrinsic_dimensions.degenerate_view_box
++            && ![intrinsic_dimensions.width, intrinsic_dimensions.height]
++                .iter()
++                .all(|len| {
++                    len.is_some_and(|v| v.unit != svgtypes::LengthUnit::Percent && v.number > 0.0)
++                })
++            && text.len() <= MAX_VIEWPORT_SOURCE
++            && text.contains('%'))
++        .then(|| {
++            Box::new(ViewportSource {
++                source: without_root_size(&doc).into(),
++                root_start: doc.root_element().range().start,
++                cached: Mutex::default(),
++            })
++        });
+         let tree = match usvg::Tree::from_xmltree(&doc, options, resolvers) {
+             // usvg's tree needs a positive viewport. A zero natural size
+             // is still a valid image, e.g. when CSS stretches a grid item.
+@@ -148,16 +198,60 @@ impl SvgImageData {
+                     .flatten()
+                     .any(|length| length.number == 0.0) =>
+             {
+-                usvg::Tree::from_str(&without_root_size(&doc), options, resolvers)?
++                let source;
++                let text = if let Some(viewport) = &viewport {
++                    &viewport.source
++                } else {
++                    source = without_root_size(&doc);
++                    source.as_str()
++                };
++                usvg::Tree::from_str(text, options, resolvers)?
+             }
+             result => result?,
+         };
+         Ok(Self {
+             tree: Arc::new(tree),
+             intrinsic_dimensions,
++            viewport,
+         })
+     }
+ 
++    /// Resolve percentages against the actual viewport for an SVG image
++    /// without a viewBox. None means the original tree can be used.
++    pub fn tree_for_viewport(
++        &self,
++        doc: &crate::BaseDocument,
++        width: f32,
++        height: f32,
++    ) -> Option<Arc<usvg::Tree>> {
++        let viewport = self.viewport.as_ref()?;
++        let size = usvg::Size::from_wh(width, height)?;
++        if let Some((prev, tree)) = viewport.cached.lock().ok()?.as_ref()
++            && *prev == size
++        {
++            return Some(tree.clone());
++        }
++        // usvg resolves descendant percentages from the SVG root.
++        // The validated root name ends at the first delimiter, even
++        // when a namespace prefix was used. Only insert numeric values.
++        let start = viewport.root_start;
++        let end = viewport
++            .source
++            .get(start..)?
++            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))?
++            + start;
++        let mut source = String::with_capacity(viewport.source.len() + 64);
++        source.push_str(&viewport.source[..end]);
++        write!(source, r#" width="{width}" height="{height}""#).ok()?;
++        source.push_str(&viewport.source[end..]);
++        let options = usvg::Options::default();
++        let font = crate::text::svg_fonts::SvgFontResolver::new(&doc.font_ctx);
++        let resolvers = crate::util::svg_resolvers(&font, None);
++        let tree = Arc::new(usvg::Tree::from_str(&source, &options, &resolvers).ok()?);
++        *viewport.cached.lock().ok()? = Some((size, tree.clone()));
++        Some(tree)
++    }
++
+     /// The intrinsic width in CSS px, present only when the root `<svg>`
+     /// declared an absolute (non-percentage) `width`.
+     pub fn intrinsic_width(&self) -> Option<f32> {
+diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
+index 8b859af..c1bd606 100644
+--- a/packages/blitz-dom/src/util.rs
++++ b/packages/blitz-dom/src/util.rs
+@@ -187,7 +187,25 @@ pub(crate) fn parse_svg(
+         &std::collections::HashMap<String, crate::node::ImageData>,
+     )>,
+ ) -> Result<crate::node::SvgImageData, usvg::Error> {
+-    let resolvers = usvg::Resolvers {
++    let font = crate::text::svg_fonts::SvgFontResolver::new(font_ctx);
++    let resolvers = svg_resolvers(&font, images);
++    crate::node::SvgImageData::parse(
++        source,
++        &usvg::Options::default(),
++        &resolvers,
++        images.is_none(),
++    )
++}
++
++#[cfg(feature = "svg")]
++pub(crate) fn svg_resolvers<'a>(
++    font: &'a dyn usvg::FontResolver,
++    images: Option<(
++        &'a crate::url::DocumentUrl,
++        &'a std::collections::HashMap<String, crate::node::ImageData>,
++    )>,
++) -> usvg::Resolvers<'a> {
++    usvg::Resolvers {
+         image_href: usvg::ImageHrefResolver {
+             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+             resolve_string: Box::new(move |href, _, _| {
+@@ -195,9 +213,8 @@ pub(crate) fn parse_svg(
+                 svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)
+             }),
+         },
+-        font: &crate::text::svg_fonts::SvgFontResolver::new(font_ctx),
+-    };
+-    crate::node::SvgImageData::from_data(source, &usvg::Options::default(), &resolvers)
++        font,
++    }
+ }
+ 
+ /// A loaded image as an image usvg can render
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 14b61bd..99912c1 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -1437,8 +1437,8 @@ impl ElementCx<'_, '_> {
+         let x = x + x_offset.px() as f64;
+         let y = y + y_offset.px() as f64;
+ 
+-        let viewport = svg_viewport_affine(svg, paint_size.width, paint_size.height);
+-        let transform = self.transform * Affine::translate(Vec2 { x, y }) * viewport;
++        let transform = self.transform * Affine::translate(Vec2 { x, y });
++        let viewport = || svg_viewport_affine(svg, paint_size.width, paint_size.height);
+ 
+         // An inline `<svg>`'s `transform` attribute is applied inside the tree, so its
+         // viewport clip is left to `overflow`.
+@@ -1450,12 +1450,19 @@ impl ElementCx<'_, '_> {
+                 x_offset.px(),
+                 y_offset.px(),
+                 |scene| {
+-                    self.draw_svg_image(scene, &svg.tree, transform);
++                    self.draw_svg_image(scene, &svg.tree, transform * viewport());
+                 },
+             );
+             return;
+         }
+ 
++        if svg.intrinsic_dimensions.degenerate_view_box
++            || paint_size.width <= 0.0
++            || paint_size.height <= 0.0
++        {
++            return;
++        }
++
+         // An SVG image's root viewport clips its content, as does the content box when
+         // the object-fit rect overflows it. The viewport is rounded out to whole pixels
+         // so its clip doesn't anti-alias the content's own edges a second time.
+@@ -1476,7 +1483,24 @@ impl ElementCx<'_, '_> {
+             None,
+             None,
+             |scene| {
+-                self.draw_svg_image(scene, &svg.tree, transform);
++                // Two natural dimensions also supply a synthesized viewBox.
++                if svg.intrinsic_aspect_ratio().is_some() {
++                    self.draw_svg_image(scene, &svg.tree, transform * viewport());
++                } else {
++                    // Without a viewBox one SVG user unit is one CSS px.
++                    // https://www.w3.org/TR/SVG2/coords.html#InitialCoordinateSystem
++                    let scale = self.scale * f64::from(self.style.effective_zoom.value());
++                    let resized = svg.tree_for_viewport(
++                        self.context.dom,
++                        paint_size.width / scale as f32,
++                        paint_size.height / scale as f32,
++                    );
++                    self.draw_svg_image(
++                        scene,
++                        resized.as_deref().unwrap_or(&svg.tree),
++                        transform * Affine::scale(scale),
++                    );
++                }
+             },
+         );
+     }

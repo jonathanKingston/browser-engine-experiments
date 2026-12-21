@@ -1,0 +1,196 @@
+Subject: Use the destination orientation for readable image and bitmap snapshots
+
+diff --git a/packages/blitz-dom/src/image_orientation.rs b/packages/blitz-dom/src/image_orientation.rs
+index 2b549e9..1ce9a37 100644
+--- a/packages/blitz-dom/src/image_orientation.rs
++++ b/packages/blitz-dom/src/image_orientation.rs
+@@ -59,6 +59,11 @@ pub(crate) fn use_original(style: &ComputedValues) -> bool {
+ }
+ 
+ impl BaseDocument {
++    /// Whether a canvas snapshot may also need the encoded orientation.
++    pub fn has_image_orientation(&self, image: &RasterImageData) -> bool {
++        self.image_orientations.contains_key(&image.data.id())
++    }
++
+     /// Select a raster for CSS painting. Cross-origin images always keep
+     /// the metadata orientation, regardless of the specified property.
+     pub fn raster_for_style<'a>(
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+index d31cc59..93024a5 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+@@ -100,6 +100,7 @@ fn decode(bytes: &[u8], flip_y: bool) -> Option<Source> {
+         height,
+         pixels: Some(Arc::new(bytes)),
+         origin_clean: true,
++        oriented: None,
+     })
+ }
+ 
+@@ -252,6 +253,7 @@ impl Options {
+             height,
+             pixels: None,
+             origin_clean: source.origin_clean,
++            oriented: None,
+         };
+         if let Some(bytes) = source.pixels
+             && x < i64::from(source.width)
+@@ -294,11 +296,12 @@ fn create(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
+                 width,
+                 height,
+                 origin_clean: true,
++                oriented: None,
+                 pixels: Some(Source::copy_rgba(width, height, bytes)?),
+             })
+         })?
+     } else {
+-        Source::snapshot(image, context)?
++        Source::snapshot(image, None, context)?
+     };
+     let source = source
+         .filter(|s| s.width != 0 && s.height != 0)
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+index 7d33361..8fa83f9 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -60,15 +60,37 @@ pub(super) struct Source {
+     pub(super) height: u32,
+     pub(super) pixels: Option<Arc<Vec<u8>>>,
+     pub(super) origin_clean: bool,
++    // Retain the immutable raster only when the destination can choose
++    // an alternate orientation. A crop or resize consumes this metadata.
++    pub(super) oriented: Option<Arc<RasterImageData>>,
+ }
+ 
+ impl Source {
+-    pub(super) fn snapshot(value: &JsValue, context: &mut Context) -> JsResult<Option<Self>> {
++    pub(super) fn snapshot(
++        value: &JsValue,
++        target: Option<&JsValue>,
++        context: &mut Context,
++    ) -> JsResult<Option<Self>> {
+         let object = value
+             .as_object()
+             .ok_or_else(|| type_error("Expected a canvas source"))?;
+         if object.is::<super::bitmap::ImageBitmap>() {
+-            return super::bitmap::snapshot(&object, context).map(Some);
++            let mut source = super::bitmap::snapshot(&object, context)?;
++            if let Some(target) = target
++                && let Some(image) = source.oriented.take()
++            {
++                let ctx = dom_ctx(context)?;
++                let doc = ctx.doc.borrow();
++                let raster = Self::for_target(&doc, &image, target)?;
++                if raster.data.id() != image.data.id() {
++                    return Ok(Self::from_raster(
++                        raster,
++                        source.origin_clean,
++                        &mut ctx.state.borrow_mut(),
++                    ));
++                }
++            }
++            return Ok(Some(source));
+         }
+         if let Some(canvas) = object.downcast_ref::<Offscreen>() {
+             return Ok(Some(Self::from_surface(canvas.bitmap.as_ref(), || {
+@@ -87,15 +109,22 @@ impl Source {
+             let Some(ImageData::Raster(image)) = el.image_data() else {
+                 return Ok(None);
+             };
+-            let Some(pixels) = Self::raster_pixels(image, &mut ctx.state.borrow_mut()) else {
+-                return Ok(None);
++            let readable = doc.can_read_image(image);
++            let oriented = doc.has_image_orientation(image);
++            // Select the pixels before premultiplication so repeated draws
++            // can keep hitting the same converted raster in either mode.
++            let raster = match target {
++                Some(target) if oriented => Self::for_target(&doc, image, target)?,
++                _ => image,
+             };
+-            return Ok(Some(Self {
+-                width: image.width,
+-                height: image.height,
+-                pixels: Some(pixels),
+-                origin_clean: doc.can_read_image(image),
+-            }));
++            let mut source = Self::from_raster(raster, readable, &mut ctx.state.borrow_mut());
++            if oriented
++                && target.is_none()
++                && let Some(source) = &mut source
++            {
++                source.oriented = Some(Arc::new(image.clone()));
++            }
++            return Ok(source);
+         }
+         if !is_canvas(el) {
+             return Err(type_error("Expected a canvas image source"));
+@@ -108,6 +137,38 @@ impl Source {
+         Ok(Some(Self::from_surface(bitmap, || el.canvas_dimensions())))
+     }
+ 
++    fn for_target<'a>(
++        doc: &'a blitz_dom::BaseDocument,
++        image: &'a RasterImageData,
++        target: &JsValue,
++    ) -> JsResult<&'a RasterImageData> {
++        let id = with_context(target, |cx| {
++            cx.canvas
++                .downcast_ref::<crate::dom::NodeRef>()
++                .map(|node| node.node_id)
++        })?;
++        if let Some(node) = id.and_then(|id| doc.get_node(id))
++            && let Some(style) = node.primary_styles()
++        {
++            return Ok(doc.raster_for_style(image, &style));
++        }
++        Ok(image)
++    }
++
++    fn from_raster(
++        image: &RasterImageData,
++        origin_clean: bool,
++        state: &mut crate::state::RuntimeState,
++    ) -> Option<Self> {
++        Some(Self {
++            width: image.width,
++            height: image.height,
++            pixels: Some(Self::raster_pixels(image, state)?),
++            origin_clean,
++            oriented: None,
++        })
++    }
++
+     pub(super) fn from_surface(
+         bitmap: Option<&CanvasBitmap>,
+         fallback: impl FnOnce() -> (u32, u32),
+@@ -118,6 +179,7 @@ impl Source {
+             height,
+             pixels: bitmap.and_then(CanvasBitmap::image_pixels).cloned(),
+             origin_clean: bitmap.is_none_or(CanvasBitmap::origin_clean),
++            oriented: None,
+         }
+     }
+ 
+@@ -172,7 +234,7 @@ fn draw_image(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
+     let Some((crop, origin, size)) = geometry else {
+         return Ok(JsValue::undefined());
+     };
+-    let Some(source) = Source::snapshot(&args[0], context)? else {
++    let Some(source) = Source::snapshot(&args[0], Some(this), context)? else {
+         return Ok(JsValue::undefined());
+     };
+     if source.width == 0 || source.height == 0 {
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
+index 5b7b191..6b94659 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
+@@ -39,7 +39,7 @@ fn create_pattern(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
+     } else {
+         to_rust_string(repetition, context)?
+     };
+-    let Some(source) = Source::snapshot(source, context)? else {
++    let Some(source) = Source::snapshot(source, Some(this), context)? else {
+         return Ok(JsValue::null());
+     };
+     if source.width == 0 || source.height == 0 {

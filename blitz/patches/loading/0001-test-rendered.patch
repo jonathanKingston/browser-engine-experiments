@@ -1,0 +1,183 @@
+Subject: Fire TestRendered after the initial reftest frames
+From: Nico Burns <nico@nicoburns.com>
+Source: https://github.com/DioxusLabs/blitz/pull/1550
+Adapted for the pinned virtual frame clock and event dispatch API.
+
+diff --git a/packages/blitz-vibey-script/src/document.rs b/packages/blitz-vibey-script/src/document.rs
+index d69cb76..a22f880 100644
+--- a/packages/blitz-vibey-script/src/document.rs
++++ b/packages/blitz-vibey-script/src/document.rs
+@@ -6,7 +6,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+ use std::sync::{Arc, Mutex};
+ use std::task::{Context as TaskContext, Waker};
+ 
+-use blitz_dom::{BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, EventDriver};
++use blitz_dom::{
++    BaseDocument, DocGuard, DocGuardMut, Document, DocumentConfig, EventDriver, NodeId,
++};
+ use blitz_html::{DocumentHtmlParser, HtmlProvider};
+ use blitz_traits::events::{DomEvent, UiEvent};
+ use blitz_traits::time::Timestamp;
+@@ -364,6 +366,24 @@ impl ScriptDocument {
+         self.arm_timer_thread();
+     }
+ 
++    /// Dispatch a simple (non-cancelable) event named `name` at the node
++    /// `target` to JavaScript event listeners, bubbling through its ancestors
++    /// if `bubbles` is set: the equivalent of
++    /// `target.dispatchEvent(new Event(name, { bubbles }))`.
++    pub fn dispatch_event(&mut self, target: NodeId, name: &str, bubbles: bool) {
++        let chain: Vec<NodeId> = {
++            let doc = self.inner.borrow();
++            if doc.get_node(target).is_none() {
++                return;
++            }
++            std::iter::successors(Some(target), |&id| doc.get_node(id)?.parent).collect()
++        };
++        if self.runtime.dispatch_simple_event(&chain, name, bubbles) {
++            self.request_redraw();
++            self.arm_timer_thread();
++        }
++    }
++
+     /// Find `<script>` elements in document order
+     fn collect_scripts(&self) -> Vec<PendingScript> {
+         let doc = self.inner.borrow();
+diff --git a/packages/blitz-vibey-script/src/runtime/events.rs b/packages/blitz-vibey-script/src/runtime/events.rs
+index f6073e0..5821d4d 100644
+--- a/packages/blitz-vibey-script/src/runtime/events.rs
++++ b/packages/blitz-vibey-script/src/runtime/events.rs
+@@ -335,12 +335,17 @@ impl ScriptRuntime {
+     /// Dispatch a simple event (e.g. `DOMContentLoaded`) targeting the document node
+     pub fn dispatch_document_event(&mut self, name: &str) -> bool {
+         let root_id = self.ctx.doc.borrow().root_node().id;
++        self.dispatch_simple_event(&[root_id], name, true)
++    }
++
++    /// Dispatch a simple, non-cancelable event along the target's ancestor chain.
++    pub fn dispatch_simple_event(&mut self, chain: &[NodeId], name: &str, bubbles: bool) -> bool {
+         let mut event_state = EventState::default();
+         let ran = self.dispatch_event_inner(
+-            &[root_id],
++            chain,
+             name,
+-            true,
+-            |ctx, target, context| create_event(ctx, name, true, false, target, context),
++            bubbles,
++            |ctx, target, context| create_event(ctx, name, bubbles, false, target, context),
+             &mut event_state,
+         );
+         if ran {
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 4a413de..dbe3488 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -574,6 +574,37 @@ fn dom_content_loaded_and_window_load_fire() {
+     assert_eq!(text_of_selector(&doc, "#out"), "dcl,load");
+ }
+ 
++#[test]
++fn dispatched_events_bubble_to_ancestors() {
++    let mut doc = doc_from_html(
++        r#"
++        <html><body>
++            <div id="target"></div>
++            <div id="out"></div>
++            <script>
++                const log = [];
++                const record = (name) => (event) => {
++                    log.push(`${name}:${event.type}:${event.target.id}`);
++                    document.getElementById("out").textContent = log.join(",");
++                };
++                document.getElementById("target").addEventListener("custom", record("target"));
++                document.body.addEventListener("custom", record("body"));
++            </script>
++        </body></html>
++        "#,
++    );
++    let target = doc.inner().query_selector("#target").unwrap().unwrap();
++
++    doc.dispatch_event(target, "custom", false);
++    assert_eq!(text_of_selector(&doc, "#out"), "target:custom:target");
++
++    doc.dispatch_event(target, "custom", true);
++    assert_eq!(
++        text_of_selector(&doc, "#out"),
++        "target:custom:target,target:custom:target,body:custom:target"
++    );
++}
++
+ #[test]
+ fn document_listener_receives_window_resize() {
+     let mut doc = doc_from_html(
+diff --git a/wpt/runner/src/test_runners/ref_test.rs b/wpt/runner/src/test_runners/ref_test.rs
+index 3503d2b..973a87f 100644
+--- a/wpt/runner/src/test_runners/ref_test.rs
++++ b/wpt/runner/src/test_runners/ref_test.rs
+@@ -249,33 +249,47 @@ const REFTEST_TIMER_BUDGET: Duration = Duration::from_secs(1);
+ /// scheduled this far in the future)
+ const FRAME: Duration = Duration::from_millis(16);
+ 
+-/// Run JS timers until the document is ready to be screenshotted, mirroring
+-/// wptrunner's `test-wait.js`: wait two animation frames after load, and if the
+-/// root element has the `reftest-wait` class, until that class is removed (and
+-/// then another two frames). Styles are resolved between timer callbacks, as a
+-/// browser would between frames, with animations driven by the document's
+-/// (virtual) clock.
++/// Mirror wptrunner's `test-wait.js`: wait two frames after load. If the
++/// root still has `reftest-wait`, fire a bubbling `TestRendered` event once
++/// and wait another two frames after the class is removed.
+ fn wait_for_screenshot_ready(document: &mut ScriptDocument) {
+     let mut settle_start = document.clock_now();
+     let mut waiting = false;
++    let mut test_rendered_fired = false;
+     pump_timers(document, REFTEST_TIMER_BUDGET, |doc| {
+-        let now = doc.clock_now();
+-        {
+-            let mut inner = doc.inner_mut();
+-            inner.resolve_frame(now);
+-            if has_reftest_wait(&inner) {
++        loop {
++            let now = doc.clock_now();
++            let reftest_wait = {
++                let mut inner = doc.inner_mut();
++                inner.resolve_frame(now);
++                has_reftest_wait(&inner)
++            };
++            if reftest_wait {
+                 waiting = true;
++            } else if waiting {
++                waiting = false;
++                settle_start = now;
++            }
++            let settle_deadline = settle_start + FRAME * 2;
++            let idle = doc
++                .next_timer_deadline()
++                .is_none_or(|deadline| deadline > settle_deadline);
++            if !reftest_wait {
++                return idle.then_some(());
++            }
++            if test_rendered_fired || (!idle && now < settle_deadline) {
+                 return None;
+             }
++            // There need not be a timer at the second frame boundary.
++            if now < settle_deadline {
++                doc.advance_clock_to(settle_deadline);
++                continue;
++            }
++            test_rendered_fired = true;
++            let root = doc.inner().try_root_element().map(|root| root.id)?;
++            doc.dispatch_event(root, "TestRendered", true);
++            // A listener can remove the class synchronously.
+         }
+-        if waiting {
+-            waiting = false;
+-            settle_start = now;
+-        }
+-        let settle_deadline = settle_start + FRAME * 2;
+-        doc.next_timer_deadline()
+-            .is_none_or(|deadline| deadline > settle_deadline)
+-            .then_some(())
+     });
+ 
+     document.advance_clock_to(settle_start + FRAME * 2);

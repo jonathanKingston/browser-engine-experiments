@@ -1,0 +1,297 @@
+Subject: Settle decode promises against the observed image request
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index eb906e0..695aeb4 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -437,6 +437,10 @@ pub struct BaseDocument {
+     /// Detached images queued for source selection at the next frame.
+     pub(crate) pending_image_updates: Vec<NodeId>,
+ 
++    /// Request generations for images with outstanding decode promises.
++    pub(crate) image_decodes: HashMap<NodeId, u64>,
++    pub(crate) next_image_decode: u64,
++
+     /// Deferred resources awaiting layout and proximity to the viewport.
+     pub(crate) lazy_loads: HashMap<NodeId, LazyLoad>,
+ 
+@@ -668,6 +672,8 @@ impl BaseDocument {
+             responsive_images: HashMap::new(),
+             lazy_loads: HashMap::new(),
+             pending_image_updates: Vec::new(),
++            image_decodes: HashMap::new(),
++            next_image_decode: 0,
+             pending_style_image_nodes: Vec::new(),
+             pending_critical_resources: HashSet::new(),
+             controls_to_form: HashMap::new(),
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 4a3258e..520efeb 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -360,6 +360,15 @@ impl DocumentMutator<'_> {
+                 .attribute_changed(&name.local, old_value, Some(value));
+         }
+ 
++        if !self.doc.image_decodes.is_empty()
++            && matches!(
++                name.expanded(),
++                nsname!("src") | nsname!("srcset") | nsname!("sizes")
++            )
++            && element.attr(name.local.clone()) != Some(value)
++        {
++            self.doc.image_decodes.remove(&node_id);
++        }
+         element.attrs.set(name.clone(), value);
+         if matches!(name.expanded(), nsname!("width") | nsname!("height")) {
+             element.resize_canvas_bitmap();
+@@ -549,6 +558,12 @@ impl DocumentMutator<'_> {
+         if !had_attr {
+             return;
+         }
++        if matches!(
++            name.expanded(),
++            nsname!("src") | nsname!("srcset") | nsname!("sizes")
++        ) {
++            self.doc.image_decodes.remove(&node_id);
++        }
+         if matches!(name.expanded(), nsname!("width") | nsname!("height")) {
+             element.resize_canvas_bitmap();
+         }
+diff --git a/packages/blitz-dom/src/srcset.rs b/packages/blitz-dom/src/srcset.rs
+index 2dc725b..336b1a5 100644
+--- a/packages/blitz-dom/src/srcset.rs
++++ b/packages/blitz-dom/src/srcset.rs
+@@ -47,6 +47,46 @@ impl BaseDocument {
+         Some((scale(width), scale(height)))
+     }
+ 
++    /// Observe the current image request without copying its URL or
++    /// starting a second decode. Only explicitly observed images need a
++    /// generation, even for large documents.
++    pub fn observe_image_decode(&mut self, id: NodeId) -> u64 {
++        *self.image_decodes.entry(id).or_insert_with(|| {
++            self.next_image_decode = self.next_image_decode.wrapping_add(1);
++            self.next_image_decode
++        })
++    }
++
++    /// Stop observing a request once its promises have been taken.
++    pub fn unobserve_image_decode(&mut self, id: NodeId, generation: u64) {
++        if self.image_decodes.get(&id) == Some(&generation) {
++            self.image_decodes.remove(&id);
++        }
++    }
++
++    /// Pending requests have no result. A replaced request must fail
++    /// even when it was replaced by an already cached image.
++    pub fn image_decode_result(&self, id: NodeId, generation: u64) -> Option<bool> {
++        use crate::node::NodeFlags;
++        if self.image_decodes.get(&id) != Some(&generation) {
++            return Some(false);
++        }
++        let Some(node) = self.get_node(id) else {
++            return Some(false);
++        };
++        if (!node.flags.is_in_document()
++            && node.flags.contains(NodeFlags::HAS_PENDING_IMAGE_UPDATE))
++            || node.flags.contains(NodeFlags::IMAGE_REQUEST_PENDING)
++            || self.lazy_loads.contains_key(&id)
++        {
++            return None;
++        }
++        Some(
++            !node.flags.contains(NodeFlags::IMAGE_REQUEST_BROKEN)
++                && self.natural_image_size(id).is_some(),
++        )
++    }
++
+     /// Whether the current request has completed, successfully or not.
+     /// <https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete>
+     pub fn image_complete(&self, id: NodeId) -> bool {
+diff --git a/packages/blitz-vibey-script/src/document.rs b/packages/blitz-vibey-script/src/document.rs
+index 1295e23..b26d9e9 100644
+--- a/packages/blitz-vibey-script/src/document.rs
++++ b/packages/blitz-vibey-script/src/document.rs
+@@ -334,7 +334,7 @@ impl ScriptDocument {
+     /// to dispatch, and a frame interval from now if it is animating.
+     pub fn next_frame_deadline(&self) -> Option<Timestamp> {
+         let inner = self.inner.borrow();
+-        if inner.has_pending_events() {
++        if inner.has_pending_events() || self.runtime.has_ready_image_decodes() {
+             Some(self.clock_now())
+         } else if inner.is_animating() {
+             Some(self.clock_now() + FRAME_INTERVAL)
+@@ -547,6 +547,7 @@ impl Document for ScriptDocument {
+             ran = true;
+         }
+ 
++        ran |= self.runtime.finish_image_decodes();
+         ran |= self.flush_pending_dom_events();
+         if self.runtime.run_due_timers() {
+             ran = true;
+diff --git a/packages/blitz-vibey-script/src/dom/element.rs b/packages/blitz-vibey-script/src/dom/element.rs
+index bf72cd2..ef6ca98 100644
+--- a/packages/blitz-vibey-script/src/dom/element.rs
++++ b/packages/blitz-vibey-script/src/dom/element.rs
+@@ -9,6 +9,9 @@ use super::{define_accessor, define_method, dom_ctx, js_str, node_wrapper, this_
+ mod attributes;
+ mod form_controls;
+ mod geometry;
++mod image;
++
++pub(crate) use image::ImageDecode;
+ mod markup;
+ mod scrolling;
+ mod selectors;
+@@ -585,6 +588,7 @@ pub(crate) fn init_image_proto(proto: &JsObject, context: &mut Context) {
+     super::constructor("Image", proto, 0, image, context);
+     init_resource_src(proto, context);
+     init_image_source_accessors(proto, context);
++    define_method(proto, "decode", 0, image::decode, context);
+     define_accessor(
+         proto,
+         "complete",
+diff --git a/packages/blitz-vibey-script/src/dom/element/image.rs b/packages/blitz-vibey-script/src/dom/element/image.rs
+new file mode 100644
+index 0000000..6acf6be
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/element/image.rs
+@@ -0,0 +1,40 @@
++//! Image decoding follows the document's request, independently of
++//! script-visible load and error listeners.
++//! <https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-decode>
++
++use super::{dom_ctx, this_node_id};
++use blitz_dom::NodeId;
++use boa_engine::builtins::promise::ResolvingFunctions;
++use boa_engine::object::builtins::JsPromise;
++use boa_engine::{Context, JsNativeError, JsResult, JsValue};
++
++pub(crate) struct ImageDecode {
++    pub id: NodeId,
++    pub generation: u64,
++    pub functions: ResolvingFunctions,
++}
++
++pub(super) fn decode(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let ctx = dom_ctx(context)?;
++    let id = this_node_id(this)?;
++    let generation = {
++        let mut doc = ctx.doc.borrow_mut();
++        if !doc
++            .get_node(id)
++            .and_then(|node| node.element_data())
++            .is_some_and(|el| el.is_html_img())
++        {
++            return Err(JsNativeError::typ()
++                .with_message("Expected an HTMLImageElement")
++                .into());
++        }
++        doc.observe_image_decode(id)
++    };
++    let (promise, functions) = JsPromise::new_pending(context);
++    ctx.state.borrow_mut().image_decodes.push(ImageDecode {
++        id,
++        generation,
++        functions,
++    });
++    Ok(promise.into())
++}
+diff --git a/packages/blitz-vibey-script/src/runtime.rs b/packages/blitz-vibey-script/src/runtime.rs
+index 8f16762..66ddaec 100644
+--- a/packages/blitz-vibey-script/src/runtime.rs
++++ b/packages/blitz-vibey-script/src/runtime.rs
+@@ -25,6 +25,7 @@ mod bootstrap;
+ mod css;
+ mod events;
+ mod fetch;
++mod images;
+ mod modules;
+ mod timers;
+ pub(crate) use timers::FRAME_INTERVAL;
+diff --git a/packages/blitz-vibey-script/src/runtime/images.rs b/packages/blitz-vibey-script/src/runtime/images.rs
+new file mode 100644
+index 0000000..1f5ace9
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/runtime/images.rs
+@@ -0,0 +1,67 @@
++//! Complete decode promises on the next poll, outside the DOM event queue.
++
++use super::{ScriptRuntime, report_js_error};
++use crate::dom::dom_exception;
++use boa_engine::JsValue;
++
++impl ScriptRuntime {
++    pub(crate) fn has_ready_image_decodes(&self) -> bool {
++        let state = self.ctx.state.borrow();
++        if state.image_decodes.is_empty() {
++            return false;
++        }
++        let doc = self.ctx.doc.borrow();
++        state.image_decodes.iter().any(|entry| {
++            doc.image_decode_result(entry.id, entry.generation)
++                .is_some()
++        })
++    }
++
++    pub(crate) fn finish_image_decodes(&mut self) -> bool {
++        let mut ready = Vec::new();
++        {
++            let mut state = self.ctx.state.borrow_mut();
++            if state.image_decodes.is_empty() {
++                return false;
++            }
++            let mut doc = self.ctx.doc.borrow_mut();
++            for entry in state.image_decodes.extract_if(.., |entry| {
++                doc.image_decode_result(entry.id, entry.generation)
++                    .is_some()
++            }) {
++                let success = doc.image_decode_result(entry.id, entry.generation) == Some(true);
++                ready.push((entry, success));
++            }
++            for (entry, _) in &ready {
++                doc.unobserve_image_decode(entry.id, entry.generation);
++            }
++        }
++        if ready.is_empty() {
++            return false;
++        }
++        // Constructing the exception and running jobs can both enter JS.
++        let context = &mut self.context;
++        for (entry, success) in ready {
++            let result = if success {
++                entry
++                    .functions
++                    .resolve
++                    .call(&JsValue::undefined(), &[], context)
++            } else {
++                dom_exception(context, "EncodingError", "Image decoding failed")
++                    .into_opaque(context)
++                    .and_then(|error| {
++                        entry
++                            .functions
++                            .reject
++                            .call(&JsValue::undefined(), &[error], context)
++                    })
++            };
++            if let Err(error) = result {
++                report_js_error(&self.ctx, context, "image decode", &error);
++            }
++        }
++        self.run_jobs("image decode");
++        true
++    }
++}
+diff --git a/packages/blitz-vibey-script/src/state.rs b/packages/blitz-vibey-script/src/state.rs
+index 9ecd7da..b5a7107 100644
+--- a/packages/blitz-vibey-script/src/state.rs
++++ b/packages/blitz-vibey-script/src/state.rs
+@@ -78,6 +78,8 @@ pub(crate) struct RuntimeState {
+     pub canvas_contexts: HashMap<NodeId, JsObject>,
+     /// Last premultiplied raster used as a canvas source, keyed by blob id.
+     pub canvas_image: Option<(u64, Arc<Vec<u8>>)>,
++    /// Only populated by HTMLImageElement.decode().
++    pub image_decodes: Vec<crate::dom::element::ImageDecode>,
+     /// The document's single JS Selection wrapper.
+     pub selection: Option<JsObject>,
+     /// Event listeners registered on nodes, keyed by node id then event type.

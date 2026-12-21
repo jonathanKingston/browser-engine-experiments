@@ -1,0 +1,134 @@
+Subject: Map paired HTML dimensions to a fallback aspect ratio for replaced elements
+
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 79c09a8..93a52d2 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -1409,6 +1409,28 @@ impl Node {
+         if let Some(el) = self.data.downcast_element() {
+             if crate::layout::replaced::is_replaced_element(el) {
+                 flags |= stylo_taffy::StyleFlags::IS_REPLACED;
++                // A fallback ratio is used until the resource provides a
++                // natural one. Broken images rendered as text ignore it.
++                let ignore_fallback = match el.rendered_image() {
++                    Some(super::ImageData::Raster(_)) => true,
++                    #[cfg(feature = "svg")]
++                    Some(super::ImageData::Svg(image)) => {
++                        image.viewbox_aspect_ratio().is_some()
++                            || (image.intrinsic_width().is_some()
++                                && image.intrinsic_height().is_some())
++                    }
++                    _ => {
++                        el.name.local == local_name!("canvas")
++                            || (self.flags.contains(NodeFlags::IMAGE_REQUEST_BROKEN)
++                                && el.is_html_img()
++                                && el
++                                    .attr(local_name!("alt"))
++                                    .is_some_and(|alt| !alt.is_empty()))
++                    }
++                };
++                if ignore_fallback {
++                    flags |= stylo_taffy::StyleFlags::IGNORE_FALLBACK_RATIO;
++                }
+             }
+             if el.name.local == local_name!("button") {
+                 flags |= stylo_taffy::StyleFlags::IS_BUTTON;
+diff --git a/packages/blitz-dom/src/stylo/presentational_hints.rs b/packages/blitz-dom/src/stylo/presentational_hints.rs
+index dd23a04..b40b04f 100644
+--- a/packages/blitz-dom/src/stylo/presentational_hints.rs
++++ b/packages/blitz-dom/src/stylo/presentational_hints.rs
+@@ -329,6 +329,10 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+     #[cfg(feature = "svg")]
+     let mut svg_hint = style::properties::SourcePropertyDeclaration::default();
+ 
++    // Collect the ratio while parsing the dimensions. The image and
++    // video mapping excludes percentages, whereas canvas uses integers.
++    let mut ratio_width = None;
++    let mut ratio_height = None;
+     for attr in elem.attrs() {
+         let name = &attr.name.local;
+         let value = attr.value.as_str();
+@@ -482,6 +486,15 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+             let is_cell = matches_tag!(tag, "td" | "th");
+             let ignoring_zero = is_cell || (is_width && *tag == local_name!("table"));
+             if let Some(length) = parse_size_attr(value, ignoring_zero) {
++                if (is_image_input || matches_tag!(tag, "img" | "video"))
++                    && let LengthPercentage::Length(px) = &length
++                {
++                    if is_width {
++                        ratio_width = px.to_px_if_absolute();
++                    } else {
++                        ratio_height = px.to_px_if_absolute();
++                    }
++                }
+                 hints.push(if is_width {
+                     PropertyDeclaration::Width(size(length))
+                 } else {
+@@ -677,6 +690,29 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+         }
+     }
+ 
++    // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
++    if elem.name.expanded() == nsname!(html:"canvas") {
++        ratio_width = elem
++            .attr(local_name!("width"))
++            .and_then(parse_pixels)
++            .map(|n| n as f32);
++        ratio_height = elem
++            .attr(local_name!("height"))
++            .and_then(parse_pixels)
++            .map(|n| n as f32);
++    }
++    if let (Some(width), Some(height)) = (ratio_width, ratio_height) {
++        use style::values::generics::{position::PreferredRatio, ratio::Ratio};
++        use style::values::specified::{AspectRatio, NonNegativeNumber};
++        hints.push(PropertyDeclaration::AspectRatio(Box::new(AspectRatio {
++            auto: true,
++            ratio: PreferredRatio::Ratio(Ratio(
++                NonNegativeNumber::new(width),
++                NonNegativeNumber::new(height),
++            )),
++        })));
++    }
++
+     if let Some(lang) = lang {
+         hints.push(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
+     }
+diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrapper.rs
+index 025e5c8..ab8a31e 100644
+--- a/packages/stylo_taffy/src/wrapper.rs
++++ b/packages/stylo_taffy/src/wrapper.rs
+@@ -36,6 +36,8 @@ bitflags! {
+         const IS_BUTTON_INPUT = 1 << 4;
+         /// A button participating in normal flow.
+         const SHRINK_WRAP_BUTTON = 1 << 5;
++        /// Ignore the fallback in `auto <ratio>` for this replaced content.
++        const IGNORE_FALLBACK_RATIO = 1 << 6;
+     }
+ }
+ 
+@@ -174,6 +176,11 @@ impl<T: Deref<Target = ComputedValues>> From<T> for TaffyStyloStyle<T> {
+ impl<T: Deref<Target = ComputedValues>> From<TaffyStyloStyle<T>> for taffy::Style<Atom> {
+     fn from(value: TaffyStyloStyle<T>) -> Self {
+         let mut style = convert::to_taffy_style(&value.style);
++        if value.flags.contains(StyleFlags::IGNORE_FALLBACK_RATIO)
++            && value.style.get_position().aspect_ratio.auto
++        {
++            style.aspect_ratio = None;
++        }
+         value.layout_wm().transpose_style(&mut style);
+         style.item_is_replaced = value.flags.contains(StyleFlags::IS_REPLACED);
+         style
+@@ -299,7 +306,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T>
+ 
+     #[inline]
+     fn aspect_ratio(&self) -> Option<f32> {
+-        let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio);
++        let preferred = self.style.get_position().aspect_ratio;
++        if preferred.auto && self.flags.contains(StyleFlags::IGNORE_FALLBACK_RATIO) {
++            return None;
++        }
++        let ratio = convert::aspect_ratio(preferred);
+         self.layout_wm().logical_aspect_ratio(ratio)
+     }
+ 
