@@ -149,3 +149,11 @@ class ParityTests(unittest.TestCase):
                 self.assertEqual(row["after_test"], row["after_ref"])
         self.assertEqual([r["test"] for r in images if r["before_ref"] != r["after_ref"]],
                          ["css/css-tables/visibility-collapse-colspan-003.html"])
+
+    def test_saved_tables(self):
+        from parity import BROWSERS, OMITTED, load_reference, render
+
+        browsers = {name: load_reference(name) for name in BROWSERS}
+        tables = render(browsers, set(OMITTED.read_text().splitlines()))
+        for name, data in tables.items():
+            self.assertEqual(data, (RESULTS / name).read_text())
