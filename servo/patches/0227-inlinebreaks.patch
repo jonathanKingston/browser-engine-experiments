@@ -1,0 +1,525 @@
+Subject: [PATCH] servo: Apply the inline word-break and line-break rules in paragraph context
+
+diff --git a/components/layout/flow/inline/line_breaker.rs b/components/layout/flow/inline/line_breaker.rs
+index 064345e2829f94fbe7484137582306ac0a847da0..2e0bc04f9a375e578772b03c98f5a537357d474f 100644
+--- a/components/layout/flow/inline/line_breaker.rs
++++ b/components/layout/flow/inline/line_breaker.rs
+@@ -2,78 +2,112 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::iter::Peekable;
+ use std::ops::Range;
+ 
++use icu_locale_core::LanguageIdentifier;
+ use icu_segmenter::LineSegmenter;
+-use icu_segmenter::options::LineBreakOptions;
++use icu_segmenter::iterators::LineBreakIterator;
++use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
++use icu_segmenter::scaffold::Utf8;
+ use servo_base::text::Utf8CodeUnits;
++use smallvec::SmallVec;
++use style::computed_values::line_break::T as LineBreak;
++use style::computed_values::word_break::T as WordBreak;
++use style::properties::style_structs::InheritedText;
++
++/// A forward-only cursor through the paragraph. Breaking an isolated span
++/// would lose context at its edges, for instance in the middle of a word.
++struct LineBreakCursor<'text> {
++    strictness: LineBreakStrictness,
++    words: LineBreakWordOption,
++    breaks: Peekable<LineBreakIterator<'static, 'text, Utf8>>,
++}
+ 
+-pub(crate) struct LineBreaker {
+-    linebreaks: Vec<Utf8CodeUnits>,
+-    current_linebreak_offset: usize,
+-    /// Whether or not the line breaker should include a break at this starting index.
++/// Use at most one cursor per combination of CSS line breaking rules. The
++/// common, uniform paragraph needs no heap allocation for the cursors.
++pub(super) struct LineBreaker<'text> {
++    text: &'text str,
++    locale: Option<LanguageIdentifier>,
++    breakers: SmallVec<[LineBreakCursor<'text>; 1]>,
++    /// A preserved space can supply a break even if the next run uses a
++    /// different policy.
+     additional_break_at_start: Option<Utf8CodeUnits>,
+ }
+ 
+-impl LineBreaker {
+-    pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
+-        let line_segmenter = LineSegmenter::new_auto(options);
++impl<'text> LineBreaker<'text> {
++    pub(super) fn new(text: &'text str, locale: Option<LanguageIdentifier>) -> Self {
+         Self {
+-            // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
+-            // > For consistency with the grapheme, word, and sentence segmenters, there is always a
+-            // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
+-            // > opportunity.
+-            //
+-            // Skip this first line break opportunity, as it isn't interesting to us.
+-            linebreaks: line_segmenter
+-                .segment_str(string)
+-                .skip(1)
+-                .map(|offset| Utf8CodeUnits(offset as u32))
+-                .collect(),
+-            current_linebreak_offset: 0,
++            text,
++            locale,
++            breakers: SmallVec::new(),
+             additional_break_at_start: None,
+         }
+     }
+ 
+-    pub(crate) fn advance_to_linebreaks_in_range(
++    pub(super) fn advance_to_linebreaks_in_range(
+         &mut self,
+-        text_range: Range<Utf8CodeUnits>,
+-    ) -> &[Utf8CodeUnits] {
+-        let linebreaks_in_range = self.linebreaks_in_range_after_current_offset(text_range);
+-        self.current_linebreak_offset = linebreaks_in_range.end;
+-        &self.linebreaks[linebreaks_in_range]
++        style: &InheritedText,
++        range: Range<Utf8CodeUnits>,
++    ) -> impl Iterator<Item = Utf8CodeUnits> {
++        let strictness = match style.line_break {
++            LineBreak::Loose => LineBreakStrictness::Loose,
++            LineBreak::Auto | LineBreak::Normal => LineBreakStrictness::Normal,
++            LineBreak::Strict => LineBreakStrictness::Strict,
++            LineBreak::Anywhere => LineBreakStrictness::Anywhere,
++        };
++        let words =
++            if style.word_break == WordBreak::BreakAll && style.line_break != LineBreak::Anywhere {
++                LineBreakWordOption::BreakAll
++            } else {
++                // Keep-all filters individual breaks and break-word only affects overflow.
++                LineBreakWordOption::Normal
++            };
++        self.advance(strictness, words, range)
+     }
+ 
+-    fn linebreaks_in_range_after_current_offset(
+-        &self,
+-        text_range: Range<Utf8CodeUnits>,
+-    ) -> Range<usize> {
+-        assert!(text_range.start <= text_range.end);
+-
+-        let mut linebreaks_range = self.current_linebreak_offset..self.linebreaks.len();
+-
+-        while self.linebreaks[linebreaks_range.start] < text_range.start &&
+-            linebreaks_range.len() > 1
+-        {
+-            linebreaks_range.start += 1;
+-        }
+-
+-        let mut ending_linebreak_index = linebreaks_range.start;
+-        while self.linebreaks[ending_linebreak_index] < text_range.end &&
+-            ending_linebreak_index < self.linebreaks.len() - 1
+-        {
+-            ending_linebreak_index += 1;
+-        }
+-        linebreaks_range.end = ending_linebreak_index;
+-        linebreaks_range
++    fn advance(
++        &mut self,
++        strictness: LineBreakStrictness,
++        words: LineBreakWordOption,
++        range: Range<Utf8CodeUnits>,
++    ) -> impl Iterator<Item = Utf8CodeUnits> {
++        assert!(range.start <= range.end);
++        let index = self
++            .breakers
++            .iter()
++            .position(|b| b.strictness == strictness && b.words == words);
++        let index = index.unwrap_or_else(|| {
++            let mut options = LineBreakOptions::default();
++            options.content_locale = self.locale.as_ref();
++            options.strictness = Some(strictness);
++            options.word_option = Some(words);
++            let mut breaks = LineSegmenter::new_auto(options).segment_str(self.text);
++            // The first boundary at zero is not a line breaking opportunity.
++            breaks.next();
++            self.breakers.push(LineBreakCursor {
++                strictness,
++                words,
++                breaks: breaks.peekable(),
++            });
++            self.breakers.len() - 1
++        });
++
++        // A boundary at the end belongs to the next segment, which may have
++        // different rules. The final boundary of the paragraph is never needed.
++        let breaks = &mut self.breakers[index].breaks;
++        let end = (range.end.0 as usize).min(self.text.len());
++        std::iter::from_fn(move || breaks.next_if(|offset| *offset < end))
++            .skip_while(move |offset| *offset < range.start.0 as usize)
++            .map(|offset| Utf8CodeUnits(offset as u32))
+     }
+ 
+-    pub(crate) fn set_additional_break_at_start(&mut self, index: Utf8CodeUnits) {
++    pub(super) fn set_additional_break_at_start(&mut self, index: Utf8CodeUnits) {
+         debug_assert!(self.additional_break_at_start.is_none());
+         self.additional_break_at_start = Some(index);
+     }
+ 
+-    pub(crate) fn take_additional_break_at_start(&mut self) -> Option<Utf8CodeUnits> {
++    pub(super) fn take_additional_break_at_start(&mut self) -> Option<Utf8CodeUnits> {
+         self.additional_break_at_start.take()
+     }
+ }
+@@ -82,96 +116,81 @@ impl LineBreaker {
+ mod test {
+     use super::*;
+ 
+-    fn linebreaks_in_range_after_current_offset(
+-        linebreaker: &LineBreaker,
++    fn breaks(
++        breakers: &mut LineBreaker<'_>,
++        option: LineBreakWordOption,
+         range: Range<u32>,
+-    ) -> Range<usize> {
+-        linebreaker.linebreaks_in_range_after_current_offset(
+-            Utf8CodeUnits(range.start)..Utf8CodeUnits(range.end),
+-        )
++    ) -> Vec<u32> {
++        breakers
++            .advance(
++                LineBreakStrictness::Normal,
++                option,
++                Utf8CodeUnits(range.start)..Utf8CodeUnits(range.end),
++            )
++            .map(|offset| offset.0)
++            .collect()
+     }
+ 
+     #[test]
+-    fn test_linebreaker_ranges() {
+-        let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
+-        assert_eq!(linebreaker.linebreaks, [Utf8CodeUnits(4), Utf8CodeUnits(7)]);
+-        assert_eq!(
+-            linebreaks_in_range_after_current_offset(&linebreaker, 0..5),
+-            0..1
+-        );
+-        // The last linebreak should not be included for the text range we are interested in.
+-        assert_eq!(
+-            linebreaks_in_range_after_current_offset(&linebreaker, 0..7),
+-            0..1
+-        );
+-
+-        let linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
+-        assert_eq!(
+-            linebreaker.linebreaks,
+-            [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
+-        );
+-        assert_eq!(
+-            linebreaks_in_range_after_current_offset(&linebreaker, 0..5),
+-            0..1
+-        );
+-        assert_eq!(
+-            linebreaks_in_range_after_current_offset(&linebreaker, 0..7),
+-            0..2
+-        );
++    fn inline_breaks_use_the_whole_paragraph() {
++        let mut breakers = LineBreaker::new("abcde f", None);
++        let normal = LineBreakWordOption::Normal;
++        assert!(breaks(&mut breakers, normal, 0..2).is_empty());
+         assert_eq!(
+-            linebreaks_in_range_after_current_offset(&linebreaker, 0..9),
+-            0..2
+-        );
+-
+-        assert_eq!(
+-            linebreaks_in_range_after_current_offset(&linebreaker, 4..9),
+-            0..2
++            breaks(&mut breakers, LineBreakWordOption::BreakAll, 2..4),
++            [2, 3]
+         );
++        assert_eq!(breaks(&mut breakers, normal, 4..7), [6]);
++        assert_eq!(breakers.breakers.len(), 2);
++    }
+ 
+-        std::panic::catch_unwind(|| {
+-            let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
+-            linebreaks_in_range_after_current_offset(&linebreaker, 5..2);
+-        })
+-        .expect_err("Reversed range should cause an assertion failure.");
++    #[test]
++    fn switching_back_skips_intervening_breaks() {
++        let mut breakers = LineBreaker::new("abc def ghi", None);
++        let normal = LineBreakWordOption::Normal;
++        let break_all = LineBreakWordOption::BreakAll;
++        assert_eq!(breaks(&mut breakers, break_all, 0..2), [1]);
++        assert_eq!(breaks(&mut breakers, normal, 2..7), [4]);
++        assert_eq!(breaks(&mut breakers, break_all, 7..11), [8, 9, 10]);
++        assert_eq!(breakers.breakers.len(), 2);
+     }
+ 
+-    fn advance_to_linebreaks_in_range(
+-        linebreaker: &mut LineBreaker,
+-        range: Range<u32>,
+-    ) -> &[Utf8CodeUnits] {
+-        linebreaker
+-            .advance_to_linebreaks_in_range(Utf8CodeUnits(range.start)..Utf8CodeUnits(range.end))
++    #[test]
++    fn test_linebreaker_ranges() {
++        let in_range = |text, range| {
++            let mut breakers = LineBreaker::new(text, None);
++            breaks(&mut breakers, LineBreakWordOption::Normal, range)
++        };
++        assert_eq!(in_range("abc def", 0..5), [4]);
++        // The last linebreak should not be included for the text range we are interested in.
++        assert_eq!(in_range("abc def", 0..7), [4]);
++        assert_eq!(in_range("abc d def", 0..5), [4]);
++        assert_eq!(in_range("abc d def", 0..7), [4, 6]);
++        assert_eq!(in_range("abc d def", 0..9), [4, 6]);
++        assert_eq!(in_range("abc d def", 4..9), [4, 6]);
++        assert_eq!(in_range("abc d def", 5..9), [6]);
++        assert!(in_range("", 0..0).is_empty());
++
++        std::panic::catch_unwind(|| in_range("abc def", 5..2))
++            .expect_err("Reversed range should cause an assertion failure.");
+     }
+ 
+     #[test]
+     fn test_linebreaker_stateful_advance() {
+-        let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
+-        assert_eq!(
+-            linebreaker.linebreaks,
+-            [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
+-        );
+-        assert!(
+-            advance_to_linebreaks_in_range(&mut linebreaker, 0..7) ==
+-                &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
+-        );
+-        assert!(advance_to_linebreaks_in_range(&mut linebreaker, 8..9).is_empty());
++        let mut breakers = LineBreaker::new("abc d def", None);
++        let normal = LineBreakWordOption::Normal;
++        assert_eq!(breaks(&mut breakers, normal, 0..7), [4, 6]);
++        assert!(breaks(&mut breakers, normal, 8..9).is_empty());
+ 
+         // We've already advanced, so a range from the beginning shouldn't affect things.
+-        assert!(advance_to_linebreaks_in_range(&mut linebreaker, 0..9).is_empty());
+-
+-        linebreaker.current_linebreak_offset = 0;
++        assert!(breaks(&mut breakers, normal, 0..9).is_empty());
+ 
+         // Sending a value out of range shouldn't break things.
+-        assert!(
+-            advance_to_linebreaks_in_range(&mut linebreaker, 0..999) ==
+-                &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
+-        );
+-
+-        linebreaker.current_linebreak_offset = 0;
+-
++        let mut breakers = LineBreaker::new("abc d def", None);
++        assert_eq!(breaks(&mut breakers, normal, 0..999), [4, 6]);
+         std::panic::catch_unwind(|| {
+-            let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
+-            advance_to_linebreaks_in_range(&mut linebreaker, 2..0);
++            let mut breakers = LineBreaker::new("abc d def", None);
++            breaks(&mut breakers, normal, 2..0);
+         })
+         .expect_err("Reversed range should cause an assertion failure.");
+     }
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 3be55b799eb04ec44bb5a7547ef1df0e92a4d411..8b600f373fc7303080c58f0f99b8cd080326b2d0 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -94,7 +94,6 @@ use construct::InlineFormattingContextBuilder;
+ use fonts::{BaselineSet, FontMetrics, FontRef, ShapedTextSlice, TypographicMode};
+ use icu_locale_core::LanguageIdentifier;
+ use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
+-use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
+ use inline_box::{InlineBox, InlineBoxContainerState, InlineBoxIdentifier, InlineBoxes};
+ use layout_api::LayoutNode;
+ use line::{
+@@ -105,10 +104,8 @@ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
+ use style::Zero;
+-use style::computed_values::line_break::T as LineBreak;
+ use style::computed_values::text_wrap_mode::T as TextWrapMode;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+-use style::computed_values::word_break::T as WordBreak;
+ use style::context::{QuirksMode, SharedStyleContext};
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+@@ -2172,43 +2169,15 @@ impl InlineFormattingContext {
+             .last()
+             .expect("Should have at least one SharedInlineStyle for the root of an IFC")
+             .clone();
+-        let (word_break, line_break, lang) = {
+-            let styles = shared_inline_styles.style.borrow();
+-            let text_style = styles.get_inherited_text();
+-            (
+-                text_style.word_break,
+-                text_style.line_break,
+-                styles.get_font()._x_lang.clone(),
+-            )
+-        };
+-
+-        let mut options = LineBreakOptions::default();
+-
+-        // TODO: These settings need to be handled on an inline box basis and not based
+-        // on the paragraph's style.
+-        options.strictness = Some(match line_break {
+-            LineBreak::Loose => LineBreakStrictness::Loose,
+-            LineBreak::Normal => LineBreakStrictness::Normal,
+-            LineBreak::Strict => LineBreakStrictness::Strict,
+-            LineBreak::Anywhere => LineBreakStrictness::Anywhere,
+-            // For `auto`, the UA determines the set of line-breaking restrictions to use.
+-            // So it's fine if we always treat it as `normal`.
+-            LineBreak::Auto => LineBreakStrictness::Normal,
+-        });
+-        options.word_option = Some(match word_break {
+-            // `break-word` takes effect only when an ordinary break would overflow.
+-            WordBreak::Normal | WordBreak::KeepAll | WordBreak::BreakWord => {
+-                LineBreakWordOption::Normal
+-            },
+-            WordBreak::BreakAll => LineBreakWordOption::BreakAll,
+-        });
+-
+-        // Enable Chinese/Japanese line breaking behavior when this inline formatting context
+-        // has a Japanese or Chinese language set.
++        // Use the paragraph language for Chinese and Japanese line breaking.
++        let lang = shared_inline_styles
++            .style
++            .borrow()
++            .get_font()
++            ._x_lang
++            .clone();
+         let content_locale = LanguageIdentifier::try_from_locale_bytes(lang.0.as_bytes()).ok();
+-        options.content_locale = content_locale.as_ref();
+-
+-        let mut shaping_queue = ShapingQueue::new(&text_content, options);
++        let mut shaping_queue = ShapingQueue::new(&text_content, content_locale);
+         for item in &mut builder.inline_items {
+             match item {
+                 InlineItem::TextRun(text_run) => {
+@@ -2251,6 +2220,7 @@ impl InlineFormattingContext {
+         }
+ 
+         shaping_queue.flush();
++        drop(shaping_queue);
+ 
+         let default_font = get_font_for_first_font_for_style(
+             &shared_inline_styles.style.borrow(),
+diff --git a/components/layout/flow/inline/shaping_queue.rs b/components/layout/flow/inline/shaping_queue.rs
+index fdf3cfc2f40bbf8a51e4898fa1d175cc255e05e5..c5271ec7f516b84d4378e280bbab5c9d0a587528 100644
+--- a/components/layout/flow/inline/shaping_queue.rs
++++ b/components/layout/flow/inline/shaping_queue.rs
+@@ -6,9 +6,10 @@ use std::ops::Range;
+ use std::sync::Arc;
+ 
+ use fonts::{ShapedText, ShapedTextSlice, ShapedTextSlicer, ShapingOptions, TrailingWhiteSpace};
++use icu_locale_core::LanguageIdentifier;
+ use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak};
+-use icu_segmenter::options::LineBreakOptions;
+ use servo_base::text::{AssumeUnder4GB, Utf8CodeUnits, Utf32CodeUnits};
++use style::computed_values::line_break::T as LineBreakStyle;
+ use style::computed_values::text_wrap_mode::T as TextWrapMode;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+ use style::computed_values::word_break::T as WordBreak;
+@@ -73,14 +74,14 @@ impl ShapingQueueEntry {
+     }
+ }
+ 
+-struct BatchSlicer<'a> {
++struct BatchSlicer<'a, 'text> {
+     slicer: ShapedTextSlicer,
+     text: &'a str,
+-    line_breaker: &'a mut LineBreaker,
++    line_breaker: &'a mut LineBreaker<'text>,
+     character_offset_origin: Utf32CodeUnits,
+ }
+ 
+-impl BatchSlicer<'_> {
++impl BatchSlicer<'_, '_> {
+     fn slice_shaped_text_at_line_break_opportunities(
+         &mut self,
+         segment: &ShapingQueueText,
+@@ -95,13 +96,13 @@ impl BatchSlicer<'_> {
+             self.line_breaker.take_additional_break_at_start() == Some(range.start);
+         let linebreaks = self
+             .line_breaker
+-            .advance_to_linebreaks_in_range(segment.byte_range.clone());
+-        let linebreak_iter = linebreaks.iter().chain(std::iter::once(&range.end));
++            .advance_to_linebreaks_in_range(text_style, range.clone());
++        let linebreak_iter = linebreaks.chain(std::iter::once(range.end));
+ 
+         let mut current_character_offset =
+             segment.character_range.start - self.character_offset_origin;
+ 
+-        let mut slices = Vec::with_capacity(linebreaks.len());
++        let mut slices = Vec::new();
+         let mut maybe_push_slice_and_update_character_offset = |slice_text: &str| {
+             current_character_offset += Utf32CodeUnits::length_of(AssumeUnder4GB, slice_text);
+             let (trailing_white_space, all_white_space) =
+@@ -117,25 +118,25 @@ impl BatchSlicer<'_> {
+ 
+         let mut last_slice_end = segment.byte_range.start;
+         for break_index in linebreak_iter {
+-            if *break_index == segment.byte_range.start &&
+-                !line_break_ignored_for_keep_all(self.text, text_style, *break_index)
++            if break_index == segment.byte_range.start &&
++                !line_break_ignored_for_keep_all(self.text, text_style, break_index)
+             {
+                 break_at_start = true;
+                 continue;
+             }
+ 
+-            let slice = last_slice_end..*break_index;
++            let slice = last_slice_end..break_index;
+ 
+             // `keep-all` might suppress line breaks between certain characters and that check
+             // is done here, but not in the case that the line break is the last one for this
+             // segment (in order to push the rest of the text).
+-            if *break_index != segment.byte_range.end &&
+-                line_break_ignored_for_keep_all(self.text, text_style, *break_index)
++            if break_index != segment.byte_range.end &&
++                line_break_ignored_for_keep_all(self.text, text_style, break_index)
+             {
+                 continue;
+             }
+ 
+-            last_slice_end = *break_index;
++            last_slice_end = break_index;
+             if slice.is_empty() {
+                 continue;
+             }
+@@ -169,7 +170,11 @@ fn line_break_ignored_for_keep_all(
+     text_style: &InheritedText,
+     break_index: Utf8CodeUnits,
+ ) -> bool {
+-    if text_style.word_break != WordBreak::KeepAll {
++    // Anywhere overrides all word-break restrictions.
++    // <https://drafts.csswg.org/css-text-3/#valdef-line-break-anywhere>
++    if text_style.word_break != WordBreak::KeepAll ||
++        text_style.line_break == LineBreakStyle::Anywhere
++    {
+         return false;
+     }
+ 
+@@ -313,7 +318,7 @@ pub(crate) struct ShapingQueue<'a> {
+     /// The text that will be used for shaping.
+     text: &'a str,
+     /// The line breaker that will be used to slice shaping results across on line break boundaries.
+-    line_breaker: LineBreaker,
++    line_breaker: LineBreaker<'a>,
+     /// The byte range of the text to shape in [`Self::text`] for the current batch.
+     /// Only contiguous ranges can be shaped together.
+     byte_range: Range<Utf8CodeUnits>,
+@@ -326,11 +331,11 @@ pub(crate) struct ShapingQueue<'a> {
+ }
+ 
+ impl<'a> ShapingQueue<'a> {
+-    pub(crate) fn new(text: &'a str, line_break_options: LineBreakOptions<'_>) -> Self {
++    pub(crate) fn new(text: &'a str, locale: Option<LanguageIdentifier>) -> Self {
+         Self {
+             queue: Default::default(),
+             text,
+-            line_breaker: LineBreaker::new(text, line_break_options),
++            line_breaker: LineBreaker::new(text, locale),
+             byte_range: Default::default(),
+             character_range: Default::default(),
+             resolved_script: None,

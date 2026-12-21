@@ -272,6 +272,20 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 211. **Element internals** use the effective registry directly now that adoption maintains it.
 212. **Constructor returns** use the Web IDL conversion for HTMLElement before inspecting the returned object.
 213. **Lazy global registry** delays creation until a caller needs the registry's identity. Keep the implicit default distinct from a detached document or an explicit null.
+214. **DNS timing** uses the existing filtered connection timestamp when there is no separate lookup interval.
+215. **Module fetches** use the script initiator in the resource timing entry.
+216. **Image inputs** retain the identity of the initiating form control without changing how ordinary images are reported.
+217. **Single columns** retain the full formatting context height, including floats, when there are no forced breaks.
+218. **Client rectangles** use the split pieces recorded while building the display list. Unfragmented documents keep the original lookup.
+219. **Offset geometry** uses the first fragment for position and the union of fragments for size.
+220. **Spanning elements** end a balanced multicol line even when the container otherwise fills sequentially.
+221. **Sequential columns** use the in-flow border edge for placement when an absolute descendant overflows.
+222. **Calculated numbers** clamp early numeric and integer results using the range carried by the calculation.
+223. **Overflow wrapping** respects grapheme boundaries and shaped clusters while reusing glyph slices.
+224. **Intrinsic text sizes** account for the wrap opportunities that affect min-content width.
+225. **Physical alignment** resolves left and right in grid and flex formatting contexts with the same writing-mode logic.
+226. **Legacy word breaking** enables Stylo’s `word-break: break-word` value under the experimental feature flag. Use the same behavior as `overflow-wrap: anywhere` even when an element overrides overflow wrapping.
+227. **Inline line breaking** uses the line-break and word-break values on each run. A cursor per distinct policy preserves surrounding text for ICU.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -462,6 +476,18 @@ Start with the 4,105 URLs that passed in the [Blitz coverage run](../blitz/resul
 | Focused run, `sanitizerdeclarative` | 1,058 / 2,267 (46.67%) | 1,209 | 153 | 0 |
 
 The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md).
+
+### Timing and layout
+
+The 53 resource and navigation timing tests gained two complete pages and three assertions. The lookup timing uses the connection boundary only when available through the existing timing filter. Image inputs and modules no longer report an ordinary image or a generic fetch as the initiator.
+
+The layout check includes column, CSSOM, text shaping, alignment and calculated value tests. The first wrapping build lost the reftest for the interaction of `word-break: break-word` with `overflow-wrap`. A 203-page bisection reproduced it at the first wrapping change. The legacy keyword was still behind a disabled Stylo preference. Stage 226 connects that preference to Servo’s experimental features.
+
+The [geometry check](bench/column-geometry.html) exercises column placement, the height of a float, hit testing, offsets and client rectangles after resize. Reflow each block, grid and flex case with room for all content, then check that no geometry from the earlier split remains. There were eight failures at stage 216 and none at stage 227. The visual reftest alone had missed the zero-size rectangles because both the test and the reference were fragmented.
+
+On the same 3,335 URLs, the final layout batch gained 86 passes and lost one, with 20 additional passing assertions and no assertion losses. The one loss was `shape-outside-ellipse-031.html`. Both versions passed it on four paired repeats of 32 pages and ten further pairs on four pages. Its neighbor `shape-outside-ellipse-030.html` failed once in the larger repeats with the same pair of image hashes. The [repeat results](results/column-repetitions.csv) are separate from the original score. The cause of the intermittent image difference remains open.
+
+A separate zoom change was left out after regressions in the preliminary batch. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
 
 ## Replay a patch
 

@@ -1,0 +1,145 @@
+Subject: [PATCH] servo: Return the active column fragments for CSSOM client rectangles
+
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 425edf58a5a188563805df72e64b82285ba4420a..80f26f7f1bb28d1e4493e4be523476ed5c5f3bfa 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -14,10 +14,12 @@ use paint_api::display_list::{
+     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
+     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+ };
++use rustc_hash::FxHashMap;
+ use servo_base::id::ScrollTreeNodeId;
+ use servo_base::print_tree::PrintTree;
+ use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
+ use servo_geometry::{MaxRect, au_rect_to_f32_rect};
++use smallvec::SmallVec;
+ use style::Zero;
+ use style::color::AbsoluteColor;
+ use style::computed_values::overflow_x::T as ComputedOverflow;
+@@ -221,6 +223,10 @@ pub(crate) struct StackingContextTree {
+     /// for things like `overflow`. More clips may be created later during WebRender
+     /// display list construction, but they are never added here.
+     pub clip_store: StackingContextTreeClipStore,
++
++    /// Column layout splits cached boxes into pieces. Record the pieces in content
++    /// order as we assign their spatial nodes. The original cached box has none.
++    pub column_fragments: FxHashMap<Tag, SmallVec<[Fragment; 1]>>,
+ }
+ 
+ impl StackingContextTree {
+@@ -285,6 +291,7 @@ impl StackingContextTree {
+             root_stacking_context: StackingContext::root(root_scroll_node_id),
+             paint_info,
+             clip_store: Default::default(),
++            column_fragments: Default::default(),
+         };
+ 
+         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
+@@ -614,6 +621,16 @@ impl Fragment {
+                     return;
+                 }
+ 
++                if fragment.base.flags.contains(FragmentFlags::IS_COLUMN_FRAGMENT) &&
++                    let Some(tag) = fragment.base.tag
++                {
++                    stacking_context_tree
++                        .column_fragments
++                        .entry(tag)
++                        .or_default()
++                        .push(self.clone());
++                }
++
+                 let parent_info = match self {
+                     Fragment::Float(..) => &parent_info.without_text_decorations(),
+                     _ => parent_info,
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 1963326d851664aad972912709563697b8c1e726..cca4714f384dcf0fff1565b91d084719f7bc6f2e 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -933,7 +933,7 @@ impl Columns {
+         let fragment = BoxFragment::new(
+             BaseFragmentInfo {
+                 tag: original.base.tag,
+-                flags: original.base.flags,
++                flags: original.base.flags | FragmentFlags::IS_COLUMN_FRAGMENT,
+             },
+             original.style().clone(),
+             children,
+diff --git a/components/layout/fragment_tree/base_fragment.rs b/components/layout/fragment_tree/base_fragment.rs
+index fc6f06bfc14e289ab6c94bcf6d380850a9e377e4..7f92d8d47a6af811a630bd6c4f5bff247a6377d5 100644
+--- a/components/layout/fragment_tree/base_fragment.rs
++++ b/components/layout/fragment_tree/base_fragment.rs
+@@ -313,6 +313,8 @@ bitflags! {
+         const ANCHOR_SCROLL_Y = 1 << 19;
+         const IS_FIELDSET = 1 << 20;
+         const IS_LEGEND = 1 << 21;
++        /// A piece of a box split across columns, including descendants of split boxes.
++        const IS_COLUMN_FRAGMENT = 1 << 22;
+     }
+ }
+ 
+@@ -331,7 +333,7 @@ malloc_size_of_is_0!(FragmentFlags);
+ 
+ /// A data structure used to hold DOM and pseudo-element information about
+ /// a particular layout object.
+-#[derive(Clone, Copy, Eq, MallocSizeOf, PartialEq)]
++#[derive(Clone, Copy, Eq, Hash, MallocSizeOf, PartialEq)]
+ pub(crate) struct Tag {
+     pub(crate) node: OpaqueNode,
+     pub(crate) pseudo_element_chain: PseudoElementChain,
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 3d469ce70aa8347d09c893de0adf15642c07c47e..6bf4197af6d9c2f11729976567744b506c8254f4 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -55,7 +55,7 @@ use crate::cell::RefOrAtomicRef;
+ use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
+ use crate::dom::NodeExt;
+ use crate::flow::inline::text_transform::TextTransformationIterator;
+-use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, FragmentTree};
++use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, FragmentTree, Tag};
+ use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
+ use crate::layout_impl::LayoutThread;
+ use crate::style_ext::ComputedValuesExt;
+@@ -90,6 +90,23 @@ bitflags! {
+     }
+ }
+ 
++impl StackingContextTree {
++    /// Borrow the fragments participating in the current display list. For a split
++    /// box the layout cache still holds the original, unfragmented box.
++    fn with_box_fragments<T>(
++        &self,
++        node: ServoLayoutNode<'_>,
++        callback: impl Fn(&[Fragment]) -> T,
++    ) -> T {
++        if !self.column_fragments.is_empty() &&
++            let Some(pieces) = self.column_fragments.get(&Tag::from(node))
++        {
++            return callback(pieces);
++        }
++        node.with_fragments(callback)
++    }
++}
++
+ pub(crate) fn process_box_area_request(
+     layout_thread: &LayoutThread,
+     stacking_context_tree: &StackingContextTree,
+@@ -99,7 +116,7 @@ pub(crate) fn process_box_area_request(
+ ) -> Option<Rect<Au, CSSPixel>> {
+     // Borrow fragments to avoid cloning on this hot path for accessibility and
+     // `getBoundingClientRect()`.
+-    node.with_fragments(|fragments| {
++    stacking_context_tree.with_box_fragments(node, |fragments| {
+         let mut rects = fragments
+             .iter()
+             .filter(|fragment| {
+@@ -134,7 +151,7 @@ pub(crate) fn process_box_areas_request(
+     node: ServoLayoutNode<'_>,
+     area: BoxAreaType,
+ ) -> CSSPixelRectVec {
+-    node.with_fragments(|fragments| {
++    stacking_context_tree.with_box_fragments(node, |fragments| {
+         let transform =
+             root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments);
+ 
