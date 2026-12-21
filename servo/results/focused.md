@@ -291,3 +291,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [flexbreaks](focused/flexbreaks.json.gz) | 36 / 61 (59.02%) | 52 / 61 (85.25%) | 16 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
 | [columnrepaint](focused/columnrepaint.json.gz) | 52 / 61 (85.25%) | 53 / 61 (86.89%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [columnslice](focused/columnslice.json.gz) | 53 / 61 (86.89%) | 60 / 61 (98.36%) | 7 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [rootgroup](focused/rootgroup.json.gz) | 5 / 13 (38.46%) | 13 / 13 (100.00%) | 8 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
