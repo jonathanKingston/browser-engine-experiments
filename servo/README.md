@@ -340,6 +340,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 279. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
 280. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
 281. **Screen color media queries** report the precision and palette of Servo’s RGB output.
+282. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -683,6 +684,18 @@ Servo exposes 24-bit RGB through `Screen.colorDepth`. [Media Queries Level 4](ht
 On Linux, [the standalone checks](bench/color-features.html) improve from 102 to 184 of 184 across stylesheet rules, `matchMedia` and screen depth. The 43 paired WPT URLs go from 24 to 30 full passes. Test 46 brings the numbered Acid3 page from 90 to 91 of 100. Its separate visual comparison still fails.
 
 The [media-query harness](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/mediaqueries/test_media_queries.html#L390-L431) chooses its checks using the detected color mode. Switching to its color branch replaces twelve assertions, six previously passing and six failing. All twelve replacements pass. The other 24 assertion gains have matching names. No retained assertion or previously passing URL regressed.
+
+### NodeIterator removal
+
+The [DOM pre-remove steps](https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps) adjust a node iterator’s public reference and the candidate currently being filtered. Servo previously tried to resume traversal from an already detached node. This could end a backwards walk early and miss a surviving sibling.
+
+Track iterators weakly in their root’s document and transfer them after adoption. Before removal or an atomic move, place each affected pointer before the next surviving node or after the preceding one as the standard requires. An [accepting filter](https://dom.spec.whatwg.org/#concept-nodeiterator-traverse) can still return the detached node. The next call starts from the adjusted position. Removing an iterator’s root leaves its internal positions alone.
+
+[Removal during filtering](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/dom/traversal/NodeIterator-removal-during-filtering.html) and [live iterator removal](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/dom/traversal/NodeIterator-removal.html) cover both positions. The [41 direct checks](bench/node-iterator.html) also exercise callbacks that throw or reenter traversal, detached trees, atomic moves and cross-document adoption.
+
+Across 17 paired Linux WPT URLs, both removal pages became full passes. 28 assertions changed from fail to pass and none regressed. This includes test 2 on the numbered Acid3 page, which now passes 92 of 100. The separate visual reftest still fails.
+
+The [child-window reduction](bench/iterator-window.html) improved from 21 to 34 of 34. The wider checks improved from 15 to 41 of 41. Chromium 156 passed every child-window check and 39 of the other 41. The two differences involve a filter that catches a nested traversal exception and then removes itself. The DOM active-flag check requires an exception. Servo protects the original filter’s candidate during that check. These extra observations are separate from the numbered test.
 
 ## Replay a patch
 
