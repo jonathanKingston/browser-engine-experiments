@@ -24,6 +24,10 @@ The file names record the first result. Pages named `ours` passed on the unpatch
 
 The series already fixed one crash the fuzzer found on the unpatched pin, a message port closed while it is being transferred.
 
+## After the fixes
+
+On 1,000 layout and MathML pages with new seeds, stale layouts fell from 12 at stage 566 to three at stage 574. All three also failed at stage 566. Two reduce to the same bug, which is in upstream Servo as well: a `replaceWith()` call on a page with nothing visible leaves the root element at 0 by 0 pixels. The third did not reproduce when reduced.
+
 ## Repeat
 
 ```sh
