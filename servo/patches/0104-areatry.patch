@@ -1,0 +1,156 @@
+Subject: [PATCH] servo: Select a fitting position area before laying out descendants
+
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index d010af881f17bc115d387c488eff5be46762a67c..be55d70c06f4fb0ab420492be94ed3468d197568 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -617,7 +617,10 @@ impl HoistedAbsolutelyPositionedBox {
+                 style,
+             });
+         let containing_block_rect = if let Some(query) = &mut query {
+-            query.apply_area();
++            query.apply_area(
++                &independent_formatting_context.layout_style(),
++                &containing_block_style,
++            );
+             query.containing_block
+         } else {
+             containing_block_rect
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index 979106da398f96c8c63a650c98c800e3076cd36b..d788f227f6319f555d90ef7584871d71e46d92c4 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -11,6 +11,7 @@ use app_units::Au;
+ use layout_api::{LayoutElement, LayoutNode};
+ use rustc_hash::FxHashMap;
+ use script::layout_dom::ServoLayoutElement;
++use servo_arc::Arc as ServoArc;
+ use style::Zero;
+ use style::dom::OpaqueNode;
+ use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
+@@ -24,16 +25,19 @@ use style::values::computed::{
+ use style::values::generics::length::{AnchorSizeKeyword, GenericAnchorSizeFunction};
+ use style::values::generics::position::{AnchorSideKeyword, TreeScoped};
+ use style::values::specified::align::AlignFlags;
+-use style::values::specified::position::{PositionAnchorKeyword, PositionArea, PositionAreaTrack};
++use style::values::specified::position::{
++    PositionAnchorKeyword, PositionArea, PositionAreaTrack, PositionTryFallbacksItem,
++};
+ 
+ use super::AbsoluteContainingBlock;
++use crate::containing_block::DefiniteContainingBlock;
+ use crate::fragment_tree::Fragment;
+ use crate::geom::{
+     AuOrAuto, LengthPercentageOrAuto, LogicalRect, LogicalSides, LogicalVec2, PhysicalRect,
+     PhysicalSides,
+ };
+ use crate::sizing::Size;
+-use crate::style_ext::ComputedValuesExt;
++use crate::style_ext::{ComputedValuesExt, LayoutStyle};
+ 
+ /// A fragment identifies its node with an opaque handle. Index layout
+ /// elements at most once per reflow, and only when a name must be resolved.
+@@ -179,6 +183,7 @@ impl<'a> AnchorMap<'a> {
+         let pos = style.get_position();
+         let margin = style.get_margin();
+         !pos.position_area.is_none() ||
++            !pos.position_try_fallbacks.value.is_none() ||
+             style.get_justify_self().0.value() == AlignFlags::ANCHOR_CENTER ||
+             style.get_align_self().0.value() == AlignFlags::ANCHOR_CENTER ||
+             [&pos.top, &pos.right, &pos.bottom, &pos.left]
+@@ -269,6 +274,7 @@ impl<'a> AnchorMap<'a> {
+     }
+ }
+ 
++#[derive(Clone)]
+ pub(crate) struct AnchorQuery<'a> {
+     pub(super) anchors: &'a AnchorMap<'a>,
+     pub(super) node: Option<OpaqueNode>,
+@@ -306,19 +312,82 @@ impl AnchorQuery<'_> {
+         target.map(|rect| rect.translate(-self.containing_block.origin.to_vector()))
+     }
+ 
+-    /// <https://drafts.csswg.org/css-anchor-position-1/#position-area-grid>
+-    /// Select the containing block before resolving percentages and insets.
+-    pub(super) fn apply_area(&mut self) {
+-        let area = self.style.get_position().position_area;
++    /// <https://drafts.csswg.org/css-anchor-position-1/#fallback-apply>
++    /// For definite sizes, try alternatives before laying out any descendants.
++    /// Repeating layout for every option could multiply work at each nesting level.
++    pub(super) fn apply_area(
++        &mut self,
++        layout_style: &LayoutStyle,
++        cb_style: &ServoArc<ComputedValues>,
++    ) {
++        let pos = self.style.get_position();
++        let area = pos.position_area;
++        let fallbacks = &pos.position_try_fallbacks.value;
+         if area.is_none() &&
++            fallbacks.is_none() &&
+             self.style.get_justify_self().0.value() != AlignFlags::ANCHOR_CENTER &&
+             self.style.get_align_self().0.value() != AlignFlags::ANCHOR_CENTER
+         {
+             return;
+         }
+-        let Some(mut anchor) = self.default_anchor() else {
++        let Some(anchor) = self.default_anchor() else {
+             return;
+         };
++        let original = self.containing_block;
++        self.select_area(area, anchor);
++        if fallbacks.is_none() || self.fits(layout_style, cb_style) != Some(false) {
++            return;
++        }
++        for fallback in fallbacks.0.iter() {
++            let alternative = match fallback {
++                PositionTryFallbacksItem::PositionArea(area) => *area,
++                PositionTryFallbacksItem::IdentAndOrTactic(item)
++                    if item.ident.is_empty() && !area.is_none() =>
++                {
++                    item.try_tactic.iter().fold(area, |area, tactic| {
++                        area.with_tactic(self.writing_mode, *tactic)
++                    })
++                },
++                _ => continue,
++            };
++            let mut candidate = self.clone();
++            candidate.containing_block = original;
++            candidate.select_area(alternative, anchor);
++            if candidate.fits(layout_style, cb_style) == Some(true) {
++                *self = candidate;
++                break;
++            }
++        }
++    }
++
++    fn fits(
++        &self,
++        layout_style: &LayoutStyle,
++        cb_style: &ServoArc<ComputedValues>,
++    ) -> Option<bool> {
++        let cb = DefiniteContainingBlock {
++            size: LogicalVec2::from_physical_size(&self.containing_block.size, self.writing_mode),
++            style: cb_style,
++        };
++        let sizes = layout_style.content_box_sizes_with_anchors(&(&cb).into(), Some(self));
++        let mut margins = sizes.pbm.margin;
++        self.resolve_margins(&mut margins);
++        let used = |side: &AuOrAuto| side.auto_is(Au::zero);
++        let offsets = self.insets().map(used).sum();
++        let extras = sizes.pbm.padding_border_sums + margins.map(used).sum() + offsets;
++        let content = sizes.content_box_sizes.map(|size| {
++            size.resolve_extrinsic(Size::Initial, Au::zero(), None)
++                .to_definite()
++        });
++        Some(
++            content.inline? + extras.inline <= cb.size.inline &&
++                content.block? + extras.block <= cb.size.block,
++        )
++    }
++
++    /// <https://drafts.csswg.org/css-anchor-position-1/#position-area-grid>
++    /// Select the containing block before resolving percentages and insets.
++    fn select_area(&mut self, area: PositionArea, mut anchor: PhysicalRect<Au>) {
+         if !area.is_none() {
+             let origin = self.containing_block.origin;
+             self.select_tracks(area, anchor);

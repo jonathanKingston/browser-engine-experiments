@@ -1,0 +1,256 @@
+Subject: [PATCH] servo: Reuse the Stylo position fallback cascade for named rules and flips
+
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index be55d70c06f4fb0ab420492be94ed3468d197568..ee64b5de897fe228e06f20ea231d91f80309816f 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -37,7 +37,9 @@ use crate::geom::{
+ };
+ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+ use crate::sizing::{LazySize, Size, SizeConstraint, Sizes, compute_ratio_dependent_block_size};
+-use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, DisplayInside};
++use crate::style_ext::{
++    Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, DisplayInside, LayoutStyle,
++};
+ 
+ mod anchor;
+ 
+@@ -614,10 +616,11 @@ impl HoistedAbsolutelyPositionedBox {
+                 area: None,
+                 anchor: None,
+                 writing_mode: containing_block_style.writing_mode,
+-                style,
++                style: style.clone(),
+             });
+         let containing_block_rect = if let Some(query) = &mut query {
+             query.apply_area(
++                &layout_context.style_context,
+                 &independent_formatting_context.layout_style(),
+                 &containing_block_style,
+             );
+@@ -759,8 +762,11 @@ impl IndependentFormattingContext {
+         let cbis = containing_block.size.inline;
+         let cbbs = containing_block.size.block;
+         let containing_block_writing_mode = containing_block.style.writing_mode;
+-        let style = self.style().clone();
+-        let layout_style = self.layout_style();
++        let style = query.map_or_else(|| self.style().clone(), |query| query.style.clone());
++        let layout_style = match self.layout_style() {
++            LayoutStyle::Default(_) => LayoutStyle::Default(&style),
++            table => table,
++        };
+         let ContentBoxSizesAndPBM {
+             content_box_sizes,
+             mut pbm,
+@@ -980,6 +986,7 @@ impl IndependentFormattingContext {
+         let physical_content_size = content_size.to_physical_size(containing_block_writing_mode);
+ 
+         if is_cached &&
++            query.is_none() &&
+             let Some(old_fragment) = self.base.fragments().first() &&
+             let Some(old_box_fragment) = old_fragment
+                 .retrieve_box_fragment()
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index d788f227f6319f555d90ef7584871d71e46d92c4..2623a8c984736932f8d6f38a0e7fe77c1290d111 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
+ use script::layout_dom::ServoLayoutElement;
+ use servo_arc::Arc as ServoArc;
+ use style::Zero;
++use style::context::SharedStyleContext;
+ use style::dom::OpaqueNode;
+ use style::logical_geometry::{LogicalAxis, PhysicalSide, WritingMode};
+ use style::properties::ComputedValues;
+@@ -69,6 +70,14 @@ impl<'dom> AnchorTree<'dom> {
+ }
+ 
+ pub(crate) trait AnchorScopes: Sync {
++    fn position_try_style(
++        &self,
++        node: OpaqueNode,
++        context: &SharedStyleContext,
++        style: &ComputedValues,
++        item: &PositionTryFallbacksItem,
++    ) -> Option<ServoArc<ComputedValues>>;
++
+     fn scope(
+         &self,
+         node: OpaqueNode,
+@@ -92,15 +101,9 @@ pub(crate) trait AnchorScopes: Sync {
+     );
+ }
+ 
+-impl AnchorScopes for AnchorTree<'_> {
+-    fn for_each_scope(
+-        &self,
+-        node: OpaqueNode,
+-        level: CascadeLevel,
+-        name: &DashedIdent,
+-        visit: &mut dyn FnMut(NameScope) -> bool,
+-    ) {
+-        let nodes = self.nodes.get_or_init(|| {
++impl<'dom> AnchorTree<'dom> {
++    fn index(&self) -> &FxHashMap<OpaqueNode, AnchorNode<'dom>> {
++        self.nodes.get_or_init(|| {
+             let mut nodes = FxHashMap::default();
+             // Use flat-tree ancestry. In particular, display:contents
+             // establishes a scope even though it has no fragment.
+@@ -142,7 +145,32 @@ impl AnchorScopes for AnchorTree<'_> {
+                 );
+             }
+             nodes
+-        });
++        })
++    }
++}
++
++impl AnchorScopes for AnchorTree<'_> {
++    fn position_try_style(
++        &self,
++        node: OpaqueNode,
++        context: &SharedStyleContext,
++        style: &ComputedValues,
++        item: &PositionTryFallbacksItem,
++    ) -> Option<ServoArc<ComputedValues>> {
++        self.index()
++            .get(&node)?
++            .element
++            .position_try_style(context, style, item)
++    }
++
++    fn for_each_scope(
++        &self,
++        node: OpaqueNode,
++        level: CascadeLevel,
++        name: &DashedIdent,
++        visit: &mut dyn FnMut(NameScope) -> bool,
++    ) {
++        let nodes = self.index();
+         // <https://drafts.csswg.org/css-anchor-position-1/#anchor-scope>
+         let Some(origin) = nodes.get(&node) else {
+             return;
+@@ -282,7 +310,7 @@ pub(crate) struct AnchorQuery<'a> {
+     pub(super) area: Option<PositionArea>,
+     pub(super) anchor: Option<LogicalRect<Au>>,
+     pub(super) writing_mode: WritingMode,
+-    pub(super) style: &'a ComputedValues,
++    pub(super) style: ServoArc<ComputedValues>,
+ }
+ 
+ impl AnchorQuery<'_> {
+@@ -317,43 +345,51 @@ impl AnchorQuery<'_> {
+     /// Repeating layout for every option could multiply work at each nesting level.
+     pub(super) fn apply_area(
+         &mut self,
++        context: &SharedStyleContext,
+         layout_style: &LayoutStyle,
+         cb_style: &ServoArc<ComputedValues>,
+     ) {
+-        let pos = self.style.get_position();
+-        let area = pos.position_area;
+-        let fallbacks = &pos.position_try_fallbacks.value;
+-        if area.is_none() &&
+-            fallbacks.is_none() &&
+-            self.style.get_justify_self().0.value() != AlignFlags::ANCHOR_CENTER &&
+-            self.style.get_align_self().0.value() != AlignFlags::ANCHOR_CENTER
++        let original = self.containing_block;
++        let area = self.style.get_position().position_area;
++        if (!area.is_none() ||
++            self.style.get_justify_self().0.value() == AlignFlags::ANCHOR_CENTER ||
++            self.style.get_align_self().0.value() == AlignFlags::ANCHOR_CENTER) &&
++            let Some(anchor) = self.default_anchor()
+         {
+-            return;
++            self.select_area(area, anchor);
+         }
+-        let Some(anchor) = self.default_anchor() else {
++        let Some(node) = self.node else {
+             return;
+         };
+-        let original = self.containing_block;
+-        self.select_area(area, anchor);
+-        if fallbacks.is_none() || self.fits(layout_style, cb_style) != Some(false) {
++        let fallbacks = &self.style.get_position_try_fallbacks().value;
++        if fallbacks.is_none() ||
++            layout_style.is_table() ||
++            self.fits(layout_style, cb_style) != Some(false)
++        {
+             return;
+         }
+-        for fallback in fallbacks.0.iter() {
+-            let alternative = match fallback {
+-                PositionTryFallbacksItem::PositionArea(area) => *area,
+-                PositionTryFallbacksItem::IdentAndOrTactic(item)
+-                    if item.ident.is_empty() && !area.is_none() =>
+-                {
+-                    item.try_tactic.iter().fold(area, |area, tactic| {
+-                        area.with_tactic(self.writing_mode, *tactic)
+-                    })
+-                },
+-                _ => continue,
++
++        // <https://drafts.csswg.org/css-anchor-position-1/#fallback-apply>
++        // Bound the number of styles tried, excluding missing named rules.
++        let styles = fallbacks.0.iter().filter_map(|item| {
++            self.anchors
++                .tree
++                .position_try_style(node, context, &self.style, item)
++        });
++        for style in styles.take(5) {
++            let mut candidate = Self {
++                style,
++                containing_block: original,
++                area: None,
++                anchor: None,
++                ..self.clone()
+             };
+-            let mut candidate = self.clone();
+-            candidate.containing_block = original;
+-            candidate.select_area(alternative, anchor);
+-            if candidate.fits(layout_style, cb_style) == Some(true) {
++            let area = candidate.style.get_position().position_area;
++            if let Some(anchor) = candidate.default_anchor() {
++                candidate.select_area(area, anchor);
++            }
++            let layout_style = LayoutStyle::Default(&candidate.style);
++            if candidate.fits(&layout_style, cb_style) == Some(true) {
+                 *self = candidate;
+                 break;
+             }
+diff --git a/components/script/layout_dom/servo_layout_element.rs b/components/script/layout_dom/servo_layout_element.rs
+index 7e12d3ea62b2759c1ed75c813d42848ba6ade9a9..9552c48ce1b40fb72c5ab9c16c5126c45da25aa3 100644
+--- a/components/script/layout_dom/servo_layout_element.rs
++++ b/components/script/layout_dom/servo_layout_element.rs
+@@ -23,6 +23,7 @@ use style::properties::ComputedValues;
+ use style::rule_tree::CascadeLevel;
+ use style::selector_parser::{PseudoElement, PseudoElementCascadeType};
+ use style::stylist::RuleInclusion;
++use style::values::specified::position::PositionTryFallbacksItem;
+ 
+ use crate::dom::bindings::root::LayoutDom;
+ use crate::dom::element::Element;
+@@ -76,6 +77,23 @@ impl<'dom> CounterStyleScope<'dom> {
+ }
+ 
+ impl<'dom> ServoLayoutElement<'dom> {
++    /// Ask Stylo to cascade a single position option in the declaring tree,
++    /// including any named rule, logical property mapping and try tactics.
++    pub fn position_try_style(
++        &self,
++        context: &SharedStyleContext,
++        style: &ComputedValues,
++        item: &PositionTryFallbacksItem,
++    ) -> Option<Arc<ComputedValues>> {
++        context.stylist.resolve_position_try(
++            style,
++            &context.guards,
++            style.get_position_try_fallbacks().scope,
++            ServoDangerousStyleElement::from(self.element),
++            item,
++        )
++    }
++
+     /// Yield only the identities of the declaring tree and its ancestors.
+     /// Layout cannot access the shadow roots or their hosts through these handles.
+     pub fn anchor_tree_scopes(
