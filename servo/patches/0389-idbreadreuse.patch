@@ -1,0 +1,178 @@
+Subject: [PATCH] servo: Reuse one idle database reader for read-only batches
+
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index 4de7d8d8ee2fcf097a58b7c85d9b6810ef5eb755..8aa81b4f89c0497c787bd4f6a22a5fac8f7545a8 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -141,13 +141,13 @@ impl SqliteWriteTransaction {
+     }
+ }
+ 
+-/// A cursor normally needs one worker batch per result. Keep at most
+-/// one idle reader per active database, never a live SQLite transaction.
++/// Keep at most one idle reader per active database. Reuse it between
++/// read-only batches without retaining a SQLite transaction or snapshot.
+ /// Concurrent readers take their own connections without holding the lock.
+-type CursorReader = Arc<Mutex<Option<Connection>>>;
++type IdleReader = Arc<Mutex<Option<Connection>>>;
+ 
+ pub struct SqliteEngine {
+-    cursor_reader: OnceLock<CursorReader>,
++    idle_reader: OnceLock<IdleReader>,
+     db_path: PathBuf,
+     connection: Connection,
+     read_pool: Arc<ThreadPool>,
+@@ -194,7 +194,7 @@ impl SqliteEngine {
+         }
+ 
+         Ok(Self {
+-            cursor_reader: OnceLock::new(),
++            idle_reader: OnceLock::new(),
+             connection,
+             db_path,
+             read_pool: pool.clone(),
+@@ -759,7 +759,7 @@ impl SqliteEngine {
+         path: PathBuf,
+         mut transaction: KvsTransaction,
+         writer: Option<SqliteWriteTransaction>,
+-        reader: Option<CursorReader>,
++        reader: Option<IdleReader>,
+         on_complete: Box<dyn FnOnce(BackendResult<()>) + Send>,
+     ) {
+         let pool = spawning_pool.clone();
+@@ -1133,25 +1133,11 @@ impl KvsEngine for SqliteEngine {
+         writer: Option<Self::WriteTransaction>,
+         on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     ) {
+-        let spawning_pool = if transaction.mode == IndexedDBTxnMode::Readonly {
+-            self.read_pool.clone()
++        let (spawning_pool, reader) = if transaction.mode == IndexedDBTxnMode::Readonly {
++            let reader = self.idle_reader.get_or_init(Default::default).clone();
++            (self.read_pool.clone(), Some(reader))
+         } else {
+-            self.write_pool.clone()
+-        };
+-        let reader = if transaction.mode == IndexedDBTxnMode::Readonly &&
+-            transaction.requests.front().is_some_and(|request| {
+-                matches!(
+-                    request.operation,
+-                    AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { .. }) |
+-                        AsyncOperation::ReadIndex {
+-                            operation: AsyncReadOnlyOperation::Iterate { .. },
+-                            ..
+-                        }
+-                )
+-            }) {
+-            Some(self.cursor_reader.get_or_init(Default::default).clone())
+-        } else {
+-            None
++            (self.write_pool.clone(), None)
+         };
+         let path = self.db_path.clone();
+         Self::process_batch(
+@@ -1165,7 +1151,7 @@ impl KvsEngine for SqliteEngine {
+     }
+ 
+     fn release_idle_reader(&mut self) {
+-        drop(self.cursor_reader.take());
++        drop(self.idle_reader.take());
+     }
+ 
+     fn commit_write(
+@@ -1254,7 +1240,7 @@ fn connection_size(connection: &Connection) -> usize {
+ 
+ impl MallocSizeOf for SqliteEngine {
+     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+-        let reader_size = self.cursor_reader.get().map_or(0, |reader| {
++        let reader_size = self.idle_reader.get().map_or(0, |reader| {
+             reader.lock().as_ref().map_or(0, connection_size)
+         });
+         self.created_db_path.size_of(ops) + connection_size(&self.connection) + reader_size
+@@ -1686,17 +1672,16 @@ mod tests {
+         )
+         .unwrap();
+         db.create_store("books", None, false).unwrap();
+-        let iterate = |db: &SqliteEngine| {
++        let read_key = |db: &SqliteEngine, cursor: bool| {
+             let (sender, value) = std::sync::mpsc::channel();
+-            let callback = GenericCallback::new(
+-                move |result: Result<BackendResult<Option<IndexedDBRecord>>, _>| {
+-                    let _ = sender.send(result.unwrap().unwrap().map(|record| record.key));
+-                },
+-            )
+-            .unwrap();
+-            let request = KvsOperation {
+-                store_name: "books".into(),
+-                operation: AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
++            let operation = if cursor {
++                let callback = GenericCallback::new(
++                    move |result: Result<BackendResult<Option<IndexedDBRecord>>, _>| {
++                        let _ = sender.send(result.unwrap().unwrap().map(|record| record.key));
++                    },
++                )
++                .unwrap();
++                AsyncReadOnlyOperation::Iterate {
+                     callback,
+                     cursor: IndexedDBCursorRequest {
+                         query: Default::default(),
+@@ -1704,7 +1689,22 @@ mod tests {
+                         skip: 0,
+                         key_only: true,
+                     },
+-                }),
++                }
++            } else {
++                let callback = GenericCallback::new(
++                    move |result: Result<BackendResult<Option<IndexedDBKeyType>>, _>| {
++                        let _ = sender.send(result.unwrap().unwrap());
++                    },
++                )
++                .unwrap();
++                AsyncReadOnlyOperation::GetKey {
++                    callback,
++                    key_range: IndexedDBKeyRange::default(),
++                }
++            };
++            let request = KvsOperation {
++                store_name: "books".into(),
++                operation: AsyncOperation::ReadOnly(operation),
+             };
+             let (sender, done) = std::sync::mpsc::channel();
+             db.process_transaction(
+@@ -1722,11 +1722,12 @@ mod tests {
+             done.recv_timeout(timeout).unwrap().unwrap();
+             value.recv_timeout(timeout).unwrap()
+         };
+-        assert_eq!(iterate(&db), None);
++        assert_eq!(read_key(&db, false), None);
+         {
+-            let reader = db.cursor_reader.get().unwrap().lock();
++            let reader = db.idle_reader.get().unwrap().lock();
+             let connection = reader.as_ref().unwrap();
+             assert!(connection.is_autocommit());
++            assert!(connection.is_readonly(rusqlite::MAIN_DB).unwrap());
+             // This setting is local to the SQLite connection.
+             connection.execute_batch("PRAGMA cache_size = 123").unwrap();
+         }
+@@ -1738,9 +1739,10 @@ mod tests {
+                 rusqlite::params![store.id, super::encoding::serialize(&key), vec![1u8]],
+             )
+             .unwrap();
+-        assert_eq!(iterate(&db), Some(key));
++        assert_eq!(read_key(&db, true), Some(key.clone()));
++        assert_eq!(read_key(&db, false), Some(key));
+         {
+-            let reader = db.cursor_reader.get().unwrap().lock();
++            let reader = db.idle_reader.get().unwrap().lock();
+             let connection = reader.as_ref().unwrap();
+             let pages: i32 = connection
+                 .query_row("PRAGMA cache_size", [], |row| row.get(0))
+@@ -1748,7 +1750,7 @@ mod tests {
+             assert_eq!(pages, 123);
+         }
+         db.release_idle_reader();
+-        assert!(db.cursor_reader.get().is_none());
++        assert!(db.idle_reader.get().is_none());
+     }
+ 
+     #[test]
