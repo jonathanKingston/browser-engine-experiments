@@ -1,0 +1,261 @@
+Subject: [PATCH] servo: Sequence traversals across document boundaries
+
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 8b040960b05f964c88df7a8539af3506e96187ef..93313be79369f1e1c94bb01ae07a10115cb5e877 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -595,7 +595,7 @@ impl NavigationHistory {
+         navigation
+             .history_traversals
+             .borrow_mut()
+-            .push_back(direction);
++            .push_back(HistoryStep::Relative(direction));
+         if navigation.history_traversals.borrow().len() == 1 {
+             navigation.resolve_history_traversal();
+         }
+@@ -876,13 +876,18 @@ struct OngoingMethod {
+ struct UpcomingTraversal {
+     #[no_trace]
+     key: Uuid,
+-    index: usize,
+     #[ignore_malloc_size_of = "Defined in rust-mozjs"]
+     info: Box<Heap<JSVal>>,
+     committed: TracedPromise,
+     finished: TracedPromise,
+ }
+ 
++#[derive(Clone, Copy, MallocSizeOf)]
++enum HistoryStep {
++    Relative(TraversalDirection),
++    Entry { index: usize, key: Uuid },
++}
++
+ fn traversal_error(error: NavigationTraversalError) -> Error {
+     match error {
+         NavigationTraversalError::Security => Error::Security(None),
+@@ -903,7 +908,7 @@ pub(crate) struct Navigation {
+     #[ignore_malloc_size_of = "Opaque UUID"]
+     traversal: DomRefCell<Option<TraversalId>>,
+     #[no_trace]
+-    history_traversals: DomRefCell<VecDeque<TraversalDirection>>,
++    history_traversals: DomRefCell<VecDeque<HistoryStep>>,
+     #[no_trace]
+     #[ignore_malloc_size_of = "Opaque UUID"]
+     awaiting_history_commit: DomRefCell<Option<TraversalId>>,
+@@ -1024,57 +1029,99 @@ impl Navigation {
+         finished.set_promise_is_handled(cx);
+         self.upcoming.borrow_mut().push(UpcomingTraversal {
+             key,
+-            index,
+             info: Heap::boxed(options.info.as_handle_value().get()),
+             committed: committed.to_traced(),
+             finished: finished.to_traced(),
+         });
+ 
+-        // A queued traversal still has to reject both promises if the
+-        // document is detached before its navigate event can be fired.
++        self.history_traversals
++            .borrow_mut()
++            .push_back(HistoryStep::Entry { index, key });
++        if self.history_traversals.borrow().len() == 1 {
++            if window.is_top_level() {
++                self.resolve_history_traversal();
++            } else {
++                // Start the preflight immediately for an unqueued child.
++                self.check_traversal(cx, index, key);
++            }
++        }
++        Self::result(&committed, &finished)
++    }
++
++    /// Only the constellation knows whether interleaved steps would move
++    /// a parent or sibling. Check before exposing a navigate event.
++    fn check_traversal(&self, cx: &mut JSContext, index: usize, key: Uuid) {
++        let global = self.global();
++        let window = global.as_window();
++        let history = self.history.get();
++        let history = history.navigation_history();
++        if history.current.get() == index || history.traversal_entry(window, index, key).is_none() {
++            self.perform_traversal(cx, index, key, Ok(()));
++            return;
++        }
++        let request = history.traversal_request(window, index);
+         let navigation = Trusted::new(self);
+         let tasks = global
+             .task_manager()
+             .navigation_and_traversal_task_source()
+             .to_sendable();
+-        let queue = move |result| {
++        let callback = GenericCallback::new(move |result| {
+             let navigation = navigation.clone();
++            let result = result.unwrap_or(Err(NavigationTraversalError::InvalidState));
+             tasks.queue_unconditionally(task!(perform_navigation_traversal: move |cx| {
+-                navigation.root().perform_traversal(cx, key, result);
++                navigation.root().perform_traversal(cx, index, key, result);
+             }));
+-        };
+-        if window.is_top_level() {
+-            queue(Ok(()));
+-        } else {
+-            // Only the constellation knows whether interleaved steps would
+-            // move a parent or sibling. Check before exposing a navigate event.
+-            let request = history.traversal_request(window, index);
+-            let callback = GenericCallback::new(move |result| {
+-                queue(result.unwrap_or(Err(NavigationTraversalError::InvalidState)));
+-            });
+-            let sent = callback.and_then(|callback| {
+-                global.script_to_constellation_chan().send(
+-                    ScriptToConstellationMessage::CheckNavigationTraversal(request, callback),
+-                )
+-            });
+-            if sent.is_err() {
+-                self.perform_traversal(cx, key, Err(NavigationTraversalError::InvalidState));
+-            }
++        });
++        let sent = callback.and_then(|callback| {
++            global.script_to_constellation_chan().send(
++                ScriptToConstellationMessage::CheckNavigationTraversal(request, callback),
++            )
++        });
++        if sent.is_err() {
++            self.perform_traversal(cx, index, key, Err(NavigationTraversalError::InvalidState));
+         }
+-        Self::result(&committed, &finished)
+     }
+ 
+-    /// A second history.back() must resolve its offset only after the first
+-    /// traversal has committed or has been canceled.
++    /// Resolve offsets and keys in order. An earlier traversal can make a
++    /// later target current without traversing other frames a second time.
+     fn resolve_history_traversal(&self) {
+-        let Some(direction) = self.history_traversals.borrow().front().copied() else {
+-            return;
+-        };
+         let global = self.global();
+-        if NavigationHistory::disabled(global.as_window()) {
+-            self.history_traversals.borrow_mut().clear();
+-            return;
++        loop {
++            let Some(step) = self.history_traversals.borrow().front().copied() else {
++                return;
++            };
++            match step {
++                HistoryStep::Entry { index, key } => {
++                    // Run after activation has updated the entry list. Even a
++                    // detached document needs to settle both promises.
++                    let navigation = Trusted::new(self);
++                    global
++                        .task_manager()
++                        .navigation_and_traversal_task_source()
++                        .queue_unconditionally(task!(start_navigation_traversal: move |cx| {
++                            let navigation = navigation.root();
++                            if navigation.global().as_window().is_top_level() {
++                                navigation.perform_traversal(cx, index, key, Ok(()));
++                            } else {
++                                navigation.check_traversal(cx, index, key);
++                            }
++                        }));
++                    return;
++                },
++                HistoryStep::Relative(direction) => {
++                    if !NavigationHistory::disabled(global.as_window()) &&
++                        self.send_history_traversal(direction)
++                    {
++                        return;
++                    }
++                },
++            }
++            self.history_traversals.borrow_mut().pop_front();
+         }
++    }
++
++    fn send_history_traversal(&self, direction: TraversalDirection) -> bool {
++        let global = self.global();
+         let navigation = Trusted::new(self);
+         let tasks = global
+             .task_manager()
+@@ -1087,14 +1134,13 @@ impl Navigation {
+                 navigation.root().perform_history_traversal(cx, target);
+             }));
+         });
+-        let sent = callback.and_then(|callback| {
+-            global.script_to_constellation_chan().send(
+-                ScriptToConstellationMessage::ObserveHistoryTraversal(direction, callback),
+-            )
+-        });
+-        if sent.is_err() {
+-            self.history_traversals.borrow_mut().clear();
+-        }
++        callback
++            .and_then(|callback| {
++                global.script_to_constellation_chan().send(
++                    ScriptToConstellationMessage::ObserveHistoryTraversal(direction, callback),
++                )
++            })
++            .is_ok()
+     }
+ 
+     fn perform_history_traversal(&self, cx: &mut JSContext, target: ScriptTraversalTarget) {
+@@ -1134,18 +1180,31 @@ impl Navigation {
+     fn perform_traversal(
+         &self,
+         cx: &mut JSContext,
++        index: usize,
+         key: Uuid,
+         result: Result<(), NavigationTraversalError>,
+     ) {
++        if let Some(id) = self.apply_traversal(cx, index, key, result) {
++            *self.awaiting_history_commit.borrow_mut() = Some(id);
++        } else {
++            self.finish_history_traversal();
++        }
++    }
++
++    fn apply_traversal(
++        &self,
++        cx: &mut JSContext,
++        index: usize,
++        key: Uuid,
++        result: Result<(), NavigationTraversalError>,
++    ) -> Option<TraversalId> {
+         rooted!(&in(cx) let mut info = UndefinedValue());
+-        let (index, committed, finished) = {
++        let (committed, finished) = {
+             let mut upcoming = self.upcoming.borrow_mut();
+-            let Some(position) = upcoming.iter().position(|item| item.key == key) else {
+-                return;
+-            };
++            let position = upcoming.iter().position(|item| item.key == key)?;
+             let item = upcoming.swap_remove(position);
+             info.set(item.info.get());
+-            (item.index, item.committed.root(cx), item.finished.root(cx))
++            (item.committed.root(cx), item.finished.root(cx))
+         };
+         let global = self.global();
+         let window = global.as_window();
+@@ -1158,6 +1217,7 @@ impl Navigation {
+             error.to_jsval(cx, &global, reason.handle_mut());
+             committed.reject(cx, reason.handle());
+             finished.reject(cx, reason.handle());
++            None
+         };
+         // A push may have pruned the target, or an earlier traversal can
+         // already have made it current. Neither case fires a navigate event.
+@@ -1167,7 +1227,7 @@ impl Navigation {
+         if history.current.get() == index {
+             committed.resolve_native(cx, &entry);
+             finished.resolve_native(cx, &entry);
+-            return;
++            return None;
+         }
+         if let Err(error) = result {
+             return reject(cx, traversal_error(error));
+@@ -1185,7 +1245,7 @@ impl Navigation {
+             finished,
+         };
+         self.start_method(&method);
+-        let _ = self.dispatch_traversal(cx, index, &entry, Some(&method));
++        self.dispatch_traversal(cx, index, &entry, Some(&method))
+     }
+ 
+     fn dispatch_traversal(
