@@ -546,6 +546,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 485. **Resolve flex cross sizes in the item’s writing mode.** Use the corresponding logical axis for each child when resolving cross constraints.
 486. **Synthesize a central baseline for vertical flex lines.** Use the middle of the box when the child has no matching central baseline.
 487. **Use the originating box as a pseudo-element’s implicit anchor.** Resolve the default anchor for a pseudo-element against its [originating box](bench/pseudo-anchor.html).
+488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
