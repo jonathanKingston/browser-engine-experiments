@@ -332,6 +332,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 271. **Clipping of filtered groups** preserves source pixels outside an inherited clip until the filter has computed the group’s output.
 272. **Breaks on outer grid rows** propagate to the grid’s column boundaries before balancing.
 273. **Parallel fragmentation flows** continue visible descendants past a fixed block while letting later siblings start at its border end.
+274. **Sibling restyle precision** preserves the sibling and shadow-tree fixes while avoiding descendant matching for direct forward and edge rules.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -609,6 +610,20 @@ The new extent changes where columns balance. During initial testing this expose
 The [paired Linux comparison](results/focused/parallelflow.json.gz) covers all 1,330 CSS Break URLs and five multicolumn controls. The starting build passed 470, the grid prerequisite passed 473, and the complete change passed 506. The 36 gains were visual references. No URL or assertion lost a pass. Stable Chrome, Firefox and Safari pass 24 of the gains. Leave one of these, `abspos-in-offset-relpos.html`, to the existing relative positioning work, giving 23 new three-browser cases. The other 12 observed gains include four Chrome and Safari cases, five Safari-only and three Chrome-only controls.
 
 The [grid boundary check](bench/grid-outer-breaks.html) went from 9 to 26 passing checks. The [parallel flow check](bench/parallel-flow.html) went from 10 to 29. Both now match Chromium on these cases. The splitter retains its 16-level nesting bound and 1,000-fragment budget. Internal grid breaks, floats, scroll containers and varying capacities from repeated decorations remain separate. Retire the two patches when upstream handles row boundary propagation and the [overflowing sibling cases](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-break/overflowed-block-with-room-after-001.html) together.
+
+### Sibling restyle precision
+
+[Child-indexed selectors](https://drafts.csswg.org/selectors-4/#child-index) count positive indices. For [An+B](https://drafts.csswg.org/css-syntax-3/#anb-microsyntax), A = 1 and B ≤ 1 reaches every positive index. A ≤ 0 and B ≤ 0 reaches none. For these unfiltered cases Stylo can answer before computing an index or recording a sibling dependency. The selector keeps its specificity. Filtered indices still depend on their selector list.
+
+Stylo records when a sibling combinator or child index is tested outside the subject compound. For example, inserting a row before `div:nth-child(4n+1) i` can change which descendants match. For a direct rule such as `div:nth-child(4n+1)`, Servo rematches the affected siblings and lets the cascade propagate inherited changes. Ancestor, relative, scope and filtered dependencies keep the descendant fallback. Reverse indexing shares a parent invalidation with container queries and stays on that path to avoid walking the entire preceding list on every append. Retire both patches together when upstream tracks the same dependencies.
+
+Direct checks preserve the 3,024 dynamic assertions with experimental features, the 2,352 checks available by default and all 312 checks for moving siblings across slots and shifting shadow hosts. An independent enumeration of 90 An+B formulas passes 6,480 comparisons. The constant-predicate checks improve from 296 to 360 of 360. For large negative offsets such as `n-2147483646`, subtracting the offset previously overflowed a signed 32-bit integer from the second child onward.
+
+The [paired sibling benchmark](bench/sibling-restyle.md) checks every computed color after insertion and removal. In 36 matched rounds, the optimization reduced the median paired time relative to the subtree fix by 55.74% for `div:nth-child(n) i` and 22.27% for direct `div:nth-child(4n+1)` matches. Reverse-index descendants took 6.36% longer (95% interval +1.90% to +11.29%). Inserting a text node still cost 14.62% more than before the subtree fix. Both corrected builds returned all expected colors. The earlier build returned stale colors for every-fourth descendants, reverse indices and adjacent siblings, so those comparisons are excluded.
+
+A separate 48-pair run found reductions of 53.85% and 22.71% on the same cases. The reverse-index change was +2.14% (95% interval −5.89% to +7.70%). CPU throttling increased during 31 of 96 launches in the repeat, compared with 3 of 108 initially. These Linux timings do not establish a general speedup.
+
+The [mutation](bench/selector-subjects.html), [constant](bench/selector-constants.html), [arithmetic](bench/selector-arithmetic.html) and [slot](bench/selector-slots.html) probes supplement 882 matched WPT URLs. All page and assertion statuses stayed the same. The guard for scope conditions has no dynamic coverage while Servo disables the feature.
 
 ## Replay a patch
 
