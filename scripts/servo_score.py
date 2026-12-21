@@ -130,6 +130,19 @@ def full_sources():
     return sources
 
 
+def recorded_sources(stage, sources, digest):
+    """Keep the original input trees for reports measured before rustfmt."""
+    record = PREVIOUS["formatted_sources"].get(stage)
+    if not record or record["sha256"] != digest:
+        return sources
+    expected = sources.copy()
+    for repo, trees in record["trees"].items():
+        if sources.get(repo) != trees["formatted"]:
+            raise ValueError(f"Unexpected formatted {repo} tree for {stage}")
+        expected[repo] = trees["recorded"]
+    return expected
+
+
 def local_runs(directory=FULL):
     """Rebuild full runs in patch order. Only changed rows are stored after base."""
     sources = full_sources()
@@ -151,8 +164,9 @@ def local_runs(directory=FULL):
             raise ValueError(f"Unexpected full report hash for {name}")
         data = json.loads(raw)
         del raw
+        expected = recorded_sources(name, sources[name], entry["sha256"])
         if (data["wpt"], data["stage"], data["sources"], data["parent"]) != (
-                PINS["wpt"], name, sources[name], parent):
+                PINS["wpt"], name, expected, parent):
             raise ValueError(f"Unexpected revision, sources or parent for {name}")
         if parent and data["platform"] != platform:
             raise ValueError("Different platforms in full runs")
@@ -202,7 +216,8 @@ def rebase_runs(path=RESULTS / "rebase.json.gz"):
         raise ValueError("Unexpected rebase report hash")
     report = json.loads(raw)
     pins = (source_pins(previous_pins()), source_pins())
-    sources = [p[stage] for p in pins for stage in ("base", PREVIOUS["comparison"])]
+    sources = [recorded_sources(stage, p[stage], PREVIOUS["rebase_sha256"])
+               for p in pins for stage in ("base", PREVIOUS["comparison"])]
     if report["wpt"] != PINS["wpt"] or report["sources"] != sources:
         raise ValueError("Wrong sources for the rebase comparison")
     for name in REBASE_SUITES:

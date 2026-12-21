@@ -1,0 +1,978 @@
+Subject: [PATCH] servo: Resolve Navigation API traversal targets
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 5e9327be1ac91af10996bea34bf8f3e6b0c0b386..903b9d2cdd5604ab6439c636945c3a10b4f58f01 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -115,8 +115,9 @@ use embedder_traits::{
+     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
+     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
+     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
+-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
+-    WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
++    NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, ViewportDetails, WakeLockDelegate,
++    WakeLockType, WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage,
++    WebDriverScriptCommand,
+ };
+ use euclid::default::Size2D as UntypedSize2D;
+ use fonts::SystemFontServiceProxy;
+@@ -165,10 +166,11 @@ use servo_config::{opts, pref};
+ use servo_constellation_traits::{
+     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
+     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
+-    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
+-    PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
+-    ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
+-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
++    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior,
++    NavigationTraversalError, PaintMetricEvent, PortMessageTask, PortTransferInfo,
++    RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
++    ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerAlgorithm,
++    ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
+     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
+     UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
+@@ -1882,8 +1884,25 @@ where
+                 aborted,
+                 initial_about_blank,
+             ),
++            ScriptToConstellationMessage::CheckNavigationTraversal(request, callback) => {
++                let result = match request.source {
++                    HistoryTraversalSource::NavigationApi(id, target)
++                        if id == source_pipeline_id && request.webview_id == webview_id =>
++                    {
++                        self.direction_to_history_state(&request, id, target)
++                            .map(|_| ())
++                    },
++                    _ => Err(NavigationTraversalError::Security),
++                };
++                let _ = callback.send(result);
++            },
+             // Handle a forward or back request
+             ScriptToConstellationMessage::TraverseHistory(request) => {
++                if let HistoryTraversalSource::NavigationApi(pipeline_id, _) = request.source &&
++                    (pipeline_id != source_pipeline_id || request.webview_id != webview_id)
++                {
++                    return warn!("Ignoring history traversal with a mismatched source");
++                }
+                 self.handle_traverse_session_history_msg(request);
+             },
+             // Handle a push history state request.
+@@ -4833,13 +4852,104 @@ where
+         self.apply_queued_session_history_traversal_requests(webview_id);
+     }
+ 
++    /// Resolve a same-document Navigation API target against the joint
++    /// history at the head of the queue. The offset in one frame's entry
++    /// list need not equal the number of steps across all frames.
++    fn direction_to_history_state(
++        &self,
++        request: &SessionHistoryTraversalRequest,
++        pipeline_id: PipelineId,
++        target: Option<HistoryStateId>,
++    ) -> Result<TraversalDirection, NavigationTraversalError> {
++        use NavigationTraversalError::{InvalidState, Security};
++
++        let pipeline = self.pipelines.get(&pipeline_id).ok_or(InvalidState)?;
++        if pipeline.webview_id != request.webview_id ||
++            self.get_activity(pipeline_id) != DocumentActivity::FullyActive
++        {
++            return Err(InvalidState);
++        }
++        let context = self
++            .browsing_contexts
++            .get(&pipeline.browsing_context_id)
++            .ok_or(InvalidState)?;
++        let history = &self
++            .webviews
++            .get(&request.webview_id)
++            .ok_or(InvalidState)?
++            .session_history;
++        let diffs = match request.direction {
++            TraversalDirection::Back(_) => &history.past,
++            TraversalDirection::Forward(_) => &history.future,
++        };
++        for (offset, diff) in diffs.iter().rev().enumerate() {
++            let changed_context = match diff {
++                SessionHistoryDiff::Pipeline {
++                    pipeline_reloader: NeedsToReload::No(id),
++                    old_history_state_id,
++                    new_history_state_id,
++                    ..
++                } if *id == pipeline_id => match request.direction {
++                    TraversalDirection::Back(_) if *old_history_state_id == target => {
++                        return Ok(TraversalDirection::Back(offset + 1));
++                    },
++                    TraversalDirection::Forward(_) if Some(*new_history_state_id) == target => {
++                        return Ok(TraversalDirection::Forward(offset + 1));
++                    },
++                    _ => continue,
++                },
++                SessionHistoryDiff::Pipeline {
++                    pipeline_reloader, ..
++                } => {
++                    let id = pipeline_reloader.alive_pipeline_id().ok_or(InvalidState)?;
++                    self.pipelines
++                        .get(&id)
++                        .ok_or(InvalidState)?
++                        .browsing_context_id
++                },
++                SessionHistoryDiff::BrowsingContext {
++                    browsing_context_id,
++                    ..
++                } => *browsing_context_id,
++            };
++            // Never cross a document boundary in the initiating context, or
++            // let a child move an ancestor or sibling via an interleaved step.
++            if changed_context == context.id {
++                return Err(InvalidState);
++            }
++            if !context.is_top_level() &&
++                !self
++                    .ancestor_pipelines_of_browsing_context_iter(changed_context)
++                    .any(|ancestor| ancestor.id == pipeline_id)
++            {
++                return Err(Security);
++            }
++        }
++        Err(InvalidState)
++    }
++
+     /// Apply the given [`HistoryTraversalRequest`], triggering the session history navigation.
+     /// Return the same [`HistoryTraversalRequest`] when it completes immediately or is out
+     /// of range, otherwise return `None` when it is still pending.
+     fn apply_session_history_traversal_request(
+         &mut self,
+-        traversal_request: SessionHistoryTraversalRequest,
++        mut traversal_request: SessionHistoryTraversalRequest,
+     ) -> Option<SessionHistoryTraversalRequest> {
++        if let HistoryTraversalSource::NavigationApi(pipeline_id, target) = traversal_request.source
++        {
++            match self.direction_to_history_state(&traversal_request, pipeline_id, target) {
++                Ok(direction) => traversal_request.direction = direction,
++                Err(error) => {
++                    let message = ScriptThreadMessage::NavigationTraversalFailed(
++                        pipeline_id,
++                        traversal_request.id.clone(),
++                        error,
++                    );
++                    self.send_message_to_pipeline(pipeline_id, message, "Traversal target removed");
++                    return Some(traversal_request);
++                },
++            }
++        }
+         let mut browsing_context_changes = FxHashMap::<BrowsingContextId, NeedsToReload>::default();
+         let mut pipeline_changes =
+             FxHashMap::<PipelineId, (Option<HistoryStateId>, ServoUrl)>::default();
+@@ -4956,7 +5066,13 @@ where
+             .collect();
+ 
+         for (pipeline_id, (history_state_id, url)) in pipeline_changes.drain() {
+-            self.update_pipeline_history_state(pipeline_id, history_state_id, url);
++            let traversal_id = match traversal_request.source {
++                HistoryTraversalSource::NavigationApi(id, _) if id == pipeline_id => {
++                    Some(traversal_request.id.clone())
++                },
++                _ => None,
++            };
++            self.update_pipeline_history_state(pipeline_id, history_state_id, url, traversal_id);
+         }
+ 
+         self.notify_history_changed(webview_id);
+@@ -5230,12 +5346,18 @@ where
+         pipeline_id: PipelineId,
+         history_state_id: Option<HistoryStateId>,
+         url: ServoUrl,
++        traversal_id: Option<TraversalId>,
+     ) {
+         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+             pipeline.history_state_id = history_state_id;
+             pipeline.url = url.clone();
+         }
+-        let msg = ScriptThreadMessage::UpdateHistoryState(pipeline_id, history_state_id, url);
++        let msg = ScriptThreadMessage::UpdateHistoryState(
++            pipeline_id,
++            history_state_id,
++            url,
++            traversal_id,
++        );
+         self.send_message_to_pipeline(pipeline_id, msg, "History state updated after closure");
+     }
+ 
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 1f8de54b74036ff8d586ed6c6ce55ee0f4e1056e..b54949351c98b02b2ff6304e930ea003a94a8c1a 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -177,6 +177,7 @@ mod from_script {
+                 Self::LoadUrl(..) => target!("LoadUrl"),
+                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
+                 Self::PostMessage { .. } => target!("PostMessage"),
++                Self::CheckNavigationTraversal(..) => target!("CheckNavigationTraversal"),
+                 Self::TraverseHistory(..) => target!("TraverseHistory"),
+                 Self::PushHistoryState(..) => target!("PushHistoryState"),
+                 Self::ReplaceHistoryState(..) => target!("ReplaceHistoryState"),
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index fbc1ae6e7757019314dfaa6a5c806a425cfb978a..cf272294e185cac8b8c3ceea8944a86afd6e6150 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -6,6 +6,7 @@ use std::cell::Cell;
+ use std::cmp::Ordering;
+ 
+ use dom_struct::dom_struct;
++use embedder_traits::TraversalId;
+ use js::context::JSContext;
+ use js::jsapi::Heap;
+ use js::jsval::{JSVal, NullValue, UndefinedValue};
+@@ -108,7 +109,9 @@ impl History {
+         cx: &mut JSContext,
+         state_id: Option<HistoryStateId>,
+         url: ServoUrl,
++        traversal_id: Option<TraversalId>,
+     ) {
++        let event = traversal_id.and_then(|id| self.navigation.take_traversal(id));
+         // Steps 5
+         let document = self.window.Document();
+         let old_url = document.url();
+@@ -118,7 +121,9 @@ impl History {
+         let hash_changed = old_url.fragment() != url.fragment();
+ 
+         // Step 8
+-        if let Some(fragment) = url.fragment() {
++        if event.as_ref().is_none_or(|event| !event.intercepted()) &&
++            let Some(fragment) = url.fragment()
++        {
+             document.scroll_to_the_fragment(cx, fragment);
+         }
+ 
+@@ -167,7 +172,10 @@ impl History {
+         }
+ 
+         if let Some((index, _)) = destination {
+-            self.navigation.traverse(cx, &self.window, index);
++            self.navigation
++                .traverse(cx, &self.window, index, event.as_deref());
++        } else if event.is_some() {
++            self.navigation.abort_ongoing(cx);
+         }
+ 
+         // TODO: Queue events on DOM Manipulation task source if non-blocking flag is set.
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index da9b083af0d884afc0cf7a122f9a4692a550e5d1..0bcb9e86dec88d84144fa946ba6c162f2d9e6163 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -5,30 +5,38 @@
+ use std::cell::Cell;
+ 
+ use dom_struct::dom_struct;
++use embedder_traits::TraversalId;
+ use js::context::JSContext;
+-use js::jsval::UndefinedValue;
++use js::jsapi::Heap;
++use js::jsval::{JSVal, UndefinedValue};
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ use script_bindings::settings_stack::run_a_script;
++use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::HistoryStateId;
+-use servo_constellation_traits::NavigationHistoryBehavior as HistoryBehavior;
++use servo_constellation_traits::{
++    HistoryTraversalSource, NavigationHistoryBehavior as HistoryBehavior, NavigationTraversalError,
++    ScriptToConstellationMessage, SessionHistoryTraversalRequest, TraversalDirection,
++};
+ use servo_url::ServoUrl;
+ use stylo_atoms::Atom;
++use uuid::Uuid;
+ 
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::NavigateEventMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
+-    NavigationHistoryBehavior, NavigationMethods, NavigationNavigateOptions,
++    NavigationHistoryBehavior, NavigationMethods, NavigationNavigateOptions, NavigationOptions,
+     NavigationReloadOptions, NavigationResult, NavigationType, NavigationUpdateCurrentEntryOptions,
+ };
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, ErrorToJsval};
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot, MutNullableDom};
+-use crate::dom::bindings::str::USVString;
++use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::bindings::trace::RootedTraceableBox;
+ use crate::dom::errorevent::ErrorEvent;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+@@ -89,6 +97,8 @@ impl NavigationHistory {
+                     history: Dom::from_ref(history),
+                     ongoing: MutNullableDom::default(),
+                     method: DomRefCell::new(None),
++                    upcoming: DomRefCell::default(),
++                    traversal: DomRefCell::default(),
+                     transition: MutNullableDom::default(),
+                 }),
+                 window,
+@@ -185,11 +195,7 @@ impl NavigationHistory {
+             NavigationType::Push
+         };
+         let state = if let Some(method) = source.method {
+-            *navigation.method.borrow_mut() = Some(OngoingMethod {
+-                committed: method.committed.to_traced(),
+-                finished: method.finished.to_traced(),
+-                entry: MutNullableDom::default(),
+-            });
++            navigation.start_method(method);
+             method.state.clone()
+         } else if matches!(kind, NavigationKind::Fragment | NavigationKind::Reload) {
+             navigation
+@@ -220,14 +226,11 @@ impl NavigationHistory {
+         // An intercepted document load commits in the current document.
+         // No network navigation is started. The classic history methods
+         // continue with their own serialized state and the same update path.
+-        let Some(from) = navigation.GetCurrentEntry(cx) else {
+-            self.abort_ongoing(cx);
++        let Some(from) =
++            navigation.start_transition(cx, window, navigation_type, &destination, &event)
++        else {
+             return false;
+         };
+-        let transition =
+-            NavigationTransition::new(cx, window, navigation_type, &from, &destination);
+-        navigation.transition.set(Some(&transition));
+-        event.commit();
+         match kind {
+             NavigationKind::History => return true,
+             NavigationKind::Fragment | NavigationKind::Document => {
+@@ -247,6 +250,61 @@ impl NavigationHistory {
+         false
+     }
+ 
++    fn traversal_entry(
++        &self,
++        window: &Window,
++        index: usize,
++        key: Uuid,
++    ) -> Option<DomRoot<NavigationHistoryEntry>> {
++        if Self::disabled(window) {
++            return None;
++        }
++        self.entries
++            .borrow()
++            .get(index)?
++            .entry
++            .get()
++            .filter(|entry| entry.key() == key)
++    }
++
++    fn traversal_request(&self, window: &Window, index: usize) -> SessionHistoryTraversalRequest {
++        let current = self.current.get();
++        let direction = if index < current {
++            TraversalDirection::Back(current - index)
++        } else {
++            TraversalDirection::Forward(index - current)
++        };
++        let target = self.entries.borrow()[index].state_id;
++        SessionHistoryTraversalRequest::new(
++            window.webview_id(),
++            direction,
++            HistoryTraversalSource::NavigationApi(window.pipeline_id(), target),
++        )
++    }
++
++    pub(super) fn take_traversal(&self, id: TraversalId) -> Option<DomRoot<NavigateEvent>> {
++        let navigation = self.navigation.get()?;
++        if navigation.traversal.borrow().as_ref() != Some(&id) {
++            return None;
++        }
++        navigation.traversal.borrow_mut().take();
++        navigation.ongoing.get()
++    }
++
++    pub(crate) fn traversal_failed(
++        &self,
++        cx: &mut JSContext,
++        id: TraversalId,
++        error: NavigationTraversalError,
++    ) {
++        if let Some(event) = self.take_traversal(id) &&
++            let Some(navigation) = self.navigation.get()
++        {
++            navigation.ongoing.clear();
++            navigation.abort_with_error(cx, &event, traversal_error(error));
++        }
++    }
++
+     /// The constellation identifies the destination by session history state,
+     /// not by URL. Check adjacent entries first for back and forward.
+     pub(super) fn traversal_target(&self, id: Option<HistoryStateId>) -> Option<(usize, bool)> {
+@@ -262,20 +320,33 @@ impl NavigationHistory {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#update-the-navigation-api-entries-for-a-same-document-navigation>
+-    pub(super) fn traverse(&self, cx: &mut JSContext, window: &Window, index: usize) {
++    pub(super) fn traverse(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        index: usize,
++        event: Option<&NavigateEvent>,
++    ) {
+         if Self::disabled(window) || self.current.get() == index {
++            if event.is_some() {
++                self.abort_ongoing(cx);
++            }
+             return;
+         }
+         let previous = self.current.replace(index);
+         if let Some(navigation) = self.navigation.get() {
+             let from = self.entry(cx, window, previous);
+-            NavigationCurrentEntryChangeEvent::dispatch(
+-                cx,
+-                window,
+-                navigation.upcast(),
+-                Some(NavigationType::Traverse),
+-                &from,
+-            );
++            if event.is_some() {
++                navigation.entry_changed(cx, NavigationType::Traverse, &from, event, Vec::new());
++            } else {
++                NavigationCurrentEntryChangeEvent::dispatch(
++                    cx,
++                    window,
++                    navigation.upcast(),
++                    Some(NavigationType::Traverse),
++                    &from,
++                );
++            }
+         }
+     }
+ 
+@@ -364,6 +435,27 @@ struct OngoingMethod {
+     entry: MutNullableDom<NavigationHistoryEntry>,
+ }
+ 
++/// A traversal can wait for other frames. Keep the original info value
++/// traced and coalesce repeated requests for the same key until dispatch.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct UpcomingTraversal {
++    #[no_trace]
++    key: Uuid,
++    index: usize,
++    #[ignore_malloc_size_of = "Defined in rust-mozjs"]
++    info: Box<Heap<JSVal>>,
++    committed: TracedPromise,
++    finished: TracedPromise,
++}
++
++fn traversal_error(error: NavigationTraversalError) -> Error {
++    match error {
++        NavigationTraversalError::Security => Error::Security(None),
++        NavigationTraversalError::InvalidState => Error::Abort(None),
++    }
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#the-navigation-interface>
+ #[dom_struct]
+ pub(crate) struct Navigation {
+@@ -371,6 +463,10 @@ pub(crate) struct Navigation {
+     history: Dom<History>,
+     ongoing: MutNullableDom<NavigateEvent>,
+     method: DomRefCell<Option<OngoingMethod>>,
++    upcoming: DomRefCell<Vec<UpcomingTraversal>>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Opaque UUID"]
++    traversal: DomRefCell<Option<TraversalId>>,
+     transition: MutNullableDom<NavigationTransition>,
+ }
+ 
+@@ -449,6 +545,204 @@ impl Navigation {
+         Self::result(&method.committed, &method.finished)
+     }
+ 
++    fn start_method(&self, method: &NavigationMethod<'_>) {
++        *self.method.borrow_mut() = Some(OngoingMethod {
++            committed: method.committed.to_traced(),
++            finished: method.finished.to_traced(),
++            entry: MutNullableDom::default(),
++        });
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#performing-a-navigation-api-traversal>
++    fn queue_traversal(
++        &self,
++        cx: &mut JSContext,
++        index: usize,
++        options: &NavigationOptions,
++    ) -> RootedTraceableBox<NavigationResult> {
++        let global = self.global();
++        let window = global.as_window();
++        if NavigationHistory::disabled(window) || window.Document().is_prompting_or_unloading() {
++            return self.early_error(cx, Error::InvalidState(None));
++        }
++        let history = self.history.navigation_history();
++        let entry = history.entry(cx, window, index);
++        if index == history.current.get() {
++            let committed = Promise::new_resolved(cx, &global, &entry);
++            let finished = Promise::new_resolved(cx, &global, &entry);
++            return Self::result(&committed, &finished);
++        }
++
++        let key = entry.key();
++        if let Some(upcoming) = self.upcoming.borrow().iter().find(|item| item.key == key) {
++            return Self::result(&upcoming.committed.root(cx), &upcoming.finished.root(cx));
++        }
++        let committed = Promise::new(cx, &global);
++        let finished = Promise::new(cx, &global);
++        finished.set_promise_is_handled(cx);
++        self.upcoming.borrow_mut().push(UpcomingTraversal {
++            key,
++            index,
++            info: Heap::boxed(options.info.as_handle_value().get()),
++            committed: committed.to_traced(),
++            finished: finished.to_traced(),
++        });
++
++        // A queued traversal still has to reject both promises if the
++        // document is detached before its navigate event can be fired.
++        let navigation = Trusted::new(self);
++        let tasks = global
++            .task_manager()
++            .navigation_and_traversal_task_source()
++            .to_sendable();
++        let queue = move |result| {
++            let navigation = navigation.clone();
++            tasks.queue_unconditionally(task!(perform_navigation_traversal: move |cx| {
++                navigation.root().perform_traversal(cx, key, result);
++            }));
++        };
++        if window.is_top_level() {
++            queue(Ok(()));
++        } else {
++            // Only the constellation knows whether interleaved steps would
++            // move a parent or sibling. Check before exposing a navigate event.
++            let request = history.traversal_request(window, index);
++            let callback = GenericCallback::new(move |result| {
++                queue(result.unwrap_or(Err(NavigationTraversalError::InvalidState)));
++            });
++            let sent = callback.and_then(|callback| {
++                global.script_to_constellation_chan().send(
++                    ScriptToConstellationMessage::CheckNavigationTraversal(request, callback),
++                )
++            });
++            if sent.is_err() {
++                self.perform_traversal(cx, key, Err(NavigationTraversalError::InvalidState));
++            }
++        }
++        Self::result(&committed, &finished)
++    }
++
++    fn perform_traversal(
++        &self,
++        cx: &mut JSContext,
++        key: Uuid,
++        result: Result<(), NavigationTraversalError>,
++    ) {
++        rooted!(&in(cx) let mut info = UndefinedValue());
++        let (index, committed, finished) = {
++            let mut upcoming = self.upcoming.borrow_mut();
++            let Some(position) = upcoming.iter().position(|item| item.key == key) else {
++                return;
++            };
++            let item = upcoming.swap_remove(position);
++            info.set(item.info.get());
++            (item.index, item.committed.root(cx), item.finished.root(cx))
++        };
++        let global = self.global();
++        let window = global.as_window();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        let history = self.history.navigation_history();
++        let reject = |cx: &mut CurrentRealm, error: Error| {
++            rooted!(&in(cx) let mut reason = UndefinedValue());
++            error.to_jsval(cx, &global, reason.handle_mut());
++            committed.reject(cx, reason.handle());
++            finished.reject(cx, reason.handle());
++        };
++        // A push may have pruned the target, or an earlier traversal can
++        // already have made it current. Neither case fires a navigate event.
++        let Some(entry) = history.traversal_entry(window, index, key) else {
++            return reject(cx, Error::Abort(None));
++        };
++        if history.current.get() == index {
++            committed.resolve_native(cx, &entry);
++            finished.resolve_native(cx, &entry);
++            return;
++        }
++        if let Err(error) = result {
++            return reject(cx, traversal_error(error));
++        }
++        history.abort_ongoing(cx);
++        let Some(entry) = history.traversal_entry(window, index, key) else {
++            return reject(cx, Error::Abort(None));
++        };
++
++        let method = NavigationMethod {
++            info: info.handle(),
++            state: entry.state(),
++            pending: Cell::new(false),
++            committed,
++            finished,
++        };
++        self.start_method(&method);
++        let url = history.entries.borrow()[index].url.clone();
++        let current_url = window.Document().url();
++        let destination = NavigationDestination::new(
++            cx,
++            window,
++            url.clone(),
++            Some(&entry),
++            method.state.clone(),
++            true,
++        );
++        let event = NavigateEvent::new(
++            cx,
++            window,
++            NavigationType::Traverse,
++            &destination,
++            History::can_have_url_rewritten(&current_url, &url),
++            current_url.is_equal_excluding_fragments(&url) &&
++                current_url.fragment() != url.fragment(),
++            NavigationSource {
++                method: Some(&method),
++                ..Default::default()
++            },
++        );
++        if !self.dispatch_navigate(cx, &event) {
++            return;
++        }
++        if event.intercepted() &&
++            self.start_transition(cx, window, NavigationType::Traverse, &destination, &event)
++                .is_none()
++        {
++            return;
++        }
++
++        // Revalidate after the event and its microtasks. The handler can
++        // have replaced the outgoing entry or detached the frame.
++        if history.traversal_entry(window, index, key).is_none() {
++            history.abort_ongoing(cx);
++            return;
++        }
++        let request = history.traversal_request(window, index);
++        *self.traversal.borrow_mut() = Some(request.id.clone());
++        if global
++            .script_to_constellation_chan()
++            .send(ScriptToConstellationMessage::TraverseHistory(request))
++            .is_err()
++        {
++            history.abort_ongoing(cx);
++        }
++    }
++
++    fn start_transition(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        kind: NavigationType,
++        destination: &NavigationDestination,
++        event: &NavigateEvent,
++    ) -> Option<DomRoot<NavigationHistoryEntry>> {
++        let Some(from) = self.GetCurrentEntry(cx) else {
++            self.history.navigation_history().abort_ongoing(cx);
++            return None;
++        };
++        let transition = NavigationTransition::new(cx, window, kind, &from, destination);
++        self.transition.set(Some(&transition));
++        event.commit();
++        Some(from)
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#notify-about-the-committed-to-entry>
+     fn commit_method(&self, cx: &mut JSContext, entry: &NavigationHistoryEntry) {
+         let committed = self.method.borrow().as_ref().map(|method| {
+@@ -550,6 +844,10 @@ impl Navigation {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#abort-the-ongoing-navigation>
+     fn abort(&self, cx: &mut JSContext, event: &NavigateEvent) {
++        self.abort_with_error(cx, event, Error::Abort(None));
++    }
++
++    fn abort_with_error(&self, cx: &mut JSContext, event: &NavigateEvent, error: Error) {
+         if event.upcast::<Event>().dispatching() {
+             event.upcast::<Event>().PreventDefault();
+         }
+@@ -557,12 +855,13 @@ impl Navigation {
+         let mut realm = enter_auto_realm(cx, &*global);
+         let cx = &mut realm.current_realm();
+         rooted!(&in(cx) let mut reason = UndefinedValue());
+-        Error::Abort(None).to_jsval(cx, &global, reason.handle_mut());
++        error.to_jsval(cx, &global, reason.handle_mut());
+         self.abort_with_reason(cx, event, reason.handle());
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#abort-a-navigate-event>
+     fn abort_with_reason(&self, cx: &mut CurrentRealm, event: &NavigateEvent, reason: HandleValue) {
++        self.traversal.borrow_mut().take();
+         let global = self.global();
+         let transition = self.transition.get();
+         let promises = self.method.borrow_mut().take().map(|method| {
+@@ -807,6 +1106,67 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+         )
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-traverseto>
++    fn TraverseTo(
++        &self,
++        cx: &mut JSContext,
++        key: DOMString,
++        options: &NavigationOptions,
++    ) -> RootedTraceableBox<NavigationResult> {
++        // A key is a case-sensitive string. UUID parsing alone would also
++        // accept uppercase, unhyphenated and URN forms.
++        let text = key.str();
++        let Ok(key) = Uuid::parse_str(&text) else {
++            return self.early_error(cx, Error::InvalidState(None));
++        };
++        if key.to_string() != &*text {
++            return self.early_error(cx, Error::InvalidState(None));
++        }
++        let index = self
++            .history
++            .navigation_history()
++            .entries
++            .borrow()
++            .iter()
++            .position(|item| item.entry.get().is_some_and(|entry| entry.key() == key));
++        let Some(index) = index else {
++            return self.early_error(cx, Error::InvalidState(None));
++        };
++        self.queue_traversal(cx, index, options)
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-back>
++    fn Back(
++        &self,
++        cx: &mut JSContext,
++        options: &NavigationOptions,
++    ) -> RootedTraceableBox<NavigationResult> {
++        if !self.CanGoBack() {
++            return self.early_error(cx, Error::InvalidState(None));
++        }
++        self.queue_traversal(
++            cx,
++            self.history.navigation_history().current.get() - 1,
++            options,
++        )
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-forward>
++    fn Forward(
++        &self,
++        cx: &mut JSContext,
++        options: &NavigationOptions,
++    ) -> RootedTraceableBox<NavigationResult> {
++        if !self.CanGoForward() {
++            return self.early_error(cx, Error::InvalidState(None));
++        }
++        self.queue_traversal(
++            cx,
++            self.history.navigation_history().current.get() + 1,
++            options,
++        )
++    }
++
+     // <https://html.spec.whatwg.org/multipage/#handler-navigation-onnavigate>
+     event_handler!(navigate, GetOnnavigate, SetOnnavigate);
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 00d7cb1fa86c4748d9eded275f3a0d6ae995407b..756dfb917a4febaedd64acae29db518358e72ca2 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -45,7 +45,7 @@ use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScr
+ use embedder_traits::{
+     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
+     InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
+-    ViewportDetails, WebDriverScriptCommand,
++    TraversalId, ViewportDetails, WebDriverScriptCommand,
+ };
+ use encoding_rs::Encoding;
+ use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
+@@ -1878,8 +1878,27 @@ impl ScriptThread {
+                 new_pipeline_id,
+                 reason,
+             ),
+-            ScriptThreadMessage::UpdateHistoryState(pipeline_id, history_state_id, url) => {
+-                self.handle_update_history_state_msg(cx, pipeline_id, history_state_id, url)
++            ScriptThreadMessage::UpdateHistoryState(
++                pipeline_id,
++                history_state_id,
++                url,
++                traversal_id,
++            ) => self.handle_update_history_state_msg(
++                cx,
++                pipeline_id,
++                history_state_id,
++                url,
++                traversal_id,
++            ),
++            ScriptThreadMessage::NavigationTraversalFailed(pipeline_id, traversal_id, error) => {
++                let window = self.documents.borrow().find_window(pipeline_id);
++                if let Some(window) = window &&
++                    let Some(history) = window.Document().existing_history()
++                {
++                    history
++                        .navigation_history()
++                        .traversal_failed(cx, traversal_id, error);
++                }
+             },
+             ScriptThreadMessage::RemoveHistoryStates(pipeline_id, history_states) => {
+                 self.handle_remove_history_states(cx, pipeline_id, history_states)
+@@ -3227,11 +3246,14 @@ impl ScriptThread {
+         pipeline_id: PipelineId,
+         history_state_id: Option<HistoryStateId>,
+         url: ServoUrl,
++        traversal_id: Option<TraversalId>,
+     ) {
+         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
+             return warn!("update history state after pipeline {pipeline_id} closed.",);
+         };
+-        window.History(cx).activate_state(cx, history_state_id, url);
++        window
++            .History(cx)
++            .activate_state(cx, history_state_id, url, traversal_id);
+     }
+ 
+     fn handle_remove_history_states(
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index c33b978c31cc369c56194dc26f182ab5b5a66f13..c744cece63e619af55330084238bbecac0c14ce4 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -83,7 +83,8 @@ impl MixedMessage {
+                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
+                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
+                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
+-                ScriptThreadMessage::UpdateHistoryState(id, ..) => Some(*id),
++                ScriptThreadMessage::UpdateHistoryState(id, ..) |
++                ScriptThreadMessage::NavigationTraversalFailed(id, ..) => Some(*id),
+                 ScriptThreadMessage::RemoveHistoryStates(id, ..) => Some(*id),
+ 
+                 ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index e477fe1c9e20cd63c65034cbf9d58d43b50de1d4..6453dd996b155b0622b504960d34c2bc792decea 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1320,7 +1320,7 @@ DOMInterfaces = {
+ },
+ 
+ 'Navigation': {
+-    'cx': ['Entries', 'GetCurrentEntry', 'Navigate', 'Reload', 'UpdateCurrentEntry'],
++    'cx': ['Back', 'Entries', 'Forward', 'GetCurrentEntry', 'Navigate', 'Reload', 'TraverseTo', 'UpdateCurrentEntry'],
+ },
+ 
+ 'NavigationDestination': {
+diff --git a/components/script_bindings/webidls/Navigation.webidl b/components/script_bindings/webidls/Navigation.webidl
+index 51eb93a583428dde07cf69cf82415d76de605ce1..f29774d5054d6f445e69e730d3f9703526b93981 100644
+--- a/components/script_bindings/webidls/Navigation.webidl
++++ b/components/script_bindings/webidls/Navigation.webidl
+@@ -15,6 +15,9 @@ interface Navigation : EventTarget {
+ 
+   NavigationResult navigate(USVString url, optional NavigationNavigateOptions options = {});
+   NavigationResult reload(optional NavigationReloadOptions options = {});
++  NavigationResult traverseTo(DOMString key, optional NavigationOptions options = {});
++  NavigationResult back(optional NavigationOptions options = {});
++  NavigationResult forward(optional NavigationOptions options = {});
+ 
+   attribute EventHandler onnavigate;
+   attribute EventHandler onnavigatesuccess;
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 7aab428a0a56ae33b39451a50d2acc5e9029f2c2..d40c3a24a5afb19ad53e48d70f85e78933efa037 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -827,6 +827,11 @@ pub enum ScriptToConstellationMessage {
+         /// The data to be posted.
+         data: StructuredSerializedData,
+     },
++    /// Check the target of an iframe traversal before dispatching a navigate event.
++    CheckNavigationTraversal(
++        SessionHistoryTraversalRequest,
++        GenericCallback<Result<(), crate::NavigationTraversalError>>,
++    ),
+     /// HTMLIFrameElement Forward or Back traversal.
+     TraverseHistory(SessionHistoryTraversalRequest),
+     /// Inform the constellation of a pushed history state.
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+index 373d2686f2a30936dd27c7891d1d31472b49d301..5382ef53c7da98377f8384e343029bc0f951c196 100644
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::{
+-    ContainerTimingID, LCPCandidateID, MessagePortId, PipelineId, ScriptEventLoopId, WebViewId,
++    ContainerTimingID, HistoryStateId, LCPCandidateID, MessagePortId, PipelineId,
++    ScriptEventLoopId, WebViewId,
+ };
+ use servo_canvas_traits::webgl::GenericSender;
+ use servo_config::prefs::PrefValue;
+@@ -200,6 +201,18 @@ pub enum HistoryTraversalSource {
+     Embedder,
+     /// The traversal was triggered from the script event loop.
+     Script,
++    /// A same-document Navigation API request. The tuple identifies the
++    /// initiating pipeline and its target state, including the initial state.
++    NavigationApi(PipelineId, Option<HistoryStateId>),
++}
++
++/// Failure to resolve a same-document Navigation API entry.
++#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
++pub enum NavigationTraversalError {
++    /// The entry or its originating document is no longer available.
++    InvalidState,
++    /// Traversal would move a browsing context outside the initiator's subtree.
++    Security,
+ }
+ 
+ /// A history traversal request.
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index d847c2b20a48181dda196f0cd52bd21b2d73f0c8..cc43f706a0f6366be2599611e6b6de2779f0de24 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -21,7 +21,7 @@ use embedder_traits::user_contents::{UserContentManagerId, UserContents};
+ use embedder_traits::{
+     EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
+     JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
+-    ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
++    ScriptToEmbedderChan, Theme, TraversalId, ViewportDetails, WebDriverScriptCommand,
+ };
+ use euclid::{Scale, Size2D};
+ use fonts_traits::{SystemFontServiceProxySender, WebFontLoadEvent};
+@@ -49,9 +49,9 @@ use servo_bluetooth_traits::BluetoothRequest;
+ use servo_canvas_traits::webgl::WebGLPipeline;
+ use servo_config::prefs::PrefValue;
+ use servo_constellation_traits::{
+-    KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
+-    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
+-    TargetSnapshotParams, WindowSizeType,
++    KeyboardScroll, LoadData, NavigationHistoryBehavior, NavigationTraversalError,
++    PaintMetricEvent, RemoteFocusOperation, ScriptToConstellationSender, ScrollStateUpdate,
++    ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
+ };
+ use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -247,7 +247,14 @@ pub enum ScriptThreadMessage {
+         UpdatePipelineIdReason,
+     ),
+     /// Updates the history state and url of a given pipeline.
+-    UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
++    UpdateHistoryState(
++        PipelineId,
++        Option<HistoryStateId>,
++        ServoUrl,
++        Option<TraversalId>,
++    ),
++    /// The Navigation API request could no longer be applied to the joint history.
++    NavigationTraversalFailed(PipelineId, TraversalId, NavigationTraversalError),
+     /// Removes inaccesible history states.
+     RemoveHistoryStates(PipelineId, Vec<HistoryStateId>),
+     /// Focus a `Document` as part of the focusing steps which focuses all parent `Document`s of a

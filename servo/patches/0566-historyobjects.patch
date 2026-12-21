@@ -1,0 +1,150 @@
+Subject: [PATCH] servo: Keep serialized platform objects with classic history entries
+
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index 797a60bd9f3cb896dfb0b6cdc09ae36c632a8037..af7fc177e50b3cbe1e00b2755dc694a62e62696b 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -13,6 +13,8 @@ use js::jsval::{JSVal, NullValue, UndefinedValue};
+ use js::rust::{HandleValue, MutableHandleValue};
+ use net_traits::CoreResourceMsg;
+ use profile_traits::generic_channel;
++use rustc_hash::FxHashMap;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::generic_channel::GenericSend;
+ use servo_base::id::HistoryStateId;
+@@ -54,6 +56,10 @@ pub(crate) struct History {
+     state: Heap<JSVal>,
+     #[no_trace]
+     state_id: Cell<Option<HistoryStateId>>,
++    /// Serialized platform objects live alongside this document's classic
++    /// history. Their storage keys are meaningful only with their tables.
++    #[no_trace]
++    object_states: DomRefCell<FxHashMap<HistoryStateId, Box<StructuredSerializedData>>>,
+     scroll_restoration: Cell<ScrollRestoration>,
+     navigation: NavigationHistory,
+ }
+@@ -65,6 +71,7 @@ impl History {
+             window: Dom::from_ref(window),
+             state: Heap::default(),
+             state_id: Cell::new(None),
++            object_states: DomRefCell::default(),
+             scroll_restoration: Cell::new(ScrollRestoration::Auto),
+             navigation: NavigationHistory::default(),
+         }
+@@ -154,26 +161,12 @@ impl History {
+         self.state_id.set(state_id);
+         // Fragment-only entries have no serialized classic state. Avoid a
+         // synchronous round trip to the resource thread for those entries.
+-        let serialized_data = match state_id {
+-            Some(state_id) if destination.is_none_or(|(_, has_state)| has_state) => {
+-                let (tx, rx) =
+-                    generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
+-                let _ = self
+-                    .window
+-                    .as_global_scope()
+-                    .resource_threads()
+-                    .send(CoreResourceMsg::GetHistoryState(state_id, tx));
+-                rx.recv().unwrap()
+-            },
+-            _ => None,
+-        };
++        let serialized_data = state_id
++            .filter(|_| destination.is_none_or(|(_, has_state)| has_state))
++            .and_then(|id| self.stored_state(id));
+ 
+         match serialized_data {
+             Some(data) => {
+-                let data = StructuredSerializedData {
+-                    serialized: data,
+-                    ..Default::default()
+-                };
+                 rooted!(&in(cx) let mut state = UndefinedValue());
+                 if structuredclone::read(
+                     cx,
+@@ -322,7 +315,30 @@ impl History {
+         );
+     }
+ 
++    fn stored_state(&self, state_id: HistoryStateId) -> Option<StructuredSerializedData> {
++        if let Some(data) = self.object_states.borrow().get(&state_id) {
++            return Some(data.clone_for_broadcast());
++        }
++
++        let (tx, rx) = generic_channel::channel(self.global().time_profiler_chan().clone())?;
++        self.window
++            .as_global_scope()
++            .resource_threads()
++            .send(CoreResourceMsg::GetHistoryState(state_id, tx))
++            .ok()?;
++        Some(StructuredSerializedData {
++            serialized: rx.recv().ok()??,
++            ..Default::default()
++        })
++    }
++
+     pub(crate) fn remove_states(&self, states: Vec<HistoryStateId>) {
++        if !self.object_states.borrow().is_empty() {
++            let mut objects = self.object_states.borrow_mut();
++            for id in &states {
++                objects.remove(id);
++            }
++        }
+         let _ = self
+             .window
+             .as_global_scope()
+@@ -419,9 +435,23 @@ impl History {
+         };
+         let state_id = self.update_entry(&new_url, behavior);
+ 
+-        let _ = self.window.as_global_scope().resource_threads().send(
+-            CoreResourceMsg::SetHistoryState(state_id, serialized_data.serialized.clone()),
+-        );
++        if serialized_data.has_serialized_objects() {
++            // Restore a fresh clone on each traversal, without serializing
++            // shared-memory handles into a reusable byte buffer.
++            if replace && !self.object_states.borrow().contains_key(&state_id) {
++                self.remove_states(vec![state_id]);
++            }
++            self.object_states
++                .borrow_mut()
++                .insert(state_id, Box::new(serialized_data.clone_for_broadcast()));
++        } else {
++            if replace {
++                self.object_states.borrow_mut().remove(&state_id);
++            }
++            let _ = self.window.as_global_scope().resource_threads().send(
++                CoreResourceMsg::SetHistoryState(state_id, serialized_data.serialized.clone()),
++            );
++        }
+ 
+         // TODO: Step 9 Update current entry to represent a GET request
+         // https://github.com/servo/servo/issues/19156
+diff --git a/components/shared/constellation/structured_data/mod.rs b/components/shared/constellation/structured_data/mod.rs
+index 3f942a4dd121832a3727981380c350a5bdcd2207..b79a4bf954591ba4ec6d18d2f64806e028f0a343 100644
+--- a/components/shared/constellation/structured_data/mod.rs
++++ b/components/shared/constellation/structured_data/mod.rs
+@@ -62,6 +62,23 @@ pub struct StructuredSerializedData {
+ }
+ 
+ impl StructuredSerializedData {
++    /// A storage operation with no transfer list can keep just the
++    /// SpiderMonkey buffer when it contains no platform object references.
++    pub fn has_serialized_objects(&self) -> bool {
++        self.blobs.is_some() ||
++            self.files.is_some() ||
++            self.file_lists.is_some() ||
++            self.points.is_some() ||
++            self.rects.is_some() ||
++            self.quads.is_some() ||
++            self.matrices.is_some() ||
++            self.exceptions.is_some() ||
++            self.quota_exceeded_errors.is_some() ||
++            self.image_bitmaps.is_some() ||
++            self.image_data.is_some() ||
++            self.crypto_keys.is_some()
++    }
++
+     fn is_empty(&self, val: Transferrable) -> bool {
+         fn is_field_empty<K, V>(field: &Option<FxHashMap<K, V>>) -> bool {
+             field.as_ref().is_none_or(|h| h.is_empty())

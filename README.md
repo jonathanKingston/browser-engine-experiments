@@ -35,3 +35,10 @@ To build and test a change, follow the [Servo replay](servo/README.md#replay-a-p
 By default, `python3 scripts/run.py` tests the [Blitz table series](blitz/results/tables/README.md) on affected files and regression controls.
 
 Run the same tests before and after each patch. Check for lost assertions even in files that still fail. Shrink or drop a patch when upstream covers its behavior.
+
+Format changed Rust files with Servo’s rustfmt configuration before generating each patch. The [formatting check](scripts/check_patch_format.py) tests the result of every Servo and Stylo patch, including the Stylo changes used by Blitz. It preserves the source checkout by applying the series to a separate Git index.
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt
+RUSTUP_TOOLCHAIN=1.99.1 python3 scripts/check_patch_format.py
+```

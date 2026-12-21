@@ -1,0 +1,224 @@
+Subject: [PATCH] servo: Validate pseudo-element targets independently of rendering
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 77a4b5f2a3aa61fc8ddd5e9f951ca676510a2109..085d00d0428798c39c81d3106d7e16422bba1aca 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -38,6 +38,7 @@ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::iterators::ShadowIncluding;
++use crate::dom::keyframeeffect::AnimationPseudo;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+@@ -375,14 +376,17 @@ impl Animation {
+         cx: &mut JSContext,
+         root: &Node,
+         subtree: bool,
+-        pseudo: Option<PseudoElement>,
++        pseudo: Option<AnimationPseudo>,
+     ) -> Vec<DomRoot<Self>> {
+         let include_descendants = subtree && pseudo.is_none();
+         if root.is_connected() && root.owner_document().is_active() {
+             root.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
+-            root.owner_document()
+-                .animation_manager()
+-                .expose_style_animations(cx, root, include_descendants, pseudo);
++            let native = pseudo.as_ref().and_then(AnimationPseudo::style);
++            if pseudo.is_none() || native.is_some() {
++                root.owner_document()
++                    .animation_manager()
++                    .expose_style_animations(cx, root, include_descendants, native);
++            }
+         }
+         let mut result = Vec::new();
+         for element in root
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index 25db8895e950967b99b4a8f8c79f345859e6d2a6..25130e918d3f85da9b49881a55a9a3da13a4217b 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -51,8 +51,10 @@ use style::properties::{
+ };
+ use style::selector_parser::PseudoElement;
+ use style::stylesheets::CssRuleType;
++use style::values::CustomIdent;
+ use style::values::specified::NumberOrPercentage;
+ use style_traits::{CssWriter, ParsingMode, ToCss};
++use stylo_atoms::Atom;
+ 
+ use crate::css::css::parser_context_for_document;
+ use crate::dom::Document;
+@@ -62,6 +64,73 @@ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::element::Element;
+ use crate::dom::window::Window;
+ 
++/// A valid effect target need not currently generate a box. Keep named
++/// pseudo-elements distinct from the originating element and from each other.
++#[derive(Clone, Eq, MallocSizeOf, PartialEq)]
++pub(crate) enum AnimationPseudo {
++    Style(PseudoElement),
++    Named(Atom),
++}
++
++impl AnimationPseudo {
++    /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-pseudo-selector>
++    pub(crate) fn parse(window: &Window, selector: &str) -> Fallible<Self> {
++        if let Some(pseudo) = window.parse_pseudo_element(selector) {
++            return Ok(Self::Style(pseudo));
++        }
++
++        // The CSS2 spelling remains valid when first-line layout is disabled.
++        if selector.eq_ignore_ascii_case("::first-line") ||
++            selector.eq_ignore_ascii_case(":first-line")
++        {
++            return Ok(Self::Style(PseudoElement::FirstLine));
++        }
++
++        let value = selector.strip_prefix("::").ok_or(Error::Syntax(None))?;
++        let mut input = Parser::new(value);
++        let Ok(cssparser::Token::Function(name)) = input.next_including_whitespace() else {
++            return Err(Error::Syntax(None));
++        };
++        let function = [
++            "highlight",
++            "view-transition-group",
++            "view-transition-image-pair",
++            "view-transition-old",
++            "view-transition-new",
++        ]
++        .into_iter()
++        .find(|candidate| name.eq_ignore_ascii_case(candidate))
++        .ok_or(Error::Syntax(None))?;
++        let argument = input
++            .parse_nested_block(|args| -> Result<_, style_traits::ParseError> {
++                if function != "highlight" && args.try_parse(|p| p.expect_delim('*')).is_ok() {
++                    return Ok("*".to_owned());
++                }
++                // Function names are case-insensitive, custom identifiers are not.
++                Ok(CustomIdent::parse(args, &[])?.to_css_string())
++            })
++            .map_err(|_| Error::Syntax(None))?;
++        input.expect_exhausted().map_err(|_| Error::Syntax(None))?;
++        Ok(Self::Named(Atom::from(
++            format!("::{function}({argument})").as_str(),
++        )))
++    }
++
++    pub(crate) fn style(&self) -> Option<PseudoElement> {
++        match self {
++            Self::Style(pseudo) => Some(*pseudo),
++            Self::Named(_) => None,
++        }
++    }
++
++    fn serialize(&self) -> DOMString {
++        match self {
++            Self::Style(pseudo) => cssparser::ToCss::to_css_string(pseudo).into(),
++            Self::Named(selector) => DOMString::from(&**selector),
++        }
++    }
++}
++
+ /// <https://drafts.csswg.org/web-animations-1/#keyframeeffect>
+ #[dom_struct]
+ pub(crate) struct KeyframeEffect {
+@@ -72,7 +141,7 @@ pub(crate) struct KeyframeEffect {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-pseudo-selector>
+     #[no_trace]
+-    target_pseudo: Cell<Option<PseudoElement>>,
++    target_pseudo: DomRefCell<Option<AnimationPseudo>>,
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+     composite: Cell<CompositeOperation>,
+@@ -85,15 +154,15 @@ pub(crate) struct KeyframeEffect {
+ }
+ 
+ impl KeyframeEffect {
+-    pub(super) fn target_pseudo(&self) -> Option<PseudoElement> {
+-        self.target_pseudo.get()
++    pub(super) fn target_pseudo(&self) -> Option<AnimationPseudo> {
++        self.target_pseudo.borrow().clone()
+     }
+ 
+     pub(crate) fn new_inherited(window: &Window) -> Self {
+         Self {
+             animationeffect: AnimationEffect::new_inherited(window),
+             target_element: Default::default(),
+-            target_pseudo: Cell::new(None),
++            target_pseudo: Default::default(),
+             composite: Cell::new(CompositeOperation::Replace),
+             iteration_composite: Cell::new(IterationCompositeOperation::Replace),
+             keyframes: Default::default(),
+@@ -108,7 +177,7 @@ impl KeyframeEffect {
+     ) -> DomRoot<Self> {
+         let effect = Self::new_with_proto(cx, window, None);
+         effect.target_element.set(Some(target));
+-        effect.target_pseudo.set(pseudo);
++        *effect.target_pseudo.borrow_mut() = pseudo.map(AnimationPseudo::Style);
+         effect
+     }
+ 
+@@ -199,7 +268,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         effect
+             .target_element
+             .set(source.target_element.get().as_deref());
+-        effect.target_pseudo.set(source.target_pseudo.get());
++        *effect.target_pseudo.borrow_mut() = source.target_pseudo.borrow().clone();
+         effect.composite.set(source.composite.get());
+         effect
+             .iteration_composite
+@@ -230,21 +299,17 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-pseudoelement>
+     fn GetPseudoElement(&self) -> Option<DOMString> {
+         self.target_pseudo
+-            .get()
+-            .map(|pseudo| cssparser::ToCss::to_css_string(&pseudo).into())
++            .borrow()
++            .as_ref()
++            .map(AnimationPseudo::serialize)
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-pseudoelement>
+     fn SetPseudoElement(&self, pseudo: Option<DOMString>) -> Fallible<()> {
+         let pseudo = pseudo
+-            .map(|selector| {
+-                self.animationeffect
+-                    .window()
+-                    .parse_pseudo_element(&selector.str())
+-                    .ok_or(Error::Syntax(None))
+-            })
++            .map(|selector| AnimationPseudo::parse(self.animationeffect.window(), &selector.str()))
+             .transpose()?;
+-        self.target_pseudo.set(pseudo);
++        *self.target_pseudo.borrow_mut() = pseudo;
+         Ok(())
+     }
+ 
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index b4d0c350a3d2348e628390e340c6feaa221fdab0..fe85efddda03b37103681ab45864aa1ce7a6cc5a 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -90,7 +90,7 @@ use crate::css::stylesheet_loader::StylesheetOwner;
+ use crate::dom::accessors::AttrStrRef;
+ use crate::dom::activation::Activatable;
+ use crate::dom::animation::Animation;
+-use crate::dom::animations::keyframeeffect::KeyframeEffect;
++use crate::dom::animations::keyframeeffect::{AnimationPseudo, KeyframeEffect};
+ use crate::dom::attr::{Attr, is_relevant_attribute};
+ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+ use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
+@@ -5523,11 +5523,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         let pseudo = options
+             .pseudoElement
+             .as_ref()
+-            .map(|selector| {
+-                self.owner_window()
+-                    .parse_pseudo_element(&selector.str())
+-                    .ok_or(Error::Syntax(None))
+-            })
++            .map(|selector| AnimationPseudo::parse(&self.owner_window(), &selector.str()))
+             .transpose()?;
+         Ok(Animation::get_animations(
+             cx,
