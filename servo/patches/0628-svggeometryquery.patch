@@ -1,0 +1,182 @@
+Subject: [PATCH] servo: Share SVG shape queries
+
+diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
+index d231352eb3e835a2f0d75fa9a6ad0ba856716b8c..0f28e53e0f436fcfd13a1094851b812b689418b4 100644
+--- a/components/script/dom/svg/geometry.rs
++++ b/components/script/dom/svg/geometry.rs
+@@ -15,6 +15,7 @@ use kurbo::{
+     Arc, ArcAppendIter, BezPath, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point, Shape,
+     SvgArc, Vec2,
+ };
++use style::properties::ComputedValues;
+ use style::values::computed::{DProperty, Length, LengthPercentage};
+ use style::values::generics::NonNegative;
+ use style::values::generics::basic_shape::{ArcSize, ArcSweep, CommandEndPoint, ControlPoint};
+@@ -27,6 +28,7 @@ use crate::dom::element::Element;
+ use crate::dom::node::Node;
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svggeometryelement::SVGGeometryElement;
++use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ use crate::dom::svg::svglength::attribute_length;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+@@ -100,40 +102,91 @@ impl SVGGeometryElement {
+     pub(super) fn measure_path(&self, cx: &mut JSContext, distance: f64) -> (f64, Option<Point>) {
+         let element = self.upcast::<Element>();
+         let name = element.local_name();
+-        // The points of a polygon or polyline and a line's endpoints are
+-        // attributes, so absolute values need no style or layout query.
+-        if matches!(*name, local_name!("polygon") | local_name!("polyline")) {
+-            let Some(points) = element.get_attribute_string_ref(&local_name!("points")) else {
+-                return (0., None);
+-            };
+-            return measure(
+-                polyline(&points.value(), *name == local_name!("polygon")),
+-                distance,
+-            );
+-        }
+-        let style = if *name != local_name!("line") && self.upcast::<Node>().is_connected() {
++        // The points of a polygon or polyline and the endpoints of a
++        // line do not require style resolution.
++        let style = if !matches!(
++            *name,
++            local_name!("line") | local_name!("polygon") | local_name!("polyline")
++        ) && self.upcast::<Node>().is_connected()
++        {
+             element.style(cx)
+         } else {
+             None
+         };
+-        let svg = style.as_ref().map(|style| style.get_svg());
++        self.upcast::<SVGGraphicsElement>().query_geometry(
++            style.as_deref(),
++            || self.upcast::<SVGElement>().viewport_size(cx),
++            Distance(distance),
++        )
++    }
++}
++
++/// Keep simple shapes in their original form until the query needs a
++/// path, and stream path elements directly to the consumer.
++trait GeometryQuery {
++    type Output: Default;
++
++    fn path(self, elements: impl Iterator<Item = PathEl>) -> Self::Output;
++    fn rect(self, rect: kurbo::Rect, rx: f64, ry: f64) -> Self::Output;
++    fn ellipse(self, center: Point, rx: f64, ry: f64) -> Self::Output;
++}
++
++struct Distance(f64);
++
++impl GeometryQuery for Distance {
++    type Output = (f64, Option<Point>);
++
++    fn path(self, elements: impl Iterator<Item = PathEl>) -> Self::Output {
++        measure(elements, self.0)
++    }
++
++    fn rect(self, rect: kurbo::Rect, rx: f64, ry: f64) -> Self::Output {
++        if rx <= 0. || ry <= 0. {
++            return self.path(rect.path_elements(0.));
++        }
++        self.path(rounded_rect(rect, rx, ry).iter())
++    }
++
++    fn ellipse(self, center: Point, rx: f64, ry: f64) -> Self::Output {
++        // The equivalent path starts at the rightmost point even if ry > rx.
++        let ellipse = Arc::new(center, (rx, ry), 0., TAU, 0.);
++        self.path(ellipse.path_elements(tolerance(rx.max(ry))))
++    }
++}
++
++impl SVGGraphicsElement {
++    fn query_geometry<Q: GeometryQuery>(
++        &self,
++        style: Option<&ComputedValues>,
++        viewport: impl FnOnce() -> (f32, f32),
++        query: Q,
++    ) -> Q::Output {
++        let element = self.upcast::<Element>();
++        let name = element.local_name();
++        if matches!(*name, local_name!("polygon") | local_name!("polyline")) {
++            let Some(points) = element.get_attribute_string_ref(&local_name!("points")) else {
++                return Q::Output::default();
++            };
++            return query.path(polyline(&points.value(), *name == local_name!("polygon")));
++        }
++        let svg = style.map(|style| style.get_svg());
+         if *name == local_name!("path") {
+             let data = match svg.map(|svg| &svg.d) {
+                 Some(DProperty::Path(data)) => data.normalize(true),
+-                Some(DProperty::None) => return (0., None),
++                Some(DProperty::None) => return Q::Output::default(),
+                 None => {
+                     let Some(d) = element.get_attribute_string_ref(&local_name!("d")) else {
+-                        return (0., None);
++                        return Q::Output::default();
+                     };
+                     SVGPathData::parse_bytes(d.value().as_bytes())
+                         .0
+                         .normalize(true)
+                 },
+             };
+-            return measure(path_elements(&data), distance);
++            return query.path(path_elements(&data));
+         }
+ 
+-        let viewport = LazyCell::new(|| self.upcast::<SVGElement>().viewport_size(cx));
++        let viewport = LazyCell::new(viewport);
+         let coordinate = |name, value: Option<&LengthPercentage>, axis: Axis| {
+             if let Some(length) = value {
+                 let basis = if length.has_percentage() {
+@@ -153,10 +206,7 @@ impl SVGGeometryElement {
+         if *name == local_name!("line") {
+             let start = Point::new(x(local_name!("x1"), None), y(local_name!("y1"), None));
+             let end = Point::new(x(local_name!("x2"), None), y(local_name!("y2"), None));
+-            return measure(
+-                [PathEl::MoveTo(start), PathEl::LineTo(end)].into_iter(),
+-                distance,
+-            );
++            return query.path([PathEl::MoveTo(start), PathEl::LineTo(end)].into_iter());
+         }
+ 
+         let (rx, ry) = if *name == local_name!("circle") {
+@@ -178,33 +228,27 @@ impl SVGGeometryElement {
+             (rx.or(ry).unwrap_or(0.), ry.or(rx).unwrap_or(0.))
+         };
+         if *name == local_name!("rect") {
+-            let position = style.as_ref().map(|style| style.get_position());
++            let position = style.map(|style| style.get_position());
+             let width = x(local_name!("width"), position.and_then(|p| size(&p.width)));
+             let height = y(
+                 local_name!("height"),
+                 position.and_then(|p| size(&p.height)),
+             );
+             if width <= 0. || height <= 0. {
+-                return (0., None);
++                return Q::Output::default();
+             }
+             let x = x(local_name!("x"), svg.map(|svg| &svg.x));
+             let y = y(local_name!("y"), svg.map(|svg| &svg.y));
+             let rect = kurbo::Rect::new(x, y, x + width, y + height);
+-            if rx <= 0. || ry <= 0. {
+-                return measure(rect.path_elements(0.), distance);
+-            }
+-            let path = rounded_rect(rect, rx.min(width / 2.), ry.min(height / 2.));
+-            return measure(path.iter(), distance);
++            return query.rect(rect, rx.min(width / 2.), ry.min(height / 2.));
+         }
+ 
+         if rx <= 0. || ry <= 0. {
+-            return (0., None);
++            return Q::Output::default();
+         }
+         let cx = x(local_name!("cx"), svg.map(|svg| &svg.cx));
+         let cy = y(local_name!("cy"), svg.map(|svg| &svg.cy));
+-        // The equivalent path starts at the rightmost point even if ry > rx.
+-        let ellipse = Arc::new((cx, cy), (rx, ry), 0., TAU, 0.);
+-        measure(ellipse.path_elements(tolerance(rx.max(ry))), distance)
++        query.ellipse(Point::new(cx, cy), rx, ry)
+     }
+ }
+ 
