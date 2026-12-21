@@ -1,0 +1,556 @@
+From: Phoenix <ZengPhoenix@live.com>
+Date: Wed, 16 Dec 2026 16:04:56 +0800
+Source: https://github.com/DioxusLabs/blitz/pull/1998/commits/1c030a65f244146836c6c09aa0b908286ec54921
+Subject: Lay out and paint open popovers as top-layer roots
+
+Keep the DOM ancestry for styling, but take open popovers out of the
+normal box tree. Paint them above the document in opening order and
+hit test them in reverse. Track the invoking button until the
+popover closes or leaves the tree.
+
+Adapted to the pinned checkout and the preceding local patches. Its hit test uses viewport coordinates.
+
+diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/default.css
+index b5b8142..22b05ab 100644
+--- a/packages/blitz-dom/assets/default.css
++++ b/packages/blitz-dom/assets/default.css
+@@ -45,6 +45,14 @@ svg|svg:not(:root) {
+     display: none;
+ }
+ 
++[popover]:popover-open {
++    position: fixed;
++    inset: 0;
++    margin: auto;
++    width: fit-content;
++    height: fit-content;
++}
++
+ /* https://html.spec.whatwg.org/#phrasing-content-3: only links are styled */
+ a[href] {
+     color: rgb(0, 0, 238);
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index a46f87a..1025b75 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -258,6 +258,11 @@ pub(crate) struct ResizeObserverEntry {
+     pub(crate) last_size: Option<BlitzResizeEvent>,
+ }
+ 
++pub(crate) struct TopLayerEntry {
++    node: NodeId,
++    invoker: NodeId,
++}
++
+ pub struct BaseDocument {
+     /// ID of the document
+     id: usize,
+@@ -307,6 +312,7 @@ pub struct BaseDocument {
+ 
+     /// The id of the root node (a Document node)
+     pub(crate) root_node_id: NodeId,
++    pub(crate) top_layer: Vec<TopLayerEntry>,
+ 
+     // Stylo
+     /// The Stylo engine
+@@ -619,6 +625,7 @@ impl BaseDocument {
+             guard,
+             nodes,
+             root_node_id: NodeId::default(),
++            top_layer: Vec::new(),
+             stylist,
+             animations: DocumentAnimationSet::default(),
+             snapshots,
+@@ -2265,6 +2272,66 @@ impl BaseDocument {
+         cb(&mut self.nodes[node_id]);
+     }
+ 
++    /// Open a popover from its invoker, or close it when passed None.
++    pub(crate) fn set_popover_open(&mut self, id: NodeId, invoker: Option<NodeId>) {
++        use crate::node::NodeFlags;
++        let active = invoker.is_some();
++        self.top_layer.retain(|entry| entry.node != id);
++        if let Some(invoker) = invoker {
++            self.top_layer.push(TopLayerEntry { node: id, invoker });
++        }
++        self.snapshot_node_and(id, ElementState::POPOVER_OPEN, |node| {
++            node.flags.set(NodeFlags::TOP_LAYER, active);
++            if let Some(element) = node.element_data_mut() {
++                element
++                    .element_state
++                    .set(ElementState::POPOVER_OPEN, active);
++            }
++            node.mark_ancestors_dirty();
++            node.insert_damage(ALL_DAMAGE);
++        });
++        if let Some(parent) = self.nodes[id].parent {
++            self.nodes[parent].insert_damage(ALL_DAMAGE);
++        }
++    }
++
++    /// The button that opened this popover, if it is still in the document.
++    pub fn popover_invoker(&self, id: NodeId) -> Option<NodeId> {
++        let invoker = self
++            .top_layer
++            .iter()
++            .find(|entry| entry.node == id)?
++            .invoker;
++        self.get_node(invoker)?
++            .flags
++            .is_in_document()
++            .then_some(invoker)
++    }
++
++    /// Layer roots keep their DOM ancestry, including display suppression.
++    pub(crate) fn visible_layer_root(&self, index: usize) -> Option<NodeId> {
++        let id = self.top_layer[index].node;
++        let node = self.get_node(id)?;
++        let display = node.display_style()?;
++        if !node.flags.is_in_document() || display.is_none() || display.is_contents() {
++            return None;
++        }
++        let mut current = node.parent;
++        while let Some(parent) = current {
++            let ancestor = self.get_node(parent)?;
++            if ancestor.display_style().is_some_and(|s| s.is_none()) {
++                return None;
++            }
++            current = ancestor.parent;
++        }
++        Some(id)
++    }
++
++    /// Visible top-layer boxes in painting order, oldest first.
++    pub fn visible_layer_roots(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
++        (0..self.top_layer.len()).filter_map(|index| self.visible_layer_root(index))
++    }
++
+     /// Hit-test viewport-relative coordinates in CSS pixels.
+     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
+         self.hit_with_scrollbar(x, y).0
+@@ -2682,6 +2749,24 @@ impl BaseDocument {
+         }
+         let scroll = self.viewport_scroll();
+         let mut scrollbar = None;
++        for id in self.visible_layer_roots().rev() {
++            let node = &self.nodes[id];
++            let offset = if node.position()
++                == style::properties::generated::longhands::position::computed_value::T::Fixed
++            {
++                crate::Point::ZERO
++            } else {
++                scroll
++            };
++            if let Some(hit) = node.hit_inner(
++                x + offset.x as f32,
++                y + offset.y as f32,
++                self.viewport().scale_f64(),
++                &mut scrollbar,
++            ) {
++                return (Some(hit), scrollbar);
++            }
++        }
+         let hit = self.root_element().hit_inner(
+             x + scroll.x as f32,
+             y + scroll.y as f32,
+diff --git a/packages/blitz-dom/src/events/pointer.rs b/packages/blitz-dom/src/events/pointer.rs
+index 2fd2f51..4b8f472 100644
+--- a/packages/blitz-dom/src/events/pointer.rs
++++ b/packages/blitz-dom/src/events/pointer.rs
+@@ -11,7 +11,7 @@ use blitz_traits::{
+     navigation::{NavigationOptions, NavigationTarget},
+     time::Timestamp,
+ };
+-use markup5ever::local_name;
++use markup5ever::{LocalName, local_name};
+ use style::values::computed::{Overflow, TouchAction, UserSelect};
+ use style_dom::ElementState;
+ use taffy::AbsoluteAxis;
+@@ -671,6 +671,18 @@ pub(crate) fn handle_click(
+             }
+ 
+             match el.name.local {
++                local_name!("button") | local_name!("input")
++                    if (el.name.local == local_name!("button")
++                        || el
++                            .attr(local_name!("type"))
++                            .is_some_and(|ty| ty.eq_ignore_ascii_case("button")))
++                        && !(el.is_submit_button()
++                            && doc.controls_to_form.contains_key(&node_id))
++                        && el.has_attr(LocalName::from("popovertarget")) =>
++                {
++                    activate_popover(doc, node_id);
++                    break 'matched;
++                }
+                 local_name!("input") if el.attr(local_name!("type")) == Some("checkbox") => {
+                     let mut is_checked = false;
+                     doc.snapshot_node_and(node_id, ElementState::CHECKED, |node| {
+@@ -860,3 +872,24 @@ pub(crate) fn handle_click(
+         );
+     }
+ }
++
++fn activate_popover(doc: &mut BaseDocument, invoker: NodeId) {
++    let button = &doc.nodes[invoker];
++    let Some(id) = button
++        .attr(LocalName::from("popovertarget"))
++        .and_then(|name| doc.get_element_by_id(name))
++    else {
++        return;
++    };
++    if doc.nodes[id].attr(LocalName::from("popover")).is_none() {
++        return;
++    }
++    let action = button
++        .attr(LocalName::from("popovertargetaction"))
++        .unwrap_or("toggle");
++    let open = doc.nodes[id].is_layer_root();
++    if action.eq_ignore_ascii_case(if open { "show" } else { "hide" }) {
++        return;
++    }
++    doc.set_popover_open(id, (!open).then_some(invoker));
++}
+diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src/layout/construct.rs
+index 17fcc45..d1b62e6 100644
+--- a/packages/blitz-dom/src/layout/construct.rs
++++ b/packages/blitz-dom/src/layout/construct.rs
+@@ -247,6 +247,9 @@ fn push_hoisted_child(
+     wrap: Option<WrapContext>,
+ ) {
+     let child = &doc.nodes[child_id];
++    if child.is_layer_root() {
++        return;
++    }
+     let child_display = child.display_style().unwrap_or(Display::inline());
+     if matches!(child_display.inside(), DisplayInside::Contents) {
+         collect_layout_children_with_wrap(doc, child_id, out, wrap);
+@@ -299,7 +302,9 @@ fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId
+     }
+     layout_children.extend(node.children.iter().copied().filter(|child_id| {
+         let child_node = node.with(*child_id);
+-        !child_node.is_whitespace_node() && child_node.data.kind() != NodeKind::Comment
++        !child_node.is_whitespace_node()
++            && child_node.data.kind() != NodeKind::Comment
++            && !child_node.is_layer_root()
+     }));
+     if let Some(after) = node.after() {
+         layout_children.push(after);
+@@ -351,6 +356,9 @@ fn classify_flow_children(
+     let child_ids = node.children.iter().copied().chain(pseudo_ids);
+     for child_id in child_ids {
+         let child = &doc.nodes[child_id];
++        if child.is_layer_root() {
++            continue;
++        }
+ 
+         // Comment nodes generate no boxes and must not affect the
+         // inline-vs-block classification: an unstyled comment would
+@@ -876,6 +884,9 @@ fn collect_complex_layout_children(
+ ) {
+     doc.iter_children_and_pseudos_mut(container_node_id, |child_id, doc| {
+         // Get node kind (text, element, comment, etc)
++        if doc.nodes[child_id].is_layer_root() {
++            return;
++        }
+         let child_node_kind = doc.nodes[child_id].data.kind();
+ 
+         // Get Display style. Default to inline because nodes without styles are probably text nodes
+@@ -1079,6 +1090,9 @@ pub(crate) fn find_inline_layout_embedded_boxes(
+         // Nested inline spans do not run flow child collection of their own.
+         // Keep the generated inline tables in encounter order for Parley.
+         let child = &doc.nodes[node_id];
++        if child.is_layer_root() {
++            return;
++        }
+         let d = child.display_style().unwrap_or(Display::Inline);
+         if d.outside() == DisplayOutside::InternalTable {
+             out.push_table_part(doc, parent_id, Display::InlineTable, run, node_id);
+diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/src/layout/inline/build.rs
+index 7949207..b6d33d4 100644
+--- a/packages/blitz-dom/src/layout/inline/build.rs
++++ b/packages/blitz-dom/src/layout/inline/build.rs
+@@ -187,6 +187,9 @@ pub(crate) fn build_inline_layout_into(
+         avoid_wrap: bool,
+     ) {
+         let node = &nodes[node_id];
++        if node.is_layer_root() {
++            return;
++        }
+ 
+         let style = node.primary_styles();
+         let style = style.as_ref();
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index ffcc89c..df519e8 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -531,6 +531,10 @@ impl DocumentMutator<'_> {
+     }
+ 
+     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
++        if self.doc.nodes[node_id].is_layer_root() && name.ns == ns!() && &*name.local == "popover"
++        {
++            self.doc.set_popover_open(node_id, None);
++        }
+         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+         if node_is_in_document {
+             self.doc.snapshot_node(node_id, &name.local);
+@@ -1434,6 +1438,9 @@ impl<'doc> DocumentMutator<'doc> {
+     fn process_removed_subtree(&mut self, node_id: NodeId) {
+         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+             doc.reset_node_scroll_state(node_id);
++            if doc.nodes[node_id].is_layer_root() {
++                doc.set_popover_open(node_id, None);
++            }
+             doc.responsive_images.remove(&node_id);
+             doc.lazy_loads.remove(&node_id);
+             doc.nodes[node_id]
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 23afd1f..cf2ae38 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -73,6 +73,8 @@ bitflags! {
+         /// A new image can be pending while the old pixels remain available.
+         const IMAGE_REQUEST_PENDING = 1 << 8;
+         const IMAGE_REQUEST_BROKEN = 1 << 9;
++        /// Laid out as a separate root until removed from the top layer.
++        const TOP_LAYER = 1 << 10;
+     }
+ }
+ 
+@@ -1282,6 +1284,11 @@ impl Node {
+         matches!(self.data, NodeData::Element { .. })
+     }
+ 
++    /// Whether this box is laid out separately as a top layer root.
++    pub fn is_layer_root(&self) -> bool {
++        self.flags.contains(NodeFlags::TOP_LAYER)
++    }
++
+     /// Whether this is the document's root element (`<html>`). Its containing block is the
+     /// document node, so `containing_block().is_none()` does not tell it apart.
+     pub fn is_root_element(&self) -> bool {
+@@ -2033,6 +2040,9 @@ impl Node {
+     /// `oof_containing_block` for a hoisted out-of-flow box, otherwise the
+     /// `layout_parent`.
+     pub fn containing_block(&self) -> Option<NodeId> {
++        if self.is_layer_root() {
++            return None;
++        }
+         self.oof_containing_block
+             .get()
+             .or_else(|| self.layout_parent.get())
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 24d7907..6ae10b3 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -196,6 +196,12 @@ impl BaseDocument {
+         // after layout and transforms so that stacking-context roots created by
+         // this frame's transforms are picked up, and before damage is cleared.
+         self.build_paint_tree(root_node_id);
++        for index in 0..self.top_layer.len() {
++            if let Some(id) = self.visible_layer_root(index) {
++                self.resolve_transforms(id, resolve_all);
++                self.build_paint_tree(id);
++            }
++        }
+         timer.record_time("paint_tree");
+ 
+         // Clear all damage and dirty flags, walking only subtrees which are
+@@ -387,6 +393,13 @@ impl BaseDocument {
+     /// Ensure that the layout_children field is populated for all nodes
+     pub fn resolve_layout_children(&mut self) {
+         resolve_layout_children_recursive(self, self.root_node().id);
++        for index in 0..self.top_layer.len() {
++            if let Some(id) = self.visible_layer_root(index) {
++                self.nodes[id].layout_parent.set(None);
++                self.nodes[id].oof_containing_block.set(None);
++                resolve_layout_children_recursive(self, id);
++            }
++        }
+ 
+         fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
+             // Anonymous blocks and pseudo-elements can be removed from the slab
+@@ -584,14 +597,20 @@ impl BaseDocument {
+             height: AvailableSpace::Definite(size.height.to_f32_px()),
+         };
+ 
+-        let root_element_id = crate::taffy_node_id(self.root_element().id);
+-
+-        // println!("\n\nRESOLVE LAYOUT\n===========\n");
++        self.layout_root(self.root_element().id, available_space);
++        for index in 0..self.top_layer.len() {
++            if let Some(id) = self.visible_layer_root(index) {
++                self.layout_root(id, available_space);
++            }
++        }
++    }
+ 
++    fn layout_root(&mut self, id: crate::NodeId, available_space: taffy::Size<AvailableSpace>) {
++        let root_element_id = crate::taffy_node_id(id);
+         let mut state = LayoutPassState::new(self);
+         #[cfg(feature = "writing-mode")]
+         let available_space = {
+-            state.layout_wm = state.layout_wm_of(crate::dom_node_id(root_element_id));
++            state.layout_wm = state.layout_wm_of(id);
+             if state.layout_wm.is_vertical() {
+                 available_space.transpose()
+             } else {
+@@ -603,8 +622,5 @@ impl BaseDocument {
+         state.physicalise_and_round_layout(root_element_id);
+         #[cfg(not(feature = "writing-mode"))]
+         state.round_layout(root_element_id);
+-
+-        // println!("\n\n");
+-        // taffy::print_tree(self, root_node_id)
+     }
+ }
+diff --git a/packages/blitz-dom/src/stylo/dom.rs b/packages/blitz-dom/src/stylo/dom.rs
+index 06111ec..f9b84da 100644
+--- a/packages/blitz-dom/src/stylo/dom.rs
++++ b/packages/blitz-dom/src/stylo/dom.rs
+@@ -316,7 +316,9 @@ impl selectors::Element for BlitzNode<'_> {
+             NonTSPseudoClass::Open => self.element_state().contains(ElementState::OPEN),
+             NonTSPseudoClass::Optional => self.element_state().contains(ElementState::OPTIONAL_),
+             NonTSPseudoClass::OutOfRange => false,
+-            NonTSPseudoClass::PopoverOpen => false,
++            NonTSPseudoClass::PopoverOpen => {
++                self.element_state().contains(ElementState::POPOVER_OPEN)
++            }
+             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
+             NonTSPseudoClass::UserInvalid => false,
+             NonTSPseudoClass::UserValid => false,
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 99912c1..931ea18 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -216,6 +216,21 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+         };
+ 
+         self.render_element(scene, root_id, root_transform, viewport_clip_rect);
++        for id in self.dom.as_ref().visible_layer_roots() {
++            let node = &self.dom.as_ref().tree()[id];
++            let transform = if node.position()
++                == style::properties::generated::longhands::position::computed_value::T::Fixed
++            {
++                root_transform
++                    * Affine::translate(Vec2::new(
++                        viewport_scroll.x * self.scale,
++                        viewport_scroll.y * self.scale,
++                    ))
++            } else {
++                root_transform
++            };
++            self.render_element(scene, id, transform, viewport_clip_rect);
++        }
+ 
+         // Render debug overlay
+         if self.dom.devtools().highlight_hover {
+diff --git a/tests/blitz-tests/tests/all.rs b/tests/blitz-tests/tests/all.rs
+index 443232c..b0a7a0c 100644
+--- a/tests/blitz-tests/tests/all.rs
++++ b/tests/blitz-tests/tests/all.rs
+@@ -125,6 +125,7 @@ mod text_input_caret;
+ mod text_offset_map;
+ mod text_selection_anonymous_block;
+ mod text_transform;
++mod top_layer;
+ mod touch_action;
+ mod touch_events;
+ mod transform_2d_subset;
+diff --git a/tests/blitz-tests/tests/top_layer.rs b/tests/blitz-tests/tests/top_layer.rs
+new file mode 100644
+index 0000000..7048726
+--- /dev/null
++++ b/tests/blitz-tests/tests/top_layer.rs
+@@ -0,0 +1,91 @@
++use anyrender::render_to_buffer;
++use anyrender_vello_cpu::VelloCpuImageRenderer;
++use blitz_dom::{BaseDocument, DocumentConfig, LocalName, QualName, ns};
++use blitz_html::HtmlDocument;
++use blitz_paint::paint_scene;
++use blitz_traits::{
++    events::{DomEvent, EventDispatchSource},
++    shell::{ColorScheme, Viewport},
++    time::Timestamp,
++};
++
++fn click(doc: &mut BaseDocument, name: &str) {
++    let id = doc.get_element_by_id(name).unwrap();
++    let data = doc
++        .get_node(id)
++        .unwrap()
++        .synthetic_click_event(Default::default());
++    let mut event = DomEvent::new(id, data, EventDispatchSource::UserAgent, Timestamp::ZERO);
++    doc.handle_dom_event(&mut event, false);
++    doc.resolve_at_frame_time();
++}
++
++fn sample(doc: &mut HtmlDocument, name: &str, color: [u8; 3]) {
++    let pixels = render_to_buffer::<VelloCpuImageRenderer, _>(
++        |scene| paint_scene(scene, doc, 1.0, 200, 120, 0, 0),
++        200,
++        120,
++    );
++    let offset = (60 * 200 + 70) * 4;
++    assert_eq!(&pixels[offset..offset + 3], &color, "{name} paint");
++    assert_eq!(
++        doc.element_from_point(70., 60.),
++        doc.get_element_by_id(name),
++        "{name} hit"
++    );
++}
++
++#[test]
++fn popover_order_survives_detach_and_attribute_removal() {
++    let mut doc = HtmlDocument::from_html(
++        r#"<!doctype html><style>
++        body { margin: 0; height: 1000px }
++        #clip { transform:translate(90px, 30px); overflow:hidden; width:2px; height:2px }
++        #a, #b, #cover { position:fixed; inset:40px auto auto 50px; margin:0;
++                          width:60px; height:40px; padding:0; border:0 }
++        #cover { background:red; z-index:999 }
++        #a { background:lime; z-index:5 }
++        #b { background:blue; z-index:-1 }
++    </style>
++    <button id=open-a popovertarget=a></button>
++    <button id=open-b popovertarget=b></button>
++    <div id=clip><div id=b popover=manual></div><div id=a popover=manual></div></div>
++    <div id=cover></div>"#,
++        DocumentConfig {
++            viewport: Some(Viewport::new(200, 120, 1., ColorScheme::Light)),
++            incremental: Some(true),
++            ..Default::default()
++        },
++    );
++    doc.resolve_at_time_origin();
++    let clip = doc.get_element_by_id("clip").unwrap();
++    let a = doc.get_element_by_id("a").unwrap();
++    let b = doc.get_element_by_id("b").unwrap();
++    sample(&mut doc, "cover", [255, 0, 0]);
++    click(&mut doc, "open-a");
++    assert_eq!(doc.popover_invoker(a), doc.get_element_by_id("open-a"));
++    sample(&mut doc, "a", [0, 255, 0]);
++    doc.scroll_viewport_by(0., -300.);
++    doc.resolve_at_frame_time();
++    assert_eq!(doc.viewport_scroll().y, 300.);
++    // This version of hit() takes viewport-relative coordinates.
++    assert_eq!(doc.hit(70., 60.).unwrap().node_id, a);
++    assert_ne!(doc.hit(70., 360.).map(|h| h.node_id), Some(a));
++    sample(&mut doc, "a", [0, 255, 0]);
++    doc.scroll_viewport_by(0., 300.);
++    doc.resolve_at_frame_time();
++    click(&mut doc, "open-b");
++    sample(&mut doc, "b", [0, 0, 255]);
++    doc.mutate().remove_node(b);
++    assert_eq!(doc.popover_invoker(b), None);
++    doc.resolve_at_frame_time();
++    sample(&mut doc, "a", [0, 255, 0]);
++    doc.mutate().append_children(clip, &[b]);
++    doc.resolve_at_frame_time();
++    sample(&mut doc, "a", [0, 255, 0]);
++    doc.mutate()
++        .clear_attribute(a, QualName::new(None, ns!(), LocalName::from("popover")));
++    doc.resolve_at_frame_time();
++    assert_eq!(doc.popover_invoker(a), None);
++    sample(&mut doc, "cover", [255, 0, 0]);
++}

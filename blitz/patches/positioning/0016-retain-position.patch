@@ -1,0 +1,224 @@
+Subject: Invalidate selected position options on style and containing block changes
+
+diff --git a/packages/blitz-dom/src/anchor.rs b/packages/blitz-dom/src/anchor.rs
+index 4e85644..e331ef5 100644
+--- a/packages/blitz-dom/src/anchor.rs
++++ b/packages/blitz-dom/src/anchor.rs
+@@ -17,8 +17,21 @@ use style::values::specified::position::{PositionAnchorKeyword, PositionVisibili
+ use stylo_taffy::WritingModeExt;
+ use stylo_taffy::anchor::{AnchorArea, AnchorResolver, AnchorUsedValues};
+ 
++/// Store the last successful position only for boxes using a fallback.
++/// Keep the base style so a change to the box itself can invalidate it.
++#[derive(Clone)]
++pub(crate) struct PositionTryStyle {
++    pub(crate) base: style::servo_arc::Arc<style::properties::ComputedValues>,
++    pub(crate) style: style::servo_arc::Arc<style::properties::ComputedValues>,
++    pub(crate) owner: Option<NodeId>,
++    pub(crate) index: usize,
++    pub(crate) stylesheet_generation: u64,
++}
++
+ #[derive(Default)]
+ pub(crate) struct AnchorIndex {
++    changed_options: HashSet<NodeId>,
++    last_options: HashMap<NodeId, PositionTryStyle>,
+     // Only out-of-flow boxes whose anchors cross scroll containers need
+     // invalidation on scroll. None denotes viewport scrolling.
+     dependents: HashMap<Option<NodeId>, HashSet<NodeId>>,
+@@ -31,6 +44,8 @@ pub(crate) struct AnchorIndex {
+ impl AnchorIndex {
+     pub(crate) fn remove(&mut self, id: NodeId) {
+         self.remembered.remove(&id);
++        self.changed_options.remove(&id);
++        self.last_options.remove(&id);
+         self.remove_names(id);
+         self.forget_scrollers(id);
+         if let Some(queries) = self.dependents.remove(&Some(id)) {
+@@ -72,11 +87,65 @@ impl AnchorIndex {
+     }
+ 
+     pub(crate) fn is_empty(&self) -> bool {
+-        self.by_name.is_empty() && self.scrollers.is_empty()
++        self.by_name.is_empty()
++            && self.scrollers.is_empty()
++            && self.last_options.is_empty()
++            && self.changed_options.is_empty()
+     }
+ }
+ 
+ impl BaseDocument {
++    // A forced layout from script can observe a transient fit. Only
++    // remember the option used by a rendered frame for future fallback.
++    pub(crate) fn commit_position_options(&mut self) {
++        let index = &mut self.anchor_index;
++        for id in index.changed_options.drain() {
++            if let Some(choice) = self.position_try_styles.get(&id) {
++                index.last_options.insert(id, choice.clone());
++            } else {
++                index.last_options.remove(&id);
++            }
++        }
++    }
++
++    pub(crate) fn invalidate_position_options(&mut self, name: &DashedIdent) {
++        use style::values::specified::position::PositionTryFallbacksItem;
++        self.anchor_index.last_options.retain(|&id, choice| {
++            let options = &choice.base.get_position().position_try_fallbacks.value;
++            let affected = options.0.iter().any(|option| {
++                matches!(option, PositionTryFallbacksItem::IdentAndOrTactic(item) if item.ident == *name)
++            });
++            if affected && let Some(node) = self.nodes.get_mut(id) {
++                node.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
++            }
++            !affected
++        });
++    }
++
++    pub(crate) fn start_position_options(
++        &mut self,
++        id: NodeId,
++        owner: Option<NodeId>,
++    ) -> Option<usize> {
++        if self.position_try_styles.remove(&id).is_some() {
++            self.anchor_index.changed_options.insert(id);
++        }
++        let last = self.anchor_index.last_options.get(&id)?;
++        let base = self.nodes[id].primary_styles()?;
++        (last.owner == owner
++            && last.stylesheet_generation == self.stylesheet_generation
++            && last.base.writing_mode == base.writing_mode
++            && last.base.get_box().position == base.get_box().position
++            && last.base.get_position() == base.get_position()
++            && last.base.get_margin() == base.get_margin())
++        .then_some(last.index)
++    }
++
++    pub(crate) fn set_position_option(&mut self, id: NodeId, choice: PositionTryStyle) {
++        self.position_try_styles.insert(id, choice);
++        self.anchor_index.changed_options.insert(id);
++    }
++
+     pub(crate) fn invalidate_scrolled_anchors(&mut self, scroller: Option<NodeId>) {
+         if let Some(queries) = self.anchor_index.dependents.get(&scroller) {
+             for &query in queries {
+@@ -90,6 +159,12 @@ impl BaseDocument {
+     pub(crate) fn update_anchor_names(&mut self, id: NodeId) {
+         let index = &mut self.anchor_index;
+         let style = self.nodes[id].primary_styles();
++        if !index.last_options.is_empty()
++            && (!self.nodes[id].is_out_of_flow()
++                || style.as_ref().is_none_or(|s| s.get_box().display.is_none()))
++        {
++            index.last_options.remove(&id);
++        }
+         if !index.scrollers.is_empty()
+             && (!self.nodes[id].is_out_of_flow()
+                 || style.as_ref().is_none_or(|s| {
+diff --git a/packages/blitz-dom/src/cssom.rs b/packages/blitz-dom/src/cssom.rs
+index 6b85b31..a39c4ff 100644
+--- a/packages/blitz-dom/src/cssom.rs
++++ b/packages/blitz-dom/src/cssom.rs
+@@ -172,6 +172,10 @@ struct DeclarationChange {
+ 
+ impl DeclarationChange {
+     fn notify(self, doc: &mut BaseDocument, kind: RuleChangeKind) {
++        if let CssRule::PositionTry(rule) = &self.rule {
++            let name = rule.read_with(&doc.guard.read()).name.clone();
++            doc.invalidate_position_options(&name);
++        }
+         let ancestors: Vec<_> = self.ancestors.iter().map(CssRuleRef::from).collect();
+         doc.stylist
+             .rule_changed(&self.sheet, &self.rule, &doc.guard.read(), kind, &ancestors);
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index fa83681..a7b0603 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -415,7 +415,7 @@ pub struct BaseDocument {
+     pub(crate) anchor_index: crate::anchor::AnchorIndex,
+     /// Chosen fallback styles. The base styles remain available to the
+     /// next layout pass even when the winning position option changes.
+-    pub(crate) position_try_styles: HashMap<NodeId, ServoArc<ComputedValues>>,
++    pub(crate) position_try_styles: HashMap<NodeId, crate::anchor::PositionTryStyle>,
+     /// Nodes that contain sub documents
+     pub(crate) sub_document_nodes: HashSet<NodeId>,
+     /// Load state (abort controller and in-flight request id) for each
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 9954d3a..88d24af 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -936,7 +936,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
+         #[cfg(not(feature = "writing-mode"))]
+         let wm = base.style.writing_mode;
+         let style = match self.doc.position_try_styles.get(&node.id) {
+-            Some(style) => PositionedStyle::Fallback(style),
++            Some(choice) => PositionedStyle::Fallback(&choice.style),
+             None => PositionedStyle::Base(base.style),
+         };
+         let mut style = TaffyStyloStyle::new_in(style, base.flags, wm);
+@@ -975,13 +975,32 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
+         }
+     }
+ 
++    fn begin_position_try(&mut self, node_id: NodeId) -> Option<usize> {
++        self.doc.start_position_options(
++            dom_node_id(node_id),
++            self.anchor_area.map(|(owner, _)| owner),
++        )
++    }
++
+     fn set_position_try(&mut self, node_id: NodeId, index: Option<usize>) -> bool {
+         let id = dom_node_id(node_id);
+         if let Some(index) = index {
+             let Some(style) = self.doc.position_try_style(id, index) else {
+                 return false;
+             };
+-            self.doc.position_try_styles.insert(id, style);
++            let Some(base) = self.doc.nodes[id].primary_styles().map(|s| s.clone()) else {
++                return false;
++            };
++            self.doc.set_position_option(
++                id,
++                crate::anchor::PositionTryStyle {
++                    base,
++                    style,
++                    owner: self.anchor_area.map(|(owner, _)| owner),
++                    index,
++                    stylesheet_generation: self.doc.stylesheet_generation,
++                },
++            );
+         } else if !self.doc.position_try_styles.is_empty() {
+             self.doc.position_try_styles.remove(&id);
+         }
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 22ee317..3caddbd 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -48,6 +48,11 @@ impl BaseDocument {
+             self.update_detached_images();
+         }
+         self.resolve_at_frame_time();
++        // Initial layout may run while scripts are still being set up.
++        // Only commit options after advancing to a rendered frame.
++        if now > self.time_origin {
++            self.commit_position_options();
++        }
+     }
+ 
+     pub(crate) fn update_detached_images(&mut self) {
+diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/resolved_style.rs
+index cb9f864..a50097c 100644
+--- a/packages/blitz-dom/src/resolved_style.rs
++++ b/packages/blitz-dom/src/resolved_style.rs
+@@ -350,7 +350,10 @@ impl BaseDocument {
+         let undisplayed_styles;
+         let stored_styles = node.primary_styles();
+         let styles: &ComputedValues = match &stored_styles {
+-            Some(styles) => self.position_try_styles.get(&node_id).unwrap_or(styles),
++            Some(styles) => self
++                .position_try_styles
++                .get(&node_id)
++                .map_or(styles, |choice| &choice.style),
+             None => match self.resolve_undisplayed_style(node_id) {
+                 Some(styles) => {
+                     undisplayed_styles = styles;

@@ -1,0 +1,1024 @@
+From: Phoenix <ZengPhoenix@live.com>
+Date: Wed, 16 Dec 2026 16:05:50 +0800
+Source: https://github.com/DioxusLabs/blitz/pull/1998/commits/a115d37064be7abf7c2e0bde677722e7be7e86b3
+Subject: Resolve CSS anchor functions when placing out-of-flow
+ boxes
+
+Index named anchors as styled nodes change. Read unrounded geometry
+when Taffy asks for the positioned child's style, after laying out the
+flow in its containing block. This avoids a second root layout.
+
+Check both incremental and full layouts when a pseudo-element's owner
+is reattached or an anchor moves after its dependent.
+
+Adapted to the pinned checkout and the preceding local patches.
+
+diff --git a/packages/blitz-dom/src/anchor.rs b/packages/blitz-dom/src/anchor.rs
+new file mode 100644
+index 0000000..3863ecd
+--- /dev/null
++++ b/packages/blitz-dom/src/anchor.rs
+@@ -0,0 +1,325 @@
++//! Named anchors are indexed when styles change. Read geometry when Taffy
++//! positions an out-of-flow box, after its containing block laid out the flow.
++use crate::{BaseDocument, NodeId};
++use kurbo::Rect;
++use smallvec::SmallVec;
++use std::cell::{OnceCell, RefCell};
++use std::cmp::Ordering;
++use std::collections::HashMap;
++use style::Atom;
++use style::logical_geometry::{PhysicalAxis, PhysicalSide};
++use style::values::DashedIdent;
++use style::values::computed::position::AnchorSide;
++use style::values::generics::length::AnchorSizeKeyword;
++use style::values::generics::position::{AnchorSideKeyword, GenericAnchorSide};
++use style::values::specified::position::PositionAnchorKeyword;
++use stylo_taffy::anchor::{AnchorResolver, AnchorUsedValues};
++
++#[derive(Default)]
++pub(crate) struct AnchorIndex {
++    by_name: HashMap<Atom, SmallVec<[NodeId; 1]>>,
++    by_node: HashMap<NodeId, SmallVec<[Atom; 1]>>,
++}
++
++impl AnchorIndex {
++    pub(crate) fn remove(&mut self, id: NodeId) {
++        if let Some(names) = self.by_node.remove(&id) {
++            for name in names {
++                if let Some(ids) = self.by_name.get_mut(&name) {
++                    ids.retain(|other| *other != id);
++                    if ids.is_empty() {
++                        self.by_name.remove(&name);
++                    }
++                }
++            }
++        }
++    }
++
++    pub(crate) fn is_empty(&self) -> bool {
++        self.by_name.is_empty()
++    }
++}
++
++impl BaseDocument {
++    pub(crate) fn update_anchor_names(&mut self, id: NodeId) {
++        let index = &mut self.anchor_index;
++        let style = self.nodes[id].primary_styles();
++        let names = style
++            .as_ref()
++            .map(|s| s.get_box().anchor_name.value.0.as_ref())
++            .unwrap_or_default();
++        if let Some(existing) = index.by_node.get(&id) {
++            if existing.iter().eq(names.iter().map(|name| &name.0)) {
++                return;
++            }
++            index.remove(id);
++        }
++        if !names.is_empty() {
++            for name in names {
++                index.by_name.entry(name.0.clone()).or_default().push(id);
++            }
++            index
++                .by_node
++                .insert(id, names.iter().map(|name| name.0.clone()).collect());
++        }
++    }
++
++    pub(crate) fn resolve_anchor_values(
++        &self,
++        query: NodeId,
++        area: Option<(NodeId, taffy::OofPositioningArea)>,
++        order: &AnchorOrder,
++        style: &style::properties::ComputedValues,
++    ) -> Box<AnchorUsedValues> {
++        let (owner, size, offset) = match area {
++            Some((owner, area)) => (Some(owner), area.size, area.offset),
++            None => {
++                let viewport = self.stylist.device().au_viewport_size();
++                (
++                    None,
++                    taffy::Size {
++                        width: viewport.width.to_f32_px(),
++                        height: viewport.height.to_f32_px(),
++                    },
++                    taffy::Point::ZERO,
++                )
++            }
++        };
++        let resolver = GeometryResolver {
++            document: self,
++            query,
++            owner,
++            size,
++            offset,
++            order,
++            cached: Default::default(),
++        };
++        Box::new(AnchorUsedValues::resolve(style, &resolver))
++    }
++}
++
++/// Cache sibling positions only for parents whose children need comparing.
++/// The tree cannot change within a layout pass. Each sibling list is indexed
++/// at most once even if many positioned boxes share a late anchor.
++#[derive(Default)]
++pub(crate) struct AnchorOrder(RefCell<HashMap<NodeId, usize>>);
++
++impl AnchorOrder {
++    fn compare(&self, doc: &BaseDocument, a: NodeId, b: NodeId) -> Ordering {
++        doc.compare_document_order_by(a, b, |parent, a, b| {
++            if parent.children.first() == Some(&a) {
++                return Ordering::Less;
++            }
++            if parent.children.first() == Some(&b) {
++                return Ordering::Greater;
++            }
++            let mut ranks = self.0.borrow_mut();
++            if !ranks.contains_key(&a) {
++                ranks.extend(parent.children.iter().enumerate().map(|(i, &id)| (id, i)));
++            }
++            ranks.get(&a).cmp(&ranks.get(&b))
++        })
++    }
++}
++
++struct GeometryResolver<'a> {
++    document: &'a BaseDocument,
++    query: NodeId,
++    owner: Option<NodeId>,
++    size: taffy::Size<f32>,
++    offset: taffy::Point<f32>,
++    order: &'a AnchorOrder,
++    cached: OnceCell<(Atom, Option<Rect>)>,
++}
++
++impl GeometryResolver<'_> {
++    fn scope(&self, mut current: Option<NodeId>) -> Option<NodeId> {
++        while let Some(id) = current {
++            let node = self.document.get_node(id)?;
++            if node.primary_styles().is_some_and(|style| {
++                style.get_box().anchor_scope.value
++                    == style::values::specified::position::ScopedNameList::all()
++            }) {
++                return Some(id);
++            }
++            current = node.parent;
++        }
++        None
++    }
++
++    fn anchor(&self, name: &DashedIdent) -> Option<Rect> {
++        // Insets and sizes commonly use the same reference. Share it only
++        // while resolving this box, never across layout passes.
++        let (key, rect) = self
++            .cached
++            .get_or_init(|| (name.0.clone(), self.lookup(name)));
++        if *key == name.0 {
++            *rect
++        } else {
++            self.lookup(name)
++        }
++    }
++
++    fn lookup(&self, name: &DashedIdent) -> Option<Rect> {
++        let doc = self.document;
++        let query = doc.get_node(self.query)?;
++        let style = query.primary_styles()?;
++        let name = if name.0.is_empty() {
++            match &style.get_position().position_anchor.value {
++                PositionAnchorKeyword::Ident(name) => name,
++                PositionAnchorKeyword::Auto => {
++                    let origin = query.parent.filter(|&id| {
++                        let parent = &doc.nodes[id];
++                        parent.before() == Some(self.query) || parent.after() == Some(self.query)
++                    });
++                    return self.geometry(origin?);
++                }
++                _ => return None,
++            }
++        } else {
++            name
++        };
++        let ids = doc.anchor_index.by_name.get(&name.0)?;
++        let scope = self.scope(query.parent);
++        ids.iter()
++            .copied()
++            .filter(|&id| self.scope(Some(id)) == scope)
++            .filter_map(|id| self.geometry(id).map(|rect| (id, rect)))
++            .max_by(|a, b| self.order.compare(doc, a.0, b.0))
++            .map(|(_, rect)| rect)
++    }
++
++    fn geometry(&self, id: NodeId) -> Option<Rect> {
++        let doc = self.document;
++        let node = doc.get_node(id)?;
++        if id == self.query || !node.flags.is_in_document() || node.display_style()?.is_contents() {
++            return None;
++        }
++        // Hidden descendants can retain layout data from an earlier frame.
++        let mut ancestor = Some(id);
++        while let Some(key) = ancestor {
++            let n = doc.get_node(key)?;
++            if key == self.query || n.display_style().is_some_and(|d| d.is_none()) {
++                return None;
++            }
++            ancestor = n.parent;
++        }
++        let (mut current, rect) = if let Some(fragments) = node.inline_fragment_boxes() {
++            let bounds = fragments
++                .map(|r| Rect::new(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64))
++                .reduce(|a, b| a.union(b))?;
++            (node.inline_root_ancestor()?, bounds)
++        } else {
++            let layout = node.unrounded_layout();
++            (
++                node,
++                Rect::new(0., 0., layout.size.width as f64, layout.size.height as f64),
++            )
++        };
++        let mut x = -self.offset.x;
++        let mut y = -self.offset.y;
++        while Some(current.id) != self.owner {
++            let layout = current.unrounded_layout();
++            x += layout.location.x;
++            y += layout.location.y;
++            if current.is_root_element() {
++                if self.owner.is_some() {
++                    return None;
++                }
++                break;
++            }
++            if current.is_out_of_flow() {
++                // Hoisted child links are committed after all siblings have
++                // been placed. During this pass use the style-based owner.
++                if !self.order.compare(doc, current.id, self.query).is_lt() {
++                    return None;
++                }
++                let parent = self.positioned_owner(current)?;
++                current = doc.get_node(parent)?;
++            } else {
++                current = doc.get_node(current.layout_parent.get()?)?;
++            }
++        }
++        Some(rect + kurbo::Vec2::new(x as f64, y as f64))
++    }
++
++    fn positioned_owner(&self, node: &crate::Node) -> Option<NodeId> {
++        use style::properties::generated::longhands::position::computed_value::T as Position;
++        let mut id = node.parent;
++        while let Some(parent) = id {
++            let n = self.document.get_node(parent)?;
++            if n.is_root_element() {
++                return Some(parent);
++            }
++            if let Some(style) = n.primary_styles() {
++                let claims = stylo_taffy::convert::containing_block_claims(&style);
++                if claims.fixed || (node.position() == Position::Absolute && claims.absolute) {
++                    return Some(parent);
++                }
++            }
++            id = n.parent;
++        }
++        None
++    }
++}
++
++impl AnchorResolver for GeometryResolver<'_> {
++    fn inset(&self, name: &DashedIdent, side: &AnchorSide, property: PhysicalSide) -> Option<f32> {
++        let rect = self.anchor(name)?;
++        let horizontal = matches!(property, PhysicalSide::Left | PhysicalSide::Right);
++        let end = matches!(property, PhysicalSide::Right | PhysicalSide::Bottom);
++        let fraction = match side {
++            GenericAnchorSide::Percentage(value) => value.0,
++            GenericAnchorSide::Keyword(keyword) => match keyword {
++                AnchorSideKeyword::Top
++                | AnchorSideKeyword::Left
++                | AnchorSideKeyword::Start
++                | AnchorSideKeyword::SelfStart => 0.0,
++                AnchorSideKeyword::Bottom
++                | AnchorSideKeyword::Right
++                | AnchorSideKeyword::End
++                | AnchorSideKeyword::SelfEnd => 1.0,
++                AnchorSideKeyword::Center => 0.5,
++                AnchorSideKeyword::Inside => {
++                    if end {
++                        1.0
++                    } else {
++                        0.0
++                    }
++                }
++                AnchorSideKeyword::Outside => {
++                    if end {
++                        0.0
++                    } else {
++                        1.0
++                    }
++                }
++            },
++        };
++        let (start, size, extent) = if horizontal {
++            (rect.x0 as f32, rect.width() as f32, self.size.width)
++        } else {
++            (rect.y0 as f32, rect.height() as f32, self.size.height)
++        };
++        let offset = start + fraction * size;
++        Some(if end { extent - offset } else { offset })
++    }
++
++    fn size(&self, name: &DashedIdent, size: AnchorSizeKeyword, axis: PhysicalAxis) -> Option<f32> {
++        let rect = self.anchor(name)?;
++        let horizontal = match size {
++            AnchorSizeKeyword::None => matches!(axis, PhysicalAxis::Horizontal),
++            AnchorSizeKeyword::Width
++            | AnchorSizeKeyword::Inline
++            | AnchorSizeKeyword::SelfInline => true,
++            AnchorSizeKeyword::Height | AnchorSizeKeyword::Block | AnchorSizeKeyword::SelfBlock => {
++                false
++            }
++        };
++        Some(if horizontal {
++            rect.width() as f32
++        } else {
++            rect.height() as f32
++        })
++    }
++}
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 1025b75..1565d9a 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -412,6 +412,7 @@ pub struct BaseDocument {
+     pub(crate) stylesheet_generation: u64,
+     /// Map from form control node ID's to their associated forms node ID's
+     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
++    pub(crate) anchor_index: crate::anchor::AnchorIndex,
+     /// Nodes that contain sub documents
+     pub(crate) sub_document_nodes: HashSet<NodeId>,
+     /// Load state (abort controller and in-flight request id) for each
+@@ -665,6 +666,7 @@ impl BaseDocument {
+             has_active_animations: false,
+             subdoc_is_animating: false,
+             has_canvas: false,
++            anchor_index: Default::default(),
+             sub_document_nodes: HashSet::new(),
+             iframe_loads: HashMap::new(),
+ 
+@@ -1456,6 +1458,7 @@ impl BaseDocument {
+     /// it so that stale NodeIds are never dereferenced after the slot is freed.
+     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
+         self.clear_interaction_state_for_removed_node(node_id);
++        self.anchor_index.remove(node_id);
+         self.nodes.remove(node_id)
+     }
+ 
+diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src/layout/construct.rs
+index d1b62e6..e61e405 100644
+--- a/packages/blitz-dom/src/layout/construct.rs
++++ b/packages/blitz-dom/src/layout/construct.rs
+@@ -854,6 +854,10 @@ pub(super) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
+                 doc.pending_style_image_nodes.push(pe_node_id);
+             }
+         }
++        // A pseudo-element may have been created after damage propagation.
++        if let Some(id) = doc.nodes[node_id].pe_by_index(idx) {
++            doc.update_anchor_names(id);
++        }
+     }
+ }
+ 
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index 120cba4..d299d48 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -69,6 +69,9 @@ impl BaseDocument {
+         } else {
+             return RestyleDamage::empty();
+         };
++        if !own_damage.is_empty() {
++            self.update_anchor_names(node_id);
++        }
+         let mut damage = own_damage;
+ 
+         // Skip subtrees which contain no damage. Anonymous nodes are never
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 338540f..db207eb 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -122,6 +122,9 @@ fn relative_offset(
+ /// paginated layout — and delegates everything else to Blitz).
+ pub struct LayoutPassState<'doc> {
+     doc: &'doc mut BaseDocument,
++    /// The active out-of-flow positioning area. None denotes the viewport.
++    anchor_area: Option<(DomNodeId, taffy::OofPositioningArea)>,
++    anchor_order: crate::anchor::AnchorOrder,
+     /// The writing mode of the box whose layout algorithm is currently running (see
+     /// `layout::writing_mode`). Child styles read during that algorithm are expressed in its axes.
+     #[cfg(feature = "writing-mode")]
+@@ -169,6 +172,8 @@ impl<'doc> LayoutPassState<'doc> {
+                 doc.root_layout_wm(id)
+             }),
+             doc,
++            anchor_area: None,
++            anchor_order: Default::default(),
+             #[cfg(feature = "writing-mode")]
+             root_id,
+             #[cfg(feature = "writing-mode")]
+@@ -270,7 +275,12 @@ impl LayoutPassState<'_> {
+     ) -> taffy::tree::LayoutOutput {
+         let mut output = self.dispatch_child_layout(node_id, inputs, block_ctx);
+         if inputs.run_mode == RunMode::PerformLayout {
++            let parent_area = self.anchor_area;
++            self.anchor_area = output
++                .oof_positioning_area
++                .map(|area| (dom_node_id(node_id), area));
+             compute_oof_layout(self, node_id, &mut output);
++            self.anchor_area = parent_area;
+         }
+         output
+     }
+@@ -897,7 +907,17 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
+         Self: 'a;
+ 
+     fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
+-        self.child_layout_style(self.node_from_id(node_id))
++        let node = self.node_from_id(node_id);
++        let mut style = self.child_layout_style(node);
++        if stylo_taffy::anchor::AnchorUsedValues::is_needed(&style.style) {
++            style.anchor_values = Some(self.doc.resolve_anchor_values(
++                node.id,
++                self.anchor_area,
++                &self.anchor_order,
++                &style.style,
++            ));
++        }
++        style
+     }
+ 
+     fn clear_hoisted_children(&mut self, node_id: NodeId) {
+diff --git a/packages/blitz-dom/src/lib.rs b/packages/blitz-dom/src/lib.rs
+index 72a2466..5b12c31 100644
+--- a/packages/blitz-dom/src/lib.rs
++++ b/packages/blitz-dom/src/lib.rs
+@@ -79,6 +79,7 @@ pub(crate) fn content_image(
+ /// The DOM implementation.
+ ///
+ /// This is the primary entry point for this crate.
++mod anchor;
+ mod document;
+ 
+ /// The nodes themsleves, and their data.
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index df519e8..8b7eac4 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -1438,6 +1438,13 @@ impl<'doc> DocumentMutator<'doc> {
+     fn process_removed_subtree(&mut self, node_id: NodeId) {
+         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+             doc.reset_node_scroll_state(node_id);
++            if !doc.anchor_index.is_empty() {
++                let node = &doc.nodes[node_id];
++                doc.anchor_index.remove(node_id);
++                for pseudo in [node.before(), node.after()].into_iter().flatten() {
++                    doc.anchor_index.remove(pseudo);
++                }
++            }
+             if doc.nodes[node_id].is_layer_root() {
+                 doc.set_popover_open(node_id, None);
+             }
+diff --git a/packages/blitz-dom/src/stylo/prefs.rs b/packages/blitz-dom/src/stylo/prefs.rs
+index 0f56ac3..a93a7c0 100644
+--- a/packages/blitz-dom/src/stylo/prefs.rs
++++ b/packages/blitz-dom/src/stylo/prefs.rs
+@@ -5,6 +5,7 @@ use std::sync::Once;
+ pub(crate) fn init_stylo_prefs() {
+     static INIT: Once = Once::new();
+     INIT.call_once(|| {
++        style_config::set_pref!("layout.css.anchor-positioning.enabled", true);
+         style_config::set_pref!("layout.css.display-grid-lanes.enabled", true);
+         style_config::set_pref!("layout.css.flexbox-balance.enabled", true);
+         style_config::set_pref!("layout.css.background-clip.text.enabled", true);
+diff --git a/packages/blitz-dom/src/traversal.rs b/packages/blitz-dom/src/traversal.rs
+index 1abb703..b075b4a 100644
+--- a/packages/blitz-dom/src/traversal.rs
++++ b/packages/blitz-dom/src/traversal.rs
+@@ -295,6 +295,25 @@ impl BaseDocument {
+     /// Returns Ordering::Greater if node_a comes after node_b.
+     /// Returns Ordering::Equal if they are the same node.
+     pub fn compare_document_order(&self, node_a: NodeId, node_b: NodeId) -> Ordering {
++        self.compare_document_order_by(node_a, node_b, |parent, a, b| {
++            for &child_id in &parent.children {
++                if child_id == a {
++                    return Ordering::Less;
++                }
++                if child_id == b {
++                    return Ordering::Greater;
++                }
++            }
++            Ordering::Equal
++        })
++    }
++
++    pub(crate) fn compare_document_order_by(
++        &self,
++        node_a: NodeId,
++        node_b: NodeId,
++        compare_siblings: impl FnOnce(&Node, NodeId, NodeId) -> Ordering,
++    ) -> Ordering {
+         if node_a == node_b {
+             return Ordering::Equal;
+         }
+@@ -344,17 +363,7 @@ impl BaseDocument {
+             return Ordering::Greater;
+         }
+ 
+-        for &child_id in &parent.children {
+-            if child_id == divergent_a {
+-                return Ordering::Less;
+-            }
+-            if child_id == divergent_b {
+-                return Ordering::Greater;
+-            }
+-        }
+-
+-        // Should not reach here if tree is well-formed
+-        Ordering::Equal
++        compare_siblings(parent, divergent_a, divergent_b)
+     }
+ 
+     /// The index of a node and of each of its ancestors among their siblings, root first.
+diff --git a/packages/stylo_taffy/src/anchor.rs b/packages/stylo_taffy/src/anchor.rs
+new file mode 100644
+index 0000000..2c680ff
+--- /dev/null
++++ b/packages/stylo_taffy/src/anchor.rs
+@@ -0,0 +1,236 @@
++//! Resolve anchor-dependent used lengths without mutating computed CSS values.
++use crate::convert;
++use style::logical_geometry::{PhysicalAxis, PhysicalSide};
++use style::values::DashedIdent;
++use style::values::computed::position::AnchorSide;
++use style::values::computed::{Inset, Length, LengthPercentage, Margin, MaxSize, Size};
++use style::values::generics::length::AnchorSizeKeyword;
++
++/// Geometry comes from the DOM/layout owner. None means an invalid reference,
++/// which selects the authored fallback or invalidates the declaration.
++pub trait AnchorResolver {
++    fn inset(&self, name: &DashedIdent, side: &AnchorSide, property: PhysicalSide) -> Option<f32>;
++    fn size(&self, name: &DashedIdent, size: AnchorSizeKeyword, axis: PhysicalAxis) -> Option<f32>;
++}
++
++fn axis(side: PhysicalSide) -> PhysicalAxis {
++    match side {
++        PhysicalSide::Left | PhysicalSide::Right => PhysicalAxis::Horizontal,
++        PhysicalSide::Top | PhysicalSide::Bottom => PhysicalAxis::Vertical,
++    }
++}
++
++/// A failed declaration uses its property initial value at the caller; it must
++/// not silently fall back to an earlier cascaded declaration.
++fn inset(value: &Inset, side: PhysicalSide, resolver: &impl AnchorResolver) -> Option<Inset> {
++    Some(match value {
++        Inset::AnchorFunction(f) => {
++            let resolved = f
++                .side
++                .valid_for(side)
++                .then(|| resolver.inset(&f.target_element.value, &f.side, side))
++                .flatten();
++            match resolved {
++                Some(px) => Inset::LengthPercentage(LengthPercentage::new_length(Length::new(px))),
++                None => inset(f.fallback.as_ref()?, side, resolver)?,
++            }
++        }
++        Inset::AnchorSizeFunction(f) => {
++            match resolver.size(&f.target_element.value, f.size, axis(side)) {
++                Some(px) => Inset::LengthPercentage(LengthPercentage::new_length(Length::new(px))),
++                None => inset(f.fallback.as_ref()?, side, resolver)?,
++            }
++        }
++        Inset::AnchorContainingCalcFunction(_) => return None,
++        _ => value.clone(),
++    })
++}
++
++fn margin(
++    value: &Margin,
++    property_axis: PhysicalAxis,
++    resolver: &impl AnchorResolver,
++) -> Option<Margin> {
++    Some(match value {
++        Margin::AnchorSizeFunction(f) => {
++            match resolver.size(&f.target_element.value, f.size, property_axis) {
++                Some(px) => Margin::LengthPercentage(LengthPercentage::new_length(Length::new(px))),
++                None => margin(f.fallback.as_ref()?, property_axis, resolver)?,
++            }
++        }
++        Margin::AnchorContainingCalcFunction(_) => return None,
++        _ => value.clone(),
++    })
++}
++
++fn size(value: &Size, property_axis: PhysicalAxis, resolver: &impl AnchorResolver) -> Option<Size> {
++    Some(match value {
++        Size::AnchorSizeFunction(f) => {
++            match resolver.size(&f.target_element.value, f.size, property_axis) {
++                Some(px) => Size::LengthPercentage(style::values::generics::NonNegative(
++                    LengthPercentage::new_length(Length::new(px.max(0.0))),
++                )),
++                None => size(f.fallback.as_ref()?, property_axis, resolver)?,
++            }
++        }
++        Size::AnchorContainingCalcFunction(_) => return None,
++        _ => value.clone(),
++    })
++}
++
++fn max_size(
++    value: &MaxSize,
++    property_axis: PhysicalAxis,
++    resolver: &impl AnchorResolver,
++) -> Option<MaxSize> {
++    Some(match value {
++        MaxSize::AnchorSizeFunction(f) => {
++            match resolver.size(&f.target_element.value, f.size, property_axis) {
++                Some(px) => MaxSize::LengthPercentage(style::values::generics::NonNegative(
++                    LengthPercentage::new_length(Length::new(px.max(0.0))),
++                )),
++                None => max_size(f.fallback.as_ref()?, property_axis, resolver)?,
++            }
++        }
++        MaxSize::AnchorContainingCalcFunction(_) => return None,
++        _ => value.clone(),
++    })
++}
++
++/// Keep resolved lengths alive while Taffy reads the out-of-flow style.
++pub struct AnchorUsedValues {
++    inset: taffy::Rect<Inset>,
++    margin: taffy::Rect<Margin>,
++    size: taffy::Size<Size>,
++    min_size: taffy::Size<Size>,
++    max_size: taffy::Size<MaxSize>,
++}
++
++impl AnchorUsedValues {
++    /// Whether this positioned box has any anchor-dependent lengths.
++    pub fn is_needed(style: &style::properties::ComputedValues) -> bool {
++        let p = style.get_position();
++        let m = style.get_margin();
++        [&p.left, &p.right, &p.top, &p.bottom].iter().any(|v| {
++            matches!(
++                v,
++                Inset::AnchorFunction(_)
++                    | Inset::AnchorSizeFunction(_)
++                    | Inset::AnchorContainingCalcFunction(_)
++            )
++        }) || [&p.width, &p.height, &p.min_width, &p.min_height]
++            .iter()
++            .any(|v| {
++                matches!(
++                    v,
++                    Size::AnchorSizeFunction(_) | Size::AnchorContainingCalcFunction(_)
++                )
++            })
++            || [&p.max_width, &p.max_height].iter().any(|v| {
++                matches!(
++                    v,
++                    MaxSize::AnchorSizeFunction(_) | MaxSize::AnchorContainingCalcFunction(_)
++                )
++            })
++            || [
++                &m.margin_left,
++                &m.margin_right,
++                &m.margin_top,
++                &m.margin_bottom,
++            ]
++            .iter()
++            .any(|v| {
++                matches!(
++                    v,
++                    Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_)
++                )
++            })
++    }
++
++    /// Resolve the box against geometry available at placement time.
++    pub fn resolve(
++        style: &style::properties::ComputedValues,
++        resolver: &impl AnchorResolver,
++    ) -> Self {
++        let position = style.get_position();
++        let margins = style.get_margin();
++        let inset = taffy::Rect {
++            left: inset(&position.left, PhysicalSide::Left, resolver).unwrap_or(Inset::Auto),
++            right: inset(&position.right, PhysicalSide::Right, resolver).unwrap_or(Inset::Auto),
++            top: inset(&position.top, PhysicalSide::Top, resolver).unwrap_or(Inset::Auto),
++            bottom: inset(&position.bottom, PhysicalSide::Bottom, resolver).unwrap_or(Inset::Auto),
++        };
++        let zero = || Margin::LengthPercentage(LengthPercentage::new_length(Length::new(0.0)));
++        let margin = taffy::Rect {
++            left: margin(&margins.margin_left, PhysicalAxis::Horizontal, resolver)
++                .unwrap_or_else(zero),
++            right: margin(&margins.margin_right, PhysicalAxis::Horizontal, resolver)
++                .unwrap_or_else(zero),
++            top: margin(&margins.margin_top, PhysicalAxis::Vertical, resolver).unwrap_or_else(zero),
++            bottom: margin(&margins.margin_bottom, PhysicalAxis::Vertical, resolver)
++                .unwrap_or_else(zero),
++        };
++        let size_value = taffy::Size {
++            width: size(&position.width, PhysicalAxis::Horizontal, resolver).unwrap_or(Size::Auto),
++            height: size(&position.height, PhysicalAxis::Vertical, resolver).unwrap_or(Size::Auto),
++        };
++        let min_size = taffy::Size {
++            width: size(&position.min_width, PhysicalAxis::Horizontal, resolver)
++                .unwrap_or(Size::Auto),
++            height: size(&position.min_height, PhysicalAxis::Vertical, resolver)
++                .unwrap_or(Size::Auto),
++        };
++        let max_size = taffy::Size {
++            width: max_size(&position.max_width, PhysicalAxis::Horizontal, resolver)
++                .unwrap_or(MaxSize::None),
++            height: max_size(&position.max_height, PhysicalAxis::Vertical, resolver)
++                .unwrap_or(MaxSize::None),
++        };
++        Self {
++            inset,
++            margin,
++            size: size_value,
++            min_size,
++            max_size,
++        }
++    }
++
++    pub(crate) fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
++        taffy::Rect {
++            left: convert::inset(&self.inset.left),
++            right: convert::inset(&self.inset.right),
++            top: convert::inset(&self.inset.top),
++            bottom: convert::inset(&self.inset.bottom),
++        }
++    }
++
++    pub(crate) fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
++        taffy::Rect {
++            left: convert::margin(&self.margin.left),
++            right: convert::margin(&self.margin.right),
++            top: convert::margin(&self.margin.top),
++            bottom: convert::margin(&self.margin.bottom),
++        }
++    }
++
++    pub(crate) fn size(&self) -> taffy::Size<taffy::Dimension> {
++        taffy::Size {
++            width: convert::dimension(&self.size.width),
++            height: convert::dimension(&self.size.height),
++        }
++    }
++
++    pub(crate) fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
++        taffy::Size {
++            width: convert::min_size(&self.min_size.width),
++            height: convert::min_size(&self.min_size.height),
++        }
++    }
++
++    pub(crate) fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
++        taffy::Size {
++            width: convert::max_size(&self.max_size.width),
++            height: convert::max_size(&self.max_size.height),
++        }
++    }
++}
+diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/convert.rs
+index 0d23ec9..1b963c3 100644
+--- a/packages/stylo_taffy/src/convert.rs
++++ b/packages/stylo_taffy/src/convert.rs
+@@ -123,9 +123,10 @@ pub fn dimension(val: &stylo::Size) -> taffy::Dimension {
+         stylo::Size::Stretch => taffy::Dimension::stretch(),
+         stylo::Size::WebkitFillAvailable => taffy::Dimension::stretch(),
+ 
+-        // Anchor positioning will be flagged off for time being
+-        stylo::Size::AnchorSizeFunction(_) => unreachable!(),
+-        stylo::Size::AnchorContainingCalcFunction(_) => unreachable!(),
++        // Anchor functions resolve when the containing block places the box.
++        stylo::Size::AnchorSizeFunction(_) | stylo::Size::AnchorContainingCalcFunction(_) => {
++            taffy::Dimension::auto()
++        }
+     }
+ }
+ 
+@@ -143,9 +144,9 @@ pub fn min_size(val: &stylo::Size) -> taffy::LengthPercentageAuto {
+         stylo::Size::Stretch => taffy::LengthPercentageAuto::AUTO,
+         stylo::Size::WebkitFillAvailable => taffy::LengthPercentageAuto::AUTO,
+ 
+-        // Anchor positioning will be flagged off for time being
+-        stylo::Size::AnchorSizeFunction(_) => unreachable!(),
+-        stylo::Size::AnchorContainingCalcFunction(_) => unreachable!(),
++        stylo::Size::AnchorSizeFunction(_) | stylo::Size::AnchorContainingCalcFunction(_) => {
++            taffy::LengthPercentageAuto::AUTO
++        }
+     }
+ }
+ 
+@@ -163,9 +164,9 @@ pub fn max_size(val: &stylo::MaxSize) -> taffy::LengthPercentageAuto {
+         stylo::MaxSize::Stretch => taffy::LengthPercentageAuto::AUTO,
+         stylo::MaxSize::WebkitFillAvailable => taffy::LengthPercentageAuto::AUTO,
+ 
+-        // Anchor positioning will be flagged off for time being
+-        stylo::MaxSize::AnchorSizeFunction(_) => unreachable!(),
+-        stylo::MaxSize::AnchorContainingCalcFunction(_) => unreachable!(),
++        stylo::MaxSize::AnchorSizeFunction(_) | stylo::MaxSize::AnchorContainingCalcFunction(_) => {
++            taffy::LengthPercentageAuto::AUTO
++        }
+     }
+ }
+ 
+@@ -175,9 +176,10 @@ pub fn margin(val: &stylo::MarginVal) -> taffy::LengthPercentageAuto {
+         stylo::MarginVal::Auto => taffy::LengthPercentageAuto::AUTO,
+         stylo::MarginVal::LengthPercentage(val) => length_percentage(val).into(),
+ 
+-        // Anchor positioning will be flagged off for time being
+-        stylo::MarginVal::AnchorSizeFunction(_) => unreachable!(),
+-        stylo::MarginVal::AnchorContainingCalcFunction(_) => unreachable!(),
++        stylo::MarginVal::AnchorSizeFunction(_)
++        | stylo::MarginVal::AnchorContainingCalcFunction(_) => {
++            taffy::LengthPercentageAuto::length(0.0)
++        }
+     }
+ }
+ 
+@@ -198,10 +200,9 @@ pub fn inset(val: &stylo::InsetVal) -> taffy::LengthPercentageAuto {
+         stylo::InsetVal::Auto => taffy::LengthPercentageAuto::AUTO,
+         stylo::InsetVal::LengthPercentage(val) => length_percentage(val).into(),
+ 
+-        // Anchor positioning will be flagged off for time being
+-        stylo::InsetVal::AnchorSizeFunction(_) => unreachable!(),
+-        stylo::InsetVal::AnchorFunction(_) => unreachable!(),
+-        stylo::InsetVal::AnchorContainingCalcFunction(_) => unreachable!(),
++        stylo::InsetVal::AnchorFunction(_)
++        | stylo::InsetVal::AnchorSizeFunction(_)
++        | stylo::InsetVal::AnchorContainingCalcFunction(_) => taffy::LengthPercentageAuto::AUTO,
+     }
+ }
+ 
+diff --git a/packages/stylo_taffy/src/lib.rs b/packages/stylo_taffy/src/lib.rs
+index 7bfd355..5d181ff 100644
+--- a/packages/stylo_taffy/src/lib.rs
++++ b/packages/stylo_taffy/src/lib.rs
+@@ -9,6 +9,7 @@ pub use copy_getters::CopyStyleGetters;
+ mod wrapper;
+ pub use wrapper::{StyleFlags, TaffyStyloStyle};
+ 
++pub mod anchor;
+ pub mod convert;
+ #[doc(inline)]
+ pub use convert::to_taffy_style;
+diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrapper.rs
+index ab8a31e..2a45cb5 100644
+--- a/packages/stylo_taffy/src/wrapper.rs
++++ b/packages/stylo_taffy/src/wrapper.rs
+@@ -48,6 +48,8 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
+     pub style: T,
+     /// Extra node-derived flags that are not part of the stylo style
+     pub flags: StyleFlags,
++    /// Resolved lengths for positioned boxes that use anchor functions.
++    pub anchor_values: Option<Box<crate::anchor::AnchorUsedValues>>,
+     /// Used physical widths supplied by a collapsed table's border resolver.
+     pub collapsed_border: Option<taffy::Rect<f32>>,
+     /// The writing mode of the algorithm laying this box out, whose inline/block axes the Taffy
+@@ -88,6 +90,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
+         Self {
+             style,
+             flags,
++            anchor_values: None,
+             collapsed_border: None,
+             #[cfg(feature = "writing-mode")]
+             layout_wm,
+@@ -105,6 +108,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
+         Self {
+             style,
+             flags,
++            anchor_values: None,
+             collapsed_border: None,
+             #[cfg(feature = "writing-mode")]
+             layout_wm,
+@@ -261,15 +265,22 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T>
+ 
+     #[inline]
+     fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
++        if let Some(values) = &self.anchor_values {
++            return self.rect(values.inset());
++        }
+         self.rect(convert::inset_rect(&self.style))
+     }
+ 
+     #[inline]
+     fn size(&self) -> taffy::Size<taffy::Dimension> {
+-        let position_styles = self.style.get_position();
+-        let mut size = taffy::Size {
+-            width: convert::dimension(&position_styles.width),
+-            height: convert::dimension(&position_styles.height),
++        let mut size = if let Some(values) = &self.anchor_values {
++            values.size()
++        } else {
++            let position_styles = self.style.get_position();
++            taffy::Size {
++                width: convert::dimension(&position_styles.width),
++                height: convert::dimension(&position_styles.height),
++            }
+         };
+         // A button's automatic inline size is fit-content, including when
+         // its outer display is block. Preserve definite CSS dimensions.
+@@ -288,6 +299,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T>
+ 
+     #[inline]
+     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
++        if let Some(values) = &self.anchor_values {
++            return self.size(values.min_size());
++        }
+         let position_styles = self.style.get_position();
+         self.size(taffy::Size {
+             width: convert::min_size(&position_styles.min_width),
+@@ -297,6 +311,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T>
+ 
+     #[inline]
+     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
++        if let Some(values) = &self.anchor_values {
++            return self.size(values.max_size());
++        }
+         let position_styles = self.style.get_position();
+         self.size(taffy::Size {
+             width: convert::max_size(&position_styles.max_width),
+@@ -316,6 +333,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T>
+ 
+     #[inline]
+     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
++        if let Some(values) = &self.anchor_values {
++            return self.rect(values.margin());
++        }
+         let margin_styles = self.style.get_margin();
+         self.rect(taffy::Rect {
+             left: convert::margin(&margin_styles.margin_left),
+diff --git a/tests/blitz-tests/tests/incremental_oracle.rs b/tests/blitz-tests/tests/incremental_oracle.rs
+index 8e4a49d..65ae30b 100644
+--- a/tests/blitz-tests/tests/incremental_oracle.rs
++++ b/tests/blitz-tests/tests/incremental_oracle.rs
+@@ -695,3 +695,58 @@ fn non_incremental_resolve_clears_all_damage() {
+     doc.resolve_at_time_origin();
+     assert_no_damage(&doc, "after mutation");
+ }
++
++/// Generated boxes are absent from the DOM child list. When their owner
++/// returns to the tree, they must track the new geometry of the anchor.
++#[test]
++fn anchor_dependency_survives_pseudo_owner_reattachment() {
++    let html = r#"<!doctype html><style>
++        #source { position: absolute; left: 10px; width: 50px; anchor-name: --a }
++        #host::after { content: ""; position: absolute; left: anchor(--a right, 3px) }
++    </style><div id="source"></div><div id="host"></div>"#;
++
++    for incremental in [true, false] {
++        let mut doc = make_doc(html, incremental);
++        let host = id(&doc, "#host");
++        let parent = doc.get_node(host).unwrap().parent.unwrap();
++        let left = |doc: &HtmlDocument| {
++            let pseudo = doc.get_node(host).unwrap().after().unwrap();
++            doc.get_node(pseudo).unwrap().absolute_position(0., 0.).x
++        };
++        assert_eq!(left(&doc), 60.);
++        doc.mutate().remove_node(host);
++        set_style(&mut doc, "#source", "left: 45px");
++        doc.resolve_at_time_origin();
++        doc.mutate().append_children(parent, &[host]);
++        doc.resolve_at_time_origin();
++        assert_eq!(left(&doc), 95.);
++        assert_no_damage(&doc, "reattached pseudo owner");
++    }
++}
++
++#[test]
++fn anchor_order_tracks_reinserted_siblings() {
++    let html = r#"<!doctype html><style>
++        #source { position: absolute; left: 25px; width: 50px; anchor-name: --a }
++        #target { position: absolute; left: anchor(--a right, 3px); width: anchor-size(--a width, 7px) }
++    </style><div></div><div id="source"></div><div id="target"></div>"#;
++    for incremental in [true, false] {
++        let mut doc = make_doc(html, incremental);
++        let source = id(&doc, "#source");
++        let parent = doc.get_node(source).unwrap().parent.unwrap();
++        let target = id(&doc, "#target");
++        let geometry = |doc: &HtmlDocument| {
++            let node = doc.get_node(target).unwrap();
++            (
++                node.absolute_position(0., 0.).x,
++                node.final_layout().size.width,
++            )
++        };
++        assert_eq!(geometry(&doc), (75., 50.));
++        doc.mutate().remove_node(source);
++        doc.mutate().append_children(parent, &[source]);
++        doc.resolve_at_time_origin();
++        assert_eq!(geometry(&doc), (3., 7.));
++        assert_no_damage(&doc, "anchor moved after its dependent");
++    }
++}

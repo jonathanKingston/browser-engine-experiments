@@ -1,0 +1,423 @@
+Subject: Track intervening scroll containers for anchored out-of-flow layout
+
+diff --git a/packages/blitz-dom/src/anchor.rs b/packages/blitz-dom/src/anchor.rs
+index 6d7f392..1157e29 100644
+--- a/packages/blitz-dom/src/anchor.rs
++++ b/packages/blitz-dom/src/anchor.rs
+@@ -5,9 +5,10 @@ use kurbo::Rect;
+ use smallvec::SmallVec;
+ use std::cell::{OnceCell, RefCell};
+ use std::cmp::Ordering;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use style::Atom;
+ use style::logical_geometry::{PhysicalAxis, PhysicalSide, WritingMode};
++use style::properties::generated::longhands::position::computed_value::T as Position;
+ use style::values::DashedIdent;
+ use style::values::computed::position::AnchorSide;
+ use style::values::generics::length::AnchorSizeKeyword;
+@@ -18,12 +19,46 @@ use stylo_taffy::anchor::{AnchorArea, AnchorResolver, AnchorUsedValues};
+ 
+ #[derive(Default)]
+ pub(crate) struct AnchorIndex {
++    // Only out-of-flow boxes whose anchors cross scroll containers need
++    // invalidation on scroll. None denotes viewport scrolling.
++    dependents: HashMap<Option<NodeId>, HashSet<NodeId>>,
++    scrollers: HashMap<NodeId, HashSet<Option<NodeId>>>,
++    remembered: HashMap<NodeId, HashMap<NodeId, kurbo::Vec2>>,
+     by_name: HashMap<Atom, SmallVec<[NodeId; 1]>>,
+     by_node: HashMap<NodeId, SmallVec<[Atom; 1]>>,
+ }
+ 
+ impl AnchorIndex {
+     pub(crate) fn remove(&mut self, id: NodeId) {
++        self.remembered.remove(&id);
++        self.remove_names(id);
++        self.forget_scrollers(id);
++        if let Some(queries) = self.dependents.remove(&Some(id)) {
++            for query in queries {
++                if let Some(scrollers) = self.scrollers.get_mut(&query) {
++                    scrollers.remove(&Some(id));
++                    if scrollers.is_empty() {
++                        self.scrollers.remove(&query);
++                    }
++                }
++            }
++        }
++    }
++
++    fn forget_scrollers(&mut self, query: NodeId) {
++        if let Some(scrollers) = self.scrollers.remove(&query) {
++            for scroller in scrollers {
++                if let Some(queries) = self.dependents.get_mut(&scroller) {
++                    queries.remove(&query);
++                    if queries.is_empty() {
++                        self.dependents.remove(&scroller);
++                    }
++                }
++            }
++        }
++    }
++
++    fn remove_names(&mut self, id: NodeId) {
+         if let Some(names) = self.by_node.remove(&id) {
+             for name in names {
+                 if let Some(ids) = self.by_name.get_mut(&name) {
+@@ -37,14 +72,34 @@ impl AnchorIndex {
+     }
+ 
+     pub(crate) fn is_empty(&self) -> bool {
+-        self.by_name.is_empty()
++        self.by_name.is_empty() && self.scrollers.is_empty()
+     }
+ }
+ 
+ impl BaseDocument {
++    pub(crate) fn invalidate_scrolled_anchors(&mut self, scroller: Option<NodeId>) {
++        if let Some(queries) = self.anchor_index.dependents.get(&scroller) {
++            for &query in queries {
++                if let Some(node) = self.nodes.get_mut(query) {
++                    node.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
++                }
++            }
++        }
++    }
++
+     pub(crate) fn update_anchor_names(&mut self, id: NodeId) {
+         let index = &mut self.anchor_index;
+         let style = self.nodes[id].primary_styles();
++        if !index.scrollers.is_empty()
++            && (!self.nodes[id].is_out_of_flow()
++                || style.as_ref().is_none_or(|s| {
++                    !AnchorUsedValues::is_needed(s)
++                        && s.get_position().position_try_fallbacks.value.0.is_empty()
++                }))
++        {
++            index.forget_scrollers(id);
++            index.remembered.remove(&id);
++        }
+         let names = style
+             .as_ref()
+             .map(|s| s.get_box().anchor_name.value.0.as_ref())
+@@ -53,7 +108,7 @@ impl BaseDocument {
+             if existing.iter().eq(names.iter().map(|name| &name.0)) {
+                 return;
+             }
+-            index.remove(id);
++            index.remove_names(id);
+         }
+         if !names.is_empty() {
+             for name in names {
+@@ -72,6 +127,9 @@ impl BaseDocument {
+         order: &AnchorOrder,
+         style: &style::properties::ComputedValues,
+     ) -> Box<AnchorUsedValues> {
++        if self.anchor_index.scrollers.contains_key(&query) {
++            order.scrollers.borrow_mut().entry(query).or_default();
++        }
+         let (owner, size, offset) = match area {
+             Some((owner, area)) => (Some(owner), area.size, area.offset),
+             None => {
+@@ -106,6 +164,7 @@ impl BaseDocument {
+             size,
+             offset,
+             order,
++            default_anchor: Default::default(),
+             cached: Default::default(),
+             area: None,
+         };
+@@ -149,9 +208,43 @@ impl BaseDocument {
+ /// The tree cannot change within a layout pass. Each sibling list is indexed
+ /// at most once even if many positioned boxes share a late anchor.
+ #[derive(Default)]
+-pub(crate) struct AnchorOrder(RefCell<HashMap<NodeId, usize>>);
++pub(crate) struct AnchorOrder {
++    ranks: RefCell<HashMap<NodeId, usize>>,
++    scrollers: RefCell<HashMap<NodeId, HashSet<Option<NodeId>>>>,
++    remembered: RefCell<HashMap<NodeId, HashMap<NodeId, kurbo::Vec2>>>,
++}
+ 
+ impl AnchorOrder {
++    // Collect dependencies from all attempted options so a previously
++    // overflowing preferred placement can become usable again.
++    pub(crate) fn finish(&mut self, index: &mut AnchorIndex) {
++        for (query, scrollers) in self.scrollers.get_mut().drain() {
++            if let Some(offsets) = self.remembered.get_mut().remove(&query) {
++                index.remembered.insert(query, offsets);
++            } else {
++                index.remembered.remove(&query);
++            }
++            if index.scrollers.get(&query) == Some(&scrollers) {
++                continue;
++            }
++            index.forget_scrollers(query);
++            if !scrollers.is_empty() {
++                for &scroller in &scrollers {
++                    index.dependents.entry(scroller).or_default().insert(query);
++                }
++                index.scrollers.insert(query, scrollers);
++            }
++        }
++    }
++
++    fn watch(&self, query: NodeId, scroller: Option<NodeId>) {
++        self.scrollers
++            .borrow_mut()
++            .entry(query)
++            .or_default()
++            .insert(scroller);
++    }
++
+     fn compare(&self, doc: &BaseDocument, a: NodeId, b: NodeId) -> Ordering {
+         doc.compare_document_order_by(a, b, |parent, a, b| {
+             if parent.children.first() == Some(&a) {
+@@ -160,7 +253,7 @@ impl AnchorOrder {
+             if parent.children.first() == Some(&b) {
+                 return Ordering::Greater;
+             }
+-            let mut ranks = self.0.borrow_mut();
++            let mut ranks = self.ranks.borrow_mut();
+             if !ranks.contains_key(&a) {
+                 ranks.extend(parent.children.iter().enumerate().map(|(i, &id)| (id, i)));
+             }
+@@ -169,6 +262,14 @@ impl AnchorOrder {
+     }
+ }
+ 
++#[derive(Clone, Copy)]
++struct AnchorBox {
++    id: NodeId,
++    bounds: Rect,
++    scroll: kurbo::Vec2,
++    nearest: taffy::Point<Option<NodeId>>,
++}
++
+ struct GeometryResolver<'a> {
+     document: &'a BaseDocument,
+     style: &'a style::properties::ComputedValues,
+@@ -179,7 +280,8 @@ struct GeometryResolver<'a> {
+     offset: taffy::Point<f32>,
+     order: &'a AnchorOrder,
+     area: Option<AnchorArea>,
+-    cached: OnceCell<(Atom, Option<Rect>)>,
++    default_anchor: OnceCell<Option<AnchorBox>>,
++    cached: OnceCell<(Atom, Option<AnchorBox>)>,
+ }
+ 
+ impl GeometryResolver<'_> {
+@@ -200,17 +302,64 @@ impl GeometryResolver<'_> {
+     fn anchor(&self, name: &DashedIdent) -> Option<Rect> {
+         // Insets and sizes commonly use the same reference. Share it only
+         // while resolving this box, never across layout passes.
+-        let (key, rect) = self
++        let default = || {
++            *self
++                .default_anchor
++                .get_or_init(|| self.lookup(&DashedIdent::empty()))
++        };
++        let implicit = name.0.is_empty()
++            || matches!(&self.style.get_position().position_anchor.value,
++            PositionAnchorKeyword::Ident(target) if target == name);
++        if implicit {
++            let anchor = default()?;
++            return Some(anchor.bounds - anchor.scroll);
++        }
++        let (key, cached) = self
+             .cached
+             .get_or_init(|| (name.0.clone(), self.lookup(name)));
+-        if *key == name.0 {
+-            *rect
++        let anchor = if *key == name.0 {
++            *cached
+         } else {
+             self.lookup(name)
++        }?;
++        let mut scroll = anchor.scroll;
++        // References outside the default anchor's scrolling context use
++        // their offset at first placement. Reassess when testing fallbacks.
++        if (anchor.nearest.x.is_some() || anchor.nearest.y.is_some())
++            && self
++                .style
++                .get_position()
++                .position_try_fallbacks
++                .value
++                .0
++                .is_empty()
++        {
++            let initial = self
++                .document
++                .anchor_index
++                .remembered
++                .get(&self.query)
++                .and_then(|offsets| offsets.get(&anchor.id))
++                .copied()
++                .unwrap_or(scroll);
++            self.order
++                .remembered
++                .borrow_mut()
++                .entry(self.query)
++                .or_default()
++                .insert(anchor.id, initial);
++            let reference = default();
++            if reference.is_none_or(|a| a.nearest.x != anchor.nearest.x) {
++                scroll.x = initial.x;
++            }
++            if reference.is_none_or(|a| a.nearest.y != anchor.nearest.y) {
++                scroll.y = initial.y;
++            }
+         }
++        Some(anchor.bounds - scroll)
+     }
+ 
+-    fn lookup(&self, name: &DashedIdent) -> Option<Rect> {
++    fn lookup(&self, name: &DashedIdent) -> Option<AnchorBox> {
+         let doc = self.document;
+         let query = doc.get_node(self.query)?;
+         let style = self.style;
+@@ -243,7 +392,7 @@ impl GeometryResolver<'_> {
+             .map(|(_, rect)| rect)
+     }
+ 
+-    fn geometry(&self, id: NodeId) -> Option<Rect> {
++    fn geometry(&self, id: NodeId) -> Option<AnchorBox> {
+         let doc = self.document;
+         let node = doc.get_node(id)?;
+         if id == self.query || !node.flags.is_in_document() || node.display_style()?.is_contents() {
+@@ -300,9 +449,35 @@ impl GeometryResolver<'_> {
+         }
+         let mut size = self.size;
+         let mut origin = kurbo::Vec2::ZERO;
++        let mut scroll = kurbo::Vec2::ZERO;
++        let mut nearest = taffy::Point { x: None, y: None };
+         let mut offset = self.offset;
+         #[cfg(feature = "writing-mode")]
+         let mut wm = self.cb_wm;
++        // The containing block's own scroll affects both boxes. Only
++        // account for intervening scrollers and for viewport scrolling
++        // when the anchor scrolls with the page but the target is fixed.
++        let fixed = |key| doc.nodes[key].position() == Position::Fixed;
++        if (self.owner.is_none()
++            || self
++                .owner
++                .is_some_and(|key| doc.nodes[key].is_root_element()))
++            && (fixed(self.query) || query_layer > source_layer)
++            && chain
++                .iter()
++                .rev()
++                .find(|&&key| !doc.nodes[key].is_root_element())
++                .is_some_and(|&key| !fixed(key))
++        {
++            self.order.watch(self.query, None);
++            let viewport = doc.viewport_scroll();
++            scroll = kurbo::Vec2::new(viewport.x, viewport.y);
++            let root = doc.root_element().id;
++            nearest = taffy::Point {
++                x: Some(root),
++                y: Some(root),
++            };
++        }
+         for key in chain.into_iter().rev() {
+             let placed = &doc.nodes[key];
+             let mut layout = *placed.unrounded_layout();
+@@ -318,15 +493,38 @@ impl GeometryResolver<'_> {
+             }
+             origin.x += layout.location.x as f64;
+             origin.y += layout.location.y as f64;
++            if key != id
++                && !placed.is_root_element()
++                && let Some(style) = placed.primary_styles()
++            {
++                let x = style.get_box().overflow_x.is_scrollable();
++                let y = style.get_box().overflow_y.is_scrollable();
++                if x || y {
++                    self.order.watch(self.query, Some(key));
++                    let offset = placed.scroll_offset();
++                    if x {
++                        nearest.x = Some(key);
++                        scroll.x += offset.x;
++                    }
++                    if y {
++                        nearest.y = Some(key);
++                        scroll.y += offset.y;
++                    }
++                }
++            }
+             size = layout.size;
+         }
+         let rect =
+             fragments.unwrap_or_else(|| Rect::new(0., 0., size.width as f64, size.height as f64));
+-        Some(rect + origin)
++        Some(AnchorBox {
++            id,
++            bounds: rect + origin,
++            scroll,
++            nearest,
++        })
+     }
+ 
+     fn positioned_owner(&self, node: &crate::Node) -> Option<NodeId> {
+-        use style::properties::generated::longhands::position::computed_value::T as Position;
+         let mut id = node.parent;
+         while let Some(parent) = id {
+             let n = self.document.get_node(parent)?;
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 2494e25..fa83681 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -3425,6 +3425,9 @@ impl BaseDocument {
+     }
+ 
+     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
++        if self.viewport_scroll() != scroll {
++            self.invalidate_scrolled_anchors(None);
++        }
+         self.nodes.set_viewport_scroll(scroll);
+     }
+ 
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 7bccf11..d9d76a9 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -285,6 +285,10 @@ impl LayoutPassState<'_> {
+         output
+     }
+ 
++    pub(crate) fn finish_anchor_dependencies(&mut self) {
++        self.anchor_order.finish(&mut self.doc.anchor_index);
++    }
++
+     /// The style of a node being laid out *by* the node whose algorithm is currently running,
+     /// expressed in that node's writing mode (see `layout::writing_mode`).
+     #[inline]
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 6ae10b3..22ee317 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -618,6 +618,7 @@ impl BaseDocument {
+             }
+         };
+         taffy::compute_root_layout(&mut state, root_element_id, available_space);
++        state.finish_anchor_dependencies();
+         #[cfg(feature = "writing-mode")]
+         state.physicalise_and_round_layout(root_element_id);
+         #[cfg(not(feature = "writing-mode"))]
+diff --git a/packages/blitz-dom/src/scrolling.rs b/packages/blitz-dom/src/scrolling.rs
+index cbb0fbe..148e46a 100644
+--- a/packages/blitz-dom/src/scrolling.rs
++++ b/packages/blitz-dom/src/scrolling.rs
+@@ -193,6 +193,7 @@ impl BaseDocument {
+         if clamped != current {
+             *self.nodes[node_id].scroll_offset_mut() = clamped;
+             self.nodes.bump_geometry_generation();
++            self.invalidate_scrolled_anchors(Some(node_id));
+             self.queue_scroll_event(ScrollTarget::Node(node_id), self.frame_time());
+         }
+     }
+@@ -467,6 +468,7 @@ impl BaseDocument {
+                 }
+ 
+                 self.nodes.bump_geometry_generation();
++                self.invalidate_scrolled_anchors(Some(node_id));
+                 self.queue_scroll_event(ScrollTarget::Node(node_id), timestamp);
+ 
+                 self.show_scrollbars(node_id);
