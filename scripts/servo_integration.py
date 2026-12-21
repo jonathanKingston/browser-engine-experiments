@@ -26,13 +26,13 @@ def combined_pins(series):
         repo = item["repo"]
         patch = ROOT / item["patch"]
         trees = stages[-1]["trees"].copy()
-        if digest(patch) != item["sha256"] or name in names or trees[repo] == item["tree"]:
+        if digest(patch) != item["sha256"] or name in names or trees.get(repo) == item["tree"]:
             raise ValueError(f"Unexpected integration input at {name}")
         names.add(name)
         trees[repo] = item["tree"]
         stages.append({"name": name, "trees": trees, "batch": end,
                        "files": {repo: str(patch.relative_to(DATA))}})
-    return {**PINS, "patches": stages}
+    return {**PINS, "html5ever": series["html5ever"], "patches": stages}
 
 
 def controls(series):

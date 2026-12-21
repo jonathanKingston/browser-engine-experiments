@@ -6,14 +6,19 @@ order, and the new tree after each patch. The numbers in this directory apply
 only to this batch. The source PRs and the saved full runs stay independent.
 
 The baseline includes #54 at `7e136400`, #63, #67 and the #75 verifier.
-The candidate adds the two history fixes from #54 at `33c074d2`, then #64,
+The first candidate at `66798e73` adds the two history fixes from #54 at `33c074d2`, then #64,
 #65, #66, #69, #70, #72, #73, #74, #78 and #80. The flex changes retain the
 newer baseline calculations. The column patch omits a formatting change already
 in #63. Conditional hiding uses bit 24 alongside MathML's bit 23.
 
-Stage 457 already implements #76. Keep #83 separate until its getter and the
-loader adapted to stages 502 and 530 are ready. The selection retains object
-reflection checks and the SVG resize case even though those patches are excluded.
+Stage 457 already implements #76. The second candidate adds #83 with its
+adapted loader from `d45b3d43`, the #84 getter and that kit’s reviewed XML
+matching and SVG text count candidates. The latter two are provisional. Each
+modified input and output file matches its reviewed digest. The loader keeps
+the image code from stages 502 and 530. The Linux stack that lacked it timed
+out in all three #84 invalid PNG runs. Keep this regression open until matched
+repeats verify both event order and fallback. No integration test authorizes a
+merge.
 
 ## Replay
 
@@ -22,22 +27,25 @@ of the test commit. Use the resulting copy of the scripts for the [standard
 Servo replay](../README.md#replay-a-patch). It has its own pins and does not
 write into the published score directories. Use Rust 1.99.1 and a full clean
 WPT checkout at the pinned revision. Build one stage at a time in a dedicated
-directory and save both executables.
+directory and save the three executables.
 
 ```sh
 out="$PWD/.runs/linux"
 runner="$PWD/.runs/runner/scripts"
-for stage in clampbutton iframesvg
+for stage in clampbutton iframesvg textcount
 do
   python3 "$runner/replay_servo.py" --out "$out" --through "$stage" --build --jobs 4
   sha256sum "$out/servo/target/release/$stage"
 done
 ```
 
-Use the same four workers for both sides. Run each of the [five lists](urls)
+Use the same four workers for both sides. Run each of the [eight lists](urls)
 serially on the pinned product. The lists include the exact selections for the
 ten Linux PRs, the history comparison, the 67 earlier full-run flags, crash
-and font repeats, and nearby controls. They are disjoint. For each list, pass
+and font repeats, and nearby controls. They are disjoint. The original five lists cover 2,241
+URLs. The objects, raster and parsing lists add 768. Compare the first five
+against `iframesvg` and the combined selection against `textcount`. Keep the
+earlier reports available to isolate changes introduced by the second group. For each list, pass
 the same path to both invocations of `servo_wpt.py --urls`. Keep each raw JSON
 and its log with the same stem. Set `GIT_DIR` and `GIT_WORK_TREE` to the WPT
 checkout for the runner process so it records the correct revision.
