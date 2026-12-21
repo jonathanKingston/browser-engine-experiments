@@ -354,6 +354,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 293. **Implement SVG length values and unit conversions.** Parse and serialize length units, preserving the distinction between CSS units and legacy numeric SVG unit codes.
 294. **Connect animated SVG lengths to their owner elements.** Create reflected objects on demand and resolve percentage lengths against their current viewport.
 295. **Exclude non-rendered SVG subtrees from focus.** The SVG focus path checks rendering eligibility before honoring links and tab order.
+296. **SVG text character counts** expose `getNumberOfChars()` on text, tspan and textPath elements.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -811,6 +812,20 @@ This branch replays existing private changes from [#58](https://github.com/jonat
 Including the focus change restored all 18 passes on every repeat. Four additional focus pages gained 28 passing assertions and two new whole-page passes. On the original 83 Linux URLs, the five existing changes together gained 14 full passes and 244 passing assertions with no losses. An SVGLength setup error now reaches an ex-unit conversion failure. The numbered Acid3 score increased from 98 to 99 with test 75. The separate visual reftest still differed by 10,305 of 480,000 pixels.
 
 These results describe the earlier Linux branch only. Omit this validation batch from integration where these SVG stages already exist.
+
+### SVG text character counts
+
+[SVG 2](https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getNumberOfChars) counts addressable UTF-16 code units before text transformation. Servo reads the current DOM and computed styles, collapses whitespace across text nodes and skips unrendered subtrees. Characters beyond the end of a path still count.
+
+The [182 direct checks](bench/svg-text-characters.html) cover edits, namespace changes, whitespace inheritance, nested spans and path overflow. Serve the file over HTTP so the parent page can read the SVG document in its zero-sized iframe. As in Acid3 test 77, appending `abc` must immediately yield three characters.
+
+Glyph measurements, text selection and SVG conditional processing remain separate work.
+
+On Linux, two independent invocations of the unchanged numbered Acid3 test each passed 100/100 on the same experimental release binary (`517b6e34af4fa007a2de71573d54dca7129a35f653cb7fbad3a9fe00477dfdae`). The 25 focused URLs gained 45 passing assertions, including test 77. Two URLs became full passes. All 58 additional controls kept their previous statuses. All 182 direct checks passed in both profiles.
+
+The separate visual test still differs by 635 pixels at 800 × 600. An anchor remains red under Servo's privacy treatment of visited links, which [Selectors](https://drafts.csswg.org/selectors/#link) permits. Keep the reference and privacy behavior intact. Repeat the checks on macOS before integration.
+
+Drop this patch when the engine provides the same live character counts, including edits in an embedded SVG document.
 
 ## Replay a patch
 
