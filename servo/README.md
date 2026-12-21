@@ -334,6 +334,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 273. **Parallel fragmentation flows** continue visible descendants past a fixed block while letting later siblings start at its border end.
 274. **Sibling restyle precision** preserves the sibling and shadow-tree fixes while avoiding descendant matching for direct forward and edge rules.
 275. **Forced flex breaks** propagates forced breaks from flex lines and honors interior column boundaries during balancing and placement.
+276. **Retained column styles** shares the current computed values with continuations across repaint-only changes.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -633,6 +634,12 @@ The [mutation](bench/selector-subjects.html), [constant](bench/selector-constant
 Interior cuts require forward flow, one sequence of row lines or a single column line, automatic block size, no block-axis gap, border or padding, no out-of-flow placeholders and strictly increasing cuts. Reversed or parallel flows, splitting within a group and progress under a constrained block size still need separate layout work. Replace this path when upstream fragments flex lines during layout.
 
 A [36-check probe](bench/flex-breaks.html) covers ordering, balancing, propagation, dynamic updates and hit testing. Both Chromium and the patched Servo build passed it. In 1,335 matched CSS break tests, 16 URLs and six named checks began passing with no losses. Ten of the URLs pass in Chrome and Firefox, including two that pass in Safari.
+
+### Retained column styles
+
+[CSS Fragmentation](https://drafts.csswg.org/css-break-3/#transforms) applies effects to each piece of a broken box. The [scrollable overflow region](https://drafts.csswg.org/css-overflow-3/#scrollable-overflow-region) includes the child contributions. A continuation with a copy of the style kept painting and hit testing with the old values after a repaint-only change. Share the style cell with the retained source and refresh overflow for the affected pieces. Retire the workaround when fragment construction and retained updates use the same style and overflow storage upstream.
+
+The [repaint control](bench/column-repaint.html) improves from 18 to 21 checks and from 11,200 to 32,000 matching pixels out of 32,000. All 20,800 pixels in the three continuation rectangles turn green, with the white area unchanged. The [dynamic background reftest](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-break/change-block-background.html) is the only change in the 1,335-URL CSS Break selection. It passes in Chrome, Firefox and Safari.
 
 ## Replay a patch
 
