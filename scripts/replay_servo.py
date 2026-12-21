@@ -5,15 +5,38 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from typing import NamedTuple
 
 from servo_score import DATA, PINS, previous_pins, source_pins
 from setup import checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
-TAFFY_URL = "https://github.com/DioxusLabs/taffy.git"
-TAFFY_PACKAGE = b'\nname = "taffy"\nversion = "0.17.0"\n'
-TAFFY_SOURCE = (b'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
-                b'checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"\n')
+
+
+class Crate(NamedTuple):
+    repo: str
+    package: str
+    version: str
+    checksum: str
+
+    def source(self):
+        return ('source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                f'checksum = "{self.checksum}"\n').encode()
+
+    def header(self):
+        return f'\nname = "{self.package}"\nversion = "{self.version}"\n'.encode()
+
+
+CRATES = {
+    "taffy": Crate("https://github.com/DioxusLabs/taffy.git", "taffy", "0.17.0",
+                   "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"),
+    "csp": Crate("https://github.com/rust-ammonia/rust-content-security-policy.git",
+                 "content-security-policy", "0.9.0",
+                 "9dd26eb56761db2c5288e97cfb8593fb411d3a7907ced6b6679512207ea8759c"),
+    "keyboard-types": Crate("https://github.com/rust-windowing/keyboard-types.git",
+                            "keyboard-types", "0.8.3",
+                            "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"),
+}
 STYLO = {
     "selectors": "selectors",
     "servo_arc": "servo_arc",
@@ -44,8 +67,8 @@ def prepare(out, sources=None, through=None, pins=PINS):
     names = ["base"] + [stage["name"] for stage in stages]
     end = names.index(through) if through else len(stages)
     repos = SOURCES.copy()
-    if "taffy" in source_pins(pins)[names[end]]:
-        repos["taffy"] = TAFFY_URL
+    active = source_pins(pins)[names[end]]
+    repos.update({key: crate.repo for key, crate in CRATES.items() if key in active})
     trees = {}
     for name, url in repos.items():
         repo = out / name
@@ -71,18 +94,19 @@ def prepare(out, sources=None, through=None, pins=PINS):
     return names[end]
 
 
-def local_lock(lock, taffy=False):
+def local_lock(lock, crates=()):
     # Cargo path dependencies have no source line. Leave every version and
     # all other sources alone, then ask Cargo to enforce the resulting lock.
     rev = PINS["stylo"]
     source = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
     if lock.count(source) != len(STYLO):
         raise ValueError("Unexpected locked Stylo crates")
-    if taffy:
-        package = TAFFY_PACKAGE + TAFFY_SOURCE
+    for key in crates:
+        crate = CRATES[key]
+        package = crate.header() + crate.source()
         if lock.count(package) != 1:
-            raise ValueError("Unexpected locked Taffy crate")
-        lock = lock.replace(package, TAFFY_PACKAGE)
+            raise ValueError(f"Unexpected locked {crate.package} crate")
+        lock = lock.replace(package, crate.header())
     return lock.replace(source, b"")
 
 
@@ -93,17 +117,20 @@ def build(out, name, jobs):
     for crate, directory in STYLO.items():
         path = json.dumps(str(out / "stylo" / directory))
         lines.append(f"{crate} = {{ path = {path} }}")
-    taffy = "taffy" in source_pins()[name]
-    if taffy:
-        path = json.dumps(str(out / "taffy"))
-        lines.extend(["[patch.crates-io]", f"taffy = {{ path = {path} }}"])
+    active = source_pins()[name]
+    crates = [key for key in CRATES if key in active]
+    if crates:
+        lines.append("[patch.crates-io]")
+        for key in crates:
+            path = json.dumps(str(out / key))
+            lines.append(f"{CRATES[key].package} = {{ path = {path} }}")
     config.write_text("\n".join(lines) + "\n")
     lock = engine / "Cargo.lock"
     original = lock.read_bytes()
     env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
     try:
-        lock.write_bytes(local_lock(original, taffy))
+        lock.write_bytes(local_lock(original, crates))
         subprocess.run(["./mach", "build", "-r", "--media-stack", "dummy", "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     finally:

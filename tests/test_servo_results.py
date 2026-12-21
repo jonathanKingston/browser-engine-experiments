@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
-from replay_servo import SOURCES, STYLO, TAFFY_PACKAGE, TAFFY_SOURCE, local_lock, prepare, verify
-from servo_results import read, render, save_pair
+from replay_servo import CRATES, SOURCES, STYLO, local_lock, prepare, verify
+from servo_results import comparisons, read, render, save_pair, summary
 from servo_score import DATA, PINS, RESULTS
 from setup import git
 
@@ -53,6 +53,26 @@ class ServoResultsTests(unittest.TestCase):
             b = self.report("b", [{"test": "/case?y", "status": "PASS"}])
             save_pair(a, b, ["a", "b"])
 
+    def test_batch_comparison_uses_the_last_measured_build(self):
+        stages = [{"name": "solo"}, {"name": "first", "batch": "last"},
+                  {"name": "last", "batch": "last"}, {"name": "next"}]
+        self.assertEqual(list(comparisons(stages)), [
+            ("base", stages[:1]), ("solo", stages[1:3]), ("last", stages[3:]),
+        ])
+        with self.assertRaisesRegex(ValueError, "Unfinished"):
+            list(comparisons(stages[:2]))
+        with self.assertRaisesRegex(ValueError, "Discontinuous"):
+            list(comparisons([stages[1], stages[3]]))
+        stages[1]["focused_sha256"] = "unexpected"
+        with self.assertRaisesRegex(ValueError, "intermediate"):
+            list(comparisons(stages))
+
+    def test_crash_counts_are_distinct_from_passing_urls(self):
+        before = {"a": ["CRASH", []], "b": ["CRASH", []], "c": ["FAIL", []]}
+        after = {"a": ["TIMEOUT", []], "b": ["FAIL", []], "c": ["CRASH", []]}
+        row = summary("set", before, after, set())
+        self.assertTrue(row.endswith(" | 0 | 0 | 0 | 0 | 0 | 0 | 2 | 1 |"))
+
     def test_saved_series(self):
         self.assertEqual(render(), (RESULTS / "focused.md").read_text())
         previous = None
@@ -61,8 +81,7 @@ class ServoResultsTests(unittest.TestCase):
         for stage in PINS["patches"]:
             self.assertNotIn(stage["name"], seen)
             seen.add(stage["name"])
-            if "taffy" in stage["files"]:
-                sources.add("taffy")
+            sources.update(CRATES.keys() & stage["files"].keys())
             self.assertEqual(set(stage["trees"]), sources)
             self.assertTrue(stage["files"])
             for repo, tree in stage["trees"].items():
@@ -101,18 +120,20 @@ class ServoResultsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Stylo"):
             local_lock(other)
 
-    def test_lock_requires_exact_taffy_package_only_for_local_override(self):
+    def test_lock_requires_exact_packages_only_for_local_overrides(self):
         rev = PINS["stylo"]
         stylo = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
         prefix = stylo * len(STYLO)
-        package = TAFFY_PACKAGE + TAFFY_SOURCE
-        other = b'\nname = "example"\nversion = "1.0.0"\n' + TAFFY_SOURCE
-        self.assertEqual(local_lock(prefix + package + other), package + other)
-        self.assertEqual(local_lock(prefix + package + other, True), TAFFY_PACKAGE + other)
-        for invalid in (b"", package * 2, package.replace(b"0.17.0", b"0.17.1"),
-                        package.replace(b"checksum", b"unexpected")):
-            with self.assertRaisesRegex(ValueError, "Taffy"):
-                local_lock(prefix + invalid, True)
+        for key, crate in CRATES.items():
+            with self.subTest(key=key):
+                package = crate.header() + crate.source()
+                other = b'\nname = "example"\nversion = "1.0.0"\n' + crate.source()
+                self.assertEqual(local_lock(prefix + package + other), package + other)
+                self.assertEqual(local_lock(prefix + package + other, [key]), crate.header() + other)
+                for invalid in (b"", package * 2, package.replace(crate.version.encode(), b"wrong"),
+                                package.replace(b"checksum", b"unexpected")):
+                    with self.assertRaisesRegex(ValueError, crate.package):
+                        local_lock(prefix + invalid, [key])
 
     def test_resume_with_new_dependency(self):
         repo = self.directory / "sources"
