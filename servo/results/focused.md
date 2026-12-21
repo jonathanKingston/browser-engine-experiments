@@ -287,3 +287,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [historycloneguard – historyobjects](focused/historyobjects.json.gz) | 70 / 77 (90.91%) | 70 / 77 (90.91%) | 0 | 0 | 0 | 0 | 28 | 0 | 1 | 0 |
 | [screenmedia – objectchild](focused/objectchild.json.gz) | 185 / 261 (70.88%) | 198 / 261 (75.86%) | 13 | 0 | 9 | 0 | 83 | 6 | 0 | 0 |
 | [objectdocs](focused/objectdocs.json.gz) | 9 / 21 (42.86%) | 13 / 21 (61.90%) | 4 | 0 | 3 | 0 | 10 | 0 | 0 | 0 |
+| [xmlmatch – zerometrics](focused/zerometrics.json.gz) | 145 / 207 (70.05%) | 147 / 207 (71.01%) | 2 | 0 | 1 | 0 | 55 | 0 | 0 | 0 |
