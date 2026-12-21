@@ -72,8 +72,8 @@ class BlitzTests(unittest.TestCase):
              [347, 367, 439, 465, 610, 618, 622, 630, 636, 639, 641],
              [883, 1024, 1097, 1205, 1371, 1417, 1421, 1429, 1435, 1438, 1440]),
             ("related", 1768,
-             [954, 983, 1094, 1110, 1202, 1203, 1203, 1232, 1232, 1232, 1232],
-             [1577, 1605, 1718, 1738, 1868, 1869, 1869, 1898, 1898, 1898, 1898]),
+             [954, 983, 1094, 1110, 1203, 1204, 1204, 1233, 1233, 1233, 1233],
+             [1577, 1605, 1718, 1738, 1869, 1870, 1870, 1899, 1899, 1899, 1899]),
         ]:
             runs = load_suite(SAVED, suite, PINS)
             upstream.update(runs[0])
@@ -97,7 +97,7 @@ class BlitzTests(unittest.TestCase):
             self.assertTrue(all(run[p][0] == "PASS" for p in extra))
         self.assertEqual(sum(upstream[p][0] == "PASS" for p in controls if p in upstream), 67)
         self.assertEqual(set(affected()), changed.union(controls))
-        self.assertEqual(len(affected()), 678)
+        self.assertEqual(len(affected()), 679)
 
     def test_table_regressions_stay_fixed(self):
         paths = {
