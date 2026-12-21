@@ -343,6 +343,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 282. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
 283. **Object data URLs** resolve the data attribute against the object’s current document.
 284. **XML decoding errors** stop the XML input stream at the first invalid byte sequence.
+285. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -718,6 +719,16 @@ Keep a valid decoded prefix and stop forwarding the stream when the XML decoder 
 The [byte-level reduction](bench/xml-bytes.html) distinguishes a lone continuation byte from a correctly encoded replacement character and from a valid two-byte character. It also checks that the same bad byte in an HTML response allows parsing to continue.
 
 The 15 matched Linux URLs retained all 12 full passes. The only change among the 151 assertions was numbered Acid3 test 70, taking the experimental harness from 93 to 94 of 100. The separate visual reftest still fails. The reduction passed all four cases, up from three. Across all 36 local checks, including delayed byte splits and script execution before and after an error, passes rose from 19 to 36 in both modes. These tests follow XML’s fatal-error rule even in cases where other engines still expose later content.
+
+### Iframe SVG documents
+
+[HTML’s getSVGDocument() algorithm](https://html.spec.whatwg.org/multipage/#dom-media-getsvgdocument) first obtains the [content document](https://html.spec.whatwg.org/multipage/#concept-bcc-content-document). The iframe getter uses the existing active-pipeline lookup and origin-domain comparison with its owner document. It returns that same document for XML navigations with MIME type `image/svg+xml`. It returns null for inaccessible, detached, ordinary XML and HTML cases. Removing the SVG root does not change the document’s MIME type.
+
+The [15 direct checks](bench/iframe-svg.html) cover SVG identity, root removal, ordinary XML with an SVG root, HTML containing SVG, an opaque origin, navigation and removal. The [cross-origin WPT](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/html/semantics/embedded-content/the-iframe-element/document-getters-return-null-for-cross-origin.html) requires null from both getters. [Acid3 test 74](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/acid/acid3/test.html#L2580-L2596) also requires a loaded object document and its getters. Retire this patch when Servo exposes the iframe method with the same origin and MIME checks.
+
+The Linux comparison rose from 8 to 9 fully passing URLs out of 15. The cross-origin iframe check now passes both assertions, consistent with Chrome, Firefox and Safari. This was the only change in pass status among 119 matched assertions. The local page rose from 7 to 15 passes out of 15. Across the wider set of direct checks, 40 of 88 became 82 of 88 with no losses. The six remaining checks require object support.
+
+Acid3 stayed at 94/100. Test 74 passed the iframe identity checks and reached the object document check. The separate visual result was unchanged.
 
 ## Replay a patch
 
