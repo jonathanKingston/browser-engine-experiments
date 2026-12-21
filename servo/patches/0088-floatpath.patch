@@ -1,0 +1,335 @@
+Subject: [PATCH] servo: Resolve path and shape curves into float contours with Kurbo
+
+diff --git a/components/layout/flow/float/shape.rs b/components/layout/flow/float/shape.rs
+index de33c9b115f9e489a9d77bb1b07b3bd6f8507813..9ef5979349145b3c5b28f9ef9432929c0f8b5331 100644
+--- a/components/layout/flow/float/shape.rs
++++ b/components/layout/flow/float/shape.rs
+@@ -8,8 +8,10 @@ use std::ops::Range;
+ 
+ use app_units::Au;
+ use euclid::num::Zero;
++use kurbo::PathEl;
+ use layout_api::WritingModeExt;
+ use servo_arc::Arc;
++use smallvec::SmallVec;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use style::values::computed::basic_shape::{BasicShape, ShapeOutside};
+@@ -33,6 +35,8 @@ pub(super) struct FloatShape {
+     contour: Contour,
+ }
+ 
++type Polygons = SmallVec<[Vec<LogicalVec2<Au>>; 1]>;
++
+ /// Layout may snapshot and resume float placement. Share variable-size
+ /// contours between snapshots, leaving rectangular floats allocation-free.
+ #[derive(Clone, Debug)]
+@@ -40,7 +44,7 @@ enum Contour {
+     /// Corners on the side facing the line, in block order.
+     Rounded([LogicalVec2<Au>; 2]),
+     /// Polygon vertices relative to the float's margin box.
+-    Polygon(Arc<Vec<LogicalVec2<Au>>>),
++    Polygons(Arc<Polygons>),
+     Gradient(Arc<LinearGradient>),
+ }
+ 
+@@ -208,34 +212,64 @@ impl FloatShape {
+                     bottom_right: corner(&rect.round.bottom_right),
+                 }
+             },
+-            Some(BasicShape::Polygon(polygon)) => {
+-                let mut shape = Self::rectangle(placement.size);
++            Some(BasicShape::Polygon(_) | BasicShape::PathOrShape(_)) => {
++                let mut shape_box = Self::rectangle(placement.size);
+                 let mut top = None;
+                 let mut bottom = None;
+-                shape.contour = Contour::Polygon(Arc::new(
+-                    polygon
+-                        .coordinates
+-                        .iter()
+-                        .map(|point| {
+-                            let origin = PhysicalPoint::new(
+-                                insets.left + point.0.to_used_value(width),
+-                                insets.top + point.1.to_used_value(height),
+-                            );
+-                            let point = LogicalRect::from_physical(
+-                                PhysicalRect::new(origin, PhysicalSize::zero()),
+-                                writing_mode,
+-                                placement.size,
+-                            )
+-                            .start_corner;
+-                            top = Some(point.block.min(top.unwrap_or(point.block)));
+-                            bottom = Some(point.block.max(bottom.unwrap_or(point.block)));
+-                            point
+-                        })
+-                        .collect(),
+-                ));
+-                shape.area.start_corner.block = top?;
+-                shape.area.size.block = bottom? - shape.area.start_corner.block;
+-                return Some(shape);
++                let mut logical = |x, y| {
++                    let origin = PhysicalPoint::new(insets.left + x, insets.top + y);
++                    let point = LogicalRect::from_physical(
++                        PhysicalRect::new(origin, PhysicalSize::zero()),
++                        writing_mode,
++                        placement.size,
++                    )
++                    .start_corner;
++                    top = Some(point.block.min(top.unwrap_or(point.block)));
++                    bottom = Some(point.block.max(bottom.unwrap_or(point.block)));
++                    point
++                };
++                let mut polygons = Polygons::new();
++                match shape? {
++                    BasicShape::Polygon(polygon) => polygons.push(
++                        polygon
++                            .coordinates
++                            .iter()
++                            .map(|point| {
++                                logical(point.0.to_used_value(width), point.1.to_used_value(height))
++                            })
++                            .collect(),
++                    ),
++                    BasicShape::PathOrShape(function) => {
++                        let path = crate::shape::path::resolve_path(
++                            function,
++                            LayoutSize::new(width.to_f32_px(), height.to_f32_px()),
++                            style.effective_zoom.value(),
++                        )?;
++                        // Resolve curves once, then use the same line intersection
++                        // and margin expansion as polygon(). Bound the number of
++                        // subdivisions per command for oversized coordinates.
++                        let bounds = path.control_box();
++                        let tolerance = (bounds.width().max(bounds.height()) * 1e-5).max(0.02);
++                        kurbo::flatten(path, tolerance, |element| {
++                            if matches!(element, PathEl::MoveTo(_)) {
++                                polygons.push(Vec::new());
++                            }
++                            if let PathEl::MoveTo(point) | PathEl::LineTo(point) = element {
++                                if let Some(contour) = polygons.last_mut() {
++                                    contour.push(logical(
++                                        Au::from_f64_px(point.x),
++                                        Au::from_f64_px(point.y),
++                                    ));
++                                }
++                            }
++                        });
++                    },
++                    _ => unreachable!(),
++                }
++                shape_box.contour = Contour::Polygons(Arc::new(polygons));
++                shape_box.area.start_corner.block = top?;
++                shape_box.area.size.block = bottom? - shape_box.area.start_corner.block;
++                return Some(shape_box);
+             },
+             Some(shape) => {
+                 let reference = LayoutRect::from_origin_and_size(
+@@ -401,10 +435,18 @@ impl CurvedFloat {
+                     FloatSide::InlineEnd => self.margin.max_inline_position() - extent,
+                 });
+             },
+-            Contour::Polygon(polygon) => {
++            Contour::Polygons(polygons) => {
+                 let origin = self.margin.start_corner;
+-                let edge = self.polygon_edge(polygon, top - origin.block, bottom - origin.block)? +
+-                    origin.inline;
++                let edges = polygons
++                    .iter()
++                    .filter(|polygon| polygon.len() >= 3)
++                    .filter_map(|polygon| {
++                        self.polygon_edge(polygon, top - origin.block, bottom - origin.block)
++                    });
++                let edge = match self.side {
++                    FloatSide::InlineStart => edges.max(),
++                    FloatSide::InlineEnd => edges.min(),
++                }? + origin.inline;
+                 return Some(match self.side {
+                     FloatSide::InlineStart => edge.min(self.margin.max_inline_position()),
+                     FloatSide::InlineEnd => edge.max(origin.inline),
+diff --git a/components/layout/shape.rs b/components/layout/shape.rs
+index 26cfebb189e949a6159331a3e9c76d153bb72930..6862147a6b7235d8425f0d1bee6c28cfa5ab11df 100644
+--- a/components/layout/shape.rs
++++ b/components/layout/shape.rs
+@@ -13,6 +13,8 @@ use style::values::generics::basic_shape::GenericShapeRadius;
+ use style::values::generics::position::GenericPositionOrAuto;
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
+ 
++pub(crate) mod path;
++
+ /// Resolve the center and both radii in the physical reference box.
+ /// <https://drafts.csswg.org/css-shapes-1/#basic-shape-functions>
+ pub(crate) fn ellipse_geometry(
+diff --git a/components/layout/shape/path.rs b/components/layout/shape/path.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a4ff8fb6a74659474d007154311767988937154
+--- /dev/null
++++ b/components/layout/shape/path.rs
+@@ -0,0 +1,168 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Resolve CSS path and shape commands in physical reference-box coordinates.
++
++use kurbo::{Arc, BezPath, Point, SvgArc, Vec2};
++use style::values::computed::basic_shape::{
++    AxisEndPoint, CommandEndPoint, ControlPoint, CoordinatePair, PathOrShapeFunction, ShapeCommand,
++};
++use style::values::computed::position::Position;
++use style::values::computed::{Length, LengthPercentage};
++use style::values::generics::basic_shape::{ArcSize, ArcSweep, ControlReference};
++use webrender_api::units::LayoutSize;
++
++/// <https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-shape>
++pub(crate) fn resolve_path(
++    function: &PathOrShapeFunction,
++    size: LayoutSize,
++    zoom: f32,
++) -> Option<BezPath> {
++    let mut path = BezPath::new();
++    let mut start = Point::ORIGIN;
++    let mut current = start;
++    let mut last_cubic = None;
++    let mut last_quad = None;
++    // The numbers in path() are unzoomed CSS pixels. The lengths in
++    // shape() are already zoomed by style computation.
++    let scale = match function {
++        PathOrShapeFunction::Path(_) => zoom,
++        PathOrShapeFunction::Shape(_) => 1.,
++    };
++    let length =
++        |value: &LengthPercentage, basis| f64::from(value.resolve(Length::new(basis)).px() * scale);
++    let position = |pos: &Position| {
++        Point::new(
++            length(&pos.horizontal, size.width),
++            length(&pos.vertical, size.height),
++        )
++    };
++    let offset = |pair: &CoordinatePair| {
++        Vec2::new(length(&pair.x, size.width), length(&pair.y, size.height))
++    };
++    let axis = |command: &AxisEndPoint, origin, basis| match command {
++        AxisEndPoint::ToPosition(value) => length(value, basis),
++        AxisEndPoint::ByCoordinate(value) => origin + length(value, basis),
++    };
++
++    let mut append = |command: &ShapeCommand| {
++        let endpoint = |point: &CommandEndPoint| match point {
++            CommandEndPoint::ToPosition(pos) => position(pos),
++            CommandEndPoint::ByCoordinate(pair) => current + offset(pair),
++        };
++        let control = |point: &ControlPoint, end| match point {
++            ControlPoint::Absolute(pos) => position(pos),
++            ControlPoint::Relative(relative) => {
++                let base = match relative.reference {
++                    ControlReference::Origin => Point::ORIGIN,
++                    ControlReference::Start => current,
++                    ControlReference::End => end,
++                };
++                base + offset(&relative.coord)
++            },
++        };
++        // Only a preceding curve of the same degree contributes a
++        // reflected control point to a smooth command.
++        let cubic = last_cubic.take();
++        let quad = last_quad.take();
++        current = match command {
++            ShapeCommand::Move { point } => {
++                start = endpoint(point);
++                path.move_to(start);
++                start
++            },
++            ShapeCommand::Line { point } => {
++                let end = endpoint(point);
++                path.line_to(end);
++                end
++            },
++            ShapeCommand::HLine { x } => {
++                let end = Point::new(axis(x, current.x, size.width), current.y);
++                path.line_to(end);
++                end
++            },
++            ShapeCommand::VLine { y } => {
++                let end = Point::new(current.x, axis(y, current.y, size.height));
++                path.line_to(end);
++                end
++            },
++            ShapeCommand::CubicCurve {
++                point, control2, ..
++            } |
++            ShapeCommand::SmoothCubic { point, control2 } => {
++                let end = endpoint(point);
++                let first = if let ShapeCommand::CubicCurve { control1, .. } = command {
++                    control(control1, end)
++                } else {
++                    current + (current - cubic.unwrap_or(current))
++                };
++                let second = control(control2, end);
++                last_cubic = Some(second);
++                path.curve_to(first, second, end);
++                end
++            },
++            ShapeCommand::QuadCurve { point, .. } | ShapeCommand::SmoothQuad { point } => {
++                let end = endpoint(point);
++                let first = if let ShapeCommand::QuadCurve { control1, .. } = command {
++                    control(control1, end)
++                } else {
++                    current + (current - quad.unwrap_or(current))
++                };
++                last_quad = Some(first);
++                path.quad_to(first, end);
++                end
++            },
++            ShapeCommand::Arc {
++                point,
++                radii,
++                arc_size,
++                arc_sweep,
++                rotate,
++            } => {
++                let end = endpoint(point);
++                let radii = match radii.ry.as_ref() {
++                    Some(ry) => Vec2::new(length(&radii.rx, size.width), length(ry, size.height)),
++                    None => {
++                        let basis = size.width.hypot(size.height) * std::f32::consts::FRAC_1_SQRT_2;
++                        let radius = length(&radii.rx, basis);
++                        Vec2::new(radius, radius)
++                    },
++                };
++                let arc = SvgArc {
++                    from: current,
++                    to: end,
++                    radii,
++                    x_rotation: rotate.radians64(),
++                    large_arc: *arc_size == ArcSize::Large,
++                    sweep: *arc_sweep == ArcSweep::Cw,
++                };
++                if let Some(arc) = Arc::from_svg_arc(&arc) {
++                    // Bound subdivision even when the author supplies enormous radii.
++                    let tolerance = (arc.radii.hypot() * 1e-6).max(0.01);
++                    arc.to_cubic_beziers(tolerance, |a, b, c| path.curve_to(a, b, c));
++                } else {
++                    path.line_to(end);
++                }
++                end
++            },
++            ShapeCommand::Close => {
++                path.close_path();
++                start
++            },
++        };
++    };
++    match function {
++        PathOrShapeFunction::Path(path) => {
++            for command in path.commands() {
++                append(&ShapeCommand::from(command));
++            }
++        },
++        PathOrShapeFunction::Shape(shape) => {
++            for command in shape.commands() {
++                append(command);
++            }
++        },
++    }
++    path.is_finite().then_some(path)
++}

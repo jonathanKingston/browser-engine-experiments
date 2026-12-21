@@ -108,6 +108,23 @@ python3 scripts/servo_score.py --check
 70. **Overlapping gutters** preserve the parent's track positions when a wider gap would require negative track sizes. Adjust interior edges after alignment. Recheck both directions and items spanning the full width.
 71. **Empty shared tracks** avoid adding interior gap offsets to zero contributions. The outside edges still include the subgrid's insets. Check oversized gaps and empty cells when rebasing.
 72. **Grid item sizing inputs** reuse the existing item data for final placement. Read self-alignment again because grid lanes override it for measurement. Retire when Taffy avoids the duplicate conversions. Include the grid lanes stretch tests.
+73. **CSS Shapes** enables Stylo's existing three properties behind Servo's experimental preferences. Drop the switches when the properties ship.
+74. **Float reference boxes** reuse the existing persistent float bands for line placement. The bands diverge only at the first shaped float. Keep the original margin boxes for float placement, clearance and independent formatting contexts.
+75. **Inset contours** resolve percentages and reduce crossing insets proportionally. Recheck asymmetric reference boxes when rebasing.
+76. **Shared geometry** moves the existing clip-path ellipse and circle calculations into layout. Retire the extraction when both callers can use upstream geometry.
+77. **Curved floats** intersect a line with the curves spanning its block range. Search from the first prefix whose lowest edge can still intersect. Check both writing directions and unequal radii.
+78. **Rounded boxes** reuse the display list's radius normalization and offset calculations. Recheck rounded insets and margin corners.
+79. **Shape margins** expand circular corners directly and solve for the offset on elliptical corners with a bounded search. Retire when upstream handles unequal axes and percentage margins.
+80. **Polygons** project the edges intersecting a line onto its inline axis. Recheck horizontal edges and negative offsets when changing the projection.
+81. **Polygon margins** move the segments outwards and include the round joins at their endpoints. Check sloped edges and both float directions.
+82. **Line retries** narrow the interval between a rejected line and the next fit along a curve. Retest a line wide enough to fit only partway down a float.
+83. **Linear gradients** use the existing direction and stop resolution to find opaque intervals. Check repeating patterns and threshold changes before dropping this.
+84. **Radial gradients** share paint geometry for opaque centers with a transparent exterior. Keep these tests when replacing the ellipse shortcut with general image support.
+85. **Half-border boxes** use half of each border width for float and clip geometry. The [corner convention](https://github.com/w3c/csswg-drafts/issues/14794) is tentative. Recheck the two radii references on update.
+86. **Contour storage** keeps the corners inline and shares polygons and gradient intervals across float snapshots. Retest repeated layout when retiring this representation.
+87. **Shape commands** enable Stylo's path and shape grammars for experimental float shapes. Remove when both functions parse and serialize on the upstream pin.
+88. **Path contours** convert Stylo commands to Kurbo geometry and reuse the polygon projection. Preserve line commands during path conversion. Retest relative, curved and multiple subpaths before replacing the approximation.
+89. **Zero-width lines** retain their offset at an oversized float's edge in either direction. Recheck independent formatting contexts before retiring the distinction.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -162,6 +179,18 @@ The [local resize check](bench/grid-resize.html) takes a fragment such as `#plai
 | Twelve shared grids | 4.21 | 4.77 | 4.67 |
 
 The earlier engine ignores subgrid, so the shared cases do different layout work. Ordinary nested grids also show some extra cost. Treat this as a local comparison and repeat it on a quiet machine when assessing performance.
+
+### CSS Shapes regression checks
+
+The [combined comparison](results/batches/gridinputs-linezero.json.gz) for stages 73–89 covers 1,070 URLs. Passes rose from 451 to 746 (42.15% to 69.72%). There were 295 gains, including 256 URLs passed by both Chrome and Safari, and no URL losses. Within CSS Shapes the result changed from 56 to 343 of 399 (14.04% to 85.96%). All ten linear-gradient regressions from the first full comparison now pass here. The full-run table will count them only after a complete run.
+
+The two servers used different ports. Two clip-path animation pages put the port in generated assertion names. The raw comparison counts 7,209 gains and 18 losses. The [same-port rerun](results/batches/gridinputs-linezero-clip-names.json.gz) agrees on every one of those pages' 582 assertions, including 418 passes. Accounting for the names leaves 7,191 gains and no assertion losses. Both larger runs have 71 timeouts, one error and one crash. The uncompressed report hashes are `e6d52f68e8813a800a4784891f7cd3c2fb8c2850264302b05944c92272059d50` and `54763fefddcbc82eb84e5f836b2b68dd9a32324822b4ed19913e9bc67fdec761` respectively.
+
+The intermediate losses include two half-border radius references, two curve references and the ellipse and example cases. Each passes by stage 89. The circle-031 result varied during the storage refactor. Treat that change as intermittent. The original pairs remain in the [focused table](results/focused.md).
+
+URL images, radial rings, exact arbitrary path fill rules and general polygon clipping still need work. A shape image can change observable layout. Preserve anonymous CORS fetch and cache semantics before using fetched pixels. The existing float fallback stays in place for unsupported images. The line retry search can miss an earlier fit in a nonmonotonic contour.
+
+The [float resize check](bench/float-resize.html) measures eight synchronous resizes of 24 text sections. Use fragments `#text`, `#plain`, `#circle`, `#polygon`, `#path` and `#gradient` with the same experimental features. After discarding the first sample per launch, a repeated interleaved comparison of 80 samples per build gave 2.2 ms for text and 2.6 ms for plain floats on both builds. An earlier 30-sample check showed plain floats at 2.7 and 3.0 ms. On that shorter run curved paths took 3.0 ms versus 2.6 ms when the shape was ignored. Other new contours took 2.5–2.6 ms. These local measurements overlap other WPT runs and do not establish a performance guarantee.
 
 ## Replay a patch
 
