@@ -1,0 +1,769 @@
+Subject: [PATCH] servo: Populate newly created indexes with existing records
+
+diff --git a/components/script/dom/indexeddb/idbindex.rs b/components/script/dom/indexeddb/idbindex.rs
+index 4011003a24ef7548394f6d4cf467d6ab9912a184..2b2300fbecb2c3be6dbadb2bda0896af130337ff 100644
+--- a/components/script/dom/indexeddb/idbindex.rs
++++ b/components/script/dom/indexeddb/idbindex.rs
+@@ -15,9 +15,7 @@ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::error::{Error, ErrorResult, Fallible};
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::str::DOMString;
+-use storage_traits::indexeddb::{
+-    AsyncOperation, AsyncReadOnlyOperation, IndexedDBIndexKeys, IndexedDBKeyType,
+-};
++use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation, IndexedDBIndexKeys};
+ 
+ use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
+ use crate::dom::bindings::codegen::Bindings::IDBObjectStoreBinding::IDBGetAllOptions;
+@@ -30,7 +28,7 @@ use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrI
+ use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
+ use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+ use crate::dom::indexeddb::idbrequest::{IDBRequest, ReadQuery};
+-use crate::dom::indexeddb::key::{ExtractionResult, convert_value_to_key_range, extract_key};
++use crate::dom::indexeddb::key::{convert_value_to_key_range, extract_index_keys};
+ 
+ #[dom_struct]
+ pub(crate) struct IDBIndex {
+@@ -95,11 +93,7 @@ impl IDBIndex {
+         cx: &mut JSContext,
+         value: HandleValue,
+     ) -> Fallible<IndexedDBIndexKeys> {
+-        let keys = match extract_key(cx, value, &self.key_path, Some(self.multi_entry))? {
+-            ExtractionResult::Key(IndexedDBKeyType::Array(keys)) if self.multi_entry => keys,
+-            ExtractionResult::Key(key) => vec![key],
+-            ExtractionResult::Failure | ExtractionResult::Invalid => Vec::new(),
+-        };
++        let keys = extract_index_keys(cx, value, &self.key_path, self.multi_entry)?;
+         Ok(IndexedDBIndexKeys {
+             name: self.name.borrow().to_string(),
+             keys,
+diff --git a/components/script/dom/indexeddb/idbobjectstore.rs b/components/script/dom/indexeddb/idbobjectstore.rs
+index 0b94db1f75a4376472cfcfd5ef06e360733c4897..fc9a728fba22437562a045aff79197955e86761c 100644
+--- a/components/script/dom/indexeddb/idbobjectstore.rs
++++ b/components/script/dom/indexeddb/idbobjectstore.rs
+@@ -9,18 +9,19 @@ use js::context::JSContext;
+ use js::conversions::ToJSValConvertible;
+ use js::gc::MutableHandleValue;
+ use js::jsapi::Heap;
+-use js::jsval::{JSVal, NullValue};
++use js::jsval::{JSVal, NullValue, UndefinedValue};
+ use js::rust::HandleValue;
++use profile_traits::generic_callback::GenericCallback;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::IDBIndexParameters;
+ use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::error::ErrorResult;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_base::generic_channel::{GenericSend, GenericSender};
++use servo_base::generic_channel::{GenericSend, GenericSender, SendError};
+ use storage_traits::indexeddb::{
+     self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
+-    IndexedDBIndexKeys, IndexedDBKeyType, IndexedDBThreadMsg,
++    BackendError, IndexRecordBatch, IndexedDBIndexKeys, IndexedDBKeyType, IndexedDBThreadMsg,
+ };
+ 
+ use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
+@@ -44,12 +45,14 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
+ use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
+ use crate::dom::indexeddb::idbindex::IDBIndex;
++use crate::dom::indexeddb::idbrecord::read_record_value;
+ use crate::dom::indexeddb::idbrequest::{IDBRequest, ReadQuery};
+ use crate::dom::indexeddb::idbtransaction::IDBTransaction;
+ use crate::dom::indexeddb::key::{
+     ExtractionResult, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
+-    extract_key, inject_key_into_value, is_valid_key_path,
++    extract_index_keys, extract_key, inject_key_into_value, is_valid_key_path,
+ };
++use crate::realms::enter_auto_realm;
+ 
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+ pub enum KeyPath {
+@@ -372,6 +375,43 @@ impl IDBObjectStore {
+         Ok(())
+     }
+ 
++    /// Run key extraction in the owning realm without blocking a storage
++    /// worker on script. Snapshot the definition at createIndex(), since the
++    /// handle may already have been renamed or deleted by the next task.
++    fn index_population_callback(
++        &self,
++        key_path: indexeddb::KeyPath,
++        multi_entry: bool,
++    ) -> Fallible<GenericCallback<IndexRecordBatch>> {
++        let store = Trusted::new(self);
++        let task_source = self
++            .global()
++            .task_manager()
++            .database_access_task_source()
++            .to_sendable();
++        GenericCallback::new(move |message: Result<IndexRecordBatch, SendError>| {
++            let Ok(batch) = message else {
++                return;
++            };
++            let store = store.clone();
++            let key_path = key_path.clone();
++            task_source.queue(task!(populate_index: move |cx| {
++                let store = store.root();
++                let global = store.global();
++                let mut realm = enter_auto_realm(cx, &*store);
++                let cx: &mut JSContext = &mut realm;
++                let key_path = KeyPath::from(key_path);
++                let keys = batch.values.into_iter().map(|bytes| {
++                    rooted!(&in(cx) let mut value = UndefinedValue());
++                    read_record_value(cx, &global, &bytes, value.handle_mut())?;
++                    extract_index_keys(cx, value.handle(), &key_path, multi_entry)
++                }).collect::<Fallible<Vec<_>>>();
++                let _ = batch.reply.send(keys.map_err(|_| BackendError::Abort));
++            }));
++        })
++        .map_err(|_| Error::Operation(None))
++    }
++
+     pub(crate) fn extract_index_keys(
+         &self,
+         cx: &mut JSContext,
+@@ -950,6 +990,8 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
+         // Set index’s name to name and key path to keyPath. If unique is set, set index’s unique flag.
+         // If multiEntry is set, set index’s multiEntry flag.
+         let operation = AsyncSchemaOperation::CreateIndex {
++            populate: self
++                .index_population_callback(key_path.clone().into(), options.multiEntry)?,
+             callback: self.transaction.create_abort_callback(),
+             index_name: name.to_string(),
+             key_path: key_path.clone().into(),
+diff --git a/components/script/dom/indexeddb/idbrequest.rs b/components/script/dom/indexeddb/idbrequest.rs
+index c66c52803187c7b195b11dcc6fda22b36122dd45..0c65bc0dcab602b87fc172dd768f9a216549bf86 100644
+--- a/components/script/dom/indexeddb/idbrequest.rs
++++ b/components/script/dom/indexeddb/idbrequest.rs
+@@ -280,14 +280,17 @@ impl RequestListener {
+             transaction.request_finished();
+ 
+             Self::send_request_handled(cx, &transaction, self.request_id);
+-        } else {
+-            // FIXME:(arihant2math) dispatch correct error
++        } else if let Err(error) = result {
+             // Substep 2
+             Self::handle_async_request_error(
+                 &global,
+                 cx,
+                 request,
+-                Error::Data(None),
++                match error {
++                    BackendError::Abort => Error::Abort(None),
++                    BackendError::Constraint => Error::Constraint(None),
++                    _ => Error::Data(None),
++                },
+                 self.request_id,
+             );
+         }
+diff --git a/components/script/dom/indexeddb/idbtransaction.rs b/components/script/dom/indexeddb/idbtransaction.rs
+index cbcfb182086f2f1175e6172b77483820907c988e..d3e1e23631474690b56324b0730d2a10dae41fdf 100644
+--- a/components/script/dom/indexeddb/idbtransaction.rs
++++ b/components/script/dom/indexeddb/idbtransaction.rs
+@@ -735,7 +735,7 @@ impl IDBTransaction {
+         let task_source = self
+             .global()
+             .task_manager()
+-            .storage_task_source()
++            .database_access_task_source()
+             .to_sendable();
+         GenericCallback::new(move |error: Result<BackendError, SendError>| {
+             let Ok(error) = error else {
+diff --git a/components/script/dom/indexeddb/key.rs b/components/script/dom/indexeddb/key.rs
+index 57742a9a37e525181187aad1fda1ca524c3c6a85..4612e3141f504c3a936d51e89572bae58e8d6796 100644
+--- a/components/script/dom/indexeddb/key.rs
++++ b/components/script/dom/indexeddb/key.rs
+@@ -478,6 +478,8 @@ pub(crate) fn convert_get_all_options(
+ 
+ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
+     match error {
++        BackendError::Abort => Error::Abort(None),
++        BackendError::Constraint => Error::Constraint(None),
+         BackendError::QuotaExceeded => Error::QuotaExceeded {
+             quota: None,
+             requested: None,
+@@ -930,6 +932,21 @@ pub(crate) fn inject_key_into_value(
+     Ok(true)
+ }
+ 
++/// <https://w3c.github.io/IndexedDB/#object-store-storage-operation>
++/// Apply the same key extraction to existing records and new writes.
++pub(super) fn extract_index_keys(
++    cx: &mut JSContext,
++    value: HandleValue,
++    key_path: &KeyPath,
++    multi_entry: bool,
++) -> Result<Vec<IndexedDBKeyType>, Error> {
++    Ok(match extract_key(cx, value, key_path, Some(multi_entry))? {
++        ExtractionResult::Key(IndexedDBKeyType::Array(keys)) if multi_entry => keys,
++        ExtractionResult::Key(key) => vec![key],
++        ExtractionResult::Failure | ExtractionResult::Invalid => Vec::new(),
++    })
++}
++
+ /// <https://www.w3.org/TR/IndexedDB-3/#extract-a-key-from-a-value-using-a-key-path>
+ pub(crate) fn extract_key(
+     cx: &mut JSContext,
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index 28d9159d7f8454664896395f2d8d8a89fa36b338..1749b53603a99f70e6b7926ad4a132e954925176 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -34,6 +34,8 @@ pub enum BackendError {
+     QuotaExceeded,
+     /// The transaction was aborted
+     Abort,
++    /// Existing records violate a new unique index.
++    Constraint,
+ 
+     DbErr(DbError),
+ }
+@@ -51,6 +53,7 @@ impl Display for BackendError {
+             BackendError::StoreNotFound => write!(f, "StoreNotFound"),
+             BackendError::QuotaExceeded => write!(f, "QuotaExceeded"),
+             BackendError::Abort => write!(f, "Abort"),
++            BackendError::Constraint => write!(f, "Constraint"),
+             BackendError::DbErr(err) => write!(f, "{err}"),
+         }
+     }
+@@ -382,11 +385,20 @@ impl AsyncReadWriteOperation {
+     }
+ }
+ 
++/// Storage retains the primary keys and receives one list of index keys per
++/// record. The script thread owns structured clone deserialization.
++#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct IndexRecordBatch {
++    pub values: Vec<Vec<u8>>,
++    pub reply: GenericCallback<BackendResult<Vec<Vec<IndexedDBKeyType>>>>,
++}
++
+ #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub enum AsyncSchemaOperation {
+     /// Creates a new index for the database
+     CreateIndex {
+         callback: GenericCallback<BackendError>,
++        populate: GenericCallback<IndexRecordBatch>,
+         index_name: String,
+         key_path: KeyPath,
+         unique: bool,
+@@ -423,9 +435,9 @@ pub enum AsyncSchemaOperation {
+ impl AsyncSchemaOperation {
+     pub fn notify_error(&self, error: BackendError) {
+         match self {
+-            AsyncSchemaOperation::CreateIndex { .. } |
+-            AsyncSchemaOperation::RenameIndex { .. } |
+-            AsyncSchemaOperation::DeleteIndex { .. } => {},
++            AsyncSchemaOperation::RenameIndex { .. } | AsyncSchemaOperation::DeleteIndex { .. } => {
++            },
++            AsyncSchemaOperation::CreateIndex { callback, .. } |
+             AsyncSchemaOperation::CreateObjectStore { callback, .. } |
+             AsyncSchemaOperation::RenameObjectStore { callback, .. } |
+             AsyncSchemaOperation::DeleteObjectStore { callback, .. } => {
+@@ -688,6 +700,7 @@ pub enum IndexedDBThreadMsg {
+         transaction_serial_number: u64,
+     },
+     EngineTxnBatchComplete {
++        result: BackendResult<()>,
+         origin: ImmutableOrigin,
+         db_name: String,
+         txn: u64,
+diff --git a/components/storage/indexeddb/engines/mod.rs b/components/storage/indexeddb/engines/mod.rs
+index 62f958bb64d364defb3983cce3ff5a992dd92092..caebde018834009d0ea71c3e3628f5f7e159dc05 100644
+--- a/components/storage/indexeddb/engines/mod.rs
++++ b/components/storage/indexeddb/engines/mod.rs
+@@ -7,7 +7,7 @@ use std::collections::VecDeque;
+ use malloc_size_of::MallocSizeOf;
+ use malloc_size_of_derive::MallocSizeOf;
+ use storage_traits::indexeddb::{
+-    AsyncOperation, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
++    AsyncOperation, BackendResult, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
+ };
+ 
+ pub use self::sqlite::SqliteEngine;
+@@ -48,7 +48,7 @@ pub trait KvsEngine: MallocSizeOf {
+     fn process_transaction(
+         &self,
+         transaction: KvsTransaction,
+-        on_complete: Box<dyn FnOnce() + Send + 'static>,
++        on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     );
+ 
+     fn key_generator_current_number(&self, store_name: &str) -> Option<i64>;
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index 037149fd0dcb735f2d9aed1073ae73ef175607f6..cb5c5bf9bc499cbfdba9d7d5f4b8bcb11e016b3a 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -12,8 +12,9 @@ use sea_query_rusqlite::RusqliteBinder;
+ use servo_base::threadpool::ThreadPool;
+ use storage_traits::indexeddb::{
+     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
+-    BackendError, CreateObjectResult, IndexedDBGetAllOptions, IndexedDBIndex, IndexedDBIndexKeys,
+-    IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
++    BackendError, BackendResult, CreateObjectResult, IndexedDBGetAllOptions, IndexedDBIndex,
++    IndexedDBIndexKeys, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode,
++    KeyPath, PutItemResult,
+ };
+ 
+ use crate::indexeddb::IndexedDBDescription;
+@@ -24,6 +25,7 @@ mod create;
+ mod database_model;
+ mod encoding;
+ mod index_data;
++mod index_population;
+ mod object_data_model;
+ mod object_store_index_model;
+ mod object_store_model;
+@@ -566,7 +568,7 @@ impl KvsEngine for SqliteEngine {
+     fn process_transaction(
+         &self,
+         transaction: KvsTransaction,
+-        on_complete: Box<dyn FnOnce() + Send + 'static>,
++        on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     ) {
+         let spawning_pool = if transaction.mode == IndexedDBTxnMode::Readonly {
+             self.read_pool.clone()
+@@ -574,6 +576,7 @@ impl KvsEngine for SqliteEngine {
+             self.write_pool.clone()
+         };
+         let path = self.db_path.clone();
++        let pool = spawning_pool.clone();
+         spawning_pool.spawn(move || {
+             let connection = match Connection::open(path) {
+                 Ok(connection) => connection,
+@@ -583,7 +586,7 @@ impl KvsEngine for SqliteEngine {
+                             .operation
+                             .notify_error(BackendError::DbErr(format!("{error:?}")));
+                     }
+-                    on_complete();
++                    on_complete(Ok(()));
+                     return;
+                 },
+             };
+@@ -763,21 +766,40 @@ impl KvsEngine for SqliteEngine {
+                     },
+                     AsyncOperation::Schema(AsyncSchemaOperation::CreateIndex {
+                         callback,
++                        populate,
+                         index_name,
+                         key_path,
+                         unique,
+                         multi_entry
+                     }) => {
+-                        if let Err(error) = Self::create_index(
++                        // The manager ends this batch at the first CreateIndex.
++                        let error = match Self::create_index(
+                             &connection,
+                             &request.store_name,
+-                            index_name,
++                            index_name.clone(),
+                             key_path,
+                             unique,
+                             multi_entry
+                         ) {
+-                            let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
+-                        }
++                            Ok(CreateObjectResult::Created) => {
++                                index_population::IndexPopulation {
++                                    connection,
++                                    pool,
++                                    store_id: object_store.id,
++                                    index_name,
++                                    populate,
++                                    callback,
++                                    on_complete,
++                                }.start();
++                                return;
++                            },
++                            Ok(CreateObjectResult::AlreadyExists) => BackendError::Constraint,
++                            Err(error) => crate::indexeddb::backend_error_from_sqlite_error(error),
++                        };
++                        let _ = callback.send(error.clone());
++                        drop(connection);
++                        on_complete(Err(error));
++                        return;
+                     },
+                     AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore { .. }) => {
+                         unreachable!("Should be handled above");
+@@ -812,7 +834,7 @@ impl KvsEngine for SqliteEngine {
+             // A pending delete can remove the database as soon as the manager
+             // receives the completion notification.
+             drop(connection);
+-            on_complete();
++            on_complete(Ok(()));
+         });
+     }
+ 
+@@ -1316,6 +1338,92 @@ mod tests {
+         assert!(matches!(put(4, "two", 4), PutItemResult::Key(_)));
+     }
+ 
++    #[test]
++    fn test_populate_index_from_multiple_batches() {
++        use storage_traits::indexeddb::{AsyncSchemaOperation, BackendError, IndexRecordBatch};
++
++        let (_directory, path, created, _proxy_map, _handle) = create_db("populate".into());
++        let db = SqliteEngine::new(
++            path,
++            created,
++            &IndexedDBDescription {
++                name: "populate".into(),
++                origin: test_origin(),
++            },
++            get_pool(),
++        )
++        .unwrap();
++        db.create_store("store", None, false).unwrap();
++        let store = SqliteEngine::object_store_by_name(&db.connection, "store").unwrap();
++        let transaction = db.connection.unchecked_transaction().unwrap();
++        for key in 0u8..=128 {
++            let encoded = super::encoding::serialize(&IndexedDBKeyType::Number(f64::from(key)));
++            transaction
++                .execute(
++                    "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)",
++                    rusqlite::params![store.id, encoded, vec![key]],
++                )
++                .unwrap();
++        }
++        transaction.commit().unwrap();
++
++        let populate = |name: &str, map_key: Option<fn(u8) -> u8>| {
++            let callback = GenericCallback::new(move |batch: Result<IndexRecordBatch, _>| {
++                let batch = batch.unwrap();
++                if let Some(map_key) = map_key {
++                    let keys = batch
++                        .values
++                        .into_iter()
++                        .map(|value| vec![IndexedDBKeyType::Number(f64::from(map_key(value[0])))])
++                        .collect();
++                    batch.reply.send(Ok(keys)).unwrap();
++                }
++            })
++            .unwrap();
++            let operation = AsyncSchemaOperation::CreateIndex {
++                callback: GenericCallback::new(|_| {}).unwrap(),
++                populate: callback,
++                index_name: name.into(),
++                key_path: KeyPath::String("key".into()),
++                unique: true,
++                multi_entry: false,
++            };
++            let (sender, receiver) = std::sync::mpsc::channel();
++            db.process_transaction(
++                KvsTransaction {
++                    mode: IndexedDBTxnMode::Versionchange,
++                    requests: VecDeque::from([KvsOperation {
++                        store_name: "store".into(),
++                        operation: AsyncOperation::Schema(operation),
++                    }]),
++                },
++                Box::new(move |result| {
++                    let _ = sender.send(result);
++                }),
++            );
++            receiver
++                .recv_timeout(std::time::Duration::from_secs(10))
++                .unwrap()
++        };
++
++        // Dropping the reply or violating uniqueness in the second batch must
++        // leave neither the index definition nor any first-batch entries.
++        assert_eq!(populate("dropped", None), Err(BackendError::Abort));
++        assert_eq!(
++            populate("duplicate", Some(|key| key % 128)),
++            Err(BackendError::Constraint)
++        );
++        assert_eq!(populate("all", Some(|key| key)), Ok(()));
++        assert_eq!(db.indexes("store").unwrap().len(), 1);
++        let count: i64 = db
++            .connection
++            .query_row("SELECT COUNT(*) FROM unique_index_data", [], |row| {
++                row.get(0)
++            })
++            .unwrap();
++        assert_eq!(count, 129);
++    }
++
+     #[test]
+     fn test_async_operations() {
+         fn get_channel<T>() -> (GenericSender<T>, GenericReceiver<T>)
+@@ -1475,11 +1583,11 @@ mod tests {
+                     },
+                 ]),
+             },
+-            Box::new(move || {
+-                let _ = done_tx.send(());
++            Box::new(move |result| {
++                let _ = done_tx.send(result);
+             }),
+         );
+-        let _ = done_rx.recv().unwrap();
++        done_rx.recv().unwrap().unwrap();
+         put.1.recv().unwrap().unwrap();
+         put2.1.recv().unwrap().unwrap();
+         put3.1.recv().unwrap().unwrap();
+diff --git a/components/storage/indexeddb/engines/sqlite/index_population.rs b/components/storage/indexeddb/engines/sqlite/index_population.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..75ac08bf976fb647275ece7e460bcf6751658b4b
+--- /dev/null
++++ b/components/storage/indexeddb/engines/sqlite/index_population.rs
+@@ -0,0 +1,162 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::Arc;
++
++use log::warn;
++use profile_traits::generic_callback::GenericCallback;
++use rusqlite::{Connection, Error, params};
++use servo_base::generic_channel::SendError;
++use servo_base::threadpool::ThreadPool;
++use storage_traits::indexeddb::{BackendError, BackendResult, IndexRecordBatch, IndexedDBKeyType};
++
++use super::index_data::IndexData;
++use crate::indexeddb::backend_error_from_sqlite_error;
++
++/// <https://w3c.github.io/IndexedDB/#index-construct>
++/// An upgrade transaction is exclusive. Keep its batch pending while script
++/// extracts keys, without holding a SQLite lock or occupying a worker thread.
++pub(super) struct IndexPopulation {
++    pub(super) connection: Connection,
++    pub(super) pool: Arc<ThreadPool>,
++    pub(super) store_id: i32,
++    pub(super) index_name: String,
++    pub(super) populate: GenericCallback<IndexRecordBatch>,
++    pub(super) callback: GenericCallback<BackendError>,
++    pub(super) on_complete: Box<dyn FnOnce(BackendResult<()>) + Send>,
++}
++
++type IndexKeys = Vec<Vec<IndexedDBKeyType>>;
++
++struct Records {
++    primary_keys: Vec<Vec<u8>>,
++    values: Vec<Vec<u8>>,
++}
++
++impl IndexPopulation {
++    pub(super) fn start(self) {
++        // Encoded keys all start with a nonempty type tag.
++        self.next_batch(&[]);
++    }
++
++    fn read_batch(&self, after: &[u8]) -> Result<Records, Error> {
++        // Bound the amount of data in flight while still accepting a single
++        // value larger than the target batch size. Seek by the primary key.
++        const MAX_RECORDS: usize = 128;
++        const TARGET_BYTES: usize = 1024 * 1024;
++        let mut select = self.connection.prepare_cached(
++            "SELECT key, data FROM object_data
++             WHERE object_store_id = ? AND key > ? ORDER BY key LIMIT ?",
++        )?;
++        let mut rows = select.query(params![self.store_id, after, MAX_RECORDS])?;
++        let mut records = Records {
++            primary_keys: Vec::new(),
++            values: Vec::new(),
++        };
++        let mut bytes = 0;
++        while let Some(row) = rows.next()? {
++            let key = row.get_ref(0)?.as_blob()?;
++            let value = row.get_ref(1)?.as_blob()?;
++            bytes += key.len() + value.len();
++            if bytes > TARGET_BYTES && !records.values.is_empty() {
++                break;
++            }
++            records.primary_keys.push(key.to_vec());
++            records.values.push(value.to_vec());
++        }
++        Ok(records)
++    }
++
++    fn next_batch(self, after: &[u8]) {
++        let Records {
++            primary_keys,
++            values,
++        } = match self.read_batch(after) {
++            Ok(records) => records,
++            Err(error) => return self.finish(Err(backend_error_from_sqlite_error(error))),
++        };
++        if values.is_empty() {
++            self.finish(Ok(()));
++            return;
++        }
++
++        let populate = self.populate.clone();
++        let mut pending = PendingBatch(Some((self, primary_keys)));
++        let reply = GenericCallback::new(
++            move |message: Result<BackendResult<IndexKeys>, SendError>| {
++                pending.resume(message.unwrap_or(Err(BackendError::Abort)));
++            },
++        );
++        // Dropped callbacks resume the batch with an abort on disconnection.
++        if let Ok(reply) = reply {
++            let _ = populate.send(IndexRecordBatch { values, reply });
++        }
++    }
++
++    fn insert_batch(&mut self, primary_keys: &[Vec<u8>], keys: IndexKeys) -> BackendResult<()> {
++        if keys.len() != primary_keys.len() {
++            return Err(BackendError::Abort);
++        }
++        let transaction = self
++            .connection
++            .transaction()
++            .map_err(backend_error_from_sqlite_error)?;
++        let index = IndexData::open(&transaction, self.store_id, &self.index_name)
++            .map_err(backend_error_from_sqlite_error)?;
++        for (primary_key, keys) in primary_keys.iter().zip(keys) {
++            if !index
++                .insert_keys(primary_key, &keys)
++                .map_err(backend_error_from_sqlite_error)?
++            {
++                return Err(BackendError::Constraint);
++            }
++        }
++        transaction
++            .commit()
++            .map_err(backend_error_from_sqlite_error)
++    }
++
++    fn finish(self, result: BackendResult<()>) {
++        if let Err(error) = &result {
++            // Also removes entries added by earlier batches.
++            if let Err(error) = self.connection.execute(
++                "DELETE FROM object_store_index WHERE object_store_id = ? AND name = ?",
++                params![self.store_id, self.index_name],
++            ) {
++                warn!("Failed to remove incomplete index: {error:?}");
++            }
++            let _ = self.callback.send(error.clone());
++        }
++        drop(self.connection);
++        (self.on_complete)(result);
++    }
++}
++
++/// Script may exit or discard a queued task without sending a reply. In that
++/// case, release the transaction just as for an explicit abort. Never run
++/// SQLite operations on the IPC router or script thread.
++struct PendingBatch(Option<(IndexPopulation, Vec<Vec<u8>>)>);
++
++impl PendingBatch {
++    fn resume(&mut self, result: BackendResult<IndexKeys>) {
++        let Some((mut population, primary_keys)) = self.0.take() else {
++            return;
++        };
++        let pool = population.pool.clone();
++        pool.spawn(move || {
++            let result = result.and_then(|keys| population.insert_batch(&primary_keys, keys));
++            match (result, primary_keys.last()) {
++                (Ok(()), Some(last)) => population.next_batch(last),
++                (Err(error), _) => population.finish(Err(error)),
++                (Ok(()), None) => population.finish(Err(BackendError::Abort)),
++            }
++        });
++    }
++}
++
++impl Drop for PendingBatch {
++    fn drop(&mut self) {
++        self.resume(Err(BackendError::Abort));
++    }
++}
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index f9d7ca46652bfd22e26e21d77ca1eda2a60b8cd1..728eae69e145953eed8fc2d047ba15df694abb0e 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -25,9 +25,9 @@ use servo_base::threadpool::ThreadPool;
+ use servo_url::origin::ImmutableOrigin;
+ use storage_traits::client_storage::StorageProxyMap;
+ use storage_traits::indexeddb::{
+-    AsyncOperation, BackendError, BackendResult, ConnectionMsg, CreateObjectResult, DatabaseInfo,
+-    DbResult, IndexedDBIndex, IndexedDBObjectStore, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath,
+-    SyncOperation, TxnCompleteMsg,
++    AsyncOperation, AsyncSchemaOperation, BackendError, BackendResult, ConnectionMsg,
++    CreateObjectResult, DatabaseInfo, DbResult, IndexedDBIndex, IndexedDBObjectStore,
++    IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation, TxnCompleteMsg,
+ };
+ use uuid::Uuid;
+ 
+@@ -380,7 +380,23 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         let (mode, requests) = match self.transactions.get_mut(&txn) {
+             Some(transaction) => {
+                 let mode = transaction.mode.clone();
+-                let requests = std::mem::take(&mut transaction.requests);
++                // Creating an index may need several asynchronous passes through
++                // script. Later operations must not observe a partial index.
++                let requests = if mode == IndexedDBTxnMode::Versionchange &&
++                    let Some(position) = transaction.requests.iter().position(|request| {
++                        matches!(
++                            request.operation,
++                            AsyncOperation::Schema(AsyncSchemaOperation::CreateIndex { .. })
++                        )
++                    }) &&
++                    position + 1 < transaction.requests.len()
++                {
++                    let batch = transaction.requests.drain(..=position).collect();
++                    self.enqueue_txn(txn, &mode);
++                    batch
++                } else {
++                    std::mem::take(&mut transaction.requests)
++                };
+                 (mode, requests)
+             },
+             None => {
+@@ -404,11 +420,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         let manager_sender = self.manager_sender.clone();
+         self.engine.process_transaction(
+             KvsTransaction { mode, requests },
+-            Box::new(move || {
++            Box::new(move |result| {
+                 // Notify the manager thread when the engine finishes so it can:
+                 // - clear running_readonly / running_readwrite
+                 // - re-run scheduling (maybe start next queued txn or next batch)
+                 if let Err(err) = manager_sender.send(IndexedDBThreadMsg::EngineTxnBatchComplete {
++                    result: result.clone(),
+                     origin,
+                     db_name,
+                     txn,
+@@ -424,7 +441,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+                 // We have a sender if the transaction is started manually, and they
+                 // probably want to know when it is finished.
+                 if let Some(sender) = sender {
+-                    let _ = sender.send(Ok(()));
++                    let _ = sender.send(result);
+                 }
+             }),
+         );
+@@ -1133,6 +1150,7 @@ impl IndexedDBManager {
+                     }
+                 },
+                 IndexedDBThreadMsg::EngineTxnBatchComplete {
++                    result,
+                     origin,
+                     db_name,
+                     txn,
+@@ -1156,9 +1174,22 @@ impl IndexedDBManager {
+                                 },
+                             }
+ 
++                            // A failed index population aborts the upgrade. The
++                            // schema callback already reports the original error.
++                            if result.is_err() &&
++                                let Some(transaction) = db.transactions.get_mut(&txn)
++                            {
++                                for request in transaction.requests.drain(..) {
++                                    request.operation.notify_error(BackendError::Abort);
++                                }
++                            }
+                             if db.abort(&origin, &db_name, txn) {
+                                 return false;
+                             }
++                            if result.is_err() {
++                                db.abort_transaction(txn);
++                                return false;
++                            }
+ 
+                             // If more requests were queued while this batch was running,
+                             // schedule again now.

@@ -1,0 +1,625 @@
+Subject: [PATCH] servo: Use SVG geometry for basic shapes and path queries
+
+Adapted from Jonathan Kingston’s Copse Servo geometry changes fdbfe675891dd18b09f31129af042141d6bd605a and 521444718094147eb8fa2c68e940f798137c766f (MPL-2.0).
+
+diff --git a/Cargo.lock b/Cargo.lock
+index bd66d00b00a5aef0eb6c7701c5c3288888f46ba0..1118134173773e64c7ddbf6a5b38444004631113 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9447,6 +9447,7 @@ dependencies = [
+  "itertools 0.15.0",
+  "jiff 1.0.3",
+  "keyboard-types",
++ "kurbo",
+  "libc",
+  "log",
+  "malloc_size_of_derive",
+diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
+index 94395f07e12645b87dd05de7fe99af1a8d3c59ac..a47eecdd50e94fbdb9f31be0916c8e5103165d66 100644
+--- a/components/script/Cargo.toml
++++ b/components/script/Cargo.toml
+@@ -95,6 +95,7 @@ jiff = { workspace = true }
+ js = { workspace = true }
+ jstraceable_derive = { workspace = true }
+ keyboard-types = { workspace = true }
++kurbo = { workspace = true }
+ layout_api = { workspace = true }
+ libc = { workspace = true }
+ log = { workspace = true }
+diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9476ead5a2ff2e73fe52e71049336e0cfe2c2a8
+--- /dev/null
++++ b/components/script/dom/svg/geometry.rs
+@@ -0,0 +1,380 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// Geometry conversion adapted from Jonathan Kingston's Copse Servo patches
++// fdbfe675891dd18b09f31129af042141d6bd605a and 521444718094147eb8fa2c68e940f798137c766f.
++
++use std::cell::LazyCell;
++use std::f64::consts::{FRAC_PI_2, PI, TAU};
++
++use cssparser::{Parser, Token};
++use html5ever::{LocalName, local_name};
++use js::context::JSContext;
++use kurbo::{
++    Arc, ArcAppendIter, BezPath, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point, Shape,
++    SvgArc, Vec2,
++};
++use style::values::computed::{DProperty, Length, LengthPercentage};
++use style::values::generics::NonNegative;
++use style::values::generics::basic_shape::{ArcSize, ArcSweep, CommandEndPoint, ControlPoint};
++use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize};
++use style::values::specified::NoCalcLength;
++use style::values::specified::svg_path::{PathCommand, SVGPathData, SVGPathPosition};
++use style_traits::ParsingMode;
++
++use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::element::Element;
++use crate::dom::node::Node;
++use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svggeometryelement::SVGGeometryElement;
++
++#[derive(Clone, Copy)]
++enum Axis {
++    Horizontal,
++    Vertical,
++    Diagonal,
++}
++
++impl Axis {
++    fn basis(self, (width, height): (f32, f32)) -> f32 {
++        match self {
++            Self::Horizontal => width,
++            Self::Vertical => height,
++            Self::Diagonal => width.hypot(height) / std::f32::consts::SQRT_2,
++        }
++    }
++}
++
++impl SVGGeometryElement {
++    fn viewport_size(&self, cx: &mut JSContext) -> (f32, f32) {
++        let Some(owner) = self.upcast::<SVGElement>().GetOwnerSVGElement(cx.no_gc()) else {
++            return (0., 0.);
++        };
++        if let Some(size) = owner.view_box_size() {
++            return size;
++        }
++        if let Some(rect) = owner.upcast::<Node>().content_box(cx) {
++            return (rect.size.width.to_f32_px(), rect.size.height.to_f32_px());
++        }
++        let element = owner.upcast::<Element>();
++        let dimension = |name| attribute_length(element, &name, || 0.).unwrap_or(0.) as f32;
++        (
++            dimension(local_name!("width")),
++            dimension(local_name!("height")),
++        )
++    }
++
++    /// Return the distance travelled and corresponding point, stopping at
++    /// the end of the equivalent path or at the requested distance. Both
++    /// queries use local user units, independent of the pathLength attribute.
++    pub(super) fn measure_path(&self, cx: &mut JSContext, distance: f64) -> (f64, Option<Point>) {
++        let element = self.upcast::<Element>();
++        let name = element.local_name();
++        // The points of a polygon or polyline and a line's endpoints are
++        // attributes, so absolute values need no style or layout query.
++        if matches!(*name, local_name!("polygon") | local_name!("polyline")) {
++            let Some(points) = element.get_attribute_string_ref(&local_name!("points")) else {
++                return (0., None);
++            };
++            return measure(
++                polyline(&points.value(), *name == local_name!("polygon")),
++                distance,
++            );
++        }
++        let style = if *name != local_name!("line") && self.upcast::<Node>().is_connected() {
++            element.style(cx)
++        } else {
++            None
++        };
++        let svg = style.as_ref().map(|style| style.get_svg());
++        if *name == local_name!("path") {
++            let data = match svg.map(|svg| &svg.d) {
++                Some(DProperty::Path(data)) => data.normalize(true),
++                Some(DProperty::None) => return (0., None),
++                None => {
++                    let Some(d) = element.get_attribute_string_ref(&local_name!("d")) else {
++                        return (0., None);
++                    };
++                    SVGPathData::parse_bytes(d.value().as_bytes())
++                        .0
++                        .normalize(true)
++                },
++            };
++            return measure(path_elements(&data), distance);
++        }
++
++        let viewport = LazyCell::new(|| self.viewport_size(cx));
++        let coordinate = |name, value: Option<&LengthPercentage>, axis: Axis| {
++            if let Some(length) = value {
++                let basis = if length.has_percentage() {
++                    axis.basis(*viewport)
++                } else {
++                    0.
++                };
++                Some(f64::from(length.resolve(Length::new(basis)).px()))
++            } else if style.is_none() {
++                attribute_length(element, &name, || axis.basis(*viewport))
++            } else {
++                None
++            }
++        };
++        let x = |name, value| coordinate(name, value, Axis::Horizontal).unwrap_or(0.);
++        let y = |name, value| coordinate(name, value, Axis::Vertical).unwrap_or(0.);
++        if *name == local_name!("line") {
++            let start = Point::new(x(local_name!("x1"), None), y(local_name!("y1"), None));
++            let end = Point::new(x(local_name!("x2"), None), y(local_name!("y2"), None));
++            return measure(
++                [PathEl::MoveTo(start), PathEl::LineTo(end)].into_iter(),
++                distance,
++            );
++        }
++
++        let (rx, ry) = if *name == local_name!("circle") {
++            let r =
++                coordinate(local_name!("r"), svg.map(|svg| &svg.r.0), Axis::Diagonal).unwrap_or(0.);
++            (r, r)
++        } else {
++            // An automatic radius takes the other radius's used value.
++            let rx = coordinate(
++                local_name!("rx"),
++                svg.and_then(|svg| radius(&svg.rx)),
++                Axis::Horizontal,
++            );
++            let ry = coordinate(
++                local_name!("ry"),
++                svg.and_then(|svg| radius(&svg.ry)),
++                Axis::Vertical,
++            );
++            (rx.or(ry).unwrap_or(0.), ry.or(rx).unwrap_or(0.))
++        };
++        if *name == local_name!("rect") {
++            let position = style.as_ref().map(|style| style.get_position());
++            let width = x(local_name!("width"), position.and_then(|p| size(&p.width)));
++            let height = y(
++                local_name!("height"),
++                position.and_then(|p| size(&p.height)),
++            );
++            if width <= 0. || height <= 0. {
++                return (0., None);
++            }
++            let x = x(local_name!("x"), svg.map(|svg| &svg.x));
++            let y = y(local_name!("y"), svg.map(|svg| &svg.y));
++            let rect = kurbo::Rect::new(x, y, x + width, y + height);
++            if rx <= 0. || ry <= 0. {
++                return measure(rect.path_elements(0.), distance);
++            }
++            let path = rounded_rect(rect, rx.min(width / 2.), ry.min(height / 2.));
++            return measure(path.iter(), distance);
++        }
++
++        if rx <= 0. || ry <= 0. {
++            return (0., None);
++        }
++        let cx = x(local_name!("cx"), svg.map(|svg| &svg.cx));
++        let cy = y(local_name!("cy"), svg.map(|svg| &svg.cy));
++        // The equivalent path starts at the rightmost point even if ry > rx.
++        let ellipse = Arc::new((cx, cy), (rx, ry), 0., TAU, 0.);
++        measure(ellipse.path_elements(tolerance(rx.max(ry))), distance)
++    }
++}
++
++fn size(value: &GenericSize<NonNegative<LengthPercentage>>) -> Option<&LengthPercentage> {
++    match value {
++        GenericSize::LengthPercentage(length) => Some(&length.0),
++        _ => None,
++    }
++}
++
++fn radius(
++    value: &GenericLengthPercentageOrAuto<NonNegative<LengthPercentage>>,
++) -> Option<&LengthPercentage> {
++    match value {
++        GenericLengthPercentageOrAuto::LengthPercentage(length) => Some(&length.0),
++        GenericLengthPercentageOrAuto::Auto => None,
++    }
++}
++
++/// Resolve a line endpoint or an attribute on a shape without a computed style.
++fn attribute_length(
++    element: &Element,
++    name: &LocalName,
++    basis: impl FnOnce() -> f32,
++) -> Option<f64> {
++    let (value, percentage) = {
++        let value = element.get_attribute_string_ref(name)?;
++        let value = value.value();
++        let mut parser = Parser::new(&value);
++        let result = match parser.next().ok()? {
++            Token::Number { value, .. } => (*value, false),
++            Token::Percentage { unit_value, .. } => (*unit_value, true),
++            Token::Dimension { value, unit, .. } => {
++                let length = NoCalcLength::parse_dimension_with_flags(
++                    ParsingMode::empty(),
++                    false,
++                    *value,
++                    unit,
++                )
++                .ok()?;
++                (length.to_px_if_absolute()?, false)
++            },
++            _ => return None,
++        };
++        parser.expect_exhausted().ok()?;
++        result
++    };
++    // Drop the attribute borrow before a potential viewport query.
++    let length = if percentage { value * basis() } else { value };
++    length.is_finite().then_some(f64::from(length))
++}
++
++fn polyline(points: &str, closed: bool) -> impl Iterator<Item = PathEl> + '_ {
++    let mut parser = Parser::new(points);
++    let mut number = move || {
++        let value = parser.expect_number().ok()?;
++        let _ = parser.try_parse(|input| input.expect_comma());
++        Some(f64::from(value))
++    };
++    let mut first = true;
++    std::iter::from_fn(move || {
++        let point = Point::new(number()?, number()?);
++        if std::mem::take(&mut first) {
++            Some(PathEl::MoveTo(point))
++        } else {
++            Some(PathEl::LineTo(point))
++        }
++    })
++    .chain(closed.then_some(PathEl::ClosePath))
++}
++
++/// SVG permits elliptical corners, whereas kurbo's RoundedRect has one
++/// radius per corner. Trace the four arcs in SVG's clockwise order.
++fn rounded_rect(rect: kurbo::Rect, rx: f64, ry: f64) -> BezPath {
++    let mut path = BezPath::new();
++    path.move_to((rect.x0 + rx, rect.y0));
++    for (x, y, angle) in [
++        (rect.x1 - rx, rect.y0 + ry, -FRAC_PI_2),
++        (rect.x1 - rx, rect.y1 - ry, 0.),
++        (rect.x0 + rx, rect.y1 - ry, FRAC_PI_2),
++        (rect.x0 + rx, rect.y0 + ry, PI),
++    ] {
++        let corner = Arc::new((x, y), (rx, ry), angle, FRAC_PI_2, 0.);
++        path.line_to(corner.start());
++        path.extend(corner.append_iter(tolerance(rx.max(ry))));
++    }
++    path.close_path();
++    path
++}
++
++/// Stylo's normalize(true) expands relative, shorthand and quadratic
++/// commands into absolute M/L/C/A/Z. Stream the cubic approximations of
++/// elliptical arcs so they never accumulate in a second path buffer.
++fn path_elements(data: &SVGPathData) -> impl Iterator<Item = PathEl> + '_ {
++    use CommandEndPoint::ToPosition;
++    use ControlPoint::Absolute;
++
++    let point = |p: &SVGPathPosition| Point::new(f64::from(p.horizontal), f64::from(p.vertical));
++    let mut commands = data.commands().iter();
++    let mut current = Point::ZERO;
++    let mut start = Point::ZERO;
++    let mut pending_arc = None::<ArcAppendIter>;
++    std::iter::from_fn(move || {
++        if let Some(element) = pending_arc.as_mut().and_then(Iterator::next) {
++            return Some(element);
++        }
++        let element = match commands.next()? {
++            PathCommand::Move {
++                point: ToPosition(end),
++            } => {
++                current = point(end);
++                start = current;
++                PathEl::MoveTo(current)
++            },
++            PathCommand::Line {
++                point: ToPosition(end),
++            } => {
++                current = point(end);
++                PathEl::LineTo(current)
++            },
++            PathCommand::CubicCurve {
++                point: ToPosition(end),
++                control1: Absolute(control1),
++                control2: Absolute(control2),
++            } => {
++                current = point(end);
++                PathEl::CurveTo(point(control1), point(control2), current)
++            },
++            PathCommand::Arc {
++                point: ToPosition(end),
++                radii,
++                arc_sweep,
++                arc_size,
++                rotate,
++            } => {
++                let from = current;
++                current = point(end);
++                let arc = SvgArc {
++                    from,
++                    to: current,
++                    radii: Vec2::new(
++                        f64::from(radii.rx),
++                        f64::from(radii.ry.clone().into_rust().unwrap_or(radii.rx)),
++                    ),
++                    x_rotation: f64::from(*rotate).to_radians(),
++                    large_arc: *arc_size == ArcSize::Large,
++                    sweep: *arc_sweep == ArcSweep::Cw,
++                };
++                if let Some(arc) = Arc::from_svg_arc(&arc) {
++                    let mut elements = arc.append_iter(tolerance(arc.radii.x.max(arc.radii.y)));
++                    if let Some(first) = elements.next() {
++                        pending_arc = Some(elements);
++                        return Some(first);
++                    }
++                }
++                PathEl::LineTo(current)
++            },
++            PathCommand::Close => {
++                current = start;
++                PathEl::ClosePath
++            },
++            _ => return None,
++        };
++        Some(element)
++    })
++}
++
++// Keep curve subdivision bounded at large coordinate scales. The source
++// coordinates and the public length API both have single precision.
++fn tolerance(scale: f64) -> f64 {
++    (scale * f64::from(f32::EPSILON)).max(1e-6)
++}
++
++fn measure(elements: impl Iterator<Item = PathEl>, distance: f64) -> (f64, Option<Point>) {
++    let mut elements = elements.take_while(PathEl::is_finite).peekable();
++    let Some(PathEl::MoveTo(start)) = elements.peek().copied() else {
++        return (0., None);
++    };
++    let mut point = start;
++    let mut total = 0.;
++    for segment in kurbo::segments(elements) {
++        let accuracy = match segment {
++            PathSeg::Cubic(c) => {
++                tolerance(c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3))
++            },
++            _ => 1e-6,
++        };
++        let length = segment.arclen(accuracy);
++        if distance <= total + length {
++            let t = if distance <= total {
++                0.
++            } else {
++                segment.inv_arclen(distance - total, accuracy)
++            };
++            return (distance, Some(segment.eval(t)));
++        }
++        total += length;
++        point = segment.end();
++    }
++    (total, Some(point))
++}
+diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
+index 04f68c968507d708ffd31e349322a4cf90a5952d..ae60d377ea18acb79c987246f57dff5f3065a022 100644
+--- a/components/script/dom/svg/mod.rs
++++ b/components/script/dom/svg/mod.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod geometry;
+ pub(crate) mod svgaelement;
+ pub(crate) mod svgcircleelement;
+ pub(crate) mod svgdefselement;
+diff --git a/components/script/dom/svg/svgelement.rs b/components/script/dom/svg/svgelement.rs
+index bb0b3ab6ba91bde569791f1475dcd1166be061d4..4e6543dd60071e9fd592ed77fbb511f5f3e64f3f 100644
+--- a/components/script/dom/svg/svgelement.rs
++++ b/components/script/dom/svg/svgelement.rs
+@@ -417,28 +417,18 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
+             );
+         }
+         // <path>: https://svgwg.org/svg2-draft/paths.html#PathElement
+-        if element.downcast::<SVGPathElement>().is_some() {
+-            // The d CSS property only accepts `none` or `path(<string>)`,
+-            // but the SVG presentation attribute uses raw path data (e.g. "M0,0 L1,1").
+-            // Wrap the raw path data in `path("...")` so the CSS parser can handle it.
+-            if let Some(value) = element.get_attr_val_for_layout(&ns!(), &local_name!("d")) {
+-                if value.eq_ignore_ascii_case("none") {
+-                    let mut parser = cssparser::Parser::new(value);
+-                    if let Ok(property) =
+-                        parser.parse_entirely(|i| longhands::d::parse_declared(&parser_context, i))
+-                    {
+-                        push(property);
+-                    }
+-                } else {
+-                    let wrapped = format!("path(\"{}\")", value);
+-                    let mut parser = cssparser::Parser::new(&wrapped);
+-                    if let Ok(property) = parser.parse_entirely(|parse_input| {
+-                        longhands::d::parse_declared(&parser_context, parse_input)
+-                    }) {
+-                        push(property);
+-                    }
+-                }
+-            }
++        if element.downcast::<SVGPathElement>().is_some() &&
++            let Some(value) = element.get_attr_val_for_layout(&ns!(), &local_name!("d"))
++        {
++            // Unlike CSS path(), SVG path data retains complete segments
++            // before the first error. Parse the raw bytes without quoting.
++            let (path, _) = specified::SVGPathData::parse_bytes(value.as_bytes());
++            let d = if path.commands().is_empty() {
++                specified::DProperty::None
++            } else {
++                specified::DProperty::Path(path)
++            };
++            push(PropertyDeclaration::D(d));
+         }
+     }
+ 
+diff --git a/components/script/dom/svg/svggeometryelement.rs b/components/script/dom/svg/svggeometryelement.rs
+index c3d5e604d33690cab73f079b6853d94231f2e578..e3e6878d754731ade106cbb0c71d599a9f0d4782 100644
+--- a/components/script/dom/svg/svggeometryelement.rs
++++ b/components/script/dom/svg/svggeometryelement.rs
+@@ -4,10 +4,17 @@
+ 
+ use dom_struct::dom_struct;
+ use html5ever::{LocalName, Prefix};
++use js::context::JSContext;
+ use stylo_dom::ElementState;
+ 
++use crate::dom::bindings::codegen::Bindings::SVGGeometryElementBinding::SVGGeometryElementMethods;
++use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
+ use crate::dom::document::Document;
++use crate::dom::dompoint::DOMPoint;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+ 
+@@ -44,6 +51,25 @@ impl SVGGeometryElement {
+     }
+ }
+ 
++impl SVGGeometryElementMethods<crate::DomTypeHolder> for SVGGeometryElement {
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__getTotalLength>
++    fn GetTotalLength(&self, cx: &mut JSContext) -> Finite<f32> {
++        let (length, _) = self.measure_path(cx, f64::INFINITY);
++        Finite::wrap(length.min(f64::from(f32::MAX)) as f32)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGeometryElement__getPointAtLength>
++    fn GetPointAtLength(
++        &self,
++        cx: &mut JSContext,
++        distance: Finite<f32>,
++    ) -> Fallible<DomRoot<DOMPoint>> {
++        let (_, point) = self.measure_path(cx, f64::from(*distance).max(0.));
++        let point = point.ok_or(Error::InvalidState(None))?;
++        Ok(DOMPoint::new(cx, &self.global(), point.x, point.y, 0., 1.))
++    }
++}
++
+ impl VirtualMethods for SVGGeometryElement {
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 6a98c85e429c3b7e32ad22541ae356608beb7c31..4a1d304ed279c3786b325ffc315c6c6acd56a216 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -45,7 +45,7 @@ pub(crate) struct SVGSVGElement {
+     svggraphicselement: SVGGraphicsElement,
+     #[no_trace]
+     uuid: Uuid,
+-    viewbox_ratio: Cell<Option<f32>>,
++    view_box_size: Cell<Option<(f32, f32)>>,
+     // The XML source of subtree rooted at this SVG element, serialized into
+     // a base64 encoded `data:` url. This is cached to avoid recomputation
+     // on each layout and must be invalidated when the subtree changes.
+@@ -62,7 +62,7 @@ impl SVGSVGElement {
+         SVGSVGElement {
+             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
+             uuid: Uuid::new_v4(),
+-            viewbox_ratio: Default::default(),
++            view_box_size: Default::default(),
+             cached_serialized_data_url: Default::default(),
+         }
+     }
+@@ -189,10 +189,12 @@ impl SVGSVGElement {
+         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+     }
+ 
+-    /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
+-    pub fn ratio_from_view_box(&self, view_box: Option<&DOMString>) -> Option<f32> {
+-        let view_box = view_box?;
++    pub(super) fn view_box_size(&self) -> Option<(f32, f32)> {
++        self.view_box_size.get()
++    }
+ 
++    /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
++    fn parse_view_box_size(&self, view_box: &DOMString) -> Option<(f32, f32)> {
+         let view_box_str = view_box.str();
+         let mut iter = view_box_str
+             .split(|c| char_is_whitespace(c) || c == ',')
+@@ -217,7 +219,7 @@ impl SVGSVGElement {
+         }
+ 
+         if iter.next().is_none() {
+-            Some(width as f32 / height as f32)
++            Some((width as f32, height as f32))
+         } else {
+             None
+         }
+@@ -230,7 +232,10 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
+         let element = self.upcast::<Element>();
+         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
+         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
+-        let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
++        let view_box_ratio = self
++            .unsafe_get()
++            .view_box_size()
++            .map(|(width, height)| width / height);
+         SVGElementData {
+             source: self
+                 .unsafe_get()
+@@ -260,6 +265,11 @@ impl VirtualMethods for SVGSVGElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+ 
++        if attr.local_name() == &local_name!("viewBox") &&
++            matches!(mutation, AttributeMutation::Removed)
++        {
++            self.view_box_size.set(None);
++        }
+         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+     }
+ 
+@@ -300,8 +310,7 @@ impl VirtualMethods for SVGSVGElement {
+             },
+ 
+             local_name!("viewBox") => {
+-                let viewbox_ratio = self.ratio_from_view_box(Some(&value));
+-                self.viewbox_ratio.set(viewbox_ratio);
++                self.view_box_size.set(self.parse_view_box_size(&value));
+                 self.super_type()
+                     .unwrap()
+                     .parse_plain_attribute(name, value)
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 328c77cc0fab593e31c393c9f82119289a6f9869..102230061c06f5358ba9caed4ce8a7a0eacc7832 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1281,6 +1281,7 @@ DOMInterfaces = {
+ 
+ 'SVGGeometryElement': {
+     'weakReferenceable': True,
++    'cx': ['GetPointAtLength', 'GetTotalLength'],
+ },
+ 
+ 'SVGGradientElement': {
+diff --git a/components/script_bindings/webidls/SVGGeometryElement.webidl b/components/script_bindings/webidls/SVGGeometryElement.webidl
+index 75b53f476a51191e8a2c5852541976064f77cb38..2acf0012ffd43a4a69395cc3c51dd981d8c75372 100644
+--- a/components/script_bindings/webidls/SVGGeometryElement.webidl
++++ b/components/script_bindings/webidls/SVGGeometryElement.webidl
+@@ -9,6 +9,6 @@ interface SVGGeometryElement : SVGGraphicsElement {
+ 
+   //boolean isPointInFill(optional DOMPointInit point = {});
+   //boolean isPointInStroke(optional DOMPointInit point = {});
+-  //float getTotalLength();
+-  //DOMPoint getPointAtLength(float distance);
++  float getTotalLength();
++  [Throws] DOMPoint getPointAtLength(float distance);
+ };

@@ -218,6 +218,34 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 157. **Text direction** shares a resolved direction between `:dir()` matching and layout, including auto direction, shadow hosts and assigned nodes.
 158. **Direction changes** skip neutral text appends and unaffected subtrees and check both parents on moves.
 159. **Document root** returns the SVG document element through the existing downcast, including null for HTML roots.
+160. **Index writes** extract keys from the structured clone, handle multi-entry keys and update a record's index entries together with the record.
+161. **Index reads** use index order for individual and bulk value and key lookups.
+162. **Index creation** snapshots the definition and extracts existing record keys in the owning realm. Keep the abort and completion checks from stage 166.
+163. **Cursor iteration** seeks from the previous position or a validated explicit key. Unique cursors skip the previous equal-key group.
+164. **Media candidates** track the selection position as source children change and deliver errors through the media task queue.
+165. **SVG geometry** adapts Jonathan Kingston’s Copse [shape](https://github.com/copse-dev/servo/commit/fdbfe675891dd18b09f31129af042141d6bd605a) and [path](https://github.com/copse-dev/servo/commit/521444718094147eb8fa2c68e940f798137c766f) work. Length and point queries share the same path traversal.
+166. **Upgrade completion** claims an aborted transaction once, even when the backend replies to both a commit and an abort.
+167. **Request events** keep the request as the target through the transaction and database. The existing node and shadow retargeting rules still apply to DOM trees.
+168. **Nested column tracks** split eligible descendants at the parent's column edges. Keep the recursion and fragment limits and the margin check in stage 180.
+169. **SVG styles** adapt Jonathan Kingston’s [Copse stylesheet work](https://github.com/copse-dev/servo/commit/323f4795f05cdedd001efa7b5f156fe90d04832a) to the shared HTML and SVG style machinery. Recheck policy enforcement, sheet order, mutation and removal together.
+170. **Responsive images** select a candidate in one pass. Preserve the first equally suitable candidate and handle an empty source set.
+171. **HTML documents** account for document elements and doctypes inserted by script during parsing. Foster parenting respects document child constraints.
+172. **Parser reparenting** stops if a reaction has moved a formatting element into the subtree being moved. Keep cycle and mutation cases in the checks.
+173. **Registry validation** rejects a foreign global custom element registry even on a document without its own registry.
+174. **Port targets** snapshot the destination before serialization can invoke script. Transfer still happens with a disconnected destination.
+175. **Router shutdown** detaches ports that other globals may retain before releasing their backing state.
+176. **XML aborts** wait for the current token to finish before ending a parser detached during a custom element reaction.
+177. **Paragraph insertion** keeps the caret in its editing host if there is no wrappable content. Reuse the existing line break fallback.
+178. **Exception messages** avoid invoking object conversion hooks while reporting a thrown value. Keep the original exception if formatting a primitive fails.
+179. **Native promises** use SpiderMonkey's executor-free creation path when Servo itself resolves or rejects the promise.
+180. **Trailing margins** keep nested boxes with end margins in block placement. A margin discarded at a soft break cannot create an extra column.
+181. **Aborted images** release pending listeners on cancellation, including a queued response or a multipart stream the decoder cannot process.
+182. **Empty frame responses** unblock the parent after HTTP 204 or 205 without generating a load event for the canceled navigation.
+183. **Frame timing** captures the requested URL for container-initiated navigations. Recheck canceled responses and changes to the document base URL.
+184. **Option growth** avoids rescanning a whole select for each new blank option. Keep the first enabled option's selection logic and the live collection and index checks.
+185. **Opaque ancestors** retain nonmatching origins when evaluating frame policies. Check enforced and report-only dispositions separately.
+186. **Violation samples** count UTF-16 code units and stop at a scalar boundary. Check BMP and supplementary characters at the truncation boundary.
+187. **WebDriver modifiers** distinguish explicit Shift from the Shift synthesized for text and release normalized modifier keys once.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -347,6 +375,44 @@ The first 31-page object store check had worker timeouts. Repeating both sides w
 
 The 23-page media check went from five to twelve passes with no losses. Sixteen reported crashes became seven passes, six incomplete harness results, two timeouts and one error. A separate diagnostic selected 235 media-related crashes from the earlier `flowedges` report. With the dummy player reporting unavailable playback, 43 passed, 94 completed with failing assertions, 53 timed out, 44 errored and one failed. None reported a crash. The diagnostic uses several intervening patches and does not measure the isolated effect of stage 156. The dummy backend still cannot decode media. A timeout while WebDriver waits for the page can appear as a crash.
 
+### Index, layout and SVG controls
+
+The [109-page index comparison](results/batches/idbindexwrite-idbcursorseek.json.gz) rose from 39 to 109 passes and gained 606 assertions. The separate [cursor control](results/batches/idbindexfill-idbcursorseek.json.gz) kept all 85 pages and 387 assertions passing. The seek runs against the current cursor position and key range. Keep direction, duplicates and intervening writes in the control.
+
+The first index creation pair lost 14 passing assertions and had a new crash. A failed upgrade could receive two completion notifications. With the completion and event changes, the [41-page repeat](results/batches/idbindexread-idbeventpath.json.gz) retained 29 full passes, gained 21 assertions and lost none. Shared worker metadata timed out intermittently on both sides during investigation. The [broader transaction check](results/batches/svggeometry-idbeventpath.json.gz) went from 59 to 68 passes on 86 pages, gained 52 assertions and removed two crash reports.
+
+The initial nested track check gained 27 pages and lost two. The extra columns came from trailing margins. After the correction, the [same 1,034 pages](results/batches/idbeventpath-trackmargin.json.gz) went from 309 to 336 passes without a lost page or assertion.
+
+The two extended SVG checks use separate page lists. [Geometry](results/batches/mediacandidate-svggeometry.json.gz) went from 34 to 52 passes on 187 pages and gained 162 assertions. [Stylesheets](results/batches/columntracks-svgstyle.json.gz) went from 82 to 98 passes on 130 pages and gained 53 assertions. Neither lost a passing page or assertion.
+
+### Document and worker lifetimes
+
+| Stages | Selection | Full passes | Crash reports | More passing assertions | Newly visible failing assertions |
+|---|---:|---:|---:|---:|---:|
+| 171–174 | 138 | 76 → 83 | 8 → 0 | 17 | 3 |
+| 175–179 | 213 | 105 → 108 | 4 → 0 | 114 | 112 |
+| 181–184 | 66 | 41 → 44 | 3 → 0 | 25 | 3 |
+| 185–186 | 134 | 110 → 114 | 5 → 0 | 22 | 5 |
+
+None of these pairs lost a passing page or assertion. Once a crash stops, a page can run more checks and still finish with failures. Keep these results separate from the [full score](results/progress.md). The large select case hit a 72-second watchdog before the option growth change. It completed in 258 ms in the later batch. These are individual test durations.
+
+The policy crate ran 106 passing tests before the changes, 107 after adding the ancestor check and 108 after adding the sample check. One test stayed ignored. With both WebDriver regression tests present, keyboard-types went from two to four passing tests out of four. The 14-page keyboard and editing check went from nine passes to ten when the modifier combinations case began passing all four assertions.
+
+### Recurrent crash reports
+
+Select pages reporting CRASH in all four local full runs through `tryorder`. Of 267 pages, 233 were in the media investigation. Of the other 34, the pinned nightly reported 24 crashes. We repeated those 34 pages with two workers on the current Servo pin before and after stages 160–187.
+
+| Observation at stage 159 | Pages | Fully passing at 187 | Still reporting CRASH |
+|---|---:|---:|---:|
+| Panic trace | 20 | 17 | 0 |
+| Watchdog with no panic trace | 7 | 2 | 4 |
+| Did not report CRASH | 7 | 1 | 0 |
+| Total | 34 | 20 | 4 |
+
+The [paired results](results/batches/svgroot-keymodifiers.json.gz) went from 1 to 20 full passes (2.94% to 58.82%), with 184 new passing assertions. Nine of the 19 new page passes are in the Chrome and Safari agreement set. Four former crashes finished with failing assertions. The other seven pages kept their earlier status. No page or assertion lost a pass. The uncompressed SHA-256 is `ca53575f0539df6d4c6c67298dc5dbe229a842cce5ea0c6a0a0d297b51065e54`.
+
+The [per-page table](results/recurring.csv) includes the nightly and both local outcomes. The 27 initial reports came from distinct browser processes. Watchdogs expired after about 22 or 72 seconds. The four remaining cases involve a detached clipboard target, repeated frame insertion during unload, form pattern matching and pointer boundaries across documents. The worker FontFace case was intermittent in isolation, with one of three earlier attempts passing and all three later attempts passing.
+
 ## Replay a patch
 
 Use dedicated directories, Servo's [build prerequisites](https://book.servo.org/building/building.html) and a full WPT checkout at the revision in [pins.json](pins.json). The recorded builds used macOS arm64, Rust 1.99.1, Python 3.11, the dummy media backend and Servo's experimental WPT configuration. The runner uses the WPT project's Servo product with its temporary profile and test-only certificate settings. Use it only on a local WPT server. It leaves browser defaults alone.
@@ -369,6 +435,10 @@ python3 scripts/servo_results.py --check
 ```
 
 Omit `--build` for a clean application check. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+
+Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
+
+Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
 

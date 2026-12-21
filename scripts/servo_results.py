@@ -12,8 +12,9 @@ from servo_score import PINS, PREVIOUS, RESULTS, reference, url_status
 
 FOCUS = RESULTS / "focused"
 HEADER = (
-    "| Patch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    "| Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | "
+    "Subtests + | Subtests − | Left CRASH | New CRASH |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
 )
 
 
@@ -81,6 +82,8 @@ def summary(name, before, after, priority):
     delta = Counter()
     for test, _, occurrence, left, right in changes(before, after):
         for status, direction in ((left, "-"), (right, "+")):
+            if not occurrence and status == "CRASH":
+                delta["crash" + direction] += 1
             if status == "PASS":
                 delta[("sub" if occurrence else "url") + direction] += 1
                 if not occurrence and test in priority:
@@ -92,7 +95,29 @@ def summary(name, before, after, priority):
     return (f"| {name} | {support(before)} | {support(after)} | "
             f"{delta['url+']:,} | {delta['url-']:,} | "
             f"{delta['priority+']:,} | {delta['priority-']:,} | "
-            f"{delta['sub+']:,} | {delta['sub-']:,} |")
+            f"{delta['sub+']:,} | {delta['sub-']:,} | "
+            f"{delta['crash-']:,} | {delta['crash+']:,} |")
+
+
+def comparisons(stages):
+    """Yield one before/after pair per measured build, including single fixes."""
+    previous = "base"
+    pending = []
+    for stage in stages:
+        name = stage["name"]
+        end = stage.get("batch", name)
+        if pending and end != pending[0]["batch"]:
+            raise ValueError(f"Discontinuous batch at {name}")
+        pending.append(stage)
+        if end != name:
+            if "focused_sha256" in stage:
+                raise ValueError(f"Unexpected intermediate report for {name}")
+            continue
+        yield previous, pending
+        previous = name
+        pending = []
+    if pending:
+        raise ValueError("Unfinished batch")
 
 
 def render():
@@ -100,20 +125,22 @@ def render():
     priority = browsers["chrome"] & browsers["safari"]
     lines = [
         "# Focused Servo comparisons", "",
-        "Each row compares adjacent builds on identical URLs. The runs overlap and vary in scope. "
+        "Each row compares two builds on identical URLs. Ranges cover all patches from the first "
+        "named stage through the last. Only the combined change was measured for a range. "
+        "The runs overlap and vary in scope. "
         "Use the [full support table](progress.md) for the Ladybird comparison. "
-        "Priority counts URLs that Chrome Stable and Safari Stable both pass.", "",
+        "Priority counts URLs that Chrome Stable and Safari Stable both pass. "
+        "A page leaving CRASH can still fail or time out.", "",
         f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. "
         f"Later pairs use `{PINS['servo'][:10]}`. "
         "See the [separate upstream comparison](progress.md#focused-rebase-comparison).", "",
         *HEADER,
     ]
-    previous = "base"
-    for stage in PINS["patches"]:
-        before, after = load_pair(previous, stage, inventory)
-        name = stage["name"]
-        lines.append(summary(f"[{name}](focused/{name}.json.gz)", before, after, priority))
-        previous = name
+    for previous, stages in comparisons(PINS["patches"]):
+        before, after = load_pair(previous, stages[-1], inventory)
+        name = stages[-1]["name"]
+        label = name if len(stages) == 1 else f"{stages[0]['name']} – {name}"
+        lines.append(summary(f"[{label}](focused/{name}.json.gz)", before, after, priority))
     return "\n".join(lines) + "\n"
 
 
@@ -129,11 +156,12 @@ def main():
     pair = args.save or args.compare
     selected = args.urls or args.changes or (pair and pair[0])
     if selected:
-        previous = "base"
-        for stage in PINS["patches"]:
+        for previous, stages in comparisons(PINS["patches"]):
+            stage = stages[-1]
             if stage["name"] == selected:
                 break
-            previous = stage["name"]
+            if any(item["name"] == selected for item in stages):
+                parser.error(f"{selected} was measured in the batch ending at {stage['name']}")
         else:
             parser.error(f"Unknown stage {selected}")
         inventory, browsers = reference()

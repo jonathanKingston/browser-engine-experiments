@@ -1,167 +1,184 @@
 # Focused Servo comparisons
 
-Each row compares adjacent builds on identical URLs. The runs overlap and vary in scope. Use the [full support table](progress.md) for the Ladybird comparison. Priority counts URLs that Chrome Stable and Safari Stable both pass.
+Each row compares two builds on identical URLs. Ranges cover all patches from the first named stage through the last. Only the combined change was measured for a range. The runs overlap and vary in scope. Use the [full support table](progress.md) for the Ladybird comparison. Priority counts URLs that Chrome Stable and Safari Stable both pass. A page leaving CRASH can still fail or time out.
 
 Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db411`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
 
-| Patch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| [selectors](focused/selectors.json.gz) | 689 / 968 (71.18%) | 774 / 968 (79.96%) | 85 | 0 | 75 | 0 | 1,522 | 0 |
-| [canvas](focused/canvas.json.gz) | 85 / 113 (75.22%) | 86 / 113 (76.11%) | 1 | 0 | 1 | 0 | 6 | 0 |
-| [containment](focused/containment.json.gz) | 233 / 487 (47.84%) | 302 / 487 (62.01%) | 69 | 0 | 64 | 0 | 37 | 0 |
-| [sizing](focused/sizing.json.gz) | 74 / 228 (32.46%) | 164 / 228 (71.93%) | 92 | 2 | 87 | 2 | 516 | 64 |
-| [orthogonal](focused/orthogonal.json.gz) | 747 / 1,332 (56.08%) | 1,064 / 1,332 (79.88%) | 321 | 4 | 293 | 4 | 33 | 0 |
-| [propagation](focused/propagation.json.gz) | 90 / 165 (54.55%) | 134 / 165 (81.21%) | 44 | 0 | 44 | 0 | 0 | 0 |
-| [absolute](focused/absolute.json.gz) | 1,961 / 2,394 (81.91%) | 2,009 / 2,394 (83.92%) | 48 | 0 | 45 | 0 | 92 | 4 |
-| [skipping](focused/skipping.json.gz) | 499 / 802 (62.22%) | 568 / 802 (70.82%) | 69 | 0 | 65 | 0 | 180 | 20 |
-| [boxreuse](focused/boxreuse.json.gz) | 343 / 473 (72.52%) | 344 / 473 (72.73%) | 1 | 0 | 1 | 0 | 0 | 0 |
-| [gridtracks](focused/gridtracks.json.gz) | 172 / 228 (75.44%) | 178 / 228 (78.07%) | 6 | 0 | 6 | 0 | 0 | 0 |
-| [remembered](focused/remembered.json.gz) | 178 / 228 (78.07%) | 188 / 228 (82.46%) | 10 | 0 | 10 | 0 | 70 | 0 |
-| [singleaxis](focused/singleaxis.json.gz) | 315 / 546 (57.69%) | 324 / 546 (59.34%) | 9 | 0 | 0 | 0 | 20 | 0 |
-| [inlineratio](focused/inlineratio.json.gz) | 974 / 1,371 (71.04%) | 994 / 1,371 (72.50%) | 20 | 0 | 19 | 0 | 14 | 0 |
-| [label](focused/label.json.gz) | 251 / 297 (84.51%) | 252 / 297 (84.85%) | 1 | 0 | 1 | 0 | 2 | 0 |
-| [flowratio](focused/flowratio.json.gz) | 480 / 627 (76.56%) | 493 / 627 (78.63%) | 13 | 0 | 9 | 0 | 4 | 0 |
-| [griditems](focused/griditems.json.gz) | 465 / 897 (51.84%) | 489 / 897 (54.52%) | 24 | 0 | 23 | 0 | 21 | 0 |
-| [counterom](focused/counterom.json.gz) | 26 / 125 (20.80%) | 37 / 125 (29.60%) | 11 | 0 | 9 | 0 | 154 | 0 |
-| [ordinals](focused/ordinals.json.gz) | 321 / 530 (60.57%) | 323 / 530 (60.94%) | 2 | 0 | 2 | 0 | 23 | 0 |
-| [counters](focused/counters.json.gz) | 294 / 906 (32.45%) | 427 / 906 (47.13%) | 133 | 0 | 85 | 0 | 0 | 0 |
-| [symbols](focused/symbols.json.gz) | 427 / 906 (47.13%) | 479 / 906 (52.87%) | 53 | 1 | 42 | 0 | 0 | 0 |
-| [descriptors](focused/descriptors.json.gz) | 80 / 125 (64.00%) | 81 / 125 (64.80%) | 1 | 0 | 0 | 0 | 0 | 0 |
-| [builtin](focused/builtin.json.gz) | 480 / 906 (52.98%) | 644 / 906 (71.08%) | 164 | 0 | 135 | 0 | 0 | 0 |
-| [international](focused/international.json.gz) | 644 / 906 (71.08%) | 778 / 906 (85.87%) | 134 | 0 | 5 | 0 | 0 | 0 |
-| [names](focused/names.json.gz) | 778 / 906 (85.87%) | 781 / 906 (86.20%) | 3 | 0 | 0 | 0 | 37 | 0 |
-| [east](focused/east.json.gz) | 781 / 906 (86.20%) | 843 / 906 (93.05%) | 62 | 0 | 52 | 0 | 0 | 0 |
-| [ethiopic](focused/ethiopic.json.gz) | 70 / 82 (85.37%) | 73 / 82 (89.02%) | 3 | 0 | 2 | 0 | 0 | 0 |
-| [nko](focused/nko.json.gz) | 73 / 82 (89.02%) | 74 / 82 (90.24%) | 1 | 0 | 0 | 0 | 0 | 0 |
-| [countermin](focused/countermin.json.gz) | 847 / 906 (93.49%) | 857 / 906 (94.59%) | 10 | 0 | 0 | 0 | 0 | 0 |
-| [cycles](focused/cycles.json.gz) | 74 / 82 (90.24%) | 75 / 82 (91.46%) | 1 | 0 | 1 | 0 | 0 | 0 |
-| [disclosure](focused/disclosure.json.gz) | 75 / 83 (90.36%) | 76 / 83 (91.57%) | 1 | 0 | 1 | 0 | 0 | 0 |
-| [treescope](focused/treescope.json.gz) | 76 / 82 (92.68%) | 78 / 82 (95.12%) | 2 | 0 | 0 | 0 | 0 | 0 |
-| [querycontain](focused/querycontain.json.gz) | 124 / 277 (44.77%) | 126 / 277 (45.49%) | 2 | 0 | 2 | 0 | 5 | 0 |
-| [querysafe](focused/querysafe.json.gz) | 95 / 338 (28.11%) | 163 / 338 (48.22%) | 68 | 0 | 61 | 0 | 373 | 3 |
-| [stylequery](focused/stylequery.json.gz) | 22 / 71 (30.99%) | 52 / 71 (73.24%) | 30 | 0 | 23 | 0 | 207 | 0 |
-| [queryunits](focused/queryunits.json.gz) | 3 / 27 (11.11%) | 23 / 27 (85.19%) | 20 | 0 | 19 | 0 | 53 | 0 |
-| [depth](focused/depth.json.gz) | 39 / 53 (73.58%) | 40 / 53 (75.47%) | 1 | 0 | 1 | 0 | 1 | 0 |
-| [cyclicpadding](focused/cyclicpadding.json.gz) | 40 / 53 (75.47%) | 41 / 53 (77.36%) | 1 | 0 | 0 | 0 | 3 | 0 |
-| [blockstretch](focused/blockstretch.json.gz) | 41 / 60 (68.33%) | 41 / 60 (68.33%) | 0 | 0 | 0 | 0 | 16 | 0 |
-| [selfaxis](focused/selfaxis.json.gz) | 90 / 153 (58.82%) | 118 / 153 (77.12%) | 28 | 0 | 12 | 0 | 64 | 0 |
-| [imgsizes](focused/imgsizes.json.gz) | 9 / 29 (31.03%) | 10 / 29 (34.48%) | 1 | 0 | 1 | 0 | 15 | 0 |
-| [gridareas](focused/gridareas.json.gz) | 47 / 62 (75.81%) | 51 / 62 (82.26%) | 4 | 0 | 4 | 0 | 0 | 0 |
-| [orthogrid](focused/orthogrid.json.gz) | 75 / 133 (56.39%) | 77 / 133 (57.89%) | 2 | 0 | 0 | 0 | 0 | 0 |
-| [logicalgrids](focused/logicalgrids.json.gz) | 183 / 532 (34.40%) | 269 / 532 (50.56%) | 88 | 2 | 85 | 2 | 658 | 0 |
-| [gridself](focused/gridself.json.gz) | 385 / 517 (74.47%) | 393 / 517 (76.02%) | 8 | 0 | 8 | 0 | 87 | 0 |
-| [gridintrinsic](focused/gridintrinsic.json.gz) | 179 / 470 (38.09%) | 183 / 470 (38.94%) | 4 | 0 | 2 | 0 | 0 | 0 |
-| [lanes](focused/lanes.json.gz) | 166 / 1,090 (15.23%) | 584 / 1,090 (53.58%) | 458 | 40 | 1 | 14 | 631 | 0 |
-| [lanetracks](focused/lanetracks.json.gz) | 161 / 331 (48.64%) | 183 / 331 (55.29%) | 23 | 1 | 0 | 0 | 306 | 1 |
-| [autorepeat](focused/autorepeat.json.gz) | 147 / 281 (52.31%) | 247 / 281 (87.90%) | 100 | 0 | 0 | 0 | 137 | 0 |
-| [lanesdir](focused/lanesdir.json.gz) | 18 / 123 (14.63%) | 22 / 123 (17.89%) | 4 | 0 | 0 | 0 | 23 | 0 |
-| [lanepack](focused/lanepack.json.gz) | 104 / 140 (74.29%) | 109 / 140 (77.86%) | 5 | 0 | 0 | 0 | 4 | 0 |
-| [revtrack](focused/revtrack.json.gz) | 114 / 196 (58.16%) | 140 / 196 (71.43%) | 26 | 0 | 0 | 0 | 2 | 0 |
-| [revfill](focused/revfill.json.gz) | 175 / 290 (60.34%) | 244 / 290 (84.14%) | 69 | 0 | 0 | 0 | 2 | 0 |
-| [flowedges](focused/flowedges.json.gz) | 944 / 1,251 (75.46%) | 965 / 1,251 (77.14%) | 21 | 0 | 2 | 0 | 61 | 0 |
-| [inlinebasis](focused/inlinebasis.json.gz) | 531 / 608 (87.34%) | 534 / 608 (87.83%) | 3 | 0 | 2 | 0 | 0 | 0 |
-| [orthorepeat](focused/orthorepeat.json.gz) | 700 / 910 (76.92%) | 701 / 910 (77.03%) | 1 | 0 | 0 | 0 | 0 | 0 |
-| [subpref](focused/subpref.json.gz) | 294 / 552 (53.26%) | 295 / 552 (53.44%) | 10 | 9 | 9 | 7 | 92 | 2 |
-| [subtracks](focused/subtracks.json.gz) | 230 / 476 (48.32%) | 213 / 476 (44.75%) | 28 | 45 | 6 | 12 | 9 | 27 |
-| [subnames](focused/subnames.json.gz) | 213 / 476 (44.75%) | 223 / 476 (46.85%) | 10 | 0 | 4 | 0 | 1 | 0 |
-| [subclamp](focused/subclamp.json.gz) | 223 / 476 (46.85%) | 231 / 476 (48.53%) | 11 | 3 | 4 | 2 | 1 | 1 |
-| [subcssom](focused/subcssom.json.gz) | 231 / 476 (48.53%) | 240 / 476 (50.42%) | 10 | 1 | 3 | 1 | 82 | 1 |
-| [subedges](focused/subedges.json.gz) | 240 / 476 (50.42%) | 256 / 476 (53.78%) | 16 | 0 | 12 | 0 | 29 | 0 |
-| [substretch](focused/substretch.json.gz) | 256 / 476 (53.78%) | 261 / 476 (54.83%) | 5 | 0 | 1 | 0 | 0 | 0 |
-| [sublanes](focused/sublanes.json.gz) | 261 / 476 (54.83%) | 269 / 476 (56.51%) | 20 | 12 | 3 | 1 | 0 | 0 |
-| [subrows](focused/subrows.json.gz) | 269 / 476 (56.51%) | 300 / 476 (63.03%) | 34 | 3 | 4 | 1 | 0 | 0 |
-| [submeasure](focused/submeasure.json.gz) | 300 / 476 (63.03%) | 318 / 476 (66.81%) | 22 | 4 | 5 | 3 | 3 | 3 |
-| [subfixed](focused/subfixed.json.gz) | 318 / 476 (66.81%) | 335 / 476 (70.38%) | 17 | 0 | 7 | 0 | 4 | 0 |
-| [subcontain](focused/subcontain.json.gz) | 39 / 53 (73.58%) | 44 / 53 (83.02%) | 5 | 0 | 2 | 0 | 0 | 0 |
-| [subcontrib](focused/subcontrib.json.gz) | 340 / 476 (71.43%) | 366 / 476 (76.89%) | 29 | 3 | 17 | 0 | 23 | 0 |
-| [subreuse](focused/subreuse.json.gz) | 366 / 476 (76.89%) | 367 / 476 (77.10%) | 1 | 0 | 1 | 0 | 6 | 0 |
-| [suboverflow](focused/suboverflow.json.gz) | 367 / 476 (77.10%) | 368 / 476 (77.31%) | 2 | 1 | 2 | 1 | 0 | 1 |
-| [subempty](focused/subempty.json.gz) | 368 / 476 (77.31%) | 370 / 476 (77.73%) | 3 | 1 | 2 | 1 | 2 | 1 |
-| [gridinputs](focused/gridinputs.json.gz) | 2,812 / 3,384 (83.10%) | 2,810 / 3,384 (83.04%) | 0 | 2 | 0 | 2 | 0 | 0 |
-| [shapepref](focused/shapepref.json.gz) | 56 / 399 (14.04%) | 139 / 399 (34.84%) | 83 | 0 | 77 | 0 | 5,358 | 0 |
-| [shapebox](focused/shapebox.json.gz) | 139 / 399 (34.84%) | 157 / 399 (39.35%) | 18 | 0 | 12 | 0 | 0 | 0 |
-| [shapeinset](focused/shapeinset.json.gz) | 157 / 399 (39.35%) | 167 / 399 (41.85%) | 12 | 2 | 11 | 0 | 0 | 0 |
-| [shapegeom](focused/shapegeom.json.gz) | 165 / 420 (39.29%) | 165 / 420 (39.29%) | 0 | 0 | 0 | 0 | 0 | 0 |
-| [shapecurve](focused/shapecurve.json.gz) | 167 / 399 (41.85%) | 214 / 399 (53.63%) | 49 | 2 | 49 | 0 | 0 | 0 |
-| [shaperound](focused/shaperound.json.gz) | 214 / 399 (53.63%) | 249 / 399 (62.41%) | 36 | 1 | 36 | 1 | 4 | 0 |
-| [shapemargin](focused/shapemargin.json.gz) | 249 / 399 (62.41%) | 281 / 399 (70.43%) | 32 | 0 | 30 | 0 | 0 | 0 |
-| [shapepoly](focused/shapepoly.json.gz) | 281 / 399 (70.43%) | 293 / 399 (73.43%) | 12 | 0 | 12 | 0 | 0 | 0 |
-| [polymargin](focused/polymargin.json.gz) | 21 / 47 (44.68%) | 26 / 47 (55.32%) | 6 | 1 | 6 | 1 | 1 | 1 |
-| [shaperetry](focused/shaperetry.json.gz) | 178 / 211 (84.36%) | 183 / 211 (86.73%) | 5 | 0 | 5 | 0 | 0 | 0 |
-| [gradmask](focused/gradmask.json.gz) | 23 / 48 (47.92%) | 39 / 48 (81.25%) | 16 | 0 | 12 | 0 | 0 | 0 |
-| [gradcircle](focused/gradcircle.json.gz) | 39 / 48 (81.25%) | 43 / 48 (89.58%) | 4 | 0 | 4 | 0 | 4 | 0 |
-| [halfshape](focused/halfshape.json.gz) | 52 / 69 (75.36%) | 64 / 69 (92.75%) | 12 | 0 | 0 | 0 | 8 | 0 |
-| [contours](focused/contours.json.gz) | 329 / 399 (82.46%) | 330 / 399 (82.71%) | 1 | 0 | 1 | 0 | 0 | 0 |
-| [shapecommands](focused/shapecommands.json.gz) | 44 / 81 (54.32%) | 49 / 81 (60.49%) | 5 | 0 | 2 | 0 | 138 | 0 |
-| [floatpath](focused/floatpath.json.gz) | 49 / 81 (60.49%) | 58 / 81 (71.60%) | 9 | 0 | 0 | 0 | 4 | 0 |
-| [linezero](focused/linezero.json.gz) | 551 / 624 (88.30%) | 552 / 624 (88.46%) | 1 | 0 | 1 | 0 | 2 | 0 |
-| [queryrand](focused/queryrand.json.gz) | 63 / 99 (63.64%) | 63 / 99 (63.64%) | 0 | 0 | 0 | 0 | 7 | 0 |
-| [floatfast](focused/floatfast.json.gz) | 552 / 624 (88.46%) | 552 / 624 (88.46%) | 0 | 0 | 0 | 0 | 0 | 0 |
-| [anchorprops](focused/anchorprops.json.gz) | 82 / 564 (14.54%) | 116 / 564 (20.57%) | 35 | 1 | 32 | 1 | 9,194 | 17 |
-| [attrrand](focused/attrrand.json.gz) | 64 / 99 (64.65%) | 65 / 99 (65.66%) | 1 | 0 | 0 | 0 | 1 | 0 |
-| [anchorflow](focused/anchorflow.json.gz) | 116 / 564 (20.57%) | 144 / 564 (25.53%) | 32 | 4 | 28 | 4 | 1,454 | 6 |
-| [anchorabs](focused/anchorabs.json.gz) | 144 / 564 (25.53%) | 149 / 564 (26.42%) | 10 | 5 | 9 | 5 | 32 | 3 |
-| [anchorshadow](focused/anchorshadow.json.gz) | 23 / 81 (28.40%) | 25 / 81 (30.86%) | 3 | 1 | 3 | 0 | 4 | 1 |
-| [anchorbound](focused/anchorbound.json.gz) | 25 / 81 (30.86%) | 30 / 81 (37.04%) | 5 | 0 | 5 | 0 | 20 | 0 |
-| [anchortrees](focused/anchortrees.json.gz) | 30 / 81 (37.04%) | 30 / 81 (37.04%) | 1 | 1 | 0 | 1 | 1 | 1 |
-| [anchorlength](focused/anchorlength.json.gz) | 16 / 59 (27.12%) | 16 / 59 (27.12%) | 0 | 0 | 0 | 0 | 12 | 0 |
-| [anchordim](focused/anchordim.json.gz) | 16 / 59 (27.12%) | 22 / 59 (37.29%) | 6 | 0 | 6 | 0 | 53 | 0 |
-| [anchorarea](focused/anchorarea.json.gz) | 26 / 130 (20.00%) | 47 / 130 (36.15%) | 23 | 2 | 21 | 2 | 201 | 7 |
-| [anchorcenter](focused/anchorcenter.json.gz) | 47 / 130 (36.15%) | 63 / 130 (48.46%) | 17 | 1 | 17 | 1 | 18 | 0 |
-| [inflowcenter](focused/inflowcenter.json.gz) | 63 / 130 (48.46%) | 64 / 130 (49.23%) | 1 | 0 | 1 | 0 | 0 | 0 |
-| [areatry](focused/areatry.json.gz) | 62 / 186 (33.33%) | 64 / 186 (34.41%) | 2 | 0 | 2 | 0 | 13 | 0 |
-| [tryrule](focused/tryrule.json.gz) | 64 / 186 (34.41%) | 83 / 186 (44.62%) | 22 | 3 | 22 | 2 | 282 | 26 |
-| [tryorder](focused/tryorder.json.gz) | 83 / 186 (44.62%) | 87 / 186 (46.77%) | 4 | 0 | 3 | 0 | 27 | 0 |
-| [anchorlayer](focused/anchorlayer.json.gz) | 70 / 130 (53.85%) | 73 / 130 (56.15%) | 3 | 0 | 3 | 0 | 1 | 0 |
-| [anchorfunc](focused/anchorfunc.json.gz) | 37 / 72 (51.39%) | 40 / 72 (55.56%) | 3 | 0 | 3 | 0 | 10 | 0 |
-| [anchorcssom](focused/anchorcssom.json.gz) | 40 / 72 (55.56%) | 40 / 72 (55.56%) | 0 | 0 | 0 | 0 | 9 | 0 |
-| [anchorfast](focused/anchorfast.json.gz) | 115 / 206 (55.83%) | 115 / 206 (55.83%) | 0 | 0 | 0 | 0 | 0 | 0 |
-| [trydirty](focused/trydirty.json.gz) | 49 / 85 (57.65%) | 51 / 85 (60.00%) | 2 | 0 | 2 | 0 | 3 | 0 |
-| [anchorscroll](focused/anchorscroll.json.gz) | 52 / 173 (30.06%) | 60 / 173 (34.68%) | 8 | 0 | 8 | 0 | 3 | 0 |
-| [anchorfocus](focused/anchorfocus.json.gz) | 59 / 102 (57.84%) | 65 / 102 (63.73%) | 6 | 0 | 6 | 0 | 0 | 0 |
-| [trybounds](focused/trybounds.json.gz) | 104 / 186 (55.91%) | 105 / 186 (56.45%) | 1 | 0 | 1 | 0 | 1 | 0 |
-| [columnfill](focused/columnfill.json.gz) | 25 / 62 (40.32%) | 27 / 62 (43.55%) | 2 | 0 | 0 | 0 | 41 | 0 |
-| [columnbreak](focused/columnbreak.json.gz) | 36 / 75 (48.00%) | 44 / 75 (58.67%) | 8 | 0 | 1 | 0 | 169 | 0 |
-| [linebreaks](focused/linebreaks.json.gz) | 44 / 75 (58.67%) | 48 / 75 (64.00%) | 4 | 0 | 4 | 0 | 208 | 0 |
-| [columnwidth](focused/columnwidth.json.gz) | 51 / 183 (27.87%) | 53 / 183 (28.96%) | 3 | 1 | 0 | 0 | 0 | 0 |
-| [columnlines](focused/columnlines.json.gz) | 89 / 223 (39.91%) | 99 / 223 (44.39%) | 19 | 9 | 16 | 4 | 12 | 0 |
-| [columnseq](focused/columnseq.json.gz) | 37 / 75 (49.33%) | 40 / 75 (53.33%) | 3 | 0 | 0 | 0 | 0 | 0 |
-| [columnfloats](focused/columnfloats.json.gz) | 40 / 90 (44.44%) | 42 / 90 (46.67%) | 2 | 0 | 0 | 0 | 0 | 0 |
-| [columnblocks](focused/columnblocks.json.gz) | 85 / 353 (24.08%) | 116 / 353 (32.86%) | 35 | 4 | 19 | 1 | 2 | 0 |
-| [columnintrinsic](focused/columnintrinsic.json.gz) | 70 / 113 (61.95%) | 72 / 113 (63.72%) | 5 | 3 | 5 | 0 | 0 | 0 |
-| [columnspan](focused/columnspan.json.gz) | 110 / 194 (56.70%) | 116 / 194 (59.79%) | 7 | 1 | 3 | 0 | 0 | 0 |
-| [columnrows](focused/columnrows.json.gz) | 116 / 194 (59.79%) | 120 / 194 (61.86%) | 6 | 2 | 2 | 2 | 0 | 0 |
-| [columnscope](focused/columnscope.json.gz) | 41 / 65 (63.08%) | 42 / 65 (64.62%) | 1 | 0 | 0 | 0 | 0 | 0 |
-| [columnsplit](focused/columnsplit.json.gz) | 133 / 392 (33.93%) | 139 / 392 (35.46%) | 8 | 2 | 4 | 0 | 1 | 2 |
-| [columnanchors](focused/columnanchors.json.gz) | 36 / 78 (46.15%) | 39 / 78 (50.00%) | 3 | 0 | 3 | 0 | 5 | 0 |
-| [columnposition](focused/columnposition.json.gz) | 123 / 320 (38.44%) | 126 / 320 (39.38%) | 3 | 0 | 0 | 0 | 0 | 0 |
-| [columnmarker](focused/columnmarker.json.gz) | 19 / 36 (52.78%) | 21 / 36 (58.33%) | 2 | 0 | 2 | 0 | 0 | 0 |
-| [ruleprops](focused/ruleprops.json.gz) | 16 / 116 (13.79%) | 23 / 116 (19.83%) | 7 | 0 | 7 | 0 | 271 | 0 |
-| [columnpaint](focused/columnpaint.json.gz) | 23 / 116 (19.83%) | 51 / 116 (43.97%) | 28 | 0 | 25 | 0 | 0 | 0 |
-| [ruleserialize](focused/ruleserialize.json.gz) | 51 / 116 (43.97%) | 53 / 116 (45.69%) | 2 | 0 | 1 | 0 | 7 | 0 |
-| [columninside](focused/columninside.json.gz) | 91 / 155 (58.71%) | 93 / 155 (60.00%) | 2 | 0 | 0 | 0 | 0 | 0 |
-| [columnheight](focused/columnheight.json.gz) | 22 / 119 (18.49%) | 26 / 119 (21.85%) | 4 | 0 | 0 | 0 | 208 | 0 |
-| [columnwrap](focused/columnwrap.json.gz) | 26 / 119 (21.85%) | 38 / 119 (31.93%) | 12 | 0 | 2 | 0 | 0 | 0 |
-| [columnlimit](focused/columnlimit.json.gz) | 21 / 43 (48.84%) | 22 / 43 (51.16%) | 1 | 0 | 0 | 0 | 0 | 0 |
-| [columnspanrow](focused/columnspanrow.json.gz) | 102 / 232 (43.97%) | 104 / 232 (44.83%) | 2 | 0 | 0 | 0 | 0 | 0 |
-| [columnfast](focused/columnfast.json.gz) | 243 / 439 (55.35%) | 243 / 439 (55.35%) | 0 | 0 | 0 | 0 | 0 | 0 |
-| [columnfraction](focused/columnfraction.json.gz) | 165 / 348 (47.41%) | 166 / 348 (47.70%) | 1 | 0 | 0 | 0 | 4 | 0 |
-| [columnparagraph](focused/columnparagraph.json.gz) | 244 / 439 (55.58%) | 254 / 439 (57.86%) | 11 | 1 | 8 | 1 | 0 | 0 |
-| [columnkeeps](focused/columnkeeps.json.gz) | 155 / 305 (50.82%) | 162 / 305 (53.11%) | 7 | 0 | 0 | 0 | 0 | 0 |
-| [columncontain](focused/columncontain.json.gz) | 147 / 190 (77.37%) | 151 / 190 (79.47%) | 4 | 0 | 4 | 0 | 1 | 0 |
-| [columnlegend](focused/columnlegend.json.gz) | 143 / 232 (61.64%) | 146 / 232 (62.93%) | 3 | 0 | 3 | 0 | 0 | 0 |
-| [svgdocument](focused/svgdocument.json.gz) | 12 / 59 (20.34%) | 26 / 59 (44.07%) | 14 | 0 | 13 | 0 | 73 | 0 |
-| [idboptions](focused/idboptions.json.gz) | 25 / 31 (80.65%) | 25 / 31 (80.65%) | 0 | 0 | 0 | 0 | 6 | 0 |
-| [idbrecords](focused/idbrecords.json.gz) | 21 / 33 (63.64%) | 30 / 33 (90.91%) | 9 | 0 | 0 | 0 | 228 | 0 |
-| [editjoins](focused/editjoins.json.gz) | 0 / 19 (0.00%) | 14 / 19 (73.68%) | 14 | 0 | 13 | 0 | 513 | 0 |
-| [columndecoration](focused/columndecoration.json.gz) | 82 / 189 (43.39%) | 87 / 189 (46.03%) | 5 | 0 | 3 | 0 | 0 | 0 |
-| [idbrequest](focused/idbrequest.json.gz) | 24 / 33 (72.73%) | 27 / 33 (81.82%) | 3 | 0 | 3 | 0 | 24 | 0 |
-| [cloneedges](focused/cloneedges.json.gz) | 87 / 189 (46.03%) | 90 / 189 (47.62%) | 3 | 0 | 0 | 0 | 0 | 0 |
-| [storagereply](focused/storagereply.json.gz) | 29 / 32 (90.62%) | 29 / 32 (90.62%) | 0 | 0 | 0 | 0 | 0 | 0 |
-| [storageclose](focused/storageclose.json.gz) | 22 / 31 (70.97%) | 22 / 31 (70.97%) | 0 | 0 | 0 | 0 | 0 | 0 |
-| [svgexecution](focused/svgexecution.json.gz) | 82 / 148 (55.41%) | 99 / 148 (66.89%) | 17 | 0 | 9 | 0 | 517 | 0 |
-| [columnitems](focused/columnitems.json.gz) | 215 / 1,034 (20.79%) | 309 / 1,034 (29.88%) | 95 | 1 | 44 | 0 | 0 | 0 |
-| [mediaerror](focused/mediaerror.json.gz) | 5 / 23 (21.74%) | 12 / 23 (52.17%) | 7 | 0 | 5 | 0 | 84 | 0 |
-| [dirbase](focused/dirbase.json.gz) | 16 / 165 (9.70%) | 134 / 165 (81.21%) | 118 | 0 | 114 | 0 | 162 | 0 |
-| [dirinvalidation](focused/dirinvalidation.json.gz) | 134 / 165 (81.21%) | 134 / 165 (81.21%) | 0 | 0 | 0 | 0 | 0 | 0 |
-| [svgroot](focused/svgroot.json.gz) | 8 / 11 (72.73%) | 9 / 11 (81.82%) | 1 | 0 | 0 | 0 | 6 | 0 |
+| Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − | Left CRASH | New CRASH |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [selectors](focused/selectors.json.gz) | 689 / 968 (71.18%) | 774 / 968 (79.96%) | 85 | 0 | 75 | 0 | 1,522 | 0 | 0 | 0 |
+| [canvas](focused/canvas.json.gz) | 85 / 113 (75.22%) | 86 / 113 (76.11%) | 1 | 0 | 1 | 0 | 6 | 0 | 0 | 0 |
+| [containment](focused/containment.json.gz) | 233 / 487 (47.84%) | 302 / 487 (62.01%) | 69 | 0 | 64 | 0 | 37 | 0 | 0 | 0 |
+| [sizing](focused/sizing.json.gz) | 74 / 228 (32.46%) | 164 / 228 (71.93%) | 92 | 2 | 87 | 2 | 516 | 64 | 0 | 0 |
+| [orthogonal](focused/orthogonal.json.gz) | 747 / 1,332 (56.08%) | 1,064 / 1,332 (79.88%) | 321 | 4 | 293 | 4 | 33 | 0 | 0 | 0 |
+| [propagation](focused/propagation.json.gz) | 90 / 165 (54.55%) | 134 / 165 (81.21%) | 44 | 0 | 44 | 0 | 0 | 0 | 0 | 0 |
+| [absolute](focused/absolute.json.gz) | 1,961 / 2,394 (81.91%) | 2,009 / 2,394 (83.92%) | 48 | 0 | 45 | 0 | 92 | 4 | 0 | 0 |
+| [skipping](focused/skipping.json.gz) | 499 / 802 (62.22%) | 568 / 802 (70.82%) | 69 | 0 | 65 | 0 | 180 | 20 | 0 | 0 |
+| [boxreuse](focused/boxreuse.json.gz) | 343 / 473 (72.52%) | 344 / 473 (72.73%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [gridtracks](focused/gridtracks.json.gz) | 172 / 228 (75.44%) | 178 / 228 (78.07%) | 6 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [remembered](focused/remembered.json.gz) | 178 / 228 (78.07%) | 188 / 228 (82.46%) | 10 | 0 | 10 | 0 | 70 | 0 | 0 | 0 |
+| [singleaxis](focused/singleaxis.json.gz) | 315 / 546 (57.69%) | 324 / 546 (59.34%) | 9 | 0 | 0 | 0 | 20 | 0 | 0 | 0 |
+| [inlineratio](focused/inlineratio.json.gz) | 974 / 1,371 (71.04%) | 994 / 1,371 (72.50%) | 20 | 0 | 19 | 0 | 14 | 0 | 0 | 0 |
+| [label](focused/label.json.gz) | 251 / 297 (84.51%) | 252 / 297 (84.85%) | 1 | 0 | 1 | 0 | 2 | 0 | 0 | 0 |
+| [flowratio](focused/flowratio.json.gz) | 480 / 627 (76.56%) | 493 / 627 (78.63%) | 13 | 0 | 9 | 0 | 4 | 0 | 0 | 0 |
+| [griditems](focused/griditems.json.gz) | 465 / 897 (51.84%) | 489 / 897 (54.52%) | 24 | 0 | 23 | 0 | 21 | 0 | 0 | 0 |
+| [counterom](focused/counterom.json.gz) | 26 / 125 (20.80%) | 37 / 125 (29.60%) | 11 | 0 | 9 | 0 | 154 | 0 | 0 | 0 |
+| [ordinals](focused/ordinals.json.gz) | 321 / 530 (60.57%) | 323 / 530 (60.94%) | 2 | 0 | 2 | 0 | 23 | 0 | 0 | 0 |
+| [counters](focused/counters.json.gz) | 294 / 906 (32.45%) | 427 / 906 (47.13%) | 133 | 0 | 85 | 0 | 0 | 0 | 0 | 0 |
+| [symbols](focused/symbols.json.gz) | 427 / 906 (47.13%) | 479 / 906 (52.87%) | 53 | 1 | 42 | 0 | 0 | 0 | 0 | 0 |
+| [descriptors](focused/descriptors.json.gz) | 80 / 125 (64.00%) | 81 / 125 (64.80%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [builtin](focused/builtin.json.gz) | 480 / 906 (52.98%) | 644 / 906 (71.08%) | 164 | 0 | 135 | 0 | 0 | 0 | 0 | 0 |
+| [international](focused/international.json.gz) | 644 / 906 (71.08%) | 778 / 906 (85.87%) | 134 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [names](focused/names.json.gz) | 778 / 906 (85.87%) | 781 / 906 (86.20%) | 3 | 0 | 0 | 0 | 37 | 0 | 0 | 0 |
+| [east](focused/east.json.gz) | 781 / 906 (86.20%) | 843 / 906 (93.05%) | 62 | 0 | 52 | 0 | 0 | 0 | 0 | 0 |
+| [ethiopic](focused/ethiopic.json.gz) | 70 / 82 (85.37%) | 73 / 82 (89.02%) | 3 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [nko](focused/nko.json.gz) | 73 / 82 (89.02%) | 74 / 82 (90.24%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [countermin](focused/countermin.json.gz) | 847 / 906 (93.49%) | 857 / 906 (94.59%) | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [cycles](focused/cycles.json.gz) | 74 / 82 (90.24%) | 75 / 82 (91.46%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [disclosure](focused/disclosure.json.gz) | 75 / 83 (90.36%) | 76 / 83 (91.57%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [treescope](focused/treescope.json.gz) | 76 / 82 (92.68%) | 78 / 82 (95.12%) | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [querycontain](focused/querycontain.json.gz) | 124 / 277 (44.77%) | 126 / 277 (45.49%) | 2 | 0 | 2 | 0 | 5 | 0 | 0 | 0 |
+| [querysafe](focused/querysafe.json.gz) | 95 / 338 (28.11%) | 163 / 338 (48.22%) | 68 | 0 | 61 | 0 | 373 | 3 | 0 | 0 |
+| [stylequery](focused/stylequery.json.gz) | 22 / 71 (30.99%) | 52 / 71 (73.24%) | 30 | 0 | 23 | 0 | 207 | 0 | 0 | 0 |
+| [queryunits](focused/queryunits.json.gz) | 3 / 27 (11.11%) | 23 / 27 (85.19%) | 20 | 0 | 19 | 0 | 53 | 0 | 0 | 0 |
+| [depth](focused/depth.json.gz) | 39 / 53 (73.58%) | 40 / 53 (75.47%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [cyclicpadding](focused/cyclicpadding.json.gz) | 40 / 53 (75.47%) | 41 / 53 (77.36%) | 1 | 0 | 0 | 0 | 3 | 0 | 0 | 0 |
+| [blockstretch](focused/blockstretch.json.gz) | 41 / 60 (68.33%) | 41 / 60 (68.33%) | 0 | 0 | 0 | 0 | 16 | 0 | 0 | 0 |
+| [selfaxis](focused/selfaxis.json.gz) | 90 / 153 (58.82%) | 118 / 153 (77.12%) | 28 | 0 | 12 | 0 | 64 | 0 | 0 | 0 |
+| [imgsizes](focused/imgsizes.json.gz) | 9 / 29 (31.03%) | 10 / 29 (34.48%) | 1 | 0 | 1 | 0 | 15 | 0 | 0 | 0 |
+| [gridareas](focused/gridareas.json.gz) | 47 / 62 (75.81%) | 51 / 62 (82.26%) | 4 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| [orthogrid](focused/orthogrid.json.gz) | 75 / 133 (56.39%) | 77 / 133 (57.89%) | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [logicalgrids](focused/logicalgrids.json.gz) | 183 / 532 (34.40%) | 269 / 532 (50.56%) | 88 | 2 | 85 | 2 | 658 | 0 | 0 | 0 |
+| [gridself](focused/gridself.json.gz) | 385 / 517 (74.47%) | 393 / 517 (76.02%) | 8 | 0 | 8 | 0 | 87 | 0 | 0 | 0 |
+| [gridintrinsic](focused/gridintrinsic.json.gz) | 179 / 470 (38.09%) | 183 / 470 (38.94%) | 4 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [lanes](focused/lanes.json.gz) | 166 / 1,090 (15.23%) | 584 / 1,090 (53.58%) | 458 | 40 | 1 | 14 | 631 | 0 | 0 | 0 |
+| [lanetracks](focused/lanetracks.json.gz) | 161 / 331 (48.64%) | 183 / 331 (55.29%) | 23 | 1 | 0 | 0 | 306 | 1 | 0 | 0 |
+| [autorepeat](focused/autorepeat.json.gz) | 147 / 281 (52.31%) | 247 / 281 (87.90%) | 100 | 0 | 0 | 0 | 137 | 0 | 0 | 0 |
+| [lanesdir](focused/lanesdir.json.gz) | 18 / 123 (14.63%) | 22 / 123 (17.89%) | 4 | 0 | 0 | 0 | 23 | 0 | 0 | 0 |
+| [lanepack](focused/lanepack.json.gz) | 104 / 140 (74.29%) | 109 / 140 (77.86%) | 5 | 0 | 0 | 0 | 4 | 0 | 0 | 0 |
+| [revtrack](focused/revtrack.json.gz) | 114 / 196 (58.16%) | 140 / 196 (71.43%) | 26 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [revfill](focused/revfill.json.gz) | 175 / 290 (60.34%) | 244 / 290 (84.14%) | 69 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [flowedges](focused/flowedges.json.gz) | 944 / 1,251 (75.46%) | 965 / 1,251 (77.14%) | 21 | 0 | 2 | 0 | 61 | 0 | 0 | 0 |
+| [inlinebasis](focused/inlinebasis.json.gz) | 531 / 608 (87.34%) | 534 / 608 (87.83%) | 3 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [orthorepeat](focused/orthorepeat.json.gz) | 700 / 910 (76.92%) | 701 / 910 (77.03%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [subpref](focused/subpref.json.gz) | 294 / 552 (53.26%) | 295 / 552 (53.44%) | 10 | 9 | 9 | 7 | 92 | 2 | 0 | 0 |
+| [subtracks](focused/subtracks.json.gz) | 230 / 476 (48.32%) | 213 / 476 (44.75%) | 28 | 45 | 6 | 12 | 9 | 27 | 0 | 0 |
+| [subnames](focused/subnames.json.gz) | 213 / 476 (44.75%) | 223 / 476 (46.85%) | 10 | 0 | 4 | 0 | 1 | 0 | 0 | 0 |
+| [subclamp](focused/subclamp.json.gz) | 223 / 476 (46.85%) | 231 / 476 (48.53%) | 11 | 3 | 4 | 2 | 1 | 1 | 0 | 0 |
+| [subcssom](focused/subcssom.json.gz) | 231 / 476 (48.53%) | 240 / 476 (50.42%) | 10 | 1 | 3 | 1 | 82 | 1 | 0 | 0 |
+| [subedges](focused/subedges.json.gz) | 240 / 476 (50.42%) | 256 / 476 (53.78%) | 16 | 0 | 12 | 0 | 29 | 0 | 0 | 0 |
+| [substretch](focused/substretch.json.gz) | 256 / 476 (53.78%) | 261 / 476 (54.83%) | 5 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [sublanes](focused/sublanes.json.gz) | 261 / 476 (54.83%) | 269 / 476 (56.51%) | 20 | 12 | 3 | 1 | 0 | 0 | 0 | 0 |
+| [subrows](focused/subrows.json.gz) | 269 / 476 (56.51%) | 300 / 476 (63.03%) | 34 | 3 | 4 | 1 | 0 | 0 | 0 | 0 |
+| [submeasure](focused/submeasure.json.gz) | 300 / 476 (63.03%) | 318 / 476 (66.81%) | 22 | 4 | 5 | 3 | 3 | 3 | 0 | 0 |
+| [subfixed](focused/subfixed.json.gz) | 318 / 476 (66.81%) | 335 / 476 (70.38%) | 17 | 0 | 7 | 0 | 4 | 0 | 0 | 0 |
+| [subcontain](focused/subcontain.json.gz) | 39 / 53 (73.58%) | 44 / 53 (83.02%) | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [subcontrib](focused/subcontrib.json.gz) | 340 / 476 (71.43%) | 366 / 476 (76.89%) | 29 | 3 | 17 | 0 | 23 | 0 | 0 | 0 |
+| [subreuse](focused/subreuse.json.gz) | 366 / 476 (76.89%) | 367 / 476 (77.10%) | 1 | 0 | 1 | 0 | 6 | 0 | 0 | 0 |
+| [suboverflow](focused/suboverflow.json.gz) | 367 / 476 (77.10%) | 368 / 476 (77.31%) | 2 | 1 | 2 | 1 | 0 | 1 | 0 | 0 |
+| [subempty](focused/subempty.json.gz) | 368 / 476 (77.31%) | 370 / 476 (77.73%) | 3 | 1 | 2 | 1 | 2 | 1 | 0 | 0 |
+| [gridinputs](focused/gridinputs.json.gz) | 2,812 / 3,384 (83.10%) | 2,810 / 3,384 (83.04%) | 0 | 2 | 0 | 2 | 0 | 0 | 0 | 0 |
+| [shapepref](focused/shapepref.json.gz) | 56 / 399 (14.04%) | 139 / 399 (34.84%) | 83 | 0 | 77 | 0 | 5,358 | 0 | 0 | 0 |
+| [shapebox](focused/shapebox.json.gz) | 139 / 399 (34.84%) | 157 / 399 (39.35%) | 18 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
+| [shapeinset](focused/shapeinset.json.gz) | 157 / 399 (39.35%) | 167 / 399 (41.85%) | 12 | 2 | 11 | 0 | 0 | 0 | 0 | 0 |
+| [shapegeom](focused/shapegeom.json.gz) | 165 / 420 (39.29%) | 165 / 420 (39.29%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [shapecurve](focused/shapecurve.json.gz) | 167 / 399 (41.85%) | 214 / 399 (53.63%) | 49 | 2 | 49 | 0 | 0 | 0 | 0 | 0 |
+| [shaperound](focused/shaperound.json.gz) | 214 / 399 (53.63%) | 249 / 399 (62.41%) | 36 | 1 | 36 | 1 | 4 | 0 | 0 | 0 |
+| [shapemargin](focused/shapemargin.json.gz) | 249 / 399 (62.41%) | 281 / 399 (70.43%) | 32 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
+| [shapepoly](focused/shapepoly.json.gz) | 281 / 399 (70.43%) | 293 / 399 (73.43%) | 12 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
+| [polymargin](focused/polymargin.json.gz) | 21 / 47 (44.68%) | 26 / 47 (55.32%) | 6 | 1 | 6 | 1 | 1 | 1 | 0 | 0 |
+| [shaperetry](focused/shaperetry.json.gz) | 178 / 211 (84.36%) | 183 / 211 (86.73%) | 5 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [gradmask](focused/gradmask.json.gz) | 23 / 48 (47.92%) | 39 / 48 (81.25%) | 16 | 0 | 12 | 0 | 0 | 0 | 0 | 0 |
+| [gradcircle](focused/gradcircle.json.gz) | 39 / 48 (81.25%) | 43 / 48 (89.58%) | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 0 |
+| [halfshape](focused/halfshape.json.gz) | 52 / 69 (75.36%) | 64 / 69 (92.75%) | 12 | 0 | 0 | 0 | 8 | 0 | 0 | 0 |
+| [contours](focused/contours.json.gz) | 329 / 399 (82.46%) | 330 / 399 (82.71%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [shapecommands](focused/shapecommands.json.gz) | 44 / 81 (54.32%) | 49 / 81 (60.49%) | 5 | 0 | 2 | 0 | 138 | 0 | 0 | 0 |
+| [floatpath](focused/floatpath.json.gz) | 49 / 81 (60.49%) | 58 / 81 (71.60%) | 9 | 0 | 0 | 0 | 4 | 0 | 0 | 0 |
+| [linezero](focused/linezero.json.gz) | 551 / 624 (88.30%) | 552 / 624 (88.46%) | 1 | 0 | 1 | 0 | 2 | 0 | 0 | 0 |
+| [queryrand](focused/queryrand.json.gz) | 63 / 99 (63.64%) | 63 / 99 (63.64%) | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 |
+| [floatfast](focused/floatfast.json.gz) | 552 / 624 (88.46%) | 552 / 624 (88.46%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [anchorprops](focused/anchorprops.json.gz) | 82 / 564 (14.54%) | 116 / 564 (20.57%) | 35 | 1 | 32 | 1 | 9,194 | 17 | 0 | 0 |
+| [attrrand](focused/attrrand.json.gz) | 64 / 99 (64.65%) | 65 / 99 (65.66%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [anchorflow](focused/anchorflow.json.gz) | 116 / 564 (20.57%) | 144 / 564 (25.53%) | 32 | 4 | 28 | 4 | 1,454 | 6 | 0 | 0 |
+| [anchorabs](focused/anchorabs.json.gz) | 144 / 564 (25.53%) | 149 / 564 (26.42%) | 10 | 5 | 9 | 5 | 32 | 3 | 0 | 0 |
+| [anchorshadow](focused/anchorshadow.json.gz) | 23 / 81 (28.40%) | 25 / 81 (30.86%) | 3 | 1 | 3 | 0 | 4 | 1 | 0 | 0 |
+| [anchorbound](focused/anchorbound.json.gz) | 25 / 81 (30.86%) | 30 / 81 (37.04%) | 5 | 0 | 5 | 0 | 20 | 0 | 0 | 0 |
+| [anchortrees](focused/anchortrees.json.gz) | 30 / 81 (37.04%) | 30 / 81 (37.04%) | 1 | 1 | 0 | 1 | 1 | 1 | 0 | 0 |
+| [anchorlength](focused/anchorlength.json.gz) | 16 / 59 (27.12%) | 16 / 59 (27.12%) | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 0 |
+| [anchordim](focused/anchordim.json.gz) | 16 / 59 (27.12%) | 22 / 59 (37.29%) | 6 | 0 | 6 | 0 | 53 | 0 | 0 | 0 |
+| [anchorarea](focused/anchorarea.json.gz) | 26 / 130 (20.00%) | 47 / 130 (36.15%) | 23 | 2 | 21 | 2 | 201 | 7 | 0 | 0 |
+| [anchorcenter](focused/anchorcenter.json.gz) | 47 / 130 (36.15%) | 63 / 130 (48.46%) | 17 | 1 | 17 | 1 | 18 | 0 | 0 | 0 |
+| [inflowcenter](focused/inflowcenter.json.gz) | 63 / 130 (48.46%) | 64 / 130 (49.23%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [areatry](focused/areatry.json.gz) | 62 / 186 (33.33%) | 64 / 186 (34.41%) | 2 | 0 | 2 | 0 | 13 | 0 | 0 | 0 |
+| [tryrule](focused/tryrule.json.gz) | 64 / 186 (34.41%) | 83 / 186 (44.62%) | 22 | 3 | 22 | 2 | 282 | 26 | 0 | 0 |
+| [tryorder](focused/tryorder.json.gz) | 83 / 186 (44.62%) | 87 / 186 (46.77%) | 4 | 0 | 3 | 0 | 27 | 0 | 0 | 0 |
+| [anchorlayer](focused/anchorlayer.json.gz) | 70 / 130 (53.85%) | 73 / 130 (56.15%) | 3 | 0 | 3 | 0 | 1 | 0 | 0 | 0 |
+| [anchorfunc](focused/anchorfunc.json.gz) | 37 / 72 (51.39%) | 40 / 72 (55.56%) | 3 | 0 | 3 | 0 | 10 | 0 | 0 | 0 |
+| [anchorcssom](focused/anchorcssom.json.gz) | 40 / 72 (55.56%) | 40 / 72 (55.56%) | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 0 |
+| [anchorfast](focused/anchorfast.json.gz) | 115 / 206 (55.83%) | 115 / 206 (55.83%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [trydirty](focused/trydirty.json.gz) | 49 / 85 (57.65%) | 51 / 85 (60.00%) | 2 | 0 | 2 | 0 | 3 | 0 | 0 | 0 |
+| [anchorscroll](focused/anchorscroll.json.gz) | 52 / 173 (30.06%) | 60 / 173 (34.68%) | 8 | 0 | 8 | 0 | 3 | 0 | 0 | 0 |
+| [anchorfocus](focused/anchorfocus.json.gz) | 59 / 102 (57.84%) | 65 / 102 (63.73%) | 6 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [trybounds](focused/trybounds.json.gz) | 104 / 186 (55.91%) | 105 / 186 (56.45%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [columnfill](focused/columnfill.json.gz) | 25 / 62 (40.32%) | 27 / 62 (43.55%) | 2 | 0 | 0 | 0 | 41 | 0 | 0 | 0 |
+| [columnbreak](focused/columnbreak.json.gz) | 36 / 75 (48.00%) | 44 / 75 (58.67%) | 8 | 0 | 1 | 0 | 169 | 0 | 0 | 0 |
+| [linebreaks](focused/linebreaks.json.gz) | 44 / 75 (58.67%) | 48 / 75 (64.00%) | 4 | 0 | 4 | 0 | 208 | 0 | 0 | 0 |
+| [columnwidth](focused/columnwidth.json.gz) | 51 / 183 (27.87%) | 53 / 183 (28.96%) | 3 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnlines](focused/columnlines.json.gz) | 89 / 223 (39.91%) | 99 / 223 (44.39%) | 19 | 9 | 16 | 4 | 12 | 0 | 0 | 0 |
+| [columnseq](focused/columnseq.json.gz) | 37 / 75 (49.33%) | 40 / 75 (53.33%) | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnfloats](focused/columnfloats.json.gz) | 40 / 90 (44.44%) | 42 / 90 (46.67%) | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnblocks](focused/columnblocks.json.gz) | 85 / 353 (24.08%) | 116 / 353 (32.86%) | 35 | 4 | 19 | 1 | 2 | 0 | 0 | 0 |
+| [columnintrinsic](focused/columnintrinsic.json.gz) | 70 / 113 (61.95%) | 72 / 113 (63.72%) | 5 | 3 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [columnspan](focused/columnspan.json.gz) | 110 / 194 (56.70%) | 116 / 194 (59.79%) | 7 | 1 | 3 | 0 | 0 | 0 | 0 | 0 |
+| [columnrows](focused/columnrows.json.gz) | 116 / 194 (59.79%) | 120 / 194 (61.86%) | 6 | 2 | 2 | 2 | 0 | 0 | 0 | 0 |
+| [columnscope](focused/columnscope.json.gz) | 41 / 65 (63.08%) | 42 / 65 (64.62%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnsplit](focused/columnsplit.json.gz) | 133 / 392 (33.93%) | 139 / 392 (35.46%) | 8 | 2 | 4 | 0 | 1 | 2 | 0 | 0 |
+| [columnanchors](focused/columnanchors.json.gz) | 36 / 78 (46.15%) | 39 / 78 (50.00%) | 3 | 0 | 3 | 0 | 5 | 0 | 0 | 0 |
+| [columnposition](focused/columnposition.json.gz) | 123 / 320 (38.44%) | 126 / 320 (39.38%) | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnmarker](focused/columnmarker.json.gz) | 19 / 36 (52.78%) | 21 / 36 (58.33%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [ruleprops](focused/ruleprops.json.gz) | 16 / 116 (13.79%) | 23 / 116 (19.83%) | 7 | 0 | 7 | 0 | 271 | 0 | 0 | 0 |
+| [columnpaint](focused/columnpaint.json.gz) | 23 / 116 (19.83%) | 51 / 116 (43.97%) | 28 | 0 | 25 | 0 | 0 | 0 | 0 | 0 |
+| [ruleserialize](focused/ruleserialize.json.gz) | 51 / 116 (43.97%) | 53 / 116 (45.69%) | 2 | 0 | 1 | 0 | 7 | 0 | 0 | 0 |
+| [columninside](focused/columninside.json.gz) | 91 / 155 (58.71%) | 93 / 155 (60.00%) | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnheight](focused/columnheight.json.gz) | 22 / 119 (18.49%) | 26 / 119 (21.85%) | 4 | 0 | 0 | 0 | 208 | 0 | 0 | 0 |
+| [columnwrap](focused/columnwrap.json.gz) | 26 / 119 (21.85%) | 38 / 119 (31.93%) | 12 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [columnlimit](focused/columnlimit.json.gz) | 21 / 43 (48.84%) | 22 / 43 (51.16%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnspanrow](focused/columnspanrow.json.gz) | 102 / 232 (43.97%) | 104 / 232 (44.83%) | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnfast](focused/columnfast.json.gz) | 243 / 439 (55.35%) | 243 / 439 (55.35%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnfraction](focused/columnfraction.json.gz) | 165 / 348 (47.41%) | 166 / 348 (47.70%) | 1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 |
+| [columnparagraph](focused/columnparagraph.json.gz) | 244 / 439 (55.58%) | 254 / 439 (57.86%) | 11 | 1 | 8 | 1 | 0 | 0 | 0 | 0 |
+| [columnkeeps](focused/columnkeeps.json.gz) | 155 / 305 (50.82%) | 162 / 305 (53.11%) | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columncontain](focused/columncontain.json.gz) | 147 / 190 (77.37%) | 151 / 190 (79.47%) | 4 | 0 | 4 | 0 | 1 | 0 | 0 | 0 |
+| [columnlegend](focused/columnlegend.json.gz) | 143 / 232 (61.64%) | 146 / 232 (62.93%) | 3 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| [svgdocument](focused/svgdocument.json.gz) | 12 / 59 (20.34%) | 26 / 59 (44.07%) | 14 | 0 | 13 | 0 | 73 | 0 | 0 | 0 |
+| [idboptions](focused/idboptions.json.gz) | 25 / 31 (80.65%) | 25 / 31 (80.65%) | 0 | 0 | 0 | 0 | 6 | 0 | 0 | 0 |
+| [idbrecords](focused/idbrecords.json.gz) | 21 / 33 (63.64%) | 30 / 33 (90.91%) | 9 | 0 | 0 | 0 | 228 | 0 | 0 | 0 |
+| [editjoins](focused/editjoins.json.gz) | 0 / 19 (0.00%) | 14 / 19 (73.68%) | 14 | 0 | 13 | 0 | 513 | 0 | 0 | 0 |
+| [columndecoration](focused/columndecoration.json.gz) | 82 / 189 (43.39%) | 87 / 189 (46.03%) | 5 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| [idbrequest](focused/idbrequest.json.gz) | 24 / 33 (72.73%) | 27 / 33 (81.82%) | 3 | 0 | 3 | 0 | 24 | 0 | 0 | 0 |
+| [cloneedges](focused/cloneedges.json.gz) | 87 / 189 (46.03%) | 90 / 189 (47.62%) | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [storagereply](focused/storagereply.json.gz) | 29 / 32 (90.62%) | 29 / 32 (90.62%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [storageclose](focused/storageclose.json.gz) | 22 / 31 (70.97%) | 22 / 31 (70.97%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [svgexecution](focused/svgexecution.json.gz) | 82 / 148 (55.41%) | 99 / 148 (66.89%) | 17 | 0 | 9 | 0 | 517 | 0 | 0 | 0 |
+| [columnitems](focused/columnitems.json.gz) | 215 / 1,034 (20.79%) | 309 / 1,034 (29.88%) | 95 | 1 | 44 | 0 | 0 | 0 | 0 | 0 |
+| [mediaerror](focused/mediaerror.json.gz) | 5 / 23 (21.74%) | 12 / 23 (52.17%) | 7 | 0 | 5 | 0 | 84 | 0 | 16 | 0 |
+| [dirbase](focused/dirbase.json.gz) | 16 / 165 (9.70%) | 134 / 165 (81.21%) | 118 | 0 | 114 | 0 | 162 | 0 | 0 | 0 |
+| [dirinvalidation](focused/dirinvalidation.json.gz) | 134 / 165 (81.21%) | 134 / 165 (81.21%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [svgroot](focused/svgroot.json.gz) | 8 / 11 (72.73%) | 9 / 11 (81.82%) | 1 | 0 | 0 | 0 | 6 | 0 | 0 | 0 |
+| [idbindexwrite](focused/idbindexwrite.json.gz) | 18 / 42 (42.86%) | 27 / 42 (64.29%) | 9 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
+| [idbindexread](focused/idbindexread.json.gz) | 13 / 58 (22.41%) | 58 / 58 (100.00%) | 45 | 0 | 33 | 0 | 454 | 0 | 0 | 0 |
+| [idbindexfill](focused/idbindexfill.json.gz) | 29 / 41 (70.73%) | 29 / 41 (70.73%) | 0 | 0 | 0 | 0 | 12 | 14 | 0 | 1 |
+| [idbcursorseek](focused/idbcursorseek.json.gz) | 40 / 40 (100.00%) | 40 / 40 (100.00%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [mediacandidate](focused/mediacandidate.json.gz) | 23 / 27 (85.19%) | 26 / 27 (96.30%) | 3 | 0 | 3 | 0 | 3 | 0 | 0 | 0 |
+| [svggeometry](focused/svggeometry.json.gz) | 4 / 38 (10.53%) | 21 / 38 (55.26%) | 17 | 0 | 15 | 0 | 156 | 0 | 0 | 0 |
+| [idbfinalize](focused/idbfinalize.json.gz) | 14 / 30 (46.67%) | 18 / 30 (60.00%) | 4 | 0 | 4 | 0 | 26 | 0 | 2 | 0 |
+| [idbeventpath](focused/idbeventpath.json.gz) | 24 / 36 (66.67%) | 30 / 36 (83.33%) | 6 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
+| [columntracks](focused/columntracks.json.gz) | 309 / 1,034 (29.88%) | 334 / 1,034 (32.30%) | 27 | 2 | 11 | 0 | 0 | 0 | 0 | 0 |
+| [svgstyle](focused/svgstyle.json.gz) | 19 / 37 (51.35%) | 28 / 37 (75.68%) | 9 | 0 | 9 | 0 | 28 | 0 | 0 | 0 |
+| [srcsetselect](focused/srcsetselect.json.gz) | 13 / 19 (68.42%) | 14 / 19 (73.68%) | 1 | 0 | 1 | 0 | 13 | 0 | 1 | 0 |
+| [parserdocument – porttarget](focused/porttarget.json.gz) | 76 / 138 (55.07%) | 83 / 138 (60.14%) | 7 | 0 | 1 | 0 | 17 | 0 | 8 | 0 |
+| [portdetach – nativepromise](focused/nativepromise.json.gz) | 105 / 213 (49.30%) | 108 / 213 (50.70%) | 3 | 0 | 1 | 0 | 114 | 0 | 4 | 0 |
+| [trackmargin](focused/trackmargin.json.gz) | 334 / 1,034 (32.30%) | 336 / 1,034 (32.50%) | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [imageabort – optiongrowth](focused/optiongrowth.json.gz) | 41 / 66 (62.12%) | 44 / 66 (66.67%) | 3 | 0 | 2 | 0 | 25 | 0 | 3 | 0 |
+| [opaqueancestor – reportsample](focused/reportsample.json.gz) | 110 / 134 (82.09%) | 114 / 134 (85.07%) | 4 | 0 | 3 | 0 | 22 | 0 | 5 | 0 |
+| [keymodifiers](focused/keymodifiers.json.gz) | 9 / 14 (64.29%) | 10 / 14 (71.43%) | 1 | 0 | 0 | 0 | 4 | 0 | 1 | 0 |
