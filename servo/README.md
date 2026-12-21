@@ -328,6 +328,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 267. **Canvas pattern sources** apply the tile boundary and global alpha to the source before compositing it over the canvas clip.
 268. **Filtered child indices** expose Stylo’s `:nth-child(An+B of S)` and `:nth-last-child()` matching in experimental builds and recheck sibling groups whose membership can change.
 269. **Sibling-dependent styles** recheck descendant subjects after a sibling mutation and track structural dependencies for direct children of a shadow root.
+270. **Implicit anchors on pseudo-elements** use the originating element’s box for automatic anchor queries and for normal queries with a position area.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -579,6 +580,14 @@ The [checkbox width test](https://github.com/web-platform-tests/wpt/blob/c154e12
 The [sibling combinators](https://drafts.csswg.org/selectors-4/#adjacent-sibling-combinators) and [child indices](https://drafts.csswg.org/selectors-4/#child-index) depend on the inclusive list of DOM siblings. In `.a + .b > .c`, removing an earlier sibling changes the style of `.c` even when that element and its parent are untouched. Preserve Servo’s existing selection of affected siblings and ask for a descendant rematch on structural damage. Keep parent flags on the shadow host, using the actual mutation to walk the correct sibling list. This can rematch more descendants than needed when only the sibling itself is the subject. Drop the patch when upstream handles these structural dependencies in both trees.
 
 The [same 882 URLs](results/focused/siblingsubtree.json.gz) on stages 268 and 269 gained six complete passes and four assertions with no losses. All six pass in Chrome, Firefox and Safari. Three insert-sibling cases and [a nested selector in XML](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/selectors/old-tests/css3-modsel-d2.xml) exercise descendant matching. Both child-index directions also pass inside shadow roots. All seven [subtree checks](bench/sibling-subtrees.html) now pass. The [ordinary and shadow tree probe](bench/sibling-shadow-roots.html) covers 14 selector and tree combinations through removal and reinsertion.
+
+### Implicit anchors on pseudo-elements
+
+[CSS Anchor Positioning](https://drafts.csswg.org/css-anchor-position-1/#implicit) gives a pseudo-element its originating element as an implicit anchor. Keep the full fragment tag so a query can remove its innermost pseudo and identify that origin. During the existing walk of laid-out boxes, collect only the requested origins and union their fragments. Leave explicit names to the scoped name lookup. [Normal](https://drafts.csswg.org/css-anchor-position-1/#position-anchor) uses the implicit anchor only when a position area is set. A boxless origin or one that generates the pseudo’s own containing block supplies no implicit geometry.
+
+The [paired Linux comparison](results/focused/pseudoorigin.json.gz) went from 37 to 46 complete passes on 61 URLs, with 235 of 263 assertions passing, up two. All nine new passes also pass in stable Chrome, Firefox and Safari. No passes were lost. The [dynamic offset test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/anchor-function-pseudo-element-implicit-anchor.html) checks both pseudo-elements after movement. Open the [direct check](bench/pseudo-anchor.html) with experimental features enabled for 14 geometry, fallback and hit-test checks. Seven passed before and all pass after.
+
+Combining a centered position area with an explicit anchor inset still fails in `position-anchor-normal-pseudo-element-implicit-003.html`. Popover anchors, remembered scroll offsets and `match-parent` remain separate. Drop this patch when upstream supports implicit origins across movement, sizing and both keyword modes.
 
 ## Replay a patch
 
