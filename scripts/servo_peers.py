@@ -81,7 +81,8 @@ def render(servo, browsers, runs):
         "|---|---:|---:|---:|",
         *(f"| `{key}` | {group:,} | {lost:,} | {common:,} |" for key, group, lost, common in rows[:LARGEST]),
         "",
-        "See [all areas](areas.csv) and [the URL list](gaps.csv). Each URL variant counts once. "
+        "See [every area with a URL that two peers pass](areas.csv) and [the URL list](gaps.csv). "
+        "Each URL variant counts once. "
         "A full pass needs a standalone PASS or an OK harness with at least one subtest and all "
         "subtests passing. OK in the gap list indicates incomplete subtest success. "
         "Skips, errors, timeouts and crashes count against support.", "",

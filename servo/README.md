@@ -952,6 +952,8 @@ For a full run, replace `--urls` and its argument with `--shard N` for each N fr
 python3 scripts/servo_full.py --save "$stage" "$out"/full-"$stage"-?.json
 python3 scripts/servo_score.py
 python3 scripts/servo_score.py --check
+python3 scripts/servo_peers.py
+python3 scripts/servo_peers.py --check
 python3 scripts/servo_full.py --summary
 ```
 

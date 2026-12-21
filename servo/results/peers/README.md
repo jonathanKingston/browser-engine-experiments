@@ -55,7 +55,7 @@ Each row is disjoint. For example, the Chrome and Firefox row excludes Safari pa
 | `css/css-text` | 1,629 | 150 | 90 |
 | `webrtc` | 148 | 147 | 129 |
 
-See [all areas](areas.csv) and [the URL list](gaps.csv). Each URL variant counts once. A full pass needs a standalone PASS or an OK harness with at least one subtest and all subtests passing. OK in the gap list indicates incomplete subtest success. Skips, errors, timeouts and crashes count against support.
+See [every area with a URL that two peers pass](areas.csv) and [the URL list](gaps.csv). Each URL variant counts once. A full pass needs a standalone PASS or an OK harness with at least one subtest and all subtests passing. OK in the gap list indicates incomplete subtest success. Skips, errors, timeouts and crashes count against support.
 
 ## Reference runs
 
