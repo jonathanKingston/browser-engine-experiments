@@ -194,3 +194,35 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [typedtosum – typedregistered](focused/typedregistered.json.gz) | 291 / 494 (58.91%) | 332 / 494 (67.21%) | 41 | 0 | 35 | 0 | 170 | 0 | 0 | 0 |
 | [typedlistroots – typedtransformroots](focused/typedtransformroots.json.gz) | 332 / 494 (67.21%) | 333 / 494 (67.41%) | 1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |
 | [gridpadding – gridaxes](focused/gridaxes.json.gz) | 3,932 / 5,257 (74.80%) | 3,933 / 5,257 (74.81%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [mathmlpolicy – mathmlspace](focused/mathmlspace.json.gz) | 50 / 216 (23.15%) | 116 / 216 (53.70%) | 69 | 3 | 41 | 2 | 1,513 | 0 | 0 | 0 |
+| [mathmldepth – mathmlrowspace](focused/mathmlrowspace.json.gz) | 86 / 167 (51.50%) | 98 / 167 (58.68%) | 13 | 1 | 9 | 1 | 53 | 4 | 0 | 0 |
+| [idbkeylimit – idbversionvisibility](focused/idbversionvisibility.json.gz) | 104 / 124 (83.87%) | 112 / 124 (90.32%) | 8 | 0 | 8 | 0 | 29 | 0 | 0 | 0 |
+| [mathmlscriptmetrics – mathmlmtd](focused/mathmlmtd.json.gz) | 190 / 320 (59.38%) | 207 / 320 (64.69%) | 30 | 13 | 26 | 8 | 85 | 43 | 0 | 0 |
+| [idbrequestabortbase – idbrekeybase](focused/idbrekeybase.json.gz) | 155 / 185 (83.78%) | 172 / 185 (92.97%) | 17 | 0 | 17 | 0 | 26 | 0 | 0 | 0 |
+| [idbdeletequeue – idbclosewait](focused/idbclosewait.json.gz) | 41 / 51 (80.39%) | 47 / 51 (92.16%) | 6 | 0 | 6 | 0 | 6 | 0 | 0 | 0 |
+| [dutchij – indentlines](focused/indentlines.json.gz) | 833 / 1,043 (79.87%) | 868 / 1,043 (83.22%) | 36 | 1 | 35 | 1 | 133 | 0 | 0 | 0 |
+| [mathmlpaint – mathmlcssflow](focused/mathmlcssflow.json.gz) | 237 / 412 (57.52%) | 251 / 412 (60.92%) | 26 | 12 | 17 | 11 | 157 | 5 | 0 | 0 |
+| [flexdistribution](focused/flexdistribution.json.gz) | 868 / 1,043 (83.22%) | 869 / 1,043 (83.32%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [mathmlfirstletter – mathmlfracpadding](focused/mathmlfracpadding.json.gz) | 265 / 456 (58.11%) | 269 / 456 (58.99%) | 5 | 1 | 3 | 1 | 14 | 0 | 0 | 0 |
+| [idbworkerclose](focused/idbworkerclose.json.gz) | 40 / 50 (80.00%) | 40 / 50 (80.00%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [idbindexsavepoint – idbdropsnapshotbase](focused/idbdropsnapshotbase.json.gz) | 59 / 73 (80.82%) | 59 / 73 (80.82%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [idbworkerwaiters – idbcommittraffic](focused/idbcommittraffic.json.gz) | 235 / 249 (94.38%) | 234 / 249 (93.98%) | 0 | 1 | 0 | 1 | 0 | 1 | 0 | 0 |
+| [mathmloplength – mathmlpadded](focused/mathmlpadded.json.gz) | 93 / 145 (64.14%) | 111 / 145 (76.55%) | 18 | 0 | 16 | 0 | 21 | 0 | 0 | 0 |
+| [idbworkerwake](focused/idbworkerwake.json.gz) | 45 / 56 (80.36%) | 46 / 56 (82.14%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [idbschemaabort – idbfirstread](focused/idbfirstread.json.gz) | 142 / 159 (89.31%) | 151 / 159 (94.97%) | 9 | 0 | 9 | 0 | 15 | 0 | 0 | 0 |
+| [idbcursorreader – idbopenlookup](focused/idbopenlookup.json.gz) | 319 / 327 (97.55%) | 319 / 327 (97.55%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [gridratiomeasure – subareaends](focused/subareaends.json.gz) | 1,268 / 1,591 (79.70%) | 1,276 / 1,591 (80.20%) | 8 | 0 | 6 | 0 | 5 | 0 | 0 | 0 |
+| [mathmloperators – windowelementids](focused/windowelementids.json.gz) | 90 / 212 (42.45%) | 141 / 212 (66.51%) | 54 | 3 | 43 | 0 | 400 | 0 | 0 | 0 |
+| [mediabackendtiming](focused/mediabackendtiming.json.gz) | 9 / 22 (40.91%) | 9 / 22 (40.91%) | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [xmlattribute – svgtextside](focused/svgtextside.json.gz) | 58 / 97 (59.79%) | 59 / 97 (60.82%) | 7 | 6 | 7 | 3 | 0 | 0 | 0 | 0 |
+| [svgdisplay – svgcsssize](focused/svgcsssize.json.gz) | 1,234 / 2,318 (53.24%) | 1,288 / 2,318 (55.57%) | 63 | 9 | 54 | 9 | 228 | 0 | 0 | 0 |
+| [mathmlfractionmetrics – mathmlitempaint](focused/mathmlitempaint.json.gz) | 63 / 119 (52.94%) | 90 / 119 (75.63%) | 27 | 0 | 25 | 0 | 99 | 1 | 0 | 0 |
+| [intrinsicdimensions – backgroundtiles](focused/backgroundtiles.json.gz) | 462 / 786 (58.78%) | 569 / 786 (72.39%) | 115 | 8 | 69 | 5 | 196 | 0 | 0 | 4 |
+| [svgwaiters](focused/svgwaiters.json.gz) | 71 / 107 (66.36%) | 73 / 107 (68.22%) | 3 | 1 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [mathmlvariants – mathmlstretch](focused/mathmlstretch.json.gz) | 71 / 119 (59.66%) | 98 / 119 (82.35%) | 27 | 0 | 17 | 0 | 89 | 0 | 0 | 0 |
+| [rasterbounds – ratiowidth](focused/ratiowidth.json.gz) | 726 / 1,009 (71.95%) | 750 / 1,009 (74.33%) | 25 | 1 | 18 | 0 | 0 | 2 | 4 | 0 |
+| [mathmlassembly – mathmlblockstretch](focused/mathmlblockstretch.json.gz) | 167 / 207 (80.68%) | 185 / 207 (89.37%) | 20 | 2 | 15 | 0 | 94 | 0 | 0 | 0 |
+| [wrapinside – spacefont](focused/spacefont.json.gz) | 1,025 / 1,190 (86.13%) | 1,060 / 1,190 (89.08%) | 35 | 0 | 17 | 0 | 14 | 0 | 0 | 0 |
+| [motionvalues – motionexperimental](focused/motionexperimental.json.gz) | 699 / 1,112 (62.86%) | 776 / 1,112 (69.78%) | 77 | 0 | 67 | 0 | 3,789 | 0 | 0 | 0 |
+| [idbreadreuse](focused/idbreadreuse.json.gz) | 365 / 376 (97.07%) | 363 / 376 (96.54%) | 0 | 2 | 0 | 2 | 0 | 2 | 0 | 0 |
+| [gridpasses](focused/gridpasses.json.gz) | 4,184 / 5,558 (75.28%) | 4,185 / 5,558 (75.30%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |

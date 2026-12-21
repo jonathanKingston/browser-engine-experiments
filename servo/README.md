@@ -324,6 +324,131 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 263. **Transform roots** are released in reverse order if component construction fails.
 264. **Grid padding** chooses once between normal and orthogonal percentage resolution for all four sides.
 265. **Grid axes** borrow the original size constraints in the item’s writing mode. Only measurement inputs and the padding and border sums need to be transposed.
+266. **Resolve link relations for MathML anchors.** MathML links use the same opener and referrer checks as HTML links at activation time.
+267. **Enable MathML Core in experimental servoshell.** The experimental feature switch activates Servo’s existing MathML preference.
+268. **Include MathML hyperlinks in sequential focus.** Focusable MathML links participate in keyboard navigation and default tab order.
+269. **Parse MathML displaystyle and scriptlevel hints.** Explicit signs on script levels change the inherited depth, and updates invalidate the corresponding hints.
+270. **Load the MathML user agent stylesheet with MathML Core.** The extra stylesheet supplies element defaults only when MathML is enabled.
+271. **Use math-auto for MathML identifiers.** Identifiers use mathematical italics by default and respect the normal variant.
+272. **Parse length hints on MathML boxes.** MathML width hints accept lengths and leave percentages and intrinsic keywords to CSS.
+273. **Preserve the requested ascent of mspace.** The height attribute provides a sizing hint and keeps the original ascent when CSS overrides the height.
+274. **Resolve the mspace baseline during layout.** Font and viewport relative ascents use the layout context for the space.
+275. **Clamp computed math depth to its signed range.** Large positive and negative values saturate at the representable limits.
+276. **Read the font’s MATH script scale factors.** The font provides the two script scales when the OpenType table defines them.
+277. **Scale script fonts across math depth changes.** Depth transitions account for the separate first and second script sizes and the fallback scale.
+278. **Apply compact math styling to tables.** Math tables use compact style with centered cells and MathML cell padding.
+279. **Resolve MathML cell spans through table layout.** The table grid uses the same span limits for HTML and MathML cells.
+280. **Center the contents of block math.** A formula that is wider than its block keeps its inline start reachable.
+281. **Ignore inter-element space in native math layout.** The layout builder filters whitespace in formula rows while retaining ordinary CSS layout for display overrides.
+282. **Handle key generator exhaustion asynchronously.** The request reports a constraint error when the next key is out of range.
+283. **Compare string keys by UTF-16 code unit.** Script comparisons agree with the ordering of the stored keys.
+284. **Use the database’s sorted store names in version changes.** Upgrade transactions reuse the database list of object stores.
+285. **Reject an open closed during its upgrade.** Committed changes survive the close, and the open request receives an error.
+286. **Expose the upgraded version after commit.** Connections outside the upgrade transaction observe the last committed version.
+287. **Read OpenType subscript and superscript metrics.** Script layout converts the relevant font constants to app units on demand.
+288. **Share atomic inline placement with math layout.** Formula children reuse the existing baseline and positioned descendant bookkeeping.
+289. **Lay out horizontal formula rows on a common baseline.** Atomic children contribute their intrinsic widths and vertical extents to a single row.
+290. **Position MathML subscripts and superscripts.** The row places a base and its script pairs using shared shift and clearance rules.
+291. **Lay out an implicit row in each MathML cell.** A cell keeps table sizing while its formula children share a baseline.
+292. **Track pending requests until dispatch or abort.** Removing the current request before dispatch lets a cursor reuse it during a success handler.
+293. **Preserve the exception that aborted a transaction.** An explicit abort leaves the cause null, and an uncanceled request error retains its exception.
+294. **Release transactions when a database global is discarded.** The backend can resume queued work when script can no longer report completion.
+295. **Roll back one failed operation within a live transaction.** A canceled constraint error leaves earlier changes available.
+296. **Keep one write transaction across asynchronous batches.** SQLite rolls back uncommitted records and index changes together.
+297. **Recheck generated keys at write time.** Earlier failed requests and other writers can change the next key after the value was cloned.
+298. **Queue deletion behind active connections.** Delete requests wait until the outstanding connections allow deletion.
+299. **Wait only for transactions belonging to a closing connection.** The version change path accounts for connections closed during another handler.
+300. **Capitalize the Dutch IJ digraph as a unit.** ICU’s Dutch mapping preserves source offsets for both letters.
+301. **Use language and surrounding text when mapping case.** Language-sensitive upper and lower case handling includes final sigma and combining marks.
+302. **Resolve flex justification in main-axis order.** The physical sides of a reversed main axis stay distinct from flex start and end.
+303. **Respect safe alignment on an overflowing flex cross axis.** Auto margins retain precedence over the overflow fallback.
+304. **Resolve flex self alignment using the item writing mode.** The existing grid conversion supplies the physical side for self-start and self-end.
+305. **Apply hanging and each-line indentation during measurement and layout.** The two text-indent keywords use the same line and continuation conditions in both paths.
+306. **Visit math children through their line fragments.** Paint and hit testing follow the existing line traversal for atomic children.
+307. **Keep positioned descendants out of the formula argument list.** Out-of-flow children retain their positioning context without occupying a script or base slot.
+308. **Read font metrics for math accents and limits.** Font design units are converted at the current size when a stack needs the constants.
+309. **Place over and under limits around a math base.** The row uses the base and the existing upper and lower arguments to size the stack.
+310. **Read OpenType radical and degree metrics.** Radicals use the font’s spacing and degree raise values when available.
+311. **Position the index of a radical.** The index and base share one placement calculation that limits negative kern.
+312. **Keep normal inline layout for MathML text and CSS children.** Rows composed entirely of ordinary inline boxes use the text layout path.
+313. **Align a failed space distribution at flex start.** Space-between and stretch preserve the reversed main axis, while explicit safe alignment keeps its own fallback.
+314. **Skip first-letter generation in math formatting contexts.** The pseudo-element requires a first formatted line.
+315. **Keep floated math children in their formula row.** Math arguments stay in flow even when a float has changed their computed display.
+316. **Apply the inline padding of a fraction.** The default stylesheet reserves a pixel on each inline edge.
+317. **Clean up database handles on worker termination.** The worker termination path releases handles even when the owner requested the shutdown.
+318. **Share the upgrade writer with index population.** Index extraction can span asynchronous batches without leaving an occupied worker.
+319. **Commit the database version with schema and record changes.** An upgrade publishes its schema, data and version together.
+320. **Drain an abandoned upgrade before starting another.** The next open waits until the outstanding worker releases its SQLite connection.
+321. **Use SQLite rollback for aborted upgrades.** The transaction restores previous records and index identifiers without duplicating the database.
+322. **Retire discarded version change waiters.** A discarded connection no longer leaves the open queue blocked.
+323. **Reject operations submitted after a transaction aborts.** Late script messages cannot reopen a failed transaction.
+324. **Send the commit once script has finished queuing work.** The backend completes outstanding batches and observes the ordering of earlier transactions.
+325. **Resolve math lengths against their originating style.** Percentage bases remain available to the operator layout algorithm.
+326. **Invalidate cached math space ascent after attribute changes.** A changed ascent takes effect even under an overriding CSS height.
+327. **Rebuild table slots after a MathML cell span changes.** Slot changes invalidate neighboring cell placement through the table grid.
+328. **Include math line padding in scrollable overflow.** Overflow follows the line to the container’s inline-end padding.
+329. **Apply mpadded dimensions and offsets to its inner row.** Only padded boxes store the additional inner dimensions.
+330. **Wake the worker event loop during termination.** An idle worker can observe shutdown and release its database connections.
+331. **Abort the upgrade on a schema error.** Changes without a cancelable request roll back with the rest of the upgrade.
+332. **Restore index handles on a schema rollback.** The original handles and names remain available after an aborted deletion.
+333. **Share the first matching key lookup between get and getKey.** The SQL query reads only the requested column from the lowest matching record.
+334. **Reuse a database reader across cursor batches.** The database releases the cached connection once idle.
+335. **Schedule one transaction cleanup at the originating task boundary.** Creating a transaction no longer schedules redundant cleanup work.
+336. **Use the connection ID to find a pending open.** The open request and connection share an identifier, and failed requests no longer need connection callbacks.
+337. **Measure intrinsic columns again when percentage height transfers through a ratio.** Row size can determine a nested grid’s inline contribution even during a width-only measurement.
+338. **Clip named area ends to the shared subgrid lines.** An overlapping area ends at the last shared line, while an area wholly outside the subgrid supplies no implicit name there.
+339. **Resolve MathML operator form and spacing.** The operator dictionary and explicit lengths supply spacing for the inferred or specified form.
+340. **Find the core operator through embellished expressions.** Changes to nested operators update the surrounding row’s spacing and space-like classification.
+341. **Move limits to script positions in compact math.** Eligible operators use the same subscript and superscript placement as explicit scripts.
+342. **Choose limit metrics for the base operator.** The stretch direction of the base affects how the upper and lower gaps are measured.
+343. **Include element IDs from all namespaces in Window named access.** One element matching by both name and ID yields a single object.
+344. **Retain resource timing when the media backend rejects a response.** A successful fetch still supplies timing information when playback cannot start.
+345. **Escape angle brackets when serializing XML attributes.** SVG images containing markup in attribute values round trip through the XML serializer.
+346. **Invalidate decoded inline SVG text after font loading.** Text-bearing images reuse their serialized source and shape their contents with the newly available font.
+347. **Dispatch the outer SVG document load event.** The document sends a non-bubbling load event to its SVG root.
+348. **Follow the reversed path for text on its right side.** The per-run path changes direction before resolving the offset, leaving the shared path intact.
+349. **Keep non-rendering SVG descendants out of CSS box construction.** The outer viewport paints the image while descendant computed display values remain observable.
+350. **Exclude non-rendered SVG subtrees from focus.** The SVG focus path checks rendering eligibility before honoring links and tab order.
+351. **Invalidate the enclosing SVG image when its subtree changes.** Attribute and child updates use the existing serialization invalidation path.
+352. **Use the laid-out viewport of an SVG without a viewBox.** Changes to the outer content size invalidate the serialized percentage basis.
+353. **Read OpenType fraction and stack metrics.** Display and compact formulas select the appropriate numerator and denominator clearances.
+354. **Resolve relative fraction line thickness.** A percentage of the font’s default rule thickness supplies the requested line weight.
+355. **Place numerators and denominators about the math axis.** Stacked fractions share the row machinery and handle a missing bar.
+356. **Paint fraction rules with formula contents.** Fraction lines use the formula’s scrolling and clipping context.
+357. **Paint in-flow math children in block order.** Child backgrounds paint before text so overlapping items do not hide earlier glyphs.
+358. **Preserve natural dimensions when decoding SVG images.** The decoder passes optional lengths and the natural ratio to layout before choosing a concrete viewport.
+359. **Resolve DOM image dimensions from the available SVG metadata.** The default object size supplies missing dimensions for the image getters.
+360. **Fit an embedded SVG viewBox to the requested viewport.** The renderer reuses the SVG aspect-ratio transform when the requested size changes.
+361. **Preserve zero natural dimensions for external SVG images.** Layout can stretch the image while canvas still observes the zero source size.
+362. **Use optional SVG dimensions for background tiles.** The existing background tiler receives the natural ratio and keeps raster image-set density correction.
+363. **Complete outstanding rasterization waits when an SVG is evicted.** A canceled task releases its listeners outside the cache locks, including registrations that race eviction.
+364. **Read precomposed operator variants from OpenType MATH.** Font lookups return available glyph sizes and bounds for an operator.
+365. **Preserve source offsets in a math glyph substitution.** A substituted single glyph keeps the text slice and its original character mapping.
+366. **Select a display-size variant for a large math operator.** A single-glyph operator uses the MATH table of its shaped font, including fallback.
+367. **Use the width of the widest non-stretching limit.** Stretchable limit operators use the same target for measurement and placement.
+368. **Saturate raster dimensions at the device integer limits.** Extreme cover tiles and border images convert each axis independently before the cache applies its pixmap limit.
+369. **Disable painting of an empty SVG viewBox.** Zero-sized viewports skip content conversion while malformed and negative values keep their original handling.
+370. **Resolve object-fit from partial natural dimensions.** The default sizing algorithm accounts for width-only, height-only and ratio-only sources.
+371. **Paint the external SVG background across its viewport.** The root color fills the viewport before the viewBox transform positions the content.
+372. **Transfer a natural block size through the preferred ratio.** A missing inline size can be computed before falling back to the default object size.
+373. **Assemble large math operators from OpenType glyph parts.** The assembly checks the connector geometry and bounds the number of repeated parts.
+374. **Resolve math operator size limits.** The original glyph supplies the percentage basis for minimum and maximum stretch.
+375. **Stretch vertical math operators to their row.** The target uses sibling ascents and descents and respects the operator’s symmetry and size constraints.
+376. **Defer line breaks inside avoiding inline boxes.** The line breaker retains an avoided segment until it fits or must be split.
+377. **Use Greek uppercasing rules for accents and vowels.** The uppercase pass uses surrounding characters and ICU data for the Greek locale.
+378. **Retain word context for rendered text capitalization.** The rendered text query reuses an inline boundary from layout when deciding which character to capitalize.
+379. **Reuse intact glyph slices when trimming line ends.** Lines with no removable whitespace keep their original text slice.
+380. **Reset trailing whitespace levels before bidi reordering.** Mixed-direction lines split the trailing whitespace from the last text slice when needed.
+381. **Exclude retained line-end spaces from justification.** The advance adjustment follows the same boundaries as the count of justification opportunities.
+382. **Choose a font for nonbreaking spaces using unicode-range.** No-break spaces retain their own glyph metrics and existing line-break behavior.
+383. **Connect the motion path preference to Stylo.** The existing offset properties use one opt-in switch in Servo.
+384. **Position and rotate boxes along paths.** The offset distance, anchor and tangent contribute to the same transform used for painting and CSS geometry.
+385. **Resolve ray lengths and starting positions.** The containing block supplies the reference sides and corners.
+386. **Share basic shapes with motion paths.** Use the existing CSS shape resolution for paths, polygons and ellipses.
+387. **Follow rounded edges and inset paths.** Resolve inset offsets and normalize corner radii before traversing the outline.
+388. **Expose motion paths in experimental builds.** The default shell preference remains off.
+389. **Reuse one idle database reader for read-only batches.** The cache retains a connection without a live transaction. Concurrent readers still open their own connections.
+390. **Resolve grid track flags while computing item indices.** Fold the aspect ratio and baseline checks into the existing item traversal and share index resolution with grid lanes.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -545,6 +670,40 @@ The [paired measurements](results/grid-cost.csv) use [nested-8](bench/grid-resiz
 Against the rebuilt stage 144, the pair reduced instructions by 0.54%. The median time change was −0.42% with an interval of −1.06% to +1.70%. The interval includes zero and the timings are sensitive to rebuilds. The pair was still 3.58% slower than the local unpatched base. Skipping measurements with known dimensions was slower and is excluded.
 
 The WPT pair compares stages 263 and 265 on 5,257 grid, alignment and flex URLs. No pass or assertion was lost. The single apparent gain in `flexbox-align-self-baseline-horiz-001a.xhtml` passed on both builds in a nine-page reverse repeat. There is no confirmed support gain from this change.
+
+### MathML layout and link handling
+
+The [789-page comparison](results/batches/gridaxes-mathmlblockstretch.json.gz) runs the same selection at stages 265 and 375. Passes rose from 316 to 692 (40.05% to 87.71%). There were 382 new page passes, six losses and 3,948 new assertion passes against three losses. Timeouts fell from 37 to four. The selection includes link and referrer controls. All 86 referrer-policy pages passed at the end.
+
+Four page losses involve operator spacing. The [MathML Core dictionary](https://www.w3.org/TR/mathml-core/#operator-dictionary) places an infix slash in class K, with no added spacing. The pinned test still expects 4/18 em. U+223F uses the default 5/18 em, while the reference uses 3/18 em. Both `stretchy-munderover` cases compare explicit zero spacing to a reference that acquires spacing from its arrow. Chrome and Safari both fail those two.
+
+Two other page losses, `stretchy-mover-2a` and `stretchy-mover-3`, appeared when a nested row started stretching its core operator. A reduced 25px test grew to 50px and 75px respectively, with unchanged overscript positions. Chrome fails both and Safari passes both. Two additional assertions in `display-2` still disagree on the size of a table under script sizing on macOS. These all count as losses.
+
+### SVG rendering and external image sizes
+
+The [97-page SVG repeat](results/batches/mediabackendtiming-svgwaiters.json.gz) gained 14 pages and lost one. The ten new timeout reports in the first pair cleared. Finishing a canceled raster request now wakes its listeners even if a replacement has already been queued. Before that change, 18 of 39 repeated navigations timed out. After it, 39 of 39 passed. A direct check captured 48 painted frames without a stall. The remaining `textpath-shape-001` mismatch varied between runs.
+
+The [external-image comparison](results/batches/mathmlitempaint-ratiowidth.json.gz) improved from 462 to 594 of 786 with 196 additional assertion passes. A first attempt introduced eight losses including four crashes on extreme tile sizes. Keeping the existing raster size cap and using saturating conversions removed those crashes. The follow-ups cover empty viewports, partial natural dimensions, background painting and aspect ratio transfer. All eight page losses cleared. One unrelated form-control test lost two assertions on the wider selection and passed three times on each build in isolation.
+
+[Viewport controls](results/batches/svgtextside-spacefont.json.gz) still show two skew reference losses. A separate raster trial restored the first. In the second, the box geometry is unchanged. A reduction with only a white rectangle behind a transformed green box reproduced the two extra edge pixels even before the SVG change, one above the allowed channel difference. The comparison keeps both losses. No reference tolerances changed.
+
+### Text, grid and motion paths
+
+The [flex and text repeat](results/batches/idbclosewait-flexdistribution.json.gz) gained 36 of 1,043 pages and 133 assertions, with no losses. The first pair lost a space distribution case. The follow-up preserves the browser behavior for an overflowing reversed axis, with separate handling for explicit safe alignment. The later text batch gained 35 of 1,190 pages and 14 assertions. Motion paths gained 77 of 1,112 pages and 3,789 assertions. Both pairs retained all prior passes.
+
+The grid placement and ratio pair gained eight pages and five assertions on 1,591 URLs. Independent checks improved from 200 to 216 of 216 named placements and from 24 to 72 of 72 orthogonal ratio cases. Folding grid item checks into a single traversal retained all 5,558 previous outcomes except one extra flexbox pass. That case passed on both binaries in three repeats. On the [nested grid workload](bench/grid-resize.html), the median for eight resizes went from 4.188 to 4.160 ms in 30 paired rounds against stage 338. This recovered the cost of the named-area change. It does not establish parity with unpatched Servo.
+
+### IndexedDB transactions and worker lifetimes
+
+The storage tests passed 61 of 61 on both sides of the idle reader change. Reuse is limited to one idle connection per database. Transactions and snapshots end between batches. A two-connection check covered 130 reads, 32 commits and 16 aborts per run. An idle worker can be woken for termination without polling. Media initiator timing now records both audio and video on a dummy backend error. The range-header test still waits for an audio progress event. A request probe recorded both the expected range and identity encoding.
+
+The first cursor optimization improved forward and reverse cursor times but slowed a [burst of 128 reads](bench/indexeddb-readers.html) over 16 simultaneous read-only transactions. Serve the page over localhost with a fresh profile and check for a sum of 576 on each line. Across 22 interleaved rounds, reusing the reader cut the burst from 6.595 to 2.315 ms versus stage 338, retaining the cursor gains. This comparison applies the reader change alone to the same stage. Times are local to this host.
+
+Two pages in the 376-URL reader pair lost the complete-event assertion. Four reruns of the three affected variants recorded one loss, in a different worker. The test submits a cursor request and a count on [separate read-only transactions](https://w3c.github.io/IndexedDB/#transaction-lifetime). In 384 fresh databases per build, the count returned first 57 times before and 13 times after. Upgrade completion order was correct in all 768. The original losses stay in the report.
+
+### Source formatting and measured revisions
+
+For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
 
 ## Replay a patch
 
