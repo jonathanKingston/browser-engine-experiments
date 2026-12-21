@@ -128,7 +128,7 @@ def render():
         "Each row compares two builds on identical URLs. Ranges cover all patches from the first "
         "named stage through the last. Only the combined change was measured for a range. "
         "The runs overlap and vary in scope. "
-        "Use the [full support table](progress.md) for the Ladybird comparison. "
+        "Use the [full support table](progress.md) for the browser comparison. "
         "Priority counts URLs that Chrome Stable and Safari Stable both pass. "
         "A page leaving CRASH can still fail or time out.", "",
         f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. "

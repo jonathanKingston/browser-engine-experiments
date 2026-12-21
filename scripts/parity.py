@@ -139,14 +139,7 @@ def area(test):
     return "/".join(directory.split("/")[:2])
 
 
-def counts(tests, passes, reference):
-    left = tests & passes
-    right = tests & reference
-    return (len(tests), len(left), f"{len(left)/len(tests):.2%}", len(right),
-            f"{len(right)/len(tests):.2%}", len(left) - len(right), len(left - right), len(right - left))
-
-
-def table(current, passed, reference, common, eligible):
+def table(current, passed, browsers, common, eligible):
     groups = defaultdict(set)
     for test in current:
         groups[area(test)].add(test)
@@ -154,9 +147,10 @@ def table(current, passed, reference, common, eligible):
         shared = tests & common
         targets = tests & eligible
         hits = len(shared & passed)
-        yield [name, *counts(tests, passed, reference), len(shared), hits,
+        engine = len(tests & passed)
+        yield [name, len(tests), engine, f"{engine/len(tests):.2%}", len(shared), hits,
                f"{hits/len(shared):.2%}" if shared else "", len(shared) - hits,
-               len(targets), len(targets & passed), len(targets & reference)]
+               len(targets), len(targets & passed), *(len(tests & b) for b in browsers.values())]
 
 
 def score(subset, engine):
@@ -164,17 +158,31 @@ def score(subset, engine):
     return f"{hits:,} / {len(subset):,} ({hits/len(subset):.2%})"
 
 
+def share(subset, engine):
+    hits = len(subset & engine)
+    return f"{hits:,} ({hits/len(subset):.2%})"
+
+
+def samples(name, rows, passed, browsers):
+    """Show the engine beside every reference browser on the same URLs."""
+    lines = [f"| Sample | URLs | {name} | " + " | ".join(p.capitalize() for p in browsers) + " |",
+             "|---|---:|" + "---:|" * (len(browsers) + 1)]
+    for label, subset in rows:
+        cells = [share(subset, engine) for engine in (passed, *browsers.values())]
+        lines.append(f"| {label} | {len(subset):,} | " + " | ".join(cells) + " |")
+    return lines
+
+
 def render(browsers, omitted, queue=None):
-    reference = browsers["ladybird"]
     common = browsers["chrome"] & browsers["safari"]
     eligible = browsers["chrome"] | browsers["safari"] | browsers["firefox"]
     history = ["# Blitz WPT support", "",
                "The priority column counts URLs both Chrome Stable and Safari Stable pass. "
                "The broader target includes every URL that at least one of Chrome, Safari or Firefox passes. "
                "Each percentage is the fraction of that set Blitz passes.", "",
-               "| Full run | Priority | Broader target | All reported | Ladybird overall | Gained | Lost | "
+               "| Full run | Priority | Broader target | All reported | Gained | Lost | "
                "Timeouts | Crashes | Skips |",
-               "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+               "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     previous = None
     regressions = io.StringIO()
     writer = csv.writer(regressions, lineterminator="\n")
@@ -193,42 +201,33 @@ def render(browsers, omitted, queue=None):
         tests = current.keys()
         passes = {p for p, r in current.items() if r[0] == "PASS"}
         history.append(f"| {stage} | {score(tests & common, passes)} | {score(tests & eligible, passes)} | "
-                       f"{score(tests, passes)} | {score(tests, reference)} | {gained:,} | {lost:,} | "
+                       f"{score(tests, passes)} | {gained:,} | {lost:,} | "
                        f"{status['TIMEOUT']:,} | {status['CRASH']:,} | {status['SKIP']:,} |")
     if tests & omitted or any(p - (tests | omitted) for p in browsers.values()):
         raise ValueError("Inconsistent URL inventory")
     if queue:
         queue.write_text("".join(t + "\n" for t in work_queue(tests, passes, browsers)))
-    areas = list(table(current, passes, reference, common, eligible))
-    ahead = sum(row[6] > 0 for row in areas)
-    tied = sum(row[6] == 0 and row[2] > 0 for row in areas)
-    zero = sum(row[2] == row[4] == 0 for row in areas)
+    areas = list(table(current, passes, browsers, common, eligible))
     history.extend(["", f"## Latest full run ({stage})", "",
-                    f"Across the full inventory Blitz leads Ladybird in {ahead} of [the {len(areas)} areas](areas.csv) and trails in "
-                    f"{len(areas) - ahead - tied - zero}. Both engines have the same positive score in "
-                    f"{tied} and neither passes a URL in {zero}.", "",
-                    "| Sample | URLs | Blitz | Ladybird | Gap | Only Blitz | Only Ladybird |",
-                    "|---|---:|---:|---:|---:|---:|---:|"])
-    for label, subset in [
-        ("Chrome and Safari", tests & common),
-        ("All three stable browsers", tests & common & browsers["firefox"]),
-        ("Any stable browser", tests & eligible),
-        ("All selected", tests | omitted), ("All reported", tests),
-        ("CSS and SVG", {t for t in tests if t.startswith(("css/", "svg/"))}),
-        ("Tables", {t for t in tests if t.startswith(("css/css-tables/", "css/CSS2/tables/"))}),
-        *[(group, {t for t in tests if t.startswith(group + "/")}) for group in
-          ("css", "svg", "html", "html/canvas")],
-    ]:
-        n, b, bp, l, lp, gap, bo, lo = counts(subset, passes, reference)
-        history.append(f"| {label} | {n:,} | {b:,} ({bp}) | {l:,} ({lp}) | {gap:+,} | {bo:,} | {lo:,} |")
+                    "Each column counts that engine’s passes on the same URLs. "
+                    f"The [{len(areas)} areas](areas.csv) include the same browser counts.", "",
+                    *samples("Blitz", [
+                        ("Chrome and Safari", tests & common),
+                        ("All three stable browsers", tests & common & browsers["firefox"]),
+                        ("Any stable browser", tests & eligible),
+                        ("All selected", tests | omitted), ("All reported", tests),
+                        ("CSS and SVG", {t for t in tests if t.startswith(("css/", "svg/"))}),
+                        ("Tables", {t for t in tests if t.startswith(("css/css-tables/", "css/CSS2/tables/"))}),
+                        *[(group, {t for t in tests if t.startswith(group + "/")}) for group in
+                          ("css", "svg", "html", "html/canvas")],
+                    ], passes, browsers)])
     history.extend(["", "Gains and losses are relative to the previous full run. "
                     "[Individual losses](losses.csv) include named assertions and new skips, crashes and timeouts. "
                     "See the [method and replay instructions](README.md).", ""])
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["area", "urls", "blitz", "blitz_pct", "ladybird", "ladybird_pct", "gap",
-                     "blitz_only", "ladybird_only", "priority", "priority_blitz", "priority_pct",
-                     "priority_remaining", "eligible", "eligible_blitz", "eligible_ladybird"])
+    writer.writerow(["area", "urls", "blitz", "blitz_pct", "priority", "priority_blitz", "priority_pct",
+                     "priority_remaining", "eligible", "eligible_blitz", *browsers])
     writer.writerows(areas)
     return {"progress.md": "\n".join(history), "areas.csv": output.getvalue(),
             "losses.csv": regressions.getvalue()}

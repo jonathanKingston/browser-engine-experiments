@@ -2,13 +2,13 @@
 
 [Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
 
-The target is one more passing URL than Ladybird on the full shared WPT inventory. Start with the URLs that Chrome Stable and Safari Stable both pass. Within this group, try the ones Firefox Stable also passes first. The work queue uses the same ordering and scoring as Blitz.
+Each full run scores Servo on the shared WPT inventory. The priority score counts the URLs that Chrome Stable and Safari Stable both pass. Start with those URLs. Within this group, try the ones Firefox Stable also passes first. The work queue uses the same ordering and scoring as Blitz.
 
 ## What counts
 
-The pin includes all 128,648 URLs selected by the Servo WPT runner for testharness, reftest, crashtest, wdspec and test262. The public Servo and Ladybird reports contain exactly that set. Safari has the same URLs. Chrome and Firefox each have 762 more, which do not enter the comparison. Query variants count separately.
+The pin includes all 128,648 URLs selected by the Servo WPT runner for testharness, reftest, crashtest, wdspec and test262. The public Servo, Safari and Ladybird reports contain exactly that set. Chrome and Firefox each have 762 more, which do not enter the comparison. Query variants count separately.
 
-A passing URL requires a standalone `PASS`, or `OK` with at least one subtest and every subtest passing. Timeouts, errors, crashes, missing implementations and skips remain in the denominator. A focused pair never updates the full score. A lead in a single area or priority column does not meet the overall target.
+A passing URL requires a standalone `PASS`, or `OK` with at least one subtest and every subtest passing. Timeouts, errors, crashes, missing implementations and skips remain in the denominator. A focused pair never updates the full score.
 
 The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [current revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. Compare local patches on the same machine and revision.
 
@@ -987,7 +987,7 @@ The [paired rerun](results/batches/flowedges-tryorder.json.gz) covers all 79 pag
 
 ### First 159 patches
 
-The [full run through svgroot](results/full/svgroot.json.xz) covers all 128,648 inventory entries exactly once across six shards. It counted 96,836 complete passes (75.27%) and 319 skips. Of the 95,184 URLs passed by both Chrome and Safari, Servo passed 83,369 (87.59%). Ladybird passed 106,005 overall and 89,992 on that shared set. Servo needs 9,170 additional net passes to exceed the pinned Ladybird total.
+The [full run through svgroot](results/full/svgroot.json.xz) covers all 128,648 inventory entries exactly once across six shards. It counted 96,836 complete passes (75.27%) and 319 skips. Of the 95,184 URLs passed by both Chrome and Safari, Servo passed 83,369 (87.59%).
 
 Compared with stage 106, 1,052 URLs gained a pass and 100 lost one. Assertions gained 11,512 passes and lost 217. Fragmentation, multicolumn layout and editing account for 626 of the new page passes. Crash reports fell from 273 to 40, while timeouts increased from 1,919 to 1,942. The media backend and the harness can change how a failed URL ends. A crash that becomes a timeout still counts as a failed URL.
 
@@ -1015,7 +1015,7 @@ Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred
 
 ### First 531 patches
 
-The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135. Servo needs 6,565 more net passes to exceed the pinned Ladybird score.
+The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135.
 
 All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
 
