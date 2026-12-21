@@ -15,6 +15,7 @@ REPORT = DATA / "results/servo.md"
 OVERLAP = RESULTS / "blitz-overlap.csv"
 BASE = "tryorder"
 STAGE = "sanitizerdeclarative"
+FOCUSED_THROUGH = "gridaxes"
 
 
 def select(report, nightly, browsers):
@@ -63,30 +64,47 @@ def snapshot():
     return len(gaps), {url: row[0] for url, row in before.items()}, results, browsers, nightly
 
 
-def latest(results, nightly):
-    """Start from the newest complete measurement, then use later verified pairs."""
+def observations(urls, nightly, through=None):
+    """Use later focused pairs, starting afresh after a newer full run for live queries."""
     stages = {"base": 0, **{step["name"]: i for i, step in enumerate(PINS["patches"], 1)}}
     start = stages[STAGE]
-    current = results.copy()
-    # Most focused checks need no decompression of the full suite.
-    last = json.loads((FULL / "runs.json").read_text())[-1]["stage"]
-    if stages[last] > start:
-        for entry, _, rows in local_runs():
-            if entry["stage"] == last:
-                current = {url: rows[url][0] for url in current}
-        start = stages[last]
+    end = stages[through] if through else len(PINS["patches"])
+    # The saved table describes the focused measurements between two fixed stages.
+    # Live queries can replace the entire selection with the newest full measurement.
+    if through is None:
+        last = json.loads((FULL / "runs.json").read_text())[-1]["stage"]
+        if stages[last] > start:
+            for entry, _, rows in local_runs():
+                if entry["stage"] == last:
+                    yield last, {url: rows[url][0] for url in urls}
+            start = stages[last]
     for previous, group in comparisons(PINS["patches"]):
-        end = group[-1]
-        if stages[end["name"]] > start:
-            _, rows = load_pair(previous, end, nightly)
-            for url in current.keys() & rows.keys():
-                current[url] = rows[url][0]
-    return current
+        step = group[-1]
+        if start < stages[step["name"]] <= end:
+            _, rows = load_pair(previous, step, nightly)
+            touched = urls & rows.keys()
+            if touched:
+                yield step["name"], {url: rows[url][0] for url in touched}
 
 
-def render(gaps, before, results, browsers):
+def progress(results, nightly, through=None):
+    """Track gains and losses against the preceding observation of each URL."""
+    current = results.copy()
+    history = []
+    urls = set(current)
+    for name, measured in observations(urls, nightly, through):
+        old = passing(current)
+        current.update(measured)
+        new = passing(current)
+        history.append((name, len(measured), len(new - old), len(old - new), score(urls, new)))
+    return current, history
+
+
+def render(gaps, before, results, browsers, nightly, through=FOCUSED_THROUGH):
+    current, history = progress(results, nightly, through)
     old = passing(before)
-    new = passing(results)
+    verified = passing(results)
+    new = passing(current)
     urls = set(results)
     areas = defaultdict(set)
     for url in urls:
@@ -97,28 +115,40 @@ def render(gaps, before, results, browsers):
         f"[Servo nightly](../../servo/results/reference.tsv.gz) missed on WPT `{PINS['wpt'][:10]}`. "
         f"Chrome Stable and Safari Stable both passed {len(urls):,} of these. "
         "Each query variant counts separately. This selection favors Blitz by design.", "",
-        f"Servo passed **{score(urls, new)}** on the [complete selection](../../servo/results/blitz-overlap.csv). "
-        f"**{len(urls - new):,} remain**. The [run history](../../servo/README.md#blitz-overlap) "
+        f"Servo passed **{score(urls, verified)}** on the [complete selection](../../servo/results/blitz-overlap.csv). "
+        f"**{len(urls - verified):,} remained**. The [run history](../../servo/README.md#blitz-overlap) "
         "covers changes to the Servo revision, workers and test order. "
         "See [full-suite scores](../../servo/results/progress.md) for overall support.", "",
-        "Gains and losses compare the earlier full run and the focused rerun. "
-        "The last column counts remaining URLs where Firefox Stable also passes.", "",
-        f"| Area | `{BASE}` | `{STAGE}` | Gained | Lost | Remaining | Also Firefox |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "## Later measurements", "",
+        "Each row replaces the previous result for every URL tested in that build. "
+        "Gains and losses count changes in full URL passes. A row testing fewer than "
+        f"{len(urls):,} URLs combines builds, so its total is provisional.", "",
+        "| Build | Tested | Gained | Lost | Passing in selection |",
+        "|---|---:|---:|---:|---:|",
+        f"| `{STAGE}` | {len(urls):,} | — | — | {score(urls, verified)} |",
+    ]
+    for stage, tested, gained, lost, total in history:
+        lines.append(f"| `{stage}` | {tested:,} | {gained:,} | {lost:,} | {total} |")
+    lines += [
+        "", "## Remaining by area", "",
+        f"The last observation of each URL leaves **{len(urls - new):,} remaining**. "
+        "The last column counts those where Firefox Stable also passes.", "",
+        f"| Area | `{BASE}` | `{STAGE}` | Last observed | Remaining | Also Firefox |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     ordered = sorted(areas.items(), key=lambda item: (-len(item[1] - new), item[0]))
     for name, tests in [("All", urls), *ordered]:
         pending = tests - new
-        lines.append(f"| {name} | {score(tests, old)} | {score(tests, new)} | "
-                     f"{len((tests & new) - old):,} | {len((tests & old) - new):,} | "
+        lines.append(f"| {name} | {score(tests, old)} | {score(tests, verified)} | {score(tests, new)} | "
                      f"{len(pending):,} | {len(pending & browsers['firefox']):,} |")
     lines += ["", "## Reproduce", "",
               "Run `python3 scripts/blitz_overlap.py --check` to verify this table against the "
-              f"[paired results](../../servo/results/batches/{BASE}-{STAGE}.json.gz). "
-              "Use `--urls` for the complete selection or `--queue` for remaining URLs. "
+              f"[paired results](../../servo/results/batches/{BASE}-{STAGE}.json.gz) and "
+              "[focused runs](../../servo/results/focused). "
+              f"Use `--urls` for the complete selection or `--queue` for gaps at `{STAGE}`. "
               "Add `--area css/css-text` to narrow either list.", "",
-              "Use `--queue --latest` to include newer full runs and subsequent verified focused pairs. "
-              "That list combines builds and remains provisional until a complete rerun.", ""]
+              "Use `--latest` to print the table with newer full runs and subsequent verified focused pairs. "
+              "Use `--queue --latest` for the corresponding URLs.", ""]
     return "\n".join(lines)
 
 
@@ -131,19 +161,22 @@ def main():
     parser.add_argument("--latest", action="store_true")
     parser.add_argument("--area")
     args = parser.parse_args()
-    if args.latest and not args.queue:
-        parser.error("--latest requires --queue")
+    if args.latest and (args.check or args.urls):
+        parser.error("--latest cannot be combined with --check or --urls")
     if args.area and not (args.urls or args.queue):
         parser.error("--area requires --urls or --queue")
     gaps, before, results, browsers, nightly = snapshot()
     if args.urls or args.queue:
         if args.latest:
-            results = latest(results, nightly)
+            results, _ = progress(results, nightly)
         for url in sorted(results):
             if (args.urls or results[url] != "PASS") and (not args.area or area(url) == args.area):
                 print("/" + url)
         return
-    contents = render(gaps, before, results, browsers)
+    if args.latest:
+        print(render(gaps, before, results, browsers, nightly, through=None), end="")
+        return
+    contents = render(gaps, before, results, browsers, nightly)
     if args.check:
         if REPORT.read_text() != contents:
             raise ValueError(f"Stale {REPORT}")
