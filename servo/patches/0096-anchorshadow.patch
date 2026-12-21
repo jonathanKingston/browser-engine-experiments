@@ -1,0 +1,253 @@
+Subject: [PATCH] servo: Distinguish declaring trees when matching anchor names
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index fdcabefea3b65fbd8d1ff251d56bb24c70611791..6eb51805d51a7e40b21ff151d619dcf9bf1f5e21 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -137,6 +137,9 @@ pub(crate) struct LayoutContext<'a> {
+     /// Bits shared by the layout and style system.
+     pub style_context: SharedStyleContext<'a>,
+ 
++    /// Lazily shared by positioning contexts with named anchors.
++    pub anchor_tree: &'a dyn crate::positioned::AnchorScopes,
++
+     /// Counter output resolved before parallel box construction.
+     pub counter_values: &'a mut CounterValues,
+ 
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index ad4a88454d5756be8301f6c318f15d3da54d7691..f16b6f9efdbbce04aede7477228797680727de5d 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1501,7 +1501,9 @@ impl LayoutThread {
+         }
+ 
+         let mut counter_values = self.counter_values.borrow_mut();
++        let anchor_tree = crate::positioned::AnchorTree::new(root_element);
+         let mut layout_context = LayoutContext {
++            anchor_tree: &anchor_tree,
+             intrinsic_queries: None,
+             query_contributions: Default::default(),
+             counter_values: &mut counter_values,
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index 3e2615340ef030e4283724d30620d62eb2a07333..0e0a573cb1bdc3adf89c271cb1c5e364a27c1465 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -18,6 +18,7 @@ use style::properties::ComputedValues;
+ use style::values::specified::align::AlignFlags;
+ 
+ use self::anchor::{AnchorMap, AnchorQuery};
++pub(crate) use self::anchor::{AnchorScopes, AnchorTree};
+ use crate::PropagatedBoxTreeData;
+ use crate::cell::{ArcRefCell, RefOrAtomicRef};
+ use crate::containing_block::{
+@@ -519,7 +520,13 @@ impl HoistedAbsolutelyPositionedBox {
+         let mut anchors = boxes
+             .iter()
+             .any(|item| AnchorMap::needed(item.absolutely_positioned_box.borrow().context.style()))
+-            .then(|| AnchorMap::collect(fragments, absolute_containing_block));
++            .then(|| {
++                AnchorMap::collect(
++                    fragments,
++                    absolute_containing_block,
++                    layout_context.anchor_tree,
++                )
++            });
+         // Positioned anchors can only be used by boxes laid out later.
+         // Keep independent jobs parallel when no such dependency is possible.
+         // <https://drafts.csswg.org/css-anchor-position-1/#acceptable-anchor-element>
+@@ -585,7 +592,7 @@ impl HoistedAbsolutelyPositionedBox {
+         layout_context: &LayoutContext,
+         hoisted_absolutes_from_children: &mut Vec<HoistedAbsolutelyPositionedBox>,
+         absolute_containing_block: &AbsoluteContainingBlock,
+-        anchors: Option<&AnchorMap>,
++        anchors: Option<&AnchorMap<'_>>,
+     ) -> Fragment {
+         let absolutely_positioned_box = self.absolutely_positioned_box.borrow();
+         let independent_formatting_context = &absolutely_positioned_box.context;
+@@ -636,6 +643,11 @@ impl HoistedAbsolutelyPositionedBox {
+             .filter(|_| AnchorMap::needed(style))
+             .map(|anchors| AnchorQuery {
+                 anchors,
++                node: independent_formatting_context
++                    .base
++                    .base_fragment_info
++                    .tag
++                    .map(|tag| tag.node),
+                 containing_block: containing_block_rect,
+                 writing_mode: containing_block_writing_mode,
+                 style,
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index b0afcfeccc01b87a81af81ff9451e6f20a5f8d13..a78745bd27b738ae5b25cc473d20cb2ecd6d180f 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -5,8 +5,13 @@
+ //! CSS anchor positioning. Box geometry is kept in the containing block's
+ //! content coordinates until an individual positioned box selects its area.
+ 
++use std::sync::OnceLock;
++
+ use app_units::Au;
++use layout_api::{LayoutElement, LayoutNode};
+ use rustc_hash::FxHashMap;
++use script::layout_dom::ServoLayoutElement;
++use style::dom::OpaqueNode;
+ use style::logical_geometry::{PhysicalSide, WritingMode};
+ use style::properties::ComputedValues;
+ use style::rule_tree::CascadeLevel;
+@@ -21,12 +26,52 @@ use crate::fragment_tree::Fragment;
+ use crate::geom::{AuOrAuto, LengthPercentageOrAuto, LogicalSides, PhysicalRect, PhysicalSides};
+ use crate::style_ext::ComputedValuesExt;
+ 
+-#[derive(Default)]
+-pub(super) struct AnchorMap {
+-    boxes: FxHashMap<(CascadeLevel, DashedIdent), PhysicalRect<Au>>,
++/// A fragment identifies its node with an opaque handle. Index layout
++/// elements at most once per reflow, and only when a name must be resolved.
++/// The index never outlives the layout DOM borrows.
++pub(crate) struct AnchorTree<'dom> {
++    root: ServoLayoutElement<'dom>,
++    nodes: OnceLock<FxHashMap<OpaqueNode, ServoLayoutElement<'dom>>>,
++}
++
++impl<'dom> AnchorTree<'dom> {
++    pub(crate) fn new(root: ServoLayoutElement<'dom>) -> Self {
++        Self {
++            root,
++            nodes: OnceLock::new(),
++        }
++    }
++}
++
++pub(crate) trait AnchorScopes: Sync {
++    fn scope(&self, node: OpaqueNode, level: CascadeLevel) -> Option<OpaqueNode>;
++}
++
++impl AnchorScopes for AnchorTree<'_> {
++    fn scope(&self, node: OpaqueNode, level: CascadeLevel) -> Option<OpaqueNode> {
++        let nodes = self.nodes.get_or_init(|| {
++            let mut nodes = FxHashMap::default();
++            let mut pending = vec![self.root];
++            while let Some(element) = pending.pop() {
++                let node = element.as_node();
++                nodes.insert(node.opaque(), element);
++                pending.extend(
++                    node.flat_tree_children()
++                        .filter_map(|child| child.as_element()),
++                );
++            }
++            nodes
++        });
++        nodes.get(&node)?.anchor_tree_scope(level)
++    }
++}
++
++pub(super) struct AnchorMap<'a> {
++    tree: &'a dyn AnchorScopes,
++    boxes: FxHashMap<(Option<OpaqueNode>, DashedIdent), PhysicalRect<Au>>,
+ }
+ 
+-impl AnchorMap {
++impl<'a> AnchorMap<'a> {
+     pub(super) fn needed(style: &ComputedValues) -> bool {
+         let pos = style.get_position();
+         [&pos.top, &pos.right, &pos.bottom, &pos.left]
+@@ -40,12 +85,14 @@ impl AnchorMap {
+ 
+     pub(super) fn add(&mut self, fragment: &Fragment) {
+         fragment.find::<()>(&PhysicalRect::zero(), 0, &mut |child, _, parent| {
+-            if let Fragment::Box(child) | Fragment::Float(child) = child {
++            if let Fragment::Box(child) | Fragment::Float(child) = child &&
++                let Some(tag) = child.base.tag
++            {
+                 let style = child.style();
+                 let names = &style.get_box().anchor_name;
+                 for name in names.value.0.iter() {
+                     self.boxes.insert(
+-                        (names.scope, name.clone()),
++                        (self.tree.scope(tag.node, names.scope), name.clone()),
+                         child.border_rect().translate(parent.origin.to_vector()),
+                     );
+                 }
+@@ -55,19 +102,28 @@ impl AnchorMap {
+     }
+ 
+     /// <https://drafts.csswg.org/css-anchor-position-1/#target-anchor-element>
+-    pub(super) fn collect(fragments: &[Fragment], cb: &AbsoluteContainingBlock) -> Self {
+-        let mut anchors = Self::default();
++    pub(super) fn collect(
++        fragments: &[Fragment],
++        cb: &AbsoluteContainingBlock,
++        tree: &'a dyn AnchorScopes,
++    ) -> Self {
++        let mut anchors = Self {
++            tree,
++            boxes: FxHashMap::default(),
++        };
+         for fragment in fragments {
+             anchors.add(fragment);
+         }
+         // An ancestor takes precedence over later descendants with the same name.
+-        if let AbsoluteContainingBlock::Fragment(fragment) = cb {
++        if let AbsoluteContainingBlock::Fragment(fragment) = cb &&
++            let Some(tag) = fragment.base.tag
++        {
+             let style = fragment.style();
+             let names = &style.get_box().anchor_name;
+             for name in names.value.0.iter() {
+                 let offset = fragment.content_rect().origin.to_vector();
+                 anchors.boxes.insert(
+-                    (names.scope, name.clone()),
++                    (tree.scope(tag.node, names.scope), name.clone()),
+                     fragment.border_rect().translate(-offset),
+                 );
+             }
+@@ -77,7 +133,8 @@ impl AnchorMap {
+ }
+ 
+ pub(super) struct AnchorQuery<'a> {
+-    pub anchors: &'a AnchorMap,
++    pub anchors: &'a AnchorMap<'a>,
++    pub node: Option<OpaqueNode>,
+     pub containing_block: PhysicalRect<Au>,
+     pub writing_mode: WritingMode,
+     pub style: &'a ComputedValues,
+@@ -94,9 +151,10 @@ impl AnchorQuery<'_> {
+         } else {
+             (name.scope, &name.value)
+         };
++        let tree = self.anchors.tree.scope(self.node?, scope);
+         self.anchors
+             .boxes
+-            .get(&(scope, id.clone()))
++            .get(&(tree, id.clone()))
+             .map(|rect| rect.translate(-self.containing_block.origin.to_vector()))
+     }
+ 
+diff --git a/components/script/layout_dom/servo_layout_element.rs b/components/script/layout_dom/servo_layout_element.rs
+index 731f1e25c1c00677cd8a5ac98b6c82f7edf5582f..5981fc53d829e2eeec5ea6fb794de01474a3ed63 100644
+--- a/components/script/layout_dom/servo_layout_element.rs
++++ b/components/script/layout_dom/servo_layout_element.rs
+@@ -18,6 +18,7 @@ use style::attr::AttrValue;
+ use style::context::SharedStyleContext;
+ use style::counter_style::CounterStyleRule;
+ use style::data::{ElementDataMut, ElementDataRef};
++use style::dom::{OpaqueNode, TNode, TShadowRoot};
+ use style::properties::ComputedValues;
+ use style::rule_tree::CascadeLevel;
+ use style::selector_parser::{PseudoElement, PseudoElementCascadeType};
+@@ -75,6 +76,15 @@ impl<'dom> CounterStyleScope<'dom> {
+ }
+ 
+ impl<'dom> ServoLayoutElement<'dom> {
++    /// Return just the identity of the tree declaring an anchor name or
++    /// reference, without exposing the shadow root to layout.
++    pub fn anchor_tree_scope(&self, level: CascadeLevel) -> Option<OpaqueNode> {
++        let element = ServoDangerousStyleElement::from(self.element);
++        level
++            .get_shadow_root_for_scoped(element)
++            .map(|root| root.as_node().opaque())
++    }
++
+     /// Resolve the cascade level of a named counter style, including
+     /// references in rules matching via ::part() or ::slotted().
+     pub fn counter_style_scope(&self, level: CascadeLevel) -> CounterStyleScope<'dom> {

@@ -125,6 +125,31 @@ python3 scripts/servo_score.py --check
 87. **Shape commands** enable Stylo's path and shape grammars for experimental float shapes. Remove when both functions parse and serialize on the upstream pin.
 88. **Path contours** convert Stylo commands to Kurbo geometry and reuse the polygon projection. Preserve line commands during path conversion. Retest relative, curved and multiple subpaths before replacing the approximation.
 89. **Zero-width lines** retain their offset at an oversized float's edge in either direction. Recheck independent formatting contexts before retiring the distinction.
+90. **Style queries** reject random dependencies at computed value time. Drop once Stylo tracks this through value substitution.
+91. **Rectangular floats** skip shape calculations when the float has no active exclusion shape. Keep an ordinary-float timing check on rebase.
+92. **Anchor syntax** connects Servo's existing property preference to the experimental shell configuration. Drop when upstream enables this group.
+93. **Typed attributes** propagate random dependencies through attribute parsing. Retest container style queries when rebasing.
+94. **In-flow anchors** collect border geometry only when a positioned descendant needs it. Resolve inset functions in containing block coordinates.
+95. **Positioned anchors** visit existing dependencies before later boxes. Preserve parallel layout where those dependencies are absent.
+96. **Declaring trees** recover the scope of an anchor name from its declaring cascade level. Replace when layout gets scoped names directly.
+97. **Named boundaries** walk flat-tree scopes, including elements with no box. Retain display-contents and slot tests on rebase.
+98. **Outer scope matching** permits a reference to an ancestor tree's names according to [CSS Scoping](https://drafts.csswg.org/css-shadow-1/#tree-scoped-name). Keep the reverse direction isolated.
+99. **Size references** resolve anchor sizes in insets and margins, including fallback chains. Retire when the common style resolver accepts box geometry.
+100. **Box constraints** resolve anchor sizes before normal preferred, minimum and maximum sizes. Keep the existing box-sizing conversion.
+101. **Position areas** choose physical tracks before resolving percentages. Recheck writing modes and overflow.
+102. **Anchor centering** resolves auto offsets and aligns with the default anchor on the requested axes.
+103. **In-flow alignment** uses center for anchor-center in flex and grid layout, with no anchor lookup.
+104. **Area fallbacks** check available space before laying out positioned children. Replace with upstream option selection when available.
+105. **Named options** reuse Stylo's position-try cascade for rules and flips. Bound the number of candidate styles examined.
+106. **Option ordering** compares usable dimensions and preserves source order for ties. Keep the ordering and dynamic cases on rebase.
+107. **Top layer** orders dependent positioning by the existing top-layer painting order. Recheck modal and popover cases.
+108. **Math functions** substitute references and fallbacks on a copy of the calculation. Leave the shared cascade intact.
+109. **Resolved style** reports used lengths from the positioned fragment for CSSOM queries. Drop when upstream uses the same style for both paths.
+110. **Dependency flag** records whether a box may query anchors and updates that flag on style repair. Keep the resize measurement when rebasing.
+111. **Rule changes** invalidate positioning during the existing restyle walk when fallback rules change.
+112. **Viewport scrolling** attaches the affected axes to the existing scroll tree. A sticky frame holds the other axis still when needed.
+113. **Focus scrolling** follows an anchored fixed subtree when bringing a target into view. Preserve ordinary fixed boxes and scrollParent semantics.
+114. **Bounded sizes** eliminate options that overflow their minimum even before layout. Use cached inline measurements when the block size is bounded.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -191,6 +216,25 @@ The intermediate losses include two half-border radius references, two curve ref
 URL images, radial rings, exact arbitrary path fill rules and general polygon clipping still need work. A shape image can change observable layout. Preserve anonymous CORS fetch and cache semantics before using fetched pixels. The existing float fallback stays in place for unsupported images. The line retry search can miss an earlier fit in a nonmonotonic contour.
 
 The [float resize check](bench/float-resize.html) measures eight synchronous resizes of 24 text sections. Use fragments `#text`, `#plain`, `#circle`, `#polygon`, `#path` and `#gradient` with the same experimental features. After discarding the first sample per launch, a repeated interleaved comparison of 80 samples per build gave 2.2 ms for text and 2.6 ms for plain floats on both builds. An earlier 30-sample check showed plain floats at 2.7 and 3.0 ms. On that shorter run curved paths took 3.0 ms versus 2.6 ms when the shape was ignored. Other new contours took 2.5–2.6 ms. These local measurements overlap other WPT runs and do not establish a performance guarantee.
+
+### Positioning regression checks
+
+The [combined report](results/batches/linezero-trybounds.json.gz) covers 2,231 URLs for stages 90–114. Overall passes rose from 1,502 to 1,701 (67.32% to 76.24%). All 199 gains survived retesting against the initial build. Chrome and Safari both pass 188 of them. There were no URL losses. CSS anchor positioning alone rose from 82 to 279 of 564 (14.54% to 49.47%). The uncompressed report SHA-256 is `3d088ce557d736842a0b438fb3deab912ade0f2e791fc6d305ab153431cb65e5`.
+
+The 11,417 assertion gains and six losses include four renamed assertions in `scrollable-containing-block-dynamic.html`. They now use the actual anchor name instead of `undefined` and all four pass. Two genuine losses reproduced on a 14-page rerun. The fourth target in `anchor-position-multicol-001.html` needs fragmentation. The intersection observer in `anchor-scroll-js-expose.html` needs nested scrolling. Both builds had four timeouts, with the latter replacing `chrome-377324991-crash.html`, which now passes. Errors fell from nine to seven.
+
+After the initial positioning changes, six scroll-to-focus cases, a changing position area and a scrollbar fallback lost their URL pass. Each passes at stage 114. Intermediate gains that still fail include `anchor-center-scroll-003.html`, `anchor-scroll-position-try-012.html` and `anchor-name-in-shadow.html`. The last expects isolation in a direction where the [tree-scoped name rules](https://drafts.csswg.org/css-shadow-1/#tree-scoped-name) allow an outer name. Retest both shadow directions together.
+
+The viewport case uses the existing scroll tree. Inner scroll containers, implicit anchors, cycles, visibility, mixed scrolling contexts and options requiring full intrinsic block layout remain incomplete. Avoid unbounded descendant layout when extending fallback selection. The current limit is five resolved alternatives. Recheck the axes of explicit scrollIntoView calls and anchor functions inside math expressions on rebase.
+
+The [position resize check](bench/position-resize.html) measures eight synchronous resizes of 300 boxes. Use fragments `#plain`, `#named`, `#anchor` and `#area` with experimental features enabled. The table shows median milliseconds on the local machine with WPT active, after discarding the first sample per launch. The first two rows use 80 interleaved samples per build and the other rows use 40. The baseline ignores anchor positioning. The timing differences are small enough to warrant a repeat on a quiet machine.
+
+| Page | Stage 89 | Stage 109 | Stage 110 |
+| --- | ---: | ---: | ---: |
+| Ordinary absolute positioning | 1.61 | 1.63 | 1.62 |
+| Anchor name only | 1.60 | 1.63 | 1.63 |
+| Anchor functions | — | 2.34 | 2.32 |
+| Position area | — | 1.95 | 1.89 |
 
 ## Replay a patch
 

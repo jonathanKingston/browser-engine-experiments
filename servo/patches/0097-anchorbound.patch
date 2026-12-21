@@ -1,0 +1,167 @@
+Subject: [PATCH] servo: Resolve anchor-scope boundaries in the flat tree
+
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index a78745bd27b738ae5b25cc473d20cb2ecd6d180f..fdab03b0b88ebadf71479c542970892346f249e7 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -16,8 +16,8 @@ use style::logical_geometry::{PhysicalSide, WritingMode};
+ use style::properties::ComputedValues;
+ use style::rule_tree::CascadeLevel;
+ use style::values::DashedIdent;
+-use style::values::computed::Inset;
+ use style::values::computed::position::AnchorSide;
++use style::values::computed::{Inset, ScopedName};
+ use style::values::generics::position::{AnchorSideKeyword, TreeScoped};
+ use style::values::specified::position::PositionAnchorKeyword;
+ 
+@@ -31,7 +31,19 @@ use crate::style_ext::ComputedValuesExt;
+ /// The index never outlives the layout DOM borrows.
+ pub(crate) struct AnchorTree<'dom> {
+     root: ServoLayoutElement<'dom>,
+-    nodes: OnceLock<FxHashMap<OpaqueNode, ServoLayoutElement<'dom>>>,
++    nodes: OnceLock<FxHashMap<OpaqueNode, AnchorNode<'dom>>>,
++}
++
++struct AnchorNode<'dom> {
++    element: ServoLayoutElement<'dom>,
++    scope: ScopedName,
++    outer: Option<OpaqueNode>,
++}
++
++#[derive(Clone, Copy, Eq, Hash, PartialEq)]
++pub(crate) struct NameScope {
++    tree: Option<OpaqueNode>,
++    boundary: Option<OpaqueNode>,
+ }
+ 
+ impl<'dom> AnchorTree<'dom> {
+@@ -44,31 +56,86 @@ impl<'dom> AnchorTree<'dom> {
+ }
+ 
+ pub(crate) trait AnchorScopes: Sync {
+-    fn scope(&self, node: OpaqueNode, level: CascadeLevel) -> Option<OpaqueNode>;
++    fn scope(&self, node: OpaqueNode, level: CascadeLevel, name: &DashedIdent)
++    -> Option<NameScope>;
+ }
+ 
+ impl AnchorScopes for AnchorTree<'_> {
+-    fn scope(&self, node: OpaqueNode, level: CascadeLevel) -> Option<OpaqueNode> {
++    fn scope(
++        &self,
++        node: OpaqueNode,
++        level: CascadeLevel,
++        name: &DashedIdent,
++    ) -> Option<NameScope> {
+         let nodes = self.nodes.get_or_init(|| {
+             let mut nodes = FxHashMap::default();
+-            let mut pending = vec![self.root];
+-            while let Some(element) = pending.pop() {
++            // Use flat-tree ancestry. In particular, display:contents
++            // establishes a scope even though it has no fragment.
++            let mut pending = vec![(self.root, None)];
++            while let Some((element, outer)) = pending.pop() {
++                let Some(data) = element.style_data() else {
++                    continue;
++                };
++                let data = data.element_data.borrow();
++                let Some(style) = data.styles.get_primary() else {
++                    continue;
++                };
++                if style.get_box().display.is_none() {
++                    continue;
++                }
+                 let node = element.as_node();
+-                nodes.insert(node.opaque(), element);
++                let scope = &style.get_box().anchor_scope;
++                let mut boundary = outer;
++                if !scope.is_none() {
++                    boundary = Some(node.opaque());
++                }
++                if !scope.is_none() ||
++                    AnchorMap::is_anchor(style) ||
++                    style.get_box().position.is_absolutely_positioned() ||
++                    !data.styles.pseudos.is_empty()
++                {
++                    nodes.insert(
++                        node.opaque(),
++                        AnchorNode {
++                            element,
++                            scope: scope.clone(),
++                            outer,
++                        },
++                    );
++                }
+                 pending.extend(
+                     node.flat_tree_children()
+-                        .filter_map(|child| child.as_element()),
++                        .filter_map(|child| Some((child.as_element()?, boundary))),
+                 );
+             }
+             nodes
+         });
+-        nodes.get(&node)?.anchor_tree_scope(level)
++        // <https://drafts.csswg.org/css-anchor-position-1/#anchor-scope>
++        let mut current = nodes.get(&node)?;
++        let tree = current.element.anchor_tree_scope(level);
++        loop {
++            if current.scope.value.contains(name) &&
++                current.element.anchor_tree_scope(current.scope.scope) == tree
++            {
++                return Some(NameScope {
++                    tree,
++                    boundary: Some(current.element.as_node().opaque()),
++                });
++            }
++            let Some(parent) = current.outer else {
++                return Some(NameScope {
++                    tree,
++                    boundary: None,
++                });
++            };
++            current = nodes.get(&parent)?;
++        }
+     }
+ }
+ 
+ pub(super) struct AnchorMap<'a> {
+     tree: &'a dyn AnchorScopes,
+-    boxes: FxHashMap<(Option<OpaqueNode>, DashedIdent), PhysicalRect<Au>>,
++    boxes: FxHashMap<(NameScope, DashedIdent), PhysicalRect<Au>>,
+ }
+ 
+ impl<'a> AnchorMap<'a> {
+@@ -91,8 +158,11 @@ impl<'a> AnchorMap<'a> {
+                 let style = child.style();
+                 let names = &style.get_box().anchor_name;
+                 for name in names.value.0.iter() {
++                    let Some(scope) = self.tree.scope(tag.node, names.scope, name) else {
++                        continue;
++                    };
+                     self.boxes.insert(
+-                        (self.tree.scope(tag.node, names.scope), name.clone()),
++                        (scope, name.clone()),
+                         child.border_rect().translate(parent.origin.to_vector()),
+                     );
+                 }
+@@ -122,8 +192,11 @@ impl<'a> AnchorMap<'a> {
+             let names = &style.get_box().anchor_name;
+             for name in names.value.0.iter() {
+                 let offset = fragment.content_rect().origin.to_vector();
++                let Some(scope) = tree.scope(tag.node, names.scope, name) else {
++                    continue;
++                };
+                 anchors.boxes.insert(
+-                    (tree.scope(tag.node, names.scope), name.clone()),
++                    (scope, name.clone()),
+                     fragment.border_rect().translate(-offset),
+                 );
+             }
+@@ -151,7 +224,7 @@ impl AnchorQuery<'_> {
+         } else {
+             (name.scope, &name.value)
+         };
+-        let tree = self.anchors.tree.scope(self.node?, scope);
++        let tree = self.anchors.tree.scope(self.node?, scope, id)?;
+         self.anchors
+             .boxes
+             .get(&(tree, id.clone()))
