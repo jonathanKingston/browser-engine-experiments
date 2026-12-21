@@ -78,6 +78,36 @@ python3 scripts/servo_score.py --check
 40. **Image sizes** applies the [HTML default rule for images](https://html.spec.whatwg.org/multipage/rendering.html#images-3) with auto sizes. The attribute match is ASCII case-insensitive and the containment declaration has UA priority. The intrinsic fallback remains overridable. Retire when Servo includes that rule.
 41. **Grid areas** let Servo resolve the fallback aspect ratio of a replaced item when both dimensions come from the grid or specified sizes. Taffy can otherwise transfer a fallback too early. Preserve ratio transfer for one-axis stretch, auto margins and percentage maximum sizes on rebase.
 42. **Orthogonal grids** use definite available inline space for grids and flex containers. Orthogonal block containers retain their shrink-to-fit calculation. Recheck auto-fill repetition inside floated and in-flow vertical parents before retiring this distinction.
+43. **Logical grid axes** adapt the container, children and grid areas to Taffy's horizontal coordinates at the layout boundary. Drop when Taffy accepts the original writing modes. Check logical padding, scrollbars and absolute positioning together.
+44. **Grid self-alignment** resolves physical and self-relative edges, including inherited defaults. Recheck bidirectional and orthogonal items before retiring.
+45. **Grid contributions** measure an orthogonal child in its own axes while percentages keep their grid-area basis. Drop with native mixed-axis sizing.
+46. **Grid lanes** route the experimental display type through Taffy's existing grid lanes algorithm. Keep the default preference off until the layout and CSSOM results agree.
+47. **Grid lane tracks** retain used track positions for resolved style and absolute positioning. Drop once Servo consumes Taffy's detailed lane information upstream.
+48. **Intrinsic auto-repeat** enables the [Grid Level 3 grammar](https://drafts.csswg.org/css-grid-3/#auto-repeat) behind the grid lanes preference. Retest invalid combinations and ordinary grids when Stylo adds it.
+49. **Lane direction** connects the parsed axis and reversal flags to layout. Check changes to the property after initial layout.
+50. **Lane packing** passes dense placement through Taffy's existing flag. Retire when both sparse and dense placement work with explicit lines.
+51. **Track reversal** changes lane selection from the track end. Recheck unequal heights, ties and right-to-left placement when Taffy implements it.
+52. **Fill reversal** positions items from the opposite stacking edge. Check overflow, absolute items and the combination with track reversal before removing it.
+53. **Flow alignment** resolves flow-relative edges against the chosen axis and reversal. Recheck the legacy flex keywords, computed values and logical start and end together.
+54. **Repeat percentage basis** supplies available inline space for percentage min/max constraints during shrink-to-fit. Keep the unresolved intrinsic cache separate. Recheck dynamic containing block changes when removing the extra measurement.
+55. **Orthogonal repetition** distinguishes stretch constraints from intrinsic grid sizing. Recheck auto-fill after changing an orthogonal parent's size.
+56. **Subgrid syntax** connects Stylo's existing [subgrid](https://drafts.csswg.org/css-grid-2/#subgrids) preference to Servo's experimental features. Apply with the layout stages below. Enabling syntax alone changes fallbacks.
+57. **Shared tracks** lend a view of the placed span and line names to the child grid. Servo converts them to its track list in the child's writing mode. Retire with native subgrid track sharing.
+58. **Shared names** bound fixed and auto-fill repeats by the parent span. Test empty groups and very large repeat counts on rebase.
+59. **Placement limits** use hypothetical implicit lines during placement and then clamp to the shared tracks. Check out-of-range and negative lines.
+60. **Resolved subgrid style** serializes the local line groups, including trailing empty groups. Retire once inherited names no longer leak into resolved values.
+61. **Subgrid edges** charge margins, border and padding at outer lines and distribute the difference between child and parent gutters. Check asymmetric and percentage gaps.
+62. **Shared-axis alignment** stretches the item in each shared axis and leaves independent sizing in the other. Recheck auto margins and preferred sizes.
+63. **Subgrids in lanes** supply the placed span before measuring the stacking axis. Auto-placed items omit inherited names. Recheck named lines on both lane axes.
+64. **Shared column widths** update a child's available inline sizes before intrinsic row measurement. Check text wrapping and nested grid resize.
+65. **Initial measurement** supplies the placed span before sizing. This prevents the previous layout's tracks from affecting the next measurement.
+66. **Fixed tracks** expose definite lengths during that measurement. Leave percentage tracks indefinite until their basis is available.
+67. **Subgrid containment** uses Servo's existing formatting context boundary when choosing shared axes. Check size containers and dynamic changes to containment.
+68. **Intrinsic track contributions** pass sizes from shared tracks back to intrinsic parent tracks before expansion. This is still an approximation for spanning descendants. Retire when Taffy sizes descendants as part of the parent grid.
+69. **Subgrid measurement reuse** keeps one previous set of shared inputs with Servo's intrinsic size cache. Clear it with the cached measurement. Retest repeated resizes at several depths if the cache changes.
+70. **Overlapping gutters** preserve the parent's track positions when a wider gap would require negative track sizes. Adjust interior edges after alignment. Recheck both directions and items spanning the full width.
+71. **Empty shared tracks** avoid adding interior gap offsets to zero contributions. The outside edges still include the subgrid's insets. Check oversized gaps and empty cells when rebasing.
+72. **Grid item sizing inputs** reuse the existing item data for final placement. Read self-alignment again because grid lanes override it for measurement. Retire when Taffy avoids the duplicate conversions. Include the grid lanes stretch tests.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -112,6 +142,26 @@ The rules stage lost one assertion in `query-container-name-dynamic.html` and tw
 The [combined report](results/batches/cyclicpadding-orthogrid.json.gz) covers the 377 distinct focused URLs from stages 38 through 42. It went from 221 to 256 passes (58.62% to 67.90%). Both Chrome and Safari pass 17 of the 35 gains. There were 91 assertion gains and no lost passing URLs or assertions. One timeout remained. The uncompressed SHA-256 is `824e6ee8cae2a57be377cb523ae5e472f5d131a2cc8031715a1a263ffd9fb65f`.
 
 These cases include losses found in the first three shards of the first patched full run. In particular, the old engine could pass the image stylesheet comparison while ignoring containment on both sides. Check the computed values and author overrides. Remaining work includes grid baseline groups, the percentage maximum on auto-fill and mixed writing modes.
+
+### Grid and subgrid regression checks
+
+The [combined comparison](results/batches/orthogrid-gridinputs.json.gz) for stages 43–72 goes from 1,804 to 2,810 of 3,384 passing URLs (53.31% to 83.04%). It gains 1,017 URLs and loses 11. Chrome and Safari both pass 217 of the gains and five of the losses. Individual assertions gain 2,475 passes and lose two. This set includes experimental grid lanes cases outside the stable browser intersection. The uncompressed SHA-256 is `ba7430ebc79c446bc0447267068ecfbac3aabf6c46d1f3a880d8be065ea72677`.
+
+Grid lanes and the initial subgrid track implementation lost 40 and 45 URLs respectively at those intermediate steps. The [last two builds rerun on all 122 URLs with a loss at any step](results/batches/subempty-gridinputs.json.gz) agree on every outcome. Two flexbox failures seen when testing stage 72 did not reproduce there. The original results stand. The rerun’s uncompressed SHA-256 is `698b265340c84c3f2c7b695a009ba1f4fdb97761961494b403d2ea3bc76b8888`.
+
+Ten grid losses reproduced. They cover aspect-ratio alignment, row auto-repeat, standalone columns, percentage sizing, nested lane placement, three row line-name cases and one orthogonal subgrid. The two assertion losses involve baseline alignment. Recheck these individually on rebase. Cases where both the test and reference used to ignore a display type can pass before support is added.
+
+The [local resize check](bench/grid-resize.html) takes a fragment such as `#plain`, `#nested-8` or `#shared-12`. Run the same headless builds with experimental features enabled. Each sample measures eight width changes with a synchronous layout read. Discard the first sample and take the median of the remaining eight. These are medians in milliseconds from 16 interleaved runs per build on this machine while WPT was active.
+
+| Page | Before stage 43 | Stage 71 | Stage 72 |
+| --- | ---: | ---: | ---: |
+| Plain grid | 2.48 | 2.56 | 2.50 |
+| Eight nested grids | 4.17 | 4.47 | 4.31 |
+| Four shared grids | 2.29 | 2.29 | 2.25 |
+| Eight shared grids | 3.23 | 3.48 | 3.42 |
+| Twelve shared grids | 4.21 | 4.77 | 4.67 |
+
+The earlier engine ignores subgrid, so the shared cases do different layout work. Ordinary nested grids also show some extra cost. Treat this as a local comparison and repeat it on a quiet machine when assessing performance.
 
 ## Replay a patch
 

@@ -1,0 +1,170 @@
+Subject: [PATCH] servo: Keep the measured subgrid tracks alongside the cached inline sizes
+
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index bde23bc6c6844bdbd888a0ae32b8f5ceac9b5836..ff17752d8a1f52ed35a47fd66362248c729e8bf0 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -36,7 +36,7 @@ use crate::style_ext::{
+     AspectRatio, Clamp, ComputedValuesExt, Display, DisplayInside, LayoutStyle,
+ };
+ use crate::table::Table;
+-use crate::taffy::{Subgrid, TaffyContainer};
++use crate::taffy::{Subgrid, SubgridLayout, TaffyContainer};
+ use crate::{ArcRefCell, PropagatedBoxTreeData};
+ 
+ /// <https://drafts.csswg.org/css-display/#independent-formatting-context>
+@@ -310,7 +310,9 @@ impl IndependentFormattingContext {
+ 
+     pub(crate) fn subgrid(&self) -> Option<&Subgrid> {
+         match &self.contents {
+-            IndependentFormattingContextContents::Grid(grid) => grid.subgrid.as_deref(),
++            IndependentFormattingContextContents::Grid(grid) => {
++                grid.subgrid.as_ref().map(|shared| &*shared.current)
++            },
+             _ => None,
+         }
+     }
+@@ -318,13 +320,25 @@ impl IndependentFormattingContext {
+     /// A change to a shared track can move descendants even if the
+     /// containing block has exactly the same dimensions.
+     pub(crate) fn set_subgrid_tracks(&mut self, tracks: Option<Box<Subgrid>>) {
+-        if let IndependentFormattingContextContents::Grid(grid) = &mut self.contents &&
+-            grid.subgrid != tracks
+-        {
+-            grid.subgrid = tracks;
+-            self.base.clear_fragments_and_dirty_fragment_cache();
+-            *self.base.cached_inline_content_size.borrow_mut() = None;
++        let IndependentFormattingContextContents::Grid(grid) = &mut self.contents else {
++            return;
++        };
++        match (&mut grid.subgrid, tracks) {
++            (None, None) => return,
++            (Some(shared), Some(tracks)) => {
++                if !shared.update(
++                    tracks,
++                    self.base.cached_inline_content_size.borrow().is_some(),
++                ) {
++                    return;
++                }
++            },
++            (_, tracks) => {
++                grid.subgrid = tracks.map(|input| Box::new(SubgridLayout::new(input)));
++                *self.base.cached_inline_content_size.borrow_mut() = None;
++            },
+         }
++        self.base.clear_fragments_and_dirty_fragment_cache();
+     }
+ 
+     pub(crate) fn inline_content_sizes(
+@@ -332,6 +346,12 @@ impl IndependentFormattingContext {
+         layout_context: &LayoutContext,
+         constraint_space: &ConstraintSpace,
+     ) -> InlineContentSizesResult {
++        if let IndependentFormattingContextContents::Grid(grid) = &self.contents &&
++            let Some(shared) = &grid.subgrid &&
++            shared.discard_other_measurement()
++        {
++            *self.base.cached_inline_content_size.borrow_mut() = None;
++        }
+         self.base
+             .inline_content_sizes(layout_context, constraint_space, &self.contents)
+     }
+diff --git a/components/layout/taffy/layout.rs b/components/layout/taffy/layout.rs
+index 90af6384b279b7762749687085218e75df37d2cb..2df7e8bcc115471903c8b340900aefc487c39c4b 100644
+--- a/components/layout/taffy/layout.rs
++++ b/components/layout/taffy/layout.rs
+@@ -515,7 +515,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
+             source_child_nodes: &self.children,
+             specific_layout_info: None,
+             orthogonal_padding_basis: None,
+-            subgrid: self.subgrid.as_deref(),
++            subgrid: self.subgrid.as_ref().map(|shared| &*shared.current),
+             child_specific_layout_infos: vec![None; self.children.len()],
+         };
+ 
+@@ -560,7 +560,7 @@ impl TaffyContainer {
+             source_child_nodes: &self.children,
+             specific_layout_info: None,
+             orthogonal_padding_basis: None,
+-            subgrid: self.subgrid.as_deref(),
++            subgrid: self.subgrid.as_ref().map(|shared| &*shared.current),
+             child_specific_layout_infos: vec![None; self.children.len()],
+         };
+ 
+diff --git a/components/layout/taffy/mod.rs b/components/layout/taffy/mod.rs
+index 56a6af67f6f82d8ad1bc21a4f3024bec1c688e8d..6ccbfeda4e7719f5d62e3f86e59b9d5e9edef864 100644
+--- a/components/layout/taffy/mod.rs
++++ b/components/layout/taffy/mod.rs
+@@ -15,7 +15,7 @@ use style::context::SharedStyleContext;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ pub(crate) use stylo_taffy::TaffyStyloStyle;
+-pub(crate) use subgrid::{Subgrid, subgrid_line_names};
++pub(crate) use subgrid::{Subgrid, SubgridLayout, subgrid_line_names};
+ use taffy::GridItemStyle;
+ 
+ use crate::PropagatedBoxTreeData;
+@@ -49,7 +49,7 @@ pub(crate) struct TaffyContainer {
+     children: Vec<ArcRefCell<TaffyItemBox>>,
+     style: Arc<ComputedValues>,
+     fragment_flags: FragmentFlags,
+-    pub(crate) subgrid: Option<Box<Subgrid>>,
++    pub(crate) subgrid: Option<Box<SubgridLayout>>,
+ }
+ 
+ impl TaffyContainer {
+diff --git a/components/layout/taffy/subgrid.rs b/components/layout/taffy/subgrid.rs
+index 6befdd91a08737f62c44a392852da80bcacf3691..03ccc7ecbb48068599137aa90cb53d44541c02cb 100644
+--- a/components/layout/taffy/subgrid.rs
++++ b/components/layout/taffy/subgrid.rs
+@@ -18,6 +18,50 @@ use taffy::{AbstractAxis, SubgridSpan};
+ use crate::formatting_contexts::IndependentFormattingContext;
+ use crate::geom::{LogicalSides1D, self_start_matches_container};
+ 
++/// The parent's sizing pass can supply provisional tracks, then resolved
++/// tracks for layout, then the same provisional tracks on a later resize.
++/// Keep at most one other input, paired with the existing intrinsic cache.
++#[derive(Debug, MallocSizeOf)]
++pub(crate) struct SubgridLayout {
++    pub(crate) current: Box<Subgrid>,
++    measured: AtomicRefCell<Option<Box<Subgrid>>>,
++}
++
++impl SubgridLayout {
++    pub(crate) fn new(current: Box<Subgrid>) -> Self {
++        Self {
++            current,
++            measured: AtomicRefCell::default(),
++        }
++    }
++
++    pub(crate) fn update(&mut self, tracks: Box<Subgrid>, has_cached_size: bool) -> bool {
++        let measured = self.measured.get_mut();
++        if !has_cached_size {
++            *measured = None;
++        }
++        if tracks == self.current {
++            return false;
++        }
++        if let Some(previous) = measured.take_if(|input| **input == *tracks) {
++            // Restore the per-track contributions along with the size.
++            self.current = previous;
++        } else {
++            let previous = std::mem::replace(&mut self.current, tracks);
++            if has_cached_size && measured.is_none() {
++                *measured = Some(previous);
++            }
++        }
++        true
++    }
++
++    /// When layout actually requests a measurement with different inputs,
++    /// discard the other tracks and the inline size they produced together.
++    pub(crate) fn discard_other_measurement(&self) -> bool {
++        self.measured.borrow_mut().take().is_some()
++    }
++}
++
+ /// Only participating subgrids have parent tracks. The computed style
+ /// continues to hold the authored subgrid value.
+ /// <https://drafts.csswg.org/css-grid-2/#subgrids>
