@@ -1,0 +1,254 @@
+Subject: [PATCH] stylo: Resolve counter rules and fallbacks in their declaring trees
+
+diff --git a/style/counter_style/mod.rs b/style/counter_style/mod.rs
+index bbea3373f2dd942f8b48396c25d776b26b74b7af..83cd0dcebfe0cce837a5302e6e0b9c85aacaa9ff 100644
+--- a/style/counter_style/mod.rs
++++ b/style/counter_style/mod.rs
+@@ -11,6 +11,9 @@ use crate::derives::*;
+ use crate::error_reporting::ContextualParseError;
+ use crate::parser::{Parse, ParserContext};
+ use crate::shared_lock::{SharedRwLockReadGuard, ToCssWithGuard};
++use crate::values::computed::{Context, ToComputedValue};
++#[cfg(feature = "servo")]
++use crate::values::generics::position::TreeScoped;
+ use crate::values::specified::Integer;
+ use crate::values::{AtomString, CustomIdent};
+ use cssparser::{
+@@ -53,19 +56,24 @@ pub enum SymbolsType {
+     Fixed,
+ }
+ 
++/// Keep Servo's reference in the tree of the declaration, including
++/// references in generated content. Gecko uses its native representation.
++#[cfg(feature = "servo")]
++pub type CounterStyleReference = TreeScoped<CustomIdent>;
++#[cfg(feature = "gecko")]
++type CounterStyleReference = CustomIdent;
++
+ /// <https://drafts.csswg.org/css-counter-styles/#typedef-counter-style>
+ ///
+ /// Note that 'none' is not a valid name, but we include this (along with String) for space
+ /// efficiency when storing list-style-type.
+-#[derive(
+-    Clone, Debug, Eq, MallocSizeOf, PartialEq, ToComputedValue, ToCss, ToResolvedValue, ToShmem,
+-)]
++#[derive(Clone, Debug, Eq, MallocSizeOf, PartialEq, ToCss, ToResolvedValue, ToShmem)]
+ #[repr(u8)]
+ pub enum CounterStyle {
+     /// The 'none' value.
+     None,
+     /// `<counter-style-name>`
+-    Name(CustomIdent),
++    Name(CounterStyleReference),
+     /// `symbols()`
+     #[css(function)]
+     Symbols {
+@@ -79,6 +87,23 @@ pub enum CounterStyle {
+     String(AtomString),
+ }
+ 
++// The derived implementation for non-generic types just clones the value.
++// A named reference also needs the cascade level of the declaration.
++impl ToComputedValue for CounterStyle {
++    type ComputedValue = Self;
++
++    fn to_computed_value(&self, context: &Context) -> Self {
++        match self {
++            Self::Name(name) => Self::Name(name.to_computed_value(context)),
++            _ => self.clone(),
++        }
++    }
++
++    fn from_computed_value(computed: &Self) -> Self {
++        computed.clone()
++    }
++}
++
+ #[inline]
+ fn is_symbolic(symbols_type: &SymbolsType) -> bool {
+     *symbols_type == SymbolsType::Symbolic
+@@ -87,35 +112,45 @@ fn is_symbolic(symbols_type: &SymbolsType) -> bool {
+ impl CounterStyle {
+     /// disc value
+     pub fn disc() -> Self {
+-        CounterStyle::Name(CustomIdent(atom!("disc")))
++        Self::named(CustomIdent(atom!("disc")))
+     }
+ 
+     /// decimal value
+     pub fn decimal() -> Self {
+-        CounterStyle::Name(CustomIdent(atom!("decimal")))
++        Self::named(CustomIdent(atom!("decimal")))
++    }
++
++    fn named(name: CustomIdent) -> Self {
++        #[cfg(feature = "servo")]
++        let name = TreeScoped::with_default_level(name);
++        Self::Name(name)
++    }
++
++    fn name(&self) -> Option<&Atom> {
++        let Self::Name(name) = self else { return None };
++        #[cfg(feature = "servo")]
++        let name = &name.value;
++        Some(&name.0)
+     }
+ 
+     /// Is this a bullet? (i.e. `list-style-type: disc|circle|square|disclosure-closed|disclosure-open`)
+     #[inline]
+     pub fn is_bullet(&self) -> bool {
+-        match self {
+-            CounterStyle::Name(CustomIdent(name)) => {
+-                name == &atom!("disc")
+-                    || name == &atom!("circle")
+-                    || name == &atom!("square")
+-                    || name == &atom!("disclosure-closed")
+-                    || name == &atom!("disclosure-open")
+-            },
+-            _ => false,
+-        }
++        self.name().is_some_and(|name| {
++            matches!(
++                *name,
++                atom!("disc")
++                    | atom!("circle")
++                    | atom!("square")
++                    | atom!("disclosure-closed")
++                    | atom!("disclosure-open")
++            )
++        })
+     }
+ 
+     /// Returns whether this is a particular name.
+     pub fn is_name(&self, name: &Atom) -> bool {
+-        match *self {
+-            CounterStyle::Name(CustomIdent(ref n)) => n == name,
+-            _ => false,
+-        }
++        self.name() == Some(name)
+     }
+ }
+ 
+@@ -146,7 +181,7 @@ impl CounterStyle {
+                 if flags.intersects(Flags::ALLOW_NONE) && ident.eq_ignore_ascii_case("none") {
+                     return Ok(Self::None);
+                 }
+-                Ok(Self::Name(counter_style_reference(ident)?))
++                Ok(Self::named(counter_style_reference(ident)?))
+             },
+             Token::Function(name) if name.eq_ignore_ascii_case("symbols") => {
+                 input.parse_nested_block(|input| {
+diff --git a/style/stylist.rs b/style/stylist.rs
+index be6d4f02cdbbeb61af8fc9e369c417005dd0cbf4..bcbaff36b3baf33003f76b4b521638e57a6b1faf 100644
+--- a/style/stylist.rs
++++ b/style/stylist.rs
+@@ -1861,6 +1861,31 @@ impl Stylist {
+             .map(|(rule, _)| rule)
+     }
+ 
++    /// Resolve a tree-scoped counter style. Keep the scope where the rule was
++    /// found so that its extends and fallback names resolve from that tree.
++    /// <https://drafts.csswg.org/css-shadow/#tree-scoped-name-global>
++    #[cfg(feature = "servo")]
++    pub fn lookup_counter_style<'a, S: TShadowRoot + 'a>(
++        &'a self,
++        name: &Atom,
++        scope: &mut Option<S>,
++        guards: &'a StylesheetGuards,
++    ) -> Option<&'a CounterStyleRule> {
++        while let Some(root) = *scope {
++            if let Some(rule) = root
++                .style_data()
++                .and_then(|data| data.extra_data.counter_styles.get(name))
++            {
++                return Some(rule.read_with(guards.author));
++            }
++            *scope = root.host().containing_shadow();
++        }
++        self.iter_extra_data_origins().find_map(|(data, origin)| {
++            let rule = data.counter_styles.get(name)?;
++            Some(rule.read_with(guards.for_origin(origin)))
++        })
++    }
++
+     /// Returns the registered `@position-try-rule` animation for the specified name.
+     #[inline]
+     fn lookup_position_try<'a, E>(
+diff --git a/style/values/generics/counters.rs b/style/values/generics/counters.rs
+index a6f42d70d925c6b54432a0604e2eabdbf62719a2..b8450e7d2a2438821ae78d9e742ff28b81d80b93 100644
+--- a/style/values/generics/counters.rs
++++ b/style/values/generics/counters.rs
+@@ -190,7 +190,7 @@ pub use self::GenericCounters as Counters;
+ 
+ #[inline]
+ fn is_decimal(counter_type: &CounterStyle) -> bool {
+-    *counter_type == CounterStyle::decimal()
++    counter_type.is_name(&atom!("decimal"))
+ }
+ 
+ /// The non-normal, non-none values of the content property.
+diff --git a/style/values/generics/position.rs b/style/values/generics/position.rs
+index 5baac40079d7881cbd41ac511837ca453d05f4d9..23b66fd696ccca5d15d2dffb2241e9c0532fab80 100644
+--- a/style/values/generics/position.rs
++++ b/style/values/generics/position.rs
+@@ -82,6 +82,8 @@ impl<T: IsTreeScoped + PartialEq> PartialEq for TreeScoped<T> {
+     }
+ }
+ 
++impl<T: IsTreeScoped + Eq> Eq for TreeScoped<T> {}
++
+ impl<T> TreeScoped<T> {
+     /// Creates a new `TreeScoped` value.
+     pub fn new(value: T, scope: CascadeLevel) -> Self {
+diff --git a/style/values/mod.rs b/style/values/mod.rs
+index 5689f1fe649313764714110a9bb49cb0950422ca..82d2c679ce7a3cd2d0ffb3f1716cb289bfd66d65 100644
+--- a/style/values/mod.rs
++++ b/style/values/mod.rs
+@@ -693,6 +693,8 @@ impl<A: Debug, B: Debug> Debug for Either<A, B> {
+ #[repr(C)]
+ pub struct CustomIdent(pub Atom);
+ 
++impl IsTreeScoped for CustomIdent {}
++
+ impl CustomIdent {
+     /// Parse a <custom-ident>
+     ///
+diff --git a/style/values/specified/list.rs b/style/values/specified/list.rs
+index c3531f545c249b1e5a5e26c025a2912ff25a9edb..2b24bb2f48afb23910945d3414909eb51784670b 100644
+--- a/style/values/specified/list.rs
++++ b/style/values/specified/list.rs
+@@ -7,6 +7,7 @@
+ use crate::counter_style::{CounterStyle, CounterStyleParsingFlags};
+ use crate::derives::*;
+ use crate::parser::{Parse, ParserContext};
++use crate::values::computed::{Context, ToComputedValue};
+ use cssparser::{Parser, Token, match_ignore_ascii_case};
+ use style_traits::{KeywordsCollectFn, ParseError, SpecifiedValueInfo, StyleParseErrorKind};
+ 
+@@ -18,7 +19,6 @@ use style_traits::{KeywordsCollectFn, ParseError, SpecifiedValueInfo, StyleParse
+     MallocSizeOf,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToComputedValue,
+     ToCss,
+     ToResolvedValue,
+     ToShmem,
+@@ -28,6 +28,18 @@ use style_traits::{KeywordsCollectFn, ParseError, SpecifiedValueInfo, StyleParse
+ #[typed(todo_derive_fields)]
+ pub struct ListStyleType(pub CounterStyle);
+ 
++impl ToComputedValue for ListStyleType {
++    type ComputedValue = Self;
++
++    fn to_computed_value(&self, context: &Context) -> Self {
++        Self(self.0.to_computed_value(context))
++    }
++
++    fn from_computed_value(computed: &Self) -> Self {
++        computed.clone()
++    }
++}
++
+ impl ListStyleType {
+     /// Initial specified value for `list-style-type`.
+     #[inline]
