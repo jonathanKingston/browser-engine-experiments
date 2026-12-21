@@ -660,6 +660,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 594. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
 595. **Reflect the embed name.** Connect `HTMLEmbedElement.name` to the element’s name attribute.
 596. **Include embedded elements in document named access.** Use the same eligibility rules for property lookup and enumeration, with an element’s ID before its name.
+597. **Reuse live collections for document names.** Preserve collection identity across repeated lookups with multiple matches while handling single matches separately.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1155,3 +1156,11 @@ The [standalone test](bench/embed-name.html) improved from 1/11 to 11/11. It cov
 [HTML’s named element filter](https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem-filter) includes embeds by name and objects by name or ID. An image needs a nonempty name for its ID to match. Use the same filter for document property lookup and collection membership. Follow the [specified order](https://html.spec.whatwg.org/multipage/dom.html#dom-document-namedItem-which) when a single element contributes both keys. Preserve the window result for a single iframe.
 
 [Named lookup](bench/document-named-items.html) improved from 5/27 to 27/27 and [adoption](bench/document-name-adoption.html) from 12/30 to 30/30. HTML uses membership in the document tree even for documents created with `createHTMLDocument()`. Chromium 156 missed some of those checks. The [Linux comparison](results/focused/nameditem.json.gz) improved from 14 to 21 passing pages out of 25, with 38 more assertions passing. Returning the same collection for repeated lookups is a separate change.
+
+### Identity of document name collections
+
+The [HTML named getter](https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem) returns a live collection when more than one element matches. Look up a cached collection only after handling the zero and single matches. Preserve a held list through moves and adoption. This follows the existing tag and class caches and retains one traced collection for every name looked up with multiple matches during the document’s lifetime.
+
+The [standalone identity test](bench/document-name-identity.html) now passes all 18 checks. The [paired Linux results](results/focused/namedidentity.json.gz) rose from 7/9 to 9/9. Both tree order and tree transitions now preserve collection identity.
+
+A [diagnostic using explicit garbage collection](bench/document-collection-lifetime.html) found that the cached cursor kept disconnected elements alive after their last indexed access. On Linux 12/12 survived across three fresh profiles, up from 0/12 before caching. This is a memory observation. The DOM standard does not prescribe collection timing. Verify the separate cursor fix before landing this change.
