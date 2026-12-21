@@ -1,0 +1,915 @@
+Subject: [PATCH] servo: Provide writable style maps for elements and style rules
+
+diff --git a/components/script/dom/css/cssstyledeclaration.rs b/components/script/dom/css/cssstyledeclaration.rs
+index 98550bd00924ad11b9acfd0ba4bf285c428169d8..6fd281c7acd97dc93c2a8ab1e8e0abbcba4e593c 100644
+--- a/components/script/dom/css/cssstyledeclaration.rs
++++ b/components/script/dom/css/cssstyledeclaration.rs
+@@ -361,6 +361,77 @@ impl CSSStyleDeclaration {
+         self.owner.with_block(f)
+     }
+ 
++    /// Declared style maps are only created for style properties, never descriptors.
++    pub(super) fn with_style_block<R>(
++        &self,
++        read: impl FnOnce(&PropertyDeclarationBlock) -> R,
++    ) -> R {
++        self.owner.with_block(|block| match block {
++            CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(block) => read(block),
++            CSSPropertyDeclarationBlockRef::FontFaceRule(_) => {
++                unreachable!("Style property maps cannot contain font face descriptors")
++            },
++        })
++    }
++
++    /// Use the declaration owner's URL, quirks mode and rule context when assigning
++    /// Typed OM values. A failed parse must leave the original declaration intact.
++    pub(super) fn parse_style_map_value(
++        &self,
++        declarations: &mut SourcePropertyDeclaration,
++        id: &PropertyId,
++        css: &str,
++    ) -> Result<(), ()> {
++        declarations.clear();
++        parse_one_declaration_into(
++            declarations,
++            id.clone(),
++            css,
++            Origin::Author,
++            &UrlExtraData(self.owner.base_url().get_arc()),
++            None,
++            ParsingMode::DEFAULT,
++            self.owner.window().Document().quirks_mode(),
++            self.rule_type(),
++        )
++    }
++
++    pub(super) fn update_style_map(
++        &self,
++        cx: &mut JSContext,
++        id: &PropertyId,
++        declarations: &mut SourcePropertyDeclaration,
++        append: bool,
++    ) -> ErrorResult {
++        if self.readonly {
++            return Err(Error::NoModificationAllowed(Some(
++                "This CSS style declaration is read-only".into(),
++            )));
++        }
++        self.owner.mutate_associated_block(cx, |block, changed| {
++            // set() puts the property at the end of the ordered map. append()
++            // updates its existing position. Both perform a single mutation.
++            if !append {
++                remove_property(block, id);
++            }
++            *changed = Self::update_declarations(block, declarations, Importance::Normal);
++        });
++        Ok(())
++    }
++
++    fn update_declarations(
++        block: &mut PropertyDeclarationBlock,
++        declarations: &mut SourcePropertyDeclaration,
++        importance: Importance,
++    ) -> bool {
++        let mut updates = Default::default();
++        if !block.prepare_for_update(declarations, importance, &mut updates) {
++            return false;
++        }
++        block.update(declarations.drain(), importance, &mut updates);
++        true
++    }
++
+     fn rule_type(&self) -> CssRuleType {
+         match &self.owner {
+             CSSStyleOwner::CSSRule(rule, _)
+@@ -458,17 +529,8 @@ impl CSSStyleDeclaration {
+                 },
+             }
+ 
+-            let mut updates = Default::default();
+-            *changed = pdb.prepare_for_update(&declarations, importance, &mut updates);
+-
+-            if !*changed {
+-                return Ok(());
+-            }
+-
+-            // Step 7
+-            // Step 8
+-            pdb.update(declarations.drain(), importance, &mut updates);
+-
++            // Steps 7 and 8.
++            *changed = Self::update_declarations(pdb, &mut declarations, importance);
+             Ok(())
+         })
+     }
+diff --git a/components/script/dom/css/cssstyleproperties.rs b/components/script/dom/css/cssstyleproperties.rs
+index aa9dfb940c72afa480c27547915608534748b8d3..1354e09b4f826158c18fd449e9f4cee8e3426086 100644
+--- a/components/script/dom/css/cssstyleproperties.rs
++++ b/components/script/dom/css/cssstyleproperties.rs
+@@ -12,17 +12,19 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyl
+ use crate::dom::bindings::codegen::Bindings::CSSStylePropertiesBinding::CSSStylePropertiesMethods;
+ use crate::dom::bindings::error::ErrorResult;
+ use crate::dom::bindings::inheritance::Castable;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::css::cssstyledeclaration::{
+     CSSModificationAccess, CSSStyleDeclaration, CSSStyleOwner,
+ };
++use crate::dom::css::stylepropertymap::StylePropertyMap;
+ use crate::dom::window::Window;
+ 
+ /// <https://drafts.csswg.org/cssom/#cssstyleproperties>
+ #[dom_struct]
+ pub(crate) struct CSSStyleProperties {
+     style_declaration: CSSStyleDeclaration,
++    style_map: MutNullableDom<StylePropertyMap>,
+ }
+ 
+ macro_rules! css_properties(
+@@ -48,6 +50,11 @@ macro_rules! css_properties(
+ pub(crate) use css_properties;
+ 
+ impl CSSStyleProperties {
++    pub(crate) fn style_map(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
++        self.style_map
++            .or_init(|| StylePropertyMap::new(cx, &self.style_declaration))
++    }
++
+     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+     pub(crate) fn new(
+         cx: &mut JSContext,
+@@ -64,6 +71,7 @@ impl CSSStyleProperties {
+                     pseudo,
+                     modification_access,
+                 ),
++                style_map: Default::default(),
+             }),
+             global,
+         )
+diff --git a/components/script/dom/css/cssstylerule.rs b/components/script/dom/css/cssstylerule.rs
+index 2b9ce7e2655c63fddbd7089634c8718928a4717e..5c2022e32b6e1cebc34cd4201ca2b1bf20814bdf 100644
+--- a/components/script/dom/css/cssstylerule.rs
++++ b/components/script/dom/css/cssstylerule.rs
+@@ -21,6 +21,7 @@ use super::cssstyledeclaration::{
+ };
+ use super::cssstyleproperties::CSSStyleProperties;
+ use super::cssstylesheet::CSSStyleSheet;
++use super::stylepropertymap::StylePropertyMap;
+ use crate::dom::bindings::codegen::Bindings::CSSStyleRuleBinding::CSSStyleRuleMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -150,6 +151,11 @@ impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
+         })
+     }
+ 
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylerule-stylemap>
++    fn StyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
++        self.Style(cx).style_map(cx)
++    }
++
+     /// <https://drafts.csswg.org/cssom/#dom-cssstylerule-selectortext>
+     fn SelectorText(&self) -> DOMString {
+         let guard = self.css_grouping_rule.shared_lock().read();
+diff --git a/components/script/dom/css/cssstylevalue.rs b/components/script/dom/css/cssstylevalue.rs
+index 809b5d89104e3ae095f96b81e0b773994a72e566..efdc3022687314f153ead00f30e6ac06f9e966f5 100644
+--- a/components/script/dom/css/cssstylevalue.rs
++++ b/components/script/dom/css/cssstylevalue.rs
+@@ -10,7 +10,7 @@ use servo_url::ServoUrl;
+ use style::context::QuirksMode;
+ use style::custom_properties::VariableValue;
+ use style::properties::{
+-    CSSWideKeyword, Importance, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
++    CSSWideKeyword, Importance, PropertyDeclaration, PropertyDeclarationBlock, PropertyId,
+     SourcePropertyDeclaration, parse_one_declaration_into,
+ };
+ use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
+@@ -48,6 +48,15 @@ impl PropertyValue {
+         Some(Self::Typed(list))
+     }
+ 
++    pub(super) fn from_declaration(declaration: &PropertyDeclaration) -> Option<Self> {
++        if let Some(typed) = declaration.to_typed_value_list().and_then(Self::from_typed) {
++            return Some(typed);
++        }
++        let mut css = String::new();
++        declaration.to_css(&mut css).ok()?;
++        Some(Self::Unsupported(css))
++    }
++
+     pub(super) fn from_block(block: &PropertyDeclarationBlock, id: &PropertyId) -> Option<Self> {
+         if let Some(typed) = block
+             .property_value_to_typed_value_list(id)
+@@ -59,7 +68,7 @@ impl PropertyValue {
+ 
+         let mut css = String::new();
+         block.property_value_to_css(id, &mut css).ok()?;
+-        if let Ok(shorthand) = id.as_shorthand() {
++        if id.is_shorthand() {
+             if css.is_empty() {
+                 return None;
+             }
+@@ -68,10 +77,7 @@ impl PropertyValue {
+             if let Ok(keyword) = CSSWideKeyword::parse(&mut Parser::new(&css)) {
+                 return keyword.to_typed_value_list().and_then(Self::from_typed);
+             }
+-            if let Some(longhand) = shorthand.longhands().next() &&
+-                let Some((declaration, _)) = block.get(PropertyDeclarationId::Longhand(longhand)) &&
+-                declaration.is_unparsed()
+-            {
++            if block.has_unparsed_value(id) {
+                 let context = parser_context_for_anonymous_content(
+                     CssRuleType::Style,
+                     ParsingMode::DEFAULT,
+@@ -239,25 +245,40 @@ impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
+ 
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#CSSStyleValue-stringification-behavior>
+     fn Stringifier(&self) -> DOMString {
++        self.serialize().unwrap_or_default().into()
++    }
++}
++
++impl CSSStyleValue {
++    pub(super) fn serialize_for_property(&self, property: &PropertyId) -> Fallible<String> {
++        if let Some(StyleText::Property { id, .. }) = self.text.as_deref() &&
++            property != id
++        {
++            return Err(Error::Type(
++                c"CSS value belongs to another property".to_owned(),
++            ));
++        }
++        if matches!(property, PropertyId::Custom(_)) && !self.is::<CSSUnparsedValue>() {
++            return Err(Self::invalid_value());
++        }
++        self.serialize().ok_or_else(Self::invalid_value)
++    }
++
++    fn serialize(&self) -> Option<String> {
+         if let Some(keyword) = self.downcast::<CSSKeywordValue>() {
+-            return DOMString::from(keyword.serialize());
++            return Some(keyword.serialize());
+         }
+         if let Some(numeric) = self.downcast::<CSSNumericValue>() {
+-            return DOMString::from(numeric.serialize());
++            return Some(numeric.serialize());
+         }
+         if let Some(unparsed) = self.downcast::<CSSUnparsedValue>() {
+-            return DOMString::from(unparsed.serialize().unwrap_or_default());
++            return unparsed.serialize();
+         }
+-        match self.text.as_deref() {
+-            Some(StyleText::Worklet(css) | StyleText::Property { css, .. }) => {
+-                DOMString::from(css.as_str())
+-            },
+-            None => DOMString::new(),
++        match self.text.as_deref()? {
++            StyleText::Worklet(css) | StyleText::Property { css, .. } => Some(css.clone()),
+         }
+     }
+-}
+ 
+-impl CSSStyleValue {
+     /// Parse the value as a `url()`.
+     /// TODO: This should really always be an absolute URL, but we currently
+     /// return relative URLs for computed values, so we pass in a base.
+diff --git a/components/script/dom/css/mod.rs b/components/script/dom/css/mod.rs
+index f417cfc7b38917b012c2c67d29e1ca42c81765f8..d285f33219f842ea9a7e95be21c57caebb038e60 100644
+--- a/components/script/dom/css/mod.rs
++++ b/components/script/dom/css/mod.rs
+@@ -45,6 +45,7 @@ pub(crate) mod cssvariablereferencevalue;
+ pub(crate) mod fontface;
+ pub(crate) mod fontfaceset;
+ pub(crate) mod fontfacesetloadevent;
++pub(crate) mod stylepropertymap;
+ pub(crate) mod stylepropertymapreadonly;
+ pub(crate) mod stylesheet;
+ pub(crate) mod stylesheetcontentscache;
+diff --git a/components/script/dom/css/stylepropertymap.rs b/components/script/dom/css/stylepropertymap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e877ebd7d39f6240794537b8659dcefad813c69
+--- /dev/null
++++ b/components/script/dom/css/stylepropertymap.rs
+@@ -0,0 +1,186 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::borrow::Cow;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::reflect_dom_object;
++use style::properties::{PropertyId, SourcePropertyDeclaration};
++
++use super::cssstyledeclaration::CSSStyleDeclaration;
++use super::cssstylevalue::CSSStyleValue;
++use super::cssunitvalue::CSSUnitValue;
++use super::cssunparsedvalue::CSSUnparsedValue;
++use super::stylepropertymapreadonly::StylePropertyMapReadOnly;
++use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
++use crate::dom::bindings::codegen::Bindings::StylePropertyMapBinding::StylePropertyMapMethods;
++use crate::dom::bindings::codegen::UnionTypes::CSSStyleValueOrUSVString;
++use crate::dom::bindings::error::ErrorResult;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::{DOMString, USVString};
++
++#[dom_struct]
++pub(crate) struct StylePropertyMap {
++    readonly: StylePropertyMapReadOnly,
++}
++
++impl StylePropertyMap {
++    pub(super) fn new(cx: &mut JSContext, style: &CSSStyleDeclaration) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                readonly: StylePropertyMapReadOnly::new_declared(style),
++            }),
++            style.global().as_window(),
++        )
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation>
++    fn update(
++        &self,
++        cx: &mut JSContext,
++        property: USVString,
++        mut values: Vec<CSSStyleValueOrUSVString>,
++        append: bool,
++    ) -> ErrorResult {
++        let id = CSSStyleValue::parse_property(&property)?;
++        let is_list = append || values.len() > 1;
++        let separator = if is_list {
++            id.longhand_id()
++                .and_then(|id| id.list_separator())
++                .ok_or_else(CSSStyleValue::invalid_value)?
++        } else {
++            ""
++        };
++        if values.is_empty() {
++            return if append {
++                Ok(())
++            } else {
++                Err(CSSStyleValue::invalid_value())
++            };
++        }
++
++        let style = self.readonly.declaration();
++        let mut combined = String::new();
++        if append {
++            style.with_style_block(|block| {
++                if block.has_css_wide_keyword(&id) || block.has_unparsed_value(&id) {
++                    return Err(CSSStyleValue::invalid_value());
++                }
++                block
++                    .property_value_to_css(&id, &mut combined)
++                    .map_err(|_| CSSStyleValue::invalid_value())
++            })?;
++        }
++        let join = !combined.is_empty() || values.len() > 1;
++        let mut parsed = SourcePropertyDeclaration::default();
++        // Drop variadic DOM roots in reverse order, including on a parse error.
++        values.reverse();
++        for value in values.iter().rev() {
++            let mut unit = false;
++            let mut unparsed = false;
++            let text = match value {
++                CSSStyleValueOrUSVString::USVString(text) => {
++                    if text.is_empty() {
++                        return Err(CSSStyleValue::invalid_value());
++                    }
++                    Cow::Borrowed(text.as_ref())
++                },
++                CSSStyleValueOrUSVString::CSSStyleValue(value) => {
++                    unit = value.is::<CSSUnitValue>();
++                    unparsed = value.is::<CSSUnparsedValue>();
++                    if is_list && unparsed {
++                        return Err(CSSStyleValue::invalid_value());
++                    }
++                    Cow::Owned(value.serialize_for_property(&id)?)
++                },
++            };
++
++            // Parse arguments independently so tokens cannot form a valid value
++            // across argument boundaries. A typed number outside a property's
++            // range is represented by calc(), which defers range clamping.
++            if style
++                .parse_style_map_value(&mut parsed, &id, &text)
++                .is_err() &&
++                (!unit ||
++                    style
++                        .parse_style_map_value(&mut parsed, &id, &format!("calc({text})"))
++                        .is_err())
++            {
++                return Err(CSSStyleValue::invalid_value());
++            }
++            if unparsed &&
++                !matches!(id, PropertyId::Custom(_)) &&
++                !parsed.declarations.iter().any(|value| value.is_unparsed())
++            {
++                return Err(CSSStyleValue::invalid_value());
++            }
++            if is_list {
++                let declaration = parsed
++                    .declarations
++                    .first()
++                    .ok_or_else(CSSStyleValue::invalid_value)?;
++                if declaration.is_unparsed() || declaration.get_css_wide_keyword().is_some() {
++                    return Err(CSSStyleValue::invalid_value());
++                }
++                if join {
++                    if !combined.is_empty() {
++                        combined.push_str(separator);
++                    }
++                    declaration
++                        .to_css(&mut combined)
++                        .map_err(|_| CSSStyleValue::invalid_value())?;
++                }
++            }
++        }
++        if join {
++            style
++                .parse_style_map_value(&mut parsed, &id, &combined)
++                .map_err(|_| CSSStyleValue::invalid_value())?;
++        }
++        style.update_style_map(cx, &id, &mut parsed, append)
++    }
++}
++
++impl StylePropertyMapMethods<crate::DomTypeHolder> for StylePropertyMap {
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-set>
++    fn Set(
++        &self,
++        cx: &mut JSContext,
++        property: USVString,
++        values: Vec<CSSStyleValueOrUSVString>,
++    ) -> ErrorResult {
++        self.update(cx, property, values, false)
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-append>
++    fn Append(
++        &self,
++        cx: &mut JSContext,
++        property: USVString,
++        values: Vec<CSSStyleValueOrUSVString>,
++    ) -> ErrorResult {
++        self.update(cx, property, values, true)
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-delete>
++    fn Delete(&self, cx: &mut JSContext, property: USVString) -> ErrorResult {
++        let id = CSSStyleValue::parse_property(&property)?;
++        self.readonly
++            .declaration()
++            .set_property(cx, id, DOMString::new(), DOMString::new())
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-clear>
++    fn Clear(&self, cx: &mut JSContext) -> ErrorResult {
++        let style = self.readonly.declaration();
++        if style.Length(cx.no_gc()) == 0 {
++            return Ok(());
++        }
++        style.SetCssText(cx, DOMString::new())
++    }
++}
+diff --git a/components/script/dom/css/stylepropertymapreadonly.rs b/components/script/dom/css/stylepropertymapreadonly.rs
+index a0ad6a56fec67c831b685ad844f00446eccc0f32..69facdd8133d56defecd3eae6605f66ac2fdc9d9 100644
+--- a/components/script/dom/css/stylepropertymapreadonly.rs
++++ b/components/script/dom/css/stylepropertymapreadonly.rs
+@@ -2,40 +2,81 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cmp::Ordering;
+-use std::iter::Iterator;
++use std::cell::OnceCell;
+ 
+ use dom_struct::dom_struct;
++use js::context::JSContext;
+ use rustc_hash::FxBuildHasher;
+-use script_bindings::domstring::TracedDOMString;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use style::custom_properties;
++use style::properties::{PropertyDeclarationId, PropertyId};
+ use stylo_atoms::Atom;
+ 
+-use super::cssstylevalue::CSSStyleValue;
++use super::cssstyledeclaration::CSSStyleDeclaration;
++use super::cssstylevalue::{CSSStyleValue, PropertyValue};
++use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+ use crate::dom::bindings::codegen::Bindings::StylePropertyMapReadOnlyBinding::StylePropertyMapReadOnlyMethods;
++use crate::dom::bindings::codegen::UnionTypes::UndefinedOrCSSStyleValue;
++use crate::dom::bindings::error::Fallible;
++use crate::dom::bindings::iterable::Iterable;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+-use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::bindings::trace::HashMapTracedValues;
+ use crate::dom::globalscope::GlobalScope;
+ 
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct WorkletProperties {
++    entries: HashMapTracedValues<Atom, Dom<CSSStyleValue>, FxBuildHasher>,
++    #[no_trace]
++    sorted_keys: OnceCell<Vec<String>>,
++}
++
++impl WorkletProperties {
++    fn keys(&self) -> &[String] {
++        self.sorted_keys.get_or_init(|| {
++            let mut keys: Vec<_> = self.entries.0.keys().map(ToString::to_string).collect();
++            // The worklet snapshot is immutable. Sort only if it is enumerated.
++            keys.sort_unstable_by(|a, b| {
++                custom_properties::parse_name(a)
++                    .is_ok()
++                    .cmp(&custom_properties::parse_name(b).is_ok())
++                    .then_with(|| a.encode_utf16().cmp(b.encode_utf16()))
++            });
++            keys
++        })
++    }
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++enum Source {
++    Worklet(Box<WorkletProperties>),
++    Declared(Dom<CSSStyleDeclaration>),
++}
++
+ #[dom_struct]
+ pub(crate) struct StylePropertyMapReadOnly {
+     reflector: Reflector,
+-    entries: HashMapTracedValues<Atom, Dom<CSSStyleValue>, FxBuildHasher>,
++    source: Source,
+ }
+ 
+ impl StylePropertyMapReadOnly {
+-    fn new_inherited<Entries>(entries: Entries) -> StylePropertyMapReadOnly
+-    where
+-        Entries: IntoIterator<Item = (Atom, Dom<CSSStyleValue>)>,
+-    {
+-        StylePropertyMapReadOnly {
++    pub(super) fn new_declared(style: &CSSStyleDeclaration) -> Self {
++        Self {
+             reflector: Reflector::new(),
+-            entries: HashMapTracedValues(entries.into_iter().collect()),
++            source: Source::Declared(Dom::from_ref(style)),
+         }
+     }
+ 
++    pub(super) fn declaration(&self) -> &CSSStyleDeclaration {
++        let Source::Declared(style) = &self.source else {
++            unreachable!("Only declared style property maps are mutable");
++        };
++        style
++    }
++
+     pub(crate) fn from_iter<Entries>(
+         cx: &mut js::context::JSContext,
+         global: &GlobalScope,
+@@ -56,52 +97,149 @@ impl StylePropertyMapReadOnly {
+             values.push(Dom::from_ref(&*value));
+         }
+         let iter = keys.into_iter().zip(values.iter().cloned());
++        let properties = WorkletProperties {
++            entries: HashMapTracedValues(iter.collect()),
++            sorted_keys: OnceCell::new(),
++        };
+         reflect_dom_object(
+             cx,
+-            Box::new(StylePropertyMapReadOnly::new_inherited(iter)),
++            Box::new(Self {
++                reflector: Reflector::new(),
++                source: Source::Worklet(Box::new(properties)),
++            }),
+             global,
+         )
+     }
++
++    fn values(
++        &self,
++        cx: &mut JSContext,
++        property: &str,
++        first_only: bool,
++    ) -> Fallible<Vec<DomRoot<CSSStyleValue>>> {
++        let id = CSSStyleValue::parse_property(property)?;
++        let value = match &self.source {
++            Source::Worklet(properties) => {
++                let key = id.non_custom_id().map_or(property, |id| id.name());
++                return Ok(properties
++                    .entries
++                    .get(&Atom::from(key))
++                    .map(Dom::as_rooted)
++                    .into_iter()
++                    .collect());
++            },
++            Source::Declared(style) => {
++                style.with_style_block(|block| PropertyValue::from_block(block, &id))
++            },
++        };
++        let Some(value) = value else {
++            return Ok(Vec::new());
++        };
++        value.reify(cx, &self.global(), id, first_only)
++    }
++}
++
++impl Iterable for StylePropertyMapReadOnly {
++    type Key = USVString;
++    type Value = Vec<DomRoot<CSSStyleValue>>;
++
++    fn get_iterable_length(&self, cx: &mut JSContext) -> u32 {
++        self.Size(cx)
++    }
++
++    fn get_key_at_index(&self, cx: &mut JSContext, index: u32) -> Self::Key {
++        match &self.source {
++            Source::Worklet(properties) => properties
++                .keys()
++                .get(index as usize)
++                .cloned()
++                .unwrap_or_default()
++                .into(),
++            Source::Declared(style) => USVString(style.Item(cx.no_gc(), index).into()),
++        }
++    }
++
++    fn get_value_at_index(&self, cx: &mut JSContext, index: u32) -> Self::Value {
++        match &self.source {
++            Source::Worklet(properties) => properties
++                .keys()
++                .get(index as usize)
++                .and_then(|name| properties.entries.get(&Atom::from(name.as_str())))
++                .map(Dom::as_rooted)
++                .into_iter()
++                .collect(),
++            Source::Declared(style) => {
++                // Use the declaration at this index directly. Looking it up again
++                // by name would make iteration over a declaration block quadratic.
++                let entry = style.with_style_block(|block| {
++                    let declaration = block.declarations().get(index as usize)?;
++                    let id = match declaration.id() {
++                        PropertyDeclarationId::Longhand(id) => PropertyId::NonCustom(id.into()),
++                        PropertyDeclarationId::Custom(name) => PropertyId::Custom(name.clone()),
++                    };
++                    let value = PropertyValue::from_declaration(declaration)?;
++                    Some((id, value))
++                });
++                entry
++                    .and_then(|(id, value)| value.reify(cx, &self.global(), id, false).ok())
++                    .unwrap_or_default()
++            },
++        }
++    }
+ }
+ 
+ impl StylePropertyMapReadOnlyMethods<crate::DomTypeHolder> for StylePropertyMapReadOnly {
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-get>
+-    fn Get(&self, property: DOMString) -> Option<DomRoot<CSSStyleValue>> {
+-        // TODO: avoid constructing an Atom
+-        self.entries
+-            .get(&Atom::from(property))
+-            .map(|value| DomRoot::from_ref(&**value))
++    fn Get(&self, cx: &mut JSContext, property: USVString) -> Fallible<UndefinedOrCSSStyleValue> {
++        Ok(match self.values(cx, &property, true)?.pop() {
++            Some(value) => UndefinedOrCSSStyleValue::CSSStyleValue(value),
++            None => UndefinedOrCSSStyleValue::Undefined(()),
++        })
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-getall>
++    fn GetAll(
++        &self,
++        cx: &mut JSContext,
++        property: USVString,
++    ) -> Fallible<Vec<DomRoot<CSSStyleValue>>> {
++        self.values(cx, &property, false)
+     }
+ 
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-has>
+-    fn Has(&self, property: DOMString) -> bool {
+-        // TODO: avoid constructing an Atom
+-        self.entries.contains_key(&Atom::from(property))
++    fn Has(&self, _cx: &mut JSContext, property: USVString) -> Fallible<bool> {
++        let id = CSSStyleValue::parse_property(&property)?;
++        Ok(match &self.source {
++            Source::Worklet(properties) => {
++                let key = id.non_custom_id().map_or(property.as_ref(), |id| id.name());
++                properties.entries.contains_key(&Atom::from(key))
++            },
++            Source::Declared(style) => style.with_style_block(|block| match id.as_shorthand() {
++                Ok(shorthand) => shorthand
++                    .longhands()
++                    .all(|longhand| block.contains(PropertyDeclarationId::Longhand(longhand))),
++                Err(property) => block.contains(property),
++            }),
++        })
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-size>
++    fn Size(&self, cx: &mut JSContext) -> u32 {
++        match &self.source {
++            Source::Worklet(properties) => properties.entries.0.len() as u32,
++            Source::Declared(style) => style.Length(cx.no_gc()),
++        }
+     }
+ 
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-getproperties>
+     fn GetProperties(&self) -> Vec<DOMString> {
+-        let mut result: Vec<DOMString> = self
+-            .entries
+-            .0
++        let Source::Worklet(properties) = &self.source else {
++            return Vec::new();
++        };
++        properties
+             .keys()
+-            .map(|key| TracedDOMString::from(key.clone()).root())
+-            .collect();
+-        // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-getproperties
+-        // requires this sort order
+-        result.sort_by(|key1, key2| {
+-            if let Ok(key1) = custom_properties::parse_name(&key1.str()) {
+-                if let Ok(key2) = custom_properties::parse_name(&key2.str()) {
+-                    key1.cmp(key2)
+-                } else {
+-                    Ordering::Greater
+-                }
+-            } else if custom_properties::parse_name(&key2.str()).is_ok() {
+-                Ordering::Less
+-            } else {
+-                key1.cmp(key2)
+-            }
+-        });
+-        result
++            .iter()
++            .map(|key| DOMString::from(key.as_str()))
++            .collect()
+     }
+ }
+diff --git a/components/script/dom/html/htmlelement.rs b/components/script/dom/html/htmlelement.rs
+index 98410be5e41288f720348219944a91376758dd37..5b985f286b567ccfdc2366ce2e5ddc37c1f8e65a 100644
+--- a/components/script/dom/html/htmlelement.rs
++++ b/components/script/dom/html/htmlelement.rs
+@@ -42,6 +42,7 @@ use crate::dom::closewatcher::internalclosewatcher::{
+ };
+ use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+ use crate::dom::css::cssstyleproperties::CSSStyleProperties;
++use crate::dom::css::stylepropertymap::StylePropertyMap;
+ use crate::dom::customelementregistry::{CustomElementRegistry, CustomElementState};
+ use crate::dom::document::Document;
+ use crate::dom::document_event_handler::character_to_code;
+@@ -1201,6 +1202,11 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
+         })
+     }
+ 
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap>
++    fn AttributeStyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
++        self.Style(cx).style_map(cx)
++    }
++
+     // https://html.spec.whatwg.org/multipage/#attr-inputmode
+     make_enumerated_getter!(
+         InputMode,
+diff --git a/components/script/dom/svg/svgelement.rs b/components/script/dom/svg/svgelement.rs
+index 4e6543dd60071e9fd592ed77fbb511f5f3e64f3f..8464cbbada454a062081e319ef0ec753b4fd16cd 100644
+--- a/components/script/dom/svg/svgelement.rs
++++ b/components/script/dom/svg/svgelement.rs
+@@ -24,6 +24,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
+ use crate::dom::css::cssstyledeclaration::{CSSModificationAccess, CSSStyleOwner};
+ use crate::dom::css::cssstyleproperties::CSSStyleProperties;
++use crate::dom::css::stylepropertymap::StylePropertyMap;
+ use crate::dom::document::Document;
+ use crate::dom::domstringmap::DOMStringMap;
+ use crate::dom::element::attributes::storage::AttrRef;
+@@ -164,6 +165,11 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
+         })
+     }
+ 
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-elementcssinlinestyle-attributestylemap>
++    fn AttributeStyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMap> {
++        self.Style(cx).style_map(cx)
++    }
++
+     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
+     global_event_handlers!();
+ 
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 07849383e366fed227cdde017dd94c6682158803..9fb4393fcc6ec53968bf7c688c7bd8cfae34ff2c 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -282,7 +282,7 @@ DOMInterfaces = {
+ },
+ 
+ 'CSSStyleRule': {
+-    'cx': ['Style'],
++    'cx': ['Style', 'StyleMap'],
+     'no_gc': ['SetSelectorText'],
+ },
+ 
+@@ -847,6 +847,7 @@ DOMInterfaces = {
+     'weakReferenceable': True,
+     'cx': [
+         'AttachInternals',
++        'AttributeStyleMap',
+         'Blur',
+         'Click',
+         'Dataset',
+@@ -1660,6 +1661,14 @@ DOMInterfaces = {
+     'realm': ['Persisted', 'Persist', 'Estimate'],
+ },
+ 
++'StylePropertyMap': {
++    'cx': ['Append', 'Clear', 'Delete', 'Set'],
++},
++
++'StylePropertyMapReadOnly': {
++    'cx': ['Get', 'GetAll', 'Has', 'Size'],
++},
++
+ 'StyleSheet': {
+     'cx': ['Media'],
+     'no_gc': ['SetDisabled'],
+@@ -1676,7 +1685,7 @@ DOMInterfaces = {
+ 
+ 'SVGElement': {
+     'weakReferenceable': True,
+-    'cx': ['Blur', 'Dataset', 'Focus', 'Style'],
++    'cx': ['AttributeStyleMap', 'Blur', 'Dataset', 'Focus', 'Style'],
+     'no_gc': ['GetOwnerSVGElement'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/CSSStyleRule.webidl b/components/script_bindings/webidls/CSSStyleRule.webidl
+index a08ab7d32f8fd7d82a8c8900d865d2f0e04e28d6..65781ee417cc9e492c97f2f49b6512c73916672f 100644
+--- a/components/script_bindings/webidls/CSSStyleRule.webidl
++++ b/components/script_bindings/webidls/CSSStyleRule.webidl
+@@ -7,4 +7,5 @@
+ interface CSSStyleRule : CSSGroupingRule {
+   attribute DOMString selectorText;
+   [SameObject, PutForwards=cssText] readonly attribute CSSStyleProperties style;
++  [SameObject] readonly attribute StylePropertyMap styleMap;
+ };
+diff --git a/components/script_bindings/webidls/ElementCSSInlineStyle.webidl b/components/script_bindings/webidls/ElementCSSInlineStyle.webidl
+index 71133a6b58f1044fda4787b1881992afa4ee2b9f..a79db6ae9632abb7576823d62170ad83039ad4b8 100644
+--- a/components/script_bindings/webidls/ElementCSSInlineStyle.webidl
++++ b/components/script_bindings/webidls/ElementCSSInlineStyle.webidl
+@@ -7,4 +7,5 @@
+ [Exposed=Window]
+ interface mixin ElementCSSInlineStyle {
+   [SameObject, PutForwards=cssText] readonly attribute CSSStyleProperties style;
++  [SameObject] readonly attribute StylePropertyMap attributeStyleMap;
+ };
+diff --git a/components/script_bindings/webidls/StylePropertyMap.webidl b/components/script_bindings/webidls/StylePropertyMap.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..bacf2531623ac08efcb875bb750647b98ce5c8f7
+--- /dev/null
++++ b/components/script_bindings/webidls/StylePropertyMap.webidl
+@@ -0,0 +1,12 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.css-houdini.org/css-typed-om-1/#stylepropertymap
++[Exposed=Window]
++interface StylePropertyMap : StylePropertyMapReadOnly {
++    [Throws] undefined set(USVString property, (CSSStyleValue or USVString)... values);
++    [Throws] undefined append(USVString property, (CSSStyleValue or USVString)... values);
++    [Throws] undefined delete(USVString property);
++    [Throws] undefined clear();
++};
+diff --git a/components/script_bindings/webidls/StylePropertyMapReadOnly.webidl b/components/script_bindings/webidls/StylePropertyMapReadOnly.webidl
+index b427ebd7ba0bbd60f05c7693da21401a2c646ace..a10f95da5c5aa3fe91ccc5ab2e0d953e76f704d8 100644
+--- a/components/script_bindings/webidls/StylePropertyMapReadOnly.webidl
++++ b/components/script_bindings/webidls/StylePropertyMapReadOnly.webidl
+@@ -3,14 +3,14 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ // https://drafts.css-houdini.org/css-typed-om-1/#stylepropertymapreadonly
+-// NOTE: should this be exposed to Window?
+-[Pref="dom_worklet_enabled", Exposed=(Worklet)]
++[Exposed=(Window,Worker,Worklet)]
+ interface StylePropertyMapReadOnly {
+-    CSSStyleValue? get(DOMString property);
+-    // sequence<CSSStyleValue> getAll(DOMString property);
+-    boolean has(DOMString property);
+-    // iterable<DOMString, (CSSStyleValue or sequence<CSSStyleValue>)>;
+-    sequence<DOMString> getProperties();
+-    // https://github.com/w3c/css-houdini-drafts/issues/268
+-    // stringifier;
++    iterable<USVString, sequence<CSSStyleValue>>;
++    [Throws] (undefined or CSSStyleValue) get(USVString property);
++    [Throws] sequence<CSSStyleValue> getAll(USVString property);
++    [Throws] boolean has(USVString property);
++    readonly attribute unsigned long size;
++
++    // Retain the existing worklet API.
++    [Exposed=Worklet] sequence<DOMString> getProperties();
+ };
