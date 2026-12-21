@@ -1,0 +1,823 @@
+Subject: [PATCH] servo: Resolve CSS counters and ordered list markers in flat tree order
+
+Counter stacks and conditional evaluation adapted from blitz/patches/coverage/0004-generated-counters.patch and 0006-counter-containment.patch. Original work by @GoCoder7, Blitz #1949, https://github.com/DioxusLabs/blitz/commit/71dad495dff04ac11cbf9d34b575071094b513af
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index babb7906030b8d3d78ac359fb6ca419f6678d21b..974142afa2659c91c5812f2d94ba1ed182db8ed9 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -35,6 +35,7 @@ use webrender_api::ImageKey;
+ use webrender_api::units::{DeviceIntSize, DeviceSize};
+ 
+ use crate::cell::{ArcRefCell, WeakRefCell};
++use crate::counters::CounterValues;
+ use crate::dom::LayoutBox;
+ use crate::geom::LogicalVec2;
+ use crate::style_ext::ComputedValuesExt;
+@@ -135,6 +136,9 @@ pub(crate) struct LayoutContext<'a> {
+     /// Bits shared by the layout and style system.
+     pub style_context: SharedStyleContext<'a>,
+ 
++    /// Counter output resolved before parallel box construction.
++    pub counter_values: &'a mut CounterValues,
++
+     /// Intrinsic sizes recorded at the last rendering update.
+     pub remembered_sizes: &'a RwLock<RememberedSizes>,
+ 
+diff --git a/components/layout/counters.rs b/components/layout/counters.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..67462c691d3a1a45611ce0f852466f34f0838c6a
+--- /dev/null
++++ b/components/layout/counters.rs
+@@ -0,0 +1,471 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! CSS counters follow the flattened tree, including generated content. Resolve
++//! them in tree order before independent subtrees start building boxes in parallel.
++
++use std::sync::LazyLock;
++
++use layout_api::{LayoutElement, LayoutNode, PseudoElementChain};
++use rustc_hash::{FxHashMap, FxHashSet};
++use script::layout_dom::ServoLayoutNode;
++use smallvec::SmallVec;
++use style::Atom;
++use style::context::SharedStyleContext;
++use style::counter_style::CounterStyle;
++use style::data::ElementStyles;
++use style::dom::{NodeInfo, OpaqueNode};
++use style::properties::ComputedValues;
++use style::selector_parser::{PseudoElement, RestyleDamage};
++use style::values::computed::{Contain, Content, ContentItem};
++use web_atoms::local_name;
++
++use crate::lists::{generate_counter_representation, marker_string};
++use crate::style_ext::ComputedValuesExt;
++
++static LIST_ITEM: LazyLock<Atom> = LazyLock::new(|| Atom::from("list-item"));
++
++// A separator repeats for every visible nesting level. Limit amplification
++// before allocating the next string, independently of the DOM depth.
++const MAX_COUNTER_BYTES: usize = 64 * 1024;
++
++type GeneratedText = SmallVec<[String; 1]>;
++type Output = FxHashMap<(OpaqueNode, PseudoElementChain), GeneratedText>;
++
++/// Keep only consumers, never DOM pointers or a copy of the scope at every node.
++#[derive(Default)]
++pub(crate) struct CounterValues {
++    output: Output,
++    dirty_descendants: FxHashSet<OpaqueNode>,
++}
++
++impl CounterValues {
++    pub(crate) fn is_empty(&self) -> bool {
++        self.output.is_empty()
++    }
++
++    pub(crate) fn get(&self, node: ServoLayoutNode) -> &[String] {
++        self.output
++            .get(&(node.opaque(), node.pseudo_element_chain()))
++            .map_or(&[], |text| text.as_slice())
++    }
++
++    pub(crate) fn has_dirty_descendants(&self, node: OpaqueNode) -> bool {
++        !self.dirty_descendants.is_empty() && self.dirty_descendants.contains(&node)
++    }
++
++    /// A counter change can affect a following sibling outside the style
++    /// traversal's dirty root. Mark only paths to changed generated content.
++    pub(crate) fn update(
++        &mut self,
++        root: ServoLayoutNode,
++        dirty_root: OpaqueNode,
++        context: &SharedStyleContext,
++    ) {
++        self.dirty_descendants.clear();
++        let mut pass = CounterPass {
++            context,
++            dirty_root,
++            previous: std::mem::take(&mut self.output),
++            values: self,
++            state: Default::default(),
++        };
++        pass.visit(root, 0, 0);
++        // Only reversed counters without an explicit start depend on later
++        // boxes. Resolve all their initial values together, including nested
++        // scopes, instead of rescanning the subtree for each reset.
++        if !pass.state.automatic.is_empty() {
++            pass.state = CounterState {
++                initial: pass
++                    .state
++                    .automatic
++                    .drain(..)
++                    .map(|start| start.value())
++                    .collect::<Vec<_>>()
++                    .into_iter(),
++                ..Default::default()
++            };
++            pass.visit(root, 0, 0);
++        }
++    }
++
++    pub(crate) fn clear_damage(&mut self) {
++        self.dirty_descendants.clear();
++    }
++}
++
++/// Check only styles already computed by the parallel style traversal.
++/// Markers are lazy, so their presence depends on the originating display.
++pub(crate) fn uses_counters(styles: &ElementStyles, custom_marker: impl Fn() -> bool) -> bool {
++    let uses_marker = |style: &ComputedValues| {
++        if !style.get_box().display.is_list_item() {
++            return false;
++        }
++        let kind = &style.get_list().list_style_type.0;
++        (!kind.is_bullet() && !matches!(kind, CounterStyle::None | CounterStyle::String(_))) ||
++            custom_marker()
++    };
++    if styles.get_primary().is_some_and(|style| uses_marker(style)) {
++        return true;
++    }
++    let Some(pseudos) = styles.pseudos.as_optional_array() else {
++        return false;
++    };
++    pseudos.iter().flatten().any(|style| {
++        if uses_marker(style) {
++            return true;
++        }
++        let Content::Items(items) = &style.get_counters().content else {
++            return false;
++        };
++        items
++            .items
++            .iter()
++            .any(|item| matches!(item, ContentItem::Counter(..) | ContentItem::Counters(..)))
++    })
++}
++
++#[derive(Default)]
++struct Counter {
++    depth: usize,
++    value: i32,
++    reversed: bool,
++    automatic: Option<usize>,
++    implicit_list: bool,
++}
++
++/// <https://drafts.csswg.org/css-lists-3/#instantiating-counters>
++/// Track the negated increments up to the first set. If a box sets and
++/// increments the same counter, its set replaces that box's contribution.
++#[derive(Default)]
++struct ReversedStart {
++    total: i32,
++    last_nonzero: i32,
++    before_box: i32,
++    box_index: usize,
++    finished: bool,
++}
++
++impl ReversedStart {
++    fn increment(&mut self, index: usize, amount: i32) {
++        if self.finished {
++            return;
++        }
++        if self.box_index != index {
++            self.before_box = self.total;
++            self.box_index = index;
++        }
++        self.total = self.total.saturating_sub(amount);
++        if amount != 0 {
++            self.last_nonzero = amount.saturating_neg();
++        }
++    }
++
++    fn set(&mut self, index: usize, value: i32) {
++        if !self.finished {
++            if self.box_index == index {
++                self.total = self.before_box;
++            }
++            self.total = self.total.saturating_add(value);
++            self.finished = true;
++        }
++    }
++
++    fn value(&self) -> i32 {
++        self.total.saturating_add(self.last_nonzero)
++    }
++}
++
++/// Each stack contains the active counters of one name. A reset replaces
++/// a sibling's counter at the same depth but nests inside an ancestor's.
++/// The log allows us to unwind only names introduced in the child scope.
++/// <https://drafts.csswg.org/css-lists-3/#creating-counters>
++#[derive(Default)]
++struct CounterState {
++    stacks: FxHashMap<Atom, SmallVec<[Counter; 1]>>,
++    pushed: Vec<Atom>,
++    box_index: usize,
++    automatic: Vec<ReversedStart>,
++    initial: std::vec::IntoIter<i32>,
++}
++
++impl CounterState {
++    fn reset(&mut self, name: &Atom, depth: usize, value: i32, reversed: bool) {
++        let stack = self.stacks.entry(name.clone()).or_default();
++        let mut counter = Counter {
++            depth,
++            value,
++            reversed,
++            ..Default::default()
++        };
++        // Stylo reserves i32::MIN for an omitted reversed starting value.
++        if reversed && value == i32::MIN {
++            if let Some(initial) = self.initial.next() {
++                counter.value = initial;
++            } else {
++                counter.value = 0;
++                counter.automatic = Some(self.automatic.len());
++                self.automatic.push(Default::default());
++            }
++        }
++        if let Some(last) = stack.last_mut().filter(|last| last.depth == depth) {
++            *last = counter;
++        } else {
++            self.pushed.push(name.clone());
++            stack.push(counter);
++        }
++    }
++
++    fn unwind(&mut self, mark: usize) {
++        for name in self.pushed.drain(mark..) {
++            let stack = self.stacks.get_mut(&name).unwrap();
++            stack.pop();
++            if stack.is_empty() {
++                self.stacks.remove(&name);
++            }
++        }
++    }
++
++    fn counter(&mut self, name: &Atom, depth: usize, boundary: usize) -> &mut Counter {
++        let stack = self.stacks.entry(name.clone()).or_default();
++        if stack.last().is_none_or(|c| c.depth < boundary) {
++            self.pushed.push(name.clone());
++            stack.push(Counter {
++                depth,
++                ..Default::default()
++            });
++        }
++        stack.last_mut().unwrap()
++    }
++
++    fn increment(&mut self, name: &Atom, depth: usize, boundary: usize, amount: Option<i32>) {
++        // An orphan list item is owned by its parent. An explicit
++        // list-item counter, in contrast, is inherited across wrappers.
++        if amount.is_none() &&
++            self.stacks
++                .get(name)
++                .and_then(|s| s.last())
++                .is_none_or(|counter| {
++                    counter.depth < boundary || (counter.implicit_list && counter.depth < depth)
++                })
++        {
++            self.counter(name, depth, depth).implicit_list = true;
++        }
++        let counter = self.counter(name, depth, boundary);
++        let amount = amount.unwrap_or(if counter.reversed { -1 } else { 1 });
++        counter.value = counter.value.saturating_add(amount);
++        if let Some(index) = counter.automatic {
++            self.automatic[index].increment(self.box_index, amount);
++        }
++    }
++
++    fn apply(&mut self, style: &ComputedValues, depth: usize, boundary: usize) {
++        let counters = style.get_counters();
++        let mut implicit = style.get_box().display.is_list_item();
++        if !implicit &&
++            counters.counter_reset.is_empty() &&
++            counters.counter_increment.is_empty() &&
++            counters.counter_set.is_empty()
++        {
++            return;
++        }
++        self.box_index += 1;
++        for reset in counters.counter_reset.iter() {
++            self.reset(&reset.name.0, depth, reset.value, reset.is_reversed);
++        }
++        let list_item = &*LIST_ITEM;
++        for increment in counters.counter_increment.iter() {
++            implicit &= &increment.name.0 != list_item;
++            self.increment(&increment.name.0, depth, boundary, Some(increment.value));
++        }
++        if implicit {
++            self.increment(list_item, depth, boundary, None);
++        }
++        for set in counters.counter_set.iter() {
++            let counter = self.counter(&set.name.0, depth, boundary);
++            counter.value = set.value;
++            if let Some(index) = counter.automatic {
++                self.automatic[index].set(self.box_index, set.value);
++            }
++        }
++    }
++
++    fn content(&mut self, style: &ComputedValues, depth: usize) -> GeneratedText {
++        let mut text = GeneratedText::new();
++        if let Content::Items(items) = &style.get_counters().content {
++            for item in items.items.iter().take(items.alt_start) {
++                match item {
++                    ContentItem::Counter(name, system) => {
++                        let value = self.counter(&name.0, depth, 0).value;
++                        text.push(generate_counter_representation(system, value));
++                    },
++                    ContentItem::Counters(name, separator, system) => {
++                        self.counter(&name.0, depth, 0);
++                        let mut result = String::new();
++                        for (i, counter) in self.stacks[&name.0].iter().enumerate() {
++                            let part = generate_counter_representation(system, counter.value);
++                            let separator = if i > 0 { separator.as_ref() } else { "" };
++                            if result.len() + separator.len() + part.len() > MAX_COUNTER_BYTES {
++                                break;
++                            }
++                            result.push_str(separator);
++                            result.push_str(&part);
++                        }
++                        text.push(result);
++                    },
++                    _ => {},
++                }
++            }
++        }
++        text
++    }
++}
++
++struct CounterPass<'a> {
++    context: &'a SharedStyleContext<'a>,
++    previous: Output,
++    dirty_root: OpaqueNode,
++    values: &'a mut CounterValues,
++    state: CounterState,
++}
++
++impl CounterPass<'_> {
++    fn record(&mut self, node: ServoLayoutNode, text: GeneratedText) -> bool {
++        if !self.state.automatic.is_empty() {
++            return false;
++        }
++        let key = (node.opaque(), node.pseudo_element_chain());
++        if text.is_empty() {
++            return self.previous.contains_key(&key);
++        }
++        let changed = self.previous.get(&key) != Some(&text);
++        self.values.output.insert(key, text);
++        changed
++    }
++
++    fn marker(&mut self, node: ServoLayoutNode, depth: usize, boundary: usize) -> bool {
++        let Some(marker) = node.with_pseudo(PseudoElement::Marker) else {
++            return false;
++        };
++        let style = marker.style(self.context);
++        if matches!(style.get_counters().content, Content::None) ||
++            style.get_box().display.is_none()
++        {
++            return self.record(marker, GeneratedText::new());
++        }
++        self.state.apply(&style, depth, boundary);
++        let mut text = self.state.content(&style, depth);
++        if matches!(style.get_counters().content, Content::Normal) {
++            let list_style = &style.get_list().list_style_type;
++            if !list_style.0.is_bullet() {
++                let ordinal = self.state.counter(&LIST_ITEM, depth, 0).value;
++                if let Some(value) = marker_string(list_style, ordinal) {
++                    text.push(value);
++                }
++            }
++        }
++        self.record(marker, text)
++    }
++
++    fn pseudo(
++        &mut self,
++        node: ServoLayoutNode,
++        pseudo: PseudoElement,
++        depth: usize,
++        boundary: usize,
++    ) -> bool {
++        let Some(node) = node.with_pseudo(pseudo) else {
++            return false;
++        };
++        let style = node.style(self.context);
++        let display = style.get_box().display;
++        if display.is_none() || style.ineffective_content_property() {
++            return false;
++        }
++        if !display.is_contents() {
++            self.state.apply(&style, depth, boundary);
++        }
++        let mark = self.state.pushed.len();
++        let marker_changed = display.is_list_item() && self.marker(node, depth + 1, boundary);
++        let text = self.state.content(&style, depth);
++        self.state.unwind(mark);
++        self.record(node, text) || marker_changed
++    }
++
++    fn visit(&mut self, node: ServoLayoutNode, depth: usize, boundary: usize) -> bool {
++        let Some(element) = node.as_element() else {
++            return false;
++        };
++        let data = element.element_data();
++        let style = data.styles.primary();
++        let display = style.get_box().display;
++        if display.is_none() {
++            return false;
++        }
++        // HTML lists own their ordinal counter. A nested list that is
++        // itself a sibling of an item must not renumber that item.
++        // <https://html.spec.whatwg.org/multipage/#list-owner>
++        let owns_list = !display.is_contents() &&
++            matches!(
++                *element.local_name(),
++                local_name!("ol") | local_name!("ul") | local_name!("menu")
++            ) &&
++            element.is_html_element_in_html_document() &&
++            self.state
++                .stacks
++                .get(&*LIST_ITEM)
++                .and_then(|stack| stack.last())
++                .is_some_and(|outer| outer.depth < depth) &&
++            style
++                .get_counters()
++                .counter_reset
++                .iter()
++                .any(|pair| pair.name.0 == *LIST_ITEM);
++        if owns_list {
++            self.state
++                .stacks
++                .entry(LIST_ITEM.clone())
++                .or_default()
++                .push(Counter {
++                    depth,
++                    ..Default::default()
++                });
++        }
++        if !display.is_contents() {
++            self.state.apply(style, depth, boundary);
++        }
++        let mark = self.state.pushed.len();
++        // Children of display: contents (including slots) participate in
++        // their enclosing box's scope, just like the adjacent siblings.
++        let establishes_scope = !display.is_contents();
++        let depth = depth + usize::from(establishes_scope);
++        let boundary =
++            if establishes_scope && style.effective_containment().contains(Contain::STYLE) {
++                depth
++            } else {
++                boundary
++            };
++        let mut changed = display.is_list_item() && self.marker(node, depth, boundary);
++        changed |= self.pseudo(node, PseudoElement::Before, depth, boundary);
++        let mut descendants = false;
++        for child in node.flat_tree_children().filter(|child| child.is_element()) {
++            descendants |= self.visit(child, depth, boundary);
++        }
++        changed |= self.pseudo(node, PseudoElement::After, depth, boundary);
++        if establishes_scope {
++            self.state.unwind(mark);
++        }
++        if owns_list {
++            self.state.stacks.get_mut(&*LIST_ITEM).unwrap().pop();
++        }
++        if descendants {
++            self.values.dirty_descendants.insert(node.opaque());
++        }
++        drop(data);
++        if changed {
++            element.element_data_mut().damage |= RestyleDamage::reconstruct();
++        }
++        descendants || changed || node.opaque() == self.dirty_root
++    }
++}
+diff --git a/components/layout/dom_traversal.rs b/components/layout/dom_traversal.rs
+index c15d1d86dcf551d7784d52316b83843b22cd830d..2ba98fc836bab4ad882a697514b72df350ffe743 100644
+--- a/components/layout/dom_traversal.rs
++++ b/components/layout/dom_traversal.rs
+@@ -380,6 +380,7 @@ pub(crate) fn generate_pseudo_element_content(
+     pseudo_element_info: &NodeAndStyleInfo,
+     context: &LayoutContext,
+ ) -> Vec<PseudoElementContentItem> {
++    let mut counters = context.counter_values.get(pseudo_element_info.node).iter();
+     match &pseudo_element_info.style.get_counters().content {
+         Content::Items(items) => {
+             items
+@@ -435,10 +436,11 @@ pub(crate) fn generate_pseudo_element_content(
+                             maybe_quote.map(PseudoElementContentItem::Text)
+                         },
+                         ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
+-                            // TODO: Add support for counters, this assumes a value of 0.
+-                            Some(PseudoElementContentItem::Text(
+-                                generate_counter_representation(style).to_string(),
+-                            ))
++                            let text = counters
++                                .next()
++                                .cloned()
++                                .unwrap_or_else(|| generate_counter_representation(style, 0));
++                            Some(PseudoElementContentItem::Text(text))
+                         },
+                         ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
+                     }
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 6f0f17aef83583049131fcceeca623188a475ab0..0d27fe385b6bbac2a6da1f24265541968f7499f4 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -90,6 +90,7 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+ 
+ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+ use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, RememberedSizes};
++use crate::counters::CounterValues;
+ use crate::display_list::{
+     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+ };
+@@ -150,6 +151,9 @@ pub struct LayoutThread {
+     /// The last rendered sizes of elements opting into contain-intrinsic-size: auto.
+     remembered_sizes: RwLock<RememberedSizes>,
+ 
++    /// Generated text from the last counter traversal.
++    counter_values: RefCell<CounterValues>,
++
+     /// Is the current reflow of an iframe, as opposed to a root window?
+     is_iframe: bool,
+ 
+@@ -958,6 +962,7 @@ impl LayoutThread {
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
++            counter_values: Default::default(),
+             resolved_images_cache: Default::default(),
+             debug: opts::get().debug.clone(),
+             previously_highlighted_dom_node: Cell::new(None),
+@@ -1402,7 +1407,9 @@ impl LayoutThread {
+                 .clone_from(&reflow_request.new_top_layer);
+         }
+ 
++        let mut counter_values = self.counter_values.borrow_mut();
+         let layout_context = LayoutContext {
++            counter_values: &mut counter_values,
+             remembered_sizes: &self.remembered_sizes,
+             style_context: self.build_shared_style_context(
+                 guards,
+@@ -1461,6 +1468,20 @@ impl LayoutThread {
+         }
+ 
+         let root_node = root_element.as_node();
++        let dirty_root = dirty_root.layout_node();
++        let dirty_root = if recalc_style_traversal.counters_dirty() ||
++            (!layout_context.counter_values.is_empty() && reflow_request.stylesheets_changed())
++        {
++            layout_context.counter_values.update(
++                root_node,
++                dirty_root.opaque(),
++                &layout_context.style_context,
++            );
++            root_node
++        } else {
++            layout_context.counter_values.clear_damage();
++            dirty_root
++        };
+         let damage_from_environment = if device_has_changed {
+             LayoutDamage::Relayout
+         } else {
+@@ -1475,7 +1496,7 @@ impl LayoutThread {
+                 compute_damage_and_rebuild_box_tree(
+                     box_tree,
+                     &layout_context,
+-                    dirty_root.layout_node(),
++                    dirty_root,
+                     root_node,
+                     damage_from_environment,
+                     &mut layout_roots,
+@@ -1562,7 +1583,7 @@ impl LayoutThread {
+             box_tree
+                 .as_ref()
+                 .unwrap()
+-                .layout(recalc_style_traversal.context(), viewport_size)
++                .layout(&layout_context, viewport_size)
+         };
+         let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
+             pool.install(run_layout)
+@@ -1579,8 +1600,7 @@ impl LayoutThread {
+             );
+         }
+         if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
+-            recalc_style_traversal
+-                .context()
++            layout_context
+                 .style_context
+                 .stylist
+                 .rule_tree()
+diff --git a/components/layout/lib.rs b/components/layout/lib.rs
+index 22111d16657414a670f90287ed5f08e36c79f4f3..91f6515d04f5df80590b3ac6d382560245fcac6a 100644
+--- a/components/layout/lib.rs
++++ b/components/layout/lib.rs
+@@ -11,6 +11,7 @@ mod accessibility;
+ mod cell;
+ mod containing_block;
+ mod context;
++mod counters;
+ mod display_list;
+ mod dom;
+ mod dom_traversal;
+diff --git a/components/layout/lists.rs b/components/layout/lists.rs
+index 3eaf55e12c35c925cf9daa5f6228e94fd213bb91..3ba1796d4f7a0d8fe1048f0e72dae8e5af7f6ab6 100644
+--- a/components/layout/lists.rs
++++ b/components/layout/lists.rs
+@@ -48,9 +48,13 @@ pub(crate) fn make_marker<'dom>(
+         Content::Items(_) => generate_pseudo_element_content(&marker_info, context),
+         Content::None => return None,
+         Content::Normal => marker_image().or_else(|| {
+-            Some(vec![PseudoElementContentItem::Text(marker_string(
+-                &list_style.list_style_type,
+-            )?)])
++            let marker = context
++                .counter_values
++                .get(marker_info.node)
++                .first()
++                .cloned()
++                .or_else(|| marker_string(&list_style.list_style_type, 0))?;
++            Some(vec![PseudoElementContentItem::Text(marker)])
+         })?,
+     };
+ 
+@@ -65,9 +69,14 @@ fn symbol_to_string(symbol: &Symbol) -> &str {
+ }
+ 
+ /// <https://drafts.csswg.org/css-counter-styles-3/#generate-a-counter>
+-pub(crate) fn generate_counter_representation(counter_style: &CounterStyle) -> &str {
+-    // TODO: Most counter styles produce different results depending on the counter value.
+-    // Since we don't support counter properties yet, assume a value of 0 for now.
++pub(crate) fn generate_counter_representation(counter_style: &CounterStyle, value: i32) -> String {
++    if value != 0 && !counter_style.is_bullet() {
++        return value.to_string();
++    }
++    zero_symbol(counter_style).to_owned()
++}
++
++fn zero_symbol(counter_style: &CounterStyle) -> &str {
+     match counter_style {
+         CounterStyle::None | CounterStyle::String(_) => unreachable!("Invalid counter style"),
+         CounterStyle::Name(name) => match name.0 {
+@@ -129,7 +138,7 @@ pub(crate) fn generate_counter_representation(counter_style: &CounterStyle) -> &
+ }
+ 
+ /// <https://drafts.csswg.org/css-lists/#marker-string>
+-pub(crate) fn marker_string(list_style_type: &ListStyleType) -> Option<String> {
++pub(crate) fn marker_string(list_style_type: &ListStyleType, value: i32) -> Option<String> {
+     let suffix = match &list_style_type.0 {
+         CounterStyle::None => return None,
+         CounterStyle::String(string) => return Some(string.to_string()),
+@@ -163,7 +172,7 @@ pub(crate) fn marker_string(list_style_type: &ListStyleType) -> Option<String> {
+     };
+     Some(format!(
+         "{}{}",
+-        generate_counter_representation(&list_style_type.0),
++        generate_counter_representation(&list_style_type.0, value),
+         suffix
+     ))
+ }
+diff --git a/components/layout/stylesheets/user-agent.css b/components/layout/stylesheets/user-agent.css
+index d22b1c48705c9748570f1251a5efcf79038525bc..8921140360593cdc7eed8cbf7a2de048cd59ff31 100644
+--- a/components/layout/stylesheets/user-agent.css
++++ b/components/layout/stylesheets/user-agent.css
+@@ -314,6 +314,7 @@ dir, dl, menu, ol, ul { margin-block: 1em; }
+ 
+ dd { margin-inline-start: 40px; }
+ dir, menu, ol, ul { padding-inline-start: 40px; }
++menu, ol, ul { counter-reset: list-item; }
+ 
+ ol { list-style-type: decimal; }
+ 
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 08be7decba9328d2ff6cdd1d18ec6b041be80083..1da91451c3235b32928b81ced26fa226062d4b2c 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use layout_api::{
+     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
+@@ -11,11 +12,13 @@ use script::layout_dom::ServoLayoutNode;
+ use style::context::{SharedStyleContext, StyleContext};
+ use style::dom::{NodeInfo, TElement, TNode};
+ use style::logical_geometry::LogicalAxis;
+-use style::selector_parser::RestyleDamage;
++use style::selector_parser::{PseudoElement, RestyleDamage};
++use style::stylesheets::Origin;
+ use style::traversal::{DomTraversal, recalc_style_at};
+ 
+ use crate::BoxTree;
+ use crate::context::LayoutContext;
++use crate::counters::uses_counters;
+ use crate::dom::{DOMLayoutData, NodeExt};
+ use crate::layout_root::LayoutRoot;
+ use crate::style_ext::ComputedValuesExt;
+@@ -23,18 +26,34 @@ use crate::style_ext::ComputedValuesExt;
+ pub struct RecalcStyle<'a> {
+     context: &'a LayoutContext<'a>,
+     device_has_changed: bool,
++    counters_dirty: AtomicBool,
++    counters_enabled: bool,
++    has_marker_rules: bool,
+ }
+ 
+ impl<'a> RecalcStyle<'a> {
+     pub(crate) fn new(context: &'a LayoutContext<'a>, device_has_changed: bool) -> Self {
++        let counters_enabled = servo_config::pref!(layout_css_counters_enabled);
++        let has_marker_rules = counters_enabled &&
++            context
++                .style_context
++                .stylist
++                .iter_origins()
++                .any(|(data, origin)| {
++                    origin != Origin::UserAgent &&
++                        data.normal_rules(&[PseudoElement::Marker]).is_some()
++                });
+         RecalcStyle {
+             context,
+             device_has_changed,
++            counters_dirty: AtomicBool::new(false),
++            counters_enabled,
++            has_marker_rules,
+         }
+     }
+ 
+-    pub(crate) fn context(&self) -> &LayoutContext<'a> {
+-        self.context
++    pub(crate) fn counters_dirty(&self) -> bool {
++        self.counters_dirty.load(Ordering::Relaxed)
+     }
+ }
+ 
+@@ -73,6 +92,23 @@ where
+             note_child,
+         );
+ 
++        // A new consumer, or a structural change on a page with consumers,
++        // can renumber boxes well outside the restyled subtree. Pure paint
++        // or size changes cannot affect the counter sequence.
++        if self.counters_enabled &&
++            !self.counters_dirty.load(Ordering::Relaxed) &&
++            LayoutDamage::from(element_data.damage).contains(LayoutDamage::BoxDamage) &&
++            (!self.context.counter_values.is_empty() ||
++                uses_counters(&element_data.styles, || {
++                    self.has_marker_rules ||
++                        layout_element.is_shadow_host() ||
++                        dangerous_style_element.containing_shadow().is_some() ||
++                        dangerous_style_element.assigned_slot().is_some()
++                }))
++        {
++            self.counters_dirty.store(true, Ordering::Relaxed);
++        }
++
+         // An orthogonal flow root can use the initial containing block as
+         // its available inline size. Reuse the device-change style walk to
+         // invalidate its contribution even inside a fixed-size ancestor.
+@@ -231,6 +267,11 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+         dangerous_style_element.unset_dirty_descendants();
+     };
+ 
++    let has_dirty_descendants = has_dirty_descendants ||
++        layout_context
++            .counter_values
++            .has_dirty_descendants(node.opaque());
++
+     if is_display_none {
+         node.unset_all_boxes();
+         return element_damage | damage_from_parent;
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index 5675b7431c35c36f4a8f6c1d767dd47087cd4f15..3d31842d18276cc64010cc3d547859dc07c8a21d 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -606,7 +606,16 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+                 }
+             }
+ 
+-            if new.is_pseudo_style() && old.get_counters().content != new.get_counters().content {
++            // Counter mutations can change generated text on other boxes.
++            // Let layout re-evaluate consumers before reusing their fragments.
++            let old_counters = old.get_counters();
++            let new_counters = new.get_counters();
++            if !std::ptr::eq(old_counters, new_counters) &&
++                (old_counters.counter_reset != new_counters.counter_reset ||
++                    old_counters.counter_increment != new_counters.counter_increment ||
++                    old_counters.counter_set != new_counters.counter_set ||
++                    (new.is_pseudo_style() && old_counters.content != new_counters.content))
++            {
+                 return true;
+             }
+ 

@@ -20,3 +20,9 @@ Each row compares adjacent builds on identical URLs. The runs overlap and vary i
 | [label](focused/label.json.gz) | 251 / 297 (84.51%) | 252 / 297 (84.85%) | 1 | 0 | 1 | 0 | 2 | 0 |
 | [flowratio](focused/flowratio.json.gz) | 480 / 627 (76.56%) | 493 / 627 (78.63%) | 13 | 0 | 9 | 0 | 4 | 0 |
 | [griditems](focused/griditems.json.gz) | 465 / 897 (51.84%) | 489 / 897 (54.52%) | 24 | 0 | 23 | 0 | 21 | 0 |
+| [counterom](focused/counterom.json.gz) | 26 / 125 (20.80%) | 37 / 125 (29.60%) | 11 | 0 | 9 | 0 | 154 | 0 |
+| [ordinals](focused/ordinals.json.gz) | 321 / 530 (60.57%) | 323 / 530 (60.94%) | 2 | 0 | 2 | 0 | 23 | 0 |
+| [counters](focused/counters.json.gz) | 294 / 906 (32.45%) | 427 / 906 (47.13%) | 133 | 0 | 85 | 0 | 0 | 0 |
+| [symbols](focused/symbols.json.gz) | 427 / 906 (47.13%) | 479 / 906 (52.87%) | 53 | 1 | 42 | 0 | 0 | 0 |
+| [descriptors](focused/descriptors.json.gz) | 80 / 125 (64.00%) | 81 / 125 (64.80%) | 1 | 0 | 0 | 0 | 0 | 0 |
+| [builtin](focused/builtin.json.gz) | 480 / 906 (52.98%) | 644 / 906 (71.08%) | 164 | 0 | 135 | 0 | 0 | 0 |
