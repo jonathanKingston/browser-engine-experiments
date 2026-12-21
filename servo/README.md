@@ -782,3 +782,11 @@ Stage 106 used `eeea6a9254` and stage 159 used `d7997db411`. The 952-pass differ
 The [paired rerun](results/batches/tryorder-svgroot.json.gz) covers all 266 URLs that lost a page or assertion pass or newly reported an error, timeout or crash. It reproduced 76 of the 100 page losses and 62 of the 217 assertion losses. A further 32 assertion losses appeared only on repeat. Of the repeated page losses, 37 were in CSS fragmentation and multicolumn layout, and 11 in SVG text. Check the reference rendering as well as the test before treating a lost match as a regression.
 
 Of the 40 crash reports, 27 also crashed at stage 106. All 27 are in the [recurring set](results/recurring.csv) checked through stage 204. None of the 13 newly reported crashes repeated in the paired rerun. These reruns do not replace the original full results.
+
+### First 265 patches
+
+The [full gridaxes run](results/full/gridaxes.json.xz) passed 97,522 of 128,648 URLs (75.81%). Against stage 159 that is 711 gains and 25 losses. In the Chrome and Safari intersection, 550 gains and 15 losses brought Servo to 83,904 of 95,184 (88.15%). Assertion passes rose by 14,651. CSS Typed OM accounted for 256 of the page gains and IndexedDB for 131. All six shards used the same Servo and WPT pins as the preceding full run.
+
+The [paired rerun](results/batches/svgroot-gridaxes.json.gz) covers all 43 pages with a lost pass or a newly reported error, timeout or crash. Seven of 25 lost page passes repeated, along with eight of 65 lost assertions. The page losses were four reversed flex cases, two wrap-inside cases and one iframe timing case. The assertion losses involved the iframe, four encoding checks and three SVG path checks. The path test reuses element IDs and leaves a stylesheet behind when an earlier assertion fails. All original outcomes remain in the score.
+
+Six URLs reported a crash, down from 40. Three also crashed at stage 159. None of the three newly reported crashes repeated on the paired selection. Two of the recurring reports are [watchdog timeouts](results/recurring.csv) involving mutation during unload and form validation. These still count as crashes.
