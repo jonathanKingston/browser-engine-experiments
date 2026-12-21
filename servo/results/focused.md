@@ -193,3 +193,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [typedundefined – typedtransformparse](focused/typedtransformparse.json.gz) | 62 / 388 (15.98%) | 220 / 388 (56.70%) | 158 | 0 | 126 | 0 | 11,113 | 2 | 0 | 0 |
 | [typedtosum – typedregistered](focused/typedregistered.json.gz) | 291 / 494 (58.91%) | 332 / 494 (67.21%) | 41 | 0 | 35 | 0 | 170 | 0 | 0 | 0 |
 | [typedlistroots – typedtransformroots](focused/typedtransformroots.json.gz) | 332 / 494 (67.21%) | 333 / 494 (67.41%) | 1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |
+| [gridpadding – gridaxes](focused/gridaxes.json.gz) | 3,932 / 5,257 (74.80%) | 3,933 / 5,257 (74.81%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
