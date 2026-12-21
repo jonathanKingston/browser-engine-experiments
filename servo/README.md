@@ -338,6 +338,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 277. **Sliced column decorations** paints repeated backgrounds and shadows using the joined geometry of the original box.
 278. **Root filter groups** paint the authored canvas background and the root foreground in one isolated group.
 279. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
+280. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -665,6 +666,14 @@ In 560 matched filter and rendering URLs, the [HiDPI invert test](https://github
 The [writing-mode test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/position-area-alignment-inset-001.html) exercises both axes. The [implicit pseudo-element case](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/position-anchor-normal-pseudo-element-implicit-003.html) combines a centered area with a top inset at the origin’s bottom edge. Retire this change when upstream preserves that distinction through sizing and placement.
 
 The [standalone probe](bench/anchor-inset.html) improved from 9 to 26 of 26 checks. In 103 matched WPT URLs, three new passes brought the total from 71 to 74 without losses. All three pass Chrome, Firefox and Safari.
+
+### Conditional hiding on overflow
+
+[CSS Anchor Positioning](https://drafts.csswg.org/css-anchor-position-1/#position-visibility) applies `position-visibility: no-overflow` to absolutely positioned boxes with or without an anchor. Compare both edges of the [final margin box](https://drafts.csswg.org/css-anchor-position-1/#fallback-apply) against the inset-modified containing block. Include the result in fragment reuse so a same-size box can become visible after moving.
+
+Build the geometry used by CSSOM before dropping a hidden stacking context and its [positioned descendants](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/position-visibility-no-overflow-stacked-child.html) from painting. A fitting parent stays visible when only a descendant overflows. Rechecking after live scrolling and the other visibility conditions remain separate. Retire this patch when upstream handles conditional hiding across size changes, fallbacks and dynamic toggles.
+
+The [standalone probe](bench/anchor-overflow.html) improved from 15 to 32 of 33 checks. After restoring visibility the target is visible and receives hits, but its vertical origin still overflows the original containing block. The same placement failure existed on the baseline. Five of 103 matched WPT URLs gained a full pass, all shared by Chrome, Firefox and Safari. No URL or named assertion regressed.
 
 ## Replay a patch
 
