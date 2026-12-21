@@ -1,0 +1,219 @@
+Subject: [PATCH] servo: Preserve playback decisions made through the animation API
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 080ed2c794e6c27903c210446870cae50f9423d7..2cec46106ace89de509e21bf5ab7591c62d594bb 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -67,6 +67,7 @@ thread_local! {
+ pub(crate) enum StylePlayback {
+     Cancel,
+     ReplaceDeclarations,
++    OverridePlayState,
+     Seek {
+         now: f64,
+         local_time: f64,
+@@ -101,7 +102,8 @@ struct StyleAssociation {
+     #[no_trace]
+     pseudo: Option<PseudoElement>,
+     order: usize,
+-    paused_by_style: bool,
++    /// None once a playback operation has overridden animation-play-state.
++    paused_by_style: Option<bool>,
+     /// The declarations now come from a script-modified effect.
+     script_effect: bool,
+     /// Replacing the entire effect also severs CSS timing updates.
+@@ -238,7 +240,7 @@ impl Animation {
+                 owner: Dom::from_ref(owner),
+                 pseudo,
+                 order: style.order,
+-                paused_by_style: style.paused_at.is_some(),
++                paused_by_style: Some(style.paused_at.is_some()),
+                 script_effect: false,
+                 effect_replaced: false,
+             }));
+@@ -287,7 +289,10 @@ impl Animation {
+             }
+             binding.order = style.order;
+             (
+-                std::mem::replace(&mut binding.paused_by_style, paused) != paused,
++                binding
++                    .paused_by_style
++                    .as_mut()
++                    .is_some_and(|previous| std::mem::replace(previous, paused) != paused),
+                 binding.script_effect,
+                 binding.effect_replaced,
+             )
+@@ -588,6 +593,55 @@ impl Animation {
+         result
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#play-an-animation>
++    fn play(&self, cx: &mut JSContext) -> Fallible<()> {
++        let rate = self.effective_playback_rate();
++        let current = self.current_time();
++        let end = self.effect_end();
++        let seek = if rate >= 0.0 && current.is_none_or(|time| time < 0.0 || time >= end) {
++            Some(0.0)
++        } else if rate < 0.0 && current.is_none_or(|time| time <= 0.0 || time > end) {
++            if end.is_infinite() {
++                return Err(Error::InvalidState(None));
++            }
++            Some(end)
++        } else {
++            None
++        };
++        if seek.is_some() {
++            self.hold_time.set(seek);
++        }
++        if self.hold_time.get().is_some() {
++            self.start_time.set(None);
++        } else if self.pending_task.get() != Some(PendingTask::Pause) &&
++            self.pending_playback_rate.get().is_none()
++        {
++            return Ok(());
++        }
++        self.schedule_task(cx, PendingTask::Play);
++        self.sync_style_playback(cx.no_gc());
++        Ok(())
++    }
++
++    /// <https://drafts.csswg.org/css-animations-2/#animations>
++    fn override_play_state(&self, no_gc: &NoGC) {
++        if !self.is::<CSSAnimation>() {
++            return;
++        }
++        let mut association = self.style_association.borrow_mut();
++        if let Some(style) = association.as_mut() &&
++            style.paused_by_style.take().is_some()
++        {
++            style.document.animation_manager().update_style_playback(
++                no_gc,
++                style.owner.upcast(),
++                style.pseudo,
++                style.id,
++                StylePlayback::OverridePlayState,
++            );
++        }
++    }
++
+     /// Keep the original style effect in the animation cascade. At normal speed
+     /// Stylo resumes sampling its own clock as soon as a seek is applied.
+     fn sync_style_playback(&self, no_gc: &NoGC) {
+@@ -1071,6 +1125,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-start-time-of-an-animation>
+     fn SetStartTime(&self, cx: &mut JSContext, start: Option<Finite<f64>>) {
++        self.flush_style(cx);
++        let was_paused = self.play_state() == AnimationPlayState::Paused;
+         if start.is_some() && self.timeline_time().is_none() {
+             self.hold_time.set(None);
+         }
+@@ -1084,6 +1140,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         }
+         self.complete_pending_task(cx);
+         self.update_finished_state(cx, true);
++        if was_paused != (self.play_state() == AnimationPlayState::Paused) {
++            self.override_play_state(cx.no_gc());
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-currenttime>
+@@ -1163,15 +1222,20 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#reverse-an-animation>
+     fn Reverse(&self, cx: &mut JSContext) -> Fallible<()> {
++        self.flush_style(cx);
++        let was_paused = self.play_state() == AnimationPlayState::Paused;
+         if self.timeline_time().is_none() {
+             return Err(Error::InvalidState(None));
+         }
+         let rate = Finite::wrap(-self.effective_playback_rate());
+         let previous = self.pending_playback_rate.replace(Some(rate));
+-        if let Err(error) = self.Play(cx) {
++        if let Err(error) = self.play(cx) {
+             self.pending_playback_rate.set(previous);
+             return Err(error);
+         }
++        if was_paused != (self.play_state() == AnimationPlayState::Paused) {
++            self.override_play_state(cx.no_gc());
++        }
+         Ok(())
+     }
+ 
+@@ -1210,39 +1274,19 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         self.current_promise(cx, &self.finished_promise, self.finished_notified.get())
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#play-an-animation>
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-play>
+     fn Play(&self, cx: &mut JSContext) -> Fallible<()> {
+-        let rate = self.effective_playback_rate();
+-        let current = self.current_time();
+-        let end = self.effect_end();
+-        let seek = if rate >= 0.0 && current.is_none_or(|time| time < 0.0 || time >= end) {
+-            Some(0.0)
+-        } else if rate < 0.0 && current.is_none_or(|time| time <= 0.0 || time > end) {
+-            if end.is_infinite() {
+-                return Err(Error::InvalidState(None));
+-            }
+-            Some(end)
+-        } else {
+-            None
+-        };
+-        if seek.is_some() {
+-            self.hold_time.set(seek);
+-        }
+-        if self.hold_time.get().is_some() {
+-            self.start_time.set(None);
+-        } else if self.pending_task.get() != Some(PendingTask::Pause) &&
+-            self.pending_playback_rate.get().is_none()
+-        {
+-            return Ok(());
+-        }
+-        self.schedule_task(cx, PendingTask::Play);
+-        self.sync_style_playback(cx.no_gc());
++        self.flush_style(cx);
++        self.play(cx)?;
++        self.override_play_state(cx.no_gc());
+         Ok(())
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#pause-an-animation>
+     fn Pause(&self, cx: &mut JSContext) -> Fallible<()> {
++        self.flush_style(cx);
+         if self.play_state() == AnimationPlayState::Paused {
++            self.override_play_state(cx.no_gc());
+             return Ok(());
+         }
+         if self.current_time().is_none() {
+@@ -1257,6 +1301,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             self.hold_time.set(Some(seek));
+         }
+         self.schedule_task(cx, PendingTask::Pause);
++        self.override_play_state(cx.no_gc());
+         Ok(())
+     }
+ 
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 7ee96abc0683d4407d0a7539c2a13728b1e8e293..b32341ea0ae48f758703370c09ce396e71e98c45 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -661,6 +661,10 @@ impl AnimationManager {
+             match change {
+                 StylePlayback::Cancel => animation.state = AnimationState::Canceled,
+                 StylePlayback::ReplaceDeclarations => animation.script_effect = true,
++                StylePlayback::OverridePlayState => {
++                    animation.script_play_state = true;
++                    return;
++                },
+                 StylePlayback::Seek {
+                     now,
+                     local_time,
+@@ -677,6 +681,7 @@ impl AnimationManager {
+             match change {
+                 StylePlayback::Cancel => transition.state = AnimationState::Canceled,
+                 StylePlayback::ReplaceDeclarations => transition.script_effect = true,
++                StylePlayback::OverridePlayState => return,
+                 StylePlayback::Seek {
+                     now,
+                     local_time,
