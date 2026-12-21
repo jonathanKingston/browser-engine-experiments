@@ -1,0 +1,252 @@
+Subject: [PATCH] servo: Proxy request bodies when constructing a Request
+
+diff --git a/components/script/dom/fetch/request.rs b/components/script/dom/fetch/request.rs
+index 7a5291344238785fcd52e943a8f02af0610d6dbd..91e3854fb9dcfbbadf24bef24bd8af36c57576f3 100644
+--- a/components/script/dom/fetch/request.rs
++++ b/components/script/dom/fetch/request.rs
+@@ -43,7 +43,7 @@ use crate::dom::headers::{Guard, Headers};
+ use crate::dom::stream::readablestream::ReadableStream;
+ use crate::fetch::body::{
+     BodyMixin, BodyType, Extractable, body_text_stream, clone_body_stream_for_dom_body,
+-    consume_body,
++    consume_body, create_body_proxy,
+ };
+ use crate::fetch::fetch::{FetchCallState, RequestWithGlobalScope, request_init_from_request};
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+@@ -112,7 +112,7 @@ impl Request {
+         cx: &mut js::context::JSContext,
+         global: &GlobalScope,
+         proto: Option<HandleObject>,
+-        mut input: RequestInfo,
++        input: RequestInfo,
+         init: &RequestInit,
+         state: Option<&FetchCallState>,
+     ) -> Fallible<DomRoot<Request>> {
+@@ -128,9 +128,6 @@ impl Request {
+         // Step 4. Let signal be null.
+         let mut signal: Option<DomRoot<AbortSignal>> = None;
+ 
+-        // Required later for step 41.1
+-        let mut input_body_is_unusable = false;
+-
+         match input {
+             // Step 5. If input is a string, then:
+             RequestInfo::USVString(USVString(ref usv_string)) => {
+@@ -153,8 +150,6 @@ impl Request {
+             // Step 6. Otherwise:
+             // Step 6.1. Assert: input is a Request object.
+             RequestInfo::Request(ref input_request) => {
+-                // Preparation for step 41.1
+-                input_body_is_unusable = input_request.is_unusable();
+                 // Step 6.2. Set request to input’s request.
+                 temporary_request = input_request.request.borrow().clone();
+                 // Step 6.3. Set signal to input’s signal.
+@@ -431,13 +426,7 @@ impl Request {
+         request.request.borrow_mut().headers = request.Headers(cx).get_headers_list();
+ 
+         // Step 34. Let inputBody be input’s request’s body if input is a Request object; otherwise null.
+-        let input_body = if let RequestInfo::Request(ref mut input_request) = input {
+-            let mut input_request_request = input_request.request.borrow_mut();
+-            request.body_stream.set(input_request.body().as_deref());
+-            input_request_request.body.take()
+-        } else {
+-            None
+-        };
++        let input_body = temporary_request.body;
+ 
+         // Step 35. If either init["body"] exists and is non-null or inputBody is non-null,
+         // and request’s method is `GET` or `HEAD`, then throw a TypeError.
+@@ -504,12 +493,8 @@ impl Request {
+ 
+         // Step 38. Let inputOrInitBody be initBody if it is non-null; otherwise inputBody.
+         // Step 40. Let finalBody be inputOrInitBody.
+-        // Step 41.2. Set finalBody to the result of creating a proxy for inputBody.
+-        //
+-        // There are multiple reassignments to similar values. In the end, all end up as
+-        // final_body. Therefore, final_body is equivalent to inputOrInitBody
+         let init_body_is_non_null = init_body.is_some();
+-        let final_body = init_body.or(input_body);
++        let mut final_body = init_body.or(input_body);
+ 
+         // Step 39. If inputOrInitBody is non-null and inputOrInitBody’s source is null, then:
+         if final_body
+@@ -537,13 +522,20 @@ impl Request {
+         }
+ 
+         // Step 41. If initBody is null and inputBody is non-null, then:
+-        // Step 41.1. If inputBody is unusable, then throw a TypeError.
+-        //
+-        // We only perform this check on input_body. However, we already
+-        // processed the input body. Therefore, we check it all the way
+-        // above and throw the error at the last possible moment
+-        if !init_body_is_non_null && input_body_is_unusable {
+-            return Err(Error::Type(c"Input body is unusable".to_owned()));
++        if !init_body_is_non_null &&
++            let RequestInfo::Request(input_request) = &input &&
++            let Some(stream) = input_request.body() &&
++            let Some(body) = final_body.take()
++        {
++            // Step 41.1. If inputBody is unusable, then throw a TypeError.
++            if input_request.is_unusable() {
++                return Err(Error::Type(c"Input body is unusable".to_owned()));
++            }
++
++            // Step 41.2. Set finalBody to the result of creating a proxy for inputBody.
++            let (net_body, proxy) = create_body_proxy(cx, global, body, &stream)?;
++            request.body_stream.set(Some(&proxy));
++            final_body = Some(net_body);
+         }
+ 
+         // Step 42. Set this’s request’s body to finalBody.
+diff --git a/components/script/dom/file/blob.rs b/components/script/dom/file/blob.rs
+index ac31a80dd7e7c9d63819bbf0b22c6965dee2b867..9b216ad160a1a1bbbef954e8ea825be5ecda726c 100644
+--- a/components/script/dom/file/blob.rs
++++ b/components/script/dom/file/blob.rs
+@@ -26,6 +26,7 @@ use crate::dom::RootedPromise;
+ use crate::dom::bindings::buffer_source::create_buffer_source;
+ use crate::dom::bindings::codegen::Bindings::BlobBinding;
+ use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
++use crate::dom::bindings::codegen::Bindings::TextDecoderStreamBinding::TextDecoderStreamMethods;
+ use crate::dom::bindings::codegen::UnionTypes::ArrayBufferOrArrayBufferViewOrBlobOrString;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -307,7 +308,13 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
+             false, // ignoreBOM
+         )?;
+         // Step 4: Return the result of calling stream, piped through decoder.
+-        Ok(pipe_through(&stream, cx, &self.global(), &decoder))
++        Ok(pipe_through(
++            &stream,
++            cx,
++            &self.global(),
++            &decoder.Writable(),
++            decoder.Readable(),
++        ))
+     }
+ 
+     /// <https://w3c.github.io/FileAPI/#slice-method-algo>
+diff --git a/components/script/dom/stream/readablestream.rs b/components/script/dom/stream/readablestream.rs
+index d072e57b0c1175c45bb0d9bc1c0657c40d9d4d6b..2492809410b9254bdac84fec700e0f047fdfe845 100644
+--- a/components/script/dom/stream/readablestream.rs
++++ b/components/script/dom/stream/readablestream.rs
+@@ -32,8 +32,6 @@ use crate::dom::bindings::codegen::Bindings::ReadableStreamBinding::{
+ };
+ use script_bindings::str::DOMString;
+ use crate::dom::domexception::{DOMErrorName, DOMException};
+-use crate::dom::encoding::textdecoderstream::TextDecoderStream;
+-use script_bindings::codegen::GenericBindings::TextDecoderStreamBinding::TextDecoderStreamMethods;
+ use script_bindings::conversions::{is_array_like, StringificationBehavior};
+ use crate::dom::bindings::callback::RootedCallback;
+ use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategySize;
+@@ -2561,7 +2559,8 @@ pub(crate) fn pipe_through(
+     source: &ReadableStream,
+     cx: &mut JSContext,
+     global: &GlobalScope,
+-    transform: &TextDecoderStream,
++    writable: &WritableStream,
++    readable: DomRoot<ReadableStream>,
+ ) -> DomRoot<ReadableStream> {
+     // Step 1. Assert: `! IsReadableStreamLocked(readable)` is false.
+ 
+@@ -2572,10 +2571,7 @@ pub(crate) fn pipe_through(
+     // Step 4. Let promise be ! ReadableStreamPipeTo(readable,
+     // transform.[[writable]], preventClose, preventAbort, preventCancel, signalArg).
+     let promise = source.pipe_to(
+-        &mut realm,
+-        global,
+-        &transform.Writable(),
+-        false, // preventClose
++        &mut realm, global, writable, false, // preventClose
+         false, // preventAbort
+         false, // preventCancel
+         None,  // signal
+@@ -2584,5 +2580,5 @@ pub(crate) fn pipe_through(
+     // Step 5. Set promise.[[PromiseIsHandled]] to true.
+     promise.set_promise_is_handled(cx);
+     // Step 6. Return transform.[[readable]].
+-    transform.Readable()
++    readable
+ }
+diff --git a/components/script/fetch/body.rs b/components/script/fetch/body.rs
+index 3ebe650b97786ff9fb72523e6df07c492f7d1443..3616f3ca166e490cae5fe17e68db7a6e629693e9 100644
+--- a/components/script/fetch/body.rs
++++ b/components/script/fetch/body.rs
+@@ -32,6 +32,8 @@ use crate::dom::RootedPromise;
+ use crate::dom::bindings::buffer_source::{create_buffer_source, get_buffer_source_copy};
+ use crate::dom::bindings::codegen::Bindings::BlobBinding::Blob_Binding::BlobMethods;
+ use crate::dom::bindings::codegen::Bindings::FormDataBinding::FormDataMethods;
++use crate::dom::bindings::codegen::Bindings::TextDecoderStreamBinding::TextDecoderStreamMethods;
++use crate::dom::bindings::codegen::Bindings::TransformStreamBinding::TransformStreamMethods;
+ use crate::dom::bindings::codegen::Bindings::XMLHttpRequestBinding::BodyInit;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+@@ -51,11 +53,56 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::readablestream::{
+     ReadableStream, get_read_promise_bytes, get_read_promise_done, pipe_through,
+ };
++use crate::dom::stream::transformstream::TransformStream;
+ use crate::dom::urlsearchparams::URLSearchParams;
+ use crate::fetch::mime_multipart::{Node, read_multipart_body};
+ use crate::realms::enter_auto_realm;
+ use crate::tasks::task_source::SendableTaskSource;
+ 
++/// <https://fetch.spec.whatwg.org/#concept-body-proxy>
++pub(crate) fn create_body_proxy(
++    cx: &mut JSContext,
++    global: &GlobalScope,
++    body: RequestBody,
++    stream: &ReadableStream,
++) -> Fallible<(RequestBody, DomRoot<ReadableStream>)> {
++    // Pipe through an identity transform, locking and disturbing the original stream.
++    let transform = TransformStream::Constructor(
++        cx,
++        global,
++        None,
++        None,
++        &Default::default(),
++        &Default::default(),
++    )?;
++    let in_memory = stream.in_memory() || body.len() == Some(0);
++    let proxy = pipe_through(
++        stream,
++        cx,
++        global,
++        &transform.get_writable(),
++        transform.get_readable(),
++    );
++
++    // In-memory uploads already have an independent copy of the bytes. Streaming
++    // uploads must read from the proxy, since the pipe now owns the input reader.
++    if in_memory {
++        return Ok((body, proxy));
++    }
++
++    Ok(ExtractedBody {
++        stream: proxy,
++        source: if body.source_is_null() {
++            BodySource::Null
++        } else {
++            BodySource::Object
++        },
++        total_bytes: body.len(),
++        content_type: None,
++    }
++    .into_net_request_body(cx))
++}
++
+ /// <https://fetch.spec.whatwg.org/#concept-body-clone>
+ pub(crate) fn clone_body_stream_for_dom_body(
+     cx: &mut js::context::JSContext,
+@@ -1145,5 +1192,11 @@ pub(crate) fn body_text_stream<T: BodyMixin + DomObject>(
+         TextDecoderStream::new_with_proto(cx, &object.global(), None, UTF_8, false, false)?;
+ 
+     // Step 6. Return the result of stream, piped through decoder.
+-    Ok(pipe_through(&stream, cx, &object.global(), &decoder))
++    Ok(pipe_through(
++        &stream,
++        cx,
++        &object.global(),
++        &decoder.Writable(),
++        decoder.Readable(),
++    ))
+ }
