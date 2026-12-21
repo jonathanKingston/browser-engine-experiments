@@ -37,11 +37,11 @@ def stages(engine, manifest="stages.csv"):
             yield row
 
 
-def replay(out, focused, full, fixes):
+def replay(out, focused, full, fixes, full_fixes=False):
     meta = json.loads((RESULTS / "run.json").read_text())
     # Share the historical table patches, 0020 tree and isolated Stylo override.
     engine = prepare(out)
-    if focused or full or fixes:
+    if focused or full or fixes or full_fixes:
         wpt = check_wpt(cached("wpt-full", WPT, PINS["wpt"]), PINS["wpt"], full=True)
         target = Path(os.environ.get("CARGO_TARGET_DIR", out / "target")).resolve()
         env = dict(os.environ, WPT_DIR=str(wpt), RAYON_NUM_THREADS="8", CARGO_TARGET_DIR=str(target),
@@ -90,6 +90,12 @@ def replay(out, focused, full, fixes):
             reference = (images / (path + "-ref.png")).read_bytes()
             if test != reference:
                 raise ValueError(f"Different rendered images for {path}")
+    if full_fixes:
+        with (SAVED / "parity/runs.csv").open() as stream:
+            expected = next(row for row in csv.DictReader(stream) if row["stage"] == "fixes")
+        if git(engine, "write-tree") != expected["tree"]:
+            raise ValueError("Unexpected tree after coverage fixes")
+        run("full-fixes", expected["digest"])
 
 
 def main():
@@ -97,12 +103,13 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new work directory")
     parser.add_argument("--focused", action="store_true", help="replay the original focused survey")
     parser.add_argument("--full", action="store_true", help="reproduce the original full survey before fixes")
+    parser.add_argument("--full-fixes", action="store_true", help="run the full suite after all fixes")
     parser.add_argument("--regressions", action="store_true",
                         help="run only the five lost URLs before and after each follow-up patch")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True)
-    replay(out, args.focused, args.full, args.regressions)
+    replay(out, args.focused, args.full, args.regressions, args.full_fixes)
 
 
 if __name__ == "__main__":
