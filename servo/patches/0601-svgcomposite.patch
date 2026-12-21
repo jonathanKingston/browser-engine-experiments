@@ -1,0 +1,200 @@
+Subject: [PATCH] servo: Compose SVG length animations
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 419b74235b61c83266c1278f695583d920c09965..40c213ca13b1c1fd7a50940557d2e75bea31cbd5 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -4,6 +4,8 @@
+ 
+ //! Declarative SVG animation within one SVG document fragment.
+ 
++use std::cmp::Ordering;
++
+ use html5ever::{LocalName, local_name, ns};
+ use indexmap::IndexSet;
+ use js::context::NoGC;
+@@ -14,6 +16,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::Dom;
+ use crate::dom::bindings::trace::CustomTraceable;
+ use crate::dom::element::Element;
++use crate::dom::node::Node;
+ use crate::dom::svg::svganimationelement::SVGAnimationElement;
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svglength::Length;
+@@ -180,7 +183,7 @@ impl Timing {
+ }
+ 
+ impl Timing {
+-    fn progress(&self, time: f64) -> Option<(f64, f64)> {
++    fn progress(&self, time: f64) -> Option<Progress> {
+         let index = self
+             .intervals
+             .partition_point(|interval| interval.begin <= time);
+@@ -195,15 +198,27 @@ impl Timing {
+         } else {
+             position.fract()
+         };
+-        Some((interval.begin, progress))
++        Some(Progress {
++            begin: interval.begin,
++            fraction: progress,
++            iterations: (position - progress).round(),
++        })
+     }
+ }
+ 
++struct Progress {
++    begin: f64,
++    fraction: f64,
++    iterations: f64,
++}
++
+ #[derive(MallocSizeOf)]
+ struct LengthAnimation {
+     name: LocalName,
+     values: Vec<Length>,
+     from_underlying: bool,
++    additive: bool,
++    accumulate: bool,
+ }
+ 
+ impl LengthAnimation {
+@@ -214,6 +229,7 @@ impl LengthAnimation {
+             _ => None,
+         })??;
+         let mut from_underlying = false;
++        let mut by_only = false;
+         let values = if element.local_name() == &local_name!("set") {
+             vec![attribute(element, "to", Length::parse)??]
+         } else if let Some(values) = attribute(element, "values", |input| {
+@@ -226,24 +242,51 @@ impl LengthAnimation {
+         }) {
+             values?
+         } else {
+-            let last = attribute(element, "to", Length::parse)??;
+-            let first = match attribute(element, "from", Length::parse) {
+-                Some(from) => from?,
+-                None => {
+-                    from_underlying = true;
+-                    Length::default()
+-                },
+-            };
+-            vec![first, last]
++            let from = attribute(element, "from", Length::parse);
++            if let Some(to) = attribute(element, "to", Length::parse) {
++                from_underlying = from.is_none();
++                vec![from.unwrap_or_else(|| Some(Length::default()))?, to?]
++            } else {
++                let by = attribute(element, "by", Length::parse)??;
++                if let Some(from) = from {
++                    let from = from?;
++                    vec![from, from.weighted_sum(by, 1., 1.)?]
++                } else {
++                    by_only = true;
++                    vec![by.weighted_sum(by, 0., 0.)?, by]
++                }
++            }
+         };
++        // A by-animation is always additive. A to-animation instead
++        // interpolates from the current lower-priority result.
++        let supports_addition = !from_underlying && element.local_name() != &local_name!("set");
++        let additive = by_only ||
++            (supports_addition &&
++                attribute(element, "additive", |s| s == "sum").unwrap_or(false));
++        let accumulate =
++            supports_addition && attribute(element, "accumulate", |s| s == "sum").unwrap_or(false);
+         Some(Self {
+             name,
+             values,
+             from_underlying,
++            additive,
++            accumulate,
+         })
+     }
+ 
+-    fn sample(&self, underlying: Length, progress: f64) -> Option<Length> {
++    /// <https://svgwg.org/specs/animations/#AdditionAttributes>
++    fn sample(&self, underlying: Length, progress: &Progress) -> Option<Length> {
++        let mut result = self.interpolate(underlying, progress.fraction)?;
++        if self.accumulate && progress.iterations > 0. {
++            result = result.weighted_sum(*self.values.last()?, 1., progress.iterations)?;
++        }
++        if self.additive {
++            result = result.weighted_sum(underlying, 1., 1.)?;
++        }
++        Some(result)
++    }
++
++    fn interpolate(&self, underlying: Length, progress: f64) -> Option<Length> {
+         if self.values.len() == 1 || progress >= 1. {
+             return self.values.last().copied();
+         }
+@@ -279,6 +322,7 @@ pub(super) struct AnimationSet {
+     animations: IndexSet<Dom<SVGAnimationElement>>,
+     lengths: FxHashMap<Dom<SVGElement>, Vec<AnimatedLength>>,
+     sampled_at: Option<f64>,
++    order_changed: bool,
+ }
+ 
+ impl AnimationSet {
+@@ -293,17 +337,31 @@ impl AnimationSet {
+         }
+         self.clear_samples();
+         self.sampled_at = Some(time);
++        // The most recent interval wins, with later elements in tree
++        // order breaking ties. Resolve tree order only after a change.
++        if self.order_changed {
++            self.animations.sort_by(|a, b| {
++                if a == b {
++                    Ordering::Equal
++                } else if a.upcast::<Node>().is_before(no_gc, b.upcast()) {
++                    Ordering::Less
++                } else {
++                    Ordering::Greater
++                }
++            });
++            self.order_changed = false;
++        }
+         let mut active = Vec::new();
+         for animation in &self.animations {
+-            if let Some((begin, progress)) = animation.with_timing(|timing| {
++            if let Some(progress) = animation.with_timing(|timing| {
+                 timing.effect.as_ref()?;
+                 timing.progress(time)
+             }) {
+-                active.push((animation, begin, progress));
++                active.push((animation, progress));
+             }
+         }
+-        active.sort_by(|a, b| a.1.total_cmp(&b.1));
+-        for (animation, _, progress) in active {
++        active.sort_by(|a, b| a.1.begin.total_cmp(&b.1.begin));
++        for (animation, progress) in active {
+             let Some(target) = animation.GetTargetElement(no_gc) else {
+                 continue;
+             };
+@@ -317,7 +375,7 @@ impl AnimationSet {
+                     || Length::reflected(target.upcast(), &effect.name),
+                     |value| value.value,
+                 );
+-                if let Some(value) = effect.sample(underlying, progress) {
++                if let Some(value) = effect.sample(underlying, &progress) {
+                     if let Some(current) = current {
+                         current.value = value;
+                     } else {
+@@ -337,6 +395,7 @@ impl SVGSVGElement {
+         let mut set = self.animations().borrow_mut();
+         let set = set.get_or_insert_with(Default::default);
+         set.animations.insert(Dom::from_ref(animation));
++        set.order_changed = true;
+         set.clear_samples();
+     }
+ 
+@@ -344,6 +403,7 @@ impl SVGSVGElement {
+         let mut slot = self.animations().borrow_mut();
+         if let Some(set) = slot.as_mut() {
+             set.animations.swap_remove(&Dom::from_ref(animation));
++            set.order_changed = true;
+             if set.animations.is_empty() {
+                 *slot = None;
+             } else {
