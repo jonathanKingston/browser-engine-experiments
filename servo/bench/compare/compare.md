@@ -85,6 +85,7 @@ parameters come from the query string.
 | `inv-insertrule.html` | `insertRule` and the next style flush (#135) |
 | `inv-has-text.html` | text and attribute changes under `:has()` rules (#136) |
 | `inv-incr.html` | one DOM change against document size (#139) |
+| `inv-inline.html` | many inline boxes in one paragraph or `<pre>` (#147) |
 | `inv-transitions.html`, `inv-cssanim-seq.html` | starting transitions, alone and after animations |
 
 Issue numbers refer to this repository.
