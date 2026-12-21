@@ -1,0 +1,334 @@
+Subject: [PATCH] servo: Handle source candidate changes during media resource selection
+
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 08fa207f55584c6e4bf2a507f768f8eb0fe4f968..689a25ff82a1396a9b06320b30ff558107b0028e 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -88,7 +88,7 @@ use crate::dom::mediafragmentparser::MediaFragmentParser;
+ use crate::dom::medialist::MediaList;
+ use crate::dom::mediastream::MediaStream;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+-use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
++use crate::dom::node::{ChildrenMutation, Node, NodeDamage, NodeTraits, UnbindContext};
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
+ use crate::dom::promise::Promise;
+ use crate::dom::rules_for_rendering::{
+@@ -148,26 +148,10 @@ enum LoadState {
+     LoadingFromSrcObject,
+     LoadingFromSrcAttribute,
+     LoadingFromSourceChild,
++    SelectingNextSourceChild,
+     WaitingForSource,
+ }
+ 
+-/// <https://html.spec.whatwg.org/multipage/#loading-the-media-resource:media-element-29>
+-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+-#[derive(JSTraceable, MallocSizeOf)]
+-struct SourceChildrenPointer {
+-    source_before_pointer: Dom<HTMLSourceElement>,
+-    inclusive: bool,
+-}
+-
+-impl SourceChildrenPointer {
+-    fn new(source_before_pointer: &HTMLSourceElement, inclusive: bool) -> Self {
+-        Self {
+-            source_before_pointer: Dom::from_ref(source_before_pointer),
+-            inclusive,
+-        }
+-    }
+-}
+-
+ /// Generally the presence of the loop attribute should be considered to mean playback has not
+ /// "ended", as "ended" and "looping" are mutually exclusive.
+ /// <https://html.spec.whatwg.org/multipage/#ended-playback>
+@@ -250,7 +234,9 @@ pub(crate) struct HTMLMediaElement {
+     muted_state: Cell<Option<bool>>,
+     /// Loading state from source, if any.
+     load_state: Cell<LoadState>,
+-    source_children_pointer: DomRefCell<Option<SourceChildrenPointer>>,
++    /// The child just before the resource selection pointer, or None at the start of the list.
++    /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
++    node_before_source_pointer: MutNullableDom<Node>,
+     current_source_child: MutNullableDom<HTMLSourceElement>,
+     /// URL of the media resource, if any.
+     #[no_trace]
+@@ -415,7 +401,7 @@ impl HTMLMediaElement {
+             playback_rate: Cell::new(1.0),
+             muted_state: Default::default(),
+             load_state: Cell::new(LoadState::NotLoaded),
+-            source_children_pointer: DomRefCell::new(None),
++            node_before_source_pointer: Default::default(),
+             current_source_child: Default::default(),
+             // FIXME(nox): Why is this initialised to true?
+             autoplaying: Cell::new(true),
+@@ -1329,8 +1315,8 @@ impl HTMLMediaElement {
+         // own right. One node is the node before pointer, and the other node is the node after
+         // pointer. Initially, let pointer be the position between the candidate node and the next
+         // node, if there are any, or the end of the list, if it is the last node.
+-        *self.source_children_pointer.borrow_mut() =
+-            Some(SourceChildrenPointer::new(source, false));
++        self.node_before_source_pointer
++            .set(Some(source.upcast::<Node>()));
+ 
+         let element = source.upcast::<Element>();
+ 
+@@ -1341,7 +1327,7 @@ impl HTMLMediaElement {
+             .get_attribute_string_value(&local_name!("src"))
+             .filter(|value| !value.is_empty())
+         else {
+-            self.load_from_source_child_failure_steps(cx, source);
++            self.load_from_source_child_failure_steps(cx, Some(source));
+             return;
+         };
+ 
+@@ -1351,7 +1337,7 @@ impl HTMLMediaElement {
+         if let Some(media) = element.get_attribute_string_value(&local_name!("media")) &&
+             !MediaList::matches_environment(&element.owner_document(), &media)
+         {
+-            self.load_from_source_child_failure_steps(cx, source);
++            self.load_from_source_child_failure_steps(cx, Some(source));
+             return;
+         }
+ 
+@@ -1361,7 +1347,7 @@ impl HTMLMediaElement {
+         let Ok(url_record) = source.owner_document().encoding_parse_a_url(&src) else {
+             // Step 9.children.5. If urlRecord is failure, then end the synchronous section,
+             // and jump down to the failed with elements step below.
+-            self.load_from_source_child_failure_steps(cx, source);
++            self.load_from_source_child_failure_steps(cx, Some(source));
+             return;
+         };
+ 
+@@ -1372,7 +1358,7 @@ impl HTMLMediaElement {
+         if let Some(type_) = element.get_attribute_string_value(&local_name!("type")) &&
+             ServoMedia::get().can_play_type(&type_) == SupportsMediaType::No
+         {
+-            self.load_from_source_child_failure_steps(cx, source);
++            self.load_from_source_child_failure_steps(cx, Some(source));
+             return;
+         }
+ 
+@@ -1393,25 +1379,32 @@ impl HTMLMediaElement {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
+-    fn load_from_source_child_failure_steps(&self, cx: &JSContext, source: &HTMLSourceElement) {
+-        // Step 9.children.10. Failed with elements: Queue a media element task given the media
+-        // element to fire an event named error at candidate.
+-        let trusted_this = Trusted::new(self);
+-        let trusted_source = Trusted::new(source);
+-        let generation_id = self.generation_id.get();
++    fn load_from_source_child_failure_steps(
++        &self,
++        cx: &JSContext,
++        source: Option<&HTMLSourceElement>,
++    ) {
++        self.load_state.set(LoadState::SelectingNextSourceChild);
++        // Step 9.children.10. If candidate is not null, queue a media element task to fire
++        // an event named error at candidate.
++        if let Some(source) = source {
++            let trusted_this = Trusted::new(self);
++            let trusted_source = Trusted::new(source);
++            let generation_id = self.generation_id.get();
+ 
+-        self.owner_global()
+-            .task_manager()
+-            .media_element_task_source()
+-            .queue(task!(queue_error_event: move |cx| {
+-                let this = trusted_this.root();
+-                if generation_id != this.generation_id.get() {
+-                    return;
+-                }
++            self.owner_global()
++                .task_manager()
++                .media_element_task_source()
++                .queue(task!(queue_error_event: move |cx| {
++                    let this = trusted_this.root();
++                    if generation_id != this.generation_id.get() {
++                        return;
++                    }
+ 
+-                let source = trusted_source.root();
+-                source.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+-            }));
++                    let source = trusted_source.root();
++                    source.upcast::<EventTarget>().fire_event(cx, atom!("error"));
++                }));
++        }
+ 
+         // Step 9.children.11. Await a stable state.
+         let task = MediaElementMicrotask::SelectNextSourceChild {
+@@ -1428,46 +1421,15 @@ impl HTMLMediaElement {
+         self.AudioTracks(cx).clear(cx.no_gc());
+         self.VideoTracks(cx).clear();
+ 
+-        // Step 9.children.13. Find next candidate: Let candidate be null.
+-        let mut source_candidate = None;
+-
+-        // Step 9.children.14. Search loop: If the node after pointer is the end of the list, then
+-        // jump to the waiting step below.
+-        // Step 9.children.15. If the node after pointer is a source element, let candidate be that
+-        // element.
+-        // Step 9.children.16. Advance pointer so that the node before pointer is now the node that
+-        // was after pointer, and the node after pointer is the node after the node that used to be
+-        // after pointer, if any.
+-        if let Some(ref source_children_pointer) = *self.source_children_pointer.borrow() {
+-            // Note that shared implementation between opaque types from
+-            // `inclusively_following_siblings` and `following_siblings` if not possible due to
+-            // precise capturing.
+-            if source_children_pointer.inclusive {
+-                for next_sibling in source_children_pointer
+-                    .source_before_pointer
+-                    .upcast::<Node>()
+-                    .inclusively_following_siblings()
+-                {
+-                    if let Some(next_source) = DomRoot::downcast::<HTMLSourceElement>(next_sibling)
+-                    {
+-                        source_candidate = Some(next_source);
+-                        break;
+-                    }
+-                }
+-            } else {
+-                for next_sibling in source_children_pointer
+-                    .source_before_pointer
+-                    .upcast::<Node>()
+-                    .following_siblings()
+-                {
+-                    if let Some(next_source) = DomRoot::downcast::<HTMLSourceElement>(next_sibling)
+-                    {
+-                        source_candidate = Some(next_source);
+-                        break;
+-                    }
+-                }
+-            };
+-        }
++        // Steps 9.children.13-16. Search for the next source at or after the pointer.
++        let next = match self.node_before_source_pointer.get() {
++            Some(previous) => previous.GetNextSibling(),
++            None => self.upcast::<Node>().GetFirstChild(),
++        };
++        let source_candidate = next.and_then(|node| {
++            node.inclusively_following_siblings()
++                .find_map(DomRoot::downcast::<HTMLSourceElement>)
++        });
+ 
+         // Step 9.children.17. If candidate is null, jump back to the search loop step. Otherwise,
+         // jump back to the process candidate step.
+@@ -1478,7 +1440,7 @@ impl HTMLMediaElement {
+ 
+         self.load_state.set(LoadState::WaitingForSource);
+ 
+-        *self.source_children_pointer.borrow_mut() = None;
++        self.node_before_source_pointer.set(None);
+ 
+         // Step 9.children.18. Waiting: Set the element's networkState attribute to the
+         // NETWORK_NO_SOURCE value.
+@@ -1526,11 +1488,8 @@ impl HTMLMediaElement {
+                 self.queue_dedicated_media_source_failure_steps();
+             },
+             LoadState::LoadingFromSourceChild => {
+-                // Step 9.children.10. Failed with elements: Queue a media element task given the
+-                // media element to fire an event named error at candidate.
+-                if let Some(source) = self.current_source_child.take() {
+-                    self.load_from_source_child_failure_steps(cx, &source);
+-                }
++                let candidate = self.current_source_child.take();
++                self.load_from_source_child_failure_steps(cx, candidate.as_deref());
+             },
+             _ => {},
+         }
+@@ -1827,7 +1786,7 @@ impl HTMLMediaElement {
+         self.generation_id.set(self.generation_id.get() + 1);
+ 
+         self.load_state.set(LoadState::NotLoaded);
+-        *self.source_children_pointer.borrow_mut() = None;
++        self.node_before_source_pointer.set(None);
+         self.current_source_child.set(None);
+ 
+         // Step 3. Let pending tasks be a list of all tasks from the media element's media element
+@@ -2002,6 +1961,19 @@ impl HTMLMediaElement {
+         }
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
++    pub(crate) fn update_source_pointer_after_removal(&self, previous_sibling: Option<&Node>) {
++        // Step 9.children.1. Removing the node before the pointer leaves the pointer at the
++        // same position relative to the remaining children. If that node was the candidate,
++        // clear it without aborting the ongoing fetch.
++        if let Some(previous) = self.node_before_source_pointer.get() &&
++            !self.upcast::<Node>().is_parent_of(&previous)
++        {
++            self.node_before_source_pointer.set(previous_sibling);
++            self.current_source_child.set(None);
++        }
++    }
++
+     pub(crate) fn handle_source_child_insertion(
+         &self,
+         cx: &mut JSContext,
+@@ -2026,9 +1998,9 @@ impl HTMLMediaElement {
+             return;
+         }
+ 
+-        self.load_state.set(LoadState::LoadingFromSourceChild);
+-
+-        *self.source_children_pointer.borrow_mut() = Some(SourceChildrenPointer::new(source, true));
++        self.load_state.set(LoadState::SelectingNextSourceChild);
++        self.node_before_source_pointer
++            .set(source.upcast::<Node>().GetPreviousSibling().as_deref());
+ 
+         // Step 9.children.23. Await a stable state.
+         let task = MediaElementMicrotask::SelectNextSourceChildAfterWait {
+@@ -2070,7 +2042,7 @@ impl HTMLMediaElement {
+     /// => "If the connection is interrupted after some media data has been received..."
+     /// => "If the media data is corrupted"
+     fn media_data_processing_fatal_steps(&self, cx: &mut JSContext, error: u16) {
+-        *self.source_children_pointer.borrow_mut() = None;
++        self.node_before_source_pointer.set(None);
+         self.current_source_child.set(None);
+ 
+         // Step 1. The user agent should cancel the fetching process.
+@@ -3714,6 +3686,17 @@ impl VirtualMethods for HTMLMediaElement {
+         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+     }
+ 
++    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
++        self.super_type().unwrap().children_changed(cx, mutation);
++
++        if matches!(
++            mutation,
++            ChildrenMutation::Replace { .. } | ChildrenMutation::ReplaceAll
++        ) {
++            self.update_source_pointer_after_removal(mutation.previous_child());
++        }
++    }
++
+     fn attribute_mutated(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index fe8220285f459b26f1f9ec406e3aafe150dd4147..a4b068fefb24c30a1b067487c9e999c1c9f1c568 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -103,6 +103,7 @@ use crate::dom::html::htmlcollection::HTMLCollection;
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmlformelement::FormControl;
+ use crate::dom::html::htmllinkelement::HTMLLinkElement;
++use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+ use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
+ use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+ use crate::dom::htmlelement::PopoverState;
+@@ -1538,6 +1539,13 @@ impl Node {
+         // Step 13. Remove node from oldParent’s children.
+         old_parent.move_child(cx, node);
+ 
++        // Unlike removal, moving a child does not trigger children_changed.
++        if &*old_parent != new_parent &&
++            let Some(media) = old_parent.downcast::<HTMLMediaElement>()
++        {
++            media.update_source_pointer_after_removal(old_previous_sibling.as_deref());
++        }
++
+         // Step 14. If node is assigned, then run assign slottables for node’s assigned slot.
+         if let Some(slot) = node.assigned_slot() {
+             slot.assign_slottables(cx);
