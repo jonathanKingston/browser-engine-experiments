@@ -1,0 +1,170 @@
+Subject: [PATCH] servo: Account for outer insets and distribute gutter differences in subgrids
+
+diff --git a/components/layout/taffy/layout.rs b/components/layout/taffy/layout.rs
+index f6213fa68187e11879e10c372382768a9ad41688..349e36d81b390d471ea3985f04fc1e88237f1b74 100644
+--- a/components/layout/taffy/layout.rs
++++ b/components/layout/taffy/layout.rs
+@@ -410,7 +410,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
+     ) {
+         let mut child = (*self.source_child_nodes[usize::from(node_id)]).borrow_mut();
+         if let TaffyItemBoxInner::InFlowBox(context) = &mut child.taffy_level_box {
+-            let tracks = Subgrid::new(context.style(), self.style.writing_mode, columns, rows);
++            let tracks = Subgrid::new(context, self.style.writing_mode, columns, rows);
+             context.set_subgrid_tracks(tracks);
+         }
+     }
+diff --git a/components/layout/taffy/stylo_taffy/wrapper.rs b/components/layout/taffy/stylo_taffy/wrapper.rs
+index 2ca7ebeeb0824cf8a997d320fc86e7ca19b955b1..f0b0564d258badcb648f6b7df6329676fdd6d9f6 100644
+--- a/components/layout/taffy/stylo_taffy/wrapper.rs
++++ b/components/layout/taffy/stylo_taffy/wrapper.rs
+@@ -634,14 +634,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
+             height: convert::gap(&position_styles.row_gap),
+         };
+         if let Some(shared) = self.subgrid {
+-            if let Some(columns) = &shared.columns &&
+-                matches!(position_styles.column_gap, stylo::Gap::Normal)
+-            {
++            if let Some(columns) = &shared.columns {
+                 gap.width = taffy::LengthPercentage::length(columns.gap);
+             }
+-            if let Some(rows) = &shared.rows &&
+-                matches!(position_styles.row_gap, stylo::Gap::Normal)
+-            {
++            if let Some(rows) = &shared.rows {
+                 gap.height = taffy::LengthPercentage::length(rows.gap);
+             }
+         }
+diff --git a/components/layout/taffy/subgrid.rs b/components/layout/taffy/subgrid.rs
+index 054466568f659faf4256304b8997485d9f5960c0..1d45ab0cb34cb37618bf8bffe54f577925daeede 100644
+--- a/components/layout/taffy/subgrid.rs
++++ b/components/layout/taffy/subgrid.rs
+@@ -2,18 +2,20 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+ use style::logical_geometry::{LogicalAxis, WritingMode};
+-use style::properties::ComputedValues;
+ use style::values::CustomIdent;
+ use style::values::computed::{CSSPixelLength, GridTemplateComponent, LengthPercentage, TrackList};
+ use style::values::generics::grid::{
+     LineNameList, LineNameListValue, RepeatCount, TrackBreadth, TrackListValue, TrackSize,
+ };
+-use style::{Atom, OwnedSlice};
++use style::values::generics::length::LengthPercentageOrNormal;
++use style::{Atom, OwnedSlice, Zero};
+ use taffy::SubgridSpan;
+ 
+-use crate::geom::self_start_matches_container;
++use crate::formatting_contexts::IndependentFormattingContext;
++use crate::geom::{LogicalSides1D, self_start_matches_container};
+ 
+ /// Only participating subgrids have parent tracks. The computed style
+ /// continues to hold the authored subgrid value.
+@@ -32,11 +34,22 @@ pub(super) struct SubgridAxis {
+ 
+ impl Subgrid {
+     pub(super) fn new(
+-        style: &ComputedValues,
++        context: &IndependentFormattingContext,
+         parent: WritingMode,
+         columns: Option<SubgridSpan<'_, Atom>>,
+         rows: Option<SubgridSpan<'_, Atom>>,
+     ) -> Option<Box<Self>> {
++        let style = context.style();
++        // Percentage margins and padding use the inline size of the parent
++        // grid area, even if the subgrid is orthogonal.
++        let basis = columns.as_ref().map(span_size).unwrap_or_default();
++        let pbm = context
++            .layout_style()
++            .padding_border_margin_with_writing_mode_and_containing_block_inline_size(
++                style.writing_mode,
++                basis,
++            );
++        let edges = pbm.margin.auto_is(Au::zero) + pbm.border + pbm.padding;
+         let (columns, rows) = if style.writing_mode.is_horizontal() == parent.is_horizontal() {
+             (columns, rows)
+         } else {
+@@ -48,7 +61,19 @@ impl Subgrid {
+                     return None;
+                 };
+                 let reverse = !self_start_matches_container(axis, style.writing_mode, parent);
+-                Some(SubgridAxis::new(span?, reverse, names))
++                let span = span?;
++                let (insets, gap) = match axis {
++                    LogicalAxis::Inline => (edges.inline_sides(), style.get_column_gap()),
++                    LogicalAxis::Block => (edges.block_sides(), style.get_row_gap()),
++                };
++                let used_gap = match gap {
++                    LengthPercentageOrNormal::Normal => span.gap(),
++                    LengthPercentageOrNormal::LengthPercentage(value) => {
++                        let basis = (span_size(&span) - insets.start - insets.end).max(Au::zero());
++                        value.to_used_value(basis).to_f32_px()
++                    },
++                };
++                Some(SubgridAxis::new(span, reverse, names, insets, used_gap))
+             };
+         let position = style.get_position();
+         let columns = resolve(
+@@ -61,15 +86,45 @@ impl Subgrid {
+     }
+ }
+ 
++fn span_size(span: &SubgridSpan<'_, Atom>) -> Au {
++    let tracks = span.sizes();
++    let gaps = tracks.len().saturating_sub(1) as f32 * span.gap();
++    Au::from_f32_px(tracks.sum::<f32>() + gaps)
++}
++
+ impl SubgridAxis {
+-    fn new(span: SubgridSpan<'_, Atom>, reverse: bool, names: &LineNameList<i32>) -> Self {
++    fn new(
++        span: SubgridSpan<'_, Atom>,
++        reverse: bool,
++        names: &LineNameList<i32>,
++        insets: LogicalSides1D<Au>,
++        gap: f32,
++    ) -> Self {
+         let count = span.sizes().len();
++        // Keep interior lines centered on the parent's gutters. Only the
++        // outermost tracks absorb the subgrid's own margin, padding and border.
++        // https://drafts.csswg.org/css-grid-2/#subgrid-items
++        let half_delta = (gap - span.gap()) / 2.0;
+         let mut template = TrackList {
+             auto_repeat_index: count,
+             values: span
+                 .sizes()
+-                .map(|size| {
+-                    let length = LengthPercentage::new_length(CSSPixelLength::new(size));
++                .enumerate()
++                .map(|(index, size)| {
++                    let line = if reverse { count - 1 - index } else { index };
++                    let start = if line == 0 {
++                        insets.start.to_f32_px()
++                    } else {
++                        half_delta
++                    };
++                    let end = if line + 1 == count {
++                        insets.end.to_f32_px()
++                    } else {
++                        half_delta
++                    };
++                    let length = LengthPercentage::new_length(CSSPixelLength::new(
++                        (size - start - end).max(0.0),
++                    ));
+                     TrackListValue::TrackSize(TrackSize::Breadth(TrackBreadth::Breadth(length)))
+                 })
+                 .collect(),
+@@ -91,10 +146,7 @@ impl SubgridAxis {
+         if reverse {
+             template.values.reverse();
+         }
+-        Self {
+-            template,
+-            gap: span.gap(),
+-        }
++        Self { template, gap }
+     }
+ }
+ 
