@@ -346,6 +346,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 285. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
 286. **Parser completion callbacks** notify the tree sink for every element removed by a bulk pop.
 287. **Object child documents** load supported HTML, XML, SVG and text resources in real child browsing contexts.
+288. **Object document getters** expose the current child window and the accessible document of an object element.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -755,6 +756,16 @@ An object can only show fallback if its ancestors allow it. A suppressed nested 
 Serve [seven child loads](bench/seven.html) and [parser-created objects](bench/object-parser.html) over HTTP. Both pages use local Blob URLs by default. The parser page went from two of six checks to all six on Linux. Retire the local parser patch once the pinned tree builder reports bulk pops. Retire the document loader once Servo handles selection, lifecycle and fallback natively.
 
 On Linux the 181 matched WPT URLs gained six complete passes and 21 individual assertions with no lost passes. The numbered Acid3 test gained test 69. One SVG resize test that previously timed out reached an error because it calls the separate object document getter. A second change supplies that getter.
+
+### Object document getters
+
+[HTMLObjectElement.contentDocument and contentWindow](https://html.spec.whatwg.org/multipage/#dom-object-contentdocument) use the same child navigation state as iframes. The window getter returns the current WindowProxy. The document getter also checks that the active child document and the object’s owner document are same origin-domain. [getSVGDocument()](https://html.spec.whatwg.org/multipage/#dom-media-getsvgdocument) then checks whether XML navigation created the document for `image/svg+xml`. None of these getters creates or caches a document.
+
+The [15 direct checks](bench/object-getters.html) load a single SVG URL in an iframe and an object. Each element must return the same document from both getters, and the two elements must have distinct documents and windows. Both APIs must clear upon removal. [Acid3 test 74](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/acid/acid3/test.html#L2580-L2596) checks same-document identity. The [cross-origin WPT](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/html/semantics/embedded-content/the-object-element/document-getters-return-null-for-cross-origin.html) requires null from both document getters. Retire this patch once Servo supplies these accessors on its native object loader.
+
+[Acid3 test 79](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/acid/acid3/test.html#L2954-L2963) removes every child of the embedded document and inserts a new SVG root. The [replacement check](bench/object-replace.html) exercises the ordinary DOM [pre-insert algorithm](https://dom.spec.whatwg.org/#concept-node-pre-insert) on that same document. Serve the page and [replacement.svg](bench/replacement.svg) together over HTTP with the SVG MIME type.
+
+Linux gained three complete passes on 21 paired URLs. The SVG resize harness now reaches all three assertions. Its initial width remains wrong, and the two other expected values match the file's intrinsic size. The invalid-image fallback test now reaches the resize step and times out waiting for an image error. The preceding Linux document loader has no raster decoder. Keep this change on hold for integration testing with the separate raster path in private stages 502 and 530.
 
 ## Replay a patch
 

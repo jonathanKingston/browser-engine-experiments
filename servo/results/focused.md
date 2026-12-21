@@ -214,3 +214,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [xmlbytes](focused/xmlbytes.json.gz) | 12 / 15 (80.00%) | 12 / 15 (80.00%) | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
 | [iframesvg](focused/iframesvg.json.gz) | 8 / 15 (53.33%) | 9 / 15 (60.00%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | [htmlpop – objectchild](focused/objectchild.json.gz) | 129 / 181 (71.27%) | 135 / 181 (74.59%) | 6 | 0 | 4 | 0 | 21 | 0 | 0 | 0 |
+| [objectdocs](focused/objectdocs.json.gz) | 9 / 21 (42.86%) | 12 / 21 (57.14%) | 3 | 0 | 3 | 0 | 10 | 0 | 0 | 0 |
