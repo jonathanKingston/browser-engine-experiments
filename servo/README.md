@@ -662,6 +662,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 596. **Include embedded elements in document named access.** Use the same eligibility rules for property lookup and enumeration, with an element’s ID before its name.
 597. **Reuse live collections for document names.** Preserve collection identity across repeated lookups with multiple matches while handling single matches separately.
 598. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
+599. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1171,3 +1172,9 @@ A [diagnostic using explicit garbage collection](bench/document-collection-lifet
 [ReadableStreamPipeTo](https://streams.spec.whatwg.org/#readable-stream-pipe-to) transfers chunks directly between streams. Pass the chunk through a shared, traced slot and resolve the internal promise with the done flag. Root the chunk before clearing the slot. Public reads still return ordinary read-result objects.
 
 The [standalone case](bench/stream-pipe-reads.html) covers public reads, tee branches, response bodies, closure, primitive chunks and errors. All 96 direct assertions passed, up from 84. The [Linux comparison](results/focused/pipechunks.json.gz) gained six passing pages and nine assertions on 17 URLs. Windows, dedicated workers and shared workers now pass both target families. A pre-existing abort-ordering assertion remains in `streams/piping/abort.any.html`.
+
+### WebDriver active flag
+
+[WebDriver](https://w3c.github.io/webdriver/#interface) exposes a read-only `navigator.webdriver` flag on windows. Update running script event loops when the session starts or ends. Initialize new loops with the current flag. Teardown and failed setup share the cleanup path. Servo currently supports one HTTP session.
+
+Open the [standalone page](bench/webdriver-active.html) at startup with the WebDriver listener enabled. Create and delete a session while keeping the page open. The same Navigator should report false, true, then false. Without a listener the value stays false. All 11 lifecycle checks passed with both normal and experimental features. The [Linux comparison](results/focused/wdactive.json.gz) rose from 6/9 to 8/9. The interface and IDL checks gained three assertions. Workers still omit the property.
