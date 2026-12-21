@@ -1,0 +1,347 @@
+Subject: [PATCH] servo: Keep variable references and lazy fallbacks in unparsed CSS values
+
+diff --git a/components/script/dom/css/cssstylevalue.rs b/components/script/dom/css/cssstylevalue.rs
+index ed1b80a5a880703dcbab1683973d213f854b3111..466d4d1ae293b5f5284601d35d9658fadf6b3ea8 100644
+--- a/components/script/dom/css/cssstylevalue.rs
++++ b/components/script/dom/css/cssstylevalue.rs
+@@ -9,6 +9,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_url::ServoUrl;
+ 
+ use super::csskeywordvalue::CSSKeywordValue;
++use super::cssunparsedvalue::CSSUnparsedValue;
+ use crate::dom::bindings::codegen::Bindings::CSSStyleValueBinding::CSSStyleValueMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
+@@ -49,6 +50,9 @@ impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
+         if let Some(keyword) = self.downcast::<CSSKeywordValue>() {
+             return DOMString::from(keyword.serialize());
+         }
++        if let Some(unparsed) = self.downcast::<CSSUnparsedValue>() {
++            return DOMString::from(unparsed.serialize().unwrap_or_default());
++        }
+         DOMString::from(self.worklet_value.as_deref().unwrap_or_default())
+     }
+ }
+diff --git a/components/script/dom/css/cssunparsedvalue.rs b/components/script/dom/css/cssunparsedvalue.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ae745b303ca44400e4adac32963547e1fe0a75c
+--- /dev/null
++++ b/components/script/dom/css/cssunparsedvalue.rs
+@@ -0,0 +1,174 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use cssparser::{Parser, TokenSerializationType};
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use rustc_hash::FxHashSet;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++
++use super::cssstylevalue::CSSStyleValue;
++use super::cssvariablereferencevalue::CSSVariableReferenceValue;
++use crate::dom::bindings::codegen::Bindings::CSSUnparsedValueBinding::CSSUnparsedValueMethods;
++use crate::dom::bindings::codegen::UnionTypes::USVStringOrCSSVariableReferenceValue as CSSUnparsedSegment;
++use crate::dom::bindings::error::{Error, ErrorResult};
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::USVString;
++use crate::dom::globalscope::GlobalScope;
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++enum Segment {
++    Text(USVString),
++    Reference(Dom<CSSVariableReferenceValue>),
++}
++
++impl From<CSSUnparsedSegment> for Segment {
++    fn from(segment: CSSUnparsedSegment) -> Self {
++        match segment {
++            CSSUnparsedSegment::USVString(text) => Self::Text(text),
++            CSSUnparsedSegment::CSSVariableReferenceValue(reference) => {
++                Self::Reference(reference.as_traced())
++            },
++        }
++    }
++}
++
++#[dom_struct]
++pub(crate) struct CSSUnparsedValue {
++    cssstylevalue: CSSStyleValue,
++    members: DomRefCell<Vec<Segment>>,
++}
++
++impl CSSUnparsedValue {
++    fn new_inherited(members: Vec<CSSUnparsedSegment>) -> Self {
++        // Drop the input roots in reverse order to avoid quadratic root removal.
++        let mut tokens: Vec<_> = members.into_iter().rev().map(Segment::from).collect();
++        tokens.reverse();
++        Self {
++            cssstylevalue: CSSStyleValue::new_inherited(None),
++            members: DomRefCell::new(tokens),
++        }
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#unparsedvalue-serialization>
++    pub(super) fn serialize(&self) -> Option<String> {
++        if let [Segment::Text(text)] = self.members.borrow().as_slice() {
++            return Some(text.0.clone());
++        }
++
++        // As in Stylo's VariableValue::push, limit exponential expansion of
++        // repeated fallback values. Track only active values to allow sharing.
++        const MAX_VALUE_LENGTH_IN_BYTES: usize = 2 * 1024 * 1024;
++        let mut css = String::new();
++        let mut remaining_segments = MAX_VALUE_LENGTH_IN_BYTES;
++        let mut previous = TokenSerializationType::Nothing;
++        let mut active = FxHashSet::default();
++        let mut stack = vec![(DomRoot::from_ref(self), 0usize)];
++        active.insert(DomRoot::from_ref(self));
++
++        // Indexed writes can create cycles and arbitrarily deep fallback chains.
++        while let Some((value, index)) = stack.last_mut() {
++            let members = value.members.borrow();
++            let Some(member) = members.get(*index) else {
++                drop(members);
++                active.remove(&*value);
++                stack.pop();
++                if !stack.is_empty() {
++                    css.push(')');
++                    previous = TokenSerializationType::Other;
++                }
++                continue;
++            };
++            *index += 1;
++            // Repeated empty segments also cost time even if no CSS is emitted.
++            remaining_segments = remaining_segments.checked_sub(1)?;
++
++            let fallback = match member {
++                Segment::Text(text) => {
++                    if text.len() > MAX_VALUE_LENGTH_IN_BYTES.saturating_sub(css.len()) {
++                        return None;
++                    }
++                    let mut input = Parser::new(text);
++                    if let Ok(first) = input.next_including_whitespace_and_comments() {
++                        if previous.needs_separator_when_before(first.serialization_type()) {
++                            css.push_str("/**/");
++                        }
++                        previous = first.serialization_type();
++                        while let Ok(token) = input.next_including_whitespace_and_comments() {
++                            previous = token.serialization_type();
++                        }
++                    }
++                    css.push_str(text);
++                    None
++                },
++                Segment::Reference(reference) => {
++                    if previous.needs_separator_when_before(TokenSerializationType::Function) {
++                        css.push_str("/**/");
++                    }
++                    previous = TokenSerializationType::Other;
++                    reference.write_reference(&mut css)
++                },
++            };
++            drop(members);
++            if css.len() > MAX_VALUE_LENGTH_IN_BYTES {
++                return None;
++            }
++            if let Some(fallback) = fallback {
++                if !active.insert(fallback.clone()) {
++                    return None;
++                }
++                stack.push((fallback, 0));
++            }
++        }
++        (css.len() <= MAX_VALUE_LENGTH_IN_BYTES).then_some(css)
++    }
++}
++
++impl CSSUnparsedValueMethods<crate::DomTypeHolder> for CSSUnparsedValue {
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssunparsedvalue-cssunparsedvalue>
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        members: Vec<CSSUnparsedSegment>,
++    ) -> DomRoot<Self> {
++        reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited(members)), global, proto)
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssunparsedvalue-length>
++    fn Length(&self) -> u32 {
++        self.members.borrow().len() as u32
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#cssunparsedvalue>
++    fn IndexedGetter(&self, index: u32) -> Option<CSSUnparsedSegment> {
++        self.members
++            .borrow()
++            .get(index as usize)
++            .map(|segment| match segment {
++                Segment::Text(text) => CSSUnparsedSegment::USVString(text.clone()),
++                Segment::Reference(reference) => {
++                    CSSUnparsedSegment::CSSVariableReferenceValue(reference.as_rooted())
++                },
++            })
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#cssunparsedvalue>
++    fn IndexedSetter(&self, index: u32, value: CSSUnparsedSegment) -> ErrorResult {
++        let mut members = self.members.borrow_mut();
++        if let Some(member) = members.get_mut(index as usize) {
++            *member = value.into();
++        } else if index as usize == members.len() {
++            members.push(value.into());
++        } else {
++            return Err(Error::Range(
++                c"Index exceeds the number of segments".to_owned(),
++            ));
++        }
++        Ok(())
++    }
++}
+diff --git a/components/script/dom/css/cssvariablereferencevalue.rs b/components/script/dom/css/cssvariablereferencevalue.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f799f5bae71c9b53f109406c8e86688ecf7e523
+--- /dev/null
++++ b/components/script/dom/css/cssvariablereferencevalue.rs
+@@ -0,0 +1,86 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use cssparser::serialize_identifier;
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
++use style::custom_properties;
++
++use super::cssunparsedvalue::CSSUnparsedValue;
++use crate::dom::bindings::codegen::Bindings::CSSVariableReferenceValueBinding::CSSVariableReferenceValueMethods;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::USVString;
++use crate::dom::globalscope::GlobalScope;
++
++#[dom_struct]
++pub(crate) struct CSSVariableReferenceValue {
++    reflector: Reflector,
++    variable: DomRefCell<USVString>,
++    fallback: Option<Dom<CSSUnparsedValue>>,
++}
++
++impl CSSVariableReferenceValue {
++    fn validate(variable: &str) -> ErrorResult {
++        custom_properties::parse_name(variable)
++            .map(|_| ())
++            .map_err(|_| Error::Type(c"Invalid custom property name".to_owned()))
++    }
++
++    fn new_inherited(variable: USVString, fallback: Option<&CSSUnparsedValue>) -> Self {
++        Self {
++            reflector: Reflector::new(),
++            variable: DomRefCell::new(variable),
++            fallback: fallback.map(Dom::from_ref),
++        }
++    }
++
++    /// Leave the function open when the caller still has a fallback to serialize.
++    pub(super) fn write_reference(&self, css: &mut String) -> Option<DomRoot<CSSUnparsedValue>> {
++        css.push_str("var(");
++        serialize_identifier(&self.variable.borrow(), css).unwrap();
++        let fallback = self.GetFallback();
++        css.push(if fallback.is_some() { ',' } else { ')' });
++        fallback
++    }
++}
++
++impl CSSVariableReferenceValueMethods<crate::DomTypeHolder> for CSSVariableReferenceValue {
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssvariablereferencevalue-cssvariablereferencevalue>
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        variable: USVString,
++        fallback: Option<&CSSUnparsedValue>,
++    ) -> Fallible<DomRoot<Self>> {
++        Self::validate(&variable)?;
++        Ok(reflect_dom_object_with_proto(
++            cx,
++            Box::new(Self::new_inherited(variable, fallback)),
++            global,
++            proto,
++        ))
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssvariablereferencevalue-variable>
++    fn Variable(&self) -> USVString {
++        self.variable.borrow().clone()
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssvariablereferencevalue-variable>
++    fn SetVariable(&self, variable: USVString) -> ErrorResult {
++        Self::validate(&variable)?;
++        *self.variable.borrow_mut() = variable;
++        Ok(())
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssvariablereferencevalue-fallback>
++    fn GetFallback(&self) -> Option<DomRoot<CSSUnparsedValue>> {
++        self.fallback.as_ref().map(Dom::as_rooted)
++    }
++}
+diff --git a/components/script/dom/css/mod.rs b/components/script/dom/css/mod.rs
+index 2d12a573724160551e82c8af1b34f7458a6ab233..cad85c8cf95d13dd90c513d51d174c54f7315243 100644
+--- a/components/script/dom/css/mod.rs
++++ b/components/script/dom/css/mod.rs
+@@ -32,6 +32,8 @@ pub(crate) mod cssstylerule;
+ pub(crate) mod cssstylesheet;
+ pub(crate) mod cssstylevalue;
+ pub(crate) mod csssupportsrule;
++pub(crate) mod cssunparsedvalue;
++pub(crate) mod cssvariablereferencevalue;
+ pub(crate) mod fontface;
+ pub(crate) mod fontfaceset;
+ pub(crate) mod fontfacesetloadevent;
+diff --git a/components/script_bindings/webidls/CSSUnparsedValue.webidl b/components/script_bindings/webidls/CSSUnparsedValue.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..32bdc54089d7a31262cb16e6a8c42f02bf9c3cfb
+--- /dev/null
++++ b/components/script_bindings/webidls/CSSUnparsedValue.webidl
+@@ -0,0 +1,15 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.css-houdini.org/css-typed-om-1/#cssunparsedvalue
++[Exposed=(Window,Worker,PaintWorklet)]
++interface CSSUnparsedValue : CSSStyleValue {
++    constructor(sequence<CSSUnparsedSegment> members);
++    iterable<CSSUnparsedSegment>;
++    readonly attribute unsigned long length;
++    getter CSSUnparsedSegment (unsigned long index);
++    [Throws] setter undefined (unsigned long index, CSSUnparsedSegment val);
++};
++
++typedef (USVString or CSSVariableReferenceValue) CSSUnparsedSegment;
+diff --git a/components/script_bindings/webidls/CSSVariableReferenceValue.webidl b/components/script_bindings/webidls/CSSVariableReferenceValue.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e3b0fed39bed40077aa8b56fbf6478c5471671d
+--- /dev/null
++++ b/components/script_bindings/webidls/CSSVariableReferenceValue.webidl
+@@ -0,0 +1,11 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.css-houdini.org/css-typed-om-1/#cssvariablereferencevalue
++[Exposed=(Window,Worker,PaintWorklet)]
++interface CSSVariableReferenceValue {
++    [Throws] constructor(USVString variable, optional CSSUnparsedValue? fallback = null);
++    [SetterThrows] attribute USVString variable;
++    readonly attribute CSSUnparsedValue? fallback;
++};
