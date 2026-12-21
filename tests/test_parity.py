@@ -99,12 +99,12 @@ class ParityTests(unittest.TestCase):
         before = None
         batches = set()
         for name, report in runs():
-            if name in {"canvaspaths", "raster", "loading", "positioning", "activation", "matching"}:
+            if name in {"canvaspaths", "raster", "loading", "positioning", "activation", "matching", "geometry"}:
                 with self.subTest(batch=name):
                     self.check_images(name, before, report, browsers)
                 batches.add(name)
             before = report
-        self.assertEqual(batches, {"canvaspaths", "raster", "loading", "positioning", "activation", "matching"})
+        self.assertEqual(batches, {"canvaspaths", "raster", "loading", "positioning", "activation", "matching", "geometry"})
 
     def check_images(self, batch, before, after, browsers):
         expected = {p for p in before if not before[p][1] and not after[p][1]

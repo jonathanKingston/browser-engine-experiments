@@ -1,0 +1,145 @@
+From 2c8e4e22d6bbb5d619791c4bb160ae76b85cd832 Mon Sep 17 00:00:00 2001
+From: zhangzhaohong-dev <zhangzhaohong.dev@gmail.com>
+Date: Fri, 27 Nov 2026 13:58:47 +0000
+Subject: Apply CSS transforms to DOM client rectangles
+
+Adapted from https://github.com/DioxusLabs/blitz/pull/1798
+Compose cached transforms during the existing geometry walk, preserving scroll offsets and fixed boxes.
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 50d069d..1f3cbad 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -35,6 +35,7 @@ use blitz_traits::node_id::NodeId;
+ use blitz_traits::shell::{DummyShellProvider, ShellProvider, Viewport};
+ use blitz_traits::time::Timestamp;
+ use cursor_icon::CursorIcon;
++use kurbo::{Affine, Rect, Vec2};
+ use linebender_resource_handle::Blob;
+ use markup5ever::{LocalName, local_name};
+ use parley::FontContext;
+@@ -3597,6 +3598,14 @@ impl BaseDocument {
+         &self,
+         node_id: NodeId,
+     ) -> (crate::util::Point<f32>, taffy::Layout) {
++        self.walk_geometry(node_id, |_, _, _| {})
++    }
++
++    fn walk_geometry(
++        &self,
++        node_id: NodeId,
++        mut visit: impl FnMut(&Node, crate::Point<f32>, crate::Point<f64>),
++    ) -> (crate::Point<f32>, taffy::Layout) {
+         let mut pos = crate::util::Point { x: 0.0, y: 0.0 };
+         #[cfg_attr(not(feature = "writing-mode"), allow(unused_mut))]
+         let mut layout = *self.nodes[node_id].unrounded_layout();
+@@ -3624,6 +3633,7 @@ impl BaseDocument {
+                 location
+             };
+             let offset = node.scroll_offset_for(node_id);
++            visit(node, pos, offset);
+             pos.x += location.x - offset.x as f32;
+             pos.y += location.y - offset.y as f32;
+             // The document node has no CSS box. The root was already
+@@ -3645,6 +3655,26 @@ impl BaseDocument {
+         }
+     }
+ 
++    /// Compose the paint transforms in the starting box's coordinate system
++    /// during the same walk that computes its position. Only translation
++    /// components of a paint matrix are in device pixels.
++    fn client_geometry(&self, node: &Node) -> (ClientGeometry, taffy::Layout) {
++        let mut transform = None;
++        let (pos, layout) = self.walk_geometry(node.id, |ancestor, pos, scroll| {
++            if let Some(local) = ancestor.transform().as_deref() {
++                let delta = Vec2::new(pos.x as f64 - scroll.x, pos.y as f64 - scroll.y);
++                let scale = self.viewport.scale_f64();
++                let [a, b, c, d, x, y] = local.as_coeffs();
++                let css = Affine::new([a, b, c, d, x / scale, y / scale]);
++                let relative = Affine::translate(-delta) * css * Affine::translate(delta);
++                transform = Some(relative * transform.unwrap_or_default());
++            }
++        });
++        let scroll = self.client_scroll_offset(node);
++        let origin = Vec2::new(pos.x as f64 - scroll.x, pos.y as f64 - scroll.y);
++        (ClientGeometry { origin, transform }, layout)
++    }
++
+     /// Computes the size and position of the `Node` relative to the viewport
+     pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
+         // Non-atomic inline elements have no layout box of their own: return
+@@ -3654,19 +3684,16 @@ impl BaseDocument {
+         }
+ 
+         let node = self.get_node(node_id)?;
+-        let (pos, layout) = self.physical_unrounded_geometry(node_id);
++        let (geometry, layout) = self.client_geometry(node);
+         let size = layout.size;
+-        let scroll = self.client_scroll_offset(node);
+         // Geometry includes the node's content scroll. Its border box moves
+         // only with ancestor scrollers.
+         let own = node.scroll_offset();
+ 
+-        Some(BoundingRect {
+-            x: snap_to_layout_unit(pos.x as f64 + own.x - scroll.x),
+-            y: snap_to_layout_unit(pos.y as f64 + own.y - scroll.y),
+-            width: snap_to_layout_unit(size.width as f64),
+-            height: snap_to_layout_unit(size.height as f64),
+-        })
++        Some(geometry.rect(Rect::from_origin_size(
++            (own.x, own.y),
++            (size.width as f64, size.height as f64),
++        )))
+     }
+ 
+     /// CSSOM View's `offsetLeft`/`offsetTop`/`offsetWidth`/`offsetHeight` as a single rect:
+@@ -4147,6 +4174,24 @@ impl BaseDocument {
+     }
+ }
+ 
++struct ClientGeometry {
++    origin: Vec2,
++    transform: Option<Affine>,
++}
++
++impl ClientGeometry {
++    fn rect(&self, rect: Rect) -> BoundingRect {
++        // Compute the axis-aligned bounds once, after composing all transforms.
++        let rect = self.transform.map_or(rect, |t| t.transform_rect_bbox(rect));
++        BoundingRect {
++            x: snap_to_layout_unit(self.origin.x + rect.x0),
++            y: snap_to_layout_unit(self.origin.y + rect.y0),
++            width: snap_to_layout_unit(rect.width()),
++            height: snap_to_layout_unit(rect.height()),
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub struct BoundingRect {
+     pub x: f64,
+diff --git a/tests/blitz-tests/tests/fixed_position_client_rect.rs b/tests/blitz-tests/tests/fixed_position_client_rect.rs
+index 87e5725..aeeeae7 100644
+--- a/tests/blitz-tests/tests/fixed_position_client_rect.rs
++++ b/tests/blitz-tests/tests/fixed_position_client_rect.rs
+@@ -105,3 +105,20 @@ fn scrolling_moves_the_content_but_not_the_scrollport() {
+         -40.0
+     );
+ }
++
++#[test]
++fn client_rects_compose_transforms_but_offsets_stay_in_layout_space() {
++    let harness = Harness::from_html_with(
++        "<body style='margin:0'><div style='transform-origin:0 0;transform:scale(2);padding:10px'>
++         <div id=t style='width:40px;height:30px;transform:translate(5px,7px)'></div></div></body>",
++        viewport(),
++    );
++    let child = harness.node("#t");
++    let rect = harness.base().get_client_bounding_rect(child).unwrap();
++    assert_eq!(
++        (rect.x, rect.y, rect.width, rect.height),
++        (30.0, 34.0, 80.0, 60.0)
++    );
++    let layout = harness.base().offset_rect(child).unwrap();
++    assert_eq!((layout.width, layout.height), (40.0, 30.0));
++}

@@ -1,0 +1,383 @@
+Subject: Project child transforms around the parent perspective origin
+
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index 3f9c677..9ef9a43 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -75,9 +75,15 @@ impl BaseDocument {
+             let sticky = style
+                 .as_ref()
+                 .is_some_and(|s| s.clone_position() == Position::Sticky);
++            let projects = style.as_ref().is_some_and(|s| {
++                s.get_box().perspective != style::values::computed::Perspective::None
++            });
+             let query_container =
+                 style.is_some_and(|s| s.get_box().container_type.is_size_container_type());
+             self.nodes[node_id].flags.set(NodeFlags::STICKY, sticky);
++            self.nodes[node_id]
++                .flags
++                .set(NodeFlags::PROJECT_CHILDREN, projects);
+             if query_container {
+                 self.query_containers.entry(node_id).or_default();
+             } else if !self.query_containers.is_empty() {
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 3fc4bbb..44945af 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -81,6 +81,10 @@ bitflags! {
+         /// Row or cell painted with a sticky table track.
+         const STICKY_TRACK = 1 << 13;
+         const HAS_STICKY_ROWS = 1 << 14;
++        /// Establishes a projection for its children.
++        const PROJECT_CHILDREN = 1 << 15;
++        /// Recompute once after leaving a projected parent.
++        const PROJECTED = 1 << 16;
+     }
+ }
+ 
+@@ -535,13 +539,16 @@ impl Node {
+     }
+ 
+     pub(crate) fn own_transform(&self, scale: f32) -> Option<Affine> {
++        self.transform_for_layout(self.final_layout())
++            .map(|t| Self::device_transform(t, scale))
++    }
++
++    fn device_transform(t: Affine, scale: f32) -> Affine {
+         // Convert to device-pixel space (S * T * S^-1): translation
+         // components are scaled, linear components are not.
+-        self.transform_for_layout(self.final_layout()).map(|t| {
+-            let scale = scale as f64;
+-            let [m11, m12, m21, m22, m41, m42] = t.as_coeffs();
+-            Affine::new([m11, m12, m21, m22, m41 * scale, m42 * scale])
+-        })
++        let scale = scale as f64;
++        let [m11, m12, m21, m22, m41, m42] = t.as_coeffs();
++        Affine::new([m11, m12, m21, m22, m41 * scale, m42 * scale])
+     }
+ 
+     pub fn moves_on_scroll(&self) -> bool {
+@@ -573,7 +580,24 @@ impl Node {
+     }
+ 
+     pub fn set_transform(&mut self, scale: f32) -> Option<Affine> {
+-        let mut transform = self.own_transform(scale);
++        let transform = self.own_transform(scale);
++        self.store_transform(transform, scale)
++    }
++
++    pub(crate) fn set_projected_transform(
++        &mut self,
++        scale: f32,
++        parent: Option<&euclid::default::Transform3D<f32>>,
++    ) -> (
++        Option<Affine>,
++        Option<Box<euclid::default::Transform3D<f32>>>,
++    ) {
++        let (local, children) = crate::stylo_to_kurbo::project_box(self, parent);
++        let device = local.map(|t| Self::device_transform(t, scale));
++        (self.store_transform(device, scale), children)
++    }
++
++    fn store_transform(&mut self, mut transform: Option<Affine>, scale: f32) -> Option<Affine> {
+         // Grid paints cells directly under the table, bypassing their rows
+         // and sections. Compose those transforms in the cell's coordinates.
+         if self.display_constructed_as().inside() == DisplayInside::TableCell {
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 1350c0c..80ad01c 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -204,7 +204,7 @@ impl BaseDocument {
+         // Resolve transforms
+         let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+         self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+-        self.resolve_transforms(root_node_id, resolve_all);
++        self.resolve_transforms(root_node_id, resolve_all, None);
+         timer.record_time("transform");
+ 
+         // Build paint children / stacking contexts for damaged subtrees. Runs
+@@ -213,7 +213,7 @@ impl BaseDocument {
+         self.build_paint_tree(root_node_id);
+         for index in 0..self.top_layer.len() {
+             if let Some(id) = self.visible_layer_root(index) {
+-                self.resolve_transforms(id, resolve_all);
++                self.resolve_transforms(id, resolve_all, None);
+                 self.build_paint_tree(id);
+             }
+         }
+@@ -327,7 +327,13 @@ impl BaseDocument {
+         changed
+     }
+ 
+-    fn resolve_transforms(&mut self, node_id: NodeId, resolve_all: bool) -> Rect {
++    fn resolve_transforms(
++        &mut self,
++        node_id: NodeId,
++        resolve_all: bool,
++        projection: Option<&euclid::default::Transform3D<f32>>,
++    ) -> Rect {
++        use crate::node::NodeFlags;
+         if !self.nodes.contains_key(node_id) {
+             return Rect::ZERO;
+         }
+@@ -338,6 +344,8 @@ impl BaseDocument {
+         // parent chain, which bypasses them, so a damaged descendant may be
+         // reachable only through an undamaged anonymous box.
+         if !resolve_all
++            && projection.is_none()
++            && !self.nodes[node_id].flags.contains(NodeFlags::PROJECTED)
+             && !self.nodes[node_id].is_anonymous()
+             && !self.nodes[node_id]
+                 .damage()
+@@ -356,7 +364,15 @@ impl BaseDocument {
+             return transform.transform_rect_bbox(overflow);
+         }
+ 
+-        let transform = self.nodes[node_id].set_transform(scale as f32);
++        let node = &mut self.nodes[node_id];
++        node.flags.set(NodeFlags::PROJECTED, projection.is_some());
++        let (transform, children) =
++            if projection.is_some() || node.flags.contains(NodeFlags::PROJECT_CHILDREN) {
++                node.set_projected_transform(scale as f32, projection)
++            } else {
++                (node.set_transform(scale as f32), None)
++            };
++        let projection = children.as_deref();
+ 
+         let w = self.nodes[node_id].final_layout().size.width as f64 * scale;
+         let h = self.nodes[node_id].final_layout().size.height as f64 * scale;
+@@ -372,7 +388,7 @@ impl BaseDocument {
+                 if self.nodes[child_id].is_out_of_flow() {
+                     continue;
+                 }
+-                let child_rect_in_self = self.resolve_transforms(child_id, resolve_all);
++                let child_rect_in_self = self.resolve_transforms(child_id, resolve_all, projection);
+                 overflow = overflow.union(child_rect_in_self);
+             }
+         }
+@@ -382,7 +398,22 @@ impl BaseDocument {
+             if !self.nodes.contains_key(child_id) {
+                 continue;
+             }
+-            let child_rect_in_self = self.resolve_transforms(child_id, resolve_all);
++            // The containing block can hoist a grandchild. Perspective
++            // applies only to children of the element in the box tree.
++            let direct = projection.filter(|_| {
++                let mut parent = self.nodes[child_id].parent_node();
++                while let Some(node) = parent {
++                    if node.id == node_id {
++                        return true;
++                    }
++                    if !node.display_style().is_some_and(|d| d.is_contents()) {
++                        break;
++                    }
++                    parent = node.parent_node();
++                }
++                false
++            });
++            let child_rect_in_self = self.resolve_transforms(child_id, resolve_all, direct);
+             overflow = overflow.union(child_rect_in_self);
+         }
+         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
+@@ -391,7 +422,7 @@ impl BaseDocument {
+             if self.nodes[pseudo].is_out_of_flow() {
+                 continue;
+             }
+-            let child_rect_in_self = self.resolve_transforms(pseudo, resolve_all);
++            let child_rect_in_self = self.resolve_transforms(pseudo, resolve_all, projection);
+             overflow = overflow.union(child_rect_in_self);
+         }
+ 
+diff --git a/packages/blitz-dom/src/stylo_to_kurbo.rs b/packages/blitz-dom/src/stylo_to_kurbo.rs
+index 85e5ff0..4fb19a0 100644
+--- a/packages/blitz-dom/src/stylo_to_kurbo.rs
++++ b/packages/blitz-dom/src/stylo_to_kurbo.rs
+@@ -1,4 +1,4 @@
+-use euclid::default::{Point2D, Rect, Size2D};
++use euclid::default::{Point2D, Rect, Size2D, Transform3D, Vector3D};
+ use kurbo::{Affine, Vec2};
+ use style::{
+     properties::generated::style_structs::Box as BoxStyleStruct,
+@@ -78,19 +78,6 @@ pub(crate) fn resolve_box_transform(
+         }),
+     };
+ 
+-    let mut matrix = if box_styles.transform.0.is_empty() {
+-        None
+-    } else {
+-        let ops = zoom_matrices(&box_styles.transform.0, zoom);
+-        Transform::components_to_transform_3d_matrix(&ops, Some(&reference_box))
+-            .ok()
+-            .map(|(t, _)| t)
+-    };
+-    let mut scale_transform = match &box_styles.scale {
+-        Scale::None => None,
+-        Scale::Scale(x, y, z) => Some((*x, *y, *z)),
+-    };
+-
+     let rotate = match &box_styles.rotate {
+         Rotate::None => None,
+         Rotate::Rotate(angle) => Some(angle.radians64()),
+@@ -98,20 +85,18 @@ pub(crate) fn resolve_box_transform(
+         Rotate::Rotate3D(x, y, z, angle) if *x == 0.0 && *y == 0.0 => {
+             (*z != 0.0).then(|| angle.radians64() * z.signum() as f64)
+         }
+-        Rotate::Rotate3D(x, y, z, angle) => {
+-            // This rotation mixes z back into x or y, so apply the
+-            // transform list and all three scale factors before flattening.
+-            let op = TransformOperation::Rotate3D(*x, *y, *z, *angle);
+-            let (rotation, _) = Transform::components_to_transform_3d_matrix(&[op], None).ok()?;
+-            let mut t = matrix.unwrap_or_default();
+-            if let Some((x, y, z)) = scale_transform.take() {
+-                t = t.then_scale(x, y, z);
+-            }
+-            matrix = Some(t.then(&rotation));
+-            None
++        Rotate::Rotate3D(..) => {
++            // Depth can feed into both axes, so flatten after the full list.
++            let matrix = local_matrix(box_styles, reference_box, zoom);
++            return project_plane(matrix, 0.).filter(|t| *t != Affine::IDENTITY);
+         }
+     };
+-    let transform = matrix.and_then(|t| project_plane(t, box_styles.transform_origin.depth.px()));
++    let scale_transform = match box_styles.scale {
++        Scale::None => None,
++        Scale::Scale(x, y, _) => Some((x, y)),
++    };
++    let transform = transform_list(box_styles, reference_box, zoom)
++        .and_then(|t| project_plane(t, box_styles.transform_origin.depth.px()));
+ 
+     // TODO: support the "offset" property
+     // <https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/offset>
+@@ -142,7 +127,7 @@ pub(crate) fn resolve_box_transform(
+         resolved *= Affine::rotate(rotation)
+     }
+ 
+-    if let Some((x, y, _)) = scale_transform {
++    if let Some((x, y)) = scale_transform {
+         resolved *= Affine::scale_non_uniform(x as f64, y as f64)
+     }
+ 
+@@ -165,12 +150,16 @@ pub(crate) fn resolve_box_transform(
+ /// Variable w needs a projective renderer, and preserve-3d would require
+ /// composing the ancestors in 3D before flattening.
+ /// <https://drafts.csswg.org/css-transforms-2/#3d-transform-rendering>
+-fn project_plane(t: euclid::default::Transform3D<f32>, depth: f32) -> Option<Affine> {
++fn project_plane(t: Transform3D<f32>, depth: f32) -> Option<Affine> {
+     if t.m14 != 0.0 || t.m24 != 0.0 {
+         return None;
+     }
+     let w = t.m44 - depth * t.m34;
+-    if w <= 0.0 || !w.is_finite() {
++    if w <= 0.0 {
++        // Nothing on or behind the viewer can be painted or hit.
++        return Some(Affine::scale(0.0));
++    }
++    if !w.is_finite() {
+         return None;
+     }
+     let x = t.m41 - depth * t.m31;
+@@ -210,3 +199,103 @@ fn zoom_matrices(
+     }
+     ops
+ }
++
++fn transform_list(
++    style: &BoxStyleStruct,
++    reference: Rect<CSSPixelLength>,
++    zoom: f32,
++) -> Option<Transform3D<f32>> {
++    if style.transform.0.is_empty() {
++        return None;
++    }
++    let ops = zoom_matrices(&style.transform.0, zoom);
++    Transform::components_to_transform_3d_matrix(&ops, Some(&reference))
++        .ok()
++        .map(|(t, _)| t)
++}
++
++fn local_matrix(
++    style: &BoxStyleStruct,
++    reference: Rect<CSSPixelLength>,
++    zoom: f32,
++) -> Transform3D<f32> {
++    let mut matrix = transform_list(style, reference, zoom).unwrap_or_default();
++    if let Scale::Scale(x, y, z) = style.scale {
++        matrix = matrix.then_scale(x, y, z);
++    }
++    let rotation = match style.rotate {
++        Rotate::None => None,
++        Rotate::Rotate(a) => Some(TransformOperation::Rotate(a)),
++        Rotate::Rotate3D(x, y, z, a) => Some(TransformOperation::Rotate3D(x, y, z, a)),
++    };
++    if let Some(op) = rotation
++        && let Ok((r, _)) = Transform::components_to_transform_3d_matrix(&[op], None)
++    {
++        matrix = matrix.then(&r);
++    }
++    if let Translate::Translate(x, y, z) = &style.translate {
++        matrix = matrix.then_translate(Vector3D::new(
++            x.resolve(reference.width()).px(),
++            y.resolve(reference.height()).px(),
++            z.px(),
++        ));
++    }
++    let origin = &style.transform_origin;
++    let point = Vector3D::new(
++        (reference.origin.x + origin.horizontal.resolve(reference.width())).px(),
++        (reference.origin.y + origin.vertical.resolve(reference.height())).px(),
++        origin.depth.px(),
++    );
++    matrix.pre_translate(-point).then_translate(point)
++}
++
++/// The perspective property operates in the parent's coordinates. Compose
++/// before projecting the child's plane, including the child's layout offset.
++/// <https://drafts.csswg.org/css-transforms-2/#perspective-property>
++pub(crate) fn project_box(
++    node: &crate::Node,
++    parent: Option<&Transform3D<f32>>,
++) -> (Option<Affine>, Option<Box<Transform3D<f32>>>) {
++    use style::values::computed::Perspective;
++    let Some(styles) = node.primary_styles() else {
++        return (None, None);
++    };
++    let style = styles.get_box();
++    let layout = node.final_layout();
++    let reference = css_transform_reference_box(layout, style.transform_box);
++    let local = local_matrix(style, reference, styles.effective_zoom.value());
++    let mut matrix = local;
++    if let Some(parent) = parent {
++        let offset = Vector3D::new(layout.location.x, layout.location.y, 0.);
++        matrix = matrix
++            .then_translate(offset)
++            .then(parent)
++            .then_translate(-offset);
++    }
++    // Keep the child's own transform if perspective varies over its plane.
++    let transform = project_plane(matrix, 0.)
++        .or_else(|| project_plane(local, 0.))
++        .filter(|t| *t != Affine::IDENTITY);
++    let children = if let Perspective::Length(length) = style.perspective {
++        let origin = &style.perspective_origin;
++        let point = Vector3D::new(
++            origin
++                .horizontal
++                .resolve(CSSPixelLength::new(layout.size.width))
++                .px(),
++            origin
++                .vertical
++                .resolve(CSSPixelLength::new(layout.size.height))
++                .px(),
++            0.,
++        );
++        let perspective =
++            style::values::generics::transform::create_perspective_matrix(length.0.px());
++        Some(Box::new(
++            perspective.pre_translate(-point).then_translate(point),
++        ))
++    } else {
++        None
++    };
++    (transform, children)
++}

@@ -1,0 +1,427 @@
+Subject: Constrain sticky boxes in their nearest scrollport and reuse the limits on scroll
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 41c2e4f..4b0285f 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -322,6 +322,7 @@ pub struct BaseDocument {
+     pub(crate) animations: DocumentAnimationSet,
+     /// Stylo shared lock
+     pub(crate) guard: SharedRwLock,
++    pub(crate) sticky: crate::sticky::StickyPositions,
+     /// Last physical content box seen by size queries on each query container.
+     pub(crate) query_containers: HashMap<NodeId, euclid::default::Size2D<Option<app_units::Au>>>,
+ 
+@@ -644,6 +645,7 @@ impl BaseDocument {
+             top_layer: Vec::new(),
+             stylist,
+             animations: DocumentAnimationSet::default(),
++            sticky: Default::default(),
+             query_containers: HashMap::new(),
+             snapshots,
+             relative_sibling_changes: HashMap::new(),
+@@ -3569,8 +3571,9 @@ impl BaseDocument {
+     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
+         if self.viewport_scroll() != scroll {
+             self.invalidate_scrolled_anchors(None);
++            self.nodes.set_viewport_scroll(scroll);
++            self.sticky.update(&mut self.nodes, None);
+         }
+-        self.nodes.set_viewport_scroll(scroll);
+     }
+ 
+     /// Find the node targeted by a URL fragment (the `#...` part of a URL).
+@@ -3632,6 +3635,11 @@ impl BaseDocument {
+             } else {
+                 location
+             };
++            let location = if node.flags.contains(NodeFlags::STICKY) {
++                location + self.sticky.offset(id)
++            } else {
++                location
++            };
+             let offset = node.scroll_offset_for(node_id);
+             visit(node, pos, offset);
+             pos.x += location.x - offset.x as f32;
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index d322c8c..3f9c677 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -71,10 +71,14 @@ impl BaseDocument {
+         };
+         if !own_damage.is_empty() {
+             self.update_anchor_names(node_id);
+-            if self.nodes[node_id]
+-                .primary_styles()
+-                .is_some_and(|s| s.get_box().container_type.is_size_container_type())
+-            {
++            let style = self.nodes[node_id].primary_styles();
++            let sticky = style
++                .as_ref()
++                .is_some_and(|s| s.clone_position() == Position::Sticky);
++            let query_container =
++                style.is_some_and(|s| s.get_box().container_type.is_size_container_type());
++            self.nodes[node_id].flags.set(NodeFlags::STICKY, sticky);
++            if query_container {
+                 self.query_containers.entry(node_id).or_default();
+             } else if !self.query_containers.is_empty() {
+                 self.query_containers.remove(&node_id);
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 3bc4dce..7c39405 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -1325,7 +1325,14 @@ impl RoundTree for LayoutPassState<'_> {
+ 
+     fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
+         *self.node_from_id_mut(node_id).final_layout_mut() = *layout;
+-        self.clamp_node_scroll_offset(dom_node_id(node_id));
++        let id = dom_node_id(node_id);
++        self.clamp_node_scroll_offset(id);
++        if self.nodes[id]
++            .flags
++            .contains(crate::node::NodeFlags::STICKY)
++        {
++            self.register_sticky(id);
++        }
+     }
+ 
+     fn is_out_of_flow(&self, node_id: NodeId) -> bool {
+diff --git a/packages/blitz-dom/src/lib.rs b/packages/blitz-dom/src/lib.rs
+index 5b12c31..37ca1ca 100644
+--- a/packages/blitz-dom/src/lib.rs
++++ b/packages/blitz-dom/src/lib.rs
+@@ -107,6 +107,7 @@ mod resolved_style;
+ mod scrolling;
+ mod selection;
+ mod srcset;
++mod sticky;
+ /// Implementations that interact with servo's style engine
+ mod stylo;
+ mod stylo_to_cursor_icon;
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 70e4831..3f23e0d 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -77,6 +77,7 @@ bitflags! {
+         const TOP_LAYER = 1 << 10;
+         /// The selected position suppresses this box and its descendants.
+         const POSITION_HIDDEN = 1 << 11;
++        const STICKY = 1 << 12;
+     }
+ }
+ 
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index ae270e5..1350c0c 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -650,12 +650,14 @@ impl BaseDocument {
+             height: AvailableSpace::Definite(size.height.to_f32_px()),
+         };
+ 
++        self.sticky.clear();
+         self.layout_root(self.root_element().id, available_space);
+         for index in 0..self.top_layer.len() {
+             if let Some(id) = self.visible_layer_root(index) {
+                 self.layout_root(id, available_space);
+             }
+         }
++        self.sticky.update_all(&mut self.nodes);
+     }
+ 
+     fn layout_root(&mut self, id: crate::NodeId, available_space: taffy::Size<AvailableSpace>) {
+diff --git a/packages/blitz-dom/src/scrolling.rs b/packages/blitz-dom/src/scrolling.rs
+index bdad396..07263ec 100644
+--- a/packages/blitz-dom/src/scrolling.rs
++++ b/packages/blitz-dom/src/scrolling.rs
+@@ -6,7 +6,6 @@ use std::time::Duration;
+ use blitz_traits::events::{BlitzScrollEvent, DomEvent, DomEventData, EventDispatchSource};
+ use blitz_traits::node_id::NodeId;
+ use blitz_traits::time::Timestamp;
+-use style::computed_values::position::T as Position;
+ use style::values::computed::Overflow;
+ use style_dom::ElementState;
+ use stylo_taffy::CopyStyleGetters;
+@@ -470,6 +469,7 @@ impl BaseDocument {
+ 
+                 self.nodes.bump_geometry_generation();
+                 self.invalidate_scrolled_anchors(Some(node_id));
++                self.sticky.update(&mut self.nodes, Some(node_id));
+                 self.queue_scroll_event(ScrollTarget::Node(node_id), timestamp);
+ 
+                 self.show_scrollbars(node_id);
+@@ -837,6 +837,18 @@ impl BaseDocument {
+         }
+     }
+ 
++    pub(crate) fn propagates_overflow(&self, id: NodeId, root_id: NodeId) -> bool {
++        let node = &self.nodes[id];
++        node.parent == Some(root_id)
++            && node
++                .data
++                .is_element_with_tag_name(&crate::local_name!("body"))
++            && self.nodes[root_id].primary_styles().is_some_and(|style| {
++                style.clone_overflow_x() == Overflow::Visible
++                    && style.clone_overflow_y() == Overflow::Visible
++            })
++    }
++
+     fn scroll_into_view_impl(
+         &mut self,
+         node_id: NodeId,
+@@ -866,14 +878,7 @@ impl BaseDocument {
+             child_id = id;
+             // When the root has visible overflow, the body's overflow applies
+             // to the viewport. Don't also scroll it as a separate box.
+-            let propagates = ancestor.parent == Some(root_id)
+-                && ancestor
+-                    .data
+-                    .is_element_with_tag_name(&crate::local_name!("body"))
+-                && self.nodes[root_id].primary_styles().is_some_and(|style| {
+-                    style.clone_overflow_x() == Overflow::Visible
+-                        && style.clone_overflow_y() == Overflow::Visible
+-                });
++            let propagates = self.propagates_overflow(id, root_id);
+             if id != root_id && (propagates || !ancestor.is_scroll_container()) {
+                 x += layout.location.x as f64;
+                 y += layout.location.y as f64;
+@@ -908,23 +913,6 @@ impl BaseDocument {
+ 
+             let target = self.canonical_scroll_target(ScrollTarget::Node(id));
+             let (current, min, max) = self.scroll_state(target, true);
+-            // A stuck child stays at its inset, even when its normal position
+-            // has scrolled out of view.
+-            if child.position() == Position::Sticky
+-                && let Some(style) = child.primary_styles()
+-            {
+-                let location = child.final_layout().location;
+-                if let Some(inset) =
+-                    crate::resolved_style::resolve_inset(style.get_top(), height as f32)
+-                {
+-                    y += (current.y + top + inset as f64 - location.y as f64).max(0.0);
+-                }
+-                if let Some(inset) =
+-                    crate::resolved_style::resolve_inset(style.get_left(), width as f32)
+-                {
+-                    x += (current.x + left + inset as f64 - location.x as f64).max(0.0);
+-                }
+-            }
+             let end = Point {
+                 x: Self::aligned_scroll_offset(
+                     current.x,
+diff --git a/packages/blitz-dom/src/sticky.rs b/packages/blitz-dom/src/sticky.rs
+new file mode 100644
+index 0000000..3f3da95
+--- /dev/null
++++ b/packages/blitz-dom/src/sticky.rs
+@@ -0,0 +1,211 @@
++//! Sticky positioning after normal flow layout. Keep Taffy's cached
++//! geometry intact and move the same final box used for paint and hit testing.
++//! <https://drafts.csswg.org/css-position-3/#sticky-pos>
++
++use std::collections::HashMap;
++
++use style::computed_values::position::T as Position;
++use taffy::Point;
++
++use crate::node::NodeFlags;
++use crate::resolved_style::resolve_inset;
++use crate::tree::NodeTree;
++use crate::{BaseDocument, NodeId};
++
++#[derive(Default)]
++pub(crate) struct StickyPositions {
++    // Rounding visits ancestors before their children. Keep that order
++    // within each scrollport so nested boxes can use their parent's shift.
++    groups: HashMap<Option<NodeId>, Vec<StickyBox>>,
++    offsets: HashMap<NodeId, Offset>,
++}
++
++#[derive(Default)]
++struct Offset {
++    own: Point<f32>,
++    total: Point<f32>,
++}
++
++struct StickyBox {
++    id: NodeId,
++    ancestor: Option<NodeId>,
++    normal: Point<f32>,
++    x: Axis,
++    y: Axis,
++}
++
++struct Axis {
++    // Inset thresholds relative to the unscrolled border box.
++    start: Option<f32>,
++    end: Option<f32>,
++    // Allowed movement inside the containing block.
++    min: f32,
++    max: f32,
++}
++
++impl Axis {
++    fn shift(&self, scroll: f32) -> f32 {
++        let mut shift = 0.0f32;
++        if let Some(end) = self.end {
++            shift = shift.min(scroll + end);
++        }
++        if let Some(start) = self.start {
++            shift = shift.max(scroll + start);
++        }
++        shift.max(self.min).min(self.max)
++    }
++}
++
++impl StickyPositions {
++    pub(crate) fn clear(&mut self) {
++        self.groups.clear();
++        self.offsets.clear();
++    }
++
++    pub(crate) fn offset(&self, id: NodeId) -> Point<f32> {
++        self.offsets
++            .get(&id)
++            .map_or(Point::ZERO, |offset| offset.own)
++    }
++
++    pub(crate) fn update(&mut self, nodes: &mut NodeTree, scroller: Option<NodeId>) {
++        if self.groups.is_empty() {
++            return;
++        }
++        let Some(group) = self.groups.get(&scroller) else {
++            return;
++        };
++        Self::position(nodes, scroller, group, &mut self.offsets);
++    }
++
++    pub(crate) fn update_all(&mut self, nodes: &mut NodeTree) {
++        for (&scroller, group) in &self.groups {
++            Self::position(nodes, scroller, group, &mut self.offsets);
++        }
++    }
++
++    fn position(
++        nodes: &mut NodeTree,
++        scroller: Option<NodeId>,
++        group: &[StickyBox],
++        offsets: &mut HashMap<NodeId, Offset>,
++    ) {
++        let scroll = match scroller {
++            None => nodes.viewport_scroll(),
++            Some(id) => {
++                let Some(node) = nodes.get(id) else { return };
++                *node.scroll_offset()
++            }
++        };
++        for item in group {
++            let Some(node) = nodes.get_mut(item.id) else {
++                continue;
++            };
++            if !node.flags.is_in_document() {
++                continue;
++            }
++            let inherited = item
++                .ancestor
++                .and_then(|id| offsets.get(&id))
++                .map_or(Point::ZERO, |offset| offset.total);
++            let own = Point {
++                x: item.x.shift(scroll.x as f32 - inherited.x),
++                y: item.y.shift(scroll.y as f32 - inherited.y),
++            };
++            node.final_layout_mut().location = item.normal + own;
++            offsets.insert(
++                item.id,
++                Offset {
++                    own,
++                    total: inherited + own,
++                },
++            );
++        }
++    }
++}
++
++impl BaseDocument {
++    /// Compute scroll-independent constraints once, while rounded ancestor
++    /// boxes are available and before any of them have been shifted.
++    pub(crate) fn register_sticky(&mut self, id: NodeId) {
++        let node = &self.nodes[id];
++        let Some(style) = node.primary_styles() else {
++            return;
++        };
++        let Some(parent_id) = node.containing_block() else {
++            return;
++        };
++        let parent = &self.nodes[parent_id];
++        let layout = node.final_layout();
++        let normal = layout.location;
++        let mut pos = normal;
++        let mut sticky_ancestor = None;
++        let root = self.root_element().id;
++        let mut current = parent_id;
++
++        let (scroller, width, height) = loop {
++            let ancestor = &self.nodes[current];
++            let box_ = ancestor.final_layout();
++            if current == root {
++                pos = pos + box_.location;
++                let size = self.stylist.device().au_viewport_size();
++                break (None, size.width.to_f32_px(), size.height.to_f32_px());
++            }
++            if ancestor.is_scroll_container() && !self.propagates_overflow(current, root) {
++                pos.x -= box_.border.left;
++                pos.y -= box_.border.top;
++                break (
++                    Some(current),
++                    ancestor.client_width(),
++                    ancestor.client_height(),
++                );
++            }
++            if ancestor.flags.contains(NodeFlags::STICKY) && sticky_ancestor.is_none() {
++                sticky_ancestor = Some(current);
++            }
++            let Some(next) = ancestor.containing_block() else {
++                return;
++            };
++            if ancestor.position() == Position::Fixed && next == root {
++                return;
++            }
++            pos = pos + box_.location;
++            current = next;
++        };
++
++        let cb = parent.final_layout();
++        let mut size = cb.content_box_size() - cb.scrollbar_size;
++        if scroller == Some(parent_id) {
++            size.width += cb.scroll_width();
++            size.height += cb.scroll_height();
++        }
++        let left = cb.border.left + cb.padding.left;
++        let top = cb.border.top + cb.padding.top;
++        let w = layout.size.width;
++        let h = layout.size.height;
++        let margin = layout.margin;
++        let x = Axis {
++            start: resolve_inset(style.get_left(), width).map(|v| v - pos.x),
++            end: resolve_inset(style.get_right(), width).map(|v| width - v - w - pos.x),
++            min: (left + margin.left - normal.x).min(0.0),
++            max: (left + size.width - margin.right - w - normal.x).max(0.0),
++        };
++        let y = Axis {
++            start: resolve_inset(style.get_top(), height).map(|v| v - pos.y),
++            end: resolve_inset(style.get_bottom(), height).map(|v| height - v - h - pos.y),
++            min: (top + margin.top - normal.y).min(0.0),
++            max: (top + size.height - margin.bottom - h - normal.y).max(0.0),
++        };
++        self.sticky
++            .groups
++            .entry(scroller)
++            .or_default()
++            .push(StickyBox {
++                id,
++                ancestor: sticky_ancestor,
++                normal,
++                x,
++                y,
++            });
++    }
++}

@@ -1,0 +1,268 @@
+Subject: Cull hidden back faces for painting and hit testing using the accumulated surface normal
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 76d67d5..0127836 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -3669,7 +3669,7 @@ impl BaseDocument {
+     fn client_geometry(&self, node: &Node) -> (ClientGeometry, taffy::Layout) {
+         let mut transform = None;
+         let (pos, layout) = self.walk_geometry(node.id, |ancestor, pos, scroll| {
+-            if (node.id == ancestor.id || !ancestor.is_edge_on())
++            if (node.id == ancestor.id || !ancestor.paints_descendants_only())
+                 && let Some(local) = ancestor.transform().as_deref()
+             {
+                 let delta = Vec2::new(pos.x as f64 - scroll.x, pos.y as f64 - scroll.y);
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index 88721fc..58013c7 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -69,6 +69,7 @@ impl BaseDocument {
+         } else {
+             return RestyleDamage::empty();
+         };
++        let mut damage = own_damage;
+         if !own_damage.is_empty() {
+             self.update_anchor_names(node_id);
+             let style = self.nodes[node_id].primary_styles();
+@@ -76,16 +77,27 @@ impl BaseDocument {
+                 .as_ref()
+                 .is_some_and(|s| s.clone_position() == Position::Sticky);
+             let projects = style.as_ref().is_some_and(|s| {
+-                s.get_box().perspective != style::values::computed::Perspective::None
++                s.get_box().backface_visibility
++                    == style::values::computed::BackfaceVisibility::Hidden
++                    || s.get_box().perspective != style::values::computed::Perspective::None
+                     || s.get_box().transform_style
+                         == style::computed_values::transform_style::T::Preserve3d
+             });
+             let query_container =
+                 style.is_some_and(|s| s.get_box().container_type.is_size_container_type());
+             self.nodes[node_id].flags.set(NodeFlags::STICKY, sticky);
++            // Backface changes are normally paint-only. Refresh the
++            // visibility decision made during transform resolution too.
++            if projects
++                || self.nodes[node_id]
++                    .flags
++                    .contains(NodeFlags::NEEDS_PROJECTION)
++            {
++                damage.insert(RestyleDamage::RECALCULATE_OVERFLOW);
++            }
+             self.nodes[node_id]
+                 .flags
+-                .set(NodeFlags::PROJECT_CHILDREN, projects);
++                .set(NodeFlags::NEEDS_PROJECTION, projects);
+             if query_container {
+                 self.query_containers.entry(node_id).or_default();
+             } else if !self.query_containers.is_empty() {
+@@ -98,7 +110,6 @@ impl BaseDocument {
+                 self.position_try_styles.remove(&node_id);
+             }
+         }
+-        let mut damage = own_damage;
+         // A transform normally affects only paint. If its box contributes
+         // to an anchor query, invalidate the path to the containing block
+         // so layout recomputes the dependent insets and available size.
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 940bf34..eac2f8d 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -79,12 +79,13 @@ bitflags! {
+         /// Row or cell painted with a sticky table track.
+         const STICKY_TRACK = 1 << 13;
+         const HAS_STICKY_ROWS = 1 << 14;
+-        /// Establishes a projection for its children.
+-        const PROJECT_CHILDREN = 1 << 15;
++        /// Needs a 3D matrix for its backface or children.
++        const NEEDS_PROJECTION = 1 << 15;
+         /// Recompute once after leaving a projected parent.
+         const PROJECTED = 1 << 16;
+         /// Only descendants have a visible plane in this 3D context.
+-        const EDGE_ON = 1 << 17;
++        const DESCENDANTS_ONLY = 1 << 17;
++        const HIDDEN_BACKFACE = 1 << 18;
+     }
+ }
+ 
+@@ -580,7 +581,8 @@ impl Node {
+     }
+ 
+     pub fn set_transform(&mut self, scale: f32) -> Option<Affine> {
+-        self.flags.remove(NodeFlags::EDGE_ON);
++        self.flags
++            .remove(NodeFlags::DESCENDANTS_ONLY | NodeFlags::HIDDEN_BACKFACE);
+         let transform = self.own_transform(scale);
+         self.store_transform(transform, scale)
+     }
+@@ -594,7 +596,10 @@ impl Node {
+         let device = projection
+             .transform
+             .map(|t| Self::device_transform(t, scale));
+-        self.flags.set(NodeFlags::EDGE_ON, projection.edge_on);
++        self.flags
++            .set(NodeFlags::DESCENDANTS_ONLY, projection.descendants_only);
++        self.flags
++            .set(NodeFlags::HIDDEN_BACKFACE, projection.hidden);
+         projection.transform = self.store_transform(device, scale);
+         projection
+     }
+@@ -607,8 +612,8 @@ impl Node {
+         !transform.is_finite() || transform.determinant().abs() <= f32::EPSILON as f64 * norm * norm
+     }
+ 
+-    pub fn is_edge_on(&self) -> bool {
+-        self.flags.contains(NodeFlags::EDGE_ON)
++    pub fn paints_descendants_only(&self) -> bool {
++        self.flags.contains(NodeFlags::DESCENDANTS_ONLY)
+     }
+ 
+     fn store_transform(&mut self, mut transform: Option<Affine>, scale: f32) -> Option<Affine> {
+@@ -1420,6 +1425,11 @@ impl Node {
+         self.flags.contains(NodeFlags::POSITION_HIDDEN)
+     }
+ 
++    pub fn is_paint_hidden(&self) -> bool {
++        self.flags
++            .intersects(NodeFlags::POSITION_HIDDEN | NodeFlags::HIDDEN_BACKFACE)
++    }
++
+     pub fn is_modal(&self) -> bool {
+         self.is_layer_root() && self.element_state().contains(ElementState::MODAL)
+     }
+@@ -1773,7 +1783,7 @@ impl Node {
+         let has_z_index = !style.clone_z_index().is_auto();
+ 
+         // Keep hoisted descendants inside a hidden subtree.
+-        if self.is_position_hidden() || style.clone_opacity() != 1.0 {
++        if self.is_paint_hidden() || style.clone_opacity() != 1.0 {
+             return true;
+         }
+ 
+@@ -1867,7 +1877,7 @@ impl Node {
+         use style::computed_values::pointer_events::T as PointerEvents;
+         use style::computed_values::visibility::T as Visibility;
+ 
+-        if self.is_position_hidden() {
++        if self.is_paint_hidden() {
+             return None;
+         }
+ 
+@@ -1894,7 +1904,7 @@ impl Node {
+ 
+         // pointer-events:none makes this element transparent to hits, but its
+         // descendants are still tested (one may restore pointer-events:auto).
+-        let pointer_events_none = self.is_edge_on()
++        let pointer_events_none = self.paints_descendants_only()
+             || self
+                 .primary_styles()
+                 .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
+@@ -1902,7 +1912,7 @@ impl Node {
+         let mut x = x - self.final_layout().location.x + self.scroll_offset().x as f32;
+         let mut y = y - self.final_layout().location.y + self.scroll_offset().y as f32;
+ 
+-        if !self.is_edge_on()
++        if !self.paints_descendants_only()
+             && let Some(t) = self.transform().as_deref()
+         {
+             let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 63da366..2077e54 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -356,7 +356,7 @@ impl BaseDocument {
+             let location = node.final_layout().location.map(|v| v as f64 * scale);
+ 
+             let mut transform = Affine::translate((location.x, location.y));
+-            if !node.is_edge_on()
++            if !node.paints_descendants_only()
+                 && let Some(t) = node.transform().as_deref()
+             {
+                 transform *= *t
+@@ -369,10 +369,10 @@ impl BaseDocument {
+         let node = &mut self.nodes[node_id];
+         node.flags.set(NodeFlags::PROJECTED, projection.is_some());
+         let (transform, children) =
+-            if projection.is_some() || node.flags.contains(NodeFlags::PROJECT_CHILDREN) {
++            if projection.is_some() || node.flags.contains(NodeFlags::NEEDS_PROJECTION) {
+                 let result = node.set_projected_transform(scale as f32, projection);
+                 (
+-                    result.transform.filter(|_| !result.edge_on),
++                    result.transform.filter(|_| !result.descendants_only),
+                     result.children,
+                 )
+             } else {
+diff --git a/packages/blitz-dom/src/stylo_to_kurbo.rs b/packages/blitz-dom/src/stylo_to_kurbo.rs
+index 6eb48ad..a61dbc7 100644
+--- a/packages/blitz-dom/src/stylo_to_kurbo.rs
++++ b/packages/blitz-dom/src/stylo_to_kurbo.rs
+@@ -252,7 +252,8 @@ fn local_matrix(
+ pub(crate) struct Projection {
+     pub transform: Option<Affine>,
+     pub children: Option<Box<Transform3D<f32>>>,
+-    pub edge_on: bool,
++    pub descendants_only: bool,
++    pub hidden: bool,
+ }
+ 
+ /// The perspective property operates in the parent's coordinates. Compose
+@@ -299,16 +300,23 @@ pub(crate) fn project_box(node: &crate::Node, parent: Option<&Transform3D<f32>>)
+         None
+     };
+ 
+-    let mut edge_on = false;
++    // A reflection on x or y alone does not hide the face. Test the
++    // transformed surface normal before discarding the depth axis.
++    // https://drafts.csswg.org/css-transforms-2/#backface-visibility-property
++    let mut hidden = style.backface_visibility
++        == style::values::computed::BackfaceVisibility::Hidden
++        && matrix.inverse().is_some_and(|inverse| inverse.m33 < 0.);
++    let mut descendants_only = false;
+     let children = if preserves_depth(node) {
+         // Paint and hit testing already apply the projected affine. Undo
+         // just that part so descendants inherit the rest of the 3D matrix
+         // without applying the parent's movement twice.
+         let plane = transform.unwrap_or_default();
+-        let rest = if crate::Node::collapsed_plane(plane) {
+-            // An edge-on parent has no paintable surface, but its children
+-            // can rotate back into view. Carry the whole matrix through.
+-            edge_on = true;
++        let rest = if hidden || crate::Node::collapsed_plane(plane) {
++            // In a preserved context the parent's plane can be edge-on or
++            // facing away while the children's planes are visible.
++            hidden = false;
++            descendants_only = true;
+             matrix
+         } else {
+             let [a, b, c, d, x, y] = plane.inverse().as_coeffs().map(|v| v as f32);
+@@ -322,7 +330,8 @@ pub(crate) fn project_box(node: &crate::Node, parent: Option<&Transform3D<f32>>)
+     Projection {
+         transform,
+         children,
+-        edge_on,
++        descendants_only,
++        hidden,
+     }
+ }
+ 
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 3ba43c7..cb76cbe 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -468,7 +468,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+         }
+ 
+         // Position visibility suppresses painting without removing the layout box.
+-        if node.is_position_hidden()
++        if node.is_paint_hidden()
+             || styles.get_inherited_box().visibility != StyloVisibility::Visible
+         {
+             return;
+@@ -512,7 +512,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+ 
+         // Don't render things that are out of view
+         let overflow = *node.scrollable_overflow();
+-        if node.is_edge_on() {
++        if node.paints_descendants_only() {
+             let location = node.final_layout().location;
+             let origin = parent_style_transform
+                 .pre_translate(Vec2::new(location.x as f64, location.y as f64) * self.scale);
