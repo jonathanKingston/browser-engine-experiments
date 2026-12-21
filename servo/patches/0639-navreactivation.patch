@@ -1,0 +1,497 @@
+Subject: [PATCH] servo: Reactivate the destination document on traversal
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index c5c78c7ad01de4390340c0a7b66f9bab2634fa8b..f8a5237b6a855bf913830cd418fe7ed0592299aa 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -142,8 +142,8 @@ use rand::seq::IndexedRandom;
+ use rand::{RngExt, SeedableRng, make_rng};
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use script_traits::{
+-    ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, MouseButtons,
+-    NewPipelineInfo, ScriptThreadMessage, UpdatePipelineIdReason,
++    ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, HistoryReactivation,
++    MouseButtons, NewPipelineInfo, ScriptThreadMessage, UpdatePipelineIdReason,
+ };
+ use servo_background_hang_monitor::HangMonitorRegister;
+ use servo_base::generic_channel;
+@@ -5126,9 +5126,21 @@ where
+                 {
+                     load_data.url = url.clone();
+                 }
++                // A single traversal can also change state within the
++                // target document. Use the final state for activation.
++                let state = pipeline_reloader.alive_pipeline_id().and_then(|id| {
++                    if let Some((state, _)) = pipeline_changes.get(&id) {
++                        *state
++                    } else {
++                        self.pipelines
++                            .get(&id)
++                            .and_then(|pipeline| pipeline.history_state_id)
++                    }
++                });
+                 self.activate_history_entry_in_browsing_context(
+                     browsing_context_id,
+                     pipeline_reloader,
++                    state,
+                 )
+             })
+             .collect();
+@@ -5266,6 +5278,7 @@ where
+         &mut self,
+         browsing_context_id: BrowsingContextId,
+         new_reloader: NeedsToReload,
++        state: Option<HistoryStateId>,
+     ) -> Option<PipelineId> {
+         let new_pipeline_id = match new_reloader {
+             NeedsToReload::No(pipeline_id) => pipeline_id,
+@@ -5392,7 +5405,19 @@ where
+         }
+ 
+         self.update_activity(old_pipeline_id);
+-        self.update_activity(new_pipeline_id);
++        // Suspending the old window clears its WindowProxy target. Only
++        // pass the old identity to the event loop that already owns it.
++        let previous = self
++            .pipelines
++            .get(&old_pipeline_id)
++            .zip(self.pipelines.get(&new_pipeline_id))
++            .filter(|(old, new)| Rc::ptr_eq(&old.event_loop, &new.event_loop))
++            .map(|(old, _)| old.id);
++        self.set_activity(
++            new_pipeline_id,
++            self.get_activity(new_pipeline_id),
++            Some(HistoryReactivation { previous, state }),
++        );
+ 
+         if let Some(parent_pipeline_id) = parent_pipeline_id {
+             let msg = ScriptThreadMessage::UpdatePipelineId(
+@@ -6425,10 +6450,15 @@ where
+ 
+     /// Set the current activity of a pipeline.
+     #[servo_tracing::instrument(skip_all)]
+-    fn set_activity(&self, pipeline_id: PipelineId, activity: DocumentActivity) {
++    fn set_activity(
++        &self,
++        pipeline_id: PipelineId,
++        activity: DocumentActivity,
++        reactivation: Option<HistoryReactivation>,
++    ) {
+         debug!("{}: Setting activity to {:?}", pipeline_id, activity);
+         if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
+-            pipeline.set_activity(activity);
++            pipeline.set_activity(activity, reactivation);
+             let child_activity = if activity == DocumentActivity::Inactive {
+                 DocumentActivity::Active
+             } else {
+@@ -6436,7 +6466,7 @@ where
+             };
+             for child_id in &pipeline.children {
+                 if let Some(child) = self.browsing_contexts.get(child_id) {
+-                    self.set_activity(child.pipeline_id, child_activity);
++                    self.set_activity(child.pipeline_id, child_activity, None);
+                 }
+             }
+         }
+@@ -6445,7 +6475,7 @@ where
+     /// Update the current activity of a pipeline.
+     #[servo_tracing::instrument(skip_all)]
+     fn update_activity(&self, pipeline_id: PipelineId) {
+-        self.set_activity(pipeline_id, self.get_activity(pipeline_id));
++        self.set_activity(pipeline_id, self.get_activity(pipeline_id), None);
+     }
+ 
+     /// Handle updating the size of a browsing context.
+diff --git a/components/constellation/pipeline.rs b/components/constellation/pipeline.rs
+index bb53ff0de9992cbd6a2254bacee1d8d2704bce75..975e815ec7ab897c47a7ba3dd6b586766e8f1cc1 100644
+--- a/components/constellation/pipeline.rs
++++ b/components/constellation/pipeline.rs
+@@ -10,7 +10,8 @@ use log::{debug, error, warn};
+ use paint_api::{CompositionPipeline, PaintMessage, PaintProxy};
+ use rustc_hash::FxHashSet;
+ use script_traits::{
+-    DiscardBrowsingContext, DocumentActivity, NewPipelineInfo, ScriptThreadMessage,
++    DiscardBrowsingContext, DocumentActivity, HistoryReactivation, NewPipelineInfo,
++    ScriptThreadMessage,
+ };
+ use servo_base::generic_channel::SendError;
+ use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
+@@ -179,8 +180,12 @@ impl Pipeline {
+     }
+ 
+     /// Notify this pipeline of its activity.
+-    pub fn set_activity(&self, activity: DocumentActivity) {
+-        let msg = ScriptThreadMessage::SetDocumentActivity(self.id, activity);
++    pub fn set_activity(
++        &self,
++        activity: DocumentActivity,
++        reactivation: Option<HistoryReactivation>,
++    ) {
++        let msg = ScriptThreadMessage::SetDocumentActivity(self.id, activity, reactivation);
+         if let Err(e) = self.event_loop.send(msg) {
+             warn!("Sending activity message failed ({}).", e);
+         }
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 8c682e70cc127f87bddef0ea41a6ae34a15b1f86..d53997abfdc4a9e92dbb33d4f8a3962e3d30d85e 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -196,12 +196,54 @@ impl NavigationHistory {
+         let entry =
+             NavigationHistoryEntry::new(cx, window, Some(url), index_in_history as i64, data, true);
+         self.entries.borrow()[index].entry.set(Some(&entry));
+-        if initial {
++        if initial && !self.activation_entry.is_some() {
+             self.activation_entry.set(Some(&entry));
+         }
+         entry
+     }
+ 
++    pub(super) fn reactivate(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        state: Option<HistoryStateId>,
++    ) {
++        if Self::disabled(window) {
++            return;
++        }
++        let Some(current_state) = self
++            .entries
++            .borrow()
++            .get(self.current.get())
++            .map(|item| item.state_id)
++        else {
++            return;
++        };
++        if current_state != state &&
++            let Some((index, _)) = self.traversal_target(state)
++        {
++            self.current.set(index);
++        }
++        let current = self.entry(cx, window, self.current.get());
++        self.activation_entry.set(Some(&current));
++        if let Some(navigation) = self.navigation.get() {
++            // A cross-document commit left the old realm's promises pending.
++            // A future navigation must not abort that completed traversal.
++            if navigation
++                .ongoing
++                .get()
++                .is_some_and(|event| !event.intercepted())
++            {
++                navigation.ongoing.clear();
++                navigation.method.borrow_mut().take();
++                navigation.traversal.borrow_mut().take();
++            }
++            if let Some(activation) = navigation.activation.get() {
++                activation.update(cx, window, &current, self);
++            }
++        }
++    }
++
+     pub(super) fn has_earlier_entries(&self) -> bool {
+         self.current.get() > 0
+     }
+diff --git a/components/script/dom/window/navigationactivation.rs b/components/script/dom/window/navigationactivation.rs
+index 42cc6643525f1967a7353a43aa95f7afa1c255d0..77c01f0ec9d1e88096e710a86b77b0968a98d3e3 100644
+--- a/components/script/dom/window/navigationactivation.rs
++++ b/components/script/dom/window/navigationactivation.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
+ use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+@@ -9,13 +10,14 @@ use js::context::JSContext;
+ use net_traits::ReferrerPolicy;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
++use servo_base::id::HistoryStateId;
+ use servo_constellation_traits::LoadData;
+ use servo_url::{MutableOrigin, ServoUrl};
+ 
+ use crate::dom::bindings::codegen::Bindings::NavigationActivationBinding::NavigationActivationMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+-use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::root::{DomRoot, MutDom, MutNullableDom};
+ use crate::dom::document::Document;
+ use crate::dom::navigation::NavigationHistory;
+ use crate::dom::navigationhistoryentry::{EntryData, NavigationHistoryEntry};
+@@ -29,6 +31,29 @@ pub(super) struct PreviousEntry {
+     pub(super) data: EntryData,
+ }
+ 
++impl PreviousEntry {
++    fn current(document: &Document) -> Self {
++        let data = if let Some(history) = document.existing_history() {
++            history.navigation_history().current_entry_data(document)
++        } else {
++            document.navigation_activation().borrow().entry_data(true)
++        };
++        let hide_url = matches!(
++            document.get_referrer_policy(),
++            ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin
++        );
++        Self {
++            url: (!hide_url).then(|| document.url()),
++            data,
++        }
++    }
++}
++
++#[derive(MallocSizeOf)]
++struct Reactivation {
++    from: Option<PreviousEntry>,
++}
++
+ /// Each document sees a fixed prefix of the same-origin history. Appending
+ /// another document normally shares all preceding records. A branch from
+ /// the middle of that history gets its own prefix.
+@@ -89,6 +114,7 @@ pub(crate) struct ActivationData {
+     navigation_type: NavigationType,
+     previous: Option<Box<PreviousEntry>>,
+     earlier: Option<EarlierEntries>,
++    reactivation: Option<Box<Reactivation>>,
+ }
+ 
+ impl Default for ActivationData {
+@@ -97,6 +123,7 @@ impl Default for ActivationData {
+             navigation_type: NavigationType::Push,
+             previous: None,
+             earlier: None,
++            reactivation: None,
+         }
+     }
+ }
+@@ -137,26 +164,46 @@ impl ActivationData {
+                 ..Self::default()
+             };
+         };
+-        let data = if let Some(history) = document.existing_history() {
+-            history.navigation_history().current_entry_data(document)
+-        } else {
+-            document.navigation_activation().borrow().entry_data(true)
+-        };
+-        let hide_url = matches!(
+-            document.get_referrer_policy(),
+-            ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin
+-        );
+-        let current = PreviousEntry {
+-            url: (!hide_url).then(|| document.url()),
+-            data,
+-        };
+-        let earlier = EarlierEntries::capture(document, navigation_type, hide_url, &current);
++        let current = PreviousEntry::current(document);
++        let earlier =
++            EarlierEntries::capture(document, navigation_type, current.url.is_none(), &current);
+         // A push already kept the previous entry in the shared list.
+         let previous = (navigation_type != NavigationType::Push).then(|| Box::new(current));
+         Self {
+             navigation_type,
+             previous,
+             earlier,
++            reactivation: None,
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#update-the-navigation-api-entries-for-reactivation>
++    pub(crate) fn reactivate(
++        cx: &mut JSContext,
++        document: &Document,
++        previous: Option<&Document>,
++        state: Option<HistoryStateId>,
++    ) {
++        let Some(context) = document.browsing_context() else {
++            return;
++        };
++        if !document.origin().is_tuple() || document.is_initial_about_blank() {
++            return;
++        }
++        let from = previous
++            .filter(|previous| {
++                previous.pipeline_id() != document.pipeline_id() &&
++                    previous.browsing_context().as_ref() == Some(&context) &&
++                    !previous.is_initial_about_blank() &&
++                    previous.origin().same_origin(&document.origin())
++            })
++            .map(PreviousEntry::current);
++        document.navigation_activation().borrow_mut().reactivation =
++            Some(Box::new(Reactivation { from }));
++        if let Some(history) = document.existing_history() {
++            history
++                .navigation_history()
++                .reactivate(cx, document.window(), state);
+         }
+     }
+ 
+@@ -192,9 +239,9 @@ impl ActivationData {
+ #[dom_struct]
+ pub(crate) struct NavigationActivation {
+     reflector_: Reflector,
+-    navigation_type: NavigationType,
+-    from: Option<Dom<NavigationHistoryEntry>>,
+-    entry: Dom<NavigationHistoryEntry>,
++    navigation_type: Cell<NavigationType>,
++    from: MutNullableDom<NavigationHistoryEntry>,
++    entry: MutDom<NavigationHistoryEntry>,
+ }
+ 
+ impl NavigationActivation {
+@@ -204,10 +251,35 @@ impl NavigationActivation {
+         entry: &NavigationHistoryEntry,
+         history: &NavigationHistory,
+     ) -> DomRoot<Self> {
++        let activation = reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                navigation_type: Cell::new(NavigationType::Push),
++                from: MutNullableDom::default(),
++                entry: MutDom::new(entry),
++            }),
++            window,
++        );
++        activation.update(cx, window, entry, history);
++        activation
++    }
++
++    pub(super) fn update(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        entry: &NavigationHistoryEntry,
++        history: &NavigationHistory,
++    ) {
+         let (navigation_type, previous) = {
+             let document = window.Document();
+             let data = document.navigation_activation().borrow();
+-            (data.navigation_type, data.previous.as_deref().cloned())
++            if let Some(reactivation) = &data.reactivation {
++                (NavigationType::Traverse, reactivation.from.clone())
++            } else {
++                (data.navigation_type, data.previous.as_deref().cloned())
++            }
+         };
+         let from = match (navigation_type, previous) {
+             (NavigationType::Push, _) => history.last_earlier_entry(cx, window),
+@@ -222,32 +294,25 @@ impl NavigationActivation {
+             )),
+             (_, None) => None,
+         };
+-        reflect_dom_object(
+-            cx,
+-            Box::new(Self {
+-                reflector_: Reflector::new(),
+-                navigation_type,
+-                from: from.as_deref().map(Dom::from_ref),
+-                entry: Dom::from_ref(entry),
+-            }),
+-            window,
+-        )
++        self.navigation_type.set(navigation_type);
++        self.from.set(from.as_deref());
++        self.entry.set(entry);
+     }
+ }
+ 
+ impl NavigationActivationMethods<crate::DomTypeHolder> for NavigationActivation {
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigationactivation-from>
+     fn GetFrom(&self) -> Option<DomRoot<NavigationHistoryEntry>> {
+-        self.from.as_ref().map(Dom::as_rooted)
++        self.from.get()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigationactivation-entry>
+     fn Entry(&self) -> DomRoot<NavigationHistoryEntry> {
+-        self.entry.as_rooted()
++        self.entry.get()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigationactivation-navigationtype>
+     fn NavigationType(&self) -> NavigationType {
+-        self.navigation_type
++        self.navigation_type.get()
+     }
+ }
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index fdc191fc980dbb69271a7a21f284ed3cd1670ad1..67c55b5ba1c2477a4f3b7714fbd1da8547dbb140 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -82,8 +82,9 @@ use rand::rngs::SysRng;
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use script_bindings::cell::DomRefCell;
+ use script_traits::{
+-    ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, InitialScriptState,
+-    NewPipelineInfo, Painter, ScriptThreadMessage, UpdatePipelineIdReason, WebViewState,
++    ConstellationInputEvent, DiscardBrowsingContext, DocumentActivity, HistoryReactivation,
++    InitialScriptState, NewPipelineInfo, Painter, ScriptThreadMessage, UpdatePipelineIdReason,
++    WebViewState,
+ };
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+@@ -1844,8 +1845,8 @@ impl ScriptThread {
+                 self.handle_get_origin_details(pipeline_id, result_sender);
+             },
+             ScriptThreadMessage::GetTitle(pipeline_id) => self.handle_get_title_msg(pipeline_id),
+-            ScriptThreadMessage::SetDocumentActivity(pipeline_id, activity) => {
+-                self.handle_set_document_activity_msg(cx, pipeline_id, activity)
++            ScriptThreadMessage::SetDocumentActivity(pipeline_id, activity, reactivation) => {
++                self.handle_set_document_activity_msg(cx, pipeline_id, activity, reactivation)
+             },
+             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
+                 self.handle_set_throttled_msg(pipeline_id, throttled)
+@@ -2992,6 +2993,7 @@ impl ScriptThread {
+         cx: &mut JSContext,
+         id: PipelineId,
+         activity: DocumentActivity,
++        reactivation: Option<HistoryReactivation>,
+     ) {
+         debug!(
+             "Setting activity of {} to be {:?} in {:?}.",
+@@ -3009,6 +3011,14 @@ impl ScriptThread {
+         let document = self.documents.borrow().find_document(id);
+         if let Some(document) = document {
+             document.set_activity(cx, activity);
++            if let Some(reactivation) = reactivation &&
++                activity == DocumentActivity::FullyActive
++            {
++                let previous = reactivation
++                    .previous
++                    .and_then(|id| self.documents.borrow().find_document(id));
++                ActivationData::reactivate(cx, &document, previous.as_deref(), reactivation.state);
++            }
+             return;
+         }
+         let mut loads = self.incomplete_loads.borrow_mut();
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index cc43f706a0f6366be2599611e6b6de2779f0de24..ef96222524750a961aca90d7627f61282095abf1 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -129,6 +129,16 @@ pub enum DocumentActivity {
+     FullyActive,
+ }
+ 
++/// A live history traversal, distinct from ordinary activity changes
++/// propagated from an ancestor's browsing context.
++#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
++pub struct HistoryReactivation {
++    /// The outgoing document, if it shares the destination's event loop.
++    pub previous: Option<PipelineId>,
++    /// The same-document state targeted within the reactivated document.
++    pub state: Option<HistoryStateId>,
++}
++
+ /// Type of recorded progressive web metric
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub enum ProgressiveWebMetricType {
+@@ -208,7 +218,7 @@ pub enum ScriptThreadMessage {
+         GenericSender<Option<(OriginSnapshot, Vec<ImmutableOrigin>)>>,
+     ),
+     /// Notifies script thread of a change to one of its document's activity
+-    SetDocumentActivity(PipelineId, DocumentActivity),
++    SetDocumentActivity(PipelineId, DocumentActivity, Option<HistoryReactivation>),
+     /// Set whether to use less resources by running timers at a heavily limited rate.
+     SetThrottled(PipelineId, bool),
+     /// Notifies script thread that a url should be loaded in this iframe.
