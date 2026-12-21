@@ -1,0 +1,331 @@
+Subject: Apply directional embeddings, overrides and isolates to inline text
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 0127836..0bc0e48 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -4069,7 +4069,10 @@ impl BaseDocument {
+             };
+             let mut chars = text
+                 .char_indices()
+-                .filter(|&(i, _)| !inline_layout.is_inline_box_char(start + i))
++                .filter(|&(i, c)| {
++                    !inline_layout.is_inline_box_char(start + i)
++                        && !inline_layout.offset_map.is_bidi_control(start + i, c)
++                })
+                 .map(|(_, c)| c)
+                 .peekable();
+             if chars.peek().is_none() {
+diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/src/layout/inline/build.rs
+index b6d33d4..70eb830 100644
+--- a/packages/blitz-dom/src/layout/inline/build.rs
++++ b/packages/blitz-dom/src/layout/inline/build.rs
+@@ -24,6 +24,30 @@ use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
+ 
+ type Builder<'a> = InlineBuilder<'a, TextBrush>;
+ 
++// https://drafts.csswg.org/css-writing-modes-3/#unicode-bidi
++fn bidi_controls(
++    bidi: style::computed_values::unicode_bidi::T,
++    direction: style::computed_values::direction::T,
++) -> Option<(&'static str, &'static str)> {
++    use style::computed_values::{direction::T as Direction, unicode_bidi::T as Bidi};
++    let rtl = direction == Direction::Rtl;
++    Some(match bidi {
++        Bidi::Normal => return None,
++        Bidi::Embed => (if rtl { "\u{202b}" } else { "\u{202a}" }, "\u{202c}"),
++        Bidi::Isolate => (if rtl { "\u{2067}" } else { "\u{2066}" }, "\u{2069}"),
++        Bidi::BidiOverride => (if rtl { "\u{202e}" } else { "\u{202d}" }, "\u{202c}"),
++        Bidi::IsolateOverride => (
++            if rtl {
++                "\u{2068}\u{202e}"
++            } else {
++                "\u{2068}\u{202d}"
++            },
++            "\u{202c}\u{2069}",
++        ),
++        Bidi::Plaintext => ("\u{2068}", "\u{2069}"),
++    })
++}
++
+ pub(crate) fn build_inline_layout_into(
+     nodes: &crate::NodeTree,
+     layout_ctx: &mut LayoutContext<TextBrush>,
+@@ -261,6 +285,9 @@ pub(crate) fn build_inline_layout_into(
+                                         == style::values::computed::WrapInside::Avoid
+                                 }) && !builder.text().is_empty()
+                                     && !builder.text().ends_with('\n'));
++                            let bidi = style.and_then(|s| {
++                                bidi_controls(s.clone_unicode_bidi(), s.clone_direction())
++                            });
+                             let mut style = style
+                                 .map(|s| stylo_to_parley::style(node.id, s))
+                                 .unwrap_or_else(|| parley::TextStyle {
+@@ -271,7 +298,13 @@ pub(crate) fn build_inline_layout_into(
+                                 style.text_wrap_mode = parley::TextWrapMode::NoWrap;
+                             }
+                             builder.push_span(style, text_transform);
++                            if let Some((open, _)) = bidi {
++                                builder.push_bidi_control(open);
++                            }
+                             build_inline_children(builder, boxes, nodes, node, tables, avoid_wrap);
++                            if let Some((_, close)) = bidi {
++                                builder.push_bidi_control(close);
++                            }
+                             builder.pop_span();
+                         }
+                     }
+diff --git a/packages/parley_web/src/builder.rs b/packages/parley_web/src/builder.rs
+index a511e80..7ca3193 100644
+--- a/packages/parley_web/src/builder.rs
++++ b/packages/parley_web/src/builder.rs
+@@ -291,6 +291,14 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
+             .push_generated(&mut self.runs, style, node, text, white_space);
+     }
+ 
++    /// Insert CSS directional controls for the bidi algorithm. These have no
++    /// source node and do not end a run of collapsible white space.
++    pub fn push_bidi_control(&mut self, control: &'static str) {
++        let style = self.current_style();
++        self.collapser
++            .push_bidi_control(&mut self.runs, style, control);
++    }
++
+     /// Stop the ancestor's first-letter search at an atomic inline boundary.
+     pub fn end_first_letter(&mut self) {
+         self.first_letter = None;
+@@ -373,8 +381,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
+ 
+     /// Drops any white space at the end of the text, builds `layout`, and returns the layout
+     /// text and its offset map.
+-    pub fn build_into(self, layout: &mut Layout<B>) -> (String, TextOffsetMap) {
+-        let (text, map) = self.collapser.finish();
++    pub fn build_into(mut self, layout: &mut Layout<B>) -> (String, TextOffsetMap) {
++        let (text, map) = self.collapser.finish(&mut self.runs);
+         self.runs.build_into(layout, &text);
+         (text, map)
+     }
+diff --git a/packages/parley_web/src/collapse.rs b/packages/parley_web/src/collapse.rs
+index 360cebf..7c7574d 100644
+--- a/packages/parley_web/src/collapse.rs
++++ b/packages/parley_web/src/collapse.rs
+@@ -109,6 +109,8 @@ pub(crate) struct Collapser {
+     text: String,
+     ends_with_break: bool,
+     pending: Option<PendingWhiteSpace>,
++    /// Controls after an unresolved space must stay after it if it is kept.
++    pending_controls: Vec<(usize, u16, &'static str)>,
+     /// The first of the current text node's changes not yet committed.
+     next_change: usize,
+     /// The last style given a wrapping copy by [`Self::wrappable_style`], and that copy.
+@@ -166,6 +168,38 @@ impl Collapser {
+         self.push_text(runs, style, node, "", text, &[generated], white_space);
+     }
+ 
++    pub(crate) fn push_bidi_control(
++        &mut self,
++        runs: &mut StyleRunBuilder<'_, impl Brush>,
++        style: SpanStyle,
++        control: &'static str,
++    ) {
++        if self.pending.is_some() || self.text.is_empty() {
++            self.pending_controls
++                .push((self.map.unit_count(), style.style, control));
++        } else {
++            let start = self.text.len();
++            self.text.push_str(control);
++            runs.push_style_run(style.style, start..self.text.len());
++        }
++    }
++
++    fn flush_controls(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
++        // Shift the offsets of any intervening collapsed nodes once, even
++        // when many spans share a single unresolved space.
++        let mut controls = self.pending_controls.drain(..).peekable();
++        let base = self.text.len();
++        while let Some((first, style, control)) = controls.next() {
++            let start = self.text.len();
++            self.text.push_str(control);
++            runs.push_style_run(style, start..self.text.len());
++            let end = controls.peek().map_or(self.map.unit_count(), |next| next.0);
++            if first < end {
++                self.map.shift(first..end, self.text.len() - base);
++            }
++        }
++    }
++
+     pub(crate) fn push_line_break(
+         &mut self,
+         runs: &mut StyleRunBuilder<'_, impl Brush>,
+@@ -174,6 +208,7 @@ impl Collapser {
+     ) {
+         self.map.begin_node(node);
+         self.pending = None;
++        self.flush_controls(runs);
+         let start = self.text.len();
+         self.map.push(UnitKind::Identity, 0, start);
+         self.text.push('\n');
+@@ -212,7 +247,13 @@ impl Collapser {
+         index
+     }
+ 
+-    pub(crate) fn finish(self) -> (String, TextOffsetMap) {
++    pub(crate) fn finish(
++        mut self,
++        runs: &mut StyleRunBuilder<'_, impl Brush>,
++    ) -> (String, TextOffsetMap) {
++        if !self.text.is_empty() {
++            self.flush_controls(runs);
++        }
+         (self.text, self.map.finish())
+     }
+ 
+@@ -253,6 +294,7 @@ impl Collapser {
+                 pos += run_len;
+             } else if is_segment_break(c) {
+                 self.pending = None;
++                self.flush_controls(runs);
+                 self.commit(
+                     runs,
+                     style,
+@@ -342,23 +384,28 @@ impl Collapser {
+     /// Resolves a pending run: it collapses to one space unless it is at the start of the
+     /// formatting context or follows a preserved segment break, in which case it is removed.
+     fn flush(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
+-        let Some(pending) = self.pending.take() else {
+-            return;
+-        };
+-        if self.text.is_empty() || self.ends_with_break {
+-            return;
++        if let Some(pending) = self.pending.take()
++            && !self.text.is_empty()
++            && !self.ends_with_break
++        {
++            let start = self.text.len();
++            self.text.push_str(pending.space);
++            let range = start..self.text.len();
++            let style = if pending.wrap && !pending.start_wrap {
++                self.wrappable_style(runs, pending.style)
++            } else {
++                pending.style.style
++            };
++            runs.push_style_run(style, range);
++            self.map.shift(
++                pending.kept_unit + 1..self.map.unit_count(),
++                pending.space.len(),
++            );
++            self.ends_with_break = false;
++        }
++        if !self.pending_controls.is_empty() {
++            self.flush_controls(runs);
+         }
+-        let start = self.text.len();
+-        self.text.push_str(pending.space);
+-        let range = start..self.text.len();
+-        let style = if pending.wrap && !pending.start_wrap {
+-            self.wrappable_style(runs, pending.style)
+-        } else {
+-            pending.style.style
+-        };
+-        runs.push_style_run(style, range);
+-        self.map.shift(pending.kept_unit + 1, pending.space.len());
+-        self.ends_with_break = false;
+     }
+ 
+     /// Commits `text[range]` unchanged, mapping the parts outside `changes` as `exact`.
+diff --git a/packages/parley_web/src/offset_map.rs b/packages/parley_web/src/offset_map.rs
+index 639e8cc..70db17f 100644
+--- a/packages/parley_web/src/offset_map.rs
++++ b/packages/parley_web/src/offset_map.rs
+@@ -122,6 +122,10 @@ impl TextOffsetMap {
+     /// The source position (node and source offset) of the layout offset `layout`.
+     pub fn source_position(&self, layout: usize, affinity: Affinity) -> Option<(u64, usize)> {
+         let downstream = self.units.partition_point(|unit| unit.layout() <= layout);
++        // An opening directional control can precede the first source position.
++        if downstream == 0 {
++            return Some((self.nodes.first()?.0, 0));
++        }
+         let index = match affinity {
+             Affinity::Upstream => match self.units.partition_point(|unit| unit.layout() < layout) {
+                 0 => downstream,
+@@ -166,6 +170,22 @@ impl TextOffsetMap {
+         Some(Range::from(units.first()?.layout()..units.last()?.layout()))
+     }
+ 
++    /// Controls inserted for CSS bidi processing fall between mapped nodes.
++    /// The same code points in authored text must survive copying.
++    pub fn is_bidi_control(&self, layout: usize, c: char) -> bool {
++        if !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
++            return false;
++        }
++        let next = self.units.partition_point(|unit| unit.layout() <= layout);
++        // A gap is either outside all nodes or follows a node's end marker.
++        next == 0
++            || next == self.units.len()
++            || self
++                .nodes
++                .binary_search_by_key(&(next as u32), |&(_, first)| first)
++                .is_ok()
++    }
++
+     /// Whether the character `c` at `layout` is a space that a collapsible white space run
+     /// collapsed to, which CSS removes at a line end.
+     pub fn is_collapsible_space(&self, layout: usize, c: char) -> bool {
+@@ -264,9 +284,13 @@ impl TextOffsetMapBuilder {
+         ));
+     }
+ 
+-    /// Moves the units from `first` onwards `delta` bytes later in the layout text.
+-    pub(super) fn shift(&mut self, first: usize, delta: usize) {
+-        for unit in &mut self.map.units[first..] {
++    pub(super) fn unit_count(&self) -> usize {
++        self.map.units.len()
++    }
++
++    /// Moves the units in `range` by `delta` bytes in the layout text.
++    pub(super) fn shift(&mut self, range: std::ops::Range<usize>, delta: usize) {
++        for unit in &mut self.map.units[range] {
+             unit.layout += delta as u32;
+         }
+     }
+diff --git a/packages/parley_web/tests/builder.rs b/packages/parley_web/tests/builder.rs
+index 7df7d40..fd72516 100644
+--- a/packages/parley_web/tests/builder.rs
++++ b/packages/parley_web/tests/builder.rs
+@@ -158,3 +158,36 @@ fn capitalize_restarts_after_inline_boxes() {
+     assert_eq!(map.layout_range(2), Some(Range::from(2..5)));
+     assert_eq!(layout.inline_boxes().len(), 1);
+ }
++
++#[test]
++fn directional_controls_do_not_split_collapsible_spaces() {
++    let (text, _, map) = build(CaseTransform::NONE, |b| {
++        b.push_text(1, "a ");
++        b.push_bidi_control("\u{2067}");
++        b.push_text(2, " b\u{2069} ");
++        b.push_bidi_control("\u{2069}");
++        b.push_line_break(3);
++        b.push_bidi_control("\u{202d}");
++        b.push_text(4, " c ");
++        b.push_bidi_control("\u{202c}");
++    });
++    assert_eq!(text, "a \u{2067}b\u{2069}\u{2069}\n\u{202d}c\u{202c}");
++    assert_eq!(map.layout_offset(1, 2), Some(2));
++    assert_eq!(map.layout_offset(2, 1), Some(5));
++    assert_eq!(map.layout_offset(4, 1), Some(16));
++    let copy: String = text
++        .char_indices()
++        .filter_map(|(i, c)| (!map.is_bidi_control(i, c)).then_some(c))
++        .collect();
++    assert_eq!(copy, "a b\u{2069}\nc");
++}
++
++#[test]
++fn directional_controls_do_not_create_content() {
++    let (text, _, _) = build(CaseTransform::NONE, |b| {
++        b.push_bidi_control("\u{2067}");
++        b.push_text(1, " ");
++        b.push_bidi_control("\u{2069}");
++    });
++    assert!(text.is_empty());
++}
