@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,11 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 DONE = "FUZZ-DONE"
+DIFF = "FUZZ-DIFF"
 PAGE = """<!DOCTYPE html><meta charset=utf-8>
 <script>const $=i=>document.getElementById('e'+i),V=[];
 const T=f=>{try{let r=f();if(r&&r.catch)r.catch(()=>0)}catch(e){}};
@@ -312,7 +315,7 @@ class Gen:
                 lambda: f"{el}.value={js(self.pick(TEXT))};{el}.setSelectionRange({r.randint(0, 5)},{r.randint(0, 90)});{el}.setRangeText('\u00e9',1,3)",
             ],
             "dom": [
-                lambda: f"{el}.attachShadow({{mode:'open',{self.pick(['customElementRegistry:new CustomElementRegistry(),', 'customElementRegistry:null,', '', ''])}serializable:true}}).innerHTML='<slot name=s></slot><style>:host{{{self.css(3)}}}</style><x-a></x-a><slot>'",
+                lambda: f"{el}.attachShadow({{mode:'open',{self.pick(['customElementRegistry:new CustomElementRegistry(),', 'customElementRegistry:null,', '', ''])}serializable:true}}).innerHTML={js('<slot name=s></slot><style>:host{' + self.css(3) + '}</style><x-a></x-a><slot>')}",
                 lambda: f"V.unshift(new CustomElementRegistry());V[0].define('x-a',class extends HTMLElement{{constructor(){{super();{self.pick(['', 'this.attachInternals()', 'document.body.append(this)', 'throw 1'])}}}connectedCallback(){{{self.pick(['this.remove()', el + '.remove()', 'this.innerHTML=1', el + '.append(this)'])}}}}})",
                 lambda: f"customElements.define('x-a',class extends HTMLElement{{connectedCallback(){{{self.pick(['this.remove()', el + '.remove()'])}}}disconnectedCallback(){{{other}.append(this)}}}})",
                 lambda: f"{v}.initialize({el});{v}.upgrade({other})", lambda: f"document.importNode({el},{{customElementRegistry:{v}}})",
@@ -398,16 +401,36 @@ class Gen:
         if self.kind in ("canvas", "mixed"):
             steps += [f"{{let c=document.createElement('canvas');c.width={self.dim()};document.body.append(c);V.unshift(c.getContext('2d'))}}" for _ in range(3)]
         for _ in range(self.r.randint(10, 45)):
-            steps.append(self.step())
+            step = self.step()
+            # Servo leaves the document empty after a second open, so later steps would do nothing.
+            if "document.open()" in step and any("document.open()" in s for s in steps):
+                continue
+            steps.append(step)
             if self.r.random() < .12:
                 steps.append("@frame")
         return {"css": css, "body": body, "steps": steps}
 
 
+# After the last step, lay the page out again from nothing. A box that moves was
+# left stale by incremental layout. Scrolling and remembered sizes are excluded
+# because they legitimately survive in one case and not the other.
+RELAYOUT = """
+{
+  const all=[...document.querySelectorAll('*')].filter(e=>!e.closest('head'));
+  const snap=()=>all.map(e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height]});
+  const reset=()=>all.forEach(e=>{if(e.scrollTop)e.scrollTop=0;if(e.scrollLeft)e.scrollLeft=0});
+  scrollTo(0,0);reset();await F();reset();L();
+  const before=snap(),root=document.documentElement;
+  root.style.display='none';L();await F();root.style.display='';L();reset();scrollTo(0,0);L();
+  const after=snap(),near=(a,b)=>Math.abs(a-b)<=1||!(Math.abs(a)<1e5)||!(Math.abs(b)<1e5);
+  const i=before.findIndex((b,n)=>!b.every((v,k)=>near(v,after[n][k])));
+  if(i>=0)console.log('FUZZ-DIFF '+all[i].localName+' '+(all[i].id||'-')+' '+before[i].map(Math.round)+' -> '+after[i].map(Math.round));
+}
+"""
 KINDS = "layout svg mathml typed edit dom canvas idb mixed".split()
 
 
-def render(page):
+def render(page, relayout=False):
     setup = ""
     if any("D[" in s or "indexedDB" in s for s in page["steps"]):
         setup = ("const D=[];await new Promise(r=>{setTimeout(r,2000);T(()=>{let q=indexedDB.open('d',1);q.onerror=r;q.onupgradeneeded=()=>{let b=q.result;"
@@ -415,8 +438,10 @@ def render(page):
                  "q.onsuccess=()=>{D.push(q.result,q.result);r()}})});\n")
     steps = "\n".join("await F();" if s == "@frame" else f"T(()=>{{{s}}});" for s in page["steps"])
     steps = steps.replace("</script", "<\\/script")
-    return (PAGE + "<style>\n" + "\n".join(page["css"]) + "\n</style>\n<body>\n" + "\n".join(page["body"]) +
-            f"\n<script type=module>\nawait F();\n{setup}{steps}\nL();await F();await F();\nconsole.log('{DONE}')\n</script>\n")
+    # Modules wait for parsing. Keeping this one in the head stops unclosed
+    # elements from swallowing it when the reducer removes lines.
+    return (PAGE + f"<script type=module>\nawait F();\n{setup}{steps}\nL();await F();await F();{RELAYOUT if relayout else str()}\nconsole.log('{DONE}')\n</script>\n"
+            "<style>\n" + "\n".join(r for r in page["css"] if not relayout or "animation:" not in r) + "\n</style>\n<body>\n" + "\n".join(page["body"]) + "\n")
 
 
 def signature(text):
@@ -432,17 +457,44 @@ def signature(text):
     if "Caught signal" in text:
         frame = re.search(r"^\s*\d+:.*?((?:script|layout|style|taffy|paint|webrender|js|storage|canvas|servo)\w*::.*)$", text, re.M)
         return f"{re.search(r'Caught signal.*', text)[0]} {frame[1][:140] if frame else ''}"
+    if DIFF in text:
+        return "stale layout"
     return None
+
+
+def serve(html):
+    """Serve one page from its own origin. Storage APIs reject file URLs."""
+    body = html.encode("utf-8", "surrogatepass")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            found = self.path == "/"
+            self.send_response(200 if found else 404)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body) if found else 0))
+            self.end_headers()
+            if found:
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    server.block_on_close = False
+    threading.Thread(target=server.serve_forever, args=(.05,), daemon=True).start()
+    return server
 
 
 def run(binary, html, timeout, prefs=()):
     """Return (outcome, signature, log) for one page in a new browser process."""
     with tempfile.TemporaryDirectory() as temp:
-        page, log = Path(temp) / "page.html", Path(temp) / "log"
-        page.write_text(html, encoding="utf-8", errors="surrogatepass")
+        log = Path(temp) / "log"
+        server = serve(html)
         command = [str(binary), "--headless", "--hard-fail", "--temporary-storage",
                    "--enable-experimental-web-platform-features", "--config-dir", f"{temp}/config",
-                   "--window-size", "800x600", *(f"--pref={p}" for p in prefs), page.as_uri()]
+                   "--window-size", "800x600", "--pref=network_http_proxy_uri=",
+                   *(f"--pref={p}" for p in prefs), f"http://127.0.0.1:{server.server_port}/"]
         with log.open("wb") as out:
             process = subprocess.Popen(command, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True,
                                        env={**os.environ, "RUST_BACKTRACE": "1"})
@@ -460,20 +512,23 @@ def run(binary, html, timeout, prefs=()):
                     break
                 if DONE in text:
                     outcome = "OK"
+                    time.sleep(.2)  # Catch a panic in the last paint or a worker.
                     break
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             process.wait()
+            server.shutdown()
+            server.server_close()
         text = log.read_text(errors="replace")
     found = signature(text)
     if found:
-        return "PANIC", found, text
+        return "DIFF" if found == "stale layout" else "PANIC", found, text
     return outcome, None if outcome == "OK" else outcome, text
 
 
-def reduce(page, bad, workers=1):
+def reduce(page, relayout, bad):
     """Delete ever smaller runs of lines while the failure keeps its signature."""
     page = {k: list(v) for k, v in page.items()}
     changed = True
@@ -485,7 +540,7 @@ def reduce(page, bad, workers=1):
                 at = 0
                 while at < len(page[part]):
                     smaller = {**page, part: page[part][:at] + page[part][at + size:]}
-                    if bad(render(smaller)):
+                    if bad(render(smaller, relayout)):
                         page, changed = smaller, True
                     else:
                         at += size
@@ -496,7 +551,7 @@ def reduce(page, bad, workers=1):
             for piece in re.findall(r"[^;{}\"]+:[^;{}\"]+;?| [a-zA-Z-]+=\"[^\"]*\"", line):
                 shorter = page[part][index].replace(piece, "", 1)
                 smaller = {**page, part: page[part][:index] + [shorter] + page[part][index + 1:]}
-                if bad(render(smaller)):
+                if bad(render(smaller, relayout)):
                     page = smaller
     return page
 
@@ -511,6 +566,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=15)
     parser.add_argument("--reduce", nargs="+", metavar="KIND-SEED", help="minimize these saved failures")
+    parser.add_argument("--relayout", action="store_true", help="also compare with a layout from scratch")
     parser.add_argument("--replay", nargs="+", type=Path, help="run saved pages instead of generating")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -523,11 +579,11 @@ def main():
         def shrink(name):
             kind, seed = name.split("-")
             page = Gen(int(seed), kind).lines()
-            wanted = run(args.binary, render(page), args.timeout)[1]
+            wanted = run(args.binary, render(page, args.relayout), args.timeout)[1]
             if not wanted:
                 return f"{name}\tdid not reproduce"
-            page = reduce(page, lambda html: run(args.binary, html, args.timeout)[1] == wanted)
-            (args.out / f"{name}.min.html").write_text(render(page), errors="surrogatepass")
+            page = reduce(page, args.relayout, lambda html: run(args.binary, html, args.timeout)[1] == wanted)
+            (args.out / f"{name}.min.html").write_text(render(page, args.relayout), errors="surrogatepass")
             return f"{name}\t{wanted}"
         with ThreadPoolExecutor(args.jobs) as pool:
             for line in pool.map(shrink, args.reduce):
@@ -536,7 +592,7 @@ def main():
 
     def one(job):
         seed, kind = job
-        html = render(Gen(seed, kind).lines())
+        html = render(Gen(seed, kind).lines(), args.relayout)
         outcome, found, log = run(args.binary, html, args.timeout)
         if found:
             (args.out / f"{kind}-{seed}.html").write_text(html, errors="surrogatepass")
