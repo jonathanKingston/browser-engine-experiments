@@ -160,6 +160,15 @@ The saved runs used macOS on Apple silicon, Rust 1.99.1 and Vello CPU. Exact mod
 
 ## Keep the patches useful
 
+Before recording a Servo or Stylo patch, format the changed Rust files in the source checkout. Use Servo's arguments from `python/servo/testing_commands.py` for Servo and the pinned Stylo `rustfmt.toml` for Stylo. Regenerate the diff from the formatted source so the hunk lengths, blob IDs and tree pins agree.
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt
+RUSTUP_TOOLCHAIN=1.99.1 python3 scripts/check_patch_format.py
+```
+
+The check fetches pinned sources into `.cache` and applies each patch to a private Git index. It runs rustfmt on Rust files after each step, including both Blitz Stylo sequences. Existing formatting differences are allowed only on the original unchanged lines. The check leaves the working files and normal index alone and needs no build or WPT run. For an offline Servo check use `--project servo --sources .runs/servo-pair` with the two local source clones. For Blitz use `--project blitz` and a `blitz-stylo` clone at the revision published in Stylo 0.26.0.
+
 Check current Blitz after upstream table changes and before rebasing. Add `--fixed-wpt` to a tracking run to isolate engine changes from WPT changes. Review gains that now pass upstream, new failures and missing tests. Shrink or retire a patch when upstream covers its behavior. A conflict alone tells you little about whether the fix still matters.
 
 Use `--apply-only` to keep the staged checkout. The runner prints the Git tree after each patch and checks it against the pins. When intentionally refreshing a patch, review the new tree, update its pin and rerun both suites before replacing the evidence.
