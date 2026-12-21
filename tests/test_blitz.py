@@ -68,8 +68,12 @@ class BlitzTests(unittest.TestCase):
         changed = set()
         upstream = {}
         for suite, total, expected, passed_checks in [
-            ("tables", 732, [347, 367, 439, 465, 610], [883, 1024, 1097, 1205, 1371]),
-            ("related", 1768, [954, 983, 1094, 1110, 1202], [1577, 1605, 1718, 1738, 1868]),
+            ("tables", 732,
+             [347, 367, 439, 465, 610, 618, 622, 630, 636, 639, 641],
+             [883, 1024, 1097, 1205, 1371, 1417, 1421, 1429, 1435, 1438, 1440]),
+            ("related", 1768,
+             [954, 983, 1094, 1110, 1202, 1203, 1203, 1232, 1232, 1232, 1232],
+             [1577, 1605, 1718, 1738, 1868, 1869, 1869, 1898, 1898, 1898, 1898]),
         ]:
             runs = load_suite(SAVED, suite, PINS)
             upstream.update(runs[0])
@@ -93,7 +97,7 @@ class BlitzTests(unittest.TestCase):
             self.assertTrue(all(run[p][0] == "PASS" for p in extra))
         self.assertEqual(sum(upstream[p][0] == "PASS" for p in controls if p in upstream), 67)
         self.assertEqual(set(affected()), changed.union(controls))
-        self.assertEqual(len(affected()), 617)
+        self.assertEqual(len(affected()), 678)
 
     def test_table_regressions_stay_fixed(self):
         paths = {
@@ -121,7 +125,8 @@ class BlitzTests(unittest.TestCase):
                     self.assertEqual(item["test_png_sha256"], item["reference_png_sha256"])
 
     def test_anonymous_table_controls(self):
-        before, after = load_suite(SAVED, "tables", PINS)[-2:]
+        runs = load_suite(SAVED, "tables", PINS)
+        before, after = runs[STAGES.index("rows")], runs[STAGES.index("anonymous")]
         cases = [p for p in before if p.startswith("css/CSS2/tables/table-anonymous-objects-")]
         self.assertEqual(len(cases), 162)
         self.assertEqual(sum(before[p][0] == "PASS" for p in cases), 43)
@@ -138,6 +143,25 @@ class BlitzTests(unittest.TestCase):
         self.assertTrue(all(r["Bit-identical after"] == "True" for r in wins))
         self.assertEqual(sum(r["Without width fix"] == "PASS" for r in wins), 53)
         self.assertEqual(sum(r["Reference PNG changed"] == "True" for r in wins), 90)
+
+    def test_track_and_cell_changes(self):
+        with (SAVED / "track-images.csv").open() as stream:
+            images = list(csv.DictReader(stream))
+        self.assertEqual(len(images), 57)
+        for suite, count in [("tables", 27), ("related", 30)]:
+            runs = load_suite(SAVED, suite, PINS)
+            before, after = runs[STAGES.index("anonymous")], runs[STAGES.index("rowspan")]
+            wins = set()
+            for path, row in before.items():
+                self.assertEqual(list(losses("rowspan", path, row, after[path])), [])
+                if row == ("FAIL", []) and after[path] == ("PASS", []):
+                    wins.add(path)
+            self.assertEqual(len(wins), count)
+            self.assertEqual({r["Path"] for r in images if r["Suite"] == suite}, wins)
+        for r in images:
+            self.assertNotEqual(r["Test before"], r["Test after"])
+            self.assertEqual(r["Test after"], r["Reference after"])
+            self.assertEqual(r["Reference before"], r["Reference after"])
 
     def test_subtest_loss_in_failing_file_with_duplicate_names(self):
         before = ("FAIL", [("a", "FAIL"), ("a", "PASS")])

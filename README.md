@@ -25,18 +25,39 @@ The patches gained 234 passing URLs. Two border gains fell outside the table sam
 
 ## Blitz tables
 
-| Passing | Upstream | + [Column sizing](blitz/patches/0001-servo-columns.patch) | + [Collapsed borders](blitz/patches/0002-collapsed-borders.patch) | + [Row sizing](blitz/patches/0003-servo-rows.patch) | + [Anonymous tables](blitz/patches/0004-anonymous-tables.patch) |
-|---|---:|---:|---:|---:|---:|
-| Table files | 347 / 732 | 367 | 439 | 465 | 610 |
-| Visual comparisons | 248 / 545 | 252 | 322 | 327 | 470 |
-| Table checks | 883 / 1,640 | 1,024 | 1,097 | 1,205 | 1,371 |
-| Related CSS files | 954 / 1,768 | 983 | 1,094 | 1,110 | 1,202 |
+| Passing | Upstream | + [Column sizing](blitz/patches/0001-servo-columns.patch) | + [Collapsed borders](blitz/patches/0002-collapsed-borders.patch) | + [Row sizing](blitz/patches/0003-servo-rows.patch) | + [Anonymous tables](blitz/patches/0004-anonymous-tables.patch) | + [Track and cell fixes](#track-and-cell-fixes) |
+|---|---:|---:|---:|---:|---:|---:|
+| Table files | 347 / 732 | 367 | 439 | 465 | 610 | 641 |
+| Visual comparisons | 248 / 545 | 252 | 322 | 327 | 470 | 497 |
+| Table checks | 883 / 1,640 | 1,024 | 1,097 | 1,205 | 1,371 | 1,440 |
+| Related CSS files | 954 / 1,768 | 983 | 1,094 | 1,110 | 1,202 | 1,232 |
 
-The four stages adapt [Servo’s table algorithms](https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs) to [Blitz](https://github.com/DioxusLabs/blitz/tree/f2062883f201ee434245fd75564cfbe7f25a4a79). Taffy Grid still places the cells. Apply the patches in [this order](blitz/pins.json).
+This series adapts [Servo’s table algorithms](https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs) to [Blitz](https://github.com/DioxusLabs/blitz/tree/f2062883f201ee434245fd75564cfbe7f25a4a79). Taffy Grid still places the cells. Apply the patches in [this order](blitz/pins.json).
 
 The table and related samples retain every previously passing file. Column sizing lost one assertion in [calc-size-table.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-values/calc-size/calc-size-table.html), which already failed other checks. The comparison prints that known loss. Seven skips and one timeout in the related sample stayed unchanged.
 
 [Changed files](blitz/results/changes.csv) · [Table reports](blitz/results/tables) · [Related reports](blitz/results/related) · [Screenshots](blitz/results/screenshots)
+
+### Track and cell fixes
+
+Patches 5–10 add **31 passing table files** (83.3% to 87.6%), **69 passing table checks** and **30 passing related CSS files**. Every file and named subtest that passed after anonymous table construction kept passing at each step. The related sample reached 1,898 of 2,832 checks. The comparison still reports the earlier column-sizing assertion loss.
+
+| Patch, in application order | Table files passing | New table checks | New related files |
+|---|---:|---:|---:|
+| [5. Expose column and group bounds, size empty rows and count outer spacing once](blitz/patches/0005-table-geometry.patch) | 618 (+8) | +46 | +1 |
+| [6. Extend repeated and spaced images to the clip edge](blitz/patches/0006-raster-repeat.patch) | 622 (+4) | +4 | 0 |
+| [7. Position images on table tracks and clip them to each cell](blitz/patches/0007-track-backgrounds.patch) | 630 (+8) | +8 | +29 |
+| [8. Align in-flow block children to the row baseline](blitz/patches/0008-cell-baselines.patch) | 636 (+6) | +6 | 0 |
+| [9. Inherit text styles through `display: contents`](blitz/patches/0009-contents-inheritance.patch) | 639 (+3) | +3 | 0 |
+| [10. Extend `rowspan="0"` to the end of the row group](blitz/patches/0010-zero-rowspan.patch) | 641 (+2) | +2 | 0 |
+
+The [PNG hashes](blitz/results/track-images.csv) cover all 27 new table visual passes and 30 related visual passes. Every new test rendering matched its reference byte for byte. All 57 reference images stayed unchanged. The other four table wins come from geometry assertions. The [empty-row test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-tables/tentative/table-rows-with-zero-columns.html) also gained six checks but still fails six.
+
+Blitz uses [Servo’s column geometry](https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs#L2121) to position backgrounds across cells. Baseline offsets are applied during final placement to avoid accumulating shifts on cached layouts. Inline baseline alignment and runs of text from multiple style parents still need work. The series leaves caption layout and column collapse for separate experiments.
+
+Patch 6 applies outside tables too. A separate run of `css/CSS2/backgrounds` and `css/css-backgrounds` went from 774 to 806 of 1,010 files with no losses. The two directories share 102 files with the related sample. Check [spacing under a translucent border](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-backgrounds/background-repeat-space-8.html) when changing this code. Both `repeat` and `space` must cover the clip box while keeping their positions relative to the origin box.
+
+Run `python3 -m unittest discover -s tests` to verify the saved gains and check every step for new regressions. The table regression controls remain green through all six additional stages.
 
 ### What changed with anonymous tables
 
@@ -59,7 +80,7 @@ To reproduce the controls, start at the rows tree and apply patch four with `git
 
 #### Table regression controls
 
-The initial fourth patch exposed three failures in the related CSS sample. They all pass after two follow-ups at the anonymous stage. The [recheck](blitz/results/table-fixes.csv) records each outcome and both PNG hashes for visual tests. The saved related reports refresh only these three rows from the targeted run and identify them in `targeted_refresh`. The remaining rows are the original measurements. The related sample now shows 92 additional passing files and 130 more passing checks over row sizing.
+The initial fourth patch exposed three failures in the related CSS sample. They all pass after two follow-ups at the anonymous stage. The [recheck](blitz/results/table-fixes.csv) records each outcome and both PNG hashes for visual tests. The saved related reports from the anonymous stage onward refresh only these three rows from the targeted run and identify them in `targeted_refresh`. The remaining rows are the original measurements. The related sample now shows 92 additional passing files and 130 more passing checks over row sizing.
 
 * [Inline wrapping](blitz/patches/tables/0004a-avoid-inline-breaks.patch) uses a [non-inherited Stylo property](stylo/patches/0002-wrap-inside.patch). An inline table starts a new formatting context, so the outer avoidance ends there. The inner span keeps XX and YY together. The test and reference now show two lines and match byte for byte. A span at the start of the formatting context keeps normal breaks as a last resort. A change to the property rebuilds the inline runs. Parley’s no-wrap mode still limits emergency wrapping of oversized spans following other text and priorities between nested spans.
 * [Column breaks](blitz/patches/tables/0004b-fragment-table-rows.patch) use whole row boundaries when balancing columns and painting table fragments. The fractional row case now measures 100px instead of 105px, and the second row in the visual test moves to the next column. Its green square matches the reference pixel for pixel. This covers horizontal tables with independent rows. Splitting spanning cells, repeated headers and fragment-specific hit testing remain open.
@@ -95,7 +116,7 @@ Setup caches a shallow Blitz checkout and a sparse WPT checkout for the table sa
 
 `--suite wpt` uses a separate, complete shallow WPT checkout so CSS and SVG tests can load resources from other directories. The first run downloads it automatically. A checkout supplied with `--wpt-dir` must also be complete for this suite. Each run writes `areas.csv` and `changes.csv` alongside the three raw reports in `reports/wpt/`. This suite replays the recorded CSS and SVG baseline through collapsed borders. Table runs continue through the remaining stages in `blitz/pins.json`.
 
-The default and pull request runs cover 617 files. They include the 532 files whose results changed in the table samples and [85 controls](blitz/controls.txt). The controls include 61 files that passed at every saved stage but regressed in the WPT results for Blitz PRs [#783](https://github.com/DioxusLabs/blitz/pull/783), [#1370](https://github.com/DioxusLabs/blitz/actions/runs/49779344972/job/153358201905) or [#1700](https://github.com/DioxusLabs/blitz/pull/1700). Ten passing controls come from first-letter and generated counter proposals [#1740](https://github.com/DioxusLabs/blitz/pull/1740) and [#1949](https://github.com/DioxusLabs/blitz/pull/1949). Five more guard [regressions from the combined run](blitz/results/coverage/README.md#five-regression-controls). Three controls exercise last-resort wrapping and dynamic style changes. The sparse checkout includes the forced-colors directory for the control outside CSS and SVG.
+The default and pull request runs cover 678 files. They include the 593 files whose results changed in the table samples and [85 controls](blitz/controls.txt). The controls include 61 files that passed at every saved stage but regressed in the WPT results for Blitz PRs [#783](https://github.com/DioxusLabs/blitz/pull/783), [#1370](https://github.com/DioxusLabs/blitz/actions/runs/49779344972/job/153358201905) or [#1700](https://github.com/DioxusLabs/blitz/pull/1700). Ten passing controls come from first-letter and generated counter proposals [#1740](https://github.com/DioxusLabs/blitz/pull/1740) and [#1949](https://github.com/DioxusLabs/blitz/pull/1949). Five more guard [regressions from the combined run](blitz/results/coverage/README.md#five-regression-controls). Three controls exercise last-resort wrapping and dynamic style changes. The sparse checkout includes the forced-colors directory for the control outside CSS and SVG.
 
 Every Monday [CI](.github/workflows/blitz.yml) tracks Blitz main and runs both full table samples. At the pinned WPT revision these cover 732 table files and 1,768 related CSS files. The focused selection is deliberately biased. Use a manual workflow run with `wpt` selected to run CSS and SVG. Clear `track` to use the pinned Blitz revision.
 
@@ -105,11 +126,11 @@ Every Monday [CI](.github/workflows/blitz.yml) tracks Blitz main and runs both f
 | Replay the four crash fixes | `python3 scripts/replay_crashes.py --out .runs/crashes` |
 | Edit a patch | `python3 scripts/run.py --lint` |
 | Change layout or painting | `python3 scripts/run.py --suite tables --images` |
-| Reproduce the ten table sample reports | `python3 scripts/run.py --suite all --exact` |
+| Reproduce the 22 table sample reports | `python3 scripts/run.py --suite all --exact` |
 | Reproduce the CSS and SVG baseline | `python3 scripts/run.py --suite wpt --exact` |
 | Run CSS and SVG on current Blitz | `python3 scripts/run.py --track --suite wpt --lint` |
 | Check for patch conflicts on current Blitz | `python3 scripts/run.py --track --apply-only` |
-| Reassess all four stages on current Blitz | `python3 scripts/run.py --track --suite all --lint` |
+| Reassess all ten stages on current Blitz | `python3 scripts/run.py --track --suite all --lint` |
 
 Each patch must preserve earlier passes and reproduce its saved file and subtest gains, including assertions in files that still fail. A missing gain fails the run even if another test starts passing or a later patch recovers it. The comparison and CI summary list gains that already pass upstream. A patch that adds no passing files in the table, focused or WPT suite still needs review.
 
