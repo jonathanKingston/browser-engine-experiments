@@ -1,0 +1,219 @@
+Subject: [PATCH] servo: Preserve the current animation sample across rate changes
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index e2d58b51566979993e260674cbda89b3335b332b..94b2d7ccb26ebc21f65f64c17024679ee62c22ea 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -57,6 +57,7 @@ pub(crate) struct Animation {
+     hold_time: Cell<Option<f64>>,
+     previous_current_time: Cell<Option<f64>>,
+     playback_rate: Cell<Finite<f64>>,
++    pending_playback_rate: Cell<Option<Finite<f64>>>,
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#current-ready-promise>
+     pending_task: Cell<Option<PendingTask>>,
+@@ -74,6 +75,7 @@ impl Animation {
+             hold_time: Cell::new(None),
+             previous_current_time: Cell::new(None),
+             playback_rate: Cell::new(Finite::wrap(1.0)),
++            pending_playback_rate: Cell::new(None),
+             pending_task: Cell::new(None),
+             ready_promise: Default::default(),
+         }
+@@ -240,6 +242,20 @@ impl Animation {
+                 Some(document)
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#effective-playback-rate>
++    fn effective_playback_rate(&self) -> f64 {
++        *self
++            .pending_playback_rate
++            .get()
++            .unwrap_or_else(|| self.playback_rate.get())
++    }
++
++    fn apply_pending_playback_rate(&self) {
++        if let Some(rate) = self.pending_playback_rate.take() {
++            self.playback_rate.set(rate);
++        }
++    }
++
+     fn schedule_task(&self, task: PendingTask) {
+         if self.pending_task.replace(Some(task)).is_none() {
+             // Allocate the new promise lazily. Replacing a pending task must
+@@ -263,6 +279,7 @@ impl Animation {
+     fn complete_seek(&self, cx: &mut JSContext, time: Option<f64>) {
+         if self.pending_task.get() == Some(PendingTask::Pause) {
+             self.hold_time.set(time);
++            self.apply_pending_playback_rate();
+             self.start_time.set(None);
+             self.complete_pending_task(cx);
+         }
+@@ -284,11 +301,19 @@ impl Animation {
+             self.pending_task.set(None);
+             match task {
+                 PendingTask::Play => {
+-                    if let Some(hold) = self.hold_time.get() {
++                    // Preserve the sample at the ready time across a rate change.
++                    let time = self.hold_time.get().or_else(|| {
++                        self.pending_playback_rate.get()?;
++                        Some((now - self.start_time.get()?) * rate)
++                    });
++                    self.apply_pending_playback_rate();
++                    if let Some(time) = time {
++                        let rate = *self.playback_rate.get();
+                         if rate == 0.0 {
+                             self.start_time.set(Some(now));
++                            self.hold_time.set(Some(time));
+                         } else {
+-                            self.start_time.set(Some(now - hold / rate));
++                            self.start_time.set(Some(now - time / rate));
+                             self.hold_time.set(None);
+                         }
+                     }
+@@ -299,6 +324,7 @@ impl Animation {
+                     {
+                         self.hold_time.set(Some((now - start) * rate));
+                     }
++                    self.apply_pending_playback_rate();
+                 },
+             }
+             self.resolve_ready(cx);
+@@ -382,6 +408,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             self.hold_time.set(None);
+         }
+         let previous = self.current_time();
++        self.apply_pending_playback_rate();
+         self.start_time.set(start.map(|time| *time));
+         if start.is_none() {
+             self.hold_time.set(previous);
+@@ -417,6 +444,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-playback-rate-of-an-animation>
+     fn SetPlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
++        self.pending_playback_rate.set(None);
+         let previous = self.current_time();
+         self.playback_rate.set(rate);
+         if let Some(previous) = previous &&
+@@ -429,6 +457,55 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         }
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#seamlessly-update-the-playback-rate-of-an-animation>
++    fn UpdatePlaybackRate(&self, rate: Finite<f64>) {
++        let previous = self.PlayState();
++        self.pending_playback_rate.set(Some(rate));
++        if self.Pending() {
++            return;
++        }
++        if matches!(
++            previous,
++            AnimationPlayState::Idle | AnimationPlayState::Paused
++        ) || self.current_time().is_none()
++        {
++            self.apply_pending_playback_rate();
++        } else if previous == AnimationPlayState::Finished {
++            if let (Some(now), Some(unconstrained)) =
++                (self.timeline_time(), self.unconstrained_current_time())
++            {
++                self.start_time.set(Some(if *rate == 0.0 {
++                    now
++                } else {
++                    now - unconstrained / *rate
++                }));
++            }
++            self.apply_pending_playback_rate();
++            self.update_finished_state(false);
++        } else {
++            // Play without auto-rewind. A running animation keeps its current
++            // position when the new rate takes effect at the next sample.
++            if self.hold_time.get().is_some() {
++                self.start_time.set(None);
++            }
++            self.schedule_task(PendingTask::Play);
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#reverse-an-animation>
++    fn Reverse(&self) -> Fallible<()> {
++        if self.timeline_time().is_none() {
++            return Err(Error::InvalidState(None));
++        }
++        let rate = Finite::wrap(-self.effective_playback_rate());
++        let previous = self.pending_playback_rate.replace(Some(rate));
++        if let Err(error) = self.Play() {
++            self.pending_playback_rate.set(previous);
++            return Err(error);
++        }
++        Ok(())
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#play-states>
+     fn PlayState(&self) -> AnimationPlayState {
+         let current = self.current_time();
+@@ -440,7 +517,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         {
+             return AnimationPlayState::Paused;
+         }
+-        let rate = *self.playback_rate.get();
++        let rate = self.effective_playback_rate();
+         if let Some(time) = current &&
+             ((rate > 0.0 && time >= self.effect_end()) || (rate < 0.0 && time <= 0.0))
+         {
+@@ -479,7 +556,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#play-an-animation>
+     fn Play(&self) -> Fallible<()> {
+-        let rate = *self.playback_rate.get();
++        let rate = self.effective_playback_rate();
+         let current = self.current_time();
+         let end = self.effect_end();
+         let seek = if rate >= 0.0 && current.is_none_or(|time| time < 0.0 || time >= end) {
+@@ -497,7 +574,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         }
+         if self.hold_time.get().is_some() {
+             self.start_time.set(None);
+-        } else if self.pending_task.get() != Some(PendingTask::Pause) {
++        } else if self.pending_task.get() != Some(PendingTask::Pause) &&
++            self.pending_playback_rate.get().is_none()
++        {
+             return Ok(());
+         }
+         self.schedule_task(PendingTask::Play);
+@@ -526,11 +605,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#finish-an-animation>
+     fn Finish(&self, cx: &mut JSContext) -> Fallible<()> {
+-        let rate = *self.playback_rate.get();
++        let rate = self.effective_playback_rate();
+         let limit = if rate > 0.0 { self.effect_end() } else { 0.0 };
+         if rate == 0.0 || limit.is_infinite() {
+             return Err(Error::InvalidState(None));
+         }
++        self.apply_pending_playback_rate();
+         self.silently_set_current_time(limit);
+         if self.start_time.get().is_none() &&
+             let Some(now) = self.timeline_time()
+@@ -550,6 +630,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
+     fn Cancel(&self, cx: &mut JSContext) {
+         if self.pending_task.take().is_some() {
++            self.apply_pending_playback_rate();
+             let ready = self
+                 .ready_promise
+                 .borrow_mut()
+diff --git a/components/script_bindings/webidls/Animation.webidl b/components/script_bindings/webidls/Animation.webidl
+index 3696205e23563c43f8f15eff0099595bb1494784..ae648eb5849fa9ffa7f1ebc662819b9d0b94dc08 100644
+--- a/components/script_bindings/webidls/Animation.webidl
++++ b/components/script_bindings/webidls/Animation.webidl
+@@ -27,8 +27,8 @@ interface Animation : EventTarget {
+   [Throws] undefined finish();
+   [Throws] undefined play();
+   [Throws] undefined pause();
+-  // undefined updatePlaybackRate(double playbackRate);
+-  // undefined reverse();
++  undefined updatePlaybackRate(double playbackRate);
++  [Throws] undefined reverse();
+   // undefined persist();
+   // [CEReactions]
+   // undefined commitStyles();
