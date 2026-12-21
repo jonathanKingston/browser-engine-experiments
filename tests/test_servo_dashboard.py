@@ -13,11 +13,23 @@ class DashboardTests(unittest.TestCase):
     def test_saved_results_add_up(self):
         data = build()
         latest = data["runs"][-1]
+        totals = data["totals"]
         for rows in (data["areas"], data["tops"], data["modules"]):
-            self.assertEqual(sum(row["urls"] for row in rows), data["totals"]["urls"])
+            self.assertEqual(sum(row["urls"] for row in rows), totals["urls"])
             self.assertEqual(sum(row["latest"] for row in rows), latest["passed"])
-            self.assertEqual(sum(row["ladybird"] for row in rows), data["totals"]["ladybird"])
+            for product, counts in totals["browsers"].items():
+                self.assertEqual(sum(row[product] for row in rows), counts["passed"])
+            for key in ("two", "three"):
+                self.assertEqual(sum(row[key] for row in rows), totals[key])
+                self.assertEqual(sum(row[key + "_misses"] for row in rows), latest[key + "_misses"])
+            self.assertEqual(sum(row["alone_pass"] for row in rows), len(data["alone"]))
+            self.assertEqual(sum(row["alone_fail"] for row in rows), latest["alone_fail"])
         self.assertEqual(sum(row["nightly"] for row in data["tops"]), data["nightly"]["passed"])
+        # Each browser's passes that Servo misses, less Servo's own extras, close the gap.
+        for product, (misses, extra) in latest["against"].items():
+            self.assertEqual(latest["passed"] + misses - extra, totals["browsers"][product]["passed"])
+        self.assertEqual(sum(row["urls"] for row in data["combinations"]), totals["two"])
+        self.assertEqual(sum(row["misses"] for row in data["combinations"]), latest["two_misses"])
         # Every pinned patch has its note and a focused pair, in order.
         self.assertEqual([p["name"] for p in data["patch_list"]], [p["name"] for p in PINS["patches"]])
         self.assertNotIn(None, [p["pair"] for p in data["patch_list"]])

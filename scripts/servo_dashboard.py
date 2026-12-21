@@ -14,12 +14,14 @@ import subprocess
 
 from parity import area, changes
 from servo_results import comparisons, load_pair
-from servo_score import BROWSERS, DATA, PINS, PREVIOUS, RESULTS, local_runs, reference, targets
+from servo_score import BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, local_runs, reference, targets
 from setup import ROOT
 
 TEMPLATE = Path(__file__).with_name("servo_dashboard.html")
-COUNTS = ("urls", "nightly", "base", "latest", "ladybird", "servo_only", "ladybird_only", "both",
-          "priority", "priority_pass", "priority_ladybird_gaps")
+COUNTS = ("urls", "nightly", "base", "latest", *PRODUCTS, "servo_only", "ladybird_only", "both",
+          "priority", "priority_pass", "priority_ladybird_gaps",
+          "two", "two_misses", "three", "three_misses", "alone_pass", "alone_fail")
+MAJOR = ("chrome", "firefox", "safari")
 REPOSITORY = "https://github.com/jonathanKingston/browser-engine-experiments/blob/main/"
 MODULES = 10
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
@@ -62,19 +64,30 @@ def updated():
     return datetime.fromisoformat(stamp).astimezone(timezone.utc).strftime("%-d %b %Y, %H:%M UTC")
 
 
+def agreement(browsers):
+    """URLs that at least two, and all three, of Chrome, Firefox and Safari pass."""
+    chrome, firefox, safari = (browsers[product] for product in MAJOR)
+    return (chrome & firefox) | (chrome & safari) | (firefox & safari), chrome & firefox & safari
+
+
 def counted(name, counts):
     return {"name": name, **{key: counts[key] for key in COUNTS}}
 
 
-def run_summary(name, results, groups, ladybird, previous=None):
+def run_summary(name, results, browsers, groups, previous=None):
     passed = {test for test, status in results.items() if status == "PASS"}
     status = Counter(results.values())
-    priority, broader = groups
+    priority = groups["priority"]
     summary = {
         "name": name, "passed": len(passed), "priority": len(passed & priority),
-        "broader": len(passed & broader), "timeouts": status["TIMEOUT"],
+        "broader": len(passed & groups["broader"]), "timeouts": status["TIMEOUT"],
         "crashes": status["CRASH"], "skips": status["SKIP"],
-        "gap": len(passed) - len(ladybird),
+        "gap": len(passed) - len(browsers["ladybird"]),
+        # What each browser passes that Servo fails, then the reverse.
+        "against": {product: [len(browsers[product] - passed), len(passed - browsers[product])]
+                    for product in PRODUCTS},
+        "two_misses": len(groups["two"] - passed), "three_misses": len(groups["three"] - passed),
+        "alone_pass": len(passed - groups["any"]), "alone_fail": len(groups["every"] - passed),
     }
     if previous is not None:
         gained, lost = passed - previous, previous - passed
@@ -117,20 +130,22 @@ def focused(index, priority, inventory):
 def build():
     servo, browsers = reference()
     index = stages()
-    groups = targets(browsers)
-    priority = groups[0]
+    priority, broader = targets(browsers)
+    two, three = agreement(browsers)
+    groups = {"priority": priority, "broader": broader, "two": two, "three": three,
+              "any": set().union(*browsers.values()), "every": set.intersection(*browsers.values())}
     ladybird = browsers["ladybird"]
     tests = set(servo)
 
-    nightly, nightly_passed = run_summary("nightly", servo, groups, ladybird)
+    nightly, nightly_passed = run_summary("nightly", servo, browsers, groups)
     runs = []
     passes = {}
     previous = None
     latest_rows = None
-    for entry, _, rows in local_runs():
+    for entry, platform, rows in local_runs():
         name = entry["stage"]
         statuses = {test: row[0] for test, row in rows.items()}
-        summary, passed = run_summary(name, statuses, groups, ladybird, previous)
+        summary, passed = run_summary(name, statuses, browsers, groups, previous)
         summary["stage"] = index[name]
         summary["file"] = f"{REPOSITORY}servo/results/full/{name}.json.xz"
         runs.append(summary)
@@ -149,7 +164,8 @@ def build():
             counts["nightly"] += test in nightly_passed
             counts["base"] += test in base
             counts["latest"] += test in latest
-            counts["ladybird"] += test in ladybird
+            for product in PRODUCTS:
+                counts[product] += test in browsers[product]
             counts["servo_only"] += test in latest and test not in ladybird
             counts["ladybird_only"] += test in ladybird and test not in latest
             counts["both"] += test in latest and test in ladybird
@@ -157,6 +173,12 @@ def build():
                 counts["priority"] += 1
                 counts["priority_pass"] += test in latest
                 counts["priority_ladybird_gaps"] += test in ladybird and test not in latest
+            for key, agreed in (("two", two), ("three", three)):
+                if test in agreed:
+                    counts[key] += 1
+                    counts[key + "_misses"] += test not in latest
+            counts["alone_pass"] += test in latest and test not in groups["any"]
+            counts["alone_fail"] += test in groups["every"] and test not in latest
 
     by_size = sorted(modules.items(), key=lambda item: (-item[1]["urls"], item[0]))
     folded = Counter()
@@ -198,6 +220,15 @@ def build():
              "focused": ["sanitizerdeclarative", index["sanitizerdeclarative"],
                          sum(row["sanitizerdeclarative"] == "PASS" for row in overlap.values())]}
 
+    # Split the URLs at least two browsers pass by exactly which ones pass.
+    combinations = defaultdict(Counter)
+    for test in two:
+        counts = combinations[tuple(product for product in MAJOR if test in browsers[product])]
+        counts["urls"] += 1
+        counts["misses"] += test not in latest
+    combinations = [{"browsers": list(key), **counts}
+                    for key, counts in sorted(combinations.items(), key=lambda item: (-len(item[0]), item[0]))]
+
     public = [{"product": product, "version": run["browser_version"],
                "os": f"{run['os_name']} {run['os_version']}",
                "url": f"https://wpt.fyi/results/?run_id={run['id']}",
@@ -209,10 +240,14 @@ def build():
         "pins": {key: PINS[key] for key in ("servo", "stylo", "taffy", "wpt")},
         "previous_servo": PREVIOUS["servo"],
         "patches": len(PINS["patches"]),
-        "totals": {"urls": len(tests), "priority": len(priority), "broader": len(groups[1]),
-                   "ladybird": len(ladybird), "ladybird_priority": len(ladybird & priority),
-                   "ladybird_broader": len(ladybird & groups[1])},
+        "platform": platform,
+        "totals": {"urls": len(tests), "priority": len(priority), "broader": len(broader),
+                   "two": len(two), "three": len(three), "every": len(groups["every"]),
+                   "browsers": {product: {"passed": len(urls), "priority": len(urls & priority),
+                                          "broader": len(urls & broader)}
+                                for product, urls in browsers.items()}},
         "nightly": nightly, "runs": runs, "public": public,
+        "combinations": combinations, "alone": sorted(latest - groups["any"]),
         "pending": {"pairs": len(pending), "first": last_full["stage"] + 1,
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
                     **{key: sum(row[key] for row in pending)
