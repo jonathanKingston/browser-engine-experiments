@@ -1,0 +1,490 @@
+Subject: [PATCH] servo: Join the first editing line and preserve authored white space
+
+diff --git a/components/script/dom/execcommand/basecommand.rs b/components/script/dom/execcommand/basecommand.rs
+index 740afba3f20ea24d083e6fd6778e27c74cfd7429..0166463abe7505b767abf4e81ec016c3bc283fe5 100644
+--- a/components/script/dom/execcommand/basecommand.rs
++++ b/components/script/dom/execcommand/basecommand.rs
+@@ -8,6 +8,7 @@ use style::attr::parse_legacy_color;
+ use style::color::ColorFlags;
+ use style::properties::PropertyDeclarationId;
+ use style::properties::generated::{LonghandId, ShorthandId};
++use style::properties::shorthands::white_space;
+ use style::values::specified::text::TextDecorationLine;
+ use style_traits::ToCss;
+ 
+@@ -154,6 +155,7 @@ pub(crate) enum CssPropertyName {
+     FontStyle,
+     TextDecoration,
+     TextDecorationLine,
++    WhiteSpace,
+ }
+ 
+ impl CssPropertyName {
+@@ -252,6 +254,11 @@ impl CssPropertyName {
+                     }
+                     text_decoration_line.to_css_string()
+                 },
++                CssPropertyName::WhiteSpace => white_space::LonghandsToSerialize {
++                    white_space_collapse: style.get_white_space_collapse(),
++                    text_wrap_mode: style.get_text_wrap_mode(),
++                }
++                .to_css_string(),
+             }
+             .into(),
+         )
+@@ -275,11 +282,14 @@ impl CssPropertyName {
+             CssPropertyName::FontSize => LonghandId::FontSize,
+             CssPropertyName::FontWeight => LonghandId::FontWeight,
+             CssPropertyName::FontStyle => LonghandId::FontStyle,
+-            CssPropertyName::TextDecoration => {
++            CssPropertyName::TextDecoration | CssPropertyName::WhiteSpace => {
++                let shorthand = if *self == CssPropertyName::WhiteSpace {
++                    ShorthandId::WhiteSpace
++                } else {
++                    ShorthandId::TextDecoration
++                };
+                 let mut dest = String::new();
+-                style
+-                    .shorthand_to_css(ShorthandId::TextDecoration, &mut dest)
+-                    .ok()?;
++                style.shorthand_to_css(shorthand, &mut dest).ok()?;
+                 return Some(dest.into());
+             },
+             CssPropertyName::TextDecorationLine => LonghandId::TextDecorationLine,
+@@ -303,6 +313,7 @@ impl CssPropertyName {
+             CssPropertyName::FontStyle => "font-style",
+             CssPropertyName::TextDecoration => "text-decoration",
+             CssPropertyName::TextDecorationLine => "text-decoration-line",
++            CssPropertyName::WhiteSpace => "white-space",
+         }
+         .into()
+     }
+diff --git a/components/script/dom/execcommand/contenteditable/line.rs b/components/script/dom/execcommand/contenteditable/line.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4e17caab025573cf6819a903588b7851336e62c
+--- /dev/null
++++ b/components/script/dom/execcommand/contenteditable/line.rs
+@@ -0,0 +1,270 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use html5ever::local_name;
++use js::context::JSContext;
++use script_bindings::inheritance::Castable;
++use style::properties::{LonghandId, PropertyDeclarationId};
++use style::rule_tree::CascadeOrigin;
++use style::values::specified::WhiteSpaceCollapse;
++
++use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
++use crate::dom::bindings::codegen::Bindings::TextBinding::TextMethods;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::characterdata::CharacterData;
++use crate::dom::element::Element;
++use crate::dom::execcommand::basecommand::CssPropertyName;
++use crate::dom::execcommand::contenteditable::node::move_preserving_ranges;
++use crate::dom::html::htmlbrelement::HTMLBRElement;
++use crate::dom::html::htmlelement::HTMLElement;
++use crate::dom::html::htmlpreelement::HTMLPreElement;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::text::Text;
++
++/// Find the first hard line break, including one inside an inline formatting
++/// element. The offset into a text node is in DOM (UTF-16) code units.
++fn first_line_break(cx: &mut JSContext, child: &Node) -> Option<(DomRoot<Node>, u32)> {
++    for node in child.traverse_preorder(ShadowIncluding::No) {
++        let offset = if node.is::<HTMLBRElement>() {
++            0
++        } else if let Some(text) = node.downcast::<Text>() {
++            let data = text.data();
++            let Some((prefix, _)) = data.split_once('\n') else {
++                continue;
++            };
++            let Some(style) = node
++                .GetParentElement()
++                .and_then(|parent| parent.style_without_reflow())
++            else {
++                continue;
++            };
++            if !matches!(
++                style.get_white_space_collapse(),
++                WhiteSpaceCollapse::Preserve |
++                    WhiteSpaceCollapse::PreserveBreaks |
++                    WhiteSpaceCollapse::BreakSpaces
++            ) {
++                continue;
++            }
++            prefix.encode_utf16().count() as u32
++        } else {
++            continue;
++        };
++
++        // Atomic inline boxes and non-editable descendants move as a unit.
++        let parent = child.GetParentNode()?;
++        if node.is_editable(cx) &&
++            node.same_editing_host(&parent) &&
++            node.ancestors()
++                .take_while(|ancestor| *ancestor != parent)
++                .all(|ancestor| {
++                    ancestor.downcast::<Element>().is_some_and(|element| {
++                        element.is::<HTMLElement>() &&
++                            !element.is_custom() &&
++                            !element.is_shadow_host() &&
++                            element
++                                .style_without_reflow()
++                                .is_some_and(|style| style.get_box().display.is_inline_flow())
++                    })
++                })
++        {
++            return Some((node, offset));
++        }
++    }
++    None
++}
++
++/// Remove the line separator and split only the inline ancestors that straddle
++/// it. Return whether any of the original child belongs on the first line.
++fn split_at_line_break(cx: &mut JSContext, child: &Node, line_break: &Node, offset: u32) -> bool {
++    let ancestors = line_break.ancestors();
++    let mut suffix = line_break.GetNextSibling();
++    if let Some(text) = line_break.downcast::<Text>() {
++        let tail = if offset == 0 {
++            DomRoot::from_ref(text)
++        } else {
++            let Ok(tail) = text.SplitText(cx, offset) else {
++                return false;
++            };
++            tail
++        };
++        let _ = tail.upcast::<CharacterData>().DeleteData(cx, 0, 1);
++        if tail.upcast::<Node>().is_empty() {
++            tail.upcast::<Node>().remove_self(cx);
++        } else {
++            suffix = Some(DomRoot::upcast(tail));
++        }
++    } else {
++        line_break.remove_self(cx);
++    }
++
++    if line_break == child {
++        return offset != 0;
++    }
++
++    for container in ancestors {
++        let mut next = container.GetNextSibling();
++        let has_prefix = if container.is_empty() {
++            container.remove_self(cx);
++            false
++        } else if let Some(first_tail) = suffix {
++            if first_tail.GetPreviousSibling().is_none() {
++                next = Some(container.clone());
++                false
++            } else {
++                let Some(parent) = container.GetParentNode() else {
++                    return false;
++                };
++                let Ok(clone) = container.CloneNode(cx, false) else {
++                    return false;
++                };
++                if let Some(element) = clone.downcast::<Element>() {
++                    element.remove_attribute_by_name(cx, &local_name!("id"));
++                }
++                if parent.InsertBefore(cx, &clone, next.as_deref()).is_err() {
++                    return false;
++                }
++                for node in first_tail.inclusively_following_siblings() {
++                    move_preserving_ranges(cx, &node, |cx| clone.AppendChild(cx, &node));
++                }
++                next = Some(clone);
++                true
++            }
++        } else {
++            true
++        };
++        if *container == *child {
++            return has_prefix;
++        }
++        suffix = next;
++    }
++    false
++}
++
++/// A plain pre element contributes its intrinsic formatting to line breaking,
++/// but editors only transfer preformatting specified by the author.
++fn has_default_pre_style(element: &Element) -> bool {
++    if !element.is::<HTMLPreElement>() {
++        return false;
++    }
++    let Some(style) = element.style_without_reflow() else {
++        return true;
++    };
++    let document = element.owner_document();
++    let guard = document.style_shared_author_lock().read();
++    !style.rules.as_ref().is_some_and(|rules| {
++        rules.self_and_ancestors().any(|rule| {
++            rule.cascade_level().origin() == CascadeOrigin::Author &&
++                rule.style_source().is_some_and(|source| {
++                    let declarations = source.read(&guard);
++                    declarations.contains(PropertyDeclarationId::Longhand(
++                        LonghandId::WhiteSpaceCollapse,
++                    )) || declarations
++                        .contains(PropertyDeclarationId::Longhand(LonghandId::TextWrapMode))
++                })
++        })
++    })
++}
++
++/// Prepare the inline siblings to move when deleting a paragraph boundary.
++/// Web browsers preserve the white-space of the transferred line, including
++/// styles inherited from a class on a block that will be removed.
++pub(super) fn first_line_for_join(
++    cx: &mut JSContext,
++    first: &Node,
++    destination: &Node,
++) -> Vec<DomRoot<Node>> {
++    let mut line = vec![];
++    let Some(source) = first.GetParentElement() else {
++        return line;
++    };
++    // Flush style once before looking for preserved newlines.
++    let source_style = source.style(cx);
++    for child in first.inclusively_following_siblings() {
++        if child.is_block_node(cx) {
++            break;
++        }
++        if child.is::<HTMLBRElement>() && line.is_empty() {
++            line.push(child);
++            return line;
++        }
++        if let Some((separator, offset)) = first_line_break(cx, &child) {
++            if split_at_line_break(cx, &child, &separator, offset) {
++                line.push(child);
++            }
++            break;
++        }
++        line.push(child);
++    }
++    let (Some(source_style), Some(destination)) = (source_style, destination.downcast::<Element>())
++    else {
++        return line;
++    };
++    if line.is_empty() ||
++        destination
++            .upcast::<Node>()
++            .editing_host_of()
++            .is_none_or(|host| host.is_in_plaintext_only_state())
++    {
++        return line;
++    }
++    let Some(destination_style) = destination.style(cx) else {
++        return line;
++    };
++    if has_default_pre_style(&source) || has_default_pre_style(destination) {
++        return line;
++    }
++    // Prefer an existing inline element. Otherwise keep siblings together in
++    // one span so they continue to inherit the original white-space value.
++    let inline = match line.as_slice() {
++        [only] => only.downcast::<HTMLElement>(),
++        _ => None,
++    };
++    let element = inline
++        .map(|element| element.upcast::<Element>())
++        .unwrap_or(&source);
++    let style = element.style_without_reflow().unwrap_or(source_style);
++    if style.get_white_space_collapse() == destination_style.get_white_space_collapse() &&
++        style.get_text_wrap_mode() == destination_style.get_text_wrap_mode()
++    {
++        return line;
++    }
++    if !line.iter().all(|child| child.is_editable(cx)) {
++        return line;
++    }
++    let property = CssPropertyName::WhiteSpace;
++    let Some(value) = property.resolved_value_for_node(cx, element) else {
++        return line;
++    };
++    if let Some(inline) = inline {
++        if property
++            .value_set_for_style(element)
++            .is_none_or(|value| value.is_empty())
++        {
++            property.set_for_element(cx, inline, value);
++        }
++        return line;
++    }
++    let span = source.owner_document().create_element(cx, "span");
++    property.set_for_element(
++        cx,
++        span.downcast::<HTMLElement>()
++            .expect("span is an HTML element"),
++        value,
++    );
++    let span = DomRoot::upcast::<Node>(span);
++    if source
++        .upcast::<Node>()
++        .InsertBefore(cx, &span, Some(&line[0]))
++        .is_err()
++    {
++        return line;
++    }
++    for child in &line {
++        move_preserving_ranges(cx, child, |cx| span.AppendChild(cx, child));
++    }
++    vec![span]
++}
+diff --git a/components/script/dom/execcommand/contenteditable/mod.rs b/components/script/dom/execcommand/contenteditable/mod.rs
+index 17ffbba4e214154ac16925560b2c728ccb17455d..35c6822f18cd964e0136eda0640bf79697cdbc1b 100644
+--- a/components/script/dom/execcommand/contenteditable/mod.rs
++++ b/components/script/dom/execcommand/contenteditable/mod.rs
+@@ -4,6 +4,7 @@
+ 
+ mod element;
+ pub(crate) mod htmlelement;
++mod line;
+ pub(crate) mod node;
+ mod range;
+ pub(crate) mod selection;
+diff --git a/components/script/dom/execcommand/contenteditable/selection.rs b/components/script/dom/execcommand/contenteditable/selection.rs
+index 4a066c6564119f78194b806e0c81c4c3aa8227af..4fa95499a0f742f785981c6c4f771895de5ac767 100644
+--- a/components/script/dom/execcommand/contenteditable/selection.rs
++++ b/components/script/dom/execcommand/contenteditable/selection.rs
+@@ -13,11 +13,12 @@ use crate::dom::abstractrange::bp_position;
+ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::TextBinding::TextMethods;
+-use crate::dom::bindings::root::{DomRoot, DomSlice};
++use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::characterdata::CharacterData;
+ use crate::dom::document::Document;
+ use crate::dom::execcommand::basecommand::CommandName;
++use crate::dom::execcommand::contenteditable::line::first_line_for_join;
+ use crate::dom::execcommand::contenteditable::node::{
+     NodeOrString, is_allowed_child, move_preserving_ranges, record_the_values, restore_the_values,
+     split_the_parent,
+@@ -577,29 +578,10 @@ impl Selection {
+                 );
+                 return;
+             }
+-            // Step 32.6. Let children be a list of nodes, initially empty.
+-            rooted_vec!(let mut children);
+-            // Step 32.7. Append the first child of end block to children.
+-            children.push(first_child.as_traced());
+-            // Step 32.8. While children's last member is not a br,
+-            // and children's last member's nextSibling is an inline node,
+-            // append children's last member's nextSibling to children.
+-            while let Some(last) = children.last() {
+-                if last.is::<HTMLBRElement>() {
+-                    break;
+-                }
+-                let Some(next) = last.GetNextSibling() else {
+-                    break;
+-                };
+-                if next.is_inline_node(cx) {
+-                    children.push(next.as_traced());
+-                    continue;
+-                }
+-                break;
+-            }
+-            // Step 32.9. Record the values of children, and let values be the result.
+-            let values =
+-                record_the_values(cx, children.iter().map(|dom| dom.as_rooted()).collect());
++            // Steps 32.6–32.9. Move only the first line of the right paragraph.
++            let children = first_line_for_join(cx, &first_child, &start_block);
++            let values = record_the_values(cx, children.clone());
++            let children: Vec<_> = children.iter().map(|child| &**child).collect();
+ 
+             // Step 32.10. While children's first member's parent is not start block,
+             // split the parent of children.
+@@ -609,7 +591,7 @@ impl Selection {
+                     .and_then(|child| child.GetParentNode())
+                     .is_some_and(|parent_of_child| parent_of_child != start_block)
+                 {
+-                    split_the_parent(cx, children.as_ref_slice());
++                    split_the_parent(cx, &children);
+                     continue;
+                 }
+                 break;
+@@ -654,31 +636,12 @@ impl Selection {
+                 assert!(last.has_parent());
+                 last.remove_self(cx);
+             }
+-            // Step 33.5. Let nodes to move be a list of nodes, initially empty.
+-            rooted_vec!(let mut nodes_to_move);
+-            // Step 33.6. If reference node's nextSibling is neither null nor a block node,
+-            // append it to nodes to move.
+-            if let Some(next) = reference_node.GetNextSibling() &&
+-                !next.is_block_node(cx)
+-            {
+-                nodes_to_move.push(next);
+-            }
+-            // Step 33.7. While nodes to move is nonempty and its last member isn't a br
+-            // and its last member's nextSibling is neither null nor a block node,
+-            // append its last member's nextSibling to nodes to move.
+-            loop {
+-                if let Some(last) = nodes_to_move.last() &&
+-                    !last.is::<HTMLBRElement>() &&
+-                    let Some(next_of_last) = last.GetNextSibling() &&
+-                    !next_of_last.is_block_node(cx)
+-                {
+-                    nodes_to_move.push(next_of_last);
+-                    continue;
+-                }
+-                break;
+-            }
+-            // Step 33.8. Record the values of nodes to move, and let values be the result.
+-            let values = record_the_values(cx, nodes_to_move.iter().cloned().collect());
++            // Steps 33.5–33.8. The first line follows the left block in its parent.
++            let nodes_to_move = reference_node
++                .GetNextSibling()
++                .map(|next| first_line_for_join(cx, &next, &start_block))
++                .unwrap_or_default();
++            let values = record_the_values(cx, nodes_to_move.clone());
+ 
+             // Step 33.9. For each node in nodes to move,
+             // append node as the last child of start block, preserving ranges.
+@@ -704,19 +667,15 @@ impl Selection {
+                 assert!(last.has_parent());
+                 last.remove_self(cx);
+             }
+-            // Step 34.3. Record the values of end block's children, and let values be the result.
+-            let values = record_the_values(cx, end_block.children().collect());
+-
+-            // Step 34.4. While end block has children,
+-            // append the first child of end block to start block, preserving ranges.
+-            loop {
+-                if let Some(first_child) = end_block.children().nth(0) {
+-                    move_preserving_ranges(cx, &first_child, |cx| {
+-                        start_block.AppendChild(cx, &first_child)
+-                    });
+-                    continue;
+-                }
+-                break;
++            // Steps 34.3–34.4. As in the ancestor cases above, later lines remain
++            // in their original block with their formatting intact.
++            let nodes_to_move = end_block
++                .GetFirstChild()
++                .map(|first| first_line_for_join(cx, &first, &start_block))
++                .unwrap_or_default();
++            let values = record_the_values(cx, nodes_to_move.clone());
++            for child in &nodes_to_move {
++                move_preserving_ranges(cx, child, |cx| start_block.AppendChild(cx, child));
+             }
+             // Step 34.5. While end block has no children,
+             // let parent be the parent of end block, then remove end block from parent,
+diff --git a/components/script/dom/execcommand/execcommands.rs b/components/script/dom/execcommand/execcommands.rs
+index c2481d22270858ccdfde7e51458a41de786914a4..4cf7c52eb4b0e1b93f641b737cb182a971ac3fbc 100644
+--- a/components/script/dom/execcommand/execcommands.rs
++++ b/components/script/dom/execcommand/execcommands.rs
+@@ -98,7 +98,7 @@ fn mapped_value_of_command(command: CommandName) -> DOMString {
+ }
+ 
+ impl Node {
+-    fn is_in_plaintext_only_state(&self) -> bool {
++    pub(super) fn is_in_plaintext_only_state(&self) -> bool {
+         self.downcast::<HTMLElement>()
+             .is_some_and(|el| el.ContentEditable().str() == "plaintext-only")
+     }

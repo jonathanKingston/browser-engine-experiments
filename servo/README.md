@@ -180,6 +180,21 @@ python3 scripts/servo_score.py --check
 142. **Sibling breaks** keep adjacent blocks together where a column break is discouraged and both fit.
 143. **Size containment** retains the intrinsic contribution of an empty column set unless a size override replaces it.
 144. **Fieldsets** keep the first in-flow legend outside the columns. Drop this when upstream lays out the anonymous fieldset content box.
+145. **Standalone SVG** sends SVG navigations through the XML parser while preserving image decoding for image consumers.
+146. **Object store options** normalize the legacy key arguments and the dictionary form of bulk reads. Preserve count conversion and exception order when upgrading.
+147. **Record snapshots** reuse the same SQL query for values, keys and records. Drop when object stores expose `getAllRecords()` and support reverse reads.
+148. **Editing joins** move the first line across a deletion boundary. Existing editing commands preserve the authored white space and keep the remaining lines in their original block.
+149. **Sliced decorations** keep the block-start and block-end borders and padding on their respective fragments.
+150. **Request sources** expose the originating store, index or cursor. Cursor iteration retains its original opener.
+151. **Cloned decorations** subtract repeated edges when counting continuations and placing the next box.
+152. **Storage shutdown** propagates disconnection through the existing reply channels and finishes failed queue entries. Keep the disconnected-channel test.
+153. **Database deletion** waits for outstanding worker connections to close before removing their files.
+154. **SVG scripts** share HTML script preparation, policy checks, loading and scheduling. Detached and imported scripts from inert parsing must stay inert, including SVG in HTML fragments.
+155. **Parallel boxes** split leaf children at column boundaries within the same cap on additional fragments. Grid metadata stays on the first fragment.
+156. **Media initialization** reports a missing decoder on the dummy player and releases the pending load through the existing error path. Keep actual playback tests in the checks.
+157. **Text direction** shares a resolved direction between `:dir()` matching and layout, including auto direction, shadow hosts and assigned nodes.
+158. **Direction changes** skip neutral text appends and unaffected subtrees and check both parents on moves.
+159. **Document root** returns the SVG document element through the existing downcast, including null for HTML roots.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -290,6 +305,24 @@ The [column resize check](bench/column-resize.html) measures eight synchronous r
 | `#wrap` | 1.52 | 1.71 | 1.69 |
 
 A dedicated repeat of 200 samples per build for ordinary blocks measured 1.34 ms both before and after, with identical checksums. The continuous-block shortcut saved time in the balancing case. The fixed-height result deserves further measurement. These checks cover layout on a single host and do not measure paint throughput.
+
+### Editing, SVG, storage and layout checks
+
+The [combined check](results/batches/columnlegend-svgroot.json.gz) covers 590 pages at stages 144 and 159. Passes rose from 188 to 376 (31.86% to 63.73%). Of the 188 new passes, 148 were in the Chrome and Safari agreement set. No URL lost a pass. The check includes the earlier layout losses, but only a subset of the larger fragmentation and editing suites. Its uncompressed SHA-256 is `4f4363eed32ecfd30ae9bc3afff655fbe6a99c93660d816bc5bf7d9c3feac555`.
+
+The [editing comparison](results/batches/idbrecords-editjoins.json.gz) expanded the 19-page check to 249 pages. Passes rose from 3 to 192 (1.20% to 77.11%). Chrome and Safari pass 177 of the 189 gains. No page lost a pass. Of the individual assertions, 7,592 improved and five regressed. The uncompressed SHA-256 is `75b6eb8e3abeb7a51f508505e6eb365d80a4f94a0986d4649d3c749bb2104baf`.
+
+The five lost assertions cover deletion across a line break. Four checks in `delete.html?5001-6000` and `forwarddelete.html?5001-6000` leave two paragraphs, `<p>foobar</p><p>baz</p>`. The fifth in `forwarddelete.html?1001-2000` leaves two list items. Both pinned Chrome and Safari reports show the same five failures and the same resulting markup as patched Servo. Keep these cases in future comparisons.
+
+The 1,034-page fragmentation check gained 95 pages and lost one. In `grid-lanes-fragmentation-003.html` the grid-lanes container has leaf children. Its reference uses nested track grids, which still need to split across columns. This case is outside the Chrome and Safari agreement set.
+
+Standalone SVG exposed a second failure when inline scripts did not execute. The later script check gained 17 of 148 pages and 517 assertions without losses. The check includes sandbox, CSP, nonce, Trusted Types, import and clone cases. An earlier trial ran an imported SVG script from a document parsed as inert HTML. The series includes the inertness fix in the initial SVG script patch. The document-root change then made the remaining assertions on that page pass.
+
+The first 31-page object store check had worker timeouts. Repeating both sides with three workers restored all earlier passes and gained six assertions. The 33-page request-source repeat used two workers after another chain of timeouts. The shutdown regression test reproduced a disconnected-channel panic before stage 152. It passed afterward with the 43 other storage tests. Stage 153 removed three SQLite open or I/O errors on an identical 31-page check with unchanged WPT statuses.
+
+### Media controls
+
+The 23-page media check went from five to twelve passes with no losses. Sixteen reported crashes became seven passes, six incomplete harness results, two timeouts and one error. A separate diagnostic selected 235 media-related crashes from the earlier `flowedges` report. With the dummy player reporting unavailable playback, 43 passed, 94 completed with failing assertions, 53 timed out, 44 errored and one failed. None reported a crash. The diagnostic uses several intervening patches and does not measure the isolated effect of stage 156. The dummy backend still cannot decode media. A timeout while WebDriver waits for the page can appear as a crash.
 
 ## Replay a patch
 
