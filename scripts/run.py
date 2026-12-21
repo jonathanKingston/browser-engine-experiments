@@ -1,5 +1,6 @@
 """Replay Blitz on a clean checkout."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,9 @@ import textwrap
 
 from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_PATHS,
                    affected, cached, check_wpt, checkout, git)
+
+# This URL never returned in the full run. Keep it visible as SKIP at every stage.
+FULL_QUARANTINE = "webidl/ecmascript-binding/es-exceptions/exceptions.html"
 
 
 def stages(engine, tracked):
@@ -34,6 +38,26 @@ def suites_for(name):
         return {"affected": affected()}
     samples = {"tables": TABLES, "related": (DATA / "related.txt").read_text().splitlines()}
     return samples if name == "all" else {name: samples[name]}
+
+
+@contextmanager
+def runner_quarantine(engine, meta):
+    # Blitz compiles the quarantine into the runner. Restore it before applying the next patch.
+    if "full" not in meta["suites"]:
+        yield
+        return
+    file = engine / "wpt/runner/timeout-quarantine.txt"
+    original = file.read_bytes()
+    if any(line.startswith(FULL_QUARANTINE + " ") for line in original.decode().splitlines()):
+        yield
+        return
+    entry = FULL_QUARANTINE + " unbounded-job-execution"
+    meta["quarantine"] = [entry]
+    try:
+        file.write_bytes(original.rstrip(b"\n") + f"\n{entry}\n".encode())
+        yield
+    finally:
+        file.write_bytes(original)
 
 
 def replay(args, out, work):

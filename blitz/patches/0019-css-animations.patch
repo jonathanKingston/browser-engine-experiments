@@ -1,0 +1,377 @@
+Subject: Expose CSS animations and transitions through document.getAnimations()
+
+Report CSS effects in tree order after resolving the frame. Use the existing
+Stylo animation sets and Blitz event driver for CSS keyframe currentTime
+access, including seeks across the delay and iteration boundaries.
+https://drafts.csswg.org/web-animations-1/#dom-document-getanimations
+
+diff --git a/packages/blitz-dom/src/stylo/animations.rs b/packages/blitz-dom/src/stylo/animations.rs
+index 9b6e75f..fa30c70 100644
+--- a/packages/blitz-dom/src/stylo/animations.rs
++++ b/packages/blitz-dom/src/stylo/animations.rs
+@@ -248,6 +248,136 @@ impl AnimationDriver {
+     }
+ }
+ 
++impl BaseDocument {
++    /// Visit the CSS animations and transitions from the last style resolve in
++    /// tree order, with an element before its pseudo-elements. The visitor runs
++    /// under Stylo's animation read lock.
++    pub fn for_each_animation_set(
++        &self,
++        mut visit: impl FnMut(&AnimationSetKey, &ElementAnimationSet),
++    ) {
++        let sets = self.animations.sets.read();
++        let mut ordered: Vec<_> = sets
++            .iter()
++            .filter(|(key, _)| is_rendered(self, key))
++            .collect();
++        ordered.sort_by_cached_key(|(key, _)| {
++            let node_id = NodeId::from_u64(key.node.id() as u64);
++            let pseudo = key
++                .pseudo_element
++                .as_ref()
++                .map_or(0, |p| pseudo_order(&p.to_css_string()));
++            (self.tree_path(node_id), pseudo)
++        });
++        for (key, set) in ordered {
++            visit(key, set);
++        }
++    }
++
++    /// Local timeline time of a CSS animation in seconds, including the delay.
++    pub fn css_animation_time(
++        &self,
++        key: &AnimationSetKey,
++        index: usize,
++        name: &style::Atom,
++    ) -> Option<f64> {
++        let sets = self.animations.sets.read();
++        let animation = sets.get(key)?.animations.get(index)?;
++        if animation.name != *name {
++            return None;
++        }
++        let elapsed = match animation.state {
++            AnimationState::Canceled => return None,
++            AnimationState::Finished => active_duration(animation),
++            AnimationState::Paused(progress) => {
++                (completed_iterations(animation) + progress) * animation.duration
++            }
++            _ => {
++                completed_iterations(animation) * animation.duration
++                    + (self.animation_time() - animation.started_at)
++            }
++        };
++        Some(elapsed + animation.delay)
++    }
++
++    /// Seek a CSS animation on the document timeline. Keep the current iteration
++    /// relative to the frame clock, as in `AnimationDriver::advance`.
++    pub fn set_css_animation_time(
++        &mut self,
++        key: &AnimationSetKey,
++        index: usize,
++        name: &style::Atom,
++        seconds: f64,
++    ) {
++        use style::properties::longhands::animation_direction::computed_value::single_value::T as Direction;
++
++        let now = self.animation_time();
++        let mut sets = self.animations.sets.write();
++        let Some(animation) = sets
++            .get_mut(key)
++            .and_then(|set| set.animations.get_mut(index))
++        else {
++            return;
++        };
++        if animation.name != *name
++            || animation.state == AnimationState::Canceled
++            || animation.duration <= 0.0
++        {
++            return;
++        }
++        let progress = (seconds - animation.delay) / animation.duration;
++        if !progress.is_finite() {
++            return;
++        }
++        // Jump directly to the requested iteration. Stepping through every
++        // intervening iteration can take unbounded time on an infinite animation.
++        let previous = completed_iterations(animation);
++        let iteration = match &mut animation.iteration_state {
++            KeyframesIterationState::Finite(current, max) => {
++                *current = progress.floor().min(max.ceil() - 1.0).max(0.0);
++                *current
++            }
++            KeyframesIterationState::Infinite(current) => {
++                *current = progress.floor().max(0.0);
++                *current
++            }
++        };
++        if matches!(
++            animation.direction,
++            Direction::Alternate | Direction::AlternateReverse
++        ) && iteration % 2.0 != previous % 2.0
++        {
++            animation.current_direction = match animation.current_direction {
++                Direction::Normal => Direction::Reverse,
++                _ => Direction::Normal,
++            };
++        }
++        let local = progress - iteration;
++        animation.started_at = now - local * animation.duration;
++        let mut events = Vec::new();
++        animation.state = match animation.state {
++            AnimationState::Paused(_) => AnimationState::Paused(local),
++            AnimationState::Pending => AnimationState::Pending,
++            _ if progress < 0.0 => AnimationState::Pending,
++            _ => {
++                if previous != iteration && local < animation.current_iteration_end_progress() {
++                    SetEvents::new(key, self.frame_time, &mut events)
++                        .animation_iteration(animation);
++                }
++                AnimationState::Running
++            }
++        };
++        drop(sets);
++        let node_id = NodeId::from_u64(key.node.id() as u64);
++        if let Some(node) = self.nodes.get_mut(node_id) {
++            node.set_restyle_hint(RestyleHint::RESTYLE_SELF);
++        }
++        for event in events {
++            self.queue_event(event);
++        }
++    }
++}
++
+ /// Whether the element of an animation set is in the document and generates a box: it has
+ /// styles (those in a `display: none` subtree don't), and they aren't `display: none`
+ fn is_rendered(document: &BaseDocument, key: &AnimationSetKey) -> bool {
+@@ -274,7 +404,11 @@ fn pseudo_element_order(data: &DomEventData) -> u8 {
+         | DomEventData::TransitionCancel(event) => &event.pseudo_element,
+         _ => return 0,
+     };
+-    match pseudo_element.as_str() {
++    pseudo_order(pseudo_element)
++}
++
++fn pseudo_order(pseudo_element: &str) -> u8 {
++    match pseudo_element {
+         "" => 0,
+         "::marker" => 1,
+         "::before" => 2,
+diff --git a/packages/blitz-vibey-script/src/dom/document.rs b/packages/blitz-vibey-script/src/dom/document.rs
+index 7317d3e..e8a9b40 100644
+--- a/packages/blitz-vibey-script/src/dom/document.rs
++++ b/packages/blitz-vibey-script/src/dom/document.rs
+@@ -2,13 +2,13 @@
+ 
+ use blitz_dom::NodeId;
+ use boa_engine::object::JsObject;
+-use boa_engine::object::builtins::JsArray;
++use boa_engine::object::builtins::{JsArray, JsPromise};
+ use boa_engine::value::JsValue;
+-use boa_engine::{Context, JsResult};
++use boa_engine::{Context, Finalize, JsData, JsNativeError, JsResult, Trace};
+ 
+ use super::{
+-    define_accessor, define_method, dom_ctx, node_or_null, node_wrapper, qual_name, qual_name_ns,
+-    this_node_id, to_rust_string,
++    define_accessor, define_method, define_value, dom_ctx, js_str, node_or_null, node_wrapper,
++    qual_name, qual_name_ns, this_node_id, to_rust_string,
+ };
+ 
+ /// `document.styleSheets`: the `StyleSheetList` (built by the JS bootstrap)
+@@ -104,6 +104,7 @@ pub(crate) fn init_document_proto(proto: &JsObject, context: &mut Context) {
+     );
+     define_method(proto, "querySelector", 1, query_selector, context);
+     define_method(proto, "querySelectorAll", 1, query_selector_all, context);
++    define_method(proto, "getAnimations", 0, get_animations, context);
+     define_method(proto, "elementFromPoint", 2, element_from_point, context);
+     define_method(proto, "elementsFromPoint", 2, elements_from_point, context);
+ 
+@@ -146,6 +147,145 @@ fn head(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValu
+     Ok(node_or_null(&ctx, head_id, context))
+ }
+ 
++#[derive(Clone, Trace, Finalize, JsData)]
++struct AnimationRef {
++    #[unsafe_ignore_trace]
++    key: style::animation::AnimationSetKey,
++    #[unsafe_ignore_trace]
++    name: style::Atom,
++    index: usize,
++}
++
++fn animation_ref(this: &JsValue) -> JsResult<AnimationRef> {
++    this.as_object()
++        .and_then(|obj| obj.downcast_ref::<AnimationRef>().map(|r| r.clone()))
++        .ok_or_else(|| {
++            JsNativeError::typ()
++                .with_message("`this` is not a CSS animation")
++                .into()
++        })
++}
++
++fn animation_time(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let animation = animation_ref(this)?;
++    let ctx = dom_ctx(context)?;
++    let seconds =
++        ctx.doc
++            .borrow()
++            .css_animation_time(&animation.key, animation.index, &animation.name);
++    Ok(seconds.map_or_else(JsValue::null, |t| JsValue::from(t * 1000.0)))
++}
++
++fn set_animation_time(
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let animation = animation_ref(this)?;
++    let ctx = dom_ctx(context)?;
++    let millis = args
++        .first()
++        .cloned()
++        .unwrap_or_default()
++        .to_number(context)?;
++    if !millis.is_finite() {
++        return Err(JsNativeError::typ()
++            .with_message("Animation time must be finite")
++            .into());
++    }
++    let mut doc = ctx.doc.borrow_mut();
++    doc.set_css_animation_time(
++        &animation.key,
++        animation.index,
++        &animation.name,
++        millis / 1000.0,
++    );
++    doc.resolve_at_frame_time();
++    Ok(JsValue::undefined())
++}
++
++/// Snapshot current CSS effects. Resolving the frame commits their playback
++/// state synchronously, including those still in their CSS delay phase.
++fn get_animations(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    use style::animation::AnimationState;
++    use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as FillMode;
++
++    this_node_id(this)?;
++    let ctx = dom_ctx(context)?;
++    let mut transitions = Vec::new();
++    let mut animations = Vec::new();
++    {
++        let mut doc = ctx.doc.borrow_mut();
++        doc.resolve_at_frame_time();
++        doc.for_each_animation_set(|key, set| {
++            for transition in &set.transitions {
++                if !matches!(
++                    transition.state,
++                    AnimationState::Canceled | AnimationState::Finished
++                ) {
++                    let property = transition.property_animation.property_id();
++                    transitions.push((
++                        "transitionProperty",
++                        property.name().into_owned(),
++                        "running",
++                        None,
++                    ));
++                }
++            }
++            for (index, animation) in set.animations.iter().enumerate() {
++                let state = match animation.state {
++                    AnimationState::Pending | AnimationState::Running => "running",
++                    AnimationState::Paused(_) => "paused",
++                    AnimationState::Finished
++                        if matches!(animation.fill_mode, FillMode::Both | FillMode::Forwards) =>
++                    {
++                        "finished"
++                    }
++                    _ => continue,
++                };
++                let reference = AnimationRef {
++                    key: key.clone(),
++                    name: animation.name.clone(),
++                    index,
++                };
++                animations.push((
++                    "animationName",
++                    animation.name.to_string(),
++                    state,
++                    Some(reference),
++                ));
++            }
++        });
++    }
++
++    // Build the JS objects after releasing both the document and the animation set.
++    let mut effects = Vec::with_capacity(transitions.len() + animations.len());
++    for (key, name, state, reference) in transitions.into_iter().chain(animations) {
++        let effect = if let Some(reference) = reference {
++            let obj = JsObject::from_proto_and_data(
++                Some(context.intrinsics().constructors().object().prototype()),
++                reference,
++            );
++            define_accessor(
++                &obj,
++                "currentTime",
++                Some(animation_time),
++                Some(set_animation_time),
++                context,
++            );
++            obj
++        } else {
++            JsObject::with_object_proto(context.intrinsics())
++        };
++        define_value(&effect, key, js_str(&name), context);
++        define_value(&effect, "playState", js_str(state), context);
++        let ready = JsPromise::resolve(effect.clone(), context)?;
++        define_value(&effect, "ready", ready.into(), context);
++        effects.push(JsValue::from(effect));
++    }
++    Ok(JsArray::from_iter(effects, context).into())
++}
++
+ fn active_element(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+     let _ = this_node_id(this)?;
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 5b931e8..2857ec8 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -408,6 +408,35 @@ fn timers_run_on_poll() {
+     assert_eq!(text_of_selector(&doc, "#out"), "timer ran with args");
+ }
+ 
++#[test]
++fn document_animations_resolve_styles_before_ready() {
++    let doc = doc_from_html(
++        r#"
++        <style>
++            @keyframes fade { to { opacity: 0; } }
++            @keyframes grow { to { width: 10px; } }
++            #a { animation: fade 10s paused; }
++            #b { animation: grow 10s; }
++        </style>
++        <div id="a"></div><div id="b"></div><div id="out"></div>
++        <script>
++            const [a, b] = document.getAnimations();
++            a.ready.then(value => {
++                document.getElementById('a').style.display = 'none';
++                const remaining = document.getAnimations();
++                document.getElementById('out').textContent =
++                    [value === a, a.animationName, a.playState, b.animationName,
++                     remaining.length, remaining[0].animationName].join('|');
++            });
++        </script>
++        "#,
++    );
++    assert_eq!(
++        text_of_selector(&doc, "#out"),
++        "true|fade|paused|grow|1|grow"
++    );
++}
++
+ #[test]
+ fn request_animation_frame_runs_on_poll() {
+     let mut doc = doc_from_html(
