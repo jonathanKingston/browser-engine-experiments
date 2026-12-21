@@ -1,0 +1,191 @@
+Subject: [PATCH] servo: Invalidate SVG timing dependencies when references change
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index c6e0684f9fc0ed2589c9a68e4e901f390e6f3794..326570b001434a3bf3cd8c0120b0e920e07af7d0 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -343,6 +343,7 @@ pub(super) struct AnimationSet {
+     event_conditions: Option<EventConditions>,
+     sampled_at: Option<f64>,
+     tree_changed: bool,
++    has_syncbases: bool,
+     syncbases_dirty: bool,
+     next_syncbase: Option<f64>,
+     needs_tick: bool,
+@@ -461,6 +462,12 @@ impl AnimationSet {
+ }
+ 
+ impl SVGSVGElement {
++    pub(super) fn ensure_syncbases(&self, no_gc: &NoGC, time: f64) {
++        if let Some(set) = self.animations().borrow_mut().as_mut() {
++            set.update_tree(self, no_gc, time);
++        }
++    }
++
+     pub(super) fn animation_conditions_changed(&self) {
+         {
+             let mut slot = self.animations().borrow_mut();
+diff --git a/components/script/dom/svg/animation/conditions.rs b/components/script/dom/svg/animation/conditions.rs
+index ef268271c6e4babfbbc214a170dfa70135f2a974..9174409fa9260d99828ac03821df0787011c53d9 100644
+--- a/components/script/dom/svg/animation/conditions.rs
++++ b/components/script/dom/svg/animation/conditions.rs
+@@ -118,9 +118,12 @@ impl EventConditions {
+ }
+ 
+ impl SVGSVGElement {
+-    pub(in crate::dom::svg) fn invalidate_event_conditions(&self) {
++    pub(in crate::dom::svg) fn invalidate_timing_conditions(&self, references_changed: bool) {
+         if let Some(set) = self.animations().borrow_mut().as_mut() {
+-            set.event_conditions = None;
++            set.syncbases_dirty |= references_changed || set.has_syncbases;
++            if references_changed {
++                set.event_conditions = None;
++            }
+         }
+     }
+ 
+@@ -163,10 +166,17 @@ impl SVGSVGElement {
+                 instance.is_finite() &&
+                 target.record_instance(condition.kind, time, instance)
+             {
+-                target.with_timing(|timing| state.advance(target, timing, now, &mut events));
++                if !state.synchronized {
++                    target.with_timing(|timing| state.advance(target, timing, now, &mut events));
++                }
+                 changed = true;
+             }
+         }
++        if changed && set.has_syncbases {
++            set.syncbases_dirty = true;
++            set.update_tree(self, no_gc, now);
++            set.advance_syncbase_events(now, &mut events);
++        }
+         drop(slot);
+         if changed {
+             self.invalidate_serialized_subtree(no_gc);
+diff --git a/components/script/dom/svg/animation/events.rs b/components/script/dom/svg/animation/events.rs
+index 919602308c3d684f5328a59421c0bde4865408fe..17389a5f0659154777625621a283163d951043cf 100644
+--- a/components/script/dom/svg/animation/events.rs
++++ b/components/script/dom/svg/animation/events.rs
+@@ -9,7 +9,7 @@ use js::context::NoGC;
+ use script_bindings::refcounted::Trusted;
+ use stylo_atoms::Atom;
+ 
+-use super::Timing;
++use super::{AnimationSet, Timing};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::Dom;
+ use crate::dom::event::Event;
+@@ -161,6 +161,16 @@ impl AnimationState {
+     }
+ }
+ 
++impl AnimationSet {
++    pub(super) fn advance_syncbase_events(&mut self, time: f64, events: &mut PendingEvents) {
++        for (animation, state) in &mut self.animations {
++            if state.synchronized && state.enabled {
++                animation.with_timing(|timing| state.advance(animation, timing, time, events));
++            }
++        }
++    }
++}
++
+ impl SVGSVGElement {
+     /// Script-created begin and end times can affect a paused fragment
+     /// immediately, without a future rendering tick.
+@@ -174,6 +184,7 @@ impl SVGSVGElement {
+         {
+             let mut slot = self.animations().borrow_mut();
+             let Some(set) = slot.as_mut() else { return };
++            set.syncbases_dirty |= set.has_syncbases;
+             set.update_tree(self, no_gc, time);
+             let Some(state) = set.animations.get_mut(&Dom::from_ref(animation)) else {
+                 return;
+@@ -181,7 +192,12 @@ impl SVGSVGElement {
+             if !state.enabled {
+                 return;
+             }
+-            animation.with_timing(|timing| state.advance(animation, timing, time, &mut events));
++            if !state.synchronized {
++                animation.with_timing(|timing| state.advance(animation, timing, time, &mut events));
++            }
++            if set.has_syncbases {
++                set.advance_syncbase_events(time, &mut events);
++            }
+         }
+         events.queue(self);
+     }
+@@ -196,6 +212,7 @@ impl SVGSVGElement {
+             let Some(set) = slot.as_mut() else { return };
+             if time < previous {
+                 set.rewind(previous, time);
++                set.syncbases_dirty |= set.has_syncbases;
+             }
+             set.update_tree(self, no_gc, time);
+             for (animation, state) in &mut set.animations {
+diff --git a/components/script/dom/svg/animation/syncbase.rs b/components/script/dom/svg/animation/syncbase.rs
+index f5d8142a9f69404293b4d1d74712857e651bc6ba..76435ca79ed37be0077c58afa423ab8bc3dc18a0 100644
+--- a/components/script/dom/svg/animation/syncbase.rs
++++ b/components/script/dom/svg/animation/syncbase.rs
+@@ -40,6 +40,7 @@ impl AnimationSet {
+         no_gc: &NoGC,
+         now: f64,
+     ) -> Option<f64> {
++        let mut has_syncbases = false;
+         let mut pending = VecDeque::new();
+         let mut targets = FxHashMap::default();
+         let mut dependents: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+@@ -59,6 +60,7 @@ impl AnimationSet {
+                     if !text.contains(".begin") && !text.contains(".end") {
+                         return;
+                     }
++                    has_syncbases = true;
+                     for item in text.split(';').filter_map(TimingReference::parse) {
+                         let edge = match item.symbol {
+                             "begin" => InstanceKind::Begin,
+@@ -103,6 +105,10 @@ impl AnimationSet {
+                 pending.push_back(index);
+             }
+         }
++        if !self.has_syncbases && !has_syncbases {
++            return None;
++        }
++        self.has_syncbases = has_syncbases;
+         for (index, state) in self.animations.values_mut().enumerate() {
+             state.synchronized = targets.contains_key(&index);
+         }
+diff --git a/components/script/dom/svg/svganimationelement.rs b/components/script/dom/svg/svganimationelement.rs
+index 4eb164991eb9da5fa707e89bbd8b94776948c05c..0577d517ac88895bdfa2ec43aa59942d894c0816 100644
+--- a/components/script/dom/svg/svganimationelement.rs
++++ b/components/script/dom/svg/svganimationelement.rs
+@@ -100,6 +100,7 @@ impl SVGAnimationElement {
+         };
+         if self.timeline.get().as_deref() != root.as_deref() {
+             self.clear_instances();
++            self.reset_syncbases();
+         }
+         self.timeline.set(root.as_deref());
+         if let Some(root) = root {
+@@ -157,6 +158,9 @@ impl SVGAnimationElement {
+             return;
+         };
+         let now = root.animation_time();
++        if matches!(kind, InstanceKind::End) {
++            root.ensure_syncbases(no_gc, now);
++        }
+         if self.record_instance(kind, now, now + f64::from(offset)) {
+             root.invalidate_serialized_subtree(no_gc);
+             root.update_instance_events(no_gc, self, now);
+@@ -217,9 +221,9 @@ impl VirtualMethods for SVGAnimationElement {
+         SVGStringList::attribute_changed(&self.conditional_lists, attr);
+         self.timing.borrow_mut().take();
+         if let Some(root) = self.timeline.get() {
+-            if matches!(&**attr.local_name(), "begin" | "end") && attr.namespace() == &ns!() {
+-                root.invalidate_event_conditions();
+-            }
++            root.invalidate_timing_conditions(
++                matches!(&**attr.local_name(), "begin" | "end") && attr.namespace() == &ns!(),
++            );
+             root.update_animation_schedule();
+         }
+         self.super_type()
