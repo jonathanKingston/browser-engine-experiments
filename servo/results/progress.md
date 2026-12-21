@@ -1,0 +1,24 @@
+# Servo WPT support
+
+Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb). Priority covers URLs that Chrome Stable and Safari Stable both pass. The broader target includes every URL passed by Chrome, Safari or Firefox Stable.
+
+| Full run | Priority | Broader target | All URLs | Gap to Ladybird | Timeouts | Crashes | Skips |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ladybird | 89,992 / 95,184 (94.55%) | 104,854 / 120,442 (87.06%) | 106,005 / 128,648 (82.40%) | — | — | — | — |
+| Servo nightly | 80,728 / 95,184 (84.81%) | 92,411 / 120,442 (76.73%) | 92,788 / 128,648 (72.13%) | -13,217 | 1,612 | 53 | 319 |
+
+## Servo nightly
+
+Servo passes 2,370 URLs that Ladybird misses. Ladybird passes 15,587 that Servo misses. Servo needs **13,218** more net passes to lead.
+
+Of the 14,456 priority gaps, 10,505 also pass in Ladybird. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
+
+## Public runs
+
+The public Servo result and Ladybird comparison come from wpt.fyi. The [report pins](browsers.json) include the OS, download URL and uncompressed SHA-256 for each browser.
+
+- [servo Servo 0.9.0-4f6d8c08f](https://wpt.fyi/results/?run_id=6250295030710272) on linux 22.04
+- [chrome 159.0.8154.59](https://wpt.fyi/results/?run_id=5161845493858304) on linux 22.04
+- [safari 27.2 (22625.2.8.11.9)](https://wpt.fyi/results/?run_id=5139477975269376) on mac 27.20
+- [firefox 162.0](https://wpt.fyi/results/?run_id=4837850072481792) on linux 22.04
+- [ladybird 1.0-37be42b5a8c](https://wpt.fyi/results/?run_id=6220889671335936) on linux 26.04
