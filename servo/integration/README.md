@@ -27,6 +27,10 @@ merge.
 
 ## Linux evidence
 
+The [report](linux/README.md) separates the main selection from the additional
+controls and records each unresolved case. Review the [ledger](linux/regressions.tsv)
+alongside the [per-batch results](linux/batches.json) before considering any merge.
+
 [Build records](linux/builds.json) identify the three executables and the failed
 first attempt. On the final executable, both [Acid3 runs](linux/acid3/summary.json)
 passed all 100 numbered tests. Both visual comparisons failed with the same
