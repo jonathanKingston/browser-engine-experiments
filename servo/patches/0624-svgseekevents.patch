@@ -1,0 +1,254 @@
+Subject: [PATCH] servo: Dispatch SVG timing events on seeks
+
+diff --git a/components/script/dom/event/timeevent.rs b/components/script/dom/event/timeevent.rs
+index 464ba6cb55676d148865e6d225227b6d0177fce2..59ba6a2ac179c41601e947822157bac4294e2bd6 100644
+--- a/components/script/dom/event/timeevent.rs
++++ b/components/script/dom/event/timeevent.rs
+@@ -5,7 +5,10 @@
+ use std::cell::Cell;
+ 
+ use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::reflect_dom_object;
+ use script_bindings::str::DOMString;
++use stylo_atoms::Atom;
+ 
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::codegen::Bindings::TimeEventBinding::TimeEventMethods;
+@@ -22,6 +25,28 @@ pub(crate) struct TimeEvent {
+     detail: Cell<i32>,
+ }
+ 
++impl TimeEvent {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        event_type: Atom,
++        detail: i32,
++    ) -> DomRoot<Self> {
++        let event = reflect_dom_object(
++            cx,
++            Box::new(Self {
++                event: Event::new_inherited(),
++                view: Default::default(),
++                detail: Cell::new(detail),
++            }),
++            window,
++        );
++        event.event.init_event(event_type, false, false);
++        event.view.set(window.undiscarded_window_proxy().as_deref());
++        event
++    }
++}
++
+ impl TimeEventMethods<crate::DomTypeHolder> for TimeEvent {
+     /// <https://svgwg.org/specs/animations/#__svg__TimeEvent__view>
+     fn GetView(&self) -> Option<DomRoot<WindowProxy>> {
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index dbf4ce1e2b0b30f11c0e7819929dd8bc256a1792..e03ce4ca8f0c728d6f6d92acc8da25e0ef52fe52 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -11,8 +11,10 @@ use indexmap::IndexMap;
+ use js::context::{JSContext, NoGC};
+ use rustc_hash::FxHashMap;
+ 
++mod events;
+ mod length;
+ 
++use self::events::AnimationState;
+ use self::length::LengthAnimation;
+ use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+@@ -270,8 +272,7 @@ struct AnimatedLength {
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(super) struct AnimationSet {
+-    /// The value caches the ancestor conditional processing result.
+-    animations: IndexMap<Dom<SVGAnimationElement>, bool>,
++    animations: IndexMap<Dom<SVGAnimationElement>, AnimationState>,
+     lengths: FxHashMap<Dom<SVGElement>, Vec<AnimatedLength>>,
+     sampled_at: Option<f64>,
+     tree_changed: bool,
+@@ -290,13 +291,7 @@ impl AnimationSet {
+         self.sampled_at = None;
+     }
+ 
+-    fn sample(&mut self, no_gc: &NoGC, time: f64) {
+-        if self.sampled_at == Some(time) {
+-            return;
+-        }
+-        self.clear_samples();
+-        self.sampled_at = Some(time);
+-        self.needs_tick = false;
++    fn update_tree(&mut self, no_gc: &NoGC) {
+         // The most recent interval wins, with later elements in tree
+         // order breaking ties. Resolve tree order only after a change.
+         if self.tree_changed {
+@@ -309,14 +304,24 @@ impl AnimationSet {
+                     Ordering::Greater
+                 }
+             });
+-            for (animation, enabled) in &mut self.animations {
+-                *enabled = animation.passes_conditions(no_gc);
++            for (animation, state) in &mut self.animations {
++                state.enabled = animation.passes_conditions(no_gc);
+             }
+             self.tree_changed = false;
+         }
++    }
++
++    fn sample(&mut self, no_gc: &NoGC, time: f64) {
++        if self.sampled_at == Some(time) {
++            return;
++        }
++        self.clear_samples();
++        self.sampled_at = Some(time);
++        self.needs_tick = false;
++        self.update_tree(no_gc);
+         let mut active = Vec::new();
+-        for (animation, enabled) in &self.animations {
+-            if !enabled {
++        for (animation, state) in &self.animations {
++            if !state.enabled {
+                 continue;
+             }
+             if let Some(progress) = animation.with_timing(|timing| {
+@@ -381,7 +386,8 @@ impl SVGSVGElement {
+         let first = {
+             let mut slot = self.animations().borrow_mut();
+             let set = slot.get_or_insert_with(Default::default);
+-            set.animations.insert(Dom::from_ref(animation), false);
++            set.animations
++                .insert(Dom::from_ref(animation), AnimationState::default());
+             set.tree_changed = true;
+             set.clear_samples();
+             set.animations.len() == 1
+diff --git a/components/script/dom/svg/animation/events.rs b/components/script/dom/svg/animation/events.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce90dd4db561132c9bd867f114c54e60fa9efcf0
+--- /dev/null
++++ b/components/script/dom/svg/animation/events.rs
+@@ -0,0 +1,105 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! SVG timing events are generated by timeline changes, independently of
++//! presentation sampling, which can also happen during a DOM getter.
++
++use js::context::NoGC;
++use script_bindings::refcounted::Trusted;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::event::Event;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::svg::svganimationelement::SVGAnimationElement;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
++use crate::dom::timeevent::TimeEvent;
++
++#[derive(Default, JSTraceable, MallocSizeOf)]
++pub(super) struct AnimationState {
++    /// Cached ancestor conditional processing result.
++    pub(super) enabled: bool,
++    active_begin: Option<f64>,
++}
++
++#[derive(Default)]
++struct PendingEvents(Vec<(Trusted<SVGAnimationElement>, &'static str)>);
++
++impl PendingEvents {
++    /// A script can register listeners after setCurrentTime returns.
++    /// Dispatch asynchronously, with no outstanding timeline borrows.
++    fn queue(self, root: &SVGSVGElement) {
++        if self.0.is_empty() {
++            return;
++        }
++        let document = Trusted::new(&*root.owner_document());
++        root.owner_global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(svg_time_events: move |cx| {
++                let document = document.root();
++                for (target, name) in self.0 {
++                    let animation = target.root();
++                    if !document.is_fully_active() ||
++                        !animation.upcast::<Node>().is_connected() ||
++                        animation.owner_document() != document
++                    {
++                        continue;
++                    }
++                    let event = TimeEvent::new(cx, document.window(), Atom::from(name), 0);
++                    event.upcast::<Event>().fire(cx, animation.upcast());
++                }
++            }));
++    }
++}
++
++impl AnimationState {
++    fn transition(
++        &mut self,
++        animation: &SVGAnimationElement,
++        begin: Option<f64>,
++        events: &mut PendingEvents,
++    ) {
++        if self.active_begin == begin {
++            return;
++        }
++        if self.active_begin.is_some() {
++            events.0.push((Trusted::new(animation), "endEvent"));
++        }
++        if begin.is_some() {
++            events.0.push((Trusted::new(animation), "beginEvent"));
++        }
++        self.active_begin = begin;
++    }
++}
++
++impl SVGSVGElement {
++    /// Only intervals active on either side of a seek produce timing events.
++    /// Intervals skipped entirely and intermediate repeats do not.
++    /// <https://www.w3.org/TR/SMIL3/smil-timing.html#Timing-HyperlinksAndTiming>
++    pub(in crate::dom::svg) fn seek_svg_animations(&self, no_gc: &NoGC, previous: f64, time: f64) {
++        let mut events = PendingEvents::default();
++        {
++            let mut slot = self.animations().borrow_mut();
++            let Some(set) = slot.as_mut() else { return };
++            if time < previous {
++                set.rewind(previous, time);
++            }
++            set.update_tree(no_gc);
++            for (animation, state) in &mut set.animations {
++                if !state.enabled {
++                    continue;
++                }
++                let begin = animation.with_timing(|timing| {
++                    timing
++                        .last_interval(time)
++                        .filter(|interval| time < interval.end)
++                        .map(|interval| interval.begin)
++                });
++                state.transition(animation, begin, &mut events);
++            }
++        }
++        events.queue(self);
++    }
++}
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index d407bca03fd0c88d108d048ee5072c244edb9e76..c9c861c841539ae448d627af72a5e40af08e0240 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -149,11 +149,8 @@ impl SVGSVGElement {
+         }
+         let now = self.owner_document().current_animation_timeline_value();
+         let previous = clock.time_at(now);
+-        if let Some(time) = seek &&
+-            time < previous &&
+-            let Some(set) = self.animations.borrow().as_ref()
+-        {
+-            set.rewind(previous, time);
++        if let Some(time) = seek {
++            self.seek_svg_animations(no_gc, previous, time);
+         }
+         self.clock.set(AnimationClock {
+             time: seek.unwrap_or(previous),
