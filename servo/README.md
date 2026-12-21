@@ -623,6 +623,8 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 562. **Resolve the root line strut after shaping ordinary text.** Look up the root font early only when text autospace needs its advance during segmentation.
 563. **Schedule animation work on otherwise idle frames.** Check tracked effects and pending events in the existing frame scheduling path without changing its cadence.
 564. **Apply line limits to button content.** Reuse the distinction between compressible controls and buttons when checking the line limit.
+565. **Report missing structured clone objects as read failures.** Reject missing object tables, absent entries and invalid indices through the existing clone error path.
+566. **Keep serialized platform objects with classic history entries.** Retain the object tables on the document and read a fresh copy on each traversal. Plain JavaScript state continues to use the resource thread.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1008,3 +1010,19 @@ The [full siblingsubtree run](results/full/siblingsubtree.json.xz) passed 98,575
 The [paired rerun](results/batches/gridaxes-siblingsubtree.json.gz) covered all 67 pages that lost a pass at either level or newly reported an error, timeout or crash. It reproduced 24 of the 42 page losses and 21 of the 97 assertion losses. In three Canvas layer tests the test pixels never changed. Both builds lack `beginLayer`, and the reference started painting shadows. Those losses remain in the score.
 
 Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred at stage 265. Two of the 12 new reports reproduced in the paired run. Both involve `font-size: math` on an offscreen canvas, on the page and in a worker. Toggling the MathML preference at the boundary reproduced the failure independently of the Canvas shadow and pattern patches.
+
+### First 531 patches
+
+The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135. Servo needs 6,565 more net passes to exceed the pinned Ladybird score.
+
+All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
+
+The [paired rerun](results/batches/siblingsubtree-canvasmath-losses.json.gz) covered all 97 pages that lost a pass at either level or newly reported an error, timeout or crash. Fourteen of 28 page losses and 59 of 135 assertion losses repeated. Another 30 assertion losses appeared on the rerun. Thirteen previous crash reports cleared and eight new ones appeared, for nine total. Only the history traversal crash repeated among the eight new reports.
+
+Later focused checks recovered the file input and popover inside clamped lines, the flex baseline during font loading and two shape gradient cases. Dynamic MathML operator spacing and an SVG paragraph background still need corrections. The [support table](results/progress.md) keeps every original full result, including failures subsequently resolved in focused runs.
+
+### History object restoration
+
+Stage 432 lets the history traversal test reach a state containing ImageData. Reading that state without its object table could stop Servo. Stages 565 and 566 handle missing data as a clone read failure and retain the tables with the live document. State after a full document eviction remains outside this change.
+
+The [77-page comparison](results/focused/historyobjects.json.gz) kept all 70 URL passes and gained 28 passing assertions. The history test now reaches 28 of 29 assertions before timing out on traversal order. It receives no URL pass credit. In a separate same-origin iframe check, the guard alone restored the original pixel values on 0 of 8 traversals. Retaining the table restored them on all 8, including after an earlier result was mutated.
