@@ -1,0 +1,516 @@
+Subject: [PATCH] servo: Handle intercepted navigations in the active document
+
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index 9d4484b5120a4b4459e57e9fc5a417e80e6ec688..fbc1ae6e7757019314dfaa6a5c806a425cfb978a 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -250,6 +250,13 @@ impl History {
+         ) {
+             return false;
+         }
++        self.commit_navigation(cx, url, replace);
++        true
++    }
++
++    /// Reuse the URL and history update for intercepted navigations. They do
++    /// not run the normal fragment scrolling, popstate or hashchange steps.
++    pub(super) fn commit_navigation(&self, cx: &mut JSContext, url: &ServoUrl, replace: bool) {
+         let behavior = if replace {
+             if let Some(id) = self.state_id.get() {
+                 self.remove_states(vec![id]);
+@@ -260,7 +267,7 @@ impl History {
+         };
+         let state_id = self.update_entry(url, behavior);
+         self.window.Document().set_url(url.clone());
+-        // A fragment navigation has no classic history API state.
++        // Only pushState and replaceState supply classic history API state.
+         self.state.set(NullValue());
+         self.navigation.update(
+             cx,
+@@ -270,7 +277,6 @@ impl History {
+             behavior == PushOrReplace::Replace,
+             false,
+         );
+-        true
+     }
+ 
+     pub(crate) fn remove_states(&self, states: Vec<HistoryStateId>) {
+diff --git a/components/script/dom/window/navigateevent.rs b/components/script/dom/window/navigateevent.rs
+index 86cb47ae0507e67a46b8c4cb7e8e2afb453915cf..3178d96e6087b7830d69af7f44e8616983e4828b 100644
+--- a/components/script/dom/window/navigateevent.rs
++++ b/components/script/dom/window/navigateevent.rs
+@@ -2,23 +2,29 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::jsapi::Heap;
+ use js::jsval::{JSVal, UndefinedValue};
+ use js::rust::{HandleObject, MutableHandleValue};
++use script_bindings::cell::DomRefCell;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use stylo_atoms::Atom;
+ 
+ use crate::dom::abortsignal::AbortSignal;
++use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::{
+-    NavigateEventInit, NavigateEventMethods,
++    NavigateEventInit, NavigateEventMethods, NavigationInterceptHandler, NavigationInterceptOptions,
+ };
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::error::{Error, ErrorResult, ErrorToJsval};
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::element::Element;
+@@ -26,9 +32,18 @@ use crate::dom::event::Event;
+ use crate::dom::formdata::FormData;
+ use crate::dom::navigationdestination::NavigationDestination;
+ use crate::dom::node::NodeTraits;
++use crate::dom::promise::{Promise, RootedPromise};
+ use crate::dom::window::Window;
+ use crate::navigation::NavigationSource;
+ 
++#[derive(Clone, Copy, Eq, JSTraceable, MallocSizeOf, PartialEq)]
++enum InterceptionState {
++    None,
++    Intercepted,
++    Committed,
++    Finished,
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#the-navigateevent-interface>
+ #[dom_struct]
+ pub(crate) struct NavigateEvent {
+@@ -45,6 +60,8 @@ pub(crate) struct NavigateEvent {
+     info: Heap<JSVal>,
+     has_ua_visual_transition: bool,
+     source_element: Option<Dom<Element>>,
++    interception: Cell<InterceptionState>,
++    handlers: DomRefCell<Vec<TracedCallback<NavigationInterceptHandler>>>,
+ }
+ 
+ impl NavigateEvent {
+@@ -66,7 +83,65 @@ impl NavigateEvent {
+             info: Heap::default(),
+             has_ua_visual_transition: false,
+             source_element: None,
++            interception: Cell::new(InterceptionState::None),
++            handlers: DomRefCell::new(Vec::new()),
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#perform-shared-checks>
++    fn check_interception(&self) -> ErrorResult {
++        if !self.global().as_window().Document().is_fully_active() {
++            return Err(Error::InvalidState(None));
+         }
++        if !self.event.IsTrusted() {
++            return Err(Error::Security(None));
++        }
++        if self.event.DefaultPrevented() {
++            return Err(Error::InvalidState(None));
++        }
++        Ok(())
++    }
++
++    pub(crate) fn intercepted(&self) -> bool {
++        self.interception.get() != InterceptionState::None
++    }
++
++    pub(super) fn commit(&self) {
++        self.interception.set(InterceptionState::Committed);
++    }
++
++    pub(super) fn finish(&self) {
++        if self.intercepted() {
++            self.interception.set(InterceptionState::Finished);
++        }
++    }
++
++    pub(super) fn run_handlers(&self, cx: &mut JSContext) -> Vec<RootedPromise> {
++        if self.handlers.borrow().is_empty() {
++            return Vec::new();
++        }
++        // Each callback can start another navigation or detach the document.
++        // Root the snapshot and release the list before invoking any of them.
++        let handlers: Vec<_> = self
++            .handlers
++            .borrow()
++            .iter()
++            .map(|handler| handler.root(cx))
++            .collect();
++        self.handlers.borrow_mut().clear();
++        handlers
++            .into_iter()
++            .map(|handler| {
++                handler
++                    .Call__(cx, ExceptionHandling::Rethrow)
++                    .unwrap_or_else(|error| {
++                        let global = self.global();
++                        rooted!(&in(cx) let mut reason = UndefinedValue());
++                        error.to_jsval(cx, &global, reason.handle_mut());
++                        Promise::new_rejected(cx, &global, reason.handle())
++                    })
++            })
++            .collect()
+     }
+ 
+     pub(super) fn new(
+@@ -190,6 +265,22 @@ impl NavigateEventMethods<crate::DomTypeHolder> for NavigateEvent {
+         self.source_element.as_ref().map(Dom::as_rooted)
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigateevent-intercept>
++    fn Intercept(&self, options: &NavigationInterceptOptions) -> ErrorResult {
++        self.check_interception()?;
++        if !self.can_intercept {
++            return Err(Error::Security(None));
++        }
++        if !self.event.dispatching() {
++            return Err(Error::InvalidState(None));
++        }
++        self.interception.set(InterceptionState::Intercepted);
++        if let Some(handler) = &options.handler {
++            self.handlers.borrow_mut().push(handler.clone());
++        }
++        Ok(())
++    }
++
+     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
+     fn IsTrusted(&self) -> bool {
+         self.event.IsTrusted()
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 46b81e94d3e8fc3853e6aa630400c684f5a01d3c..0cce6a9be24cdf84da2d32e9d0a29856faa30f6b 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -7,9 +7,11 @@ use std::cell::Cell;
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::jsval::UndefinedValue;
++use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
++use script_bindings::settings_stack::run_a_script;
+ use servo_base::id::HistoryStateId;
+ use servo_constellation_traits::NavigationHistoryBehavior as HistoryBehavior;
+ use servo_url::ServoUrl;
+@@ -22,11 +24,11 @@ use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
+     NavigationReloadOptions, NavigationResult, NavigationType, NavigationUpdateCurrentEntryOptions,
+ };
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+-use crate::dom::bindings::error::{Error, ErrorResult, ErrorToJsval};
++use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, ErrorToJsval};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot, MutNullableDom};
+-use crate::dom::bindings::str::{DOMString, USVString};
++use crate::dom::bindings::str::USVString;
+ use crate::dom::bindings::trace::RootedTraceableBox;
+ use crate::dom::errorevent::ErrorEvent;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+@@ -37,6 +39,7 @@ use crate::dom::navigationcurrententrychangeevent::NavigationCurrentEntryChangeE
+ use crate::dom::navigationdestination::NavigationDestination;
+ use crate::dom::navigationhistoryentry::{NavigationHistoryEntry, NavigationState};
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::window::Window;
+ use crate::navigation::{NavigationSource, navigate_with_source};
+ use crate::realms::enter_auto_realm;
+@@ -205,7 +208,36 @@ impl NavigationHistory {
+             kind == NavigationKind::Fragment && current_url.fragment() != url.fragment(),
+             source,
+         );
+-        navigation.dispatch_navigate(cx, &event)
++        if !navigation.dispatch_navigate(cx, &event) {
++            return false;
++        }
++        if !event.intercepted() {
++            return true;
++        }
++
++        // An intercepted document load commits in the current document.
++        // No network navigation is started. The classic history methods
++        // continue with their own serialized state and the same update path.
++        event.commit();
++        match kind {
++            NavigationKind::History => return true,
++            NavigationKind::Fragment | NavigationKind::Document => {
++                navigation.history.commit_navigation(cx, url, replace);
++            },
++            NavigationKind::Reload => {
++                if let Some(current) = navigation.GetCurrentEntry(cx) {
++                    current.set_state(event.Destination().state());
++                    navigation.entry_changed(
++                        cx,
++                        NavigationType::Reload,
++                        &current,
++                        Some(&event),
++                        Vec::new(),
++                    );
++                }
++            },
++        }
++        false
+     }
+ 
+     /// The constellation identifies the destination by session history state,
+@@ -296,36 +328,12 @@ impl NavigationHistory {
+             entry.remove_from_entries();
+         }
+         if let (Some(navigation), Some(from)) = (navigation, previous) {
+-            if navigation.method.borrow().is_some() {
+-                let entry = self.entry(cx, window, index);
+-                navigation.commit_method(cx, &entry);
+-            }
+             let kind = if replace {
+                 NavigationType::Replace
+             } else {
+                 NavigationType::Push
+             };
+-            NavigationCurrentEntryChangeEvent::dispatch(
+-                cx,
+-                window,
+-                navigation.upcast(),
+-                Some(kind),
+-                &from,
+-            );
+-            if let Some(event) = event {
+-                navigation.global().enqueue_microtask(
+-                    cx,
+-                    Box::new(FinishNavigation {
+-                        navigation: Dom::from_ref(&navigation),
+-                        event: Dom::from_ref(&event),
+-                    }),
+-                );
+-            }
+-        }
+-        for entry in disposed {
+-            entry
+-                .upcast::<EventTarget>()
+-                .fire_event(cx, Atom::from("dispose"));
++            navigation.entry_changed(cx, kind, &from, event.as_deref(), disposed);
+         }
+     }
+ }
+@@ -445,6 +453,72 @@ impl Navigation {
+         }
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#update-the-navigation-api-entries-for-a-same-document-navigation>
++    fn entry_changed(
++        &self,
++        cx: &mut JSContext,
++        kind: NavigationType,
++        from: &NavigationHistoryEntry,
++        event: Option<&NavigateEvent>,
++        disposed: Vec<DomRoot<NavigationHistoryEntry>>,
++    ) {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        // Keep a script execution context until currententrychange, the
++        // intercept handlers and dispose have all run, even for a user click.
++        run_a_script::<crate::DomTypeHolder, _, _>(&mut realm.current_realm(), &global, |cx| {
++            if event.is_some() &&
++                let Some(entry) = self.GetCurrentEntry(cx)
++            {
++                self.commit_method(cx, &entry);
++            }
++            NavigationCurrentEntryChangeEvent::dispatch(
++                cx,
++                global.as_window(),
++                self.upcast(),
++                Some(kind),
++                from,
++            );
++            if let Some(event) = event &&
++                self.ongoing == Some(event)
++            {
++                self.run_handlers(cx, event);
++            }
++            for entry in disposed {
++                entry
++                    .upcast::<EventTarget>()
++                    .fire_event(cx, Atom::from("dispose"));
++            }
++        });
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#navigate-event-intercept-commit-handler-steps>
++    fn run_handlers(&self, cx: &mut CurrentRealm, event: &NavigateEvent) {
++        let promises = event.run_handlers(cx);
++        let global = self.global();
++        let finish = FinishNavigation {
++            navigation: Dom::from_ref(self),
++            event: Dom::from_ref(event),
++            remaining: Cell::new(promises.len()),
++        };
++        if promises.is_empty() {
++            global.enqueue_microtask(cx, Box::new(finish));
++            return;
++        }
++
++        // All fulfillment values are ignored. A shared reaction only needs
++        // the number of pending handlers, not a list of retained JS values.
++        let handler = PromiseNativeHandler::new(
++            cx,
++            &global,
++            Some(Box::new(finish.clone())),
++            Some(Box::new(RejectNavigation(finish))),
++        );
++        for promise in promises {
++            promise.append_native_handler(cx, &handler);
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#inner-navigate-event-firing-algorithm>
+     fn dispatch_navigate(&self, cx: &mut JSContext, event: &NavigateEvent) -> bool {
+         self.ongoing.set(Some(event));
+@@ -471,39 +545,47 @@ impl Navigation {
+         let cx = &mut realm.current_realm();
+         rooted!(&in(cx) let mut reason = UndefinedValue());
+         Error::Abort(None).to_jsval(cx, &global, reason.handle_mut());
++        self.abort_with_reason(cx, event, reason.handle());
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#abort-a-navigate-event>
++    fn abort_with_reason(&self, cx: &mut CurrentRealm, event: &NavigateEvent, reason: HandleValue) {
++        let global = self.global();
+         let promises = self.method.borrow_mut().take().map(|method| {
+             let committed = (!method.entry.is_some()).then(|| method.committed.root(cx));
+             (committed, method.finished.root(cx))
+         });
+-        event.Signal().signal_abort(cx, reason.handle());
++        event.Signal().signal_abort(cx, reason);
+         if let Some((committed, finished)) = promises {
+             if let Some(committed) = committed {
+-                committed.reject(cx, reason.handle());
++                committed.reject(cx, reason);
+             }
+-            finished.reject(cx, reason.handle());
++            finished.reject(cx, reason);
+         }
++        let info = ErrorInfo::from_value(cx, reason);
+         let error = ErrorEvent::new(
+             cx,
+             &global,
+             Atom::from("navigateerror"),
+             EventBubbles::DoesNotBubble,
+             EventCancelable::NotCancelable,
+-            DOMString::from("AbortError"),
+-            DOMString::new(),
+-            0,
+-            0,
+-            reason.handle(),
++            info.message.as_str().into(),
++            info.filename.as_str().into(),
++            info.lineno,
++            info.column,
++            reason,
+         );
+         error.upcast::<Event>().fire(cx, self.upcast());
+     }
+ }
+ 
+ /// <https://html.spec.whatwg.org/multipage/#navigate-event-intercept-commit-handler-steps>
+-#[derive(JSTraceable, MallocSizeOf)]
++#[derive(Clone, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ struct FinishNavigation {
+     navigation: Dom<Navigation>,
+     event: Dom<NavigateEvent>,
++    remaining: Cell<usize>,
+ }
+ 
+ impl MicrotaskRunnable for FinishNavigation {
+@@ -521,6 +603,7 @@ impl MicrotaskRunnable for FinishNavigation {
+         let global = self.navigation.global();
+         if global.as_window().Document().is_fully_active() {
+             let mut realm = enter_auto_realm(cx, &*global);
++            self.event.finish();
+             if let Some((promise, entry)) = result {
+                 promise.resolve_native(&mut realm, &entry);
+             }
+@@ -531,6 +614,35 @@ impl MicrotaskRunnable for FinishNavigation {
+     }
+ }
+ 
++impl Callback for FinishNavigation {
++    fn callback(&self, cx: &mut CurrentRealm, _value: HandleValue) {
++        self.remaining.set(self.remaining.get() - 1);
++        if self.remaining.get() == 0 {
++            self.handler(cx);
++        }
++    }
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct RejectNavigation(FinishNavigation);
++
++impl Callback for RejectNavigation {
++    /// <https://html.spec.whatwg.org/multipage/#process-navigate-event-handler-failure>
++    fn callback(&self, cx: &mut CurrentRealm, reason: HandleValue) {
++        let navigation = &*self.0.navigation;
++        let event = &*self.0.event;
++        if navigation.ongoing != Some(event) ||
++            !navigation.global().as_window().Document().is_fully_active()
++        {
++            return;
++        }
++        navigation.ongoing.set(None);
++        event.finish();
++        navigation.abort_with_reason(cx, event, reason);
++    }
++}
++
+ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigation-entries>
+     fn Entries(&self, cx: &mut JSContext) -> Vec<DomRoot<NavigationHistoryEntry>> {
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index c470d4ceb88ce4be87abc01adf4cdfe77bad348b..23d9f1026d7469b3119d0f64a406f57735fb018e 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -572,7 +572,10 @@ pub(crate) fn navigate_with_source(
+                 source,
+             ) {
+                 if window_proxy.parent().is_some() &&
+-                    history.navigation_history().ongoing_event().is_none()
++                    history
++                        .navigation_history()
++                        .ongoing_event()
++                        .is_none_or(|event| event.intercepted())
+                 {
+                     window_proxy.stop_delaying_load_events_mode();
+                 }
+diff --git a/components/script_bindings/webidls/NavigateEvent.webidl b/components/script_bindings/webidls/NavigateEvent.webidl
+index 7ca437ce334008fbdddd9c693765ea012f055633..46173024c02b1786dabdee3fc74073182e262eb6 100644
+--- a/components/script_bindings/webidls/NavigateEvent.webidl
++++ b/components/script_bindings/webidls/NavigateEvent.webidl
+@@ -18,6 +18,8 @@ interface NavigateEvent : Event {
+   readonly attribute any info;
+   readonly attribute boolean hasUAVisualTransition;
+   readonly attribute Element? sourceElement;
++
++  [Throws] undefined intercept(optional NavigationInterceptOptions options = {});
+ };
+ 
+ dictionary NavigateEventInit : EventInit {
+@@ -33,3 +35,9 @@ dictionary NavigateEventInit : EventInit {
+   boolean hasUAVisualTransition = false;
+   Element? sourceElement = null;
+ };
++
++dictionary NavigationInterceptOptions {
++  NavigationInterceptHandler handler;
++};
++
++callback NavigationInterceptHandler = Promise<undefined> ();
