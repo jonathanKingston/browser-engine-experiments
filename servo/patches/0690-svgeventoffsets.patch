@@ -1,0 +1,192 @@
+Subject: [PATCH] servo: Parse event offsets and escaped SVG IDs
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 74d2a727e837e9f5a94d69a9b170924c5b85dd1b..671310fe49a4ad84ffcc9609c439c2954f1bdea1 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -113,17 +113,19 @@ impl InstanceTimes {
+     }
+ }
+ 
++fn signed_clock_value(item: &str) -> Option<f64> {
++    let item = item.trim();
++    if let Some(time) = item.strip_prefix('-') {
++        Some(-clock_value(time.trim_start())?)
++    } else {
++        clock_value(item.strip_prefix('+').unwrap_or(item).trim_start())
++    }
++}
++
+ fn offsets(input: &str, instances: &[f64]) -> Vec<f64> {
+     let mut offsets: Vec<_> = input
+         .split(';')
+-        .filter_map(|item| {
+-            let item = item.trim();
+-            if let Some(time) = item.strip_prefix('-') {
+-                Some(-clock_value(time.trim_start())?)
+-            } else {
+-                clock_value(item.strip_prefix('+').unwrap_or(item).trim_start())
+-            }
+-        })
++        .filter_map(signed_clock_value)
+         .chain(instances.iter().copied())
+         .collect();
+     offsets.sort_unstable_by(f64::total_cmp);
+diff --git a/components/script/dom/svg/animation/conditions.rs b/components/script/dom/svg/animation/conditions.rs
+index 19232b741b48b9b9ada37e495c4a41cb2dd4ebb7..4ec5638c5a3786e2b11a663d6c17ed8d7de390be 100644
+--- a/components/script/dom/svg/animation/conditions.rs
++++ b/components/script/dom/svg/animation/conditions.rs
+@@ -10,12 +10,53 @@ use rustc_hash::FxHashMap;
+ use stylo_atoms::Atom;
+ 
+ use super::events::PendingEvents;
+-use super::{AnimationSet, InstanceKind, attribute};
++use super::{AnimationSet, InstanceKind, attribute, signed_clock_value};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::element::Element;
+ use crate::dom::svg::svganimationelement::SVGAnimationElement;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
++/// Preserve escaped dots in ID references and distinguish decimal offsets
++/// from event separators. Syncbase references follow the same grammar.
++/// <https://www.w3.org/TR/SMIL3/smil-timing.html#Timing-ParsingTimingSpecifiers>
++struct TimingReference<'a> {
++    id: &'a str,
++    symbol: &'a str,
++    offset: f64,
++}
++
++impl<'a> TimingReference<'a> {
++    fn parse(item: &'a str) -> Option<Self> {
++        let item = item.trim();
++        let separator = item
++            .match_indices('.')
++            .find(|(i, _)| !item[..*i].ends_with('\\'))?
++            .0;
++        let id = &item[..separator];
++        if id.is_empty() || id.contains(char::is_whitespace) {
++            return None;
++        }
++        let symbol = &item[separator + 1..];
++        let (symbol, offset) = if let Some(sign) = symbol.find(['+', '-']) {
++            (
++                symbol[..sign].trim_end(),
++                signed_clock_value(&symbol[sign..])?,
++            )
++        } else {
++            (symbol, 0.)
++        };
++        Some(Self { id, symbol, offset })
++    }
++
++    fn source_id(&self) -> Atom {
++        if self.id.contains('\\') {
++            Atom::from(self.id.replace('\\', ""))
++        } else {
++            Atom::from(self.id)
++        }
++    }
++}
++
+ #[derive(MallocSizeOf)]
+ struct EventCondition {
+     // Rebuild the index on every change to the ordered animation set.
+@@ -23,6 +64,32 @@ struct EventCondition {
+     kind: InstanceKind,
+     name: Atom,
+     repeat: Option<i32>,
++    offset: f64,
++}
++
++impl EventCondition {
++    fn parse(reference: &TimingReference, target: usize, kind: InstanceKind) -> Option<Self> {
++        let (name, repeat) = match reference.symbol {
++            "beginEvent" | "endEvent" | "repeatEvent" => (reference.symbol, None),
++            symbol => {
++                // The first repeat follows the initial simple duration.
++                let iteration = symbol
++                    .strip_prefix("repeat(")?
++                    .strip_suffix(')')
++                    .filter(|n| n.bytes().all(|c| c.is_ascii_digit()))
++                    .and_then(|n| n.parse::<i32>().ok())
++                    .filter(|n| *n > 0)?;
++                ("repeatEvent", Some(iteration))
++            },
++        };
++        Some(Self {
++            target,
++            kind,
++            name: Atom::from(name),
++            repeat,
++            offset: reference.offset,
++        })
++    }
+ }
+ 
+ #[derive(Default, MallocSizeOf)]
+@@ -33,42 +100,17 @@ impl EventConditions {
+         let mut conditions = Self::default();
+         for (target, animation) in set.animations.keys().enumerate() {
+             for (name, kind) in [("begin", InstanceKind::Begin), ("end", InstanceKind::End)] {
+-                let _ =
+-                    attribute(animation.upcast(), name, |text| {
+-                        for item in text.split(';') {
+-                            let Some((source, event)) = item.trim().split_once('.') else {
+-                                continue;
+-                            };
+-                            if source.is_empty() {
+-                                continue;
+-                            }
+-                            // The first repeat follows the initial simple duration.
+-                            // A terminal interval boundary is an end, not a repeat.
+-                            let (event, repeat) = match event {
+-                                "beginEvent" | "endEvent" | "repeatEvent" => (event, None),
+-                                _ => {
+-                                    let Some(iteration) = event
+-                                        .strip_prefix("repeat(")
+-                                        .and_then(|n| n.strip_suffix(')'))
+-                                        .filter(|n| n.bytes().all(|c| c.is_ascii_digit()))
+-                                        .and_then(|n| n.parse::<i32>().ok())
+-                                        .filter(|n| *n > 0)
+-                                    else {
+-                                        continue;
+-                                    };
+-                                    ("repeatEvent", Some(iteration))
+-                                },
+-                            };
+-                            conditions.0.entry(Atom::from(source)).or_default().push(
+-                                EventCondition {
+-                                    target,
+-                                    kind,
+-                                    name: Atom::from(event),
+-                                    repeat,
+-                                },
+-                            );
++                let _ = attribute(animation.upcast(), name, |text| {
++                    for item in text.split(';').filter_map(TimingReference::parse) {
++                        if let Some(condition) = EventCondition::parse(&item, target, kind) {
++                            conditions
++                                .0
++                                .entry(item.source_id())
++                                .or_default()
++                                .push(condition);
+                         }
+-                    });
++                    }
++                });
+             }
+         }
+         conditions
+@@ -116,7 +158,11 @@ impl SVGSVGElement {
+             let Some((target, state)) = set.animations.get_index_mut(condition.target) else {
+                 continue;
+             };
+-            if state.enabled && target.record_instance(condition.kind, time, time) {
++            let instance = time + condition.offset;
++            if state.enabled &&
++                instance.is_finite() &&
++                target.record_instance(condition.kind, time, instance)
++            {
+                 target.with_timing(|timing| state.advance(target, timing, now, &mut events));
+                 changed = true;
+             }
