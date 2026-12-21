@@ -449,6 +449,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 388. **Expose motion paths in experimental builds.** The default shell preference remains off.
 389. **Reuse one idle database reader for read-only batches.** The cache retains a connection without a live transaction. Concurrent readers still open their own connections.
 390. **Resolve grid track flags while computing item indices.** Fold the aspect ratio and baseline checks into the existing item traversal and share index resolution with grid lanes.
+391. **Paint Canvas 2D shadows from the source alpha in bitmap space.** Use the source alpha and the bitmap shadow offset before painting the foreground. See the [shadow checks](bench/canvas-shadows.html) and [stress test](bench/canvas-shadow-stress.html).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -704,6 +705,10 @@ Two pages in the 376-URL reader pair lost the complete-event assertion. Four rer
 ### Source formatting and measured revisions
 
 For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
+
+### Cross-platform checks
+
+[Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
 
 ## Replay a patch
 
