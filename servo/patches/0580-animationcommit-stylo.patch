@@ -1,0 +1,184 @@
+Subject: [PATCH] stylo: Commit animated values to inline style
+
+diff --git a/style/servo/animation.rs b/style/servo/animation.rs
+index 3eaf91de2b393f77455690389fadfad7e33a6608..9bab78180ad41e7bd189c08077261d17e8bd4075 100644
+--- a/style/servo/animation.rs
++++ b/style/servo/animation.rs
+@@ -40,7 +40,7 @@ use std::fmt;
+ 
+ mod script;
+ use self::script::ScriptAnimationSet;
+-pub use self::script::{ScriptKeyframe, ScriptOrder, ScriptSample, ScriptUpdate};
++pub use self::script::{AnimationCommit, ScriptKeyframe, ScriptOrder, ScriptSample, ScriptUpdate};
+ 
+ /// Represents an animation for a given property.
+ #[derive(Clone, Debug, MallocSizeOf)]
+diff --git a/style/servo/animation/script.rs b/style/servo/animation/script.rs
+index 730f86840720a1f3fcade9b3078ebc97250538a0..696ad84969d494cc606c4e0d515de5172b252f63 100644
+--- a/style/servo/animation/script.rs
++++ b/style/servo/animation/script.rs
+@@ -14,13 +14,17 @@ use super::{
+     interpolate_values,
+ };
+ use crate::FxHashMap;
+-use crate::context::{CascadeInputs, SharedStyleContext};
++use crate::context::{CascadeInputs, SharedStyleContext, StyleContext, ThreadLocalStyleContext};
+ use crate::derives::*;
+-use crate::dom::TElement;
++use crate::dom::{TElement, TNode};
+ use crate::logical_geometry::WritingMode;
+-use crate::properties::{ComputedValues, OwnedPropertyDeclarationId, PropertyDeclarationBlock};
++use crate::properties::{
++    ComputedValues, OwnedPropertyDeclarationId, PropertyDeclaration, PropertyDeclarationBlock,
++    PropertyDeclarationIdSet,
++};
+ use crate::selector_parser::PseudoElement;
+-use crate::style_resolver::{PrimaryStyle, StyleResolverForElement};
++use crate::style_resolver::{PrimaryStyle, PseudoElementResolution, StyleResolverForElement};
++use crate::stylist::RuleInclusion;
+ use crate::values::animated::{Animate, Procedure};
+ use crate::values::computed::TimingFunction;
+ use crate::values::generics::easing::BeforeFlag;
+@@ -128,15 +132,7 @@ impl ElementAnimationSet {
+             },
+             Err(index) => index,
+         };
+-        effects.insert(
+-            index,
+-            ScriptAnimation {
+-                order,
+-                keyframes: keyframes(),
+-                sample,
+-                tracks: Vec::new(),
+-            },
+-        );
++        effects.insert(index, ScriptAnimation::new(order, sample, keyframes()));
+         ScriptUpdate::Keyframes
+     }
+ 
+@@ -210,16 +206,7 @@ impl ElementAnimationSet {
+             return;
+         };
+ 
+-        // Old samples must not become their own underlying value on restyle.
+-        let base = context
+-            .stylist
+-            .rule_tree()
+-            .remove_animation_rules(style.rules())
+-            .map(|rules| {
+-                let mut inputs = CascadeInputs::new_from_style(style);
+-                inputs.rules = Some(rules);
+-                cascade_keyframe_style(resolver, inputs, pseudo)
+-            });
++        let base = underlying_style(context, style, resolver, pseudo);
+         let base = base.as_ref().unwrap_or(style);
+         script.writing_mode = Some(base.writing_mode);
+         for effect in &mut script.effects {
+@@ -229,7 +216,107 @@ impl ElementAnimationSet {
+     }
+ }
+ 
++// Old samples must not become their own underlying value on restyle or
++// when committing an effect partway through its stack.
++fn underlying_style<E: TElement>(
++    context: &SharedStyleContext,
++    style: &Arc<ComputedValues>,
++    resolver: &mut StyleResolverForElement<E>,
++    pseudo: Option<(&PseudoElement, &PrimaryStyle)>,
++) -> Option<Arc<ComputedValues>> {
++    let rules = context
++        .stylist
++        .rule_tree()
++        .remove_animation_rules(style.rules())?;
++    let mut inputs = CascadeInputs::new_from_style(style);
++    inputs.rules = Some(rules);
++    Some(cascade_keyframe_style(resolver, inputs, pseudo))
++}
++
++/// A snapshot of the partial effect stack for Animation.commitStyles().
++/// This is never installed in the document or used by a subsequent tick.
++pub struct AnimationCommit {
++    properties: PropertyDeclarationIdSet,
++    effects: Vec<ScriptAnimation>,
++}
++
++impl AnimationCommit {
++    /// Only the requested effect's physical longhands and custom properties
++    /// may be written to the target's inline style.
++    pub fn new(properties: PropertyDeclarationIdSet) -> Self {
++        Self {
++            properties,
++            effects: Vec::new(),
++        }
++    }
++
++    /// Skip effects on unrelated properties before copying any keyframes.
++    pub fn properties(&self) -> &PropertyDeclarationIdSet {
++        &self.properties
++    }
++
++    /// Append a contributing effect in composite order. CSS effects already
++    /// have their computed keyframes when exposed to script.
++    pub fn push(
++        &mut self,
++        order: ScriptOrder,
++        sample: ScriptSample,
++        keyframes: Vec<ScriptKeyframe>,
++    ) {
++        self.effects
++            .push(ScriptAnimation::new(order, sample, keyframes));
++    }
++
++    /// Resolve the snapshot with the same cascade and interpolation as live
++    /// effects. The requested animation need not currently be in effect.
++    /// <https://drafts.csswg.org/web-animations-1/#commit-computed-styles>
++    pub fn resolve<E: TElement>(
++        self,
++        element: E,
++        shared: &SharedStyleContext,
++        style: &Arc<ComputedValues>,
++    ) -> Vec<PropertyDeclaration> {
++        let mut local = ThreadLocalStyleContext::new();
++        local.current_dom_depth = element.as_node().depth();
++        let mut context = StyleContext {
++            shared,
++            thread_local: &mut local,
++        };
++        let mut resolver = StyleResolverForElement::new(
++            element,
++            &mut context,
++            RuleInclusion::All,
++            PseudoElementResolution::IfApplicable,
++        );
++        let base = underlying_style(shared, style, &mut resolver, None);
++        let base = base.as_ref().unwrap_or(style);
++        let mut values = AnimationValueMap::default();
++        for mut effect in self.effects {
++            effect.resolve(element, shared, base, &mut resolver, None);
++            effect.sample(&mut values);
++        }
++        self.properties
++            .iter()
++            .filter_map(|property| {
++                let value = values
++                    .remove(&property.to_owned())
++                    .or_else(|| AnimationValue::from_computed_values(property, base))?;
++                Some(value.uncompute())
++            })
++            .collect()
++    }
++}
++
+ impl ScriptAnimation {
++    fn new(order: ScriptOrder, sample: ScriptSample, keyframes: Vec<ScriptKeyframe>) -> Self {
++        Self {
++            order,
++            keyframes,
++            sample,
++            tracks: Vec::new(),
++        }
++    }
++
+     fn resolve<E: TElement>(
+         &mut self,
+         element: E,
