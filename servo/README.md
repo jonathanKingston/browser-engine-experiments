@@ -1068,3 +1068,11 @@ The [Linux comparison](results/focused/validanchor.json.gz) improved from 19 to 
 The [nested float reduction](bench/floatcolumns.html) checks the collapsed wrapper, overlapping backgrounds, resizing and hit testing. Run with CSS columns enabled. All seven checks pass. The broader direct controls passed 45/45 with all 4,176 float pixels matching their reference. The matched WPT run rose from 38 to 47 passing pages out of 65, with nine gains shared by all three major browsers and no losses. The extra [Class C break](https://www.w3.org/TR/css-break-3/#possible-breaks) in a clearance gap matched Chromium’s geometry and hit targets in a separate colored reduction.
 
 Direct multicolumn children, inline floats and floats that need their own break calculations remain outside this splitter. Clearance on a following sibling is a separate step.
+
+### Preserve clearance after a fragmented float
+
+[CSS clearance](https://www.w3.org/TR/CSS22/visuren.html#flow-control) places the clearing border edge below the relevant float. A collapsed wrapper can finish before its float. Keep the part of the resolved clearance in each occupied column when placing a later sibling and balancing the row. Leave the ordinary break rules in charge when the clearance ends exactly at a column edge.
+
+The [clearance reduction](bench/clearcolumns.html) checks both clear sides, removing clearance, crossing two boundaries and a forced break. With CSS columns enabled, it passed 7/7. The full direct controls passed 24/24, including vertical writing modes and negative margins. All ten colored panels matched their 102,400 reference pixels. The matched WPT run rose from 16 to 18 passing pages out of 28. Both new passes have Chrome, Firefox and Safari agreement. No page regressed.
+
+This step uses positive clearance calculated by layout. Changes to exclusion geometry within an individual column still require a separate layout pass.
