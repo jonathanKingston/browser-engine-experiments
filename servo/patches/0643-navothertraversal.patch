@@ -1,0 +1,438 @@
+Subject: [PATCH] servo: Track API traversals into another document
+
+diff --git a/components/script/dom/window/navigateevent.rs b/components/script/dom/window/navigateevent.rs
+index cedad820adf05050c21d409ed3bc38ffd6ec4cab..38d7b9a52b25e9c8425cb576cb75b165841c3b57 100644
+--- a/components/script/dom/window/navigateevent.rs
++++ b/components/script/dom/window/navigateevent.rs
+@@ -24,6 +24,7 @@ use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::{
+     NavigationInterceptOptions, NavigationScrollBehavior,
+ };
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
++use crate::dom::bindings::codegen::Bindings::NavigationDestinationBinding::NavigationDestinationMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigationPrecommitControllerBinding::NavigationPrecommitHandler;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
+ use crate::dom::bindings::error::{Error, ErrorResult, ErrorToJsval};
+@@ -304,7 +305,8 @@ impl NavigateEvent {
+             event.source_element = Some(Dom::from_ref(element));
+             event.form_data = source.form_data.map(Dom::from_ref);
+         }
+-        let cancelable = navigation_type != NavigationType::Traverse || window.is_top_level();
++        let cancelable = navigation_type != NavigationType::Traverse ||
++            (window.is_top_level() && destination.SameDocument());
+         let event = reflect_dom_object_with_proto(cx, Box::new(event), window, None);
+         event.info.set(
+             source
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 2d390390ad0eff5a4d9f5b517b6815290ac0bc16..77352474e832db0ba7fdea6d0b16f5ca3dde7eb4 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -33,6 +33,7 @@ use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
+     NavigationHistoryBehavior, NavigationMethods, NavigationNavigateOptions, NavigationOptions,
+     NavigationReloadOptions, NavigationResult, NavigationType, NavigationUpdateCurrentEntryOptions,
+ };
++use crate::dom::bindings::codegen::Bindings::NavigationHistoryEntryBinding::NavigationHistoryEntryMethods;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::error::{Error, ErrorInfo, ErrorResult, ErrorToJsval};
+ use crate::dom::bindings::inheritance::Castable;
+@@ -548,6 +549,21 @@ impl NavigationHistory {
+         false
+     }
+ 
++    // API traversals use the index in entries(), including adjacent
++    // same-origin documents. Local history updates use document indexes.
++    fn current_index(&self) -> usize {
++        self.earlier_count.get() + self.current.get()
++    }
++
++    fn other_index(&self, index: usize) -> Option<OtherEntryIndex> {
++        let Some(local) = index.checked_sub(self.earlier_count.get()) else {
++            return Some(OtherEntryIndex::Earlier(index));
++        };
++        local
++            .checked_sub(self.entries.borrow().len())
++            .map(OtherEntryIndex::Later)
++    }
++
+     fn traversal_entry(
+         &self,
+         window: &Window,
+@@ -557,30 +573,43 @@ impl NavigationHistory {
+         if Self::disabled(window) {
+             return None;
+         }
+-        self.entries
+-            .borrow()
+-            .get(index)?
+-            .entry
+-            .get()
+-            .filter(|entry| entry.key() == key)
++        let entry = match self.other_index(index) {
++            Some(OtherEntryIndex::Earlier(i)) => self.earlier_entries.borrow().get(i)?.get(),
++            Some(OtherEntryIndex::Later(i)) => self.later_entries.borrow().get(i)?.get(),
++            None => self.entries.borrow()[index - self.earlier_count.get()]
++                .entry
++                .get(),
++        };
++        entry.filter(|entry| entry.key() == key)
+     }
+ 
+-    fn traversal_request(&self, window: &Window, index: usize) -> SessionHistoryTraversalRequest {
+-        let current = self.current.get();
++    fn traversal_request(
++        &self,
++        window: &Window,
++        index: usize,
++    ) -> Option<SessionHistoryTraversalRequest> {
++        let current = self.current_index();
+         let direction = if index < current {
+             TraversalDirection::Back(current - index)
+         } else {
+             TraversalDirection::Forward(index - current)
+         };
+-        let target = NavigationTraversalTarget {
+-            pipeline_id: window.pipeline_id(),
+-            state_id: self.entries.borrow()[index].state_id,
++        let target = match self.other_index(index) {
++            Some(position) => window
++                .Document()
++                .navigation_activation()
++                .borrow()
++                .other_target(position)?,
++            None => NavigationTraversalTarget {
++                pipeline_id: window.pipeline_id(),
++                state_id: self.entries.borrow()[index - self.earlier_count.get()].state_id,
++            },
+         };
+-        SessionHistoryTraversalRequest::new(
++        Some(SessionHistoryTraversalRequest::new(
+             window.webview_id(),
+             direction,
+             HistoryTraversalSource::NavigationApi(window.pipeline_id(), target),
+-        )
++        ))
+     }
+ 
+     pub(super) fn observe_history_traversal(
+@@ -1016,8 +1045,20 @@ impl Navigation {
+         }
+         let history = self.history.get();
+         let history = history.navigation_history();
+-        let entry = history.entry(cx, window, index);
+-        if index == history.current.get() {
++        let entry = match history.other_index(index) {
++            Some(position) => {
++                let Some(entry) = history.other_entry(cx, window, position) else {
++                    return self.early_error(cx, Error::InvalidState(None));
++                };
++                // A redacted history URL cannot be used as a public destination.
++                if entry.url().is_none() {
++                    return self.early_error(cx, Error::InvalidState(None));
++                }
++                entry
++            },
++            None => history.entry(cx, window, index - history.earlier_count.get()),
++        };
++        if index == history.current_index() {
+             let committed = Promise::new_resolved(cx, &global, &entry);
+             let finished = Promise::new_resolved(cx, &global, &entry);
+             return Self::result(&committed, &finished);
+@@ -1041,10 +1082,10 @@ impl Navigation {
+             .borrow_mut()
+             .push_back(HistoryStep::Entry { index, key });
+         if self.history_traversals.borrow().len() == 1 {
+-            if window.is_top_level() {
++            if window.is_top_level() && entry.SameDocument() {
+                 self.resolve_history_traversal();
+             } else {
+-                // Start the preflight immediately for an unqueued child.
++                // A cached document also needs a live target check.
+                 self.check_traversal(cx, index, key);
+             }
+         }
+@@ -1058,11 +1099,15 @@ impl Navigation {
+         let window = global.as_window();
+         let history = self.history.get();
+         let history = history.navigation_history();
+-        if history.current.get() == index || history.traversal_entry(window, index, key).is_none() {
++        if history.current_index() == index || history.traversal_entry(window, index, key).is_none()
++        {
+             self.perform_traversal(cx, index, key, Ok(()));
+             return;
+         }
+-        let request = history.traversal_request(window, index);
++        let Some(request) = history.traversal_request(window, index) else {
++            self.perform_traversal(cx, index, key, Err(NavigationTraversalError::InvalidState));
++            return;
++        };
+         let navigation = Trusted::new(self);
+         let tasks = global
+             .task_manager()
+@@ -1103,7 +1148,9 @@ impl Navigation {
+                         .navigation_and_traversal_task_source()
+                         .queue_unconditionally(task!(start_navigation_traversal: move |cx| {
+                             let navigation = navigation.root();
+-                            if navigation.global().as_window().is_top_level() {
++                            if navigation.global().as_window().is_top_level() &&
++                                navigation.history.get().navigation_history().other_index(index).is_none()
++                            {
+                                 navigation.perform_traversal(cx, index, key, Ok(()));
+                             } else {
+                                 navigation.check_traversal(cx, index, key);
+@@ -1166,7 +1213,9 @@ impl Navigation {
+                 index != history.current.get()
+             {
+                 let entry = history.entry(cx, window, index);
+-                if let Some(id) = self.dispatch_traversal(cx, index, &entry, None) {
++                if let Some(id) =
++                    self.dispatch_traversal(cx, history.earlier_count.get() + index, &entry, None)
++                {
+                     *self.awaiting_history_commit.borrow_mut() = Some(id);
+                     return;
+                 }
+@@ -1227,7 +1276,7 @@ impl Navigation {
+         let Some(entry) = history.traversal_entry(window, index, key) else {
+             return reject(cx, Error::Abort(None));
+         };
+-        if history.current.get() == index {
++        if history.current_index() == index {
+             committed.resolve_native(cx, &entry);
+             finished.resolve_native(cx, &entry);
+             return None;
+@@ -1239,6 +1288,17 @@ impl Navigation {
+         let Some(entry) = history.traversal_entry(window, index, key) else {
+             return reject(cx, Error::Abort(None));
+         };
++        if !entry.SameDocument() {
++            // The target has passed the constellation's origin and subtree
++            // checks. beforeunload runs before the noncancelable event.
++            let navigation = window.set_ongoing_navigation();
++            if !window.Document().check_if_unloading_is_cancelled(cx, false) ||
++                window.ongoing_navigation() != navigation ||
++                history.traversal_entry(window, index, key).is_none()
++            {
++                return reject(cx, Error::Abort(None));
++            }
++        }
+ 
+         let method = NavigationMethod {
+             info: info.handle(),
+@@ -1260,19 +1320,25 @@ impl Navigation {
+     ) -> Option<TraversalId> {
+         let global = self.global();
+         let window = global.as_window();
+-        let history = self.history.get();
+-        let history = history.navigation_history();
+-        let url = history.entries.borrow()[index].url.clone();
++        let url = entry.url()?.clone();
+         let current_url = window.Document().url();
+-        let destination =
+-            NavigationDestination::new(cx, window, url.clone(), Some(entry), entry.state(), true);
++        let same_document = entry.SameDocument();
++        let destination = NavigationDestination::new(
++            cx,
++            window,
++            url.clone(),
++            Some(entry),
++            entry.state(),
++            same_document,
++        );
+         let event = NavigateEvent::new(
+             cx,
+             window,
+             NavigationType::Traverse,
+             &destination,
+-            History::can_have_url_rewritten(&current_url, &url),
+-            current_url.is_equal_excluding_fragments(&url) &&
++            same_document && History::can_have_url_rewritten(&current_url, &url),
++            same_document &&
++                current_url.is_equal_excluding_fragments(&url) &&
+                 current_url.fragment() != url.fragment(),
+             NavigationSource {
+                 method,
+@@ -1309,7 +1375,10 @@ impl Navigation {
+             history.abort_ongoing(cx);
+             return None;
+         }
+-        let request = history.traversal_request(window, index);
++        let Some(request) = history.traversal_request(window, index) else {
++            history.abort_ongoing(cx);
++            return None;
++        };
+         let id = request.id.clone();
+         *self.traversal.borrow_mut() = Some(id.clone());
+         if global
+@@ -1320,7 +1389,9 @@ impl Navigation {
+             history.abort_ongoing(cx);
+             return None;
+         }
+-        Some(id)
++        // A different document is activated in its own realm. There will
++        // be no activate_state callback for this traversal in the old one.
++        history.other_index(index).is_none().then_some(id)
+     }
+ 
+     fn start_transition(
+@@ -1769,7 +1840,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigation-cangoback>
+     fn CanGoBack(&self) -> bool {
+         !NavigationHistory::disabled(self.global().as_window()) &&
+-            self.history.get().navigation_history().current.get() != 0
++            self.history.get().navigation_history().current_index() != 0
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigation-cangoforward>
+@@ -1777,7 +1848,8 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+         let history = self.history.get();
+         let history = history.navigation_history();
+         !NavigationHistory::disabled(self.global().as_window()) &&
+-            history.current.get() + 1 < history.entries.borrow().len()
++            history.current.get() + 1 <
++                history.entries.borrow().len() + history.later_count.get()
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigation-navigate>
+@@ -1859,14 +1931,27 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+         if key.to_string() != &*text {
+             return self.early_error(cx, Error::InvalidState(None));
+         }
+-        let index = self
+-            .history
+-            .get()
+-            .navigation_history()
++        let history = self.history.get();
++        let history = history.navigation_history();
++        let index = history
+             .entries
+             .borrow()
+             .iter()
+-            .position(|item| item.entry.get().is_some_and(|entry| entry.key() == key));
++            .position(|item| item.entry.get().is_some_and(|entry| entry.key() == key))
++            .map(|index| history.earlier_count.get() + index)
++            .or_else(|| {
++                let document = self.global().as_window().Document();
++                let position = document
++                    .navigation_activation()
++                    .borrow()
++                    .other_key_index(key)?;
++                Some(match position {
++                    OtherEntryIndex::Earlier(index) => index,
++                    OtherEntryIndex::Later(index) => {
++                        history.earlier_count.get() + history.entries.borrow().len() + index
++                    },
++                })
++            });
+         let Some(index) = index else {
+             return self.early_error(cx, Error::InvalidState(None));
+         };
+@@ -1884,7 +1969,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+         }
+         self.queue_traversal(
+             cx,
+-            self.history.get().navigation_history().current.get() - 1,
++            self.history.get().navigation_history().current_index() - 1,
+             options,
+         )
+     }
+@@ -1900,7 +1985,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+         }
+         self.queue_traversal(
+             cx,
+-            self.history.get().navigation_history().current.get() + 1,
++            self.history.get().navigation_history().current_index() + 1,
+             options,
+         )
+     }
+diff --git a/components/script/dom/window/navigationactivation.rs b/components/script/dom/window/navigationactivation.rs
+index a949bb9642ab56d465df034d149914dfa43f58b8..e7f6bf4b240d20a1deb31ad3d17abd9a07fd4fe8 100644
+--- a/components/script/dom/window/navigationactivation.rs
++++ b/components/script/dom/window/navigationactivation.rs
+@@ -11,8 +11,9 @@ use net_traits::ReferrerPolicy;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::id::{HistoryStateId, PipelineId};
+-use servo_constellation_traits::LoadData;
++use servo_constellation_traits::{LoadData, NavigationTraversalTarget};
+ use servo_url::{MutableOrigin, ServoUrl};
++use uuid::Uuid;
+ 
+ use crate::dom::bindings::codegen::Bindings::NavigationActivationBinding::NavigationActivationMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
+@@ -311,21 +312,55 @@ impl ActivationData {
+         }
+     }
+ 
+-    pub(super) fn other_entry(&self, index: OtherEntryIndex) -> Option<PreviousEntry> {
++    fn other_record(&self, index: OtherEntryIndex) -> Option<(&EntrySnapshot, usize)> {
+         match index {
+             OtherEntryIndex::Earlier(index) => {
+                 let earlier = self.earlier.as_ref()?;
+-                (index < earlier.len).then(|| earlier.records.borrow()[index].clone())
++                (index < earlier.len).then_some((earlier, index))
++            },
++            OtherEntryIndex::Later(index) => {
++                let later = self.reactivation.as_ref()?.later.as_ref()?;
++                (index < later.len).then(|| (later, later.len - index - 1))
+             },
+-            OtherEntryIndex::Later(index) => self
+-                .reactivation
+-                .as_ref()?
+-                .later
+-                .as_ref()?
+-                .later_entry(index),
+         }
+     }
+ 
++    pub(super) fn other_entry(&self, index: OtherEntryIndex) -> Option<PreviousEntry> {
++        let (entries, slot) = self.other_record(index)?;
++        let mut records = entries.records.borrow_mut();
++        let entry = &mut records[slot];
++        // Preserve identifiers first exposed from a later document.
++        entry.data.key.get_or_insert_with(Uuid::new_v4);
++        entry.data.id.get_or_insert_with(Uuid::new_v4);
++        Some(entry.clone())
++    }
++
++    pub(super) fn other_target(&self, index: OtherEntryIndex) -> Option<NavigationTraversalTarget> {
++        let (entries, slot) = self.other_record(index)?;
++        let records = entries.records.borrow();
++        let entry = &records[slot];
++        Some(NavigationTraversalTarget {
++            pipeline_id: entry.pipeline_id,
++            state_id: entry.state_id,
++        })
++    }
++
++    pub(super) fn other_key_index(&self, key: Uuid) -> Option<OtherEntryIndex> {
++        if let Some(earlier) = &self.earlier &&
++            let Some(index) = earlier.records.borrow()[..earlier.len]
++                .iter()
++                .position(|entry| entry.data.key == Some(key))
++        {
++            return Some(OtherEntryIndex::Earlier(index));
++        }
++        let later = self.reactivation.as_ref()?.later.as_ref()?;
++        later.records.borrow()[..later.len]
++            .iter()
++            .rev()
++            .position(|entry| entry.data.key == Some(key))
++            .map(OtherEntryIndex::Later)
++    }
++
+     fn index_of(&self, current: &PreviousEntry) -> Option<OtherEntryIndex> {
+         if let Some(later) = &self.reactivation.as_ref()?.later &&
+             let Some(index) = later.records.borrow()[..later.len]
+diff --git a/components/script/dom/window/navigationhistoryentry.rs b/components/script/dom/window/navigationhistoryentry.rs
+index c7297c023f2d525e93892ab44a101bebfa6a1f33..3f6335401f3dea99f53e009c2569473a896e52e9 100644
+--- a/components/script/dom/window/navigationhistoryentry.rs
++++ b/components/script/dom/window/navigationhistoryentry.rs
+@@ -120,6 +120,10 @@ impl NavigationHistoryEntry {
+         }
+     }
+ 
++    pub(super) fn url(&self) -> Option<&ServoUrl> {
++        self.url.as_ref()
++    }
++
+     pub(super) fn key(&self) -> Uuid {
+         self.key
+     }
