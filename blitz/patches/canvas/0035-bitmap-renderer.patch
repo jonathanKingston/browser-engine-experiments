@@ -1,0 +1,350 @@
+Subject: Transfer ImageBitmap snapshots to mutually exclusive bitmap contexts
+
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index 9d8ad1f..f11e515 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -1245,6 +1245,34 @@ impl CanvasBitmap {
+         self.ensure_pixels()
+     }
+ 
++    /// Adopt a premultiplied image snapshot. Its size is independent of
++    /// the element's attributes while a bitmap renderer displays it.
++    pub fn from_image(
++        width: u32,
++        height: u32,
++        alpha: bool,
++        mut pixels: Option<Arc<Vec<u8>>>,
++        origin_clean: bool,
++    ) -> Option<Self> {
++        if let Some(data) = &mut pixels {
++            if Self::byte_len(width, height)? != data.len() {
++                return None;
++            }
++            // Compositing premultiplied pixels over black preserves RGB.
++            if !alpha {
++                for pixel in Arc::make_mut(data).as_chunks_mut::<4>().0 {
++                    pixel[3] = 255;
++                }
++            }
++        }
++        let mut bitmap = Self::new(width, height, alpha);
++        bitmap.origin_clean = origin_clean;
++        if pixels.is_some() {
++            bitmap.pixels = OnceLock::from(pixels);
++        }
++        Some(bitmap)
++    }
++
+     fn snapshot(&self) -> Option<&RasterImageData> {
+         let pixels = self.image_pixels()?;
+         Some(
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+index 0b44db2..a6dcaa5 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+@@ -1,9 +1,9 @@
+ //! ImageBitmap owns an immutable snapshot. Closing one handle releases its
+ //! reference without changing another bitmap, canvas or pattern.
+-use super::super::{illegal_constructor, image_data, interface, type_error};
++use super::super::{Offscreen, illegal_constructor, image_data, interface, is_canvas, type_error};
+ use super::image::Source;
+-use crate::dom::{define_accessor, define_method, dom_ctx, dom_exception};
+-use blitz_dom::node::CanvasBitmap;
++use crate::dom::{define_accessor, define_method, dom_ctx, dom_exception, node_id_of_value};
++use blitz_dom::node::{CanvasBitmap, SpecialElementData};
+ use boa_engine::object::builtins::{JsArrayBuffer, JsUint8Array};
+ use boa_engine::{
+     Context, Finalize, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, Trace,
+@@ -310,3 +310,98 @@ fn create(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
+         .clone();
+     Ok(JsObject::from_proto_and_data(proto, ImageBitmap(Some(source))).into())
+ }
++
++#[derive(Trace, Finalize, JsData)]
++struct BitmapContext {
++    canvas: JsObject,
++    alpha: bool,
++}
++
++pub(in crate::dom::canvas) fn init_context(proto: &JsObject, context: &mut Context) {
++    interface(
++        "ImageBitmapRenderingContext",
++        proto,
++        0,
++        illegal_constructor,
++        context,
++    );
++    define_accessor(proto, "canvas", Some(canvas), None, context);
++    define_method(proto, "transferFromImageBitmap", 1, transfer, context);
++}
++
++pub(in crate::dom::canvas) fn new_context(
++    proto: JsObject,
++    canvas: JsObject,
++    alpha: bool,
++) -> JsObject {
++    JsObject::from_proto_and_data(proto, BitmapContext { canvas, alpha })
++}
++
++fn host(this: &JsValue) -> JsResult<(JsObject, bool)> {
++    this.as_object()
++        .and_then(|obj| {
++            obj.downcast_ref::<BitmapContext>()
++                .map(|cx| (cx.canvas.clone(), cx.alpha))
++        })
++        .ok_or_else(|| type_error("Expected ImageBitmapRenderingContext"))
++}
++
++fn canvas(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
++    host(this).map(|(canvas, _)| canvas.into())
++}
++
++pub(in crate::dom::canvas) fn init_opaque(
++    canvas: &JsObject,
++    context: &mut Context,
++) -> JsResult<()> {
++    install(canvas, false, None, context)
++}
++
++fn install(
++    canvas: &JsObject,
++    alpha: bool,
++    source: Option<Source>,
++    context: &mut Context,
++) -> JsResult<()> {
++    let output = |w, h| match source {
++        Some(s) => CanvasBitmap::from_image(s.width, s.height, alpha, s.pixels, s.origin_clean)
++            .ok_or_else(|| type_error("Invalid bitmap")),
++        None => Ok(CanvasBitmap::new(w, h, alpha)),
++    };
++    if let Some(mut data) = canvas.downcast_mut::<Offscreen>() {
++        data.bitmap = Some(output(data.width, data.height)?);
++        return Ok(());
++    }
++    let ctx = dom_ctx(context)?;
++    let mut doc = ctx.doc.borrow_mut();
++    let el = node_id_of_value(&canvas.clone().into())
++        .and_then(|id| doc.get_node_mut(id))
++        .and_then(|node| node.element_data_mut())
++        .filter(|el| is_canvas(el))
++        .ok_or_else(|| type_error("Missing canvas element"))?;
++    if !matches!(
++        el.special_data,
++        SpecialElementData::None | SpecialElementData::CanvasBitmap(_)
++    ) {
++        return Err(type_error("Canvas already has a paint source"));
++    }
++    let (w, h) = el.canvas_dimensions();
++    el.special_data = SpecialElementData::CanvasBitmap(Box::new(output(w, h)?));
++    Ok(())
++}
++
++fn transfer(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let (canvas, alpha) = host(this)?;
++    let image = args
++        .first()
++        .ok_or_else(|| type_error("Expected an ImageBitmap or null"))?;
++    if image.is_null() {
++        install(&canvas, alpha, None, context)?;
++    } else {
++        let source = with_bitmap(image, |s| s.clone())?
++            .ok_or_else(|| dom_exception(context, "InvalidStateError", "Closed ImageBitmap"))?;
++        install(&canvas, alpha, Some(source), context)?;
++        with_bitmap(image, |s| *s = None)?;
++    }
++    Ok(JsValue::undefined())
++}
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+index b5a8f46..b88d1b5 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -71,19 +71,9 @@ impl Source {
+             return super::bitmap::snapshot(&object, context).map(Some);
+         }
+         if let Some(canvas) = object.downcast_ref::<Offscreen>() {
+-            return Ok(Some(Self {
+-                width: canvas.width,
+-                height: canvas.height,
+-                origin_clean: canvas
+-                    .bitmap
+-                    .as_ref()
+-                    .is_none_or(CanvasBitmap::origin_clean),
+-                pixels: canvas
+-                    .bitmap
+-                    .as_ref()
+-                    .and_then(CanvasBitmap::image_pixels)
+-                    .cloned(),
+-            }));
++            return Ok(Some(Self::from_surface(canvas.bitmap.as_ref(), || {
++                (canvas.width, canvas.height)
++            })));
+         }
+         let ctx = dom_ctx(context)?;
+         let doc = ctx.doc.borrow();
+@@ -110,20 +100,22 @@ impl Source {
+         if !is_canvas(el) {
+             return Err(type_error("Expected a canvas image source"));
+         }
+-        let (width, height) = el.canvas_dimensions();
+-        let (pixels, origin_clean) = match &el.special_data {
+-            SpecialElementData::CanvasBitmap(bitmap) => {
+-                (bitmap.image_pixels().cloned(), bitmap.origin_clean())
+-            }
+-            SpecialElementData::None => (None, true),
++        let bitmap = match &el.special_data {
++            SpecialElementData::CanvasBitmap(bitmap) => Some(&**bitmap),
++            SpecialElementData::None => None,
+             _ => return Err(type_error("Unsupported canvas source")),
+         };
+-        Ok(Some(Self {
++        Ok(Some(Self::from_surface(bitmap, || el.canvas_dimensions())))
++    }
++
++    fn from_surface(bitmap: Option<&CanvasBitmap>, fallback: impl FnOnce() -> (u32, u32)) -> Self {
++        let (width, height) = bitmap.map_or_else(fallback, CanvasBitmap::dimensions);
++        Self {
+             width,
+             height,
+-            pixels,
+-            origin_clean,
+-        }))
++            pixels: bitmap.and_then(CanvasBitmap::image_pixels).cloned(),
++            origin_clean: bitmap.is_none_or(CanvasBitmap::origin_clean),
++        }
+     }
+ 
+     // DOM rasters are straight-alpha RGBA. Avoid reconverting a sprite for
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/mod.rs b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+index b583f98..e002bff 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/mod.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+@@ -22,6 +22,7 @@ pub(crate) struct Prototypes {
+     offscreen_context: JsObject,
+     image_data: JsObject,
+     bitmap: JsObject,
++    bitmap_context: JsObject,
+     path: JsObject,
+     gradient: JsObject,
+     pattern: JsObject,
+@@ -89,12 +90,14 @@ pub(crate) fn init(element: &JsObject, context: &mut Context) -> Prototypes {
+         offscreen_context: JsObject::with_object_proto(context.intrinsics()),
+         image_data: JsObject::with_object_proto(context.intrinsics()),
+         bitmap: JsObject::with_object_proto(context.intrinsics()),
++        bitmap_context: JsObject::with_object_proto(context.intrinsics()),
+         path: JsObject::with_object_proto(context.intrinsics()),
+         gradient: JsObject::with_object_proto(context.intrinsics()),
+         pattern: JsObject::with_object_proto(context.intrinsics()),
+     };
+     image_data::init(&protos.image_data, context);
+     drawing::bitmap::init(&protos.bitmap, context);
++    drawing::bitmap::init_context(&protos.bitmap_context, context);
+     drawing::path::init_path(&protos.path, context);
+     drawing::gradient::init_gradient(&protos.gradient, context);
+     drawing::pattern::init_pattern(&protos.pattern, context);
+@@ -217,9 +220,11 @@ fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     let id = args
+         .first()
+         .ok_or_else(|| type_error("Missing context id"))?;
+-    if to_rust_string(id, context)? != "2d" {
+-        return Ok(JsValue::null());
+-    }
++    let bitmap = match to_rust_string(id, context)?.as_str() {
++        "2d" => false,
++        "bitmaprenderer" => true,
++        _ => return Ok(JsValue::null()),
++    };
+     let canvas = this
+         .as_object()
+         .ok_or_else(|| type_error("Expected a canvas"))?;
+@@ -235,8 +240,15 @@ fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     } else {
+         with_offscreen(this, |data| data.context.clone())?
+     };
++    let compatible = |object: JsObject| {
++        if object.is::<Context2d>() != bitmap {
++            object.into()
++        } else {
++            JsValue::null()
++        }
++    };
+     if let Some(existing) = existing {
+-        return Ok(existing.into());
++        return Ok(compatible(existing));
+     }
+ 
+     let mut alpha = true;
+@@ -244,40 +256,59 @@ fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     if let Some(options) = args.get(1).and_then(JsValue::as_object) {
+         let value = options.get(js_string!("alpha"), context)?;
+         alpha = value.is_undefined() || value.to_boolean();
+-        will_read_frequently = options
+-            .get(js_string!("willReadFrequently"), context)?
+-            .to_boolean();
++        if !bitmap {
++            will_read_frequently = options
++                .get(js_string!("willReadFrequently"), context)?
++                .to_boolean();
++        }
+     }
+     let proto = {
+         let state = ctx.state.borrow();
+         let protos = &state.protos().canvas;
+-        if node.is_some() {
++        if bitmap {
++            protos.bitmap_context.clone()
++        } else if node.is_some() {
+             protos.context.clone()
+         } else {
+             protos.offscreen_context.clone()
+         }
+     };
+-    let data = Context2d {
+-        canvas,
+-        alpha,
+-        will_read_frequently,
+-        drawing: Drawing::default(),
++    let object = if bitmap {
++        drawing::bitmap::new_context(proto, canvas.clone(), alpha)
++    } else {
++        JsObject::from_proto_and_data(
++            proto,
++            Context2d {
++                canvas: canvas.clone(),
++                alpha,
++                will_read_frequently,
++                drawing: Drawing::default(),
++            },
++        )
+     };
+-    let object = JsObject::from_proto_and_data(proto, data);
+     // Reading options can invoke user code which requests the same context.
+-    let object = if let Some(id) = node {
++    let selected = if let Some(id) = node {
+         ctx.state
+             .borrow_mut()
+             .canvas_contexts
+             .entry(id)
+-            .or_insert(object)
++            .or_insert_with(|| object.clone())
+             .clone()
+     } else {
+-        with_offscreen(this, |data| data.context.get_or_insert(object).clone())?
++        with_offscreen(this, |data| {
++            data.context.get_or_insert_with(|| object.clone()).clone()
++        })?
+     };
++    if !JsObject::equals(&object, &selected) {
++        return Ok(compatible(selected));
++    }
+     if !alpha {
+         // An opaque canvas starts black even before the first drawing command.
+-        drawing::with_surface(&object.clone().into(), context, |_, _, _| ())?;
++        if bitmap {
++            drawing::bitmap::init_opaque(&canvas, context)?;
++        } else {
++            drawing::with_surface(&object.clone().into(), context, |_, _, _| ())?;
++        }
+     }
+     Ok(object.into())
+ }

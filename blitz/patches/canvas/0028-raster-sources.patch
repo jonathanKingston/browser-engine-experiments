@@ -1,0 +1,220 @@
+Subject: Draw decoded HTML images and protect unverified raster pixels
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index f6d5f0d..251a43f 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -424,6 +424,9 @@ pub struct BaseDocument {
+     /// Cache of loaded images, keyed by URL. Allows reusing images across multiple
+     /// elements without re-fetching from the network.
+     pub(crate) image_cache: HashMap<String, ImageData>,
++    /// Identities of decoded images whose data may be read by this document.
++    /// An element can retain its old bitmap while a new URL is pending.
++    readable_images: HashSet<u64>,
+ 
+     /// The current selection for each in-document responsive image. Device
+     /// changes only need to revisit these nodes.
+@@ -631,6 +634,7 @@ impl BaseDocument {
+             has_changes: false,
+             deferred_construction_nodes: Vec::new(),
+             image_cache: HashMap::new(),
++            readable_images: HashSet::new(),
+             pending_images: HashMap::new(),
+             responsive_images: HashMap::new(),
+             lazy_loads: HashMap::new(),
+@@ -1833,8 +1837,17 @@ impl BaseDocument {
+             }
+             Resource::Image(_kind, width, height, image_data) => {
+                 // Create the ImageData and cache it
+-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+-                self.apply_loaded_image(&res.request_url, res.request_id, image);
++                let image = RasterImageData::new(width, height, image_data);
++                if res.request_url.starts_with("data:")
++                    && res.resolved_url.as_deref() == Some(res.request_url.as_str())
++                    && self
++                        .pending_images
++                        .get(&res.request_url)
++                        .is_some_and(|p| p.request_id == res.request_id)
++                {
++                    self.readable_images.insert(image.data.id());
++                }
++                self.apply_loaded_image(&res.request_url, res.request_id, ImageData::Raster(image));
+             }
+             #[cfg(feature = "svg")]
+             Resource::Svg(_kind, svg) => {
+@@ -1902,6 +1915,12 @@ impl BaseDocument {
+         }
+     }
+ 
++    /// Whether this particular decoded resource can be copied into an
++    /// origin-clean canvas. Unverified responses remain display-only.
++    pub fn can_read_image(&self, image: &RasterImageData) -> bool {
++        self.readable_images.contains(&image.data.id())
++    }
++
+     /// Cache a loaded image and apply it to all nodes waiting on it
+     /// (`<img>` elements, `background-image` layers and `mask-image` layers).
+     fn apply_loaded_image(&mut self, request_url: &str, request_id: usize, image: ImageData) {
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+index 3a3e1af..aae49e2 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -1,4 +1,4 @@
+-//! Canvas-to-canvas drawing. Acquire the source before borrowing the target:
++//! Acquire a snapshot of the source before borrowing the target:
+ //! writes to the same canvas then take the normal copy-on-write path.
+ use super::super::{Offscreen, is_canvas, type_error, with_context};
+ use super::{composite, numbers, raster_transform, with_surface};
+@@ -6,7 +6,7 @@ use crate::dom::{
+     define_accessor, define_method, dom_ctx, dom_exception, js_str, node_id_of_value,
+     to_rust_string,
+ };
+-use blitz_dom::node::{CanvasBitmap, SpecialElementData};
++use blitz_dom::node::{CanvasBitmap, ImageData, RasterImageData, SpecialElementData};
+ use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue};
+ use peniko::kurbo::{Affine, Rect};
+ use std::sync::Arc;
+@@ -62,12 +62,12 @@ pub(super) struct Source {
+ }
+ 
+ impl Source {
+-    pub(super) fn from_canvas(value: &JsValue, context: &mut Context) -> JsResult<Self> {
++    pub(super) fn snapshot(value: &JsValue, context: &mut Context) -> JsResult<Option<Self>> {
+         let object = value
+             .as_object()
+             .ok_or_else(|| type_error("Expected a canvas source"))?;
+         if let Some(canvas) = object.downcast_ref::<Offscreen>() {
+-            return Ok(Self {
++            return Ok(Some(Self {
+                 width: canvas.width,
+                 height: canvas.height,
+                 origin_clean: canvas
+@@ -79,15 +79,33 @@ impl Source {
+                     .as_ref()
+                     .and_then(CanvasBitmap::image_pixels)
+                     .cloned(),
+-            });
++            }));
+         }
+         let ctx = dom_ctx(context)?;
+         let doc = ctx.doc.borrow();
+         let el = node_id_of_value(value)
+             .and_then(|id| doc.get_node(id))
+             .and_then(|node| node.element_data())
+-            .filter(|el| is_canvas(el))
+-            .ok_or_else(|| type_error("Expected a canvas source"))?;
++            .ok_or_else(|| type_error("Expected a canvas image source"))?;
++        if el.is_html_img() {
++            // Canvas uses the underlying HTML image, independent of CSS
++            // sizing and of any replacement supplied by the content property.
++            let Some(ImageData::Raster(image)) = el.image_data() else {
++                return Ok(None);
++            };
++            let Some(pixels) = Self::raster_pixels(image, &mut ctx.state.borrow_mut()) else {
++                return Ok(None);
++            };
++            return Ok(Some(Self {
++                width: image.width,
++                height: image.height,
++                pixels: Some(pixels),
++                origin_clean: doc.can_read_image(image),
++            }));
++        }
++        if !is_canvas(el) {
++            return Err(type_error("Expected a canvas image source"));
++        }
+         let (width, height) = el.canvas_dimensions();
+         let (pixels, origin_clean) = match &el.special_data {
+             SpecialElementData::CanvasBitmap(bitmap) => {
+@@ -96,12 +114,42 @@ impl Source {
+             SpecialElementData::None => (None, true),
+             _ => return Err(type_error("Unsupported canvas source")),
+         };
+-        Ok(Self {
++        Ok(Some(Self {
+             width,
+             height,
+             pixels,
+             origin_clean,
+-        })
++        }))
++    }
++
++    // DOM rasters are straight-alpha RGBA. Avoid reconverting a sprite for
++    // each draw, while retaining at most one small image per script runtime.
++    fn raster_pixels(
++        image: &RasterImageData,
++        state: &mut crate::state::RuntimeState,
++    ) -> Option<Arc<Vec<u8>>> {
++        let id = image.data.id();
++        if let Some((key, pixels)) = &state.canvas_image
++            && *key == id
++        {
++            return Some(Arc::clone(pixels));
++        }
++        let bytes = image.data.data();
++        let len = CanvasBitmap::byte_len(image.width, image.height)?;
++        if len != bytes.len() || len == 0 {
++            return None;
++        }
++        let mut data = Vec::new();
++        data.try_reserve_exact(len).ok()?;
++        for &[r, g, b, a] in bytes.as_chunks::<4>().0 {
++            let color = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
++            data.extend_from_slice(&[color.red(), color.green(), color.blue(), a]);
++        }
++        let pixels = Arc::new(data);
++        if len <= 4 * 1024 * 1024 {
++            state.canvas_image = Some((id, Arc::clone(&pixels)));
++        }
++        Some(pixels)
+     }
+ }
+ 
+@@ -122,7 +170,9 @@ fn draw_image(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
+     let Some((crop, origin, size)) = geometry else {
+         return Ok(JsValue::undefined());
+     };
+-    let source = Source::from_canvas(&args[0], context)?;
++    let Some(source) = Source::snapshot(&args[0], context)? else {
++        return Ok(JsValue::undefined());
++    };
+     if source.width == 0 || source.height == 0 {
+         return Err(dom_exception(
+             context,
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
+index cd20eb1..5b7b191 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
+@@ -39,7 +39,9 @@ fn create_pattern(this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
+     } else {
+         to_rust_string(repetition, context)?
+     };
+-    let source = Source::from_canvas(source, context)?;
++    let Some(source) = Source::snapshot(source, context)? else {
++        return Ok(JsValue::null());
++    };
+     if source.width == 0 || source.height == 0 {
+         return Err(dom_exception(
+             context,
+diff --git a/packages/blitz-vibey-script/src/state.rs b/packages/blitz-vibey-script/src/state.rs
+index 8a0bfa5..9ecd7da 100644
+--- a/packages/blitz-vibey-script/src/state.rs
++++ b/packages/blitz-vibey-script/src/state.rs
+@@ -4,6 +4,7 @@
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::rc::Rc;
++use std::sync::Arc;
+ 
+ use blitz_dom::{BaseDocument, NodeId};
+ use boa_engine::object::JsObject;
+@@ -75,6 +76,8 @@ pub(crate) struct RuntimeState {
+     pub node_wrappers: HashMap<NodeId, JsObject>,
+     /// Only canvases on which a script requested a rendering context.
+     pub canvas_contexts: HashMap<NodeId, JsObject>,
++    /// Last premultiplied raster used as a canvas source, keyed by blob id.
++    pub canvas_image: Option<(u64, Arc<Vec<u8>>)>,
+     /// The document's single JS Selection wrapper.
+     pub selection: Option<JsObject>,
+     /// Event listeners registered on nodes, keyed by node id then event type.

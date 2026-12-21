@@ -1,0 +1,359 @@
+Subject: Snapshot canvas patterns and clip non-repeating tile axes
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index b9267ea..20e7f58 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -4,6 +4,7 @@ pub(super) mod gradient;
+ mod image;
+ mod line;
+ pub(super) mod path;
++pub(super) mod pattern;
+ 
+ use super::{Context2d, Offscreen, type_error};
+ use crate::dom::{
+@@ -106,6 +107,7 @@ pub(super) fn init(proto: &JsObject, context: &mut Context) {
+         context,
+     );
+     gradient::init(proto, context);
++    pattern::init(proto, context);
+     image::init(proto, context);
+     line::init(proto, context);
+     path::init(proto, context);
+@@ -322,18 +324,29 @@ fn serialize(color: Rgba8) -> JsValue {
+ enum Brush {
+     Color(#[unsafe_ignore_trace] Rgba8),
+     Gradient(JsObject),
++    Pattern(JsObject),
+ }
+ 
+ impl Brush {
+     fn value(&self) -> JsValue {
+         match self {
+             Self::Color(color) => serialize(*color),
+-            Self::Gradient(object) => object.clone().into(),
++            Self::Gradient(object) | Self::Pattern(object) => object.clone().into(),
+         }
+     }
+ 
+-    fn apply(&self, state: &State, op: Operation, paint: &mut Paint<'_>) {
++    fn with_paint(
++        &self,
++        state: &State,
++        op: Operation,
++        dimensions: (u32, u32),
++        draw: impl FnOnce(&mut Paint<'_>, Option<tiny_skia::Path>),
++    ) {
++        let mut paint = Paint::default();
+         match self {
++            Self::Pattern(object) => {
++                return pattern::with_paint(object, state, op, dimensions, draw);
++            }
+             Self::Color(color) => {
+                 let a = (f64::from(color.a) * state.global_alpha).round() as u8;
+                 paint.set_color_rgba8(color.r, color.g, color.b, a);
+@@ -354,6 +367,7 @@ impl Brush {
+                 }
+             }
+         }
++        draw(&mut paint, None);
+     }
+ }
+ 
+@@ -383,6 +397,8 @@ fn set_style(
+     let arg = args.get_or_undefined(0);
+     let brush = if let Some(object) = arg.as_object().filter(|o| o.is::<gradient::Gradient>()) {
+         Brush::Gradient(object)
++    } else if let Some(object) = arg.as_object().filter(|o| o.is::<pattern::CanvasPattern>()) {
++        Brush::Pattern(object)
+     } else if let Some(value) = color(&to_rust_string(arg, context)?) {
+         Brush::Color(value)
+     } else {
+@@ -505,8 +521,8 @@ fn paint_shape(
+     else {
+         return;
+     };
+-    let mut paint = Paint::default();
+     if op == Operation::Clear {
++        let mut paint = Paint::default();
+         paint.blend_mode = BlendMode::Source;
+         paint.set_color_rgba8(0, 0, 0, if alpha { 0 } else { 255 });
+         draw(&mut pixmap, &paint, state.clip.as_deref());
+@@ -517,10 +533,36 @@ fn paint_shape(
+     } else {
+         &state.fill
+     };
+-    style.apply(state, op, &mut paint);
+-    composite(&mut pixmap, state, alpha, |target, mode, clip| {
+-        paint.blend_mode = mode;
+-        draw(target, &paint, clip);
++    style.with_paint(state, op, (width, height), |paint, tile| {
++        composite(&mut pixmap, state, alpha, |target, mode, clip| {
++            paint.blend_mode = mode;
++            if let Some(bounds) = tile {
++                let mask = if let Some(clip) = clip {
++                    let mut mask = clip.clone();
++                    mask.intersect_path(
++                        &bounds,
++                        tiny_skia::FillRule::Winding,
++                        true,
++                        Transform::identity(),
++                    );
++                    mask
++                } else {
++                    let Some(mut mask) = Mask::new(width, height) else {
++                        return;
++                    };
++                    mask.fill_path(
++                        &bounds,
++                        tiny_skia::FillRule::Winding,
++                        true,
++                        Transform::identity(),
++                    );
++                    mask
++                };
++                draw(target, paint, Some(&mask));
++            } else {
++                draw(target, paint, clip);
++            }
++        });
+     });
+ }
+ 
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+index d21e57c..aa9b24d 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -54,14 +54,14 @@ fn set_quality(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     Ok(JsValue::undefined())
+ }
+ 
+-struct Source {
+-    width: u32,
+-    height: u32,
+-    pixels: Option<Arc<Vec<u8>>>,
++pub(super) struct Source {
++    pub(super) width: u32,
++    pub(super) height: u32,
++    pub(super) pixels: Option<Arc<Vec<u8>>>,
+ }
+ 
+ impl Source {
+-    fn from_canvas(value: &JsValue, context: &mut Context) -> JsResult<Self> {
++    pub(super) fn from_canvas(value: &JsValue, context: &mut Context) -> JsResult<Self> {
+         let object = value
+             .as_object()
+             .ok_or_else(|| type_error("Expected a canvas source"))?;
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
+new file mode 100644
+index 0000000..a2a5891
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/pattern.rs
+@@ -0,0 +1,166 @@
++//! Canvas patterns retain a point-in-time snapshot of the source pixels.
++//! No DOM node or live canvas is retained by the pattern.
++use super::super::{illegal_constructor, interface, with_context};
++use super::{
++    Operation, State, define_method, dom_ctx, image::Source, numbers, raster_transform,
++    to_rust_string, type_error,
++};
++use crate::dom::dom_exception;
++use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace};
++use peniko::kurbo::{Affine, Rect};
++use tiny_skia::{Color, FilterQuality, Paint, Path, PathBuilder, Pattern, PixmapRef, SpreadMode};
++
++#[derive(Trace, Finalize, JsData)]
++pub(super) struct CanvasPattern {
++    #[unsafe_ignore_trace]
++    source: Source,
++    #[unsafe_ignore_trace]
++    transform: Affine,
++    repeat_x: bool,
++    repeat_y: bool,
++}
++
++pub(in crate::dom::canvas) fn init_pattern(proto: &JsObject, context: &mut Context) {
++    interface("CanvasPattern", proto, 0, illegal_constructor, context);
++    define_method(proto, "setTransform", 0, set_transform, context);
++}
++
++pub(super) fn init(proto: &JsObject, context: &mut Context) {
++    define_method(proto, "createPattern", 2, create_pattern, context);
++}
++
++fn create_pattern(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_context(this, |_| ())?;
++    let [source, repetition, ..] = args else {
++        return Err(type_error("Missing pattern arguments"));
++    };
++    let repetition = if repetition.is_null() {
++        String::new()
++    } else {
++        to_rust_string(repetition, context)?
++    };
++    let source = Source::from_canvas(source, context)?;
++    if source.width == 0 || source.height == 0 {
++        return Err(dom_exception(
++            context,
++            "InvalidStateError",
++            "Empty source canvas",
++        ));
++    }
++    let (repeat_x, repeat_y) = match repetition.as_str() {
++        "" | "repeat" => (true, true),
++        "repeat-x" => (true, false),
++        "repeat-y" => (false, true),
++        "no-repeat" => (false, false),
++        _ => {
++            return Err(dom_exception(
++                context,
++                "SyntaxError",
++                "Invalid pattern repetition",
++            ));
++        }
++    };
++    let proto = dom_ctx(context)?
++        .state
++        .borrow()
++        .protos()
++        .canvas
++        .pattern
++        .clone();
++    Ok(JsObject::from_proto_and_data(
++        proto,
++        CanvasPattern {
++            source,
++            transform: Affine::IDENTITY,
++            repeat_x,
++            repeat_y,
++        },
++    )
++    .into())
++}
++
++fn set_transform(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let values = numbers(args, context)?;
++    let object = this
++        .as_object()
++        .ok_or_else(|| type_error("Expected a pattern"))?;
++    let mut pattern = object
++        .downcast_mut::<CanvasPattern>()
++        .ok_or_else(|| type_error("Expected a pattern"))?;
++    if let Some(values) = values {
++        pattern.transform = Affine::new(values);
++    }
++    Ok(JsValue::undefined())
++}
++
++impl CanvasPattern {
++    // Repeat on both axes in the shader. Restrict only the non-repeating
++    // axes in tile coordinates, then clip in bitmap coordinates.
++    fn bounds(&self, matrix: Affine, (w, h): (u32, u32)) -> Option<Path> {
++        let bitmap = Rect::new(0.0, 0.0, w.into(), h.into());
++        let mut tile = matrix.inverse().transform_rect_bbox(bitmap);
++        if !self.repeat_x {
++            tile.x0 = 0.0;
++            tile.x1 = self.source.width.into();
++        }
++        if !self.repeat_y {
++            tile.y0 = 0.0;
++            tile.y1 = self.source.height.into();
++        }
++        let rect = tiny_skia::Rect::from_ltrb(
++            tile.x0 as f32,
++            tile.y0 as f32,
++            tile.x1 as f32,
++            tile.y1 as f32,
++        )?;
++        PathBuilder::from_rect(rect).transform(raster_transform(matrix)?)
++    }
++}
++
++pub(super) fn with_paint(
++    object: &JsObject,
++    state: &State,
++    op: Operation,
++    dimensions: (u32, u32),
++    draw: impl FnOnce(&mut Paint<'_>, Option<Path>),
++) {
++    let Some(pattern) = object.downcast_ref::<CanvasPattern>() else {
++        return;
++    };
++    let source = &pattern.source;
++    let matrix = state.transform * pattern.transform;
++    let shader_matrix = if op == Operation::FillPath {
++        matrix
++    } else {
++        pattern.transform
++    };
++    let mut paint = Paint::default();
++    paint.set_color(Color::TRANSPARENT);
++    let mut bounds = None;
++    if let Some(pixels) = source
++        .pixels
++        .as_ref()
++        .and_then(|p| PixmapRef::from_bytes(p, source.width, source.height))
++        && let Some(transform) = raster_transform(shader_matrix)
++    {
++        if !pattern.repeat_x || !pattern.repeat_y {
++            bounds = pattern.bounds(matrix, dimensions);
++            if bounds.is_none() {
++                return draw(&mut paint, None);
++            }
++        }
++        let quality = if state.smoothing {
++            FilterQuality::Bilinear
++        } else {
++            FilterQuality::Nearest
++        };
++        paint.shader = Pattern::new(
++            pixels,
++            SpreadMode::Repeat,
++            quality,
++            state.global_alpha as f32,
++            transform,
++        );
++    }
++    draw(&mut paint, bounds);
++}
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/mod.rs b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+index 12e619b..ec5c7bb 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/mod.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+@@ -23,6 +23,7 @@ pub(crate) struct Prototypes {
+     image_data: JsObject,
+     path: JsObject,
+     gradient: JsObject,
++    pattern: JsObject,
+ }
+ 
+ #[derive(Trace, Finalize, JsData)]
+@@ -88,10 +89,12 @@ pub(crate) fn init(element: &JsObject, context: &mut Context) -> Prototypes {
+         image_data: JsObject::with_object_proto(context.intrinsics()),
+         path: JsObject::with_object_proto(context.intrinsics()),
+         gradient: JsObject::with_object_proto(context.intrinsics()),
++        pattern: JsObject::with_object_proto(context.intrinsics()),
+     };
+     image_data::init(&protos.image_data, context);
+     drawing::path::init_path(&protos.path, context);
+     drawing::gradient::init_gradient(&protos.gradient, context);
++    drawing::pattern::init_pattern(&protos.pattern, context);
+     protos.element.set_prototype(Some(element.clone()));
+     interface(
+         "HTMLCanvasElement",
+diff --git a/packages/blitz-vibey-script/src/geometry.js b/packages/blitz-vibey-script/src/geometry.js
+index 9abe59f..80c5c25 100644
+--- a/packages/blitz-vibey-script/src/geometry.js
++++ b/packages/blitz-vibey-script/src/geometry.js
+@@ -1098,6 +1098,11 @@
+ 
+     // The canvas retains a copy of the six coefficients. Convert dictionaries
+     // here to share DOMMatrix's alias checks and expose a fresh matrix per read.
++    const setPatternTransform = CanvasPattern.prototype.setTransform;
++    CanvasPattern.prototype.setTransform = function setTransform(transform = {}) {
++        const { m } = validateAndFixupMatrixInit(transform, "DOMMatrix2DInit", true);
++        return setPatternTransform.call(this, m[0], m[1], m[4], m[5], m[12], m[13]);
++    };
+     const nativeAddPath = Path2D.prototype.addPath;
+     Path2D.prototype.addPath = function addPath(path, transform = {}) {
+         const { m } = validateAndFixupMatrixInit(transform, "DOMMatrix2DInit", true);

@@ -1,0 +1,246 @@
+Subject: Crop, orient and resample ImageBitmap snapshots into a bounded destination
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+index cf83d25..0b44db2 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+@@ -5,11 +5,13 @@ use super::image::Source;
+ use crate::dom::{define_accessor, define_method, dom_ctx, dom_exception};
+ use blitz_dom::node::CanvasBitmap;
+ use boa_engine::object::builtins::{JsArrayBuffer, JsUint8Array};
+-use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace};
++use boa_engine::{
++    Context, Finalize, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, Trace,
++};
+ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+ use std::io::Cursor;
+ use std::sync::Arc;
+-use tiny_skia::ColorU8;
++use tiny_skia::{ColorU8, FilterQuality, Pixmap, PixmapPaint, PixmapRef, Transform};
+ 
+ #[derive(Trace, Finalize, JsData)]
+ pub(super) struct ImageBitmap(#[unsafe_ignore_trace] Option<Source>);
+@@ -58,7 +60,7 @@ pub(super) fn snapshot(object: &JsObject, context: &mut Context) -> JsResult<Sou
+     image.ok_or_else(|| dom_exception(context, "InvalidStateError", "Closed ImageBitmap"))
+ }
+ 
+-fn decode(bytes: &[u8]) -> Option<Source> {
++fn decode(bytes: &[u8], flip_y: bool) -> Option<Source> {
+     let mut reader = ImageReader::new(Cursor::new(bytes))
+         .with_guessed_format()
+         .ok()?;
+@@ -73,9 +75,15 @@ fn decode(bytes: &[u8]) -> Option<Source> {
+     if decoder.total_bytes() > 64 * 1024 * 1024 {
+         return None;
+     }
+-    let orientation = decoder.orientation().ok()?;
++    let orientation = if flip_y {
++        None
++    } else {
++        decoder.orientation().ok()
++    };
+     let mut image = DynamicImage::from_decoder(decoder).ok()?;
+-    image.apply_orientation(orientation);
++    if let Some(orientation) = orientation {
++        image.apply_orientation(orientation);
++    }
+     let rgba = image.into_rgba8();
+     let (width, height) = rgba.dimensions();
+     let mut bytes = rgba.into_raw();
+@@ -92,7 +100,7 @@ fn decode(bytes: &[u8]) -> Option<Source> {
+     })
+ }
+ 
+-fn from_blob(value: &JsValue, context: &mut Context) -> JsResult<Option<Source>> {
++fn from_blob(value: &JsValue, flip_y: bool, context: &mut Context) -> JsResult<Option<Source>> {
+     let object = value
+         .as_object()
+         .ok_or_else(|| type_error("Expected Blob data"))?;
+@@ -110,22 +118,170 @@ fn from_blob(value: &JsValue, context: &mut Context) -> JsResult<Option<Source>>
+     Ok(bytes
+         .get(offset..)
+         .and_then(|tail| tail.get(..len))
+-        .and_then(decode))
++        .and_then(|input| decode(input, flip_y)))
++}
++
++struct Options {
++    crop: Option<[i32; 4]>,
++    resize_width: Option<u32>,
++    resize_height: Option<u32>,
++    flip_y: bool,
++    quality: FilterQuality,
++}
++
++impl Options {
++    fn parse(args: &[JsValue], context: &mut Context) -> JsResult<Self> {
++        let (crop, options) = match args {
++            [x, y, w, h, rest @ ..] => {
++                let crop = [
++                    x.to_i32(context)?,
++                    y.to_i32(context)?,
++                    w.to_i32(context)?,
++                    h.to_i32(context)?,
++                ];
++                (Some(crop), rest.first())
++            }
++            [] | [_] => (None, args.first()),
++            _ => return Err(type_error("Expected four crop coordinates")),
++        };
++        let mut result = Self {
++            crop,
++            resize_width: None,
++            resize_height: None,
++            flip_y: false,
++            quality: FilterQuality::Bilinear,
++        };
++        if let Some(value) = options.filter(|o| !o.is_null_or_undefined()) {
++            let obj = value
++                .as_object()
++                .ok_or_else(|| type_error("Expected ImageBitmapOptions"))?;
++            let choice = |key: &str, values: &[&str], context: &mut Context| -> JsResult<usize> {
++                let value = obj.get(JsString::from(key), context)?;
++                if value.is_undefined() {
++                    return Ok(0);
++                }
++                let value = super::to_rust_string(&value, context)?;
++                values
++                    .iter()
++                    .position(|s| *s == value)
++                    .ok_or_else(|| type_error("Invalid ImageBitmap option"))
++            };
++            let dimension = |key: &str, context: &mut Context| -> JsResult<Option<u32>> {
++                let value = obj.get(JsString::from(key), context)?;
++                if value.is_undefined() {
++                    return Ok(None);
++                }
++                let number = value.to_number(context)?.trunc();
++                if !(0.0..=f64::from(u32::MAX)).contains(&number) {
++                    return Err(type_error("Invalid bitmap dimension"));
++                }
++                Ok(Some(number as u32))
++            };
++            // Perform dictionary conversions in Web IDL order before
++            // borrowing a source or decoding a Blob.
++            choice("colorSpaceConversion", &["default", "none"], context)?;
++            result.flip_y = choice("imageOrientation", &["from-image", "flipY"], context)? == 1;
++            choice(
++                "premultiplyAlpha",
++                &["default", "premultiply", "none"],
++                context,
++            )?;
++            result.resize_height = dimension("resizeHeight", context)?;
++            result.quality = match choice(
++                "resizeQuality",
++                &["low", "pixelated", "medium", "high"],
++                context,
++            )? {
++                1 => FilterQuality::Nearest,
++                3 => FilterQuality::Bicubic,
++                _ => FilterQuality::Bilinear,
++            };
++            result.resize_width = dimension("resizeWidth", context)?;
++        }
++        if matches!(crop, Some([_, _, 0, _] | [_, _, _, 0])) {
++            return Err(JsNativeError::range()
++                .with_message("Empty crop rectangle")
++                .into());
++        }
++        if result.resize_width == Some(0) || result.resize_height == Some(0) {
++            return Err(dom_exception(
++                context,
++                "InvalidStateError",
++                "Empty bitmap size",
++            ));
++        }
++        Ok(result)
++    }
++
++    fn apply(self, source: Source) -> Option<Source> {
++        let (x, y, w, h) = if let Some([x, y, w, h]) = self.crop {
++            let (x, y) = (i64::from(x), i64::from(y));
++            (
++                x.min(x + i64::from(w)),
++                y.min(y + i64::from(h)),
++                w.unsigned_abs(),
++                h.unsigned_abs(),
++            )
++        } else {
++            (0, 0, source.width, source.height)
++        };
++        let scale = |n: u32, numerator: u32, denominator: u32| {
++            u32::try_from((u64::from(n) * u64::from(numerator)).div_ceil(u64::from(denominator)))
++                .ok()
++        };
++        let (width, height) = match (self.resize_width, self.resize_height) {
++            (Some(width), Some(height)) => (width, height),
++            (Some(width), None) => (width, scale(width, h, w)?),
++            (None, Some(height)) => (scale(height, w, h)?, height),
++            (None, None) => (w, h),
++        };
++        CanvasBitmap::byte_len(width, height)?;
++        if !self.flip_y
++            && (x, y, w, h) == (0, 0, source.width, source.height)
++            && (width, height) == (w, h)
++        {
++            return Some(source);
++        }
++        // Map directly into the bounded destination, even for a very large
++        // crop. Pixels outside the source retain the transparent background.
++        let mut output = Source {
++            width,
++            height,
++            pixels: None,
++            origin_clean: source.origin_clean,
++        };
++        if let Some(bytes) = source.pixels
++            && x < i64::from(source.width)
++            && y < i64::from(source.height)
++            && x + i64::from(w) > 0
++            && y + i64::from(h) > 0
++        {
++            let pixels = PixmapRef::from_bytes(&bytes, source.width, source.height)?;
++            let mut target = Pixmap::new(width, height)?;
++            let sx = width as f32 / w as f32;
++            let sy = height as f32 / h as f32;
++            let mut map = Transform::from_row(sx, 0., 0., sy, -(x as f32) * sx, -(y as f32) * sy);
++            if self.flip_y {
++                map = map.post_scale(1., -1.).post_translate(0., height as f32);
++            }
++            let paint = PixmapPaint {
++                quality: self.quality,
++                ..PixmapPaint::default()
++            };
++            target.draw_pixmap(0, 0, pixels, &paint, map, None);
++            output.pixels = Some(Arc::new(target.take()));
++        }
++        Some(output)
++    }
+ }
+ 
+ fn create(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let [image, blob, options @ ..] = args else {
+         return Err(type_error("Expected an image source"));
+     };
+-    if options.len() > 1 {
+-        return Err(dom_exception(
+-            context,
+-            "NotSupportedError",
+-            "ImageBitmap cropping is unavailable",
+-        ));
+-    }
++    let options = Options::parse(options, context)?;
+     let source = if blob.to_boolean() {
+-        from_blob(image, context)?
++        from_blob(image, options.flip_y, context)?
+     } else if image
+         .as_object()
+         .is_some_and(|o| o.is::<image_data::ImageData>())
+@@ -143,6 +299,7 @@ fn create(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
+     };
+     let source = source
+         .filter(|s| s.width != 0 && s.height != 0)
++        .and_then(|source| options.apply(source))
+         .ok_or_else(|| dom_exception(context, "InvalidStateError", "Image has no bitmap"))?;
+     let proto = dom_ctx(context)?
+         .state
