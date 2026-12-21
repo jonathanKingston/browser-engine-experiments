@@ -657,6 +657,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 591. **Expose SVG filter properties in the cascade.** Support flood color and opacity, lighting color and filter color interpolation in CSS and presentation attributes.
 592. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
 593. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
+594. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1134,3 +1135,9 @@ The [Linux comparison](results/focused/classcss.json.gz) rose from 9 to 11 passi
 [SVG 2 sizing](https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS) and [CSS Images](https://drafts.csswg.org/css-images-3/#natural-dimensions) distinguish natural dimensions from the viewport the embedding page assigns. Use the active SVG document’s absolute width and height attributes and, where applicable, its viewBox ratio. Recompute when attributes change, when the root is replaced and when the resource changes. Keep the current document identity with the size so a late notification from an old document cannot affect layout. A parent receives dimensions independently of access to the child DOM.
 
 The [standalone test](bench/object-natural-size.html) passed 20/20 live updates, up from 5/20. The [Linux comparison](results/focused/objectsize.json.gz) rose from 36 to 37 of 49 pages. The 19 new passing assertions include 13 on live size changes and six on zero dimensions. An SVG with zero width, a nonzero height and a viewBox can still collapse to zero height. The pinned test expects the specified height to survive. Stylesheet and animation changes to the child’s geometry are outside this patch.
+
+### SVG viewport inside an object
+
+[SVG 2](https://svgwg.org/svg2-draft/coords.html#ViewportSpace) lets the embedding layout establish the initial viewport. [CSS Images](https://drafts.csswg.org/css-images-3/#the-object-fit) resolves the concrete size. Use those dimensions for the root SVG’s layout box while keeping its presentation attributes and CSS values available for [inheritance](https://drafts.csswg.org/css-cascade-5/#inherit). The parent continues to measure the resource’s natural size independently.
+
+The [standalone test](bench/svg-object-size.html) places a 120 × 60 SVG in a 175 × 90 object, checks inherited lengths, changes the host and checks the child again. It improved from 6/10 to 10/10. The [Linux comparison](results/focused/svgobjectbox.json.gz) improved from 28 to 29 passing pages out of 42. The initial size in `outer-svg-resize-001o.html` now passes. All other assertions kept their previous outcomes. Absolute positioning, hidden SVG roots, border-box serialization and descendant geometry still have differences from Chromium in additional probes.
