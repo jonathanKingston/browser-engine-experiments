@@ -1,0 +1,357 @@
+Subject: [PATCH] servo: Share key times and easing across SVG animation values
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 326570b001434a3bf3cd8c0120b0e920e07af7d0..4cf07d82798eebeb6bd466298e23d9f6259feebe 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -14,6 +14,7 @@ use smallvec::SmallVec;
+ 
+ mod conditions;
+ mod events;
++mod keyframes;
+ mod length;
+ mod syncbase;
+ 
+diff --git a/components/script/dom/svg/animation/keyframes.rs b/components/script/dom/svg/animation/keyframes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..75a12cf374c50f13de3dc661b183ca55aa46862a
+--- /dev/null
++++ b/components/script/dom/svg/animation/keyframes.rs
+@@ -0,0 +1,155 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Shared key times and easing for SVG animation values.
++//! <https://svgwg.org/specs/animations/#KeyTimesAttribute>
++
++use cssparser::Parser;
++use style::values::computed::easing::TimingFunction;
++use style::values::generics::easing::BeforeFlag;
++
++use super::attribute;
++use crate::dom::element::Element;
++
++#[derive(PartialEq)]
++enum Mode {
++    Linear,
++    Discrete,
++    Paced,
++    Spline,
++}
++
++pub(super) fn list<T>(input: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
++    input
++        .strip_suffix(';')
++        .unwrap_or(input)
++        .split(';')
++        .map(|part| parse(part.trim()))
++        .collect()
++}
++
++type Spline = (f32, f32, f32, f32);
++
++fn spline(input: &str) -> Option<Spline> {
++    let mut parser = Parser::new(input);
++    let mut values = [0.; 4];
++    for (index, value) in values.iter_mut().enumerate() {
++        if index > 0 {
++            let _ = parser.try_parse(|input| input.expect_comma());
++        }
++        *value = parser.expect_number().ok()?;
++        if !(0. ..=1.).contains(value) {
++            return None;
++        }
++    }
++    parser.expect_exhausted().ok()?;
++    let [x1, y1, x2, y2] = values;
++    Some((x1, y1, x2, y2))
++}
++
++#[derive(MallocSizeOf)]
++pub(super) struct Keyframes {
++    pub(super) discrete: bool,
++    times: Option<Vec<f64>>,
++    splines: Vec<Spline>,
++}
++
++impl Keyframes {
++    pub(super) fn constant() -> Self {
++        Self {
++            discrete: true,
++            times: Some(Vec::new()),
++            splines: Vec::new(),
++        }
++    }
++
++    pub(super) fn parse(
++        element: &Element,
++        count: usize,
++        paced: impl FnOnce() -> Option<Vec<f64>>,
++    ) -> Option<Self> {
++        let mode = attribute(element, "calcMode", |s| match s {
++            "discrete" => Some(Mode::Discrete),
++            "linear" => Some(Mode::Linear),
++            "paced" => Some(Mode::Paced),
++            "spline" => Some(Mode::Spline),
++            _ => None,
++        })
++        .unwrap_or(Some(Mode::Linear))?;
++        let times = match mode {
++            Mode::Paced => paced(),
++            _ => Some(
++                attribute(element, "keyTimes", |s| {
++                    let times = list(s, |part| part.parse::<f64>().ok())?;
++                    if times.len() != count ||
++                        times.first() != Some(&0.) ||
++                        times.iter().any(|n| !(0. ..=1.).contains(n)) ||
++                        times.windows(2).any(|pair| pair[0] > pair[1]) ||
++                        (mode != Mode::Discrete && times.len() > 1 && times.last() != Some(&1.))
++                    {
++                        return None;
++                    }
++                    Some(times)
++                })
++                .unwrap_or_else(|| Some(Vec::new()))?,
++            ),
++        };
++        let splines = if mode == Mode::Spline {
++            let splines = attribute(element, "keySplines", |s| list(s, spline))??;
++            if splines.len() + 1 != count {
++                return None;
++            }
++            splines
++        } else {
++            Vec::new()
++        };
++        Some(Self {
++            discrete: mode == Mode::Discrete,
++            times,
++            splines,
++        })
++    }
++
++    pub(super) fn segment(
++        &self,
++        count: usize,
++        progress: f64,
++        resolve_pacing: impl FnOnce() -> Option<Vec<f64>>,
++    ) -> Option<(usize, f64)> {
++        if count <= 1 || progress >= 1. {
++            return Some((count.checked_sub(1)?, 0.));
++        }
++        let resolved;
++        let times = if let Some(times) = &self.times {
++            times
++        } else {
++            resolved = resolve_pacing()?;
++            &resolved
++        };
++        let (index, mut fraction) = if times.is_empty() {
++            let intervals = if self.discrete { count } else { count - 1 };
++            let position = progress * intervals as f64;
++            (position.floor() as usize, position.fract())
++        } else {
++            let index = times
++                .partition_point(|value| *value <= progress)
++                .checked_sub(1)?;
++            let fraction = if self.discrete {
++                0.
++            } else {
++                let begin = times[index];
++                (progress - begin) / (times.get(index + 1)? - begin)
++            };
++            (index, fraction)
++        };
++        if let Some(&(x1, y1, x2, y2)) = self.splines.get(index) {
++            fraction = TimingFunction::CubicBezier { x1, y1, x2, y2 }.calculate_output(
++                fraction,
++                BeforeFlag::Unset,
++                1e-7,
++            );
++        }
++        Some((index, fraction))
++    }
++}
+diff --git a/components/script/dom/svg/animation/length.rs b/components/script/dom/svg/animation/length.rs
+index 9900f4d2588775ccab2acbecd080a9177da3e546..2c585baf7d6bfc1ca045e904ff1490863ace09f4 100644
+--- a/components/script/dom/svg/animation/length.rs
++++ b/components/script/dom/svg/animation/length.rs
+@@ -4,51 +4,13 @@
+ 
+ //! <https://svgwg.org/specs/animations/#ValueAttributes>
+ 
+-use cssparser::Parser;
+ use html5ever::{LocalName, local_name};
+-use style::values::computed::easing::TimingFunction;
+-use style::values::generics::easing::BeforeFlag;
+ 
++use super::keyframes::{Keyframes, list};
+ use super::{Progress, attribute};
+ use crate::dom::element::Element;
+ use crate::dom::svg::svglength::{Length, LengthContext};
+ 
+-#[derive(PartialEq)]
+-enum Mode {
+-    Linear,
+-    Discrete,
+-    Paced,
+-    Spline,
+-}
+-
+-fn list<T>(input: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
+-    input
+-        .strip_suffix(';')
+-        .unwrap_or(input)
+-        .split(';')
+-        .map(|part| parse(part.trim()))
+-        .collect()
+-}
+-
+-type Spline = (f32, f32, f32, f32);
+-
+-fn spline(input: &str) -> Option<Spline> {
+-    let mut parser = Parser::new(input);
+-    let mut values = [0.; 4];
+-    for (index, value) in values.iter_mut().enumerate() {
+-        if index > 0 {
+-            let _ = parser.try_parse(|input| input.expect_comma());
+-        }
+-        *value = parser.expect_number().ok()?;
+-        if !(0. ..=1.).contains(value) {
+-            return None;
+-        }
+-    }
+-    parser.expect_exhausted().ok()?;
+-    let [x1, y1, x2, y2] = values;
+-    Some((x1, y1, x2, y2))
+-}
+-
+ /// Paced animation ignores keyTimes. Precompute distances for absolute
+ /// and common-unit lengths. Only mixed relative sequences need a context.
+ fn paced_times(values: &[Length], context: Option<&LengthContext>) -> Option<Vec<f64>> {
+@@ -86,9 +48,7 @@ pub(super) struct LengthAnimation {
+     from_by: bool,
+     additive: bool,
+     accumulate: bool,
+-    discrete: bool,
+-    times: Option<Vec<f64>>,
+-    splines: Vec<Spline>,
++    keyframes: Keyframes,
+ }
+ 
+ impl LengthAnimation {
+@@ -108,9 +68,7 @@ impl LengthAnimation {
+                 from_by: false,
+                 additive: false,
+                 accumulate: false,
+-                discrete: true,
+-                times: Some(Vec::new()),
+-                splines: Vec::new(),
++                keyframes: Keyframes::constant(),
+             });
+         }
+ 
+@@ -147,45 +105,9 @@ impl LengthAnimation {
+                 attribute(element, "additive", |s| s == "sum").unwrap_or(false));
+         let accumulate =
+             supports_addition && attribute(element, "accumulate", |s| s == "sum").unwrap_or(false);
+-        let mode = attribute(element, "calcMode", |s| match s {
+-            "discrete" => Some(Mode::Discrete),
+-            "linear" => Some(Mode::Linear),
+-            "paced" => Some(Mode::Paced),
+-            "spline" => Some(Mode::Spline),
+-            _ => None,
+-        })
+-        .unwrap_or(Some(Mode::Linear))?;
+-        let times = match mode {
+-            Mode::Paced => paced_times(&values, None),
+-            _ => Some(
+-                attribute(element, "keyTimes", |s| {
+-                    let times = list(s, |part| part.parse::<f64>().ok())?;
+-                    if times.len() != values.len() ||
+-                        times.first() != Some(&0.) ||
+-                        times.iter().any(|n| !(0. ..=1.).contains(n)) ||
+-                        times.windows(2).any(|pair| pair[0] > pair[1]) ||
+-                        (mode != Mode::Discrete && times.len() > 1 && times.last() != Some(&1.))
+-                    {
+-                        return None;
+-                    }
+-                    Some(times)
+-                })
+-                .unwrap_or_else(|| Some(Vec::new()))?,
+-            ),
+-        };
+-        let splines = if mode == Mode::Spline {
+-            let splines = attribute(element, "keySplines", |s| list(s, spline))??;
+-            if splines.len() + 1 != values.len() {
+-                return None;
+-            }
+-            splines
+-        } else {
+-            Vec::new()
+-        };
++        let keyframes = Keyframes::parse(element, values.len(), || paced_times(&values, None))?;
+         Some(Self {
+-            discrete: mode == Mode::Discrete,
+-            times,
+-            splines,
++            keyframes,
+             name,
+             values,
+             from_underlying,
+@@ -226,33 +148,9 @@ impl LengthAnimation {
+         if self.values.len() == 1 || progress >= 1. {
+             return Some(last);
+         }
+-        let resolved;
+-        let times = if let Some(times) = &self.times {
+-            times
+-        } else {
+-            resolved = paced_times(&self.values, Some(context))?;
+-            &resolved
+-        };
+-        let (index, mut fraction) = if times.is_empty() {
+-            let intervals = if self.discrete {
+-                self.values.len()
+-            } else {
+-                self.values.len() - 1
+-            };
+-            let position = progress * intervals as f64;
+-            (position.floor() as usize, position.fract())
+-        } else {
+-            let index = times
+-                .partition_point(|value| *value <= progress)
+-                .checked_sub(1)?;
+-            let fraction = if self.discrete {
+-                0.
+-            } else {
+-                let begin = times[index];
+-                (progress - begin) / (times.get(index + 1)? - begin)
+-            };
+-            (index, fraction)
+-        };
++        let (index, fraction) = self.keyframes.segment(self.values.len(), progress, || {
++            paced_times(&self.values, Some(context))
++        })?;
+         // A discrete to-animation uses the underlying value only up
+         // to the second key time, then switches to the specified value.
+         let first = if self.from_underlying && index == 0 {
+@@ -262,16 +160,9 @@ impl LengthAnimation {
+         } else {
+             *self.values.get(index)?
+         };
+-        if self.discrete {
++        if self.keyframes.discrete {
+             return Some(first);
+         }
+-        if let Some(&(x1, y1, x2, y2)) = self.splines.get(index) {
+-            fraction = TimingFunction::CubicBezier { x1, y1, x2, y2 }.calculate_output(
+-                fraction,
+-                BeforeFlag::Unset,
+-                1e-7,
+-            );
+-        }
+         let second = if index + 2 == self.values.len() {
+             last
+         } else {
