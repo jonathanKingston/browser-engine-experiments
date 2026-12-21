@@ -1,0 +1,412 @@
+Subject: [PATCH] servo: Remove superseded animations on monotonic timelines
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index e19de7d3a514eb7576f2672e431a2ea5e9e434bd..07413159bf2c1376b749601eab4ff0c0323daeff 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -20,7 +20,10 @@ use script_bindings::refcounted::Trusted;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
++use smallvec::SmallVec;
+ use style::animation::ScriptOrder;
++use style::logical_geometry::WritingMode;
++use style::properties::PropertyDeclarationIdSet;
+ use style::selector_parser::PseudoElement;
+ use stylo_atoms::Atom;
+ use time::Duration;
+@@ -29,7 +32,7 @@ use crate::dom::NodeFlags;
+ use crate::dom::animationeffect::{AnimationEffect, SpecifiedTimingProperties};
+ use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+-    AnimationMethods, AnimationPlayState,
++    AnimationMethods, AnimationPlayState, AnimationReplaceState,
+ };
+ use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
+@@ -167,6 +170,7 @@ struct SampledEffect {
+ enum PlaybackEvent {
+     Finish,
+     Cancel,
++    Remove,
+ }
+ 
+ /// <https://drafts.csswg.org/web-animations-1/#animation>
+@@ -177,6 +181,8 @@ pub(crate) struct Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#global-animation-list>
+     sequence: u64,
+     registered_target: MutNullableDom<Element>,
++    /// <https://drafts.csswg.org/web-animations-1/#replace-state>
++    replace_state: Cell<AnimationReplaceState>,
+     /// The script sample installed on the registered target, if any.
+     #[no_trace]
+     sampled_effect: Cell<Option<SampledEffect>>,
+@@ -234,6 +240,7 @@ impl Animation {
+                 sequence
+             }),
+             registered_target: Default::default(),
++            replace_state: Cell::new(AnimationReplaceState::Active),
+             sampled_effect: Cell::new(None),
+             style_association: Default::default(),
+             id: DomRefCell::new(DOMString::default().traced()),
+@@ -459,11 +466,92 @@ impl Animation {
+         self.update_finished_state(cx, false);
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#replaceable-animation>
++    fn is_replaceable(&self, no_gc: &NoGC) -> bool {
++        // The only timelines exposed here are monotonic document timelines.
++        self.style_association.borrow().is_none() &&
++            self.timeline.get_unrooted(no_gc).is_some() &&
++            self.play_state() == AnimationPlayState::Finished &&
++            self.replace_state.get() != AnimationReplaceState::Removed &&
++            self.associated_effect
++                .get_unrooted(no_gc)
++                .is_some_and(|effect| {
++                    self.current_time().is_some_and(|time| {
++                        effect.is_in_effect(time, self.effective_playback_rate())
++                    })
++                })
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#removing-replaced-animations>
++    pub(crate) fn remove_replaced_animations(cx: &mut JSContext, target: &Element) {
++        let mut animations: SmallVec<[DomRoot<Self>; 4]> = {
++            let data = target.rare_data();
++            let Some(animations) = data
++                .as_ref()
++                .and_then(|data| data.relevant_animations.as_ref())
++            else {
++                return;
++            };
++            animations
++                .iter()
++                .filter(|animation| animation.is_replaceable(cx.no_gc()))
++                .map(Dom::as_rooted)
++                .collect()
++        };
++
++        if animations.is_empty() {
++            return;
++        }
++
++        // Only animations without a CSS owner are replaceable, so composite
++        // order is their creation order. Accumulate coverage from the top of
++        // the effect stack, separately for the element and each pseudo.
++        animations.sort_unstable_by_key(|animation| animation.sequence);
++        let mut coverage: SmallVec<[(Option<AnimationPseudo>, PropertyDeclarationIdSet); 1]> =
++            SmallVec::new();
++        let writing_mode = target
++            .style_without_reflow()
++            .map_or_else(WritingMode::horizontal_tb, |style| style.writing_mode);
++        for animation in animations.iter().rev() {
++            let Some(effect) = animation
++                .associated_effect
++                .get_unrooted(cx.no_gc())
++                .and_then(UnrootedDom::downcast::<KeyframeEffect>)
++            else {
++                continue;
++            };
++            let pseudo = effect.target_pseudo();
++            let index = coverage
++                .iter()
++                .position(|(p, _)| *p == pseudo)
++                .unwrap_or_else(|| {
++                    coverage.push((pseudo, PropertyDeclarationIdSet::default()));
++                    coverage.len() - 1
++                });
++            if !effect.add_target_properties(writing_mode, &mut coverage[index].1) &&
++                animation.replace_state.get() == AnimationReplaceState::Active
++            {
++                animation.replace_state.set(AnimationReplaceState::Removed);
++                animation.update_target_registration(cx.no_gc());
++            }
++        }
++
++        // Release element borrows and update the entire stack before
++        // reflecting any events, including for cross-realm animations.
++        for animation in animations {
++            if animation.replace_state.get() == AnimationReplaceState::Removed {
++                let mut realm = enter_auto_realm(cx, &*animation);
++                animation.queue_playback_event(&mut realm, PlaybackEvent::Remove);
++            }
++        }
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#relevant-animations>
+     fn update_target_registration(&self, no_gc: &NoGC) {
+         let target = self
+             .associated_effect
+             .get_unrooted(no_gc)
++            .filter(|_| self.replace_state.get() != AnimationReplaceState::Removed)
+             .and_then(|effect| {
+                 if !effect
+                     .is_current_or_in_effect(self.current_time()?, self.effective_playback_rate())
+@@ -565,6 +653,24 @@ impl Animation {
+         let Some(effect) = effect.downcast::<KeyframeEffect>() else {
+             return;
+         };
++        // A finished animation holds its current time while retaining a start
++        // time. Defer the complete eligibility check until all timelines have
++        // advanced. A single effect with properties cannot be covered.
++        if self.hold_time.get().is_some() &&
++            self.start_time.get().is_some() &&
++            matches!(order, ScriptOrder::Script(_)) &&
++            (!effect.has_properties() ||
++                target
++                    .rare_data()
++                    .as_ref()
++                    .and_then(|data| data.relevant_animations.as_ref())
++                    .is_some_and(|animations| animations.len() > 1))
++        {
++            let document = target.owner_document_unrooted(no_gc);
++            document
++                .animation_manager()
++                .request_replacement_check(document.window(), &target);
++        }
+         let Some(sample) = self
+             .current_time()
+             .and_then(|time| effect.sample(time, self.effective_playback_rate()))
+@@ -1069,6 +1175,11 @@ impl Animation {
+                 )
+             },
+             PlaybackEvent::Cancel => (atom!("cancel"), None, timeline_time.map(|time| *time)),
++            PlaybackEvent::Remove => (
++                Atom::from("remove"),
++                self.current_time().and_then(Finite::new),
++                timeline_time.map(|time| *time),
++            ),
+         };
+         let global = self.global();
+         let event =
+@@ -1386,6 +1497,23 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     // <https://drafts.csswg.org/web-animations-1/#dom-animation-oncancel>
+     event_handler!(cancel, GetOncancel, SetOncancel);
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-onremove>
++    event_handler!(remove, GetOnremove, SetOnremove);
++
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-replacestate>
++    fn ReplaceState(&self) -> AnimationReplaceState {
++        self.replace_state.get()
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-persist>
++    fn Persist(&self, no_gc: &NoGC) {
++        if self.replace_state.replace(AnimationReplaceState::Persisted) ==
++            AnimationReplaceState::Removed
++        {
++            self.update_target_registration(no_gc);
++        }
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
+     fn Cancel(&self, cx: &mut JSContext) {
+         self.flush_style(cx);
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index 647a8d0681bc7f4f1a8bcd16d180abdc65d12034..0cf8f85bcbd902fc2f0b1c909184feab5b13816e 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -352,6 +352,14 @@ impl AnimationEffect {
+         self.specified_timing_properties.borrow().end_time()
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#in-effect>
++    pub(super) fn is_in_effect(&self, time: f64, rate: f64) -> bool {
++        let timing = self.specified_timing_properties.borrow();
++        timing
++            .active_time(time, timing.phase(time, rate < 0.0))
++            .is_some()
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+     pub(super) fn is_current_or_in_effect(&self, time: f64, rate: f64) -> bool {
+         let timing = self.specified_timing_properties.borrow();
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index af338c324cb89a06009124130eef48d52af0677e..ad7bb45f9d08b62c0f5a345c9239309671e8dd36 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -49,8 +49,8 @@ use style::properties::animated_properties::AnimationValue;
+ use style::properties::generated::PropertyDeclaration;
+ use style::properties::longhands::animation_composition::computed_value::single_value::T as AnimationComposition;
+ use style::properties::{
+-    Importance, NonCustomPropertyId, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
+-    SourcePropertyDeclaration,
++    Importance, NonCustomPropertyId, PropertyDeclarationBlock, PropertyDeclarationId,
++    PropertyDeclarationIdSet, PropertyId, SourcePropertyDeclaration,
+ };
+ use style::selector_parser::PseudoElement;
+ use style::stylesheets::CssRuleType;
+@@ -238,6 +238,25 @@ impl KeyframeEffect {
+         self.target_pseudo.borrow().clone()
+     }
+ 
++    /// Accumulate all target properties, reporting whether at least one is
++    /// not yet covered by a higher-order animation. The parsed declarations
++    /// already expand shorthands and preserve custom property names.
++    pub(crate) fn add_target_properties(
++        &self,
++        writing_mode: style::logical_geometry::WritingMode,
++        covered: &mut PropertyDeclarationIdSet,
++    ) -> bool {
++        let mut added = false;
++        for frame in self.keyframes.borrow().iter() {
++            for property in &frame.declarations {
++                for declaration in property.block.normal_declaration_iter() {
++                    added |= covered.insert(declaration.id().to_physical(writing_mode));
++                }
++            }
++        }
++        added
++    }
++
+     pub(crate) fn new_inherited(window: &Window) -> Self {
+         Self {
+             animationeffect: AnimationEffect::new_inherited(window),
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index ade1d25f6b551ab1ffc33b70adb8fde3c8ad33cf..ffcf283e260986ecb107a2cc5c2c0c23ba1fc420 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -89,6 +89,9 @@ pub(crate) struct AnimationManager {
+     /// Lazily allocated while script-triggered playback needs a frame.
+     web_animations: DomRefCell<Option<Box<IndexSet<Dom<WebAnimation>>>>>,
+ 
++    /// Targets with a newly finished or modified filling script effect.
++    replacement_targets: DomRefCell<Option<Box<IndexSet<Dom<Element>>>>>,
++
+     /// Only CSS animations observed by script have associated DOM objects.
+     style_objects: DomRefCell<Option<Box<FxHashMap<u64, Dom<WebAnimation>>>>>,
+     next_style_id: Cell<u64>,
+@@ -210,6 +213,7 @@ impl AnimationManager {
+             animating_images: Default::default(),
+             has_running_animations: Cell::new(false),
+             web_animations: Default::default(),
++            replacement_targets: Default::default(),
+             style_objects: Default::default(),
+             next_style_id: Default::default(),
+             rooted_animation_nodes: Default::default(),
+@@ -232,6 +236,7 @@ impl AnimationManager {
+     pub(crate) fn clear(&self) {
+         self.sets.sets.write().clear();
+         *self.web_animations.borrow_mut() = None;
++        *self.replacement_targets.borrow_mut() = None;
+         *self.style_objects.borrow_mut() = None;
+         self.animating_images.write().node_to_state_map.clear();
+         self.rooted_animation_nodes.borrow_mut().clear();
+@@ -524,8 +529,9 @@ impl AnimationManager {
+     }
+ 
+     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
+-        let has_running_animations =
+-            self.has_running_animations.get() || self.web_animations.borrow().is_some();
++        let has_running_animations = self.has_running_animations.get() ||
++            self.web_animations.borrow().is_some() ||
++            self.replacement_targets.borrow().is_some();
+         let has_pending_events = !self.pending_events.borrow().is_empty() ||
+             !self.pending_playback_events.borrow().is_empty();
+ 
+@@ -773,6 +779,39 @@ impl AnimationManager {
+         node.dirty(no_gc, NodeDamage::Style);
+     }
+ 
++    pub(crate) fn request_replacement_check(&self, window: &Window, element: &Element) {
++        let mut targets = self.replacement_targets.borrow_mut();
++        let was_empty = targets.is_none();
++        targets
++            .get_or_insert_with(Default::default)
++            .insert(Dom::from_ref(element));
++        drop(targets);
++        // Synchronous finish() and changes to a filling effect do not
++        // necessarily leave any animations waiting for another tick.
++        if was_empty && self.web_animations.borrow().is_none() {
++            self.handle_animation_presence_or_pending_events_change(window);
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#removing-replaced-animations>
++    pub(crate) fn remove_replaced_animations(&self, cx: &mut JSContext, document: &Document) {
++        let targets: SmallVec<[DomRoot<Element>; 4]> = {
++            let mut pending = self.replacement_targets.borrow_mut();
++            let Some(set) = pending.as_ref() else {
++                return;
++            };
++            let targets = set.iter().map(Dom::as_rooted).collect();
++            *pending = None;
++            targets
++        };
++        for target in targets {
++            if target.upcast::<Node>().is_connected() && &*target.owner_document() == document {
++                WebAnimation::remove_replaced_animations(cx, &target);
++            }
++        }
++        self.handle_animation_presence_or_pending_events_change(document.window());
++    }
++
+     pub(crate) fn track_web_animation(&self, window: &Window, animation: &WebAnimation) {
+         let was_empty = {
+             let mut tracked = self.web_animations.borrow_mut();
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 23b0dfde893ef6119ccf679de9e17ee42f1b896c..1209f812cd49df5293f344417656037d4b04998d 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5758,7 +5758,6 @@ impl Document {
+ 
+         // > 1. Update the current time of all timelines associated with doc passing now
+         // > as the timestamp.
+-        // > 2. Remove replaced animations for doc.
+         //
+         // We still want to update the animations, because our timeline
+         // value might have been advanced previously via the TestBinding.
+@@ -5768,6 +5767,9 @@ impl Document {
+         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
+         self.animation_manager.update_web_animations(cx, self);
+ 
++        // > 2. Remove replaced animations for doc.
++        self.animation_manager.remove_replaced_animations(cx, self);
++
+         // > 3. Perform a microtask checkpoint.
+         self.window().perform_a_microtask_checkpoint(cx);
+ 
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index fdd2b9daeaca7be59c1b70210d1c5aeb483e6044..375991b5f3c52b6a124bedc2a38a4c6edad8cf18 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -36,6 +36,7 @@ DOMInterfaces = {
+ },
+ 
+ 'Animation': {
++    'no_gc': ['Persist'],
+     'cx': ['SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/Animation.webidl b/components/script_bindings/webidls/Animation.webidl
+index 7a14d7d741b73434d18510f29dac3b86e47d3ea0..d65b26cc3b732c557d6f56da78b1f6b5a38f7636 100644
+--- a/components/script_bindings/webidls/Animation.webidl
++++ b/components/script_bindings/webidls/Animation.webidl
+@@ -16,22 +16,23 @@ interface Animation : EventTarget {
+               attribute double                   playbackRate;
+      readonly attribute AnimationPlayState       playState;
+      readonly attribute double?                  overallProgress;
+-  // readonly attribute AnimationReplaceState    replaceState;
++     readonly attribute AnimationReplaceState    replaceState;
+      readonly attribute boolean                  pending;
+      readonly attribute Promise<Animation>       ready;
+      readonly attribute Promise<Animation>       finished;
+               attribute EventHandler             onfinish;
+               attribute EventHandler             oncancel;
+-  //          attribute EventHandler             onremove;
++              attribute EventHandler             onremove;
+   undefined cancel();
+   [Throws] undefined finish();
+   [Throws] undefined play();
+   [Throws] undefined pause();
+   undefined updatePlaybackRate(double playbackRate);
+   [Throws] undefined reverse();
+-  // undefined persist();
++  undefined persist();
+   // [CEReactions]
+   // undefined commitStyles();
+ };
+ 
+ enum AnimationPlayState { "idle", "running", "paused", "finished" };
++enum AnimationReplaceState { "active", "removed", "persisted" };
