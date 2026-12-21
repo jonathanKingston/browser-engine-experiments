@@ -1,0 +1,672 @@
+Subject: [PATCH] servo: Remember logical intrinsic sizes during rendering for skipped contents
+
+diff --git a/components/layout/cell.rs b/components/layout/cell.rs
+index be7aaf2441c2e8ecb66ac317532bf43afa900000..fa0ca012d570bb13fe0694933f1262348f1c797a 100644
+--- a/components/layout/cell.rs
++++ b/components/layout/cell.rs
+@@ -28,6 +28,10 @@ impl<T> ArcRefCell<T> {
+         }
+     }
+ 
++    pub(crate) fn has_weak_references(&self) -> bool {
++        Arc::weak_count(&self.value) != 0
++    }
++
+     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+         Arc::ptr_eq(&self.value, &other.value)
+     }
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index 9ce2b85698a5c385996a9ac4cfa75978a599b9bd..babb7906030b8d3d78ac359fb6ca419f6678d21b 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -20,12 +20,13 @@ use net_traits::image_cache::{
+ use net_traits::request::InternalRequest;
+ use parking_lot::{Mutex, RwLock};
+ use pixels::RasterImage;
++use rustc_hash::FxHashMap;
+ use script::layout_dom::ServoLayoutNode;
+ use servo_base::id::PainterId;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use style::context::SharedStyleContext;
+ use style::dom::OpaqueNode;
+-use style::logical_geometry::WritingMode;
++use style::logical_geometry::{LogicalAxis, WritingMode};
+ use style::values::computed::color::Color;
+ use style::values::computed::image::{Gradient, Image};
+ use style_traits::DevicePixel;
+@@ -33,12 +34,110 @@ use uuid::Uuid;
+ use webrender_api::ImageKey;
+ use webrender_api::units::{DeviceIntSize, DeviceSize};
+ 
++use crate::cell::{ArcRefCell, WeakRefCell};
++use crate::dom::LayoutBox;
++use crate::geom::LogicalVec2;
++use crate::style_ext::ComputedValuesExt;
++
++/// Only elements with an auto intrinsic size need tracking. The weak slot
++/// follows box reconstruction without keeping the node or its boxes alive.
++/// <https://drafts.csswg.org/css-sizing-4/#last-remembered>
++#[derive(Default)]
++pub(crate) struct RememberedSizes(FxHashMap<OpaqueNode, RememberedSize>);
++
++struct RememberedSize {
++    slot: WeakRefCell<Option<LayoutBox>>,
++    sizes: LogicalVec2<Option<Au>>,
++    detached: bool,
++}
++
++impl RememberedSizes {
++    pub(crate) fn observe(&mut self, node: OpaqueNode, slot: &ArcRefCell<Option<LayoutBox>>) {
++        if let Some(entry) = self.0.get_mut(&node) &&
++            entry.slot.upgrade().is_some_and(|old| old.ptr_eq(slot))
++        {
++            entry.detached = false;
++            return;
++        }
++        self.0.insert(
++            node,
++            RememberedSize {
++                slot: slot.downgrade(),
++                sizes: LogicalVec2::default(),
++                detached: false,
++            },
++        );
++    }
++
++    pub(crate) fn detach(&mut self, node: OpaqueNode) {
++        if let Some(entry) = self.0.get_mut(&node) {
++            entry.detached = true;
++        }
++    }
++
++    pub(crate) fn get(&self, node: OpaqueNode, axis: LogicalAxis) -> Option<Au> {
++        let sizes = self.0.get(&node)?.sizes;
++        match axis {
++            LogicalAxis::Inline => sizes.inline,
++            LogicalAxis::Block => sizes.block,
++        }
++    }
++
++    /// Losing auto clears the corresponding size immediately. Only record
++    /// new sizes during rendering, never as a side effect of a CSSOM query.
++    pub(crate) fn update(&mut self, rendering: bool) {
++        self.0.retain(|_, entry| {
++            let Some(slot) = entry.slot.upgrade() else {
++                return false;
++            };
++            let slot = slot.borrow();
++            let Some(layout_box) = slot.as_ref() else {
++                // A connected element can temporarily have no box (display: none).
++                return !rendering || !entry.detached;
++            };
++            layout_box
++                .with_base(|base| {
++                    let style = &base.style;
++                    let inline = style.remembers_size(LogicalAxis::Inline);
++                    let block = style.remembers_size(LogicalAxis::Block);
++                    if !inline && !block {
++                        return false;
++                    }
++                    let flags = base.base_fragment_info.flags;
++                    if rendering &&
++                        !style.skips_contents(flags) &&
++                        !style.is_inline_box(flags) &&
++                        let Some(size) = base.fragments().iter().find_map(|fragment| {
++                            fragment
++                                .retrieve_box_fragment()
++                                .map(|fragment| fragment.content_rect().size)
++                        })
++                    {
++                        let size = LogicalVec2::from_physical_size(&size, style.writing_mode);
++                        entry.sizes = size.map(|value| Some(*value));
++                    }
++                    if !inline {
++                        entry.sizes.inline = None;
++                    }
++                    if !block {
++                        entry.sizes.block = None;
++                    }
++                    true
++                })
++                .unwrap_or(true)
++        });
++    }
++}
++
+ pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
+ 
+ pub(crate) struct LayoutContext<'a> {
+     /// Bits shared by the layout and style system.
+     pub style_context: SharedStyleContext<'a>,
+ 
++    /// Intrinsic sizes recorded at the last rendering update.
++    pub remembered_sizes: &'a RwLock<RememberedSizes>,
++
+     /// A FontContext to be used during layout.
+     pub font_context: Arc<FontContext>,
+ 
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index bcdce4ffb4b166551a13cb4091d6cf28b292b5bd..bd3467f5f8ca34f5301d86dcc7363d2e8303ecc5 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -410,6 +410,16 @@ impl GenericLayoutDataTrait for DOMLayoutData {
+         self
+     }
+ 
++    fn clear_boxes_if_observed(&self) -> bool {
++        let mut inner = self.0.borrow_mut();
++        if !inner.self_box.has_weak_references() {
++            return false;
++        }
++        *inner.self_box.borrow_mut() = None;
++        inner.pseudo_boxes.clear();
++        true
++    }
++
+     fn set_text_run_selection(
+         &self,
+         new_range: Option<RangeAny<Utf32CodeUnits>>,
+diff --git a/components/layout/flexbox/layout.rs b/components/layout/flexbox/layout.rs
+index 88f80a962a1d34e1164fc408f60af577897e62d1..9a087b5bef27407f8999c40b8eb9f0d3c70284e4 100644
+--- a/components/layout/flexbox/layout.rs
++++ b/components/layout/flexbox/layout.rs
+@@ -1818,6 +1818,7 @@ impl FlexItem<'_> {
+                         containing_block.block_stretch_size(self.pbm_auto_is_zero.cross);
+                     let tentative_block_content_size = independent_formatting_context
+                         .tentative_block_content_size(
++                            flex_context.layout_context,
+                             self.preferred_aspect_ratio,
+                             inline_stretch_size,
+                         );
+@@ -2338,7 +2339,11 @@ impl FlexItemBox {
+         let is_table = self.independent_formatting_context.is_table();
+         let tentative_cross_content_size = if cross_axis_is_item_block_axis {
+             self.independent_formatting_context
+-                .tentative_block_content_size(preferred_aspect_ratio, stretch_size.main)
++                .tentative_block_content_size(
++                    layout_context,
++                    preferred_aspect_ratio,
++                    stretch_size.main,
++                )
+         } else {
+             None
+         };
+@@ -2729,7 +2734,11 @@ impl FlexItemBox {
+         // properties in the block axis.
+         let tentative_block_size = self
+             .independent_formatting_context
+-            .tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size)
++            .tentative_block_content_size(
++                layout_context,
++                preferred_aspect_ratio,
++                inline_stretch_size,
++            )
+             .map(|tentative_block_content_size| {
+                 let block_stretch_size =
+                     containing_block.block_stretch_size(pbm_auto_is_zero.block);
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index fc75e95882f067e56eca83ade5272f132216b181..60b042b8920931bb35656d643b6c08eb8ad108e0 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -1555,8 +1555,11 @@ impl IndependentFormattingContext {
+         };
+ 
+         let update_cache = |cache: &mut Cache, stretch_size| {
+-            let tentative_block_content_size = self
+-                .tentative_block_content_size_with_dependency(preferred_aspect_ratio, stretch_size);
++            let tentative_block_content_size = self.tentative_block_content_size_with_dependency(
++                layout_context,
++                preferred_aspect_ratio,
++                stretch_size,
++            );
+             let (preferred_block_size, min_block_size, max_block_size, depends_on_stretch_size) =
+                 if let Some(result) = tentative_block_content_size {
+                     let (block_content_size, depends_on_stretch_size) = result;
+@@ -1993,10 +1996,14 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+     // https://drafts.csswg.org/css2/#the-height-property
+     // https://drafts.csswg.org/css2/visudet.html#min-max-heights
+     let tentative_block_content_size = match context {
+-        Some(context) => {
+-            context.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size)
+-        },
+-        None => base.contained_size(LogicalAxis::Block).map(Into::into),
++        Some(context) => context.tentative_block_content_size(
++            layout_context,
++            preferred_aspect_ratio,
++            inline_stretch_size,
++        ),
++        None => base
++            .contained_size(layout_context, LogicalAxis::Block)
++            .map(Into::into),
+     };
+     let mut tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
+         SizeConstraint::Definite(content_box_sizes.block.resolve(
+@@ -2610,8 +2617,11 @@ impl IndependentFormattingContext {
+         let is_table = self.is_table();
+ 
+         let automatic_block_size = Size::FitContent;
+-        let tentative_block_content_size =
+-            self.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size);
++        let tentative_block_content_size = self.tentative_block_content_size(
++            layout_context,
++            preferred_aspect_ratio,
++            inline_stretch_size,
++        );
+         let mut tentative_block_size =
+             if let Some(block_content_size) = tentative_block_content_size {
+                 SizeConstraint::Definite(content_box_sizes.block.resolve(
+diff --git a/components/layout/flow/same_formatting_context_block.rs b/components/layout/flow/same_formatting_context_block.rs
+index 5aca4f2092757d24d7f13f7a18f188e08e0c7ee2..f439651a0e8937d78d99c3ecf4b14f0ee24062ff 100644
+--- a/components/layout/flow/same_formatting_context_block.rs
++++ b/components/layout/flow/same_formatting_context_block.rs
+@@ -352,7 +352,7 @@ impl SameFormattingContextBlock {
+             block_stretch_size,
+             || {
+                 self.base
+-                    .contained_size(LogicalAxis::Block)
++                    .contained_size(layout_context, LogicalAxis::Block)
+                     .unwrap_or(content_block_size)
+                     .into()
+             },
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index 2887f039d44b2d8884e2e9b20b7e79fcf2750705..d2e544a5c6ee2425552bf5b10e3ada25bc941910 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -329,10 +329,12 @@ impl IndependentFormattingContext {
+     /// for computing the intrinsic inline sizes and laying out the contents.
+     pub(crate) fn tentative_block_content_size(
+         &self,
++        layout_context: &LayoutContext,
+         preferred_aspect_ratio: Option<AspectRatio>,
+         inline_stretch_size: Option<Au>,
+     ) -> Option<ContentSizes> {
+         let result = self.tentative_block_content_size_with_dependency(
++            layout_context,
+             preferred_aspect_ratio,
+             inline_stretch_size,
+         );
+@@ -344,10 +346,11 @@ impl IndependentFormattingContext {
+     /// the provided `inline_stretch_size`.
+     pub(crate) fn tentative_block_content_size_with_dependency(
+         &self,
++        layout_context: &LayoutContext,
+         preferred_aspect_ratio: Option<AspectRatio>,
+         inline_stretch_size: Option<Au>,
+     ) -> Option<(ContentSizes, bool)> {
+-        if let Some(size) = self.base.contained_size(LogicalAxis::Block) {
++        if let Some(size) = self.base.contained_size(layout_context, LogicalAxis::Block) {
+             return Some((size.into(), false));
+         }
+         // See <https://github.com/w3c/csswg-drafts/issues/12333> regarding the difference
+@@ -412,7 +415,7 @@ impl IndependentFormattingContext {
+                 }
+             },
+             |preferred_aspect_ratio| {
+-                self.tentative_block_content_size(preferred_aspect_ratio, None)
++                self.tentative_block_content_size(layout_context, preferred_aspect_ratio, None)
+             },
+         )
+     }
+@@ -611,12 +614,15 @@ impl IndependentFormattingContext {
+         let mut child_positioning_context = PositioningContext::default();
+         // Resolve the container first, then lay out the actual contents in
+         // that space. Replaced boxes handle containment in their fallback sizes.
+-        let contained_size = self.base.contained_size(LogicalAxis::Block).filter(|_| {
+-            !matches!(
+-                self.contents,
+-                IndependentFormattingContextContents::Replaced(..)
+-            )
+-        });
++        let contained_size = self
++            .base
++            .contained_size(layout_context, LogicalAxis::Block)
++            .filter(|_| {
++                !matches!(
++                    self.contents,
++                    IndependentFormattingContextContents::Replaced(..)
++                )
++            });
+         if let Some(size) = contained_size {
+             lazy_block_size.resolve(|| size);
+         }
+diff --git a/components/layout/layout_box_base.rs b/components/layout/layout_box_base.rs
+index db4b940088c5b9a0255412c66df5dfea5e7267bb..61f26aa11f31db0cbf4bf5a0aa4034c0f424f0db 100644
+--- a/components/layout/layout_box_base.rs
++++ b/components/layout/layout_box_base.rs
+@@ -102,9 +102,23 @@ impl LayoutBoxBase {
+             self.style.writing_mode.is_horizontal() != parent.is_horizontal()
+     }
+ 
+-    pub(crate) fn contained_size(&self, axis: LogicalAxis) -> Option<Au> {
+-        self.style
+-            .contained_size(self.base_fragment_info.flags, axis)
++    pub(crate) fn contained_size(
++        &self,
++        layout_context: &LayoutContext,
++        axis: LogicalAxis,
++    ) -> Option<Au> {
++        let fallback = self
++            .style
++            .contained_size(self.base_fragment_info.flags, axis)?;
++        if self.style.skips_contents(self.base_fragment_info.flags) &&
++            self.style.remembers_size(axis) &&
++            let Some(tag) = self.base_fragment_info.tag &&
++            tag.pseudo_element_chain.is_empty() &&
++            let Some(size) = layout_context.remembered_sizes.read().get(tag.node, axis)
++        {
++            return Some(size);
++        }
++        Some(fallback)
+     }
+ 
+     /// Get the inline content sizes of a box tree node that extends this [`LayoutBoxBase`], fetch
+@@ -116,11 +130,12 @@ impl LayoutBoxBase {
+         layout_box: &impl ComputeInlineContentSizes,
+     ) -> InlineContentSizesResult {
+         // Replaced boxes transfer explicit aspect ratios before using the fallback.
+-        if let Some(size) = self.contained_size(LogicalAxis::Inline) &&
+-            !self
+-                .base_fragment_info
+-                .flags
+-                .contains(FragmentFlags::IS_REPLACED)
++        if let Some(size) = self.contained_size(layout_context, LogicalAxis::Inline) &&
++            (constraint_space.preferred_aspect_ratio.is_none() ||
++                !self
++                    .base_fragment_info
++                    .flags
++                    .contains(FragmentFlags::IS_REPLACED))
+         {
+             return InlineContentSizesResult {
+                 sizes: size.into(),
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index b03cc4bcecf284e3dc18c4b398613f191388cda9..6f0f17aef83583049131fcceeca623188a475ab0 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -89,7 +89,7 @@ use webrender_api::ExternalScrollId;
+ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+ 
+ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+-use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
++use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, RememberedSizes};
+ use crate::display_list::{
+     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+ };
+@@ -147,6 +147,9 @@ pub struct LayoutThread {
+     /// Performs CSS selector matching and style resolution.
+     stylist: Stylist,
+ 
++    /// The last rendered sizes of elements opting into contain-intrinsic-size: auto.
++    remembered_sizes: RwLock<RememberedSizes>,
++
+     /// Is the current reflow of an iframe, as opposed to a root window?
+     is_iframe: bool,
+ 
+@@ -738,12 +741,27 @@ impl Layout for LayoutThread {
+         self.stylist.set_quirks_mode(quirks_mode);
+     }
+ 
++    fn detach_intrinsic_size_observer(&mut self, node: OpaqueNode) {
++        self.remembered_sizes.get_mut().detach(node);
++    }
++
++    fn remember_intrinsic_sizes(&mut self) {
++        with_layout_state(|| self.remembered_sizes.get_mut().update(true));
++    }
++
+     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult> {
+         time_profile!(
+             profile_time::ProfilerCategory::Layout,
+             self.profiler_metadata(),
+             self.time_profiler_chan.clone(),
+-            || with_layout_state(|| self.handle_reflow(reflow_request)),
++            || with_layout_state(|| {
++                let restyled = reflow_request.restyle.is_some();
++                let result = self.handle_reflow(reflow_request);
++                if restyled {
++                    self.remembered_sizes.get_mut().update(false);
++                }
++                result
++            }),
+         )
+     }
+ 
+@@ -939,6 +957,7 @@ impl LayoutThread {
+             stacking_context_tree: Default::default(),
+             paint_api: config.paint_api,
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
++            remembered_sizes: Default::default(),
+             resolved_images_cache: Default::default(),
+             debug: opts::get().debug.clone(),
+             previously_highlighted_dom_node: Cell::new(None),
+@@ -1384,6 +1403,7 @@ impl LayoutThread {
+         }
+ 
+         let layout_context = LayoutContext {
++            remembered_sizes: &self.remembered_sizes,
+             style_context: self.build_shared_style_context(
+                 guards,
+                 &snapshot_map,
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index 44faa74d7623ec91e31715cd2556882ee02f0662..39e902b4de17ec0a157fd541b3acf5bd75bf9c4c 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -769,8 +769,11 @@ impl IndependentFormattingContext {
+         let block_automatic_size = block_sizing.automatic_size();
+         let block_stretch_size = Some(block_sizing.stretch_size());
+         let inline_stretch_size = Some(inline_sizing.stretch_size());
+-        let tentative_block_content_size =
+-            self.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size);
++        let tentative_block_content_size = self.tentative_block_content_size(
++            layout_context,
++            preferred_aspect_ratio,
++            inline_stretch_size,
++        );
+         let tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
+             SizeConstraint::Definite(block_sizing.computed_sizes.resolve(
+                 LogicalAxis::Block,
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index 5fae512042e890564aa333bba81cc9ed81a0d044..af90c288c88cc8eee75e292f79dfd3aad89f1514 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -794,7 +794,7 @@ impl ReplacedContents {
+             preferred_aspect_ratio,
+             &|| SizeConstraint::Definite(inline_size),
+             &|| {
+-                base.contained_size(LogicalAxis::Block)
++                base.contained_size(layout_context, LogicalAxis::Block)
+                     .unwrap_or_else(|| self.fallback_block_size(writing_mode))
+             },
+         );
+diff --git a/components/layout/style_ext.rs b/components/layout/style_ext.rs
+index 3e5e057fb26a331d49f16bf74951dcf7dd312121..98c762be3db4deadc335432d618f4f385e4390bb 100644
+--- a/components/layout/style_ext.rs
++++ b/components/layout/style_ext.rs
+@@ -362,6 +362,13 @@ pub(crate) trait ComputedValuesExt {
+     fn skips_contents(&self, fragment_flags: FragmentFlags) -> bool;
+     fn supports_layout_and_paint_containment(&self, fragment_flags: FragmentFlags) -> bool;
+     fn has_containment(&self, fragment_flags: FragmentFlags, containment: Contain) -> bool;
++    fn intrinsic_size_override(&self, axis: LogicalAxis) -> &ContainIntrinsicSize;
++    fn remembers_size(&self, axis: LogicalAxis) -> bool {
++        matches!(
++            self.intrinsic_size_override(axis),
++            ContainIntrinsicSize::AutoNone | ContainIntrinsicSize::AutoLength(_)
++        )
++    }
+     fn contained_size(&self, fragment_flags: FragmentFlags, axis: LogicalAxis) -> Option<Au>;
+     fn containment_establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
+     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
+@@ -704,6 +711,15 @@ impl ComputedValuesExt for ComputedValues {
+             self.supports_layout_and_paint_containment(fragment_flags)
+     }
+ 
++    fn intrinsic_size_override(&self, axis: LogicalAxis) -> &ContainIntrinsicSize {
++        let position = self.get_position();
++        if self.writing_mode.is_horizontal() == (axis == LogicalAxis::Inline) {
++            position.get_contain_intrinsic_width()
++        } else {
++            position.get_contain_intrinsic_height()
++        }
++    }
++
+     /// Size a contained axis as if the box were empty. This only supplies
+     /// its intrinsic contribution, leaving explicit sizes and constraints intact.
+     /// <https://drafts.csswg.org/css-contain-2/#containment-size>
+@@ -717,11 +733,7 @@ impl ComputedValuesExt for ComputedValues {
+         }
+         // <https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override>
+         let position = self.get_position();
+-        let size = if self.writing_mode.is_horizontal() == (axis == LogicalAxis::Inline) {
+-            position.get_contain_intrinsic_width()
+-        } else {
+-            position.get_contain_intrinsic_height()
+-        };
++        let size = self.intrinsic_size_override(axis);
+         let has_override = matches!(
+             size,
+             ContainIntrinsicSize::Length(_) | ContainIntrinsicSize::AutoLength(_)
+@@ -746,7 +758,6 @@ impl ComputedValuesExt for ComputedValues {
+         if fragment_flags.contains(FragmentFlags::IS_SELECT_ELEMENT) && !has_override {
+             return None;
+         }
+-        // TODO: Prefer a remembered size for auto when the contents are skipped.
+         Some(match size {
+             ContainIntrinsicSize::Length(length) | ContainIntrinsicSize::AutoLength(length) => {
+                 (*length).into()
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index 65e6a5bb8ac6ad867f81cdbabb829ed221882b04..08be7decba9328d2ff6cdd1d18ec6b041be80083 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -10,6 +10,7 @@ use layout_api::{
+ use script::layout_dom::ServoLayoutNode;
+ use style::context::{SharedStyleContext, StyleContext};
+ use style::dom::{NodeInfo, TElement, TNode};
++use style::logical_geometry::LogicalAxis;
+ use style::selector_parser::RestyleDamage;
+ use style::traversal::{DomTraversal, recalc_style_at};
+ 
+@@ -17,6 +18,7 @@ use crate::BoxTree;
+ use crate::context::LayoutContext;
+ use crate::dom::{DOMLayoutData, NodeExt};
+ use crate::layout_root::LayoutRoot;
++use crate::style_ext::ComputedValuesExt;
+ 
+ pub struct RecalcStyle<'a> {
+     context: &'a LayoutContext<'a>,
+@@ -206,6 +208,15 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
+ 
+     let (element_damage, is_display_none) = {
+         let mut element_data = element.element_data_mut();
++        if let Some(style) = element_data.styles.get_primary() &&
++            (style.remembers_size(LogicalAxis::Inline) ||
++                style.remembers_size(LogicalAxis::Block))
++        {
++            layout_context
++                .remembered_sizes
++                .write()
++                .observe(node.opaque(), &node.ensure_inner_layout_data().self_box);
++        }
+         (
+             LayoutDamage::from(std::mem::take(&mut element_data.damage)),
+             element_data.styles.is_display_none(),
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 02c75bf3459779a481f84cbeb0c663f31443633b..6913d65ff1f5c26bfa1de8356a174632f681ebda 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -3691,6 +3691,9 @@ impl Document {
+             // Step 16.2.4. If hadInitialVisibleContentVisibilityDetermination is true, then continue.
+             // TODO: Implement content-visibility
+ 
++            // <https://drafts.csswg.org/css-sizing-4/#last-remembered>
++            self.window().layout_mut().remember_intrinsic_sizes();
++
+             // Step 16.2.5. Gather active resize observations at depth resizeObserverDepth for doc.
+             let has_active_resize_observers =
+                 self.gather_active_resize_observations_at_depth(cx.no_gc(), &resize_observer_depth);
+@@ -5492,7 +5495,11 @@ impl Document {
+     }
+ 
+     pub(crate) fn clean_up_style_and_layout_data_for_node(&self, node: &Node) {
+-        node.clear_layout_data();
++        if node.clear_layout_data() {
++            self.window()
++                .layout_mut()
++                .detach_intrinsic_size_observer(node.to_opaque());
++        }
+         if let Some(element) = node.downcast::<Element>() {
+             element.clean_up_style_data();
+ 
+diff --git a/components/script/dom/node/layout_dom.rs b/components/script/dom/node/layout_dom.rs
+index 9f581bae2104377279177d9764fdf02ab06dff15..b6e4c7d0ac4d61f18d841a2082a2332d32da4336 100644
+--- a/components/script/dom/node/layout_dom.rs
++++ b/components/script/dom/node/layout_dom.rs
+@@ -208,7 +208,7 @@ impl<'dom> LayoutDom<'dom, Node> {
+             self.unsafe_get()
+                 .layout_data()
+                 .borrow_mut_for_layout()
+-                .take();
++                .take_if(|data| !data.clear_boxes_if_observed());
+         }
+     }
+ 
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 44edce22ddcc472a7707ed49dba58ac712173427..b07884cd42904b449011565ed13e13868953dc3e 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -945,8 +945,11 @@ impl Node {
+         document.inclusive_descendants_version.set(version);
+     }
+ 
+-    pub(crate) fn clear_layout_data(&self) {
+-        self.layout_data.take();
++    /// Returns whether layout is observing the box slot.
++    pub(crate) fn clear_layout_data(&self) -> bool {
++        let mut data = self.layout_data.borrow_mut();
++        data.take_if(|data| !data.clear_boxes_if_observed());
++        data.is_some()
+     }
+ 
+     pub(crate) fn dirty(&self, no_gc: &NoGC, damage: NodeDamage) {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 0cdab40157929cbbde43de4a245c222c35f6c2bf..79afdf786aa60c6e4cd98c8aea9f30525e7e4e42 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1293,6 +1293,10 @@ impl ScriptThread {
+                 painters_generating_frames.insert(document.webview_id().into());
+             }
+ 
++            // Also record sizes when no ResizeObserver required an earlier flush.
++            // A synchronous paint during parsing is not a rendering update.
++            document.window().layout_mut().remember_intrinsic_sizes();
++
+             // > 23. For each doc of docs, process top layer removals given doc.
+             document.overlay_handler().process_top_layer_removals(cx);
+         }
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index d2c1b2265d579c912a6fb2da367e3a771ffb2661..04a069449d0cbb1561297c4f2bb1b2fc4a338541 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -98,6 +98,10 @@ pub use crate::writing_mode_ext::WritingModeExt;
+ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'static {
+     fn as_any(&self) -> &dyn Any;
+ 
++    /// Clear boxes but keep the slot if layout observes the node across box
++    /// destruction. Return whether the node should retain this layout data.
++    fn clear_boxes_if_observed(&self) -> bool;
++
+     /// Returns whether `new_range` was successfully set on an existing text run
+     fn set_text_run_selection(
+         &self,
+@@ -330,6 +334,13 @@ pub trait Layout {
+     /// Removes an image from the Layout image resolver cache.
+     fn remove_cached_image(&mut self, image_url: &ServoUrl);
+ 
++    /// Record the last rendered dimensions for contain-intrinsic-size: auto.
++    fn remember_intrinsic_sizes(&mut self);
++
++    /// Drop a detached element's remembered sizes at the next rendering update
++    /// unless it has rejoined the document in the meantime.
++    fn detach_intrinsic_size_observer(&mut self, node: OpaqueNode);
++
+     /// Requests a reflow.
+     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult>;
+ 

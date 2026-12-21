@@ -7,3 +7,16 @@ Each row compares adjacent builds on identical URLs. The runs overlap and vary i
 | [selectors](focused/selectors.json.gz) | 689 / 968 (71.18%) | 774 / 968 (79.96%) | 85 | 0 | 75 | 0 | 1,522 | 0 |
 | [canvas](focused/canvas.json.gz) | 85 / 113 (75.22%) | 86 / 113 (76.11%) | 1 | 0 | 1 | 0 | 6 | 0 |
 | [containment](focused/containment.json.gz) | 233 / 487 (47.84%) | 302 / 487 (62.01%) | 69 | 0 | 64 | 0 | 37 | 0 |
+| [sizing](focused/sizing.json.gz) | 74 / 228 (32.46%) | 164 / 228 (71.93%) | 92 | 2 | 87 | 2 | 516 | 64 |
+| [orthogonal](focused/orthogonal.json.gz) | 747 / 1,332 (56.08%) | 1,064 / 1,332 (79.88%) | 321 | 4 | 293 | 4 | 33 | 0 |
+| [propagation](focused/propagation.json.gz) | 90 / 165 (54.55%) | 134 / 165 (81.21%) | 44 | 0 | 44 | 0 | 0 | 0 |
+| [absolute](focused/absolute.json.gz) | 1,961 / 2,394 (81.91%) | 2,009 / 2,394 (83.92%) | 48 | 0 | 45 | 0 | 92 | 4 |
+| [skipping](focused/skipping.json.gz) | 499 / 802 (62.22%) | 568 / 802 (70.82%) | 69 | 0 | 65 | 0 | 180 | 20 |
+| [boxreuse](focused/boxreuse.json.gz) | 343 / 473 (72.52%) | 344 / 473 (72.73%) | 1 | 0 | 1 | 0 | 0 | 0 |
+| [gridtracks](focused/gridtracks.json.gz) | 172 / 228 (75.44%) | 178 / 228 (78.07%) | 6 | 0 | 6 | 0 | 0 | 0 |
+| [remembered](focused/remembered.json.gz) | 178 / 228 (78.07%) | 188 / 228 (82.46%) | 10 | 0 | 10 | 0 | 70 | 0 |
+| [singleaxis](focused/singleaxis.json.gz) | 315 / 546 (57.69%) | 324 / 546 (59.34%) | 9 | 0 | 0 | 0 | 20 | 0 |
+| [inlineratio](focused/inlineratio.json.gz) | 974 / 1,371 (71.04%) | 994 / 1,371 (72.50%) | 20 | 0 | 19 | 0 | 14 | 0 |
+| [label](focused/label.json.gz) | 251 / 297 (84.51%) | 252 / 297 (84.85%) | 1 | 0 | 1 | 0 | 2 | 0 |
+| [flowratio](focused/flowratio.json.gz) | 480 / 627 (76.56%) | 493 / 627 (78.63%) | 13 | 0 | 9 | 0 | 4 | 0 |
+| [griditems](focused/griditems.json.gz) | 465 / 897 (51.84%) | 489 / 897 (54.52%) | 24 | 0 | 23 | 0 | 21 | 0 |
