@@ -511,6 +511,7 @@ Start with the 4,105 URLs that passed in the [Blitz coverage run](../blitz/resul
 | Full run, `builtin` | 717 / 2,267 (31.63%) | 1,550 | 154 | 2 |
 | Full run, `flowedges` | 902 / 2,267 (39.79%) | 1,365 | 154 | 2 |
 | Full run, `tryorder` | 909 / 2,267 (40.10%) | 1,358 | 153 | 3 |
+| Full run, `svgroot` | 1,041 / 2,267 (45.92%) | 1,226 | 154 | 3 |
 | Focused run, `sanitizerdeclarative` | 1,058 / 2,267 (46.67%) | 1,209 | 153 | 0 |
 
 The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md).
@@ -614,3 +615,15 @@ The third full comparison, through `tryorder`, reached 95,884 of 128,648 pages (
 Shard three was interrupted when a WebDriver port was in use. The runner completed the missing 20 URLs separately. The two reports had matching run information and no overlapping URLs. The combined shard matched all 21,513 expected URLs. The six shards matched the complete inventory exactly.
 
 The [paired rerun](results/batches/flowedges-tryorder.json.gz) covers all 79 pages with a lost pass or a new error, crash or timeout. It reproduced 17 URL losses and 31 assertion losses across 15 pages. The 17 pages comprise eight anchor positioning cases, four nested grid lanes cases, two shape zoom cases, two IndexedDB timeouts and a subgrid gap decoration case. Six of the anchor losses involve fixed-position scroll targets and have separate controls in later stages. The full table retains the original results.
+
+### First 159 patches
+
+The [full run through svgroot](results/full/svgroot.json.xz) covers all 128,648 inventory entries exactly once across six shards. It counted 96,836 complete passes (75.27%) and 319 skips. Of the 95,184 URLs passed by both Chrome and Safari, Servo passed 83,369 (87.59%). Ladybird passed 106,005 overall and 89,992 on that shared set. Servo needs 9,170 additional net passes to exceed the pinned Ladybird total.
+
+Compared with stage 106, 1,052 URLs gained a pass and 100 lost one. Assertions gained 11,512 passes and lost 217. Fragmentation, multicolumn layout and editing account for 626 of the new page passes. Crash reports fell from 273 to 40, while timeouts increased from 1,919 to 1,942. The media backend and the harness can change how a failed URL ends. A crash that becomes a timeout still counts as a failed URL.
+
+Stage 106 used `eeea6a9254` and stage 159 used `d7997db411`. The 952-pass difference includes the change of upstream revision. See the [focused upstream comparison](results/progress.md#focused-rebase-comparison) for checks which held the patch series constant. Later patches are measured separately.
+
+The [paired rerun](results/batches/tryorder-svgroot.json.gz) covers all 266 URLs that lost a page or assertion pass or newly reported an error, timeout or crash. It reproduced 76 of the 100 page losses and 62 of the 217 assertion losses. A further 32 assertion losses appeared only on repeat. Of the repeated page losses, 37 were in CSS fragmentation and multicolumn layout, and 11 in SVG text. Check the reference rendering as well as the test before treating a lost match as a regression.
+
+Of the 40 crash reports, 27 also crashed at stage 106. All 27 are in the [recurring set](results/recurring.csv) checked through stage 204. None of the 13 newly reported crashes repeated in the paired rerun. These reruns do not replace the original full results.
