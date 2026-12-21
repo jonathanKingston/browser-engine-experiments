@@ -17,6 +17,9 @@ class DashboardTests(unittest.TestCase):
         for rows in (data["areas"], data["tops"], data["modules"]):
             self.assertEqual(sum(row["urls"] for row in rows), totals["urls"])
             self.assertEqual(sum(row["latest"] for row in rows), latest["passed"])
+            # The page ranks areas by the URLs Chrome and Safari both pass that Servo fails.
+            self.assertEqual(sum(row["priority"] for row in rows), totals["priority"])
+            self.assertEqual(sum(row["priority_pass"] for row in rows), latest["priority"])
             for product, counts in totals["browsers"].items():
                 self.assertEqual(sum(row[product] for row in rows), counts["passed"])
             for key in ("two", "three"):
