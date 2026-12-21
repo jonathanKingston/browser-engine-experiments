@@ -1,0 +1,278 @@
+Subject: [PATCH] servo: Handle navigation observers during document changes
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 726aadbd5d7607d5bee6ca638136558f3f4fe734..ca54e0fe036d7fed6917ade9d4c8bd880b760436 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -870,6 +870,11 @@ impl Document {
+         self.history.or_init(|| History::new(cx, &self.window))
+     }
+ 
++    /// Do not create History or Navigation for a load with no observers.
++    pub(crate) fn existing_history(&self) -> Option<DomRoot<History>> {
++        self.history.get()
++    }
++
+     pub(crate) fn image_cache(&self) -> StdArc<dyn ImageCache> {
+         self.image_cache.clone()
+     }
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index 08afc7e33068e19258df2ee45b59f737bb7d4ed8..6bbda2b23acb1d1d9e1183e7e3fb38966c467f20 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -33,7 +33,7 @@ use crate::dom::bindings::structuredclone;
+ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::hashchangeevent::HashChangeEvent;
+-use crate::dom::navigation::{Navigation, NavigationHistory};
++use crate::dom::navigation::{Navigation, NavigationHistory, NavigationKind};
+ use crate::dom::popstateevent::PopStateEvent;
+ use crate::dom::window::Window;
+ 
+@@ -52,7 +52,7 @@ pub(crate) struct History {
+     state: Heap<JSVal>,
+     #[no_trace]
+     state_id: Cell<Option<HistoryStateId>>,
+-    pub(super) navigation: NavigationHistory,
++    navigation: NavigationHistory,
+ }
+ 
+ impl History {
+@@ -240,7 +240,7 @@ impl History {
+         let replace = behavior == NavigationHistoryBehavior::Replace;
+         if !self
+             .navigation
+-            .fire_push_replace(cx, &self.window, url, replace, false)
++            .fire_navigate(cx, &self.window, url, replace, NavigationKind::Fragment)
+         {
+             return false;
+         }
+@@ -327,12 +327,12 @@ impl History {
+ 
+         // Step 7. A canceled navigate event must leave session history,
+         // the current URL and the serialized classic state untouched.
+-        if !self.navigation.fire_push_replace(
++        if !self.navigation.fire_navigate(
+             cx,
+             &self.window,
+             &new_url,
+             push_or_replace == PushOrReplace::Replace,
+-            true,
++            NavigationKind::History,
+         ) {
+             return Ok(());
+         }
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 861d7d50db58f0980700919088ff959bcf016cad..3cb7ec85519febf3838aa51687f37936543d4729 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -48,8 +48,16 @@ struct HistoryItem {
+     entry: MutNullableDom<NavigationHistoryEntry>,
+ }
+ 
++#[derive(Clone, Copy, Eq, PartialEq)]
++pub(crate) enum NavigationKind {
++    History,
++    Fragment,
++    Document,
++    Reload,
++}
++
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+-pub(super) struct NavigationHistory {
++pub(crate) struct NavigationHistory {
+     navigation: MutNullableDom<Navigation>,
+     entries: DomRefCell<Vec<HistoryItem>>,
+     current: Cell<usize>,
+@@ -115,47 +123,68 @@ impl NavigationHistory {
+         entry
+     }
+ 
++    pub(crate) fn ongoing_event(&self) -> Option<DomRoot<NavigateEvent>> {
++        self.navigation.get()?.ongoing.get()
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#inform-the-navigation-api-about-aborting-navigation>
++    pub(crate) fn abort_ongoing(&self, cx: &mut JSContext) {
++        if let Some(navigation) = self.navigation.get() {
++            // The abort signal and navigateerror handlers can start another
++            // navigation synchronously.
++            while let Some(event) = navigation.ongoing.take() {
++                navigation.abort(cx, &event);
++            }
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#fire-a-push/replace/reload-navigate-event>
+-    pub(super) fn fire_push_replace(
++    pub(crate) fn fire_navigate(
+         &self,
+         cx: &mut JSContext,
+         window: &Window,
+         url: &ServoUrl,
+         replace: bool,
+-        has_classic_state: bool,
++        kind: NavigationKind,
+     ) -> bool {
+         // No navigation listeners can exist before the object has been
+         // exposed. Leave the event, signal and destination unallocated.
+         let Some(navigation) = self.navigation.get() else {
+             return true;
+         };
+-        while let Some(event) = navigation.ongoing.take() {
+-            navigation.abort(cx, &event);
++        let same_document = matches!(kind, NavigationKind::Fragment | NavigationKind::History);
++        // The cross-document path already aborted previous events before
++        // checking the initiating and target origins.
++        if same_document {
++            self.abort_ongoing(cx);
+         }
+         if Self::disabled(window) {
+             return window.Document().is_fully_active();
+         }
+-        let navigation_type = if replace {
++        let navigation_type = if kind == NavigationKind::Reload {
++            NavigationType::Reload
++        } else if replace {
+             NavigationType::Replace
+         } else {
+             NavigationType::Push
+         };
+-        let state = if has_classic_state {
+-            None
+-        } else {
++        let state = if matches!(kind, NavigationKind::Fragment | NavigationKind::Reload) {
+             navigation
+                 .GetCurrentEntry(cx)
+                 .and_then(|entry| entry.state())
++        } else {
++            None
+         };
+         let current_url = window.Document().url();
+-        let destination = NavigationDestination::new(cx, window, url.clone(), None, state, true);
++        let destination =
++            NavigationDestination::new(cx, window, url.clone(), None, state, same_document);
+         let event = NavigateEvent::new(
+             cx,
+             window,
+             navigation_type,
+             &destination,
+             History::can_have_url_rewritten(&current_url, url),
+-            !has_classic_state && current_url.fragment() != url.fragment(),
++            kind == NavigationKind::Fragment && current_url.fragment() != url.fragment(),
+             true,
+         );
+         navigation.dispatch_navigate(cx, &event)
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 79959bba00f3d1a82fe18a9e05c250c814d64cb8..5c034f31d1ee0d419c66643df12e05c3f894302d 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -950,6 +950,9 @@ impl Window {
+         // TODO: This should also send a `AbortLoadUrl` message (in case the navigation already
+         // started at the constellation).
+         self.set_ongoing_navigation();
++        if let Some(history) = document.existing_history() {
++            history.navigation_history().abort_ongoing(cx);
++        }
+ 
+         // 3. Abort a document and its descendants given document.
+         document.abort_a_document_and_its_descendants(cx, AbortReason::StopLoading);
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 37669139791a6111c6d7366c074c8ddbc13cb80a..f8743ccf049a2fc6af95fc434fed43592b4037d6 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -35,14 +35,15 @@ use servo_constellation_traits::{
+     TargetSnapshotParams,
+ };
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+-use url::Position;
+ 
+ use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
++use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::NavigateEventMethods;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::document::AbortReason;
+ use crate::dom::element::Element;
+ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
++use crate::dom::navigation::NavigationKind;
+ use crate::dom::node::node::NodeTraits;
+ use crate::dom::window::Window;
+ use crate::dom::windowproxy::WindowProxy;
+@@ -435,8 +436,7 @@ pub(crate) fn navigate(
+     // > response is null;
+     if !force_reload
+         // > url equals navigable's active session history entry's URL with exclude fragments set to true; and
+-        && load_data.url.as_url()[..Position::AfterQuery] ==
+-            document.url().as_url()[..Position::AfterQuery]
++        && load_data.url.is_equal_excluding_fragments(&document.url())
+         // > url's fragment is non-null,
+         && load_data.url.fragment().is_some()
+     {
+@@ -514,7 +514,45 @@ pub(crate) fn navigate(
+         return;
+     }
+ 
+-    // Step 23. If sourceDocument is navigable's container document, then reserve deferred
++    // Step 23. Never reveal a cross-origin initiator's target URL to the
++    // document being replaced. Fragment navigations follow step 14 above.
++    let mut navigate_event = None;
++    if let Some(history) = document.existing_history() {
++        // Aborting can run script and change document.domain. Check the
++        // target's origin only after any abort handlers have returned.
++        history.navigation_history().abort_ongoing(cx);
++        let url = &load_data.url;
++        let fetch_scheme =
++            url.is_local_scheme() || matches!(url.scheme(), "file" | "http" | "https");
++        if let LoadOrigin::Script(initiator) = initiator_origin_snapshot &&
++            initiator.same_origin_domain(&document.origin().snapshot()) &&
++            !document.is_initial_about_blank() &&
++            fetch_scheme
++        {
++            let kind = if force_reload {
++                NavigationKind::Reload
++            } else {
++                NavigationKind::Document
++            };
++            if !history.navigation_history().fire_navigate(
++                cx,
++                window,
++                url,
++                history_handling == NavigationHistoryBehavior::Replace,
++                kind,
++            ) {
++                if window_proxy.parent().is_some() &&
++                    history.navigation_history().ongoing_event().is_none()
++                {
++                    window_proxy.stop_delaying_load_events_mode();
++                }
++                return;
++            }
++            navigate_event = history.navigation_history().ongoing_event();
++        }
++    }
++
++    // Step 24. If sourceDocument is navigable's container document, then reserve deferred
+     // fetch quota for navigable's container given url's origin.
+     // TODO: Implement this.
+ 
+@@ -527,9 +565,18 @@ pub(crate) fn navigate(
+     let unload_prompt_canceled = document.check_if_unloading_is_cancelled(cx, false);
+     // Step 24.2. If unloadPromptCanceled is not "continue",
+     // or navigable's ongoing navigation is no longer navigationId:
+-    //
+-    // TODO: Check for ongoing navigation
++    if navigate_event
++        .as_ref()
++        .is_some_and(|event| event.Signal().aborted())
++    {
++        return;
++    }
+     if !unload_prompt_canceled {
++        if navigate_event.is_some() &&
++            let Some(history) = document.existing_history()
++        {
++            history.navigation_history().abort_ongoing(cx);
++        }
+         // Step 24.2.1. Invoke WebDriver BiDi navigation failed with navigable
+         // and a new WebDriver BiDi navigation status whose id is navigationId,
+         // status is "canceled", and url is url.

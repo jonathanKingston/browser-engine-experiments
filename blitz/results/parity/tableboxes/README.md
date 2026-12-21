@@ -4,7 +4,7 @@ Blitz gained **57 URLs and 52 assertions** in the full run. No passing URL or as
 
 ## Table results
 
-On this WPT revision, Blitz leads on both table directories and on the stable-browser subsets. Ladybird still passes 25 individual table URLs that Blitz misses. Counts overlap between rows.
+Blitz still fails 28 of the 597 table URLs that Chrome and Safari both pass. Counts overlap between rows.
 
 | Table selection | URLs | Before | After | Ladybird |
 |---|---:|---:|---:|---:|

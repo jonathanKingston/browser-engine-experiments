@@ -2,7 +2,7 @@
 
 [Full-run history](progress.md) · [Current results by area](areas.csv) · [Individual losses](losses.csv)
 
-Each row compares the same URL variants at WPT `c154e12b61df783fb65da501f1b414c4a35db3bb`. A passing URL earns one point, regardless of assertion count. The gap is Blitz passes minus Ladybird passes. The two exclusive counts show where equal totals hide different support. A zero on both sides earns no credit for implementing a feature.
+Each row compares the same URL variants at WPT `c154e12b61df783fb65da501f1b414c4a35db3bb`. A passing URL earns one point, regardless of assertion count. The Chrome, Safari, Firefox and Ladybird columns count each browser’s passes on the same URLs.
 
 ## Patch batches
 

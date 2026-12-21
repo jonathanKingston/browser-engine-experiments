@@ -1,0 +1,324 @@
+Subject: [PATCH] servo: Queue finish and cancel events for playback updates
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index dd65df26cbfcf02cf9caf8483d93a4f68e8ab139..af8a98b4011eee7d449c875c8b6bd3a83c9396b9 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -13,11 +13,14 @@ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::error::{Error, Fallible};
+ use script_bindings::inheritance::Castable;
+ use script_bindings::num::Finite;
++use script_bindings::refcounted::Trusted;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
++use stylo_atoms::Atom;
+ 
+ use crate::dom::animationeffect::AnimationEffect;
++use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+     AnimationMethods, AnimationPlayState,
+ };
+@@ -25,6 +28,7 @@ use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::Animation
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::MutNullableDom;
++use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::node::NodeTraits;
+@@ -40,6 +44,11 @@ enum PendingTask {
+     Pause,
+ }
+ 
++enum PlaybackEvent {
++    Finish,
++    Cancel,
++}
++
+ /// <https://drafts.csswg.org/web-animations-1/#animation>
+ #[dom_struct]
+ pub(crate) struct Animation {
+@@ -421,6 +430,48 @@ impl Animation {
+         if let Some(promise) = promise {
+             promise.resolve_native(cx, &self);
+         }
++        self.queue_playback_event(cx, PlaybackEvent::Finish);
++    }
++
++    fn queue_playback_event(&self, cx: &mut JSContext, kind: PlaybackEvent) {
++        let timeline = self.timeline.get();
++        let timeline_time = timeline
++            .as_ref()
++            .and_then(|timeline| timeline.GetCurrentTime());
++        let (name, current, event_time) = match kind {
++            PlaybackEvent::Finish => {
++                let rate = *self.playback_rate.get();
++                let scheduled = self
++                    .start_time
++                    .get()
++                    .filter(|_| timeline_time.is_some() && rate != 0.0)
++                    .map(|start| start + self.effect_end() / rate);
++                (Atom::from("finish"), self.GetCurrentTime(), scheduled)
++            },
++            PlaybackEvent::Cancel => (atom!("cancel"), None, timeline_time.map(|time| *time)),
++        };
++        let global = self.global();
++        let event =
++            AnimationPlaybackEvent::new(cx, global.as_window(), name, current, timeline_time);
++        if let Some(timeline) = timeline &&
++            let Some(document) = timeline.document()
++        {
++            let scheduled_time = event_time.and_then(|time| timeline.origin_relative_time(time));
++            document.animation_manager().queue_playback_event(
++                document.window(),
++                self,
++                event.upcast(),
++                scheduled_time,
++            );
++            return;
++        }
++        let target = Trusted::new(self);
++        let event = Trusted::new(event.upcast::<Event>());
++        global.task_manager().dom_manipulation_task_source().queue(
++            task!(dispatch_playback_event: move |cx| {
++                event.root().fire(cx, target.root().upcast());
++            }),
++        );
+     }
+ }
+ 
+@@ -717,6 +768,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         Ok(())
+     }
+ 
++    // <https://drafts.csswg.org/web-animations-1/#dom-animation-onfinish>
++    event_handler!(finish, GetOnfinish, SetOnfinish);
++
++    // <https://drafts.csswg.org/web-animations-1/#dom-animation-oncancel>
++    event_handler!(cancel, GetOncancel, SetOncancel);
++
+     /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
+     fn Cancel(&self, cx: &mut JSContext) {
+         if self.PlayState() != AnimationPlayState::Idle {
+@@ -727,6 +784,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             Self::reject_and_reset_promise(cx, &self.finished_promise);
+             self.finished_notified.set(false);
+             self.finish_notification_queued.set(false);
++            self.queue_playback_event(cx, PlaybackEvent::Cancel);
+         }
+         self.start_time.set(None);
+         self.hold_time.set(None);
+diff --git a/components/script/dom/animations/animationtimeline.rs b/components/script/dom/animations/animationtimeline.rs
+index eb9954fbfaa20ab49438bdd249a1d53ef5d01fca..a228cdfa49c135ddb26037fb9687a10efd9e6b0f 100644
+--- a/components/script/dom/animations/animationtimeline.rs
++++ b/components/script/dom/animations/animationtimeline.rs
+@@ -66,6 +66,11 @@ impl AnimationTimeline {
+             .get()
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#convert-timeline-times-to-origin-relative-time>
++    pub(super) fn origin_relative_time(&self, time: f64) -> Option<Finite<f64>> {
++        Finite::new(time + *self.origin_time)
++    }
++
+     pub(crate) fn current_time_in_seconds(&self) -> f64 {
+         if self.default_timeline.is_some() {
+             return self.current_time_in_milliseconds() / 1000.0;
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 1d2c5821bb8f75f0e9e7799ef6edc7498091f0ec..f25798185d4c45b7a62afbb91db9e49d3f4caf03 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -84,6 +84,9 @@ pub(crate) struct AnimationManager {
+     /// A list of pending animation-related events.
+     pending_events: DomRefCell<Vec<TransitionOrAnimationEvent>>,
+ 
++    /// Playback events may outlive the association with the target element.
++    pending_playback_events: DomRefCell<Vec<PendingPlaybackEvent>>,
++
+     /// The timeline value at the last time all animations were marked dirty.
+     /// This is used to prevent marking animations dirty when the timeline
+     /// has not changed.
+@@ -94,6 +97,14 @@ pub(crate) struct AnimationManager {
+     image_callback_timer_id: Cell<Option<TimerId>>,
+ }
+ 
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct PendingPlaybackEvent {
++    target: Dom<WebAnimation>,
++    event: Dom<Event>,
++    scheduled_time: Option<Finite<f64>>,
++}
++
+ impl AnimationManager {
+     pub(crate) fn new() -> Self {
+         AnimationManager {
+@@ -104,6 +115,7 @@ impl AnimationManager {
+             rooted_animation_nodes: Default::default(),
+             rooted_image_nodes: Default::default(),
+             pending_events: Default::default(),
++            pending_playback_events: Default::default(),
+             timeline_value_at_last_dirty: Cell::new(0.0),
+             image_callback_timer_id: Default::default(),
+         }
+@@ -124,6 +136,7 @@ impl AnimationManager {
+         self.rooted_animation_nodes.borrow_mut().clear();
+         self.rooted_image_nodes.borrow_mut().clear();
+         self.pending_events.borrow_mut().clear();
++        self.pending_playback_events.borrow_mut().clear();
+     }
+ 
+     // Mark all animations dirty, if they haven't been marked dirty since the
+@@ -349,7 +362,8 @@ impl AnimationManager {
+     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
+         let has_running_animations =
+             self.has_running_animations.get() || self.web_animations.borrow().is_some();
+-        let has_pending_events = !self.pending_events.borrow().is_empty();
++        let has_pending_events = !self.pending_events.borrow().is_empty() ||
++            !self.pending_playback_events.borrow().is_empty();
+ 
+         // Do not send the AnimationCallbacksAbsent state until all pending
+         // animation events are delivered.
+@@ -403,6 +417,32 @@ impl AnimationManager {
+         }
+     }
+ 
++    pub(crate) fn queue_playback_event(
++        &self,
++        window: &Window,
++        target: &WebAnimation,
++        event: &Event,
++        scheduled_time: Option<Finite<f64>>,
++    ) {
++        let was_empty = {
++            let mut pending = self.pending_playback_events.borrow_mut();
++            let was_empty = pending.is_empty();
++            pending.push(PendingPlaybackEvent {
++                target: Dom::from_ref(target),
++                event: Dom::from_ref(event),
++                scheduled_time,
++            });
++            was_empty
++        };
++        if was_empty &&
++            !self.has_running_animations.get() &&
++            self.web_animations.borrow().is_none() &&
++            self.pending_events.borrow().is_empty()
++        {
++            self.handle_animation_presence_or_pending_events_change(window);
++        }
++    }
++
+     pub(crate) fn running_animation_count(&self) -> usize {
+         self.sets
+             .sets
+@@ -676,10 +716,28 @@ impl AnimationManager {
+         // Take all of the events here, in case sending one of these events
+         // triggers adding new events by forcing a layout.
+         let events = std::mem::take(&mut *self.pending_events.safe_borrow_mut(cx.no_gc()));
+-        if events.is_empty() {
++        if events.is_empty() && self.pending_playback_events.borrow().is_empty() {
+             return;
+         }
+ 
++        // Keep targets and events rooted across any script run by an earlier
++        // listener, without holding a borrow while delivering events.
++        type RootedPlaybackEvent = (f64, DomRoot<WebAnimation>, DomRoot<Event>);
++        let mut playback_events: SmallVec<[RootedPlaybackEvent; 4]> = self
++            .pending_playback_events
++            .borrow_mut()
++            .drain(..)
++            .map(|pending| {
++                (
++                    pending
++                        .scheduled_time
++                        .map_or(f64::NEG_INFINITY, |time| *time),
++                    pending.target.as_rooted(),
++                    pending.event.as_rooted(),
++                )
++            })
++            .collect();
++
+         // > 6. Perform a stable sort of the animation events in events to dispatch as follows:
+         // >    1. Sort the events by their scheduled event time such that events that were
+         // >       scheduled to occur earlier sort before events scheduled to occur later, and
+@@ -688,7 +746,8 @@ impl AnimationManager {
+         // >    2. Within events with equal scheduled event times, sort by their composite
+         // >       order.
+         //
+-        // TODO: Sorting of animation events isn't done yet.
++        // TODO: Interleave the CSS events once they carry scheduled times.
++        playback_events.sort_by(|left, right| left.0.total_cmp(&right.0));
+ 
+         // 7. Dispatch each of the events in events to dispatch at their corresponding
+         // target using the order established in the previous step.
+@@ -756,7 +815,13 @@ impl AnimationManager {
+             }
+         }
+ 
+-        if self.pending_events.borrow().is_empty() {
++        for (_, target, event) in playback_events {
++            event.fire(cx, target.upcast());
++        }
++
++        if self.pending_events.borrow().is_empty() &&
++            self.pending_playback_events.borrow().is_empty()
++        {
+             self.handle_animation_presence_or_pending_events_change(window);
+         }
+     }
+diff --git a/components/script/dom/event/animationplaybackevent.rs b/components/script/dom/event/animationplaybackevent.rs
+index a4b40dec931cdbc1407810ee78628621a23de267..f73105bc785a6e545a42c7ee6beed4f1361407be 100644
+--- a/components/script/dom/event/animationplaybackevent.rs
++++ b/components/script/dom/event/animationplaybackevent.rs
+@@ -11,7 +11,7 @@ use stylo_atoms::Atom;
+ use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::{
+     AnimationPlaybackEventInit, AnimationPlaybackEventMethods,
+ };
+-use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::EventBinding::{EventInit, EventMethods};
+ use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+@@ -53,6 +53,25 @@ pub(crate) struct AnimationPlaybackEvent {
+ }
+ 
+ impl AnimationPlaybackEvent {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        type_: Atom,
++        current_time: Option<Finite<f64>>,
++        timeline_time: Option<Finite<f64>>,
++    ) -> DomRoot<Self> {
++        let init = AnimationPlaybackEventInit {
++            parent: EventInit {
++                bubbles: false,
++                cancelable: false,
++                composed: false,
++            },
++            currentTime: current_time.map(CSSNumberish::Double),
++            timelineTime: timeline_time.map(CSSNumberish::Double),
++        };
++        Self::new_with_proto(cx, window, None, type_, &init)
++    }
++
+     fn new_with_proto(
+         cx: &mut JSContext,
+         window: &Window,
+diff --git a/components/script_bindings/webidls/Animation.webidl b/components/script_bindings/webidls/Animation.webidl
+index 9b3f3ed656ba5012948fd3fcfa247afe78b5c982..7a14d7d741b73434d18510f29dac3b86e47d3ea0 100644
+--- a/components/script_bindings/webidls/Animation.webidl
++++ b/components/script_bindings/webidls/Animation.webidl
+@@ -20,8 +20,8 @@ interface Animation : EventTarget {
+      readonly attribute boolean                  pending;
+      readonly attribute Promise<Animation>       ready;
+      readonly attribute Promise<Animation>       finished;
+-  //          attribute EventHandler             onfinish;
+-  //          attribute EventHandler             oncancel;
++              attribute EventHandler             onfinish;
++              attribute EventHandler             oncancel;
+   //          attribute EventHandler             onremove;
+   undefined cancel();
+   [Throws] undefined finish();

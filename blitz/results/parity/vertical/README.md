@@ -11,7 +11,7 @@ Blitz passed **28,440 of 68,026 URLs (41.81%)**, up 485 from [vector](../vector/
 | Writing Modes form controls | 89 | 9 (10.11%) | 55 (61.80%) | 78 (87.64%) |
 | CSS total | 36,487 | 22,724 (62.28%) | 23,162 (63.48%) | 27,884 (76.42%) |
 
-The Writing Modes totals are close. Ladybird still passes 136 URLs in that directory that Blitz misses. The browser filters change the comparison and overlap each other. The full denominator includes the tests outside the priority queue.
+Blitz still fails 179 of the 1,146 Writing Modes URLs that Chrome and Safari both pass. The browser filters overlap each other. The full denominator includes the tests outside the priority queue.
 
 ## Patch scope
 

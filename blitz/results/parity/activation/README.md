@@ -15,7 +15,7 @@ The first three rows overlap. Each URL counts once in the overall score.
 | Dialog | 152 | 36 (23.68%) | 63 (41.45%) | 139 (91.45%) |
 | Details | 22 | 11 (50.00%) | 14 (63.64%) | 17 (77.27%) |
 
-All 18 new anchor passes also pass in Chrome and Safari. The one-test lead on this subset includes 60 passes unique to Blitz and 59 unique to Ladybird. In the broader anchor directory, 68 Ladybird passes still fail in Blitz.
+All 18 new anchor passes also pass in Chrome and Safari. Blitz still fails 116 of the 487 anchor URLs that both browsers pass.
 
 ## Why keep the patches
 

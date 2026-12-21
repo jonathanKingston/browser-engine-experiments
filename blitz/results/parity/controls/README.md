@@ -1,6 +1,6 @@
 # Combining CSSOM, crash and table fixes
 
-The combined build passed **24,803 of 68,026** reported URLs, up 381 from the six coverage follow-ups. It gained 383 passes and lost two. The set shared by Chrome and Safari gained 298 net passes. The 732 table URLs reached 648 passes, compared with 663 for Ladybird. See the [running scores](../progress.md) and [individual losses](../losses.csv).
+The combined build passed **24,803 of 68,026** reported URLs, up 381 from the six coverage follow-ups. It gained 383 passes and lost two. The set shared by Chrome and Safari gained 298 net passes. The 732 table URLs reached 648 passes. See the [running scores](../progress.md) and [individual losses](../losses.csv).
 
 ## Reproduce
 
