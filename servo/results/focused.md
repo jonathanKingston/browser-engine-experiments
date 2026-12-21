@@ -290,3 +290,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [xmlmatch – zerometrics](focused/zerometrics.json.gz) | 145 / 207 (70.05%) | 147 / 207 (71.01%) | 2 | 0 | 1 | 0 | 55 | 0 | 0 | 0 |
 | [flexbreaks](focused/flexbreaks.json.gz) | 36 / 61 (59.02%) | 52 / 61 (85.25%) | 16 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
 | [columnrepaint](focused/columnrepaint.json.gz) | 52 / 61 (85.25%) | 53 / 61 (86.89%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [columnslice](focused/columnslice.json.gz) | 53 / 61 (86.89%) | 60 / 61 (98.36%) | 7 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
