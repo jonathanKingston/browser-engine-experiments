@@ -327,6 +327,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 266. **Canvas shadows** paint a colored, offset copy of the source alpha before the source. Limit Gaussian blur to the renderer’s available coordinates and preserve existing pixels and clips across flushes.
 267. **Canvas pattern sources** apply the tile boundary and global alpha to the source before compositing it over the canvas clip.
 268. **Filtered child indices** expose Stylo’s `:nth-child(An+B of S)` and `:nth-last-child()` matching in experimental builds and recheck sibling groups whose membership can change.
+269. **Sibling-dependent styles** recheck descendant subjects after a sibling mutation and track structural dependencies for direct children of a shadow root.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -572,6 +573,12 @@ Keep separate the existing limits on the extent of a repeating axis, pattern tra
 The [882-page comparison](results/focused/nthof.json.gz) rose from 714 passes to 787 with 28 additional passing assertions and no lost passes. All 73 newly passing URLs test filtered indices. Chrome, Firefox and Safari pass 65, Chrome and Firefox pass six more, Chrome and Safari pass one more, and Firefox alone passes one. One timeout and three page errors remained on each side. The [membership checks](bench/nth-of.html) improved from zero to eight groups and the [batched mutation checks](bench/nth-of-mutations.html) from 1,255 to 1,534 of 1,534. Both syntax forms remain disabled by default.
 
 The [checkbox width test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/selectors/invalidation/nth-child-of-checked.html) still reports 8px for both declared widths. The direct state probe uses color to check matching independently of sizing. A form validation control varied between earlier runs when a second click selected previously typed text. It failed on both sides of this pair.
+
+### Sibling changes and descendants
+
+The [sibling combinators](https://drafts.csswg.org/selectors-4/#adjacent-sibling-combinators) and [child indices](https://drafts.csswg.org/selectors-4/#child-index) depend on the inclusive list of DOM siblings. In `.a + .b > .c`, removing an earlier sibling changes the style of `.c` even when that element and its parent are untouched. Preserve Servo’s existing selection of affected siblings and ask for a descendant rematch on structural damage. Keep parent flags on the shadow host, using the actual mutation to walk the correct sibling list. This can rematch more descendants than needed when only the sibling itself is the subject. Drop the patch when upstream handles these structural dependencies in both trees.
+
+The [same 882 URLs](results/focused/siblingsubtree.json.gz) on stages 268 and 269 gained six complete passes and four assertions with no losses. All six pass in Chrome, Firefox and Safari. Three insert-sibling cases and [a nested selector in XML](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/selectors/old-tests/css3-modsel-d2.xml) exercise descendant matching. Both child-index directions also pass inside shadow roots. All seven [subtree checks](bench/sibling-subtrees.html) now pass. The [ordinary and shadow tree probe](bench/sibling-shadow-roots.html) covers 14 selector and tree combinations through removal and reinsertion.
 
 ## Replay a patch
 
