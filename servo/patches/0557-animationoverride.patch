@@ -1,0 +1,322 @@
+Subject: [PATCH] servo: Maintain composite order when script replaces a style effect
+
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index 3da5f11a9f570adcc0c76e25a9380f6d46d03315..700fdd80675d869c5ef00240741c86a0df8f4f69 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1569,6 +1569,7 @@ where
+ 
+ malloc_size_of_is_stylo_malloc_size_of!(style::properties::PropertyId);
+ malloc_size_of_is_stylo_malloc_size_of!(style::animation::DocumentAnimationSet);
++malloc_size_of_is_stylo_malloc_size_of!(style::animation::ScriptOrder);
+ malloc_size_of_is_stylo_malloc_size_of!(style::attr::AttrIdentifier);
+ malloc_size_of_is_stylo_malloc_size_of!(style::attr::AttrValue);
+ malloc_size_of_is_stylo_malloc_size_of!(style::color::AbsoluteColor);
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 49b3b4a4d0808b27fa124c975db180b4122297b0..498149cf9e1bd60c3b5f8ce5aad53a696ec7d4fc 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -20,6 +20,7 @@ use script_bindings::refcounted::Trusted;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
++use style::animation::ScriptOrder;
+ use style::selector_parser::PseudoElement;
+ use stylo_atoms::Atom;
+ use time::Duration;
+@@ -65,6 +66,7 @@ thread_local! {
+ 
+ pub(crate) enum StylePlayback {
+     Cancel,
++    ReplaceDeclarations,
+     Seek {
+         now: f64,
+         local_time: f64,
+@@ -100,6 +102,16 @@ struct StyleAssociation {
+     pseudo: Option<PseudoElement>,
+     order: usize,
+     paused_by_style: bool,
++    /// The declarations now come from a script-modified effect.
++    script_effect: bool,
++    /// Replacing the entire effect also severs CSS timing updates.
++    effect_replaced: bool,
++}
++
++#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
++struct SampledEffect {
++    pseudo: Option<PseudoElement>,
++    order: ScriptOrder,
+ }
+ 
+ enum PlaybackEvent {
+@@ -115,10 +127,9 @@ pub(crate) struct Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#global-animation-list>
+     sequence: u64,
+     registered_target: MutNullableDom<Element>,
+-    /// None means no sample. A present sample applies either to the element
+-    /// itself (no pseudo) or to one of its generated pseudo-elements.
++    /// The script sample installed on the registered target, if any.
+     #[no_trace]
+-    sampled_pseudo: Cell<Option<Option<PseudoElement>>>,
++    sampled_effect: Cell<Option<SampledEffect>>,
+     /// The owning element of a CSS animation is independent of its current effect target.
+     style_association: DomRefCell<Option<Box<StyleAssociation>>>,
+ 
+@@ -173,7 +184,7 @@ impl Animation {
+                 sequence
+             }),
+             registered_target: Default::default(),
+-            sampled_pseudo: Cell::new(None),
++            sampled_effect: Cell::new(None),
+             style_association: Default::default(),
+             id: DomRefCell::new(DOMString::default().traced()),
+             timeline: Default::default(),
+@@ -228,6 +239,8 @@ impl Animation {
+                 pseudo,
+                 order: style.order,
+                 paused_by_style: style.paused_at.is_some(),
++                script_effect: false,
++                effect_replaced: false,
+             }));
+         if let Some(time) = style.paused_at {
+             animation.hold_time.set(Some(time * 1000.0));
+@@ -261,7 +274,7 @@ impl Animation {
+ 
+     pub(crate) fn update_from_style(&self, cx: &mut JSContext, style: StyleAnimation) {
+         let paused = style.paused_at.is_some();
+-        let changed_play_state = {
++        let (changed_play_state, script_effect, effect_replaced) = {
+             let mut association = self.style_association.borrow_mut();
+             let Some(binding) = association.as_mut() else {
+                 return;
+@@ -270,9 +283,16 @@ impl Animation {
+                 return;
+             }
+             binding.order = style.order;
+-            std::mem::replace(&mut binding.paused_by_style, paused) != paused
++            (
++                std::mem::replace(&mut binding.paused_by_style, paused) != paused,
++                binding.script_effect,
++                binding.effect_replaced,
++            )
+         };
+-        if let Some(effect) = self.associated_effect.get() {
++        if script_effect {
++            self.remove_script_sample(cx.no_gc());
++        }
++        if !effect_replaced && let Some(effect) = self.associated_effect.get() {
+             effect.set_style_timing(style.timing);
+             if let Some(effect) = effect.downcast::<KeyframeEffect>() {
+                 effect.update_style_keyframes(style.composite, style.keyframes);
+@@ -365,6 +385,10 @@ impl Animation {
+         if old_effect.as_deref() == effect {
+             return;
+         }
++        self.override_style_effect(cx.no_gc());
++        if let Some(style) = self.style_association.borrow_mut().as_mut() {
++            style.effect_replaced = true;
++        }
+         self.remove_script_sample(cx.no_gc());
+         if let Some(old_effect) = old_effect {
+             old_effect.set_associated_animation(None);
+@@ -422,15 +446,49 @@ impl Animation {
+         self.sample_script_effect(no_gc);
+     }
+ 
++    /// Suppress only the native declarations. CSS still owns the animation,
++    /// its event target and its position relative to other effects.
++    pub(super) fn override_style_effect(&self, no_gc: &NoGC) {
++        let mut association = self.style_association.borrow_mut();
++        let Some(style) = association.as_mut() else {
++            return;
++        };
++        if !style.script_effect {
++            style.script_effect = true;
++            style.document.animation_manager().update_style_playback(
++                no_gc,
++                style.owner.upcast(),
++                style.pseudo,
++                style.id,
++                StylePlayback::ReplaceDeclarations,
++            );
++        }
++    }
++
++    fn script_order(&self) -> Option<ScriptOrder> {
++        let association = self.style_association.borrow();
++        let Some(style) = association.as_ref() else {
++            return Some(ScriptOrder::Script(self.sequence));
++        };
++        if !style.script_effect {
++            return None;
++        }
++        if self.is::<CSSTransition>() {
++            Some(ScriptOrder::Transition(style.order, self.sequence))
++        } else {
++            Some(ScriptOrder::Animation(style.order, self.sequence))
++        }
++    }
++
+     fn remove_script_sample(&self, no_gc: &NoGC) {
+-        let Some(pseudo) = self.sampled_pseudo.take() else {
++        let Some(sample) = self.sampled_effect.take() else {
+             return;
+         };
+         if let Some(target) = self.registered_target.get_unrooted(no_gc) {
+             target
+                 .owner_document_unrooted(no_gc)
+                 .animation_manager()
+-                .remove_script_sample(no_gc, &target, pseudo, self.sequence);
++                .remove_script_sample(no_gc, &target, sample.pseudo, sample.order);
+         }
+     }
+ 
+@@ -438,11 +496,12 @@ impl Animation {
+         let Some(target) = self.registered_target.get_unrooted(no_gc) else {
+             return;
+         };
+-        // CSS animations and transitions retain their own scheduling in Stylo.
+-        if self.style_association.borrow().is_some() ||
+-            !target
+-                .upcast::<Node>()
+-                .is_connected_with_browsing_context(no_gc)
++        let Some(order) = self.script_order() else {
++            return;
++        };
++        if !target
++            .upcast::<Node>()
++            .is_connected_with_browsing_context(no_gc)
+         {
+             return;
+         }
+@@ -459,11 +518,18 @@ impl Animation {
+             self.remove_script_sample(no_gc);
+             return;
+         };
++        let current = SampledEffect {
++            pseudo: effect.sampled_pseudo(),
++            order,
++        };
++        if self.sampled_effect.get().is_some_and(|old| old != current) {
++            self.remove_script_sample(no_gc);
++        }
+         target
+             .owner_document_unrooted(no_gc)
+             .animation_manager()
+-            .update_script_sample(no_gc, &target, self.sequence, effect, sample);
+-        self.sampled_pseudo.set(Some(effect.sampled_pseudo()));
++            .update_script_sample(no_gc, &target, order, effect, sample);
++        self.sampled_effect.set(Some(current));
+     }
+ 
+     /// Rebuild the effect after a keyframe change or a new document binding.
+@@ -659,7 +725,7 @@ impl Animation {
+             if rate < 0.0 || self.effect_end().is_finite() {
+                 return true;
+             }
+-            if self.style_association.borrow().is_some() {
++            if self.script_order().is_none() {
+                 return rate != 1.0;
+             }
+             // A running script effect with no end still needs style samples.
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index 7ec430d6d92b9abb1ff89d969b2f9524c266d714..af338c324cb89a06009124130eef48d52af0677e 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -220,6 +220,7 @@ impl KeyframeEffect {
+ 
+     fn keyframes_changed(&self, no_gc: &NoGC) {
+         if let Some(animation) = self.animationeffect.associated_animation() {
++            animation.override_style_effect(no_gc);
+             animation.refresh_script_effect(no_gc);
+         }
+     }
+@@ -394,6 +395,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         }
+         self.target_element.set(target);
+         if let Some(animation) = self.animationeffect.associated_animation() {
++            animation.override_style_effect(cx.no_gc());
+             animation.update_finished_state(cx, false);
+         }
+     }
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index acc0e5d0b75833b70e8c01df4816eea47387c3d8..23f73ef672faac5804b6951d1a6dc175e466160f 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -33,7 +33,7 @@ use servo_constellation_traits::ScriptToConstellationMessage;
+ use smallvec::SmallVec;
+ use style::animation::{
+     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
+-    KeyframesIterationState, ScriptSample, ScriptUpdate, Transition,
++    KeyframesIterationState, ScriptOrder, ScriptSample, ScriptUpdate, Transition,
+ };
+ use style::dom::OpaqueNode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+@@ -660,6 +660,7 @@ impl AnimationManager {
+         {
+             match change {
+                 StylePlayback::Cancel => animation.state = AnimationState::Canceled,
++                StylePlayback::ReplaceDeclarations => animation.script_effect = true,
+                 StylePlayback::Seek {
+                     now,
+                     local_time,
+@@ -675,6 +676,7 @@ impl AnimationManager {
+         {
+             match change {
+                 StylePlayback::Cancel => transition.state = AnimationState::Canceled,
++                StylePlayback::ReplaceDeclarations => transition.script_effect = true,
+                 StylePlayback::Seek {
+                     now,
+                     local_time,
+@@ -695,7 +697,7 @@ impl AnimationManager {
+         &self,
+         no_gc: &NoGC,
+         target: &Element,
+-        sequence: u64,
++        order: ScriptOrder,
+         effect: &KeyframeEffect,
+         sample: ScriptSample,
+     ) {
+@@ -708,7 +710,7 @@ impl AnimationManager {
+             .write()
+             .entry(key)
+             .or_default()
+-            .update_script_animation(sequence, sample, || effect.style_keyframes());
++            .update_script_animation(order, sample, || effect.style_keyframes());
+         match update {
+             ScriptUpdate::Unchanged => {},
+             ScriptUpdate::Progress if pseudo.is_none() => {
+@@ -716,10 +718,11 @@ impl AnimationManager {
+                 // other pending invalidation (e.g. a CSSOM edit) intact.
+                 node.rev_version(no_gc);
+                 let document = node.owner_document_unrooted(no_gc);
+-                document
+-                    .ensure_pending_restyle(target)
+-                    .hint
+-                    .insert(RestyleHint::RESTYLE_CSS_ANIMATIONS);
++                let hint = match order {
++                    ScriptOrder::Transition(..) => RestyleHint::RESTYLE_CSS_TRANSITIONS,
++                    _ => RestyleHint::RESTYLE_CSS_ANIMATIONS,
++                };
++                document.ensure_pending_restyle(target).hint.insert(hint);
+             },
+             ScriptUpdate::Progress | ScriptUpdate::Keyframes => {
+                 node.dirty(no_gc, NodeDamage::Style)
+@@ -732,7 +735,7 @@ impl AnimationManager {
+         no_gc: &NoGC,
+         target: &Element,
+         pseudo: Option<PseudoElement>,
+-        sequence: u64,
++        order: ScriptOrder,
+     ) {
+         let node = target.upcast::<Node>();
+         let key = AnimationSetKey::new(node.to_opaque(), pseudo);
+@@ -740,7 +743,7 @@ impl AnimationManager {
+         let Some(set) = sets.get_mut(&key) else {
+             return;
+         };
+-        if !set.remove_script_animation(sequence) {
++        if !set.remove_script_animation(order) {
+             return;
+         }
+         if set.is_empty() {

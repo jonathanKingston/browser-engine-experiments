@@ -1,0 +1,139 @@
+Subject: [PATCH] servo: Cancel pending navigation when a child frame is removed
+
+diff --git a/components/script/dom/event/event.rs b/components/script/dom/event/event.rs
+index 9f18634441e901eaade8b8fec95e69f82038e686..a29195b343f29ee21c3af535afd996e853f11bb3 100644
+--- a/components/script/dom/event/event.rs
++++ b/components/script/dom/event/event.rs
+@@ -891,9 +891,15 @@ impl Event {
+     /// <https://dom.spec.whatwg.org/#set-the-canceled-flag>
+     fn set_the_cancelled_flag(&self) {
+         if self.cancelable.get() && !self.has_flag(EventFlags::InPassiveListener) {
+-            self.set_flags(EventFlags::Canceled);
++            self.mark_as_canceled();
+         }
+     }
++
++    /// Some specifications set the canceled flag directly, even for an
++    /// event that script cannot cancel with preventDefault().
++    pub(crate) fn mark_as_canceled(&self) {
++        self.set_flags(EventFlags::Canceled);
++    }
+ }
+ 
+ impl EventMethods<crate::DomTypeHolder> for Event {
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+index 0ccae0e59cc0bed6688469d21e8eec09fc546504..be1345c737b9b3fc9c77d399608d6ebf9686dd6c 100644
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -46,6 +46,7 @@ use crate::dom::domtokenlist::DOMTokenList;
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_attribute};
+ use crate::dom::eventtarget::EventTarget;
++use crate::dom::history::History;
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits, UnbindContext};
+@@ -1041,10 +1042,8 @@ impl HTMLIFrameElement {
+         // confused.
+         self.destroy_nested_browsing_context(cx);
+ 
+-        // Step 4. Inform the navigation API about child navigable destruction given navigable.
+-        // TODO
+-
+-        // Step 5. Destroy a document and its descendants given navigable's active document.
++        // Notify the constellation before any local navigation callbacks
++        // can insert the same element with a new browsing context.
+         let (sender, receiver) = channel(self.global().time_profiler_chan().clone()).unwrap();
+         let msg = ScriptToConstellationMessage::RemoveIFrame(browsing_context_id, sender);
+         self.owner_window()
+@@ -1057,6 +1056,27 @@ impl HTMLIFrameElement {
+             return;
+         };
+         if let Some(exited_document) = ScriptThread::find_document(pipeline_id) {
++            // Step 4. Inform the navigation API about child navigable destruction.
++            if let Some(history) = exited_document.existing_history() &&
++                history.navigation_history().has_pending_navigation()
++            {
++                let owner = self.owner_document();
++                if !owner.is_safe_to_run_script_or_layout() {
++                    // Aborting can run author callbacks. Finish removal before
++                    // dispatching them, but keep the old document active until
++                    // its promises have been settled.
++                    owner.add_delayed_task(task!(DestroyChildNavigable: |cx,
++                        exited_document: DomRoot<Document>,
++                        history: DomRoot<History>
++                    | {
++                        history.navigation_history().child_navigable_destroyed(cx);
++                        exited_document.destroy_document_and_its_descendants(cx);
++                    }));
++                    return;
++                }
++                history.navigation_history().child_navigable_destroyed(cx);
++            }
++            // Step 5. Destroy the document and its descendants.
+             exited_document.destroy_document_and_its_descendants(cx);
+         }
+ 
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index f88e0ca0ff32e4b9725d177e784f247da2716be4..d1ff4ba3c57ff296f344a408bf146a21671f4fe2 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -26,7 +26,6 @@ use servo_url::ServoUrl;
+ use stylo_atoms::Atom;
+ use uuid::Uuid;
+ 
+-use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::codegen::Bindings::HistoryBinding::ScrollRestoration;
+ use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::NavigateEventMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
+@@ -321,6 +320,41 @@ impl NavigationHistory {
+         }
+     }
+ 
++    pub(crate) fn has_pending_navigation(&self) -> bool {
++        self.navigation.get().is_some_and(|navigation| {
++            navigation.ongoing.is_some() || !navigation.upcoming.borrow().is_empty()
++        })
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#inform-the-navigation-api-about-child-navigable-destruction>
++    pub(crate) fn child_navigable_destroyed(&self, cx: &mut JSContext) {
++        self.abort_ongoing(cx);
++        let Some(navigation) = self.navigation.get() else {
++            return;
++        };
++        if navigation.upcoming.borrow().is_empty() {
++            return;
++        }
++
++        // Queued traversals have not fired a navigate event. Detaching
++        // cancels their tasks, so reject both promises directly.
++        let global = navigation.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        let pending: Vec<_> = navigation
++            .upcoming
++            .borrow_mut()
++            .drain(..)
++            .map(|item| (item.committed.root(cx), item.finished.root(cx)))
++            .collect();
++        for (committed, finished) in pending {
++            rooted!(&in(cx) let mut reason = UndefinedValue());
++            Error::Abort(None).to_jsval(cx, &global, reason.handle_mut());
++            committed.reject(cx, reason.handle());
++            finished.reject(cx, reason.handle());
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#fire-a-push/replace/reload-navigate-event>
+     pub(crate) fn fire_navigate(
+         &self,
+@@ -1150,7 +1184,7 @@ impl Navigation {
+ 
+     fn abort_with_error(&self, cx: &mut JSContext, event: &NavigateEvent, error: Error) {
+         if event.upcast::<Event>().dispatching() {
+-            event.upcast::<Event>().PreventDefault();
++            event.upcast::<Event>().mark_as_canceled();
+         }
+         let global = self.global();
+         let mut realm = enter_auto_realm(cx, &*global);

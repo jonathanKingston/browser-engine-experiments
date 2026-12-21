@@ -1,0 +1,204 @@
+Subject: [PATCH] servo: Apply the base glyph’s italic correction to scripts
+
+diff --git a/components/layout/flow/inline/math.rs b/components/layout/flow/inline/math.rs
+index 47036936ae9cc3273fafc3e760cda8d012291e6a..8a391e9b37ac007cd2157153c504c28dec00e5f6 100644
+--- a/components/layout/flow/inline/math.rs
++++ b/components/layout/flow/inline/math.rs
+@@ -15,6 +15,7 @@ mod radical;
+ mod scripts;
+ mod stretch;
+ 
++use std::sync::atomic::{AtomicI32, Ordering};
+ use std::sync::{Arc, OnceLock};
+ 
+ use app_units::Au;
+@@ -145,6 +146,7 @@ impl MathBox {
+             Arc::new(Operator {
+                 categories,
+                 inferred_form: OnceLock::new(),
++                large_italic_correction: AtomicI32::new(0),
+                 large: boolean(local_name!("largeop")),
+                 movable_limits: boolean(local_name!("movablelimits")),
+                 symmetric: boolean(local_name!("symmetric")),
+@@ -220,6 +222,9 @@ struct Operator {
+     /// Set by the outermost row before measuring the embellished chain.
+     /// Any change to the row's children rebuilds the formula's boxes.
+     inferred_form: OnceLock<Form>,
++    /// The glyph selected while measuring the core operator supplies
++    /// this value to any enclosing script boxes in the same chain.
++    large_italic_correction: AtomicI32,
+     large: Option<bool>,
+     movable_limits: Option<bool>,
+     symmetric: Option<bool>,
+@@ -640,6 +645,19 @@ impl<'a> MathRow<'a> {
+             })
+     }
+ 
++    /// The base has already been measured. Read its correction without
++    /// constructing another variant or repeating font selection.
++    fn large_italic_correction(&self) -> Au {
++        self.children()
++            .next()
++            .and_then(|base| {
++                let base = base.borrow();
++                let operator = base.math_box()?.operator.as_ref()?;
++                Some(Au(operator.large_italic_correction.load(Ordering::Relaxed)))
++            })
++            .unwrap_or_default()
++    }
++
+     fn operator_spacing(&self, child: &IndependentFormattingContext) -> (Au, Au) {
+         if self.space_operators &&
+             let Some(operator) = child.math_box().and_then(|math| math.operator.as_deref())
+@@ -675,17 +693,23 @@ impl<'a> MathRow<'a> {
+                 let metrics = self.radical_metrics();
+                 base + degree.map(|width| radical::degree_advance(width, &metrics))
+             },
+-            MathLayout::Scripts(scripts) => scripts.inline_sizes(
+-                self.script_metrics().space_after_script,
+-                |index| match &self.context.inline_items[self
++            MathLayout::Scripts(scripts) => {
++                let mut size = |index: usize| match &self.context.inline_items[self
+                     .in_flow
+                     .as_ref()
+                     .map_or(index, |indices| indices[index])]
+                 {
+                     InlineItem::Atomic(child, ..) => outer_sizes(&child.borrow()),
+                     _ => ContentSizes::zero(),
+-                },
+-            ),
++                };
++                let base = size(0);
++                scripts.inline_sizes(
++                    base,
++                    self.large_italic_correction(),
++                    self.script_metrics().space_after_script,
++                    size,
++                )
++            },
+             MathLayout::Limits(..) => self
+                 .stretch_children(
+                     StretchSize::inline(),
+@@ -812,6 +836,7 @@ impl<'a> MathRow<'a> {
+             MathLayout::Scripts(scripts) => Placement::with_width(scripts.place(
+                 &mut items,
+                 &self.script_metrics(),
++                self.large_italic_correction(),
+                 *containing_block.style.get_math_shift() == MathShift::Compact,
+             )),
+             MathLayout::Limits(limits, kind) => {
+diff --git a/components/layout/flow/inline/math/glyph.rs b/components/layout/flow/inline/math/glyph.rs
+index a5c3f4935397157a611ecf86b36c4328e5bc0c4a..520343cf804d15a951def651dd1f4244f7cee229 100644
+--- a/components/layout/flow/inline/math/glyph.rs
++++ b/components/layout/flow/inline/math/glyph.rs
+@@ -5,6 +5,7 @@
+ //! <https://w3c.github.io/mathml-core/#layout-of-mo>
+ 
+ use std::sync::Arc;
++use std::sync::atomic::Ordering;
+ 
+ use app_units::Au;
+ use fonts::{FontRef, MathGlyph, MathStretchAxis, ShapedTextSlice};
+@@ -96,6 +97,11 @@ impl<'a> OperatorGlyph<'a> {
+             },
+         };
+         let glyph = font.math_glyph_variant(original, axis, target)?;
++        if matches!(operator.limit_kind(), LimitKind::LargeOperator) {
++            operator
++                .large_italic_correction
++                .store(font.math_italic_correction(&glyph).0, Ordering::Relaxed);
++        }
+         if (center.is_none() && glyph.is_single_glyph(original)) ||
+             glyph.ascent + glyph.descent <= Au::zero()
+         {
+diff --git a/components/layout/flow/inline/math/scripts.rs b/components/layout/flow/inline/math/scripts.rs
+index dd658a5b9bc043092906de8104bef82419913e39..49ffbe3eabd2fef44d04b183aff81fcb6a6b647d 100644
+--- a/components/layout/flow/inline/math/scripts.rs
++++ b/components/layout/flow/inline/math/scripts.rs
+@@ -77,16 +77,23 @@ impl Scripts {
+ 
+     pub(super) fn inline_sizes(
+         &self,
++        base: ContentSizes,
++        correction: Au,
+         space: Au,
+         mut size: impl FnMut(usize) -> ContentSizes,
+     ) -> ContentSizes {
+-        let mut width = size(0);
++        let mut width = base;
+         for pair in self.pairs() {
+-            let sub = pair.sub.map(&mut size).unwrap_or_else(ContentSizes::zero);
+-            let sup = pair.sup.map(&mut size).unwrap_or_else(ContentSizes::zero);
+-            width += sub.max(sup) + space.into();
++            let mut script = pair.sub.map(&mut size).unwrap_or_else(ContentSizes::zero);
++            if matches!(self.kind, MathKind::Sub | MathKind::SubSup) {
++                script = script.map(|width| width - correction);
++            }
++            if let Some(sup) = pair.sup {
++                script = script.max(size(sup));
++            }
++            width += script + space.into();
+         }
+-        width
++        width.max(ContentSizes::zero())
+     }
+ 
+     /// Resolve the vertical constraints per pair, then use one shift
+@@ -133,6 +140,7 @@ impl Scripts {
+         &self,
+         items: &mut [MathItem],
+         metrics: &MathScriptMetrics,
++        correction: Au,
+         compact: bool,
+     ) -> Au {
+         let (down, up) = self.shifts(items, metrics, compact);
+@@ -142,7 +150,7 @@ impl Scripts {
+         // Prescripts abut the base and align to the end of their respective
+         // columns. Postscript columns align to the start.
+         for pair in self.pairs().skip(self.post) {
+-            let width = pair.width(items);
++            let width = pair.width(items, Au::zero());
+             before += space + width;
+             if let Some(i) = pair.sub {
+                 items[i].offset = LogicalVec2 {
+@@ -166,7 +174,7 @@ impl Scripts {
+         for pair in self.pairs().take(self.post) {
+             if let Some(i) = pair.sub {
+                 items[i].offset = LogicalVec2 {
+-                    inline: after,
++                    inline: after - correction,
+                     block: down,
+                 };
+             }
+@@ -176,17 +184,24 @@ impl Scripts {
+                     block: -up,
+                 };
+             }
+-            after += pair.width(items) + space;
++            // Multi-script columns retain their full advance. A simple
++            // subscript can instead use the space under a slanted glyph.
++            let adjustment = if matches!(self.kind, MathKind::Multi) {
++                Au::zero()
++            } else {
++                correction
++            };
++            after += pair.width(items, adjustment) + space;
+         }
+-        after
++        after.max(Au::zero())
+     }
+ }
+ 
+ impl Pair {
+-    fn width(&self, items: &[MathItem]) -> Au {
+-        let width = |i: usize| items[i].size.inline;
+-        self.sub
+-            .map_or(Au::zero(), width)
+-            .max(self.sup.map_or(Au::zero(), width))
++    fn width(&self, items: &[MathItem], correction: Au) -> Au {
++        let sub = self
++            .sub
++            .map_or(Au::zero(), |i| items[i].size.inline - correction);
++        self.sup.map_or(sub, |i| sub.max(items[i].size.inline))
+     }
+ }
