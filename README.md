@@ -6,6 +6,8 @@ Small patches, the tests they change, and enough evidence to decide when to drop
 
 [Blitz WPT support](blitz/results/parity/progress.md) tracks the URLs that Chrome and Safari both pass, the broader Chrome, Safari and Firefox sample, and full results against Ladybird. [Scores by area](blitz/results/parity/areas.csv) show wins unique to each engine. [Losses](blitz/results/parity/losses.csv) include individual assertions.
 
+[Canvas images and filters](blitz/results/parity/raster/README.md) brought Blitz to **26,372 of 68,026 URLs (38.77%)** and **51.09%** on the Chrome and Safari overlap. All 333 new shared passes were retained, with one loss outside that set in a proxy test.
+
 [Canvas 2D and hidden contents](blitz/results/parity/canvaspaths/README.md) brought Blitz to **26,020 of 68,026 URLs (38.25%)** and **50.36%** on the Chrome and Safari overlap. This batch gained 1,538 URLs and lost 379 visual comparisons.
 
 [Table wrappers, track visibility and sizing](blitz/results/parity/tableboxes/README.md) brought Blitz to **688 of 732 table URLs (93.99%)**, compared with 663 (90.57%) for Ladybird. Blitz also leads on the 597 table URLs shared by Chrome and Safari. The full build gained 57 URLs and lost none.

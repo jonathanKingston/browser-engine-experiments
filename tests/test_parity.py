@@ -96,15 +96,20 @@ class ParityTests(unittest.TestCase):
 
         products = ["chrome", "safari", "firefox", "ladybird"]
         browsers = [load_reference(product) for product in products]
+        before = None
+        batches = set()
         for name, report in runs():
-            if name == "tableboxes":
-                before = report
-            if name == "canvaspaths":
-                after = report
-                break
+            if name in {"canvaspaths", "raster"}:
+                with self.subTest(batch=name):
+                    self.check_images(name, before, report, browsers)
+                batches.add(name)
+            before = report
+        self.assertEqual(batches, {"canvaspaths", "raster"})
+
+    def check_images(self, batch, before, after, browsers):
         expected = {p for p in before if not before[p][1] and not after[p][1]
                     and before[p][0] != after[p][0] and "PASS" in (before[p][0], after[p][0])}
-        with (RESULTS / "canvaspaths/images.csv").open() as stream:
+        with (RESULTS / batch / "images.csv").open() as stream:
             images = list(csv.DictReader(stream))
         self.assertEqual(len(images), len(expected))
         self.assertEqual({r["test"] for r in images}, expected)

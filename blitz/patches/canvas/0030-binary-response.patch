@@ -1,0 +1,373 @@
+Subject: Keep response bytes intact until the caller chooses a body reader
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 581ddf6..37d0ee1 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -265,8 +265,8 @@ pub struct BaseDocument {
+     // Config
+     /// Base url for resolving linked resources (stylesheets, images, fonts, etc)
+     pub(crate) url: DocumentUrl,
+-    /// The document origin does not follow changes to the base URL.
+-    pub(crate) image_origin: url::Origin,
++    /// The original URL is independent of later base URL changes.
++    pub(crate) document_url: DocumentUrl,
+     // Devtool settings. Currently used to render debug overlays
+     pub(crate) devtool_settings: DevtoolSettings,
+     // Viewport details such as the dimensions, HiDPI scale, and zoom factor,
+@@ -625,7 +625,7 @@ impl BaseDocument {
+             frame_time: config.time_origin,
+             subdocument_depth: config.subdocument_depth,
+             devtool_settings: DevtoolSettings::default(),
+-            image_origin: base_url.origin(),
++            document_url: base_url.clone(),
+             url: base_url,
+             nodes_to_stylesheet: BTreeMap::new(),
+             stylesheet_generation: 0,
+@@ -773,6 +773,11 @@ impl BaseDocument {
+         &self.url
+     }
+ 
++    /// The URL at document creation, before any `<base>` processing.
++    pub fn document_url(&self) -> &Url {
++        &self.document_url
++    }
++
+     pub fn guard(&self) -> &SharedRwLock {
+         &self.guard
+     }
+@@ -852,7 +857,7 @@ impl BaseDocument {
+                 handler.request_id(),
+                 waiting,
+                 &url,
+-                &self.image_origin,
++                &self.document_url().origin(),
+                 self.net_provider.as_ref(),
+             ),
+         );
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index 07fa32c..120cba4 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -689,7 +689,7 @@ impl BaseDocument {
+                                 handler.request_id(),
+                                 (node_id, kind.image_type(idx)),
+                                 new_url,
+-                                &self.image_origin,
++                                &self.document_url.origin(),
+                                 self.net_provider.as_ref(),
+                             ),
+                         );
+diff --git a/packages/blitz-vibey-script/src/fetch.rs b/packages/blitz-vibey-script/src/fetch.rs
+index 4dfdce2..de58dc1 100644
+--- a/packages/blitz-vibey-script/src/fetch.rs
++++ b/packages/blitz-vibey-script/src/fetch.rs
+@@ -35,6 +35,16 @@ impl std::error::Error for FetchError {}
+ /// scripts to execute in document order, blocking parsing.
+ pub trait ScriptFetcher: 'static {
+     fn fetch(&self, url: &Url) -> Result<String, FetchError>;
++
++    /// Fetch a response body for script readback. Only opt in for HTTP
++    /// if the provider can enforce same-origin access across redirects.
++    /// Permission to execute a script does not grant access to its bytes.
++    fn fetch_bytes(&self, url: &Url) -> Result<Vec<u8>, FetchError> {
++        if matches!(url.scheme(), "http" | "https") {
++            return Err(FetchError::Forbidden(url.clone()));
++        }
++        self.fetch(url).map(String::into_bytes)
++    }
+ }
+ 
+ /// Whether a document at `document_url` may load `url` (via `<script src>`,
+@@ -50,12 +60,17 @@ pub struct DefaultScriptFetcher;
+ 
+ impl ScriptFetcher for DefaultScriptFetcher {
+     fn fetch(&self, url: &Url) -> Result<String, FetchError> {
++        String::from_utf8(self.fetch_bytes(url)?)
++            .map_err(|err| FetchError::InvalidData(err.to_string()))
++    }
++
++    fn fetch_bytes(&self, url: &Url) -> Result<Vec<u8>, FetchError> {
+         match url.scheme() {
+             "file" => {
+                 let path = url
+                     .to_file_path()
+                     .map_err(|_| FetchError::InvalidData(format!("invalid file URL: {url}")))?;
+-                std::fs::read_to_string(path).map_err(FetchError::Io)
++                std::fs::read(path).map_err(FetchError::Io)
+             }
+             "data" => {
+                 let data_url = data_url::DataUrl::process(url.as_str())
+@@ -63,7 +78,7 @@ impl ScriptFetcher for DefaultScriptFetcher {
+                 let (bytes, _) = data_url
+                     .decode_to_vec()
+                     .map_err(|err| FetchError::InvalidData(format!("{err:?}")))?;
+-                String::from_utf8(bytes).map_err(|err| FetchError::InvalidData(format!("{err:?}")))
++                Ok(bytes)
+             }
+             scheme => Err(FetchError::UnsupportedScheme(scheme.to_string())),
+         }
+diff --git a/packages/blitz-vibey-script/src/runtime/bootstrap/fetch.js b/packages/blitz-vibey-script/src/runtime/bootstrap/fetch.js
+index 991902b..731c044 100644
+--- a/packages/blitz-vibey-script/src/runtime/bootstrap/fetch.js
++++ b/packages/blitz-vibey-script/src/runtime/bootstrap/fetch.js
+@@ -1,6 +1,6 @@
+     // `fetch()`: a minimal Fetch API on top of the synchronous `__blitz_fetch_sync`
+-    // native (which goes through the document's ScriptFetcher). Bodies are
+-    // text-only; `Headers` is a simple case-insensitive map.
++    // native (which goes through the document's ScriptFetcher). Preserve the
++    // bytes until the caller chooses a decoder.
+     if (typeof globalThis.fetch !== "function") {
+         class Headers {
+             #map = new Map();
+@@ -29,11 +29,23 @@
+             [Symbol.iterator]() { return this.entries(); }
+         }
+ 
++        // A native response already owns its byte array. User-supplied
++        // buffer sources need a snapshot of just their exposed range.
++        const nativeBody = Symbol();
++        function bodyBytes(body) {
++            if (body == null) return new Uint8Array();
++            if (ArrayBuffer.isView(body)) {
++                return new Uint8Array(body.buffer, body.byteOffset, body.byteLength).slice();
++            }
++            if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
++            return new TextEncoder().encode(String(body));
++        }
++
+         class Response {
+             #body;
+             #bodyUsed = false;
+             constructor(body = null, init = {}) {
+-                this.#body = body === null || body === undefined ? "" : String(body);
++                this.#body = body === nativeBody ? init.bytes : body == null ? null : bodyBytes(body);
+                 const status = init.status === undefined ? 200 : Number(init.status);
+                 if (!Number.isInteger(status) || status < 200 || status > 599) {
+                     throw new RangeError("The status provided (" + status + ") is outside the range [200, 599].");
+@@ -53,12 +65,14 @@
+                 if (this.#bodyUsed) {
+                     return Promise.reject(new TypeError("body stream already read"));
+                 }
++                if (this.#body === null) return Promise.resolve(new Uint8Array());
+                 this.#bodyUsed = true;
+                 return Promise.resolve(this.#body);
+             }
+-            text() { return this.#consume(); }
+-            json() { return this.#consume().then((text) => JSON.parse(text)); }
+-            arrayBuffer() { return this.#consume().then((text) => new TextEncoder().encode(text).buffer); }
++            text() { return this.#consume().then((bytes) => new TextDecoder().decode(bytes)); }
++            json() { return this.text().then((text) => JSON.parse(text)); }
++            bytes() { return this.#consume(); }
++            arrayBuffer() { return this.#consume().then((bytes) => bytes.buffer); }
+             clone() {
+                 if (this.#bodyUsed) throw new TypeError("Response body is already used");
+                 return new Response(this.#body, {
+@@ -84,8 +98,9 @@
+                     return;
+                 }
+                 try {
+-                    const [status, resolvedUrl, text] = __blitz_fetch_sync(url);
+-                    resolve(new Response(method === "HEAD" ? "" : text, {
++                    const [status, resolvedUrl, bytes] = __blitz_fetch_sync(url);
++                    resolve(new Response(nativeBody, {
++                        bytes: method === "HEAD" ? null : bytes,
+                         status,
+                         statusText: status === 200 ? "OK" : status === 404 ? "Not Found" : "",
+                         url: resolvedUrl,
+diff --git a/packages/blitz-vibey-script/src/runtime/fetch.rs b/packages/blitz-vibey-script/src/runtime/fetch.rs
+index 0885faf..8638410 100644
+--- a/packages/blitz-vibey-script/src/runtime/fetch.rs
++++ b/packages/blitz-vibey-script/src/runtime/fetch.rs
+@@ -8,7 +8,7 @@ use crate::fetch::{FetchError, document_may_load};
+ 
+ /// `__blitz_fetch_sync(url)`: resolve `url` against the document base URL and
+ /// fetch it via the document's [`ScriptFetcher`](crate::fetch::ScriptFetcher) if the
+-/// document may load it ([`document_may_load`]). Returns `[status, url, text]`:
++/// document may load it ([`document_may_load`]). Returns `[status, url, bytes]`:
+ /// a missing resource yields a 404 (like an HTTP server would), any other
+ /// failure throws a `TypeError` (a network error, in `fetch()` terms).
+ pub(super) fn fetch_sync(
+@@ -16,7 +16,7 @@ pub(super) fn fetch_sync(
+     args: &[JsValue],
+     context: &mut Context,
+ ) -> JsResult<JsValue> {
+-    use boa_engine::object::builtins::JsArray;
++    use boa_engine::object::builtins::{JsArray, JsUint8Array};
+ 
+     let ctx = dom_ctx(context)?;
+     let input = args
+@@ -37,15 +37,33 @@ pub(super) fn fetch_sync(
+     let fetcher =
+         fetcher.ok_or_else(|| JsNativeError::typ().with_message("fetch is unavailable"))?;
+ 
+-    let result = if document_may_load(base_url.as_ref(), &url) {
+-        fetcher.borrow().fetch(&url)
++    // This synchronous bridge has no CORS response information. Only
++    // deliver HTTP response bodies from the document's own origin.
++    // URL parsing strips ASCII tabs and newlines. Inspect the original
++    // input for potentially dangling markup before exposing an HTTP body.
++    let dangling_markup = input.contains('<') && input.contains(['\t', '\n', '\r']);
++    let doc = ctx.doc.borrow();
++    let document_url = doc.document_url();
++    let may_read = match url.scheme() {
++        "data" | "file" => document_may_load(Some(document_url), &url),
++        "http" | "https" => {
++            document_url.origin() == url.origin()
++                && !dangling_markup
++                && url.username().is_empty()
++                && url.password().is_none()
++        }
++        _ => false,
++    };
++    drop(doc);
++    let result = if may_read {
++        fetcher.borrow().fetch_bytes(&url)
+     } else {
+         Err(FetchError::Forbidden(url.clone()))
+     };
+-    let (status, text) = match result {
+-        Ok(text) => (200, text),
++    let (status, bytes) = match result {
++        Ok(bytes) => (200, bytes),
+         Err(FetchError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+-            (404, String::new())
++            (404, Vec::new())
+         }
+         Err(error) => {
+             return Err(JsNativeError::typ()
+@@ -58,7 +76,7 @@ pub(super) fn fetch_sync(
+         [
+             JsValue::from(status),
+             JsString::from(url.as_str()).into(),
+-            JsString::from(text).into(),
++            JsUint8Array::from_iter(bytes, context)?.into(),
+         ],
+         context,
+     )
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 4811a20..3b24751 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -1006,6 +1006,10 @@ fn fetch_via_script_fetcher() {
+ 
+     struct MapFetcher;
+     impl ScriptFetcher for MapFetcher {
++        fn fetch_bytes(&self, url: &Url) -> Result<Vec<u8>, FetchError> {
++            self.fetch(url).map(String::into_bytes)
++        }
++
+         fn fetch(&self, url: &Url) -> Result<String, FetchError> {
+             match url.path() {
+                 "/data.json" => Ok(r#"{"answer": 42}"#.to_string()),
+@@ -1021,7 +1025,11 @@ fn fetch_via_script_fetcher() {
+         <html><body>
+             <div id="out"></div>
+             <div id="missing"></div>
++            <div id="cross"></div>
+             <script>
++                fetch("https://other.test/data.json").catch(e => {
++                    document.getElementById("cross").textContent = e.name;
++                });
+                 fetch("/data.json")
+                     .then((r) => { if (!r.ok) throw new Error("not ok"); return r.json(); })
+                     .then((json) => {
+@@ -1043,12 +1051,42 @@ fn fetch_via_script_fetcher() {
+     doc.execute_scripts();
+     assert_eq!(doc.take_js_errors(), Vec::<String>::new());
+     assert_eq!(text_of_selector(&doc, "#out"), "42");
++    assert_eq!(text_of_selector(&doc, "#cross"), "TypeError");
+     assert_eq!(
+         text_of_selector(&doc, "#missing"),
+         "404 false http://example.test/dir/missing.txt"
+     );
+ }
+ 
++#[test]
++fn fetch_uses_document_origin_and_provider_permission() {
++    use blitz_vibey_script::{FetchError, ScriptFetcher};
++    use url::Url;
++
++    struct Sources;
++    impl ScriptFetcher for Sources {
++        fn fetch(&self, _: &Url) -> Result<String, FetchError> {
++            Ok("script source".into())
++        }
++    }
++    let mut doc = ScriptDocument::from_html(
++        r#"<p id="out"></p>"#,
++        DocumentConfig {
++            base_url: Some("https://example.test/".into()),
++            ..Default::default()
++        },
++    )
++    .with_fetcher(Sources);
++    doc.eval(
++        r#"
++        fetch("/external.js").catch(e => {
++            document.getElementById("out").textContent = e.name;
++        });
++    "#,
++    );
++    assert_eq!(text_of_selector(&doc, "#out"), "TypeError");
++}
++
+ #[test]
+ fn uncaught_errors_fire_window_error_event() {
+     let mut doc = doc_from_html(
+diff --git a/wpt/runner/src/test_runners/harness_test.rs b/wpt/runner/src/test_runners/harness_test.rs
+index 81cf0df..601be87 100644
+--- a/wpt/runner/src/test_runners/harness_test.rs
++++ b/wpt/runner/src/test_runners/harness_test.rs
+@@ -6,7 +6,7 @@ use std::path::PathBuf;
+ use std::time::Duration;
+ 
+ use blitz_dom::Document as _;
+-use blitz_vibey_script::{FetchError, ScriptFetcher};
++use blitz_vibey_script::{DefaultScriptFetcher, FetchError, ScriptFetcher};
+ use log::{debug, warn};
+ use url::Url;
+ 
+@@ -98,19 +98,38 @@ impl WptScriptFetcher {
+ 
+ impl ScriptFetcher for WptScriptFetcher {
+     fn fetch(&self, url: &Url) -> Result<String, FetchError> {
++        // Only local WPT fixtures are executable. Decoding a data URL as
++        // a response body must not also opt it in as a script source.
++        if !matches!(url.scheme(), "http" | "https") {
++            return Err(FetchError::UnsupportedScheme(url.scheme().into()));
++        }
++        String::from_utf8(self.fetch_bytes(url)?)
++            .map_err(|err| FetchError::InvalidData(err.to_string()))
++    }
++
++    fn fetch_bytes(&self, url: &Url) -> Result<Vec<u8>, FetchError> {
++        if url.scheme() == "data" {
++            return DefaultScriptFetcher.fetch_bytes(url);
++        }
+         let mut path = url.path();
+         if path.ends_with("/resources/testharnessreport.js") {
+-            return Ok(TESTHARNESSREPORT_JS.to_string());
++            return Ok(TESTHARNESSREPORT_JS.as_bytes().to_vec());
+         }
+         if path.ends_with("/resources/testdriver-vendor.js") {
+-            return Ok(TESTDRIVER_VENDOR_JS.to_string());
++            return Ok(TESTDRIVER_VENDOR_JS.as_bytes().to_vec());
+         }
+         // wptserve rewrites this URL (see `rewrites` in tools/serve/serve.py)
+         if path == "/resources/WebIDLParser.js" {
+             path = "/resources/webidl2/lib/webidl2.js";
+         }
+-        let relative_path = path.strip_prefix('/').unwrap_or(path);
+-        std::fs::read_to_string(self.wpt_dir.join(relative_path)).map_err(FetchError::Io)
++        let relative_path = std::path::Path::new(path.trim_start_matches('/'));
++        if !relative_path
++            .components()
++            .all(|part| matches!(part, std::path::Component::Normal(_)))
++        {
++            return Err(FetchError::Forbidden(url.clone()));
++        }
++        std::fs::read(self.wpt_dir.join(relative_path)).map_err(FetchError::Io)
+     }
+ }
+ 

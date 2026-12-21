@@ -1,0 +1,285 @@
+Subject: Verify the original document origin and provider before allowing raster readback
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 251a43f..a68f99f 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -265,6 +265,8 @@ pub struct BaseDocument {
+     // Config
+     /// Base url for resolving linked resources (stylesheets, images, fonts, etc)
+     pub(crate) url: DocumentUrl,
++    /// The document origin does not follow changes to the base URL.
++    pub(crate) image_origin: url::Origin,
+     // Devtool settings. Currently used to render debug overlays
+     pub(crate) devtool_settings: DevtoolSettings,
+     // Viewport details such as the dimensions, HiDPI scale, and zoom factor,
+@@ -486,6 +488,29 @@ pub(crate) enum LazyLoad {
+ pub(crate) struct PendingImage {
+     pub(crate) request_id: usize,
+     pub(crate) waiters: Vec<(NodeId, ImageType)>,
++    may_read: bool,
++}
++
++impl PendingImage {
++    pub(crate) fn new(
++        request_id: usize,
++        waiter: (NodeId, ImageType),
++        url: &Url,
++        origin: &url::Origin,
++        provider: &dyn NetProvider,
++    ) -> Self {
++        // Capture policy when sending the request. The embedder can replace
++        // the provider before the bytes arrive.
++        let may_read = url.scheme() == "data"
++            || (matches!(url.scheme(), "http" | "https")
++                && provider.fetches_directly()
++                && &url.origin() == origin);
++        Self {
++            request_id,
++            waiters: vec![waiter],
++            may_read,
++        }
++    }
+ }
+ 
+ /// Buffers reused across runs of document-wide passes to avoid reallocating
+@@ -600,6 +625,7 @@ impl BaseDocument {
+             frame_time: config.time_origin,
+             subdocument_depth: config.subdocument_depth,
+             devtool_settings: DevtoolSettings::default(),
++            image_origin: base_url.origin(),
+             url: base_url,
+             nodes_to_stylesheet: BTreeMap::new(),
+             stylesheet_generation: 0,
+@@ -822,10 +848,13 @@ impl BaseDocument {
+         );
+         self.pending_images.insert(
+             url.as_str().to_string(),
+-            PendingImage {
+-                request_id: handler.request_id(),
+-                waiters: vec![waiting],
+-            },
++            PendingImage::new(
++                handler.request_id(),
++                waiting,
++                &url,
++                &self.image_origin,
++                self.net_provider.as_ref(),
++            ),
+         );
+         self.net_provider
+             .fetch(self.id(), request, Box::new(handler));
+@@ -1838,12 +1867,11 @@ impl BaseDocument {
+             Resource::Image(_kind, width, height, image_data) => {
+                 // Create the ImageData and cache it
+                 let image = RasterImageData::new(width, height, image_data);
+-                if res.request_url.starts_with("data:")
+-                    && res.resolved_url.as_deref() == Some(res.request_url.as_str())
++                if res.resolved_url.as_deref() == Some(res.request_url.as_str())
+                     && self
+                         .pending_images
+                         .get(&res.request_url)
+-                        .is_some_and(|p| p.request_id == res.request_id)
++                        .is_some_and(|p| p.request_id == res.request_id && p.may_read)
+                 {
+                     self.readable_images.insert(image.data.id());
+                 }
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index 639763e..07fa32c 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -685,10 +685,13 @@ impl BaseDocument {
+                         );
+                         self.pending_images.insert(
+                             url_str.to_string(),
+-                            PendingImage {
+-                                request_id: handler.request_id(),
+-                                waiters: vec![(node_id, kind.image_type(idx))],
+-                            },
++                            PendingImage::new(
++                                handler.request_id(),
++                                (node_id, kind.image_type(idx)),
++                                new_url,
++                                &self.image_origin,
++                                self.net_provider.as_ref(),
++                            ),
+                         );
+ 
+                         self.net_provider.fetch(
+diff --git a/packages/blitz-traits/src/net.rs b/packages/blitz-traits/src/net.rs
+index b1f51f5..597c089 100644
+--- a/packages/blitz-traits/src/net.rs
++++ b/packages/blitz-traits/src/net.rs
+@@ -19,6 +19,13 @@ pub use url::Url;
+ pub trait NetProvider: Send + Sync + 'static {
+     fn fetch(&self, doc_id: usize, request: Request, handler: Box<dyn NetHandler>);
+ 
++    /// True only when responses always come directly from the requested
++    /// URL. Providers with redirects or an unknown chain must return false.
++    /// A matching final URL alone cannot establish the origin of the bytes.
++    fn fetches_directly(&self) -> bool {
++        false
++    }
++
+     /// Whether this provider is a no-op (e.g. `DummyNetProvider`) that will never
+     /// deliver resources. When true, callers must NOT register resources as
+     /// "pending critical" — doing so blocks painting forever, since the
+@@ -199,6 +206,10 @@ impl DataUriNetProvider {
+ #[cfg(feature = "data-uri")]
+ #[cfg_attr(docsrs, doc(cfg(feature = "data-uri")))]
+ impl NetProvider for DataUriNetProvider {
++    fn fetches_directly(&self) -> bool {
++        true
++    }
++
+     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+         if request.url.scheme() == "data" {
+             let Ok(data_url) = data_url::DataUrl::process(request.url.as_str()) else {
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 5611e03..4811a20 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -1589,3 +1589,58 @@ fn canvas_svg_arc_and_malformed_suffix() {
+     );
+     assert_eq!(text_of_selector(&doc, "#out"), "255,0,0");
+ }
++
++#[test]
++fn canvas_readback_permission_follows_the_bitmap() {
++    use blitz_dom::node::{ImageData, RasterImageData, SpecialElementData};
++    use std::sync::Arc;
++
++    let mut doc = doc_from_html(r#"<img id="image"><p id="out"></p>"#);
++    // An embedder-provided raster has no document readback permission.
++    {
++        let mut inner = doc.inner_mut();
++        let image = inner.get_element_by_id("image").unwrap();
++        let node = inner.get_node_mut(image).unwrap();
++        let raster = RasterImageData::new(1, 1, Arc::new(vec![0, 255, 0, 255]));
++        node.element_data_mut().unwrap().special_data =
++            SpecialElementData::Image(Box::new(ImageData::Raster(raster)));
++    }
++    doc.eval(
++        r#"
++        const img = document.getElementById("image");
++        const src = new OffscreenCanvas(1, 1);
++        const ctx = src.getContext("2d");
++        const dst = document.createElement("canvas").getContext("2d");
++        const results = [];
++        function check(cx) {
++            try {
++                results.push(cx.getImageData(0, 0, 1, 1).data[3]);
++            } catch (error) {
++                results.push(error.name);
++            }
++        }
++        check(ctx);
++        ctx.save();
++        ctx.drawImage(img, 0, 0);
++        ctx.restore();
++        check(ctx);
++        dst.drawImage(src, 0, 0);
++        dst.clearRect(0, 0, 1, 1);
++        check(dst);
++        const pattern = dst.createPattern(src, "repeat");
++        src.width = 1;
++        check(ctx);
++        ctx.strokeStyle = pattern;
++        check(ctx);
++        dst.canvas.width = 1;
++        check(dst);
++        dst.fillStyle = pattern;
++        check(dst);
++        document.getElementById("out").textContent = results.join();
++    "#,
++    );
++    assert_eq!(
++        text_of_selector(&doc, "#out"),
++        "0,SecurityError,SecurityError,0,SecurityError,0,SecurityError"
++    );
++}
+diff --git a/tests/blitz-tests/tests/redirected_image.rs b/tests/blitz-tests/tests/redirected_image.rs
+index 3d40e6b..cbca9bf 100644
+--- a/tests/blitz-tests/tests/redirected_image.rs
++++ b/tests/blitz-tests/tests/redirected_image.rs
+@@ -18,10 +18,15 @@ const PNG_1X1: &[u8] = &[
+ 
+ #[derive(Default)]
+ struct ManualNetProvider {
++    direct: bool,
+     requests: Mutex<Vec<(String, Box<dyn NetHandler>)>>,
+ }
+ 
+ impl NetProvider for ManualNetProvider {
++    fn fetches_directly(&self) -> bool {
++        self.direct
++    }
++
+     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+         self.requests
+             .lock()
+@@ -242,3 +247,47 @@ fn late_response_does_not_replace_a_restyled_background_or_mask() {
+         ));
+     }
+ }
++
++#[test]
++fn raster_readback_requires_a_verified_direct_response() {
++    let local = "https://example.test/image";
++    let remote = "https://cdn.example.test/image";
++    for (request, response, direct, expected) in [
++        (local, local, true, true),
++        (local, local, false, false),
++        (local, remote, true, false),
++        (remote, remote, true, false),
++        (remote, local, true, false),
++    ] {
++        let net = Arc::new(ManualNetProvider {
++            direct,
++            ..Default::default()
++        });
++        let mut doc = HtmlDocument::from_html(
++            "<body>",
++            DocumentConfig {
++                base_url: Some(local.to_string()),
++                net_provider: Some(net.clone()),
++                ..Default::default()
++            },
++        );
++        doc.set_base_url(remote);
++        let a = append_img(&mut doc, request);
++        let (_, handler) = net.requests.lock().unwrap().pop().unwrap();
++        // Changes to the network provider only affect subsequent fetches.
++        doc.set_net_provider(Arc::new(ManualNetProvider {
++            direct: !direct,
++            ..Default::default()
++        }));
++        handler.bytes(response.to_string(), Bytes::from_static(PNG_1X1));
++        doc.resolve_at_time_origin();
++        let cached = append_img(&mut doc, request);
++        for id in [a, cached] {
++            let element = doc.get_node(id).unwrap().element_data().unwrap();
++            let Some(ImageData::Raster(image)) = element.image_data() else {
++                panic!("Expected a decoded PNG");
++            };
++            assert_eq!(doc.can_read_image(image), expected);
++        }
++    }
++}
+diff --git a/wpt/runner/src/net_provider.rs b/wpt/runner/src/net_provider.rs
+index 1c317c1..760b211 100644
+--- a/wpt/runner/src/net_provider.rs
++++ b/wpt/runner/src/net_provider.rs
+@@ -97,6 +97,12 @@ impl<D: Send + Sync + 'static> WptNetProvider<D> {
+     }
+ }
+ impl<D: Send + Sync + 'static> NetProvider for WptNetProvider<D> {
++    // This provider reads local fixtures or decodes a data URL. There is
++    // no HTTP client or redirect following.
++    fn fetches_directly(&self) -> bool {
++        true
++    }
++
+     fn fetch(&self, doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+         let url = request.url.to_string();
+ 

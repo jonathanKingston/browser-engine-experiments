@@ -1,0 +1,209 @@
+Subject: Transfer an offscreen bitmap without resetting drawing state
+
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index f11e515..fd7a061 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -1199,6 +1199,12 @@ impl CanvasBitmap {
+         std::mem::take(&mut self.resized)
+     }
+ 
++    /// Replace the backing image without resizing the drawing context.
++    pub fn discard_image(&mut self) {
++        self.clear();
++        self.origin_clean = true;
++    }
++
+     pub fn clear(&mut self) {
+         self.pixels.take();
+         self.snapshot.take();
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index f4f0d25..a597506 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -334,6 +334,12 @@ enum Brush {
+ }
+ 
+ impl Brush {
++    fn is_tainted(&self) -> bool {
++        matches!(self, Self::Pattern(object) if !object
++            .downcast_ref::<pattern::CanvasPattern>()
++            .is_some_and(|p| p.origin_clean()))
++    }
++
+     fn value(&self) -> JsValue {
+         match self {
+             Self::Color(color) => serialize(*color),
+@@ -413,11 +419,7 @@ fn set_style(
+     with_surface(this, context, |d, bitmap, _| {
+         // Setting a non-origin-clean pattern taints the destination even
+         // before a path is drawn, for both fill and stroke styles.
+-        if let Brush::Pattern(object) = &brush
+-            && !object
+-                .downcast_ref::<pattern::CanvasPattern>()
+-                .is_some_and(|p| p.origin_clean())
+-        {
++        if brush.is_tainted() {
+             bitmap.taint();
+         }
+         if stroke {
+@@ -554,6 +556,16 @@ fn paint_shape(
+     if op == Operation::Clear && bitmap.pixels().is_none() {
+         return;
+     }
++    let style = if op == Operation::Stroke {
++        &state.stroke
++    } else {
++        &state.fill
++    };
++    // transferToImageBitmap replaces pixels but preserves styles, including
++    // non-origin-clean patterns saved before the transfer.
++    if op != Operation::Clear && style.is_tainted() {
++        bitmap.taint();
++    }
+     let Some(mut pixmap) = bitmap
+         .pixels_mut()
+         .and_then(|p| PixmapMut::from_bytes(p, width, height))
+@@ -561,8 +573,10 @@ fn paint_shape(
+         return;
+     };
+     if op == Operation::Clear {
+-        let mut paint = Paint::default();
+-        paint.blend_mode = BlendMode::Source;
++        let mut paint = Paint {
++            blend_mode: BlendMode::Source,
++            ..Paint::default()
++        };
+         paint.set_color_rgba8(0, 0, 0, if alpha { 0 } else { 255 });
+         draw(
+             &mut pixmap,
+@@ -572,11 +586,6 @@ fn paint_shape(
+         );
+         return;
+     }
+-    let style = if op == Operation::Stroke {
+-        &state.stroke
+-    } else {
+-        &state.fill
+-    };
+     style.with_paint(state, op, (width, height), |paint, tile| {
+         composite(&mut pixmap, state, alpha, |target, mode, clip, shift| {
+             paint.blend_mode = mode;
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+index a6dcaa5..d31cc59 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+@@ -1,6 +1,9 @@
+ //! ImageBitmap owns an immutable snapshot. Closing one handle releases its
+ //! reference without changing another bitmap, canvas or pattern.
+-use super::super::{Offscreen, illegal_constructor, image_data, interface, is_canvas, type_error};
++use super::super::{
++    Context2d, Offscreen, illegal_constructor, image_data, interface, is_canvas, type_error,
++    with_offscreen,
++};
+ use super::image::Source;
+ use crate::dom::{define_accessor, define_method, dom_ctx, dom_exception, node_id_of_value};
+ use blitz_dom::node::{CanvasBitmap, SpecialElementData};
+@@ -301,6 +304,10 @@ fn create(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
+         .filter(|s| s.width != 0 && s.height != 0)
+         .and_then(|source| options.apply(source))
+         .ok_or_else(|| dom_exception(context, "InvalidStateError", "Image has no bitmap"))?;
++    wrap(source, context)
++}
++
++fn wrap(source: Source, context: &mut Context) -> JsResult<JsValue> {
+     let proto = dom_ctx(context)?
+         .state
+         .borrow()
+@@ -390,6 +397,32 @@ fn install(
+     Ok(())
+ }
+ 
++pub(in crate::dom::canvas) fn transfer_to(
++    this: &JsValue,
++    _: &[JsValue],
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let source = with_offscreen(this, |data| {
++        let cx = data.context.as_ref()?;
++        let (width, height) = (data.width, data.height);
++        let bitmap = data.bitmap.get_or_insert_with(|| {
++            let alpha = cx
++                .downcast_ref::<Context2d>()
++                .map(|cx| cx.alpha)
++                .or_else(|| cx.downcast_ref::<BitmapContext>().map(|cx| cx.alpha))
++                .unwrap_or(true);
++            CanvasBitmap::new(width, height, alpha)
++        });
++        // Hand off the pixel storage, retaining the context, its path and
++        // drawing state. A pending resize must still reset that state.
++        let source = Source::from_surface(Some(bitmap), || (width, height));
++        bitmap.discard_image();
++        Some(source)
++    })?
++    .ok_or_else(|| dom_exception(context, "InvalidStateError", "Canvas has no context"))?;
++    wrap(source, context)
++}
++
+ fn transfer(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let (canvas, alpha) = host(this)?;
+     let image = args
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+index b88d1b5..7d33361 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -108,7 +108,10 @@ impl Source {
+         Ok(Some(Self::from_surface(bitmap, || el.canvas_dimensions())))
+     }
+ 
+-    fn from_surface(bitmap: Option<&CanvasBitmap>, fallback: impl FnOnce() -> (u32, u32)) -> Self {
++    pub(super) fn from_surface(
++        bitmap: Option<&CanvasBitmap>,
++        fallback: impl FnOnce() -> (u32, u32),
++    ) -> Self {
+         let (width, height) = bitmap.map_or_else(fallback, CanvasBitmap::dimensions);
+         Self {
+             width,
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/mod.rs b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+index e002bff..71cf2b8 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/mod.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+@@ -124,6 +124,13 @@ pub(crate) fn init(element: &JsObject, context: &mut Context) -> Prototypes {
+         Some(set_height),
+         context,
+     );
++    define_method(
++        &protos.offscreen,
++        "transferToImageBitmap",
++        0,
++        drawing::bitmap::transfer_to,
++        context,
++    );
+     for proto in [&protos.element, &protos.offscreen] {
+         define_method(proto, "getContext", 1, get_context, context);
+     }
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 4811a20..4a413de 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -1636,11 +1636,19 @@ fn canvas_readback_permission_follows_the_bitmap() {
+         check(dst);
+         dst.fillStyle = pattern;
+         check(dst);
++        ctx.fillStyle = pattern;
++        const tainted = src.transferToImageBitmap();
++        check(ctx);
++        ctx.fillRect(0, 0, 1, 1);
++        check(ctx);
++        dst.canvas.width = 1;
++        dst.drawImage(tainted, 0, 0);
++        check(dst);
+         document.getElementById("out").textContent = results.join();
+     "#,
+     );
+     assert_eq!(
+         text_of_selector(&doc, "#out"),
+-        "0,SecurityError,SecurityError,0,SecurityError,0,SecurityError"
++        "0,SecurityError,SecurityError,0,SecurityError,0,SecurityError,0,SecurityError,SecurityError"
+     );
+ }

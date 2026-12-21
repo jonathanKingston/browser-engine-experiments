@@ -1,0 +1,230 @@
+Subject: Snapshot canvas and raster sources and decode bounded ImageBitmaps
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index 42c9793..f4f0d25 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -1,5 +1,6 @@
+ //! Resolve the drawing target after Web IDL conversions. Conversion can run
+ //! arbitrary JavaScript, so never hold a DOM or drawing-state borrow across it.
++pub(super) mod bitmap;
+ pub(super) mod gradient;
+ mod image;
+ mod line;
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+new file mode 100644
+index 0000000..e578c05
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/bitmap.rs
+@@ -0,0 +1,143 @@
++//! ImageBitmap owns an immutable snapshot. Closing one handle releases its
++//! reference without changing another bitmap, canvas or pattern.
++use super::super::{illegal_constructor, interface, type_error};
++use super::image::Source;
++use crate::dom::{define_accessor, define_method, dom_ctx, dom_exception};
++use blitz_dom::node::CanvasBitmap;
++use boa_engine::object::builtins::{JsArrayBuffer, JsUint8Array};
++use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace};
++use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
++use std::io::Cursor;
++use std::sync::Arc;
++use tiny_skia::ColorU8;
++
++#[derive(Trace, Finalize, JsData)]
++pub(super) struct ImageBitmap(#[unsafe_ignore_trace] Option<Source>);
++
++pub(in crate::dom::canvas) fn init(proto: &JsObject, context: &mut Context) {
++    interface("ImageBitmap", proto, 0, illegal_constructor, context);
++    define_accessor(proto, "width", Some(width), None, context);
++    define_accessor(proto, "height", Some(height), None, context);
++    define_method(proto, "close", 0, close, context);
++    define_method(
++        &context.global_object(),
++        "__blitz_create_image_bitmap",
++        1,
++        create,
++        context,
++    );
++}
++
++fn with_bitmap<T>(this: &JsValue, f: impl FnOnce(&mut Option<Source>) -> T) -> JsResult<T> {
++    let object = this
++        .as_object()
++        .ok_or_else(|| type_error("Expected ImageBitmap"))?;
++    let mut bitmap = object
++        .downcast_mut::<ImageBitmap>()
++        .ok_or_else(|| type_error("Expected ImageBitmap"))?;
++    Ok(f(&mut bitmap.0))
++}
++
++fn width(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
++    with_bitmap(this, |image| image.as_ref().map_or(0, |s| s.width).into())
++}
++
++fn height(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
++    with_bitmap(this, |image| image.as_ref().map_or(0, |s| s.height).into())
++}
++
++fn close(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
++    with_bitmap(this, |image| *image = None)?;
++    Ok(JsValue::undefined())
++}
++
++pub(super) fn snapshot(object: &JsObject, context: &mut Context) -> JsResult<Source> {
++    let image = object
++        .downcast_ref::<ImageBitmap>()
++        .and_then(|i| i.0.clone());
++    image.ok_or_else(|| dom_exception(context, "InvalidStateError", "Closed ImageBitmap"))
++}
++
++fn decode(bytes: &[u8]) -> Option<Source> {
++    let mut reader = ImageReader::new(Cursor::new(bytes))
++        .with_guessed_format()
++        .ok()?;
++    let mut limits = Limits::default();
++    limits.max_image_width = Some(32767);
++    limits.max_image_height = Some(32767);
++    limits.max_alloc = Some(64 * 1024 * 1024);
++    reader.limits(limits);
++    let mut decoder = reader.into_decoder().ok()?;
++    let (width, height) = decoder.dimensions();
++    CanvasBitmap::byte_len(width, height)?;
++    if decoder.total_bytes() > 64 * 1024 * 1024 {
++        return None;
++    }
++    let orientation = decoder.orientation().ok()?;
++    let mut image = DynamicImage::from_decoder(decoder).ok()?;
++    image.apply_orientation(orientation);
++    let rgba = image.into_rgba8();
++    let (width, height) = rgba.dimensions();
++    let mut bytes = rgba.into_raw();
++    for pixel in bytes.as_chunks_mut::<4>().0 {
++        let [r, g, b, a] = *pixel;
++        let c = ColorU8::from_rgba(r, g, b, a).premultiply();
++        *pixel = [c.red(), c.green(), c.blue(), a];
++    }
++    Some(Source {
++        width,
++        height,
++        pixels: Some(Arc::new(bytes)),
++        origin_clean: true,
++    })
++}
++
++fn from_blob(value: &JsValue, context: &mut Context) -> JsResult<Option<Source>> {
++    let object = value
++        .as_object()
++        .ok_or_else(|| type_error("Expected Blob data"))?;
++    let view = JsUint8Array::from_object(object)?;
++    let offset = view.byte_offset(context)?;
++    let len = view.byte_length(context)?;
++    let buffer = JsArrayBuffer::from_object(
++        view.buffer(context)?
++            .as_object()
++            .ok_or_else(|| type_error("Expected ArrayBuffer"))?,
++    )?;
++    let Some(bytes) = buffer.data() else {
++        return Ok(None);
++    };
++    Ok(bytes
++        .get(offset..)
++        .and_then(|tail| tail.get(..len))
++        .and_then(decode))
++}
++
++fn create(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let [image, blob, options @ ..] = args else {
++        return Err(type_error("Expected an image source"));
++    };
++    if options.len() > 1 {
++        return Err(dom_exception(
++            context,
++            "NotSupportedError",
++            "ImageBitmap cropping is unavailable",
++        ));
++    }
++    let source = if blob.to_boolean() {
++        from_blob(image, context)?
++    } else {
++        Source::snapshot(image, context)?
++    };
++    let source = source
++        .filter(|s| s.width != 0 && s.height != 0)
++        .ok_or_else(|| dom_exception(context, "InvalidStateError", "Image has no bitmap"))?;
++    let proto = dom_ctx(context)?
++        .state
++        .borrow()
++        .protos()
++        .canvas
++        .bitmap
++        .clone();
++    Ok(JsObject::from_proto_and_data(proto, ImageBitmap(Some(source))).into())
++}
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+index aae49e2..d84b00a 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -54,6 +54,7 @@ fn set_quality(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     Ok(JsValue::undefined())
+ }
+ 
++#[derive(Clone)]
+ pub(super) struct Source {
+     pub(super) width: u32,
+     pub(super) height: u32,
+@@ -66,6 +67,9 @@ impl Source {
+         let object = value
+             .as_object()
+             .ok_or_else(|| type_error("Expected a canvas source"))?;
++        if object.is::<super::bitmap::ImageBitmap>() {
++            return super::bitmap::snapshot(&object, context).map(Some);
++        }
+         if let Some(canvas) = object.downcast_ref::<Offscreen>() {
+             return Ok(Some(Self {
+                 width: canvas.width,
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/mod.rs b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+index ec5c7bb..b583f98 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/mod.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+@@ -21,6 +21,7 @@ pub(crate) struct Prototypes {
+     context: JsObject,
+     offscreen_context: JsObject,
+     image_data: JsObject,
++    bitmap: JsObject,
+     path: JsObject,
+     gradient: JsObject,
+     pattern: JsObject,
+@@ -87,11 +88,13 @@ pub(crate) fn init(element: &JsObject, context: &mut Context) -> Prototypes {
+         context: JsObject::with_object_proto(context.intrinsics()),
+         offscreen_context: JsObject::with_object_proto(context.intrinsics()),
+         image_data: JsObject::with_object_proto(context.intrinsics()),
++        bitmap: JsObject::with_object_proto(context.intrinsics()),
+         path: JsObject::with_object_proto(context.intrinsics()),
+         gradient: JsObject::with_object_proto(context.intrinsics()),
+         pattern: JsObject::with_object_proto(context.intrinsics()),
+     };
+     image_data::init(&protos.image_data, context);
++    drawing::bitmap::init(&protos.bitmap, context);
+     drawing::path::init_path(&protos.path, context);
+     drawing::gradient::init_gradient(&protos.gradient, context);
+     drawing::pattern::init_pattern(&protos.pattern, context);
+diff --git a/packages/blitz-vibey-script/src/runtime/bootstrap/blob.js b/packages/blitz-vibey-script/src/runtime/bootstrap/blob.js
+index 430ab78..88d154c 100644
+--- a/packages/blitz-vibey-script/src/runtime/bootstrap/blob.js
++++ b/packages/blitz-vibey-script/src/runtime/bootstrap/blob.js
+@@ -85,3 +85,15 @@
+         Object.defineProperty(globalThis, "Blob", { value: Blob, writable: true, configurable: true });
+         return bytes;
+     })();
++
++    // The native decoder borrows only the byte range of this Blob, so a
++    // slice need not first be copied into a second ArrayBuffer.
++    {
++        const decode = globalThis.__blitz_create_image_bitmap;
++        delete globalThis.__blitz_create_image_bitmap;
++        const BlobClass = globalThis.Blob;
++        globalThis.createImageBitmap = async function createImageBitmap(image, ...args) {
++            const blob = image instanceof BlobClass;
++            return decode(blob ? blobBytes(image) : image, blob, ...args);
++        };
++    }
