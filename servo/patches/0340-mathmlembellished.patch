@@ -1,0 +1,152 @@
+Subject: [PATCH] servo: Find the core operator through embellished expressions
+
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 77543731855bd5597a17b064ed234c37a489bea7..91c0563e1405a559893e23ca2147de8b9f9acd13 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -1170,6 +1170,22 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+                     if !info.style.is_atomic_inline_level(flags) {
+                         return false;
+                     }
++                    // Parent math boxes derive their operator and space-like
++                    // status from these children. Rebuild up to the boundary
++                    // of the enclosing formula if a child box is replaced.
++                    if matches!(
++                        self.type_id(),
++                        Some(ScriptLayoutNodeType::Element(
++                            LayoutElementType::MathMLElement
++                        ))
++                    ) && self
++                        .parent_element_style(&layout_context.style_context)
++                        .is_some_and(|parent| {
++                            parent.get_box().display.inside() == StyloDisplayInside::Math
++                        })
++                    {
++                        return false;
++                    }
+                     atomic_box.borrow_mut().rebuild(layout_context, &info);
+                     true
+                 },
+diff --git a/components/layout/flow/construct.rs b/components/layout/flow/construct.rs
+index 6092713ce91a3515c67b25e46364f19aed3eed02..079c6aa56217403646df065af883067355dcfd43 100644
+--- a/components/layout/flow/construct.rs
++++ b/components/layout/flow/construct.rs
+@@ -56,8 +56,11 @@ impl BlockFormattingContext {
+ 
+     pub(crate) fn from_block_container(
+         contents: BlockContainer,
+-        kind: BlockFormattingContextKind,
++        mut kind: BlockFormattingContextKind,
+     ) -> Self {
++        if let super::BlockFormattingContextKindInner::Math(math) = &mut kind.0 {
++            math.classify_children(&contents);
++        }
+         let contains_floats = contents.contains_floats();
+         Self {
+             contents,
+diff --git a/components/layout/flow/inline/math.rs b/components/layout/flow/inline/math.rs
+index 71c4f3d246ac834f08002f63670db93024d1c460..f0d30e949e237c210fc77d8578c0addeb2a7ccd8 100644
+--- a/components/layout/flow/inline/math.rs
++++ b/components/layout/flow/inline/math.rs
+@@ -37,7 +37,9 @@ use crate::containing_block::{ConstraintSpace, ContainingBlock};
+ use crate::context::LayoutContext;
+ use crate::dom::compute_math_length;
+ use crate::dom_traversal::NodeAndStyleInfo;
+-use crate::flow::{IndependentFloatOrAtomicLayoutResult, skippable_for_block_percentage_quirk};
++use crate::flow::{
++    BlockContainer, IndependentFloatOrAtomicLayoutResult, skippable_for_block_percentage_quirk,
++};
+ use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
+ use crate::fragment_tree::{
+     CollapsedBlockMargins, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
+@@ -102,6 +104,52 @@ impl MathBox {
+             operator,
+         }
+     }
++
++    /// Propagate the core operator during box construction. Each parent
++    /// visits only its own children, even for deeply nested embellishments.
++    /// <https://w3c.github.io/mathml-core/#embellished-operators>
++    /// <https://w3c.github.io/mathml-core/#definition-of-space-like-elements>
++    pub(in crate::flow) fn classify_children(&mut self, contents: &BlockContainer) {
++        let grouping = match self.kind {
++            MathKind::Top | MathKind::Row | MathKind::Prescripts => true,
++            MathKind::Fraction |
++            MathKind::Sub |
++            MathKind::Sup |
++            MathKind::SubSup |
++            MathKind::Multi |
++            MathKind::Limits(_) => false,
++            MathKind::Token | MathKind::Root | MathKind::Sqrt => return,
++        };
++        let BlockContainer::InlineFormattingContext(context) = contents else {
++            self.space_like = grouping &&
++                matches!(contents, BlockContainer::BlockLevelBoxes(boxes) if boxes.is_empty());
++            return;
++        };
++        let mut core = None;
++        for item in &context.inline_items {
++            let child = match item {
++                InlineItem::Atomic(child, ..) => child.borrow(),
++                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) => continue,
++                _ => return,
++            };
++            if grouping && child.is_math_space_like() {
++                continue;
++            }
++            if core.is_some() {
++                return;
++            }
++            let Some(operator) = child.math_box().and_then(|math| math.operator.as_ref()) else {
++                return;
++            };
++            core = Some(operator.clone());
++            // The first in-flow child supplies the core of a script or fraction.
++            if !grouping {
++                break;
++            }
++        }
++        self.space_like = grouping && core.is_none();
++        self.operator = core;
++    }
+ }
+ 
+ /// The form used to look up the operator depends on its position in the row.
+@@ -207,6 +255,9 @@ impl MathPadding {
+ pub(in crate::flow) enum MathKind {
+     Top,
+     Row,
++    Token,
++    Fraction,
++    Sqrt,
+     Sub,
+     Sup,
+     SubSup,
+@@ -225,6 +276,9 @@ impl MathKind {
+         };
+         match element.local_name().as_ref() {
+             "math" => Self::Top,
++            "mi" | "mn" | "mo" | "ms" | "mtext" | "annotation" | "annotation-xml" => Self::Token,
++            "msqrt" => Self::Sqrt,
++            "mfrac" => Self::Fraction,
+             "munder" => Self::Limits(Limits {
+                 under: Some(is_accent(local_name!("accentunder"))),
+                 over: None,
+@@ -307,8 +361,15 @@ impl<'a> MathRow<'a> {
+         // children in document order for positioning and painting.
+         // Token children and rows made entirely of CSS inline-level
+         // boxes retain the ordinary line layout (including soft wrapping).
+-        let mut has_math_content =
+-            !matches!(kind, MathKind::Top | MathKind::Row | MathKind::Prescripts);
++        let mut has_math_content = !matches!(
++            kind,
++            MathKind::Top |
++                MathKind::Row |
++                MathKind::Token |
++                MathKind::Sqrt |
++                MathKind::Fraction |
++                MathKind::Prescripts
++        );
+         let mut operator_range = None;
+         let mut in_flow: Option<Vec<usize>> = None;
+         for (index, item) in context.inline_items.iter().enumerate() {
