@@ -1,0 +1,802 @@
+Subject: [PATCH] servo: Keep one write transaction across asynchronous batches
+
+diff --git a/components/storage/indexeddb/engines/mod.rs b/components/storage/indexeddb/engines/mod.rs
+index caebde018834009d0ea71c3e3628f5f7e159dc05..a154cd6fc4eda5f3b1ba78ae11b5461ad1af59ab 100644
+--- a/components/storage/indexeddb/engines/mod.rs
++++ b/components/storage/indexeddb/engines/mod.rs
+@@ -30,6 +30,8 @@ pub struct KvsTransaction {
+ 
+ pub trait KvsEngine: MallocSizeOf {
+     type Error: std::error::Error;
++    /// Opaque storage for uncommitted changes between asynchronous batches.
++    type WriteTransaction: Clone + Default + MallocSizeOf;
+ 
+     fn create_store(
+         &self,
+@@ -48,6 +50,13 @@ pub trait KvsEngine: MallocSizeOf {
+     fn process_transaction(
+         &self,
+         transaction: KvsTransaction,
++        writer: Option<Self::WriteTransaction>,
++        on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
++    );
++
++    fn commit_write(
++        &self,
++        writer: Self::WriteTransaction,
+         on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     );
+ 
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index ca4556fc022f7a6d8ec88548b26456d55f1c89f0..f6dc616319be551ab8b10b5d06a4153c296342b9 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -6,6 +6,7 @@ use std::sync::Arc;
+ 
+ use log::info;
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
++use parking_lot::Mutex;
+ use rusqlite::{Connection, Error, OptionalExtension, Row, params};
+ use sea_query::{
+     Condition, Expr, ExprTrait, IntoCondition, Order, SelectStatement, SqliteQueryBuilder,
+@@ -19,8 +20,8 @@ use storage_traits::indexeddb::{
+     IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
+ };
+ 
+-use crate::indexeddb::IndexedDBDescription;
+ use crate::indexeddb::engines::{KvsEngine, KvsTransaction};
++use crate::indexeddb::{IndexedDBDescription, backend_error_from_sqlite_error};
+ use crate::shared::{DB_INIT_PRAGMAS, DB_PRAGMAS};
+ 
+ mod create;
+@@ -101,6 +102,34 @@ fn seek_cursor(
+     }
+ }
+ 
++/// Only the batch worker uses this connection. Between batches it stays
++/// here with its SQL transaction open. Dropping the writer rolls back all
++/// uncommitted changes, including index entries and key generators.
++#[derive(Clone, Default)]
++pub struct SqliteWriteTransaction {
++    connection: Arc<Mutex<Option<Connection>>>,
++}
++
++impl SqliteWriteTransaction {
++    fn take_connection(&self, path: &Path) -> Result<Connection, Error> {
++        if let Some(connection) = self.connection.lock().take() {
++            return Ok(connection);
++        }
++        let connection = Connection::open(path)?;
++        connection.execute_batch("BEGIN IMMEDIATE")?;
++        Ok(connection)
++    }
++
++    fn commit(self) -> BackendResult<()> {
++        let Some(connection) = self.connection.lock().take() else {
++            return Err(BackendError::Abort);
++        };
++        connection
++            .execute_batch("COMMIT")
++            .map_err(backend_error_from_sqlite_error)
++    }
++}
++
+ pub struct SqliteEngine {
+     db_path: PathBuf,
+     connection: Connection,
+@@ -606,6 +635,7 @@ impl SqliteEngine {
+ 
+ impl KvsEngine for SqliteEngine {
+     type Error = Error;
++    type WriteTransaction = SqliteWriteTransaction;
+ 
+     fn create_store(
+         &self,
+@@ -649,6 +679,7 @@ impl KvsEngine for SqliteEngine {
+     fn process_transaction(
+         &self,
+         transaction: KvsTransaction,
++        writer: Option<Self::WriteTransaction>,
+         on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     ) {
+         let spawning_pool = if transaction.mode == IndexedDBTxnMode::Readonly {
+@@ -659,7 +690,11 @@ impl KvsEngine for SqliteEngine {
+         let path = self.db_path.clone();
+         let pool = spawning_pool.clone();
+         spawning_pool.spawn(move || {
+-            let mut connection = match Connection::open(path) {
++            let connection = match &writer {
++                Some(writer) => writer.take_connection(&path),
++                None => Connection::open(&path),
++            };
++            let mut connection = match connection {
+                 Ok(connection) => connection,
+                 Err(error) => {
+                     for request in transaction.requests {
+@@ -672,6 +707,12 @@ impl KvsEngine for SqliteEngine {
+                 },
+             };
+             for request in transaction.requests {
++                // SQLite can roll back the whole transaction after a disk
++                // error. Never execute the remaining requests in autocommit.
++                if writer.is_some() && connection.is_autocommit() {
++                    request.operation.notify_error(BackendError::Abort);
++                    continue;
++                }
+                 if let AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore {
+                     callback,
+                     key_path,
+@@ -895,13 +936,25 @@ impl KvsEngine for SqliteEngine {
+                     },
+                 }
+             }
+-            // A pending delete can remove the database as soon as the manager
+-            // receives the completion notification.
+-            drop(connection);
++            // Return the connection before notifying the manager, which
++            // can immediately start another batch, commit or abort.
++            if let Some(writer) = writer {
++                *writer.connection.lock() = Some(connection);
++            } else {
++                drop(connection);
++            }
+             on_complete(Ok(()));
+         });
+     }
+ 
++    fn commit_write(
++        &self,
++        writer: Self::WriteTransaction,
++        on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
++    ) {
++        self.write_pool.spawn(move || on_complete(writer.commit()));
++    }
++
+     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
+         self.connection
+             .prepare("SELECT * FROM object_store WHERE name = ?")
+@@ -1029,21 +1082,27 @@ fn get_db_status(connection: &Connection, op: i32) -> Result<i32, i32> {
+     if res != 0 { Err(res) } else { Ok(p_curr) }
+ }
+ 
++fn connection_size(connection: &Connection) -> usize {
++    // 48 KB (3.3.1 at https://sqlite.org/malloc.html)
++    const DEFAULT_LOOKASIDE_SIZE: usize = 48 * 1024;
++    DEFAULT_LOOKASIDE_SIZE +
++        get_db_status(connection, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED_SHARED)
++            .unwrap_or_default() as usize +
++        get_db_status(connection, rusqlite::ffi::SQLITE_DBSTATUS_SCHEMA_USED).unwrap_or_default()
++            as usize +
++        get_db_status(connection, rusqlite::ffi::SQLITE_DBSTATUS_STMT_USED).unwrap_or_default()
++            as usize
++}
++
+ impl MallocSizeOf for SqliteEngine {
+     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+-        // 48 KB (3.3.1 at https://sqlite.org/malloc.html)
+-        const DEFAULT_LOOKASIDE_SIZE: usize = 48 * 1024;
+-        self.created_db_path.size_of(ops) +
+-            DEFAULT_LOOKASIDE_SIZE +
+-            get_db_status(
+-                &self.connection,
+-                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED_SHARED,
+-            )
+-            .unwrap_or_default() as usize +
+-            get_db_status(&self.connection, rusqlite::ffi::SQLITE_DBSTATUS_SCHEMA_USED)
+-                .unwrap_or_default() as usize +
+-            get_db_status(&self.connection, rusqlite::ffi::SQLITE_DBSTATUS_STMT_USED)
+-                .unwrap_or_default() as usize
++        self.created_db_path.size_of(ops) + connection_size(&self.connection)
++    }
++}
++
++impl MallocSizeOf for SqliteWriteTransaction {
++    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
++        self.connection.lock().as_ref().map_or(0, connection_size)
+     }
+ }
+ 
+@@ -1508,6 +1567,7 @@ mod tests {
+                         operation: AsyncOperation::Schema(operation),
+                     }]),
+                 },
++                None,
+                 Box::new(move |result| {
+                     let _ = sender.send(result);
+                 }),
+@@ -1689,6 +1749,7 @@ mod tests {
+                     },
+                 ]),
+             },
++            None,
+             Box::new(move |result| {
+                 let _ = done_tx.send(result);
+             }),
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 04b3a11df17983aab9f596092b0e1e27f8ee175e..43a40318549239fc0378b8251886a29d7f18fe05 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -71,19 +71,13 @@ pub struct IndexedDBDescription {
+     pub name: String,
+ }
+ 
++/// SQLite permits one writer per database. Reserve it only from the
++/// first mutation until commit or rollback. Disjoint reads can still run.
+ #[derive(MallocSizeOf)]
+-struct KeyGeneratorSnapshot {
+-    // Mirrors IndexedDB's "key generator current number" for rollback on abort.
+-    // https://w3c.github.io/IndexedDB/#key-generator-current-number
+-    // Backed by i64 so we can represent the IndexedDB-mandated range.
+-    store_name: String,
+-    current_number: i64,
+-}
+-
+-#[derive(MallocSizeOf)]
+-struct TxnScopeStore {
+-    name: String,
+-    key_generator_snapshot: Option<KeyGeneratorSnapshot>,
++struct DatabaseWriter<W: MallocSizeOf> {
++    txn: u64,
++    // Taken while the final commit is running on a worker.
++    state: Option<W>,
+ }
+ 
+ #[derive(MallocSizeOf)]
+@@ -92,7 +86,8 @@ struct TxnInfo {
+     connection_id: Option<Uuid>,
+     detached: bool,
+     mode: IndexedDBTxnMode,
+-    scope: Vec<TxnScopeStore>,
++    scope: HashSet<String>,
++    has_writes: bool,
+     live: bool,
+ }
+ 
+@@ -112,6 +107,7 @@ struct IndexedDBEnvironment<E: KvsEngine> {
+     queued_readwrite_set: FxHashSet<u64>,
+     queued_readonly_set: FxHashSet<u64>,
+     running_readwrite: Option<u64>,
++    writer: Option<DatabaseWriter<E::WriteTransaction>>,
+     running_readonly: HashSet<u64>,
+     handled_next_unhandled_request_id: FxHashMap<u64, u64>,
+     handled_pending: FxHashMap<u64, HashSet<u64>>,
+@@ -136,6 +132,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             queued_readwrite_set: FxHashSet::default(),
+             queued_readonly_set: FxHashSet::default(),
+             running_readwrite: None,
++            writer: None,
+             running_readonly: HashSet::new(),
+             handled_next_unhandled_request_id: FxHashMap::default(),
+             handled_pending: FxHashMap::default(),
+@@ -155,24 +152,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             return;
+         }
+         let scope: HashSet<String> = scope.into_iter().collect();
+-        let scope: Vec<TxnScopeStore> = scope
+-            .into_iter()
+-            .map(|store_name| {
+-                let key_generator_snapshot = if mode == IndexedDBTxnMode::Readwrite {
+-                    self.key_generator_current_number(&store_name)
+-                        .map(|current_number| KeyGeneratorSnapshot {
+-                            store_name: store_name.clone(),
+-                            current_number,
+-                        })
+-                } else {
+-                    None
+-                };
+-                TxnScopeStore {
+-                    name: store_name,
+-                    key_generator_snapshot,
+-                }
+-            })
+-            .collect();
+         let created_seq = self.next_created_seq;
+         self.next_created_seq += 1;
+         self.txn_info.insert(
+@@ -183,6 +162,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+                 detached: false,
+                 mode: mode.clone(),
+                 scope,
++                has_writes: false,
+                 live: true,
+             },
+         );
+@@ -206,9 +186,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             return true;
+         }
+ 
+-        a.scope
+-            .iter()
+-            .any(|store| b.scope.iter().any(|other| other.name == store.name))
++        !a.scope.is_disjoint(&b.scope)
+     }
+ 
+     fn earlier_overlapping_live_exists<F>(&self, transaction: u64, predicate: F) -> bool
+@@ -267,6 +245,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         mode: IndexedDBTxnMode,
+         operation: AsyncOperation,
+     ) {
++        if matches!(&operation, AsyncOperation::ReadWrite(_)) &&
++            let Some(info) = self.txn_info.get_mut(&serial_number) &&
++            info.mode == IndexedDBTxnMode::Readwrite
++        {
++            info.has_writes = true;
++        }
+         let mut enqueue_mode = None;
+         match self.transactions.entry(serial_number) {
+             Entry::Occupied(mut entry) => {
+@@ -364,7 +348,10 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             if transaction.requests.is_empty() {
+                 continue;
+             }
+-            if !self.can_start_by_spec(txn) {
++            let needs_writer = self.txn_info.get(&txn).is_some_and(|info| info.has_writes);
++            if !self.can_start_by_spec(txn) ||
++                (needs_writer && self.writer.as_ref().is_some_and(|writer| writer.txn != txn))
++            {
+                 if self.queued_readwrite_set.insert(txn) {
+                     self.queued_readwrite.push_back(txn);
+                 }
+@@ -373,6 +360,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+ 
+             // Mark running and start async.
+             // DO NOT clear here; clear on EngineTxnBatchComplete.
++            if needs_writer && self.writer.is_none() {
++                self.writer = Some(DatabaseWriter {
++                    txn,
++                    state: Some(E::WriteTransaction::default()),
++                });
++            }
+             self.running_readwrite = Some(txn);
+             self.start_transaction(origin, db_name.to_string(), txn, None);
+             return;
+@@ -431,36 +424,77 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             return;
+         }
+ 
+-        let manager_sender = self.manager_sender.clone();
++        let writer = self
++            .writer
++            .as_ref()
++            .filter(|writer| writer.txn == txn)
++            .and_then(|writer| writer.state.clone());
+         self.engine.process_transaction(
+             KvsTransaction { mode, requests },
+-            Box::new(move |result| {
+-                // Notify the manager thread when the engine finishes so it can:
+-                // - clear running_readonly / running_readwrite
+-                // - re-run scheduling (maybe start next queued txn or next batch)
+-                if let Err(err) = manager_sender.send(IndexedDBThreadMsg::EngineTxnBatchComplete {
+-                    result: result.clone(),
+-                    origin,
+-                    db_name,
+-                    txn,
+-                }) {
+-                    error!(
+-                        "Failed to send IndexedDBThreadMsg::EngineTxnBatchComplete: {:?}",
+-                        err
+-                    );
+-                    // TODO: Prevent backend/manager shutdown while a transaction batch is
+-                    // running so completion notification cannot be dropped in normal flow.
+-                }
+-
+-                // We have a sender if the transaction is started manually, and they
+-                // probably want to know when it is finished.
+-                if let Some(sender) = sender {
+-                    let _ = sender.send(result);
+-                }
+-            }),
++            writer,
++            self.batch_completion(origin, db_name, txn, sender),
+         );
+     }
+ 
++    fn batch_completion(
++        &self,
++        origin: ImmutableOrigin,
++        db_name: String,
++        txn: u64,
++        sender: Option<GenericSender<BackendResult<()>>>,
++    ) -> Box<dyn FnOnce(BackendResult<()>) + Send> {
++        let manager_sender = self.manager_sender.clone();
++        Box::new(move |result| {
++            // Notify the manager thread when the engine finishes so it can:
++            // - clear running_readonly / running_readwrite
++            // - re-run scheduling (maybe start next queued txn or next batch)
++            if let Err(err) = manager_sender.send(IndexedDBThreadMsg::EngineTxnBatchComplete {
++                result: result.clone(),
++                origin,
++                db_name,
++                txn,
++            }) {
++                error!(
++                    "Failed to send IndexedDBThreadMsg::EngineTxnBatchComplete: {:?}",
++                    err
++                );
++                // TODO: Prevent backend/manager shutdown while a transaction batch is
++                // running so completion notification cannot be dropped in normal flow.
++            }
++
++            // We have a sender if the transaction is started manually, and they
++            // probably want to know when it is finished.
++            if let Some(sender) = sender {
++                let _ = sender.send(result);
++            }
++        })
++    }
++
++    fn is_committing_writer(&self, txn: u64) -> bool {
++        self.writer
++            .as_ref()
++            .is_some_and(|writer| writer.txn == txn && writer.state.is_none())
++    }
++
++    fn start_write_commit(&mut self, origin: &ImmutableOrigin, db_name: &str, txn: u64) -> bool {
++        let Some(writer) = self.writer.as_mut().filter(|writer| writer.txn == txn) else {
++            return false;
++        };
++        if let Some(state) = writer.state.take() {
++            self.engine.commit_write(
++                state,
++                self.batch_completion(origin.clone(), db_name.into(), txn, None),
++            );
++        }
++        true
++    }
++
++    fn release_writer(&mut self, txn: u64) {
++        if self.writer.as_ref().is_some_and(|writer| writer.txn == txn) {
++            self.writer = None;
++        }
++    }
++
+     fn mark_request_handled(&mut self, txn: u64, request_id: u64) {
+         let current = self
+             .handled_next_unhandled_request_id
+@@ -487,7 +521,10 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+     }
+ 
+     fn can_notify_txn_maybe_commit(&self, txn: u64) -> bool {
+-        if self.running_readwrite == Some(txn) || self.running_readonly.contains(&txn) {
++        if self.running_readwrite == Some(txn) ||
++            self.running_readonly.contains(&txn) ||
++            self.is_committing_writer(txn)
++        {
+             return false;
+         }
+         // Avoid if the txn is still queued or has queued operations.
+@@ -521,6 +558,28 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             .unwrap_or_default()
+     }
+ 
++    fn send_commit_results(
++        &mut self,
++        origin: &ImmutableOrigin,
++        db_name: &str,
++        txn: u64,
++        result: BackendResult<()>,
++    ) {
++        for callback in self.take_pending_commit_callbacks(txn) {
++            if callback
++                .send(TxnCompleteMsg {
++                    origin: origin.clone(),
++                    db_name: db_name.to_string(),
++                    txn,
++                    result: result.clone(),
++                })
++                .is_err()
++            {
++                error!("Failed to send commit completion for db '{db_name}' txn {txn}.");
++            }
++        }
++    }
++
+     fn maybe_commit_candidates(&self) -> Vec<u64> {
+         let mut candidates: Vec<(u64, u64)> = self
+             .txn_info
+@@ -548,6 +607,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+     }
+ 
+     fn finish_transaction(&mut self, txn: u64) {
++        self.release_writer(txn);
+         if self
+             .pending_version
+             .is_some_and(|(upgrade, _)| upgrade == txn)
+@@ -583,7 +643,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             if !info.connection_id.is_some_and(|id| ids.contains(&id)) {
+                 continue;
+             }
+-            if self.running_readwrite == Some(txn) || self.running_readonly.contains(&txn) {
++            if self.running_readwrite == Some(txn) ||
++                self.running_readonly.contains(&txn) ||
++                self.writer
++                    .as_ref()
++                    .is_some_and(|writer| writer.txn == txn && writer.state.is_none())
++            {
+                 info.detached = true;
+             } else {
+                 finished.push(txn);
+@@ -599,27 +664,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+     }
+ 
+     fn abort_transaction(&mut self, txn: u64) {
+-        let key_generator_snapshots = self
+-            .txn_info
+-            .get(&txn)
+-            .filter(|info| info.mode == IndexedDBTxnMode::Readwrite)
+-            .map(|info| {
+-                info.scope
+-                    .iter()
+-                    .filter_map(|store| store.key_generator_snapshot.as_ref())
+-                    .map(|snapshot| KeyGeneratorSnapshot {
+-                        store_name: snapshot.store_name.clone(),
+-                        current_number: snapshot.current_number,
+-                    })
+-                    .collect::<Vec<_>>()
+-            })
+-            .unwrap_or_default();
+-        // https://w3c.github.io/IndexedDB/#key-generator-construct
+-        // Likewise, if a transaction is aborted, the current number of the
+-        // key generator for each object store in the transaction’s scope is
+-        // reverted to the value it had before the transaction was started.
+-        let res = self.restore_key_generators_after_abort(&key_generator_snapshots);
+-        debug_assert!(res.is_ok(), "Restoring key generators should not fail.");
++        // Dropping the open SQL transaction atomically restores records,
++        // index entries and counters to the state at its first write.
++        self.release_writer(txn);
+ 
+         // Keep scheduling metadata until script reports TransactionFinished.
+         // https://w3c.github.io/IndexedDB/#transaction-lifetime
+@@ -651,20 +698,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             .map_err(|err| format!("{err:?}"))
+     }
+ 
+-    /// <https://w3c.github.io/IndexedDB/#key-generator-construct>
+-    fn restore_key_generators_after_abort(
+-        &self,
+-        key_generator_snapshots: &[KeyGeneratorSnapshot],
+-    ) -> DbResult<()> {
+-        // Likewise, if a transaction is aborted, the current number of the key
+-        // generator for each object store in the transaction’s scope is
+-        // reverted to the value it had before the transaction was started.
+-        for snapshot in key_generator_snapshots {
+-            self.set_key_generator_current_number(&snapshot.store_name, snapshot.current_number)?;
+-        }
+-        Ok(())
+-    }
+-
+     /// <https://w3c.github.io/IndexedDB/#key-generator-construct>
+     fn object_store(&self, store_name: &str) -> DbResult<IndexedDBObjectStore> {
+         // A key generator has a current number.
+@@ -888,7 +921,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+     /// This only aborts the transaction if one was previously queued by adding an abort
+     /// callback to [`Self::pending_abort_callbacks`].
+     ///
+-    /// TODO: implement the abort algorithm and rollback for the engine.
++    /// Upgrade rollback also restores schema metadata in the manager.
+     fn abort(&mut self, origin: &ImmutableOrigin, database_name: &str, transaction: u64) -> bool {
+         let message = || TxnCompleteMsg {
+             origin: origin.clone(),
+@@ -1221,6 +1254,12 @@ impl IndexedDBManager {
+                                 detached = true;
+                                 return false;
+                             }
++                            if db.is_committing_writer(txn) {
++                                db.release_writer(txn);
++                                db.send_commit_results(&origin, &db_name, txn, result);
++                                db.schedule_transactions(origin.clone(), &db_name);
++                                return false;
++                            }
+                             // Decide which running flag to clear based on txn mode.
+                             let mode = db.transactions.get(&txn).map(|t| t.mode.clone());
+ 
+@@ -1277,15 +1316,8 @@ impl IndexedDBManager {
+                             txn,
+                         });
+                     }
+-                    if let Some(key) = queue_key &&
+-                        matches!(
+-                            self.connection_queues
+-                                .get(&key)
+-                                .and_then(|queue| queue.front()),
+-                            Some(OpenRequest::Delete { .. })
+-                        )
+-                    {
+-                        self.advance_connection_queue(key);
++                    if let Some(key) = queue_key {
++                        self.advance_pending_delete(key);
+                     }
+                 },
+                 IndexedDBThreadMsg::CollectMemoryReport(sender) => {
+@@ -1345,6 +1377,25 @@ impl IndexedDBManager {
+         for candidate in db.maybe_commit_candidates() {
+             self.handle_txn_maybe_commit(origin.clone(), db_name.clone(), candidate);
+         }
++        // An abort between batches can release the last writer without
++        // another worker completion to restart a waiting delete.
++        if !self.connection_queues.is_empty() {
++            self.advance_pending_delete(IndexedDBDescription {
++                origin,
++                name: db_name,
++            });
++        }
++    }
++
++    fn advance_pending_delete(&mut self, key: IndexedDBDescription) {
++        if matches!(
++            self.connection_queues
++                .get(&key)
++                .and_then(|queue| queue.front()),
++            Some(OpenRequest::Delete { .. })
++        ) {
++            self.advance_connection_queue(key);
++        }
+     }
+ 
+     fn handle_txn_maybe_commit(&mut self, origin: ImmutableOrigin, db_name: String, txn: u64) {
+@@ -1358,28 +1409,13 @@ impl IndexedDBManager {
+         if !db.can_commit_now(txn) {
+             return;
+         }
+-        let callbacks = db.take_pending_commit_callbacks(txn);
+-        if callbacks.is_empty() {
++        if !db.pending_commit_callbacks.contains_key(&txn) {
+             self.dispatch_txn_maybe_commit(origin, db_name, txn);
+             return;
+         }
+-
+-        let result = db.commit_transaction(txn);
+-        for callback in callbacks {
+-            if callback
+-                .send(TxnCompleteMsg {
+-                    origin: origin.clone(),
+-                    db_name: db_name.clone(),
+-                    txn,
+-                    result: result.clone(),
+-                })
+-                .is_err()
+-            {
+-                error!(
+-                    "Failed to send deferred commit completion for db '{}' txn {}.",
+-                    db_name, txn
+-                );
+-            }
++        if !db.start_write_commit(&origin, &db_name, txn) {
++            let result = db.commit_transaction(txn);
++            db.send_commit_results(&origin, &db_name, txn, result);
+         }
+     }
+ 
+@@ -2208,15 +2244,13 @@ impl IndexedDBManager {
+ 
+     /// <https://www.w3.org/TR/IndexedDB/#delete-a-database>
+     fn delete_database(&mut self, key: IndexedDBDescription) {
+-        // The worker opens a connection by path for each transaction batch.
++        // A worker may retain a connection between batches of a write.
+         // Leave this request at the head of the queue until all such connections
+         // have been closed. Removing the database earlier can unlink an active
+         // SQLite WAL or remove the directory before the worker opens it.
+-        if self
+-            .databases
+-            .get(&key)
+-            .is_some_and(|db| db.running_readwrite.is_some() || !db.running_readonly.is_empty())
+-        {
++        if self.databases.get(&key).is_some_and(|db| {
++            db.running_readwrite.is_some() || !db.running_readonly.is_empty() || db.writer.is_some()
++        }) {
+             return;
+         }
+         let Some(queue) = self.connection_queues.get_mut(&key) else {
+@@ -2479,10 +2513,10 @@ impl IndexedDBManager {
+             },
+             SyncOperation::Commit(callback, origin, db_name, txn) => {
+                 // https://w3c.github.io/IndexedDB/#commit-a-transaction
+-                // TODO: implement the commit algorithm and only reply after the backend has
+-                // transitioned the transaction to committed/aborted (should be atomic).
++                // A write returns asynchronously through EngineTxnBatchComplete.
++                // Keep its callback pending until the COMMIT has reached SQLite.
+                 if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
+-                    if db.can_commit_now(txn) {
++                    if db.can_commit_now(txn) && !db.start_write_commit(&origin, &db_name, txn) {
+                         if callback
+                             .send(TxnCompleteMsg {
+                                 origin: origin.clone(),
+@@ -2796,36 +2830,70 @@ mod tests {
+ 
+     #[test]
+     fn test_abort_transaction_restores_readwrite_key_generator_current_number() {
+-        let base_dir = tempfile::tempdir().expect("Failed to create temp dir");
+-        let thread_pool = ThreadPool::global();
+-        let description = IndexedDBDescription {
+-            name: "test_db".to_string(),
+-            origin: test_origin(),
++        use profile_traits::generic_callback::GenericCallback;
++        use storage_traits::indexeddb::{
++            AsyncOperation, AsyncReadWriteOperation, BackendError, BackendResult, IndexedDBKeyType,
++            IndexedDBThreadMsg, PutItemResult,
+         };
+-        let engine = SqliteEngine::new(
+-            base_dir.path().to_path_buf(),
+-            true,
+-            &description,
+-            thread_pool,
+-        )
+-        .unwrap();
+-        let (sender, _receiver) = generic_channel::channel().unwrap();
+-        let mut env = IndexedDBEnvironment::new(engine, sender);
+ 
++        let timeout = std::time::Duration::from_secs(10);
++        let (_directory, mut env) = test_environment();
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        env.manager_sender = sender;
+         env.create_object_store("books", None, true).unwrap();
+-        assert_eq!(env.key_generator_current_number("books"), Some(1));
+-
+-        env.register_transaction(
+-            1,
+-            IndexedDBTxnMode::Readwrite,
+-            vec!["books".to_string()],
+-            None,
+-        );
+-        env.set_key_generator_current_number("books", 345680)
+-            .unwrap();
+-
+-        env.abort_transaction(1);
+-
+-        assert_eq!(env.key_generator_current_number("books"), Some(1));
++        for txn in 1..=2 {
++            env.register_transaction(
++                txn,
++                IndexedDBTxnMode::Readwrite,
++                vec!["books".to_string()],
++                None,
++            );
++            // Both batches run in one SQL transaction. A later transaction
++            // reuses the keys after aborting the first one.
++            for expected in 1..=2 {
++                let (sender, result) = std::sync::mpsc::channel();
++                let callback = GenericCallback::new(
++                    move |message: Result<BackendResult<PutItemResult>, _>| {
++                        let _ = sender.send(message.unwrap_or(Err(BackendError::Abort)));
++                    },
++                )
++                .unwrap();
++                env.queue_operation(
++                    "books",
++                    txn,
++                    IndexedDBTxnMode::Readwrite,
++                    AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
++                        callback,
++                        key: None,
++                        value: vec![expected],
++                        index_keys: Vec::new(),
++                        should_overwrite: false,
++                    }),
++                );
++                env.schedule_transactions(test_origin(), "test_db");
++                assert!(matches!(
++                    receiver.try_recv_timeout(timeout),
++                    Ok(IndexedDBThreadMsg::EngineTxnBatchComplete { result: Ok(()), .. })
++                ));
++                env.running_readwrite = None;
++                assert_eq!(
++                    result.recv_timeout(timeout).unwrap().unwrap(),
++                    PutItemResult::Key(IndexedDBKeyType::Number(f64::from(expected)))
++                );
++                assert_eq!(env.key_generator_current_number("books"), Some(1));
++            }
++            if txn == 1 {
++                env.abort_transaction(txn);
++                assert_eq!(env.key_generator_current_number("books"), Some(1));
++            } else {
++                assert!(env.start_write_commit(&test_origin(), "test_db", txn));
++                assert!(matches!(
++                    receiver.try_recv_timeout(timeout),
++                    Ok(IndexedDBThreadMsg::EngineTxnBatchComplete { result: Ok(()), .. })
++                ));
++                assert_eq!(env.key_generator_current_number("books"), Some(3));
++            }
++            env.finish_transaction(txn);
++        }
+     }
+ }
