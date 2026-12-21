@@ -1,0 +1,421 @@
+Subject: [PATCH] servo: Intersect line boxes with circle and ellipse float contours
+
+diff --git a/components/layout/flow/float.rs b/components/layout/flow/float.rs
+index ffd0d58b120a2d0d4ac04ec17bc6279741cf32d1..5f17beed446ffbd0dbd69ba82a43d0edc6952072 100644
+--- a/components/layout/flow/float.rs
++++ b/components/layout/flow/float.rs
+@@ -20,19 +20,20 @@ use style::computed_values::position::T as Position;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use style::values::computed::Clear as StyleClear;
+-use style::values::computed::basic_shape::{BasicShape, ShapeOutside};
+-use style::values::generics::basic_shape::ShapeBox;
+ 
++use self::shape::{CurvedFloat, FloatShape};
+ use crate::PropagatedBoxTreeData;
+ use crate::containing_block::ContainingBlock;
+ use crate::context::LayoutContext;
+ use crate::dom_traversal::{Contents, NodeAndStyleInfo};
+ use crate::formatting_contexts::IndependentFormattingContext;
+ use crate::fragment_tree::{BoxFragment, CollapsedMargin, WithLogicalRect};
+-use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalSides};
++use crate::geom::{LogicalRect, LogicalSides, LogicalVec2};
+ use crate::positioned::{PositioningContext, relative_adjustement};
+ use crate::style_ext::{DisplayInside, PaddingBorderMargin};
+ 
++mod shape;
++
+ /// A floating box.
+ #[derive(Debug, MallocSizeOf)]
+ pub(crate) struct FloatBox {
+@@ -85,6 +86,7 @@ pub(crate) struct PlacementAmongFloats<'a> {
+     float_context: &'a FloatContext,
+     /// Inline content can wrap inside the margin edge of a shaped float.
+     bands: &'a FloatBandTree,
++    curves: &'a [CurvedFloat],
+     /// The current bands we are considering for this placement.
+     current_bands: VecDeque<FloatBand>,
+     /// The next band, needed to know the height of the last band in current_bands.
+@@ -126,13 +128,17 @@ impl<'a> PlacementAmongFloats<'a> {
+             .line_bands
+             .as_ref()
+             .unwrap_or(&float_context.bands);
+-        Self::with_bands(
++        let mut placement = Self::with_bands(
+             float_context,
+             bands,
+             ceiling,
+             line_size,
+             &PaddingBorderMargin::zero(),
+-        )
++        );
++        if let Some(curves) = &float_context.curves {
++            placement.curves = curves;
++        }
++        placement
+     }
+ 
+     fn with_bands(
+@@ -159,6 +165,7 @@ impl<'a> PlacementAmongFloats<'a> {
+         PlacementAmongFloats {
+             float_context,
+             bands,
++            curves: &[],
+             current_bands,
+             next_band,
+             object_size,
+@@ -229,7 +236,29 @@ impl<'a> PlacementAmongFloats<'a> {
+     fn try_place_once(&mut self) -> Option<LogicalRect<Au>> {
+         assert!(!self.current_bands.is_empty());
+         self.accumulate_enough_bands_for_block_size();
+-        let (inline_start, inline_end) = self.calculate_inline_start_and_end();
++        let (mut inline_start, mut inline_end) = self.calculate_inline_start_and_end();
++        let top = self.top_of_bands().unwrap();
++        let mut available_block_size = self.current_bands_height();
++        if !self.curves.is_empty() {
++            // Floats are appended in non-decreasing block-start order. Skip
++            // all prefixes that end above this line, even for nested floats.
++            let first = self.curves.partition_point(|curve| curve.max_bottom <= top);
++            let bottom = top + self.object_size.block.max(Au(1));
++            for curve in &self.curves[first..] {
++                if curve.margin.start_corner.block >= bottom {
++                    available_block_size.min_assign(curve.margin.start_corner.block - top);
++                    break;
++                }
++                // Growing this line can change the intersection.
++                available_block_size = self.object_size.block;
++                if let Some(edge) = curve.edge(top, bottom) {
++                    match curve.side {
++                        FloatSide::InlineStart => inline_start.max_assign(edge),
++                        FloatSide::InlineEnd => inline_end.min_assign(edge),
++                    }
++                }
++            }
++        }
+         let available_inline_size = inline_end - inline_start;
+         if available_inline_size < self.object_size.inline {
+             return None;
+@@ -237,11 +266,11 @@ impl<'a> PlacementAmongFloats<'a> {
+         Some(LogicalRect {
+             start_corner: LogicalVec2 {
+                 inline: inline_start,
+-                block: self.top_of_bands().unwrap(),
++                block: top,
+             },
+             size: LogicalVec2 {
+                 inline: available_inline_size,
+-                block: self.current_bands_height(),
++                block: available_block_size,
+             },
+         })
+     }
+@@ -353,6 +382,8 @@ pub struct FloatContext {
+     /// The two trees share nodes until a float has a different wrapping
+     /// edge. Float placement, clearance and block layout keep using bands.
+     line_bands: Option<FloatBandTree>,
++    /// Curves are evaluated on demand, independently of the float's pixel height.
++    curves: Option<Arc<Vec<CurvedFloat>>>,
+     /// The block-direction "ceiling" defined by the placement of other floated content of
+     /// this FloatContext. No new floats can be placed at a lower block start than this value.
+     pub ceiling_from_floats: Au,
+@@ -388,6 +419,7 @@ impl FloatContext {
+         FloatContext {
+             bands,
+             line_bands: None,
++            curves: None,
+             ceiling_from_floats: Au::zero(),
+             ceiling_from_non_floats: Au::zero(),
+             containing_block_info: ContainingBlockPositionInfo::new_with_inline_offsets(
+@@ -462,58 +494,13 @@ impl FloatContext {
+         }
+     }
+ 
+-    /// <https://drafts.csswg.org/css-shapes-1/#shapes-from-box-values>
+     fn add_float_with_shape(
+         &mut self,
+         placement: &PlacementInfo,
+         fragment: &BoxFragment,
+         writing_mode: WritingMode,
+     ) -> LogicalVec2<Au> {
+-        let reference_insets = |reference| match reference {
+-            ShapeBox::MarginBox => PhysicalSides::zero(),
+-            ShapeBox::BorderBox => fragment.margin(),
+-            ShapeBox::PaddingBox => fragment.margin() + fragment.border(),
+-            ShapeBox::ContentBox => fragment.padding_border_margin(),
+-        };
+-        let shape = match &fragment.style().get_box().shape_outside {
+-            ShapeOutside::Box(reference) => Some(reference_insets(*reference)),
+-            ShapeOutside::Shape(shape, reference) => {
+-                let BasicShape::Rect(rect) = &**shape else {
+-                    return self.add_float_with_line_bands(placement, None);
+-                };
+-                let insets = reference_insets(*reference);
+-                let size = placement.size.to_physical_size(writing_mode);
+-                let width = (size.width - insets.left - insets.right).max(Au::zero());
+-                let height = (size.height - insets.top - insets.bottom).max(Au::zero());
+-                // Opposing insets which would cross are reduced proportionally.
+-                // <https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-inset>
+-                let resolve = |a: &style::values::computed::LengthPercentage,
+-                               b: &style::values::computed::LengthPercentage,
+-                               basis| {
+-                    let start = a.to_used_value(basis);
+-                    let end = b.to_used_value(basis);
+-                    if start + end > basis {
+-                        let start = start.scale_by(basis.to_f32_px() / (start + end).to_f32_px());
+-                        (start, basis - start)
+-                    } else {
+-                        (start, end)
+-                    }
+-                };
+-                let (left, right) = resolve(&rect.rect.3, &rect.rect.1, width);
+-                let (top, bottom) = resolve(&rect.rect.0, &rect.rect.2, height);
+-                Some(insets + PhysicalSides::new(top, right, bottom, left))
+-            },
+-            _ => None,
+-        }
+-        .map(|insets| LogicalSides::from_physical(&insets, writing_mode));
+-        self.add_float_with_line_bands(placement, shape)
+-    }
+-
+-    fn add_float_with_line_bands(
+-        &mut self,
+-        placement: &PlacementInfo,
+-        shape: Option<LogicalSides<Au>>,
+-    ) -> LogicalVec2<Au> {
++        let shape = FloatShape::new(placement, fragment, writing_mode);
+         if shape.is_some() && self.line_bands.is_none() {
+             self.line_bands = Some(self.bands.clone());
+         }
+@@ -525,15 +512,41 @@ impl FloatContext {
+             start_corner: origin,
+             size: placement.size,
+         };
+-        let area = shape.map_or(margin, |insets| margin.deflate(&insets));
++        let mut shape = shape.unwrap_or_else(|| FloatShape::rectangle(placement.size));
++        shape.area.start_corner += origin;
+         // A shape may only reduce the float area. Clip it to the margin box.
+-        let top = area.start_corner.block.max(origin.block);
+-        let bottom = area.max_block_position().min(margin.max_block_position());
+-        let edge = match placement.side {
+-            FloatSide::InlineStart => area.max_inline_position().min(margin.max_inline_position()),
+-            FloatSide::InlineEnd => area.start_corner.inline.max(origin.inline),
+-        };
+-        bands.add_float(top..bottom, placement.side, edge);
++        let top = shape.area.start_corner.block.max(origin.block);
++        let bottom = shape
++            .area
++            .max_block_position()
++            .min(margin.max_block_position());
++        if top >= bottom {
++            return origin;
++        }
++        if shape.is_curved() {
++            let curves = self.curves.get_or_insert_with(|| Arc::new(Vec::new()));
++            let curves = Arc::make_mut(curves);
++            let max_bottom = curves
++                .last()
++                .map_or(bottom, |previous| previous.max_bottom.max(bottom));
++            curves.push(CurvedFloat {
++                shape,
++                margin,
++                side: placement.side,
++                max_bottom,
++            });
++            // If a line cannot fit, try again where the shape ends.
++            bands.split_at(bottom);
++        } else {
++            let edge = match placement.side {
++                FloatSide::InlineStart => shape
++                    .area
++                    .max_inline_position()
++                    .min(margin.max_inline_position()),
++                FloatSide::InlineEnd => shape.area.start_corner.inline.max(origin.inline),
++            };
++            bands.add_float(top..bottom, placement.side, edge);
++        }
+         origin
+     }
+ 
+@@ -756,16 +769,21 @@ pub struct FloatBandNode {
+ }
+ 
+ impl FloatBandTree {
++    fn split_at(&mut self, top: Au) {
++        let mut band = self.find(top).unwrap();
++        if band.top != top {
++            band.top = top;
++            *self = self.insert(band);
++        }
++    }
++
+     /// Split the first and last bands where the float starts and ends.
+     fn add_float(&mut self, range: Range<Au>, side: FloatSide, edge: Au) {
+         if range.is_empty() {
+             return;
+         }
+-        for top in [range.start, range.end] {
+-            let mut band = self.find(top).unwrap();
+-            band.top = top;
+-            *self = self.insert(band);
+-        }
++        self.split_at(range.start);
++        self.split_at(range.end);
+         *self = self.set_range(&range, side, edge);
+     }
+ 
+diff --git a/components/layout/flow/float/shape.rs b/components/layout/flow/float/shape.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15acc164e7ae304cf325a55e12cb71f99ea62c36
+--- /dev/null
++++ b/components/layout/flow/float/shape.rs
+@@ -0,0 +1,150 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Float contours for inline formatting contexts.
++
++use app_units::Au;
++use euclid::num::Zero;
++use style::logical_geometry::WritingMode;
++use style::values::computed::basic_shape::{BasicShape, ShapeOutside};
++use style::values::generics::basic_shape::ShapeBox;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
++
++use super::{FloatSide, PlacementInfo};
++use crate::fragment_tree::BoxFragment;
++use crate::geom::{
++    LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
++    PhysicalSize,
++};
++
++#[derive(Clone, Debug)]
++pub(super) struct FloatShape {
++    pub area: LogicalRect<Au>,
++    radius: LogicalVec2<Au>,
++}
++
++impl FloatShape {
++    pub fn rectangle(size: LogicalVec2<Au>) -> Self {
++        Self {
++            area: LogicalRect {
++                start_corner: LogicalVec2::zero(),
++                size,
++            },
++            radius: LogicalVec2::zero(),
++        }
++    }
++
++    pub fn is_curved(&self) -> bool {
++        self.radius.inline > Au::zero() && self.radius.block > Au::zero()
++    }
++
++    /// <https://drafts.csswg.org/css-shapes-1/#shapes-from-box-values>
++    pub fn new(
++        placement: &PlacementInfo,
++        fragment: &BoxFragment,
++        writing_mode: WritingMode,
++    ) -> Option<Self> {
++        let style = fragment.style();
++        let (reference, shape) = match &style.get_box().shape_outside {
++            ShapeOutside::Box(reference) => (reference, None),
++            ShapeOutside::Shape(shape, reference) => (reference, Some(&**shape)),
++            _ => return None,
++        };
++        let mut insets = match reference {
++            ShapeBox::MarginBox => PhysicalSides::zero(),
++            ShapeBox::BorderBox => fragment.margin(),
++            ShapeBox::PaddingBox => fragment.margin() + fragment.border(),
++            ShapeBox::ContentBox => fragment.padding_border_margin(),
++        };
++        let size = placement.size.to_physical_size(writing_mode);
++        let width = (size.width - insets.left - insets.right).max(Au::zero());
++        let height = (size.height - insets.top - insets.bottom).max(Au::zero());
++        match shape {
++            Some(BasicShape::Rect(rect)) => {
++                // Opposing insets which would cross are reduced proportionally.
++                // <https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-inset>
++                let resolve = |a: &style::values::computed::LengthPercentage,
++                               b: &style::values::computed::LengthPercentage,
++                               basis| {
++                    let start = a.to_used_value(basis);
++                    let end = b.to_used_value(basis);
++                    if start + end > basis {
++                        let start = start.scale_by(basis.to_f32_px() / (start + end).to_f32_px());
++                        (start, basis - start)
++                    } else {
++                        (start, end)
++                    }
++                };
++                let (left, right) = resolve(&rect.rect.3, &rect.rect.1, width);
++                let (top, bottom) = resolve(&rect.rect.0, &rect.rect.2, height);
++                insets += PhysicalSides::new(top, right, bottom, left);
++            },
++            Some(shape) => {
++                let reference = LayoutRect::from_origin_and_size(
++                    LayoutPoint::new(insets.left.to_f32_px(), insets.top.to_f32_px()),
++                    LayoutSize::new(width.to_f32_px(), height.to_f32_px()),
++                );
++                let (center, radius) = crate::shape::ellipse_geometry(shape, reference)?;
++                let start = center.add_size(&-radius);
++                let radius = PhysicalSize::new(
++                    Au::from_f32_px(radius.width),
++                    Au::from_f32_px(radius.height),
++                );
++                let rect = PhysicalRect::new(
++                    PhysicalPoint::new(Au::from_f32_px(start.x), Au::from_f32_px(start.y)),
++                    PhysicalSize::new(radius.width * 2, radius.height * 2),
++                );
++                return Some(Self {
++                    area: LogicalRect::from_physical(rect, writing_mode, placement.size),
++                    radius: LogicalVec2::from_physical_size(&radius, writing_mode),
++                });
++            },
++            None => {},
++        }
++        let mut shape = Self::rectangle(placement.size);
++        shape.area = shape
++            .area
++            .deflate(&LogicalSides::from_physical(&insets, writing_mode));
++        Some(shape)
++    }
++}
++
++#[derive(Clone, Debug)]
++pub(super) struct CurvedFloat {
++    pub shape: FloatShape,
++    pub margin: LogicalRect<Au>,
++    pub side: FloatSide,
++    /// The lowest edge among this and all previously placed curves.
++    pub max_bottom: Au,
++}
++
++impl CurvedFloat {
++    /// The widest part of an ellipse within a line is at the point in
++    /// the line closest to its center. Only the edge facing text matters.
++    pub fn edge(&self, top: Au, bottom: Au) -> Option<Au> {
++        let area = self.shape.area;
++        let top = top
++            .max(self.margin.start_corner.block)
++            .max(area.start_corner.block);
++        let bottom = bottom
++            .min(self.margin.max_block_position())
++            .min(area.max_block_position());
++        if top >= bottom {
++            return None;
++        }
++        let radius = self.shape.radius;
++        let center = area.start_corner + radius;
++        let offset = center.block - center.block.clamp(top, bottom);
++        let ratio = offset.to_f32_px() / radius.block.to_f32_px();
++        let extent = radius
++            .inline
++            .scale_by((1.0 - ratio * ratio).max(0.0).sqrt());
++        Some(match self.side {
++            FloatSide::InlineStart => {
++                (center.inline + extent).min(self.margin.max_inline_position())
++            },
++            FloatSide::InlineEnd => (center.inline - extent).max(self.margin.start_corner.inline),
++        })
++    }
++}
