@@ -1,0 +1,206 @@
+Subject: Position row and column images against their table parts and clip at cells
+Reference: Ladybird developers, table background geometry
+https://github.com/LadybirdBrowser/ladybird/blob/83cf0ccbbb2fa4a575b67bc1f25770e2c92d39f8/Libraries/LibWeb/Rust/src/painting/record/paint/table_backgrounds.rs
+Independent implementation using Blitz's Grid track positions and background layers.
+
+diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-paint/src/render/background.rs
+index 903da48..458ff56 100644
+--- a/packages/blitz-paint/src/render/background.rs
++++ b/packages/blitz-paint/src/render/background.rs
+@@ -7,6 +7,7 @@ use blitz_dom::NodeId;
+ use blitz_dom::node::{ImageData, ImageResourceData, SpecialElementData};
+ use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
+ use peniko::{self, BlendMode, Compose, Fill, Mix};
++use std::collections::HashMap;
+ use style::{
+     properties::{
+         generated::longhands::{
+@@ -278,42 +279,91 @@ impl ElementCx<'_, '_> {
+             return;
+         };
+ 
+-        let background_color = |node_id: NodeId| -> Option<Color> {
++        // Position images against the whole table part, including the space between
++        // its tracks. Only the cells originating in the part expose its background.
++        // https://drafts.csswg.org/css-tables-3/#drawing-backgrounds-and-borders
++        let grid = table.computed_grid_info.borrow();
++        let track_rect = |index: usize, is_row: bool| -> Option<Rect> {
++            let grid = grid.as_ref()?;
++            let columns = &grid.columns.positions;
++            let rows = &grid.rows.positions;
++            let (x0, x1, y0, y1) = if is_row {
++                let row = rows.get(index)?;
++                (
++                    columns.first()?.start,
++                    columns.last()?.end,
++                    row.start,
++                    row.end,
++                )
++            } else {
++                let col = columns.get(index)?;
++                (col.start, col.end, rows.first()?.start, rows.last()?.end)
++            };
++            let wm = self.style.writing_mode;
++            let (x0, x1, y0, y1) = if wm.is_vertical() {
++                if wm.is_vertical_lr() {
++                    (y0, y1, x0, x1)
++                } else {
++                    let width = self.node.final_layout().size.width;
++                    (width - y1, width - y0, x0, x1)
++                }
++            } else {
++                (x0, x1, y0, y1)
++            };
++            Some(Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64))
++        };
++
++        let mut image_bounds = HashMap::<NodeId, Rect>::new();
++        let mut background = |node_id: NodeId, index, is_row| {
+             let node = self.context.dom.get_node(node_id)?;
+             let style = node.primary_styles()?;
+-            let current_color = style.clone_color();
+-            let color = style
+-                .get_background()
++            let bg = style.get_background();
++            let color = bg
+                 .background_color
+-                .resolve_to_absolute(&current_color)
++                .resolve_to_absolute(&style.clone_color())
+                 .as_srgb_color();
+-            (color != Color::TRANSPARENT).then_some(color)
++            let image = if bg
++                .background_image
++                .0
++                .iter()
++                .any(|layer| !matches!(layer, GenericImage::None))
++                && let Some(rect) = track_rect(index, is_row)
++            {
++                image_bounds
++                    .entry(node_id)
++                    .and_modify(|bounds| *bounds = bounds.union(rect))
++                    .or_insert(rect);
++                Some(node_id)
++            } else {
++                None
++            };
++            (color != Color::TRANSPARENT || image.is_some()).then_some((color, image))
+         };
+ 
+-        // Resolve the (group, track) background colors once per track rather than once per cell
+-        let column_colors: Vec<[Option<Color>; 2]> = table
++        // Resolve the (group, track) backgrounds once per track rather than once per cell.
++        let columns: Vec<_> = table
+             .columns
+             .iter()
+-            .map(|col| {
++            .enumerate()
++            .map(|(index, col)| {
+                 [
+-                    col.group.and_then(background_color),
+-                    background_color(col.node_id),
++                    col.group.and_then(|id| background(id, index, false)),
++                    background(col.node_id, index, false),
+                 ]
+             })
+             .collect();
+-        let row_colors: Vec<[Option<Color>; 2]> = table
++        let rows: Vec<_> = table
+             .rows
+             .iter()
+-            .map(|row| {
++            .enumerate()
++            .map(|(index, row)| {
+                 [
+-                    row.group.and_then(background_color),
+-                    background_color(row.node_id),
++                    row.group.and_then(|id| background(id, index, true)),
++                    background(row.node_id, index, true),
+                 ]
+             })
+             .collect();
+-        let has_color =
+-            |colors: &[[Option<Color>; 2]]| colors.iter().flatten().any(Option::is_some);
+-        if !has_color(&column_colors) && !has_color(&row_colors) {
++        if columns.iter().chain(&rows).flatten().all(Option::is_none) {
+             return;
+         }
+ 
+@@ -328,28 +378,62 @@ impl ElementCx<'_, '_> {
+         };
+ 
+         for cell in &table.cells {
+-            let no_colors = [None, None];
+-            let column = column_colors
+-                .get(cell.column as usize)
+-                .unwrap_or(&no_colors);
+-            let row = row_colors.get(cell.row as usize).unwrap_or(&no_colors);
+-            let mut colors = column.iter().chain(row).flatten().peekable();
+-            if colors.peek().is_none() {
++            let empty = [None, None];
++            let column = columns.get(cell.column as usize).unwrap_or(&empty);
++            let row = rows.get(cell.row as usize).unwrap_or(&empty);
++            let mut backgrounds = column.iter().chain(row).flatten().peekable();
++            if backgrounds.peek().is_none() {
+                 continue;
+             }
+             let Some(rect) = cell_rect(cell.node_id) else {
+                 continue;
+             };
+             let shape = rect.scale_from_origin(self.scale);
+-            for color in colors {
+-                scene.fill(
+-                    Fill::NonZero,
+-                    self.transform,
+-                    *color,
+-                    None,
+-                    &shape,
+-                    AntiAliasing::Enabled,
+-                );
++            for &(color, image) in backgrounds {
++                if color != Color::TRANSPARENT {
++                    scene.fill(
++                        Fill::NonZero,
++                        self.transform,
++                        color,
++                        None,
++                        &shape,
++                        AntiAliasing::Enabled,
++                    );
++                }
++                if let Some(id) = image {
++                    let bounds = image_bounds[&id];
++                    let node = self.context.dom.get_node(id).unwrap();
++                    let mut layout = taffy::Layout::new();
++                    layout.size.width = bounds.width() as f32;
++                    layout.size.height = bounds.height() as f32;
++                    let transform = self
++                        .transform
++                        .pre_translate(bounds.origin().to_vec2() * self.scale);
++                    let part = self.context.element_cx(node, layout, transform, None);
++                    let bg = part.style.get_background();
++                    self.context.layer_manager.maybe_with_layer(
++                        scene,
++                        true,
++                        BlendMode::default(),
++                        1.0,
++                        self.transform,
++                        &shape,
++                        None,
++                        None,
++                        |scene| {
++                            for idx in (0..bg.background_image.0.len()).rev() {
++                                let layer = ImageLayerStyles::from_background(
++                                    bg,
++                                    &part.element.background_images,
++                                    idx,
++                                );
++                                if !layer_paints_nothing(&layer) {
++                                    part.draw_image_layer(scene, &layer);
++                                }
++                            }
++                        },
++                    );
++                }
+             }
+         }
+     }
