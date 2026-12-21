@@ -4,38 +4,32 @@
 
 The last 2,500 pages also compared the final layout with one rebuilt from nothing. A box that moves was left stale by incremental layout. This needs no reference browser, but it cannot tell which of the two layouts is right.
 
-## Only with our patches
+The first run used stage 393, `nthof`. Stages 567 to 574 fix what was still failing at stage 566. All 13 original pages, and two smaller ones written while finding the causes, now finish with the same layout as a fresh one.
 
-| Page | Result | Notes |
-|---|---|---|
-| [ours-motion-hang](ours-motion-hang.html) | Script thread never returns | `sample` in `motion.rs` (`motionpath`) passes a fixed accuracy of 0.001 to kurbo's `inv_arclen`. On a long enough curve the solver's tolerance falls below what an f64 can represent, and its loop has no iteration limit. A coordinate of 1e16 finished and 1e18 did not. |
-| [ours-scroll-tree-panic](ours-scroll-tree-panic.html) | Panic in `display_list.rs:547` | A fragment refers to a scroll tree node that no longer exists. It needs `:has()`, MathML and `offset-path` together. The cause is not known. |
-| [ours-table-unset](ours-table-unset.html) | Stale layout | Removing `all: unset` from a table leaves its row group with an empty box. |
-| [ours-insert-rule](ours-insert-rule.html) | Stale layout | Inserting a rule leaves the page one line short. |
-| [ours-vertical-remove](ours-vertical-remove.html) | Stale layout | Removing an element from vertical text leaves the page one line short. |
-| [ours-table-column](ours-table-column.html) | Stale layout | A child keeps its position after its parent becomes a table column. |
-| [ours-mathml-append](ours-mathml-append.html), [ours-mathml-insert](ours-mathml-insert.html) | Stale layout | Moving MathML elements leaves the old height. The unpatched pin has no MathML layout, so this is a gap in new code, not a regression. |
+## Causes and fixes
 
-## Also on the unpatched pin
+The file names record the first result. Pages named `ours` passed on the unpatched pin, but three of them have a cause that is in upstream Servo as well. The table page shares it with two of the `base` pages. For `ours-vertical-remove` and `ours-table-column`, the smaller [base-contents-size](base-contents-size.html) and [base-column-boxes](base-column-boxes.html) also fail on the pin.
 
-Chromium handles the last four of these as expected. The canvas page was not compared.
+| Page | Problem | Cause | Fixed by |
+|---|---|---|---|
+| [ours-motion-hang](ours-motion-hang.html) | Script thread never returns | The motion path code asks kurbo for a fixed accuracy of 0.001. On a path 1e18 long that is less than an f64 can represent, and the solver has no iteration limit. | `motionscale` |
+| [ours-table-unset](ours-table-unset.html), [base-inline-cell-rect](base-inline-cell-rect.html), [base-caption-remove](base-caption-remove.html) | Stale layout | Layout did not record the box of an anonymous table inside an inline, so changes to its contents never cleared its caches. In upstream Servo too. | `inlinetableslot` |
+| [ours-vertical-remove](ours-vertical-remove.html) | Stale layout | An element with `display: contents` dropped the content size change coming from its children. In upstream Servo too. | `contentssize` |
+| [ours-mathml-append](ours-mathml-append.html), [ours-mathml-insert](ours-mathml-insert.html) | Stale layout | A table cell rebuilt in place lost its table cell formatting context. Multicolumn and MathML styles then applied to the cell. The insert page already passed at stage 566. | `cellrebuild` |
+| [ours-scroll-tree-panic](ours-scroll-tree-panic.html), [ours-table-column](ours-table-column.html) | Panic in `display_list.rs`, stale layout | An `mspace` or table column stops rendering its contents, but their boxes still referred to the previous fragment tree. The column case is in upstream Servo too. | `unrenderedboxes` |
+| [base-canvas-panic](base-canvas-panic.html) | Panic in Vello 0.4 | A finite f64 coordinate became infinite as an f32. | `canvasrange` |
+| [base-document-open](base-document-open.html) | Document left empty | Reopening a script-created document marked its parser as aborted, so later writes returned early. | `reopendocument` |
+| [base-iframe-move](base-iframe-move.html) | Second iframe shrinks to 4 by 23 pixels | Layout ran before the second iframe had a browsing context, and nothing marked it for layout afterwards. | `iframeinsert` |
+| [ours-insert-rule](ours-insert-rule.html) | Stale layout | A change to `line-break` did not rebuild text. | `linechange`, stage 463 |
 
-| Page | Result |
-|---|---|
-| [base-canvas-panic](base-canvas-panic.html) | `fillRect` with a huge coordinate and `copy` compositing panics in Vello 0.4 (`strip_bbox` overflows u16). |
-| [base-document-open](base-document-open.html) | A second `document.open()` and `write()` leaves the document empty. |
-| [base-inline-cell-rect](base-inline-cell-rect.html) | `getBoundingClientRect()` returns zeros for a table cell in an inline after its `order` changes. |
-| [base-iframe-move](base-iframe-move.html) | Moving a container with two iframes shrinks the second to 4 by 23 pixels. |
-| [base-caption-remove](base-caption-remove.html) | Removing the contents of an inline table caption keeps the old width. |
-
-The series already fixes one crash the fuzzer found on the unpatched pin, a message port closed while it is being transferred.
+The series already fixed one crash the fuzzer found on the unpatched pin, a message port closed while it is being transferred.
 
 ## Repeat
 
 ```sh
-python3 scripts/servo_fuzz.py --binary "$out/servo/target/release/nthof" --out .runs/fuzz --count 100
-python3 scripts/servo_fuzz.py --binary "$out/servo/target/release/nthof" --out .runs/fuzz --kinds layout mathml --relayout
-python3 scripts/servo_fuzz.py --binary "$out/servo/target/release/nthof" --out .runs/fuzz --replay servo/results/fuzz/*.html
+python3 scripts/servo_fuzz.py --binary "$out/servo/target/release/iframeinsert" --out .runs/fuzz --count 100
+python3 scripts/servo_fuzz.py --binary "$out/servo/target/release/iframeinsert" --out .runs/fuzz --kinds layout mathml --relayout
+python3 scripts/servo_fuzz.py --binary "$out/servo/target/release/iframeinsert" --out .runs/fuzz --replay servo/results/fuzz/*.html
 ```
 
 Pass `--reduce KIND-SEED` to minimize a failure. A replay reports `DIFF` for a stale layout or, in `base-document-open`, the missing document.

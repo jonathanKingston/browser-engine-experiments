@@ -285,3 +285,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [animationidleframes](focused/animationidleframes.json.gz) | 13 / 71 (18.31%) | 13 / 71 (18.31%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [clampbutton](focused/clampbutton.json.gz) | 738 / 1,206 (61.19%) | 741 / 1,206 (61.44%) | 3 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
 | [historycloneguard – historyobjects](focused/historyobjects.json.gz) | 70 / 77 (90.91%) | 70 / 77 (90.91%) | 0 | 0 | 0 | 0 | 28 | 0 | 1 | 0 |
+| [motionscale – iframeinsert](focused/iframeinsert.json.gz) | 3,313 / 4,130 (80.22%) | 3,313 / 4,130 (80.22%) | 1 | 1 | 1 | 0 | 2 | 1 | 0 | 0 |

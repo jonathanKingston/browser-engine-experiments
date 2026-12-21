@@ -625,6 +625,14 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 564. **Apply line limits to button content.** Reuse the distinction between compressible controls and buttons when checking the line limit.
 565. **Report missing structured clone objects as read failures.** Reject missing object tables, absent entries and invalid indices through the existing clone error path.
 566. **Keep serialized platform objects with classic history entries.** Retain the object tables on the document and read a fresh copy on each traversal. Plain JavaScript state continues to use the resource thread.
+567. **Scale the motion path tolerance with the path.** The arc length solver never finishes when the requested error is smaller than the path’s floating point resolution.
+568. **Record the box of an anonymous inline table.** Later changes to its cells and captions reach the table’s cached layout and fragments, as they already do for block-level tables.
+569. **Pass content size changes through `display: contents`.** An element without a box forwards the invalidation from its children to the closest ancestor with a box.
+570. **Rebuild table cells with the table cell formatting context.** Rebuilding in place chose an ordinary block formatting context, so column and MathML styles took effect on the cell.
+571. **Clear the boxes of contents that stop being rendered.** Replaced elements and table columns can keep descendants whose boxes still refer to an earlier fragment tree.
+572. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
+573. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
+574. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -904,6 +912,12 @@ The [font timing repeat](results/batches/startingstyleexperimentalautospace-stru
 The precommit traversal test involving window.stop lost an assertion in the first frame removal run. Three isolated pairs passed on both builds. A nowrap assertion varied during the button run and kept its prior result in all three repeats.
 
 The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
+
+### Stale layout found by fuzzing
+
+Stages 567–574 fix bugs that the [fuzzer](results/fuzz/README.md) found by comparing the layout after script changes with a fresh one. Each stage was built separately. The 13 reduced pages and seven smaller ones went from three passing after stage 567 to all 20 after stage 574, and no page that passed at one stage failed at a later one.
+
+The [4,130-page comparison](results/focused/iframeinsert.json.gz) between stages 566 and 574 ran on Linux x86-64, unlike the macOS runs around it. It gained two assertions and one page, `contain-intrinsic-size/auto-007.html`. Stage 574 accounts for that gain. The one page lost was `caption-orthogonal-margin-in-table-block-axis.html`. It also failed at stage 566 on two of two repeats and passed at stage 574 on two of two. It can measure text before Ahem loads.
 
 ### Source formatting and measured revisions
 
