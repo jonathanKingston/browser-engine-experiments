@@ -1,0 +1,169 @@
+"""Record paired Servo WPT results and compare individual assertions."""
+import argparse
+from collections import Counter
+import gzip
+import hashlib
+import json
+from pathlib import Path
+
+from parity import changes, same_urls, score
+from replay_interop import status_digest
+from servo_score import PINS, RESULTS, reference, url_status
+
+FOCUS = RESULTS / "focused"
+
+
+def read(paths, stage):
+    rows = {}
+    platform = None
+    for path in paths:
+        report = json.loads(path.read_bytes())
+        info = report["run_info"]
+        if (info["product"], info["browser_version"], info["revision"]) != (
+                "servo", stage, PINS["wpt"]):
+            raise ValueError(f"Wrong Servo stage or WPT revision in {path}")
+        host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
+        if platform and host != platform:
+            raise ValueError("Different platforms in the same run")
+        platform = host
+        for row in report["results"]:
+            test = row["test"].removeprefix("/")
+            if test in rows:
+                raise ValueError(f"Duplicate result for {test}")
+            subs = [[s["name"], s["status"]] for s in row.get("subtests", [])]
+            rows[test] = [url_status(row), subs]
+    if not rows:
+        raise ValueError("Empty run")
+    return rows, platform
+
+
+def save_pair(before, after, stages):
+    left, platform = read([before], stages[0])
+    right, other = read([after], stages[1])
+    if platform != other:
+        raise ValueError("Different platforms in a focused pair")
+    same_urls(left, right)
+    # Keep each baseline in full. A changed URL can have added, missing or
+    # repeated subtests, so keep the complete replacement row too.
+    return {
+        "wpt": PINS["wpt"], "stages": stages, "platform": platform,
+        "before": left, "changed": {t: row for t, row in right.items() if left[t] != row},
+        "after_sha256": status_digest(right),
+    }
+
+
+def encode(data):
+    return json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
+
+
+def load_pair(previous, stage, inventory):
+    raw = gzip.decompress((FOCUS / (stage["name"] + ".json.gz")).read_bytes())
+    if hashlib.sha256(raw).hexdigest() != stage["focused_sha256"]:
+        raise ValueError("Unexpected focused report hash")
+    data = json.loads(raw)
+    if data["wpt"] != PINS["wpt"] or data["stages"] != [previous, stage["name"]]:
+        raise ValueError("Unexpected WPT revision or stage order")
+    before = data["before"]
+    after = {**before, **data["changed"]}
+    same_urls(before, after)
+    if not before or before.keys() - inventory.keys():
+        raise ValueError("Unknown or empty focused inventory")
+    if status_digest(after) != data["after_sha256"]:
+        raise ValueError("Unexpected focused results")
+    return before, after
+
+
+def summary(name, before, after, priority):
+    delta = Counter()
+    for test, _, occurrence, left, right in changes(before, after):
+        for status, direction in ((left, "-"), (right, "+")):
+            if status == "PASS":
+                delta[("sub" if occurrence else "url") + direction] += 1
+                if not occurrence and test in priority:
+                    delta["priority" + direction] += 1
+
+    def support(rows):
+        return score(rows.keys(), {test for test, row in rows.items() if row[0] == "PASS"})
+
+    return (f"| {name} | {support(before)} | {support(after)} | "
+            f"{delta['url+']:,} | {delta['url-']:,} | "
+            f"{delta['priority+']:,} | {delta['priority-']:,} | "
+            f"{delta['sub+']:,} | {delta['sub-']:,} |")
+
+
+def render():
+    inventory, browsers = reference()
+    priority = browsers["chrome"] & browsers["safari"]
+    lines = [
+        "# Focused Servo comparisons", "",
+        "Each row compares adjacent builds on identical URLs. The runs overlap and vary in scope. "
+        "Use the [full support table](progress.md) for the Ladybird comparison. "
+        "Priority counts URLs that Chrome Stable and Safari Stable both pass.", "",
+        "| Patch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    previous = "base"
+    for stage in PINS["patches"]:
+        before, after = load_pair(previous, stage, inventory)
+        name = stage["name"]
+        lines.append(summary(f"[{name}](focused/{name}.json.gz)", before, after, priority))
+        previous = name
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true")
+    group.add_argument("--changes", metavar="STAGE")
+    group.add_argument("--urls", metavar="STAGE")
+    group.add_argument("--save", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
+    group.add_argument("--compare", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
+    args = parser.parse_args()
+    pair = args.save or args.compare
+    selected = args.urls or args.changes or (pair and pair[0])
+    if selected:
+        previous = "base"
+        for stage in PINS["patches"]:
+            if stage["name"] == selected:
+                break
+            previous = stage["name"]
+        else:
+            parser.error(f"Unknown stage {selected}")
+        inventory, browsers = reference()
+        if pair:
+            data = save_pair(Path(pair[1]), Path(pair[2]), [previous, selected])
+            if data["before"].keys() - inventory.keys():
+                raise ValueError("Unknown URL in focused pair")
+        if args.save:
+            raw = encode(data)
+            FOCUS.mkdir(exist_ok=True)
+            with (FOCUS / (selected + ".json.gz")).open("xb") as stream:
+                stream.write(gzip.compress(raw, mtime=0))
+            print(hashlib.sha256(raw).hexdigest())
+            return
+        before, after = load_pair(previous, stage, inventory)
+        if args.compare:
+            same_urls(before, data["before"])
+            before = data["before"]
+            after = {**before, **data["changed"]}
+            print(summary(selected, before, after, browsers["chrome"] & browsers["safari"]))
+        if args.urls:
+            for test in sorted(before):
+                print("/" + test)
+        else:
+            for change in changes(before, after):
+                print(json.dumps(change, ensure_ascii=False))
+        return
+
+    path = RESULTS / "focused.md"
+    table = render()
+    if args.check:
+        if path.read_text() != table:
+            raise ValueError(f"Stale {path}")
+    else:
+        path.write_text(table)
+
+
+if __name__ == "__main__":
+    main()

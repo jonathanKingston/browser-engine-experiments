@@ -1,0 +1,215 @@
+Subject: [PATCH] servo: Invalidate relative selectors when the experimental :has() pref is enabled
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 2c254478206af86e570c2867a790b790af4742c4..c285c60838dbecc1d1a0b03ebe58bc92c45263ac 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -72,6 +72,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.font-variations.enabled",
+         preferences.layout_css_font_variations_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.has-selector.enabled",
++        preferences.layout_css_has_selector_enabled
++    );
+     // The `display: math` CSS value is part of the same experimental MathML feature
+     // as the `MathMLElement` interface, so a single pref enables both.
+     stylo_static_prefs::set_pref!(
+@@ -356,6 +360,7 @@ pub struct Preferences {
+     pub layout_css_ellipse_corners_enabled: bool,
+     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
+     pub layout_css_font_variations_enabled: bool,
++    pub layout_css_has_selector_enabled: bool,
+     pub layout_css_webkit_text_fill_color_enabled: bool,
+     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
+     pub layout_css_writing_mode_enabled: bool,
+@@ -617,6 +622,7 @@ impl Preferences {
+             layout_css_container_queries_enabled: false,
+             layout_css_ellipse_corners_enabled: false,
+             layout_css_font_variations_enabled: false,
++            layout_css_has_selector_enabled: false,
+             layout_css_webkit_text_fill_color_enabled: false,
+             layout_css_writing_mode_enabled: false,
+             layout_style_sharing_cache_enabled: true,
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 1cb8dba8c1a3c9eef7950fc023b09618abdd5dbb..02c75bf3459779a481f84cbeb0c663f31443633b 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -70,6 +70,7 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::tasks::NonSendTaskBox;
+ use script_bindings::trace::CustomTraceable;
+ use script_traits::{DocumentActivity, ProgressiveWebMetricType};
++use selectors::matching::ElementSelectorFlags;
+ use servo_arc::Arc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::GenericSend;
+@@ -5357,10 +5358,79 @@ impl Document {
+         self.name_map.get_all(cx.no_gc(), self.upcast(), name)
+     }
+ 
++    /// Follow the search paths marked by Stylo while matching :has(). Coalesce
++    /// overlapping paths once per restyle, including large batches of DOM mutations.
++    fn invalidate_relative_selectors(&self, no_gc: &NoGC) {
++        use ElementSelectorFlags as Flags;
++
++        let search = Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING |
++            Flags::RELATIVE_SELECTOR_ANCESTOR_DEPENDENCY |
++            Flags::RELATIVE_SELECTOR_SIBLING_DEPENDENCY;
++        let mut pending = self.pending_restyles.borrow_mut();
++        let mut visited = FxHashSet::default();
++        let mut paths = Vec::new();
++        for element in pending.keys() {
++            if element.get_selector_flags().intersects(search) {
++                paths.push(UnrootedDom::from_ref(&**element, no_gc));
++            }
++        }
++        while let Some(element) = paths.pop() {
++            let flags = element.get_selector_flags();
++            if !flags.intersects(search) || !visited.insert(element.clone()) {
++                continue;
++            }
++            let node = element.upcast::<Node>();
++            let parent = || {
++                node.get_parent_node_unrooted(no_gc)
++                    .and_then(UnrootedDom::downcast::<Element>)
++            };
++            if flags.contains(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) &&
++                let Some(parent) = parent()
++            {
++                paths.push(parent);
++            }
++            if flags.contains(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) &&
++                let Some(previous) = node
++                    .inclusively_preceding_siblings_unrooted(no_gc)
++                    .skip(1)
++                    .find_map(UnrootedDom::downcast::<Element>)
++            {
++                paths.push(previous);
++            }
++
++            // An anchor outside the subject can affect its descendants as
++            // well as following siblings and their descendants.
++            let (target, hint) = if flags.intersects(
++                Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT |
++                    Flags::RELATIVE_SELECTOR_SIBLING_DEPENDENCY,
++            ) {
++                match parent() {
++                    Some(parent) => (parent, RestyleHint::RESTYLE_DESCENDANTS),
++                    None => (element, RestyleHint::restyle_subtree()),
++                }
++            } else if flags.contains(Flags::RELATIVE_SELECTOR_ANCESTOR_DEPENDENCY) {
++                (element, RestyleHint::restyle_subtree())
++            } else if flags.contains(Flags::ANCHORS_RELATIVE_SELECTOR) {
++                (element, RestyleHint::RESTYLE_SELF)
++            } else {
++                continue;
++            };
++            pending
++                .entry(Dom::from_ref(&target))
++                .or_insert_with(|| NoTrace(PendingRestyle::default()))
++                .0
++                .hint
++                .insert(hint);
++        }
++    }
++
+     pub(crate) fn drain_pending_restyles(
+         &self,
+         no_gc: &NoGC,
+     ) -> Vec<(TrustedNodeAddress, PendingRestyle)> {
++        if pref!(layout_css_has_selector_enabled) {
++            self.invalidate_relative_selectors(no_gc);
++        }
+         self.pending_restyles
+             .borrow_mut()
+             .drain()
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 8719bd93fbaf32c38c926fe40047970e8f153e3e..d93ec7a53dcc4157e79bc8b9e1f74a863b21683e 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -3134,7 +3134,7 @@ impl Element {
+     }
+ 
+     #[inline]
+-    fn get_selector_flags(&self) -> ElementSelectorFlags {
++    pub(crate) fn get_selector_flags(&self) -> ElementSelectorFlags {
+         ElementSelectorFlags::from_bits_retain(self.selector_flags.load(Ordering::Relaxed))
+     }
+ 
+@@ -5618,6 +5618,22 @@ impl VirtualMethods for Element {
+         }
+ 
+         let flags = self.get_selector_flags();
++        // A sibling insertion or removal can change a :has(+ ...) or :has(~ ...)
++        // match without modifying the anchor or any of its descendants.
++        if flags.contains(ElementSelectorFlags::HAS_RELATIVE_SELECTOR_SIBLING_CHILDREN) &&
++            self.node.is_connected() &&
++            let Some(previous) = mutation.previous_child() &&
++            let Some(sibling) = previous
++                .inclusively_preceding_siblings_unrooted(cx.no_gc())
++                .find_map(UnrootedDom::downcast::<Element>) &&
++            sibling.get_selector_flags().intersects(
++                ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING |
++                    ElementSelectorFlags::RELATIVE_SELECTOR_SIBLING_DEPENDENCY,
++            )
++        {
++            sibling.restyle(cx.no_gc(), NodeDamage::Style);
++        }
++
+         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
+             // All children of this node need to be restyled when any child changes.
+             self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+diff --git a/components/script/dom/node/children_mutation.rs b/components/script/dom/node/children_mutation.rs
+index 20fd66627e67a6338bb89f3bb8bd1e5906907c02..6226ae38c28a40e179cc1a0dc709a48dcf63bb01 100644
+--- a/components/script/dom/node/children_mutation.rs
++++ b/components/script/dom/node/children_mutation.rs
+@@ -58,6 +58,15 @@ impl<'a> ChildrenMutation<'a> {
+         }
+     }
+ 
++    /// Get the child that precedes the added or removed children.
++    pub(crate) fn previous_child(&self) -> Option<&Node> {
++        match *self {
++            Self::Append { prev } | Self::Insert { prev, .. } => Some(prev),
++            Self::Replace { prev, .. } => prev,
++            Self::Prepend { .. } | Self::ReplaceAll | Self::ChangeText => None,
++        }
++    }
++
+     /// Get the child that follows the added or removed children.
+     /// Currently only used when this mutation might force us to
+     /// restyle later children (see HAS_SLOW_SELECTOR_LATER_SIBLINGS and
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index f0408e09b690a8b8e5e6fddc8c081582500c9a56..67f74ebae76fe132f8f6a920df8e7fd1d1aff2d5 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -921,7 +921,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+         // Handle flags that apply to the element.
+         let self_flags = flags.for_self();
+         if !self_flags.is_empty() {
+-            self.element.insert_selector_flags(flags);
++            self.element.insert_selector_flags(self_flags);
+         }
+ 
+         // Handle flags that apply to the parent.
+@@ -929,7 +929,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
+         if !parent_flags.is_empty() &&
+             let Some(p) = self.as_node().parent_element()
+         {
+-            p.element.insert_selector_flags(flags);
++            p.element.insert_selector_flags(parent_flags);
+         }
+     }
+ 
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 473722b247d8f325e7523dfc52c2343d87aac145..967d85ad73d5ad21994bc8a1ebe0ab369d88d8f6 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -52,6 +52,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_container_queries_enabled",
+     "layout_css_ellipse_corners_enabled",
+     "layout_css_font_variations_enabled",
++    "layout_css_has_selector_enabled",
+     "layout_css_writing_mode_enabled",
+ ];
+ 
