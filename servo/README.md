@@ -1084,3 +1084,9 @@ This step uses positive clearance calculated by layout. Changes to exclusion geo
 The [flex item reduction](bench/flexlines.html) checks nested containers, row and column directions, resizing and a zero-height first line. All seven checks pass with CSS columns enabled. The wider controls passed 96/96 including vertical writing modes, hit testing and changed widow counts. All 64,800 pixels in six panels matched, with no stray pixels. The paired WPT run rose from 61 to 67 out of 85 pages. All six gains have Chrome, Firefox and Safari agreement. No page or assertion regressed.
 
 This change leaves multiple parallel items, constrained block sizes, line-level floats and positioned placeholders on the existing layout path. It reuses laid-out lines and assumes the available inline size stays constant across the break.
+
+### SVG filter properties
+
+[Filter Effects](https://drafts.fxtf.org/filter-effects-1/#FloodColorProperty) defines `flood-color`, `flood-opacity`, `lighting-color` and `color-interpolation-filters`. Servo uses Stylo’s existing value types for these four properties by default. [SVG presentation attributes](https://svgwg.org/svg2-draft/styling.html#PresentationAttributes) participate in the author cascade. The SVG renderer recognizes the same color-space keywords regardless of ASCII case.
+
+The [style check](bench/filter-properties.html) passed 55/55 in both profiles. The [Linux comparison](results/focused/filtercss.json.gz) improved from 9 to 18 of 24 URLs. It gained 88 passing assertions on existing names and 12 on newly reported names. Painting still differs from the computed style in some SVG stylesheet cases and when an invalid child color-space attribute should inherit its parent’s value.
