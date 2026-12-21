@@ -1,0 +1,232 @@
+Subject: [PATCH] servo: Track object image visibility alongside embed elements
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 304727c28a7e56ee6b1c5e9670452aceaca12754..849118c35459b3b53b4e61bb0f4a7a587a938abe 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -183,6 +183,7 @@ use crate::dom::focusevent::FocusEvent;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::hashchangeevent::HashChangeEvent;
+ use crate::dom::history::History;
++use crate::dom::html::embedded_image::EmbeddedImageElement;
+ use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
+ use crate::dom::html::htmlbaseelement::HTMLBaseElement;
+ use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
+@@ -194,6 +195,7 @@ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
+ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::html::htmlimageelement::HTMLImageElement;
+ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
++use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+ use crate::dom::html::htmlscriptelement::{
+     HTMLScriptElement, ScriptElement, ScriptResult, TracedScriptResult,
+ };
+@@ -615,8 +617,8 @@ pub(crate) struct Document {
+     /// List of responsive images
+     responsive_images: DomRefCell<Vec<Dom<HTMLImageElement>>>,
+ 
+-    /// Connected embeds, including those in shadow trees and hidden subtrees.
+-    connected_embeds: DomRefCell<FxHashSet<Dom<HTMLEmbedElement>>>,
++    /// Whether connected object and embed elements were rendered at the last reflow.
++    connected_embeds: DomRefCell<FxHashMap<Dom<Element>, bool>>,
+ 
+     /// [`NavigationTiming`] information for this [`Document`].
+     /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
+@@ -3507,31 +3509,41 @@ impl Document {
+         }
+     }
+ 
+-    pub(crate) fn register_embed(&self, embed: &HTMLEmbedElement) {
++    pub(crate) fn register_embed(&self, embed: &Element) {
+         self.connected_embeds
+             .borrow_mut()
+-            .insert(Dom::from_ref(embed));
++            .insert(Dom::from_ref(embed), false);
+     }
+ 
+-    pub(crate) fn unregister_embed(&self, embed: &HTMLEmbedElement) {
++    pub(crate) fn unregister_embed(&self, embed: &Element) {
+         self.connected_embeds
+             .borrow_mut()
+             .remove(&Dom::from_ref(embed));
+     }
+ 
++    pub(crate) fn is_rendered_embed(&self, embed: &Element) -> bool {
++        self.connected_embeds.borrow().get(&Dom::from_ref(embed)) == Some(&true)
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#potentially-active>
++    /// <https://html.spec.whatwg.org/multipage/#the-object-element>
+     pub(crate) fn update_embeds_post_reflow(&self, cx: &mut JSContext) {
+-        // Drop the borrow before changing load blockers. Only root embeds
+-        // that have actually started or stopped being rendered.
+-        let changed: Vec<_> = self
+-            .connected_embeds
+-            .borrow()
+-            .iter()
+-            .filter(|embed| embed.rendered_state_changed())
+-            .map(|embed| DomRoot::from_ref(&**embed))
+-            .collect();
+-        for embed in changed {
+-            embed.update_rendered_image(cx);
++        // Use the completed layout to account for changes to ancestors. Drop the
++        // borrow before changing load blockers and only root changed elements.
++        let mut changed = Vec::new();
++        for (element, was_rendered) in self.connected_embeds.borrow_mut().iter_mut() {
++            let rendered = element.upcast::<Node>().is_being_rendered(None);
++            if *was_rendered != rendered {
++                *was_rendered = rendered;
++                changed.push((DomRoot::from_ref(&**element), rendered));
++            }
++        }
++        for (element, rendered) in changed {
++            if let Some(embed) = element.downcast::<HTMLEmbedElement>() {
++                embed.update_rendered_image(cx, rendered);
++            } else if let Some(object) = element.downcast::<HTMLObjectElement>() {
++                object.update_rendered_image(cx, rendered);
++            }
+         }
+     }
+ 
+diff --git a/components/script/dom/html/embedded_content/embedded_image.rs b/components/script/dom/html/embedded_content/embedded_image.rs
+index 6d8f54600f8cd2b33c9cc92de38cde4e69a0be08..4c2994ce6191bf310f1dee2aaaed4e30c7442904 100644
+--- a/components/script/dom/html/embedded_content/embedded_image.rs
++++ b/components/script/dom/html/embedded_content/embedded_image.rs
+@@ -59,6 +59,14 @@ pub(crate) trait EmbeddedImageElement: DerivedFrom<Element> + DerivedFrom<Node>
+     fn source_attribute() -> LocalName;
+     fn embedded_image(&self) -> &EmbeddedImage;
+ 
++    fn update_rendered_image(&self, cx: &mut JSContext, rendered: bool) {
++        if rendered {
++            self.update_image(cx);
++        } else {
++            self.discard_image(cx);
++        }
++    }
++
+     fn discard_image(&self, cx: &mut JSContext) {
+         let state = self.embedded_image();
+         state.generation.set(state.generation.get().wrapping_add(1));
+diff --git a/components/script/dom/html/embedded_content/htmlembedelement.rs b/components/script/dom/html/embedded_content/htmlembedelement.rs
+index d78eac96c023a2a03da39bc72e00abce7957e44c..761ee1f4da1ff8524116a2508ea8a7e01fb718a8 100644
+--- a/components/script/dom/html/embedded_content/htmlembedelement.rs
++++ b/components/script/dom/html/embedded_content/htmlembedelement.rs
+@@ -2,7 +2,6 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::Cell;
+ use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+@@ -30,7 +29,6 @@ use crate::script_bindings::inheritance::Castable;
+ pub(crate) struct HTMLEmbedElement {
+     htmlelement: HTMLElement,
+     image: EmbeddedImage,
+-    rendered: Cell<bool>,
+ }
+ 
+ impl HTMLEmbedElement {
+@@ -42,7 +40,6 @@ impl HTMLEmbedElement {
+         HTMLEmbedElement {
+             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+             image: Default::default(),
+-            rendered: Cell::new(false),
+         }
+     }
+ 
+@@ -62,21 +59,6 @@ impl HTMLEmbedElement {
+             proto,
+         )
+     }
+-
+-    /// <https://html.spec.whatwg.org/multipage/#potentially-active>
+-    /// Use the layout we just completed, including changes to ancestors.
+-    pub(crate) fn rendered_state_changed(&self) -> bool {
+-        let rendered = self.upcast::<Node>().is_being_rendered(None);
+-        self.rendered.replace(rendered) != rendered
+-    }
+-
+-    pub(crate) fn update_rendered_image(&self, cx: &mut JSContext) {
+-        if self.rendered.get() {
+-            self.update_image(cx);
+-        } else {
+-            self.discard_image(cx);
+-        }
+-    }
+ }
+ 
+ impl EmbeddedImageElement for HTMLEmbedElement {
+@@ -127,14 +109,13 @@ impl VirtualMethods for HTMLEmbedElement {
+     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+         self.super_type().unwrap().bind_to_tree(cx, context);
+         if context.tree_connected {
+-            self.owner_document().register_embed(self);
++            self.owner_document().register_embed(self.upcast());
+         }
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+         self.super_type().unwrap().unbind_from_tree(cx, context);
+-        self.owner_document().unregister_embed(self);
+-        self.rendered.set(false);
++        self.owner_document().unregister_embed(self.upcast());
+         self.discard_image(cx);
+     }
+ 
+@@ -147,8 +128,8 @@ impl VirtualMethods for HTMLEmbedElement {
+         self.super_type()
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+-        if self.rendered.get() &&
+-            matches!(*attr.local_name(), local_name!("src") | local_name!("type"))
++        if matches!(*attr.local_name(), local_name!("src") | local_name!("type")) &&
++            self.owner_document().is_rendered_embed(self.upcast())
+         {
+             self.update_image(cx);
+         }
+diff --git a/components/script/dom/html/embedded_content/htmlobjectelement.rs b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+index bfcc6c171473af52b9427ad9a02de3aa95b7134e..cd104f1399b200613698764cd0215564fd8415a6 100644
+--- a/components/script/dom/html/embedded_content/htmlobjectelement.rs
++++ b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+@@ -25,7 +25,7 @@ use crate::dom::element::{AttributeMutation, Element};
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
+ use crate::dom::node::virtualmethods::VirtualMethods;
+-use crate::dom::node::{Node, UnbindContext};
++use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
+ use crate::dom::validation::Validatable;
+ use crate::dom::validitystate::{ValidityState, ValidityStateData};
+ 
+@@ -176,13 +176,16 @@ impl VirtualMethods for HTMLObjectElement {
+         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+     }
+ 
+-    fn post_connection_steps(&self, cx: &mut JSContext) {
+-        self.super_type().unwrap().post_connection_steps(cx);
+-        self.update_image(cx);
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++        if context.tree_connected {
++            self.owner_document().register_embed(self.upcast());
++        }
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+         self.super_type().unwrap().unbind_from_tree(cx, context);
++        self.owner_document().unregister_embed(self.upcast());
+         self.discard_image(cx);
+     }
+ 
+@@ -196,7 +199,11 @@ impl VirtualMethods for HTMLObjectElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+         match *attr.local_name() {
+-            local_name!("data") | local_name!("type") => self.update_image(cx),
++            local_name!("data") | local_name!("type") => {
++                if self.owner_document().is_rendered_embed(self.upcast()) {
++                    self.update_image(cx);
++                }
++            },
+             local_name!("form") => {
+                 self.form_attribute_mutated(cx, mutation);
+             },

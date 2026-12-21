@@ -1,0 +1,548 @@
+Subject: [PATCH] servo: Run play and pause tasks on the animation timeline
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index d994f249bf97ea7fe79ffa60139bc779083056fa..e2d58b51566979993e260674cbda89b3335b332b 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -22,12 +22,22 @@ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+     AnimationMethods, AnimationPlayState,
+ };
+ use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
++use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+-use crate::dom::types::AnimationTimeline;
++use crate::dom::node::NodeTraits;
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::types::{AnimationTimeline, Document, KeyframeEffect};
+ use crate::dom::window::Window;
+ 
++#[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
++enum PendingTask {
++    Play,
++    Pause,
++}
++
+ /// <https://drafts.csswg.org/web-animations-1/#animation>
+ #[dom_struct]
+ pub(crate) struct Animation {
+@@ -47,6 +57,10 @@ pub(crate) struct Animation {
+     hold_time: Cell<Option<f64>>,
+     previous_current_time: Cell<Option<f64>>,
+     playback_rate: Cell<Finite<f64>>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#current-ready-promise>
++    pending_task: Cell<Option<PendingTask>>,
++    ready_promise: DomRefCell<Option<TracedPromise>>,
+ }
+ 
+ impl Animation {
+@@ -60,6 +74,8 @@ impl Animation {
+             hold_time: Cell::new(None),
+             previous_current_time: Cell::new(None),
+             playback_rate: Cell::new(Finite::wrap(1.0)),
++            pending_task: Cell::new(None),
++            ready_promise: Default::default(),
+         }
+     }
+ 
+@@ -147,13 +163,26 @@ impl Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#update-an-animations-finished-state>
+     pub(super) fn update_finished_state(&self, did_seek: bool) {
++        self.update_hold_time(did_seek);
++        if self.needs_tick() &&
++            let Some(document) = self.timeline.get().and_then(|timeline| timeline.document()) &&
++            document.is_active()
++        {
++            document
++                .animation_manager()
++                .track_web_animation(document.window(), self);
++        }
++    }
++
++    fn update_hold_time(&self, did_seek: bool) {
+         let time = if did_seek {
+             self.current_time()
+         } else {
+             self.unconstrained_current_time()
+         };
+         if let Some(time) = time &&
+-            self.start_time.get().is_some()
++            self.start_time.get().is_some() &&
++            !self.Pending()
+         {
+             let rate = *self.playback_rate.get();
+             let end = self.effect_end();
+@@ -183,6 +212,99 @@ impl Animation {
+         }
+         self.previous_current_time.set(self.current_time());
+     }
++
++    fn needs_tick(&self) -> bool {
++        if !self.Pending() {
++            // Running clocks are sampled lazily. Only a reachable playback
++            // boundary needs frame notifications from the timing document.
++            let rate = *self.playback_rate.get();
++            return self.start_time.get().is_some() &&
++                self.hold_time.get().is_none() &&
++                (rate < 0.0 || (rate > 0.0 && self.effect_end().is_finite()));
++        }
++        // An effect targeting a document with no browsing context cannot
++        // become ready, even when its timeline belongs to an active document.
++        let target = self
++            .associated_effect
++            .get()
++            .and_then(|effect| effect.downcast::<KeyframeEffect>()?.GetTarget());
++        target.is_none_or(|target| target.owner_document().has_browsing_context())
++    }
++
++    pub(crate) fn needs_tick_for(&self, document: &Document) -> bool {
++        self.needs_tick() &&
++            self.timeline
++                .get()
++                .and_then(|timeline| timeline.document())
++                .as_deref() ==
++                Some(document)
++    }
++
++    fn schedule_task(&self, task: PendingTask) {
++        if self.pending_task.replace(Some(task)).is_none() {
++            // Allocate the new promise lazily. Replacing a pending task must
++            // preserve the identity of the current ready promise.
++            *self.ready_promise.borrow_mut() = None;
++        }
++        self.update_finished_state(false);
++    }
++
++    fn resolve_ready(&self, cx: &mut JSContext) {
++        let promise = self
++            .ready_promise
++            .borrow()
++            .as_ref()
++            .map(|promise| promise.root(cx));
++        if let Some(promise) = promise {
++            promise.resolve_native(cx, &self);
++        }
++    }
++
++    fn complete_seek(&self, cx: &mut JSContext, time: Option<f64>) {
++        if self.pending_task.get() == Some(PendingTask::Pause) {
++            self.hold_time.set(time);
++            self.start_time.set(None);
++            self.complete_pending_task(cx);
++        }
++        self.update_finished_state(true);
++    }
++
++    fn complete_pending_task(&self, cx: &mut JSContext) {
++        if self.pending_task.take().is_some() {
++            self.resolve_ready(cx);
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#waiting-for-the-associated-effect>
++    pub(crate) fn tick(&self, cx: &mut JSContext) {
++        if let Some(task) = self.pending_task.get() &&
++            let Some(now) = self.timeline_time()
++        {
++            let rate = *self.playback_rate.get();
++            self.pending_task.set(None);
++            match task {
++                PendingTask::Play => {
++                    if let Some(hold) = self.hold_time.get() {
++                        if rate == 0.0 {
++                            self.start_time.set(Some(now));
++                        } else {
++                            self.start_time.set(Some(now - hold / rate));
++                            self.hold_time.set(None);
++                        }
++                    }
++                },
++                PendingTask::Pause => {
++                    if let Some(start) = self.start_time.take() &&
++                        self.hold_time.get().is_none()
++                    {
++                        self.hold_time.set(Some((now - start) * rate));
++                    }
++                },
++            }
++            self.resolve_ready(cx);
++        }
++        self.update_hold_time(false);
++    }
+ }
+ 
+ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+@@ -255,7 +377,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-start-time-of-an-animation>
+-    fn SetStartTime(&self, start: Option<Finite<f64>>) {
++    fn SetStartTime(&self, cx: &mut JSContext, start: Option<Finite<f64>>) {
+         if start.is_some() && self.timeline_time().is_none() {
+             self.hold_time.set(None);
+         }
+@@ -266,6 +388,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         } else if *self.playback_rate.get() != 0.0 {
+             self.hold_time.set(None);
+         }
++        self.complete_pending_task(cx);
+         self.update_finished_state(true);
+     }
+ 
+@@ -275,7 +398,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-current-time-of-an-animation>
+-    fn SetCurrentTime(&self, time: Option<Finite<f64>>) -> Fallible<()> {
++    fn SetCurrentTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) -> Fallible<()> {
+         if let Some(time) = time {
+             self.silently_set_current_time(*time);
+         } else if self.current_time().is_some() {
+@@ -283,7 +406,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+                 c"Cannot clear a resolved animation time".to_owned(),
+             ));
+         }
+-        self.update_finished_state(true);
++        self.complete_seek(cx, time.map(|time| *time));
+         Ok(())
+     }
+ 
+@@ -293,26 +416,29 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-playback-rate-of-an-animation>
+-    fn SetPlaybackRate(&self, rate: Finite<f64>) {
++    fn SetPlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
+         let previous = self.current_time();
+         self.playback_rate.set(rate);
+         if let Some(previous) = previous &&
+             self.timeline.is_some()
+         {
+             self.silently_set_current_time(previous);
++            self.complete_seek(cx, Some(previous));
++        } else {
++            self.update_finished_state(true);
+         }
+-        self.update_finished_state(true);
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#play-states>
+     fn PlayState(&self) -> AnimationPlayState {
+         let current = self.current_time();
+-        if self.start_time.get().is_none() {
+-            return if current.is_none() {
+-                AnimationPlayState::Idle
+-            } else {
+-                AnimationPlayState::Paused
+-            };
++        if current.is_none() && self.start_time.get().is_none() && !self.Pending() {
++            return AnimationPlayState::Idle;
++        }
++        if self.pending_task.get() == Some(PendingTask::Pause) ||
++            (self.start_time.get().is_none() && !self.Pending())
++        {
++            return AnimationPlayState::Paused;
+         }
+         let rate = *self.playback_rate.get();
+         if let Some(time) = current &&
+@@ -332,4 +458,110 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         }
+         Finite::new((time / end).clamp(0.0, 1.0))
+     }
++
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pending>
++    fn Pending(&self) -> bool {
++        self.pending_task.get().is_some()
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-ready>
++    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
++        if let Some(promise) = self.ready_promise.borrow().as_ref() {
++            return promise.root(cx);
++        }
++        let promise = Promise::new(cx, &self.global());
++        *self.ready_promise.safe_borrow_mut(cx.no_gc()) = Some(promise.to_traced());
++        if !self.Pending() {
++            promise.resolve_native(cx, &self);
++        }
++        promise
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#play-an-animation>
++    fn Play(&self) -> Fallible<()> {
++        let rate = *self.playback_rate.get();
++        let current = self.current_time();
++        let end = self.effect_end();
++        let seek = if rate >= 0.0 && current.is_none_or(|time| time < 0.0 || time >= end) {
++            Some(0.0)
++        } else if rate < 0.0 && current.is_none_or(|time| time <= 0.0 || time > end) {
++            if end.is_infinite() {
++                return Err(Error::InvalidState(None));
++            }
++            Some(end)
++        } else {
++            None
++        };
++        if seek.is_some() {
++            self.hold_time.set(seek);
++        }
++        if self.hold_time.get().is_some() {
++            self.start_time.set(None);
++        } else if self.pending_task.get() != Some(PendingTask::Pause) {
++            return Ok(());
++        }
++        self.schedule_task(PendingTask::Play);
++        Ok(())
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#pause-an-animation>
++    fn Pause(&self) -> Fallible<()> {
++        if self.PlayState() == AnimationPlayState::Paused {
++            return Ok(());
++        }
++        if self.current_time().is_none() {
++            let seek = if *self.playback_rate.get() < 0.0 {
++                self.effect_end()
++            } else {
++                0.0
++            };
++            if seek.is_infinite() {
++                return Err(Error::InvalidState(None));
++            }
++            self.hold_time.set(Some(seek));
++        }
++        self.schedule_task(PendingTask::Pause);
++        Ok(())
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#finish-an-animation>
++    fn Finish(&self, cx: &mut JSContext) -> Fallible<()> {
++        let rate = *self.playback_rate.get();
++        let limit = if rate > 0.0 { self.effect_end() } else { 0.0 };
++        if rate == 0.0 || limit.is_infinite() {
++            return Err(Error::InvalidState(None));
++        }
++        self.silently_set_current_time(limit);
++        if self.start_time.get().is_none() &&
++            let Some(now) = self.timeline_time()
++        {
++            self.start_time.set(Some(now - limit / rate));
++            if self.pending_task.get() == Some(PendingTask::Pause) {
++                self.hold_time.set(None);
++            }
++        }
++        if self.start_time.get().is_some() {
++            self.complete_pending_task(cx);
++        }
++        self.update_finished_state(true);
++        Ok(())
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
++    fn Cancel(&self, cx: &mut JSContext) {
++        if self.pending_task.take().is_some() {
++            let ready = self
++                .ready_promise
++                .borrow_mut()
++                .take()
++                .map(|promise| promise.root(cx));
++            if let Some(ready) = ready {
++                ready.reject_error(cx, Error::Abort(None));
++                ready.set_promise_is_handled(cx);
++            }
++        }
++        self.start_time.set(None);
++        self.hold_time.set(None);
++        self.previous_current_time.set(None);
++    }
+ }
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 3def9ec13eabc8912ef9e90ca4b7e83f6bbb5893..1d2c5821bb8f75f0e9e7799ef6edc7498091f0ec 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -12,7 +12,8 @@ use std::time::Duration;
+ 
+ use cssparser::ToCss;
+ use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
+-use js::context::NoGC;
++use indexmap::IndexSet;
++use js::context::{JSContext, NoGC};
+ use layout_api::AnimatingImages;
+ use libc::c_void;
+ use paint_api::ImageUpdate;
+@@ -22,9 +23,11 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::refcounted::Trusted;
++use script_bindings::trace::CustomTraceable;
+ use serde::{Deserialize, Serialize};
+ use servo_base::id::PipelineId;
+ use servo_constellation_traits::ScriptToConstellationMessage;
++use smallvec::SmallVec;
+ use style::animation::{
+     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
+     KeyframesIterationState, Transition,
+@@ -47,6 +50,7 @@ use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::event::Event;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+ use crate::dom::transitionevent::TransitionEvent;
++use crate::dom::types::{Animation as WebAnimation, Document};
+ use crate::dom::window::Window;
+ use crate::event_loop::script_thread::with_script_thread;
+ 
+@@ -67,6 +71,9 @@ pub(crate) struct AnimationManager {
+     /// Whether or not we have animations that are running.
+     has_running_animations: Cell<bool>,
+ 
++    /// Lazily allocated while script-triggered playback needs a frame.
++    web_animations: DomRefCell<Option<Box<IndexSet<Dom<WebAnimation>>>>>,
++
+     /// A map of nodes with in-progress CSS transitions or pending events.
+     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
+ 
+@@ -93,6 +100,7 @@ impl AnimationManager {
+             sets: Default::default(),
+             animating_images: Default::default(),
+             has_running_animations: Cell::new(false),
++            web_animations: Default::default(),
+             rooted_animation_nodes: Default::default(),
+             rooted_image_nodes: Default::default(),
+             pending_events: Default::default(),
+@@ -111,6 +119,7 @@ impl AnimationManager {
+ 
+     pub(crate) fn clear(&self) {
+         self.sets.sets.write().clear();
++        *self.web_animations.borrow_mut() = None;
+         self.animating_images.write().node_to_state_map.clear();
+         self.rooted_animation_nodes.borrow_mut().clear();
+         self.rooted_image_nodes.borrow_mut().clear();
+@@ -338,7 +347,8 @@ impl AnimationManager {
+     }
+ 
+     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
+-        let has_running_animations = self.has_running_animations.get();
++        let has_running_animations =
++            self.has_running_animations.get() || self.web_animations.borrow().is_some();
+         let has_pending_events = !self.pending_events.borrow().is_empty();
+ 
+         // Do not send the AnimationCallbacksAbsent state until all pending
+@@ -352,6 +362,47 @@ impl AnimationManager {
+         ));
+     }
+ 
++    pub(crate) fn track_web_animation(&self, window: &Window, animation: &WebAnimation) {
++        let was_empty = {
++            let mut tracked = self.web_animations.borrow_mut();
++            let set = tracked.get_or_insert_with(Default::default);
++            let was_empty = set.is_empty();
++            set.insert(Dom::from_ref(animation));
++            was_empty
++        };
++        if was_empty {
++            self.handle_animation_presence_or_pending_events_change(window);
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events>
++    pub(crate) fn update_web_animations(&self, cx: &mut JSContext, document: &Document) {
++        // Resolving a ready promise can run script. Keep an ordered snapshot
++        // without holding a DOM borrow or a Stylo lock across the call.
++        let animations: SmallVec<[DomRoot<WebAnimation>; 8]> = {
++            let tracked = self.web_animations.borrow();
++            let Some(tracked) = tracked.as_ref() else {
++                return;
++            };
++            tracked.iter().map(Dom::as_rooted).collect()
++        };
++        for animation in animations {
++            if animation.needs_tick_for(document) {
++                animation.tick(cx);
++            }
++        }
++
++        let mut tracked = self.web_animations.borrow_mut();
++        if let Some(set) = tracked.as_mut() {
++            set.retain(|animation| animation.needs_tick_for(document));
++            if set.is_empty() {
++                *tracked = None;
++                drop(tracked);
++                self.handle_animation_presence_or_pending_events_change(document.window());
++            }
++        }
++    }
++
+     pub(crate) fn running_animation_count(&self) -> usize {
+         self.sets
+             .sets
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 849118c35459b3b53b4e61bb0f4a7a587a938abe..ba92ea00306bbae2bf0fd69c9e49677be8ff2290 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5738,6 +5738,7 @@ impl Document {
+         self.animation_manager
+             .update_for_new_timeline_value(&self.window, current_timeline_value);
+         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
++        self.animation_manager.update_web_animations(cx, self);
+ 
+         // > 3. Perform a microtask checkpoint.
+         self.window().perform_a_microtask_checkpoint(cx);
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 8606de66d9aea6d7e28c82d398b23c7326ec7f72..a98c454f3dcdab51323ed09d98d455db6c64c916 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5582,7 +5582,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+             animation.SetId(id);
+         }
+ 
+-        // TODO: Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
++        // Step 6. Play the animation with auto-rewind enabled.
++        animation.Play()?;
+ 
+         // Step 7. Return animation.
+         Ok(animation)
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index fdb5fd4a2569622a4f448bb179bdfd04c532bf00..41e101c7c3d0cf9bdb0f7f7222733a38175fdf2a 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -35,6 +35,10 @@ DOMInterfaces = {
+     'no_gc': ['GetFloatFrequencyData', 'GetByteFrequencyData', 'GetFloatTimeDomainData', 'GetByteTimeDomainData', 'SetFftSize', 'SetMinDecibels', 'SetMaxDecibels', 'SetSmoothingTimeConstant']
+ },
+ 
++'Animation': {
++    'cx': ['SetCurrentTime', 'SetStartTime', 'SetPlaybackRate', 'Ready', 'Cancel', 'Finish'],
++},
++
+ 'Attr': {
+     'implicitCxSetters': True,
+ },
+diff --git a/components/script_bindings/webidls/Animation.webidl b/components/script_bindings/webidls/Animation.webidl
+index 0b4af8b78e7b9671167145361e635d3261219298..3696205e23563c43f8f15eff0099595bb1494784 100644
+--- a/components/script_bindings/webidls/Animation.webidl
++++ b/components/script_bindings/webidls/Animation.webidl
+@@ -17,16 +17,16 @@ interface Animation : EventTarget {
+      readonly attribute AnimationPlayState       playState;
+      readonly attribute double?                  overallProgress;
+   // readonly attribute AnimationReplaceState    replaceState;
+-  // readonly attribute boolean                  pending;
+-  // readonly attribute Promise<Animation>       ready;
++     readonly attribute boolean                  pending;
++     readonly attribute Promise<Animation>       ready;
+   // readonly attribute Promise<Animation>       finished;
+   //          attribute EventHandler             onfinish;
+   //          attribute EventHandler             oncancel;
+   //          attribute EventHandler             onremove;
+-  // undefined cancel();
+-  // undefined finish();
+-  // undefined play();
+-  // undefined pause();
++  undefined cancel();
++  [Throws] undefined finish();
++  [Throws] undefined play();
++  [Throws] undefined pause();
+   // undefined updatePlaybackRate(double playbackRate);
+   // undefined reverse();
+   // undefined persist();

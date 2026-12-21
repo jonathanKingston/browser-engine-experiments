@@ -1,0 +1,162 @@
+Subject: [PATCH] servo: Send pagehide before replacing the active document
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 4dd7ff42ee2796c15127d0e2e01674e5c11d60bc..9d4bf52a0262524d7bca97a5dbe8738fef7d4922 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -2585,15 +2585,18 @@ impl Document {
+         can_unload
+     }
+ 
+-    /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
+-    pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
+-        if self.window_detached() {
+-            return;
++    /// Fire pagehide while the outgoing Document is still the target of
++    /// the WindowProxy. The later unload message observes page_showing
++    /// already cleared and continues with the remaining cleanup steps.
++    pub(crate) fn hide_for_replacement(&self, cx: &mut JSContext) {
++        if self.page_showing.get() {
++            self.incr_ignore_opens_during_unload_counter();
++            self.hide_page(cx);
++            self.decr_ignore_opens_during_unload_counter();
+         }
++    }
+ 
+-        // TODO: Step 1, increase the event loop's termination nesting level by 1.
+-        // Step 2
+-        self.incr_ignore_opens_during_unload_counter();
++    fn hide_page(&self, cx: &mut JSContext) {
+         // Step 3-6 If oldDocument's page showing is true:
+         if self.page_showing.get() {
+             // Set oldDocument's page showing to false.
+@@ -2614,6 +2617,18 @@ impl Document {
+             // Step 6 Update the visibility state of oldDocument to "hidden".
+             self.update_visibility_state(cx, DocumentVisibilityState::Hidden);
+         }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
++    pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
++        if self.window_detached() {
++            return;
++        }
++
++        // TODO: Step 1, increase the event loop's termination nesting level by 1.
++        // Step 2
++        self.incr_ignore_opens_during_unload_counter();
++        self.hide_page(cx);
+         // Step 7
+         if !self.fired_unload.get() {
+             let event = Event::new(
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index a8f59d982f00cad5c71da4b0333c7fe87e469eb8..5f9284f977bd4aca76f32ef51d536466e490aafb 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3342,7 +3342,42 @@ impl ScriptThread {
+         };
+ 
+         let load = self.incomplete_loads.borrow_mut().remove(idx);
+-        metadata.map(|meta| self.load(cx, meta, load, origin, inherited_cookie_url))
++        let metadata = metadata?;
++
++        // Obtain the outgoing document before installing the new Window.
++        // Only a local active document can be hidden synchronously. For an
++        // out-of-process navigation the old event loop handles unload.
++        let previous =
++            obtain_a_browsing_context(&self.window_proxies, load.browsing_context_id, &origin)
++                .and_then(|proxy| proxy.document());
++        if let Some(document) = previous.as_deref() &&
++            !document.is_initial_about_blank() &&
++            document.is_fully_active()
++        {
++            document.hide_for_replacement(cx);
++            // A pagehide or visibilitychange listener can detach the frame.
++            if document
++                .browsing_context()
++                .and_then(|proxy| proxy.document())
++                .as_deref() !=
++                Some(document)
++            {
++                let _ = self.senders.pipeline_to_constellation_sender.send((
++                    webview_id,
++                    pipeline_id,
++                    ScriptToConstellationMessage::AbortLoadUrl,
++                ));
++                return None;
++            }
++        }
++        Some(self.load(
++            cx,
++            metadata,
++            load,
++            origin,
++            inherited_cookie_url,
++            previous.as_deref(),
++        ))
+     }
+ 
+     /// Handles a request for the window title.
+@@ -3620,6 +3655,7 @@ impl ScriptThread {
+         incomplete: InProgressLoad,
+         origin: MutableOrigin,
+         inherited_cookie_url: Option<ServoUrl>,
++        previous_document: Option<&Document>,
+     ) -> DomRoot<Document> {
+         let webview_id = incomplete.webview_id();
+         let script_to_constellation_chan = ScriptToConstellationChan {
+@@ -3677,16 +3713,8 @@ impl ScriptThread {
+         // <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
+         // Step 3. Let creationURL be navigationParams's response's URL.
+         let creation_url = final_url.clone();
+-        // Step 1. Obtain the browsing context before installing the new window.
+-        let previous_document = obtain_a_browsing_context(
+-            &self.window_proxies,
+-            incomplete.browsing_context_id,
+-            &origin,
+-        )
+-        .and_then(|proxy| proxy.document());
+-        let activation =
+-            ActivationData::new(&origin, previous_document.as_deref(), &incomplete.load_data);
+-        let window = match window_for_replacement(previous_document.as_deref(), &origin) {
++        let activation = ActivationData::new(&origin, previous_document, &incomplete.load_data);
++        let window = match window_for_replacement(previous_document, &origin) {
+             Some(window) => {
+                 window.set_up_a_window_environment_settings_object(
+                     self.layout_factory
+@@ -3843,7 +3871,7 @@ impl ScriptThread {
+ 
+         // Step 10. Set window's associated Document to document.
+         window.init_document(&document);
+-        if let Some(previous) = previous_document.as_deref() &&
++        if let Some(previous) = previous_document &&
+             previous.window() == &*window &&
+             let Some(history) = previous.existing_history()
+         {
+@@ -4324,12 +4352,20 @@ impl ScriptThread {
+             },
+         };
+ 
+-        let mut incomplete_parser_contexts = self.incomplete_parser_contexts.0.borrow_mut();
+-        let parser = incomplete_parser_contexts
+-            .iter_mut()
+-            .find(|&&mut (pipeline_id, _)| pipeline_id == id);
+-        if let Some(&mut (_, ref mut ctxt)) = parser {
+-            ctxt.process_response(self, cx, fetch_metadata);
++        // Processing a response can dispatch pagehide. Its handlers may
++        // initiate other loads, so release the list before running script.
++        let contexts = &self.incomplete_parser_contexts.0;
++        let Some(index) = contexts
++            .borrow()
++            .iter()
++            .position(|(pipeline_id, _)| *pipeline_id == id)
++        else {
++            return;
++        };
++        let (_, mut context) = contexts.borrow_mut().swap_remove(index);
++        context.process_response(self, cx, fetch_metadata);
++        if !self.task_queue.is_pipeline_closed(&id) {
++            contexts.borrow_mut().push((id, context));
+         }
+     }
+ 

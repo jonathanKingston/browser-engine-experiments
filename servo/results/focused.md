@@ -260,3 +260,27 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [filteroutsets](focused/filteroutsets.json.gz) | 277 / 495 (55.96%) | 282 / 495 (56.97%) | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | [gridbreaks – parallelflow](focused/parallelflow.json.gz) | 470 / 1,335 (35.21%) | 506 / 1,335 (37.90%) | 36 | 0 | 28 | 0 | 0 | 0 | 0 | 0 |
 | [siblingmatch](focused/siblingmatch.json.gz) | 787 / 882 (89.23%) | 788 / 882 (89.34%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [mathmlleading](focused/mathmlleading.json.gz) | 249 / 308 (80.84%) | 251 / 308 (81.49%) | 2 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [navinitialentries – navframedetach](focused/navframedetach.json.gz) | 130 / 170 (76.47%) | 142 / 170 (83.53%) | 13 | 1 | 10 | 0 | 13 | 1 | 0 | 0 |
+| [navtimingtype – naverrorurl](focused/naverrorurl.json.gz) | 125 / 178 (70.22%) | 134 / 178 (75.28%) | 9 | 0 | 8 | 0 | 9 | 0 | 2 | 0 |
+| [embeddedcache – renderembed](focused/renderembed.json.gz) | 189 / 425 (44.47%) | 226 / 425 (53.18%) | 38 | 1 | 34 | 1 | 69 | 1 | 0 | 0 |
+| [svgimageview – svgviewfragment](focused/svgviewfragment.json.gz) | 186 / 367 (50.68%) | 201 / 367 (54.77%) | 15 | 0 | 11 | 0 | 0 | 0 | 0 | 0 |
+| [linebudget – lineclampstyle](focused/lineclampstyle.json.gz) | 669 / 1,206 (55.47%) | 736 / 1,206 (61.03%) | 72 | 5 | 2 | 5 | 25 | 0 | 0 | 0 |
+| [navprecommit – navjsabort](focused/navjsabort.json.gz) | 49 / 83 (59.04%) | 73 / 83 (87.95%) | 24 | 0 | 0 | 0 | 35 | 0 | 0 | 0 |
+| [animationauto – animationkeyframeduration](focused/animationkeyframeduration.json.gz) | 21 / 29 (72.41%) | 23 / 29 (79.31%) | 2 | 0 | 1 | 0 | 7 | 0 | 0 | 0 |
+| [animationclock – animationdurationcalc](focused/animationdurationcalc.json.gz) | 15 / 38 (39.47%) | 19 / 38 (50.00%) | 4 | 0 | 4 | 0 | 9 | 0 | 0 | 0 |
+| [animationnullable – animationprogress](focused/animationprogress.json.gz) | 6 / 50 (12.00%) | 6 / 50 (12.00%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [objectrender](focused/objectrender.json.gz) | 226 / 425 (53.18%) | 227 / 425 (53.41%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [canvasmath](focused/canvasmath.json.gz) | 45 / 52 (86.54%) | 47 / 52 (90.38%) | 2 | 0 | 2 | 0 | 2 | 0 | 2 | 0 |
+| [clampwidgets – legacyclamp](focused/legacyclamp.json.gz) | 736 / 1,206 (61.03%) | 738 / 1,206 (61.19%) | 7 | 5 | 7 | 1 | 5 | 0 | 0 | 0 |
+| [animationplay – animationqueriesupstream](focused/animationqueriesupstream.json.gz) | 1 / 58 (1.72%) | 1 / 58 (1.72%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [animationnames – animationcssobjectsembed](focused/animationcssobjectsembed.json.gz) | 10 / 53 (18.87%) | 10 / 53 (18.87%) | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [animationoffsetstrings – animationpseudoselectors](focused/animationpseudoselectors.json.gz) | 6 / 54 (11.11%) | 6 / 54 (11.11%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [navpagehide – navgeneration](focused/navgeneration.json.gz) | 107 / 169 (63.31%) | 110 / 169 (65.09%) | 3 | 0 | 3 | 0 | 3 | 0 | 0 | 0 |
+| [navredirectstate – navscrollgen](focused/navscrollgen.json.gz) | 121 / 154 (78.57%) | 125 / 154 (81.17%) | 4 | 0 | 0 | 0 | 14 | 0 | 1 | 0 |
+| [animationcssseek – animationscript](focused/animationscript.json.gz) | 7 / 90 (7.78%) | 7 / 90 (7.78%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [animationtransitionkeys – animationoverride](focused/animationoverride.json.gz) | 7 / 54 (12.96%) | 7 / 54 (12.96%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [startingstyleomautospace – startingstyleexperimentalautospace](focused/startingstyleexperimentalautospace.json.gz) | 10 / 29 (34.48%) | 15 / 29 (51.72%) | 5 | 0 | 4 | 0 | 15 | 0 | 0 | 0 |
+| [strutfont](focused/strutfont.json.gz) | 922 / 1,280 (72.03%) | 923 / 1,280 (72.11%) | 3 | 2 | 3 | 2 | 2 | 0 | 0 | 0 |
+| [animationidleframes](focused/animationidleframes.json.gz) | 13 / 71 (18.31%) | 13 / 71 (18.31%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [clampbutton](focused/clampbutton.json.gz) | 738 / 1,206 (61.19%) | 741 / 1,206 (61.44%) | 3 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |

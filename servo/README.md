@@ -550,6 +550,79 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
 490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
 491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing.
+492. **Use the computed line gap for MathML baselines.** Align the math strut with the same optional gap used by normal line height.
+493. **Carry same-origin initial history through document replacement.** Keep exposed entries when the initial blank document is replaced without sharing them across origins.
+494. **Dispatch navigation for inline frame documents.** Apply replacement rules to srcdoc loads and recheck the frame after running navigation handlers.
+495. **Replace the sole initial blank entry on history updates.** Use the document’s initial state even if an earlier history update changed the displayed URL.
+496. **Cancel pending navigation when a child frame is removed.** Notify the constellation before callbacks can reconnect the frame and settle outstanding navigation promises.
+497. **Keep the original navigation timing type.** Report the load that created the document independently of subsequent same-document traversals.
+498. **Preserve exception details on navigation errors.** Reuse the script error report to populate the navigation error event.
+499. **Use replacement semantics for JavaScript URL loads.** Keep the active entry in place when a JavaScript navigation replaces its document.
+500. **Retain the document URL for deferred navigation errors.** Fall back to the active URL for asynchronous aborts without a scripted caller.
+501. **Partition embedded image lookups by request destination.** Keep pending, successful and failed object loads distinct from ordinary image requests to the same URL.
+502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure.
+503. **Load raster image resources for embed elements.** Reuse the embedded image request state and ignore stale callbacks after a source change.
+504. **Update rendered embed elements after reflow.** Track connected elements and respond to visibility changes without forcing a style flush during setup.
+505. **Honor named views in external SVG images.** Carry the fragment through image decoding and select a matching view in the parsed SVG.
+506. **Use the embedding viewport for SVG view selection.** Use the default object size when the document supplies no dimensions.
+507. **Compose explicit SVG view transforms.** Resolve the fragment transform in view coordinates before the final viewport fit.
+508. **Count visible lines in a clamped inline formatting context.** Stop producing lines at the requested limit while excluding phantom lines.
+509. **Make room for the block ellipsis on the last visible line.** Use the existing text shaping and placement logic for the anonymous marker.
+510. **Connect line clamping to Servo’s experimental preferences.** Enable Stylo’s line clamp values for the experimental configuration.
+511. **Wait for navigation precommit handlers before updating history.** Resume the pending history operation only after the handler promises settle.
+512. **Abort interrupted navigation on a JavaScript URL load.** Use the existing cancellation path even though the new URL does not dispatch a navigate event.
+513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto.
+514. **Restrict animation duration declarations to style rules.** Apply Stylo’s rule type check when parsing keyframe declarations.
+515. **Relate constructed timelines to the document clock.** Offset the document time sample by each timeline’s origin.
+516. **Update animation timeline time with each rendering sample.** Share the frame’s timestamp across time queries during an update.
+517. **Expose unresolved duration on document timelines.** Return the nullable duration defined for timelines without a fixed end.
+518. **Retain the animation identifier and supplied timeline.** Root the supplied timeline while reading script-controlled keyframe options.
+519. **Validate effect timing through the existing timing update path.** Use the same defaults, easing parser and range checks during construction and updates.
+520. **Calculate active duration and effect end time.** Handle zero durations and iteration counts before multiplying by an infinite value.
+521. **Preserve nullable WebIDL union elements in native sequences.** Wrap the element type before constructing the native sequence type.
+522. **Read and replace effect keyframes.** Use the existing CSS parsing machinery and distribute missing offsets when exposing the frames.
+523. **Connect keyframe effects to targets and pseudo-elements.** Validate pseudo selectors when constructing or retargeting an effect.
+524. **Expose effect and iteration composite operations.** Retain the selected compositing modes across effect updates.
+525. **Copy keyframe effect timing and declarations.** Preserve specified CSS values when constructing an effect from an existing one.
+526. **Maintain the association between an animation and its effect.** Detach the prior animation before assigning a shared effect to a new owner.
+527. **Associate the reflected document with its default timeline.** Use document activity to determine whether a timeline can supply a sample.
+528. **Resolve animation time from start and hold times.** Account for inactive timelines and playback direction during seeks.
+529. **Calculate effect phase and iteration progress.** Apply fill, direction and endpoint rules when computing the active time.
+530. **Track object image visibility alongside embed elements.** Use the post-layout update path for both elements so hidden objects retain their fallback behavior.
+531. **Resolve math font size on offscreen canvases.** Use the unchanged inherited size when there is no change in math depth. This avoids treating the math keyword as an absolute font size.
+532. **Keep anonymous form control contents independent of outer line limits.** Exclude fieldsets, native controls and single-line inputs from the inline limit.
+533. **Ignore trailing phantom lines when deciding whether to truncate.** Treat a forced break with only phantom lines remaining as the final break.
+534. **Respect the legacy line clamp declaration in the cascade.** Keep the distinction between the two spellings so a legacy declaration can clear a standard clamp on an ordinary block.
+535. **Run play and pause tasks on the animation timeline.** Schedule pending tasks on animation ticks and update start and hold times at the ready sample.
+536. **Preserve the current animation sample across rate changes.** Track pending playback rates and apply them at the corresponding ready time.
+537. **Keep ready and finished promises in sync with play state.** Retain promise identity until the corresponding state transition and store the new state before invoking callbacks.
+538. **Expose playback event timing to script.** Construct playback events with current and timeline times using the existing event bindings.
+539. **Queue finish and cancel events for playback updates.** Use the sampled timeline time when collecting events for delivery.
+540. **Collect current animations for documents and elements.** Maintain target registrations and sort query results in composite order.
+541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names.
+542. **Preserve script identity across CSS animation updates.** Keep a lazily assigned identifier and expose the easing used for sampling.
+543. **Expose live CSS animations and transitions to script.** Create DOM objects when queried and keep the existing style-driven effects synchronized with them.
+544. **Parse string offsets with CSS numeric syntax.** Use the numeric parser for offsets and reject invalid strings before replacing keyframes.
+545. **Validate pseudo-element targets independently of rendering.** Use the pseudo-selector grammar to check targets even when they have no generated box.
+546. **Send pagehide before replacing the active document.** Dispatch the event against the outgoing document while its realm is still available.
+547. **Distinguish a new history navigation from an old pending load.** Carry the request sequence through callbacks so an older response cannot supersede a new navigation.
+548. **Refresh destination state when an intercepted navigation redirects.** Use the redirected entry state for the destination exposed to script.
+549. **Discard forward history consistently after a new entry.** Use a shared truncation path for same-document pushes and new documents.
+550. **Notify affected frames when forward entries are discarded.** Queue disposal events after updating each frame’s exposed entries.
+551. **Respect script scrolls made during history traversal.** Check the viewport scroll generation before applying a pending restoration.
+552. **Synchronize script playback changes with style effects.** Propagate seeks and pause changes while retaining the original style effect.
+553. **Return computed values for CSS-generated keyframes.** Expose computed declarations for style effects without changing the authored keyframes of script effects.
+554. **Sample script effects into the existing animation cascade.** Apply interpolated properties to the registered target and remove prior samples when the effect stops applying.
+555. **Expose the computed endpoints of CSS transitions.** Retain both endpoint values for keyframe queries.
+556. **Refresh CSS keyframes after pending style changes.** Synchronize style before reading keyframe rules from script.
+557. **Maintain composite order when script replaces a style effect.** Use the effect’s source for its declarations while retaining the original animation class for sorting.
+558. **Expose starting style rules in the CSS object model.** Connect nested rule lists, serialization and mutation to the existing grouping rule machinery.
+559. **Compute starting styles when a box first renders.** Use the previous rendering state to decide when starting declarations participate in style calculation.
+560. **Resolve starting styles for generated pseudo-elements.** Use the originating element’s starting style when resolving the inherited values of a new pseudo-element.
+561. **Enable starting styles in the experimental configuration.** Use the existing preference so ordinary builds keep their current default.
+562. **Resolve the root line strut after shaping ordinary text.** Look up the root font early only when text autospace needs its advance during segmentation.
+563. **Schedule animation work on otherwise idle frames.** Check tracked effects and pending events in the existing frame scheduling path without changing its cadence.
+564. **Apply line limits to button content.** Reuse the distinction between compressible controls and buttons when checking the line limit.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -814,6 +887,22 @@ The input pattern test that previously exceeded the runner watchdog now finishes
 
 Navigation is experimental. The combined run recorded 29 new timeouts on pages with failing assertions at stage 394. The tests include cross-window events, interrupted navigation and traversal after restoration. A timeout remains a failure even when other assertions improve.
 
+### Rechecking stages 492–564
+
+The [stage 492 comparison](results/batches/siblingsubtree-mathmlleading.json.gz) returned to the same 608 URLs selected for the earlier comparison. It gained 532 page passes and 1,600 assertion passes from stage 394 with no lost passes in that run. It still recorded 29 new timeouts on previously failing pages. These selected results do not estimate the full score.
+
+The MathML font correction fixed both offscreen Canvas crashes. On the [12 new crash reports at stage 394](results/batches/siblingsubtree-canvasmath.json.gz), only these two repeated before the fix. Both passed afterwards. With the experimental MathML setting unchanged, repeated page and worker probes also measured the same text widths and alpha values as an explicit 10px font.
+
+The [embedded image comparison](results/batches/naverrorurl-objectrender.json.gz) covered 425 URLs, including CSP and image loading checks. It gained 38 page and 69 assertion passes with no losses. The first object change started loading an image on a hidden object. Waiting for the rendered state restored that assertion. The cache keeps destination-specific results separate. The image cache suite passed 17 tests before and 18 after, including the added partition check.
+
+The [line clamp comparison](results/batches/svgviewfragment-clampbutton.json.gz) gained 72 page and 30 assertion passes on 1,206 URLs with no losses. Counting phantom lines and applying outer limits to control contents had caused five page losses in the first attempt. Three button passes returned when button text was allowed to wrap normally. Two intermediate matches involving legacy vertical boxes still fail. Implementing the legacy cascade alone does not implement their layout.
+
+The [font timing repeat](results/batches/startingstyleexperimentalautospace-strutfont.json.gz) isolates a regression introduced at stage 399. The root font lookup moved before shaping even without text autospace. Stage 562 delays that lookup for ordinary text. In 27 paired launches with controlled font delivery, the number of mixed-height results fell from ten to zero. An additional eight single-threaded trials all went from mixed to consistent. The original flex test recovered both assertions in four paired reruns. Four other flex reference pages varied in the broad pair, then matched on each build in all four smaller comparisons.
+
+The precommit traversal test involving window.stop lost an assertion in the first frame removal run. Three isolated pairs passed on both builds. A nowrap assertion varied during the button run and kept its prior result in all three repeats.
+
+The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
+
 ### Source formatting and measured revisions
 
 For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
@@ -911,3 +1000,11 @@ The [full gridaxes run](results/full/gridaxes.json.xz) passed 97,522 of 128,648 
 The [paired rerun](results/batches/svgroot-gridaxes.json.gz) covers all 43 pages with a lost pass or a newly reported error, timeout or crash. Seven of 25 lost page passes repeated, along with eight of 65 lost assertions. The page losses were four reversed flex cases, two wrap-inside cases and one iframe timing case. The assertion losses involved the iframe, four encoding checks and three SVG path checks. The path test reuses element IDs and leaves a stylesheet behind when an earlier assertion fails. All original outcomes remain in the score.
 
 Six URLs reported a crash, down from 40. Three also crashed at stage 159. None of the three newly reported crashes repeated on the paired selection. Two of the recurring reports are [watchdog timeouts](results/recurring.csv) involving mutation during unload and form validation. These still count as crashes.
+
+### First 394 patches
+
+The [full siblingsubtree run](results/full/siblingsubtree.json.xz) passed 98,575 of 128,648 URLs (76.62%). From stage 265, 1,095 pages gained a pass and 42 lost one. The Chrome and Safari intersection gained 783 and lost 19, reaching 84,668 of 95,184 (88.95%). Individual assertions gained 9,085 passes and lost 97. Both builds use the same Servo and WPT revisions. The [support table](results/progress.md) counts each URL once, using the macOS run.
+
+The [paired rerun](results/batches/gridaxes-siblingsubtree.json.gz) covered all 67 pages that lost a pass at either level or newly reported an error, timeout or crash. It reproduced 24 of the 42 page losses and 21 of the 97 assertion losses. In three Canvas layer tests the test pixels never changed. Both builds lack `beginLayer`, and the reference started painting shadows. Those losses remain in the score.
+
+Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred at stage 265. Two of the 12 new reports reproduced in the paired run. Both involve `font-size: math` on an offscreen canvas, on the page and in a worker. Toggling the MathML preference at the boundary reproduced the failure independently of the Canvas shadow and pattern patches.
