@@ -1,0 +1,299 @@
+Subject: Select density candidates for img srcset and scale intrinsic dimensions
+Reference: tinybrowser-dev/blitz contributors
+https://github.com/tinybrowser-dev/blitz/blob/83f5b271bdc84c24b9bf200587cad07e5ec2c287/packages/blitz-dom/src/srcset.rs
+Independent implementation using Blitz's image loading and device change paths.
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 0895d82..e358f02 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -425,6 +425,10 @@ pub struct BaseDocument {
+     /// elements without re-fetching from the network.
+     pub(crate) image_cache: HashMap<String, ImageData>,
+ 
++    /// The current selection for each in-document responsive image. Device
++    /// changes only need to revisit these nodes.
++    pub(crate) responsive_images: HashMap<NodeId, crate::srcset::ImageSource>,
++
+     /// Tracks in-flight image requests. When an image is being fetched, additional
+     /// requests for the same URL are queued here instead of starting new fetches.
+     pub(crate) pending_images: HashMap<String, PendingImage>,
+@@ -613,6 +617,7 @@ impl BaseDocument {
+             deferred_construction_nodes: Vec::new(),
+             image_cache: HashMap::new(),
+             pending_images: HashMap::new(),
++            responsive_images: HashMap::new(),
+             pending_style_image_nodes: Vec::new(),
+             pending_critical_resources: HashSet::new(),
+             controls_to_form: HashMap::new(),
+@@ -834,10 +839,19 @@ impl BaseDocument {
+         self.get_node(node_id)
+             .filter(|node| node.flags.is_in_document())
+             .and_then(|node| node.element_data())
+-            .and_then(|el| el.image_source_attr())
+-            .filter(|src| !src.is_empty())
+-            .and_then(|src| self.resolve_url(src))
+-            .is_some_and(|resolved| resolved.as_str() == request_url)
++            .is_some_and(|element| {
++                if let Some(source) = self.responsive_images.get(&node_id) {
++                    return source
++                        .url
++                        .as_ref()
++                        .is_some_and(|url| url.as_str() == request_url);
++                }
++                element
++                    .image_source_attr()
++                    .filter(|src| !src.is_empty())
++                    .and_then(|src| self.resolve_url(src))
++                    .is_some_and(|resolved| resolved.as_str() == request_url)
++            })
+     }
+ 
+     pub fn favicon_url(&self) -> Option<String> {
+@@ -2963,6 +2977,14 @@ impl BaseDocument {
+             old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
+         self.restyle_for_device_change(viewport_units_changed);
+ 
++        if !self.responsive_images.is_empty() {
++            let images: Vec<_> = self.responsive_images.keys().copied().collect();
++            let mut mutator = self.mutate();
++            for id in images {
++                mutator.load_image(id);
++            }
++        }
++
+         if viewport_size_changed && std::mem::replace(&mut self.viewport_initialized, true) {
+             self.queue_ua_event(
+                 self.root_node().id,
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 9d30572..2d269f7 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -274,7 +274,7 @@ impl LayoutPassState<'_> {
+         block_ctx: Option<&mut BlockContext<'_>>,
+     ) -> taffy::tree::LayoutOutput {
+         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
+-        let node = &mut self.nodes[dom_node_id(node_id)];
++        let node = &mut self.doc.nodes[dom_node_id(node_id)];
+ 
+         let font_styles = node.primary_styles().map(|style| {
+             use style::values::computed::font::LineHeight;
+@@ -524,6 +524,14 @@ impl LayoutPassState<'_> {
+                         _ => unreachable!(),
+                     };
+ 
++                    let mut intrinsic_sizes = intrinsic_sizes;
++                    if let Some(source) = self.doc.responsive_images.get(&node.id) {
++                        intrinsic_sizes.width =
++                            intrinsic_sizes.width.map(|width| width / source.density);
++                        intrinsic_sizes.height =
++                            intrinsic_sizes.height.map(|height| height / source.density);
++                    }
++
+                     // A replaced element's intrinsic size is a physical length, so
+                     // `zoom` scales it like any other used length; a `width: auto`
+                     // image inside a `zoom: 4` box is four times its intrinsic size
+diff --git a/packages/blitz-dom/src/lib.rs b/packages/blitz-dom/src/lib.rs
+index 499b4d5..ea2e71d 100644
+--- a/packages/blitz-dom/src/lib.rs
++++ b/packages/blitz-dom/src/lib.rs
+@@ -59,6 +59,7 @@ mod resolved_style;
+ /// Scrolling of nodes and the viewport, and scroll animations.
+ mod scrolling;
+ mod selection;
++mod srcset;
+ /// Implementations that interact with servo's style engine
+ mod stylo;
+ mod stylo_to_cursor_icon;
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 55a1668..e3f35bf 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -466,7 +466,8 @@ impl DocumentMutator<'_> {
+ 
+         if (tag, attr) == tag_and_attr!("input", "checked") {
+             set_input_checked_state(element, value.to_string());
+-        } else if (tag, attr) == tag_and_attr!("img", "src")
++        } else if (*tag == local_name!("img")
++            && matches!(*attr, local_name!("src") | local_name!("srcset")))
+             || (cfg!(feature = "svg")
+                 && matches!(
+                     element.name.expanded(),
+@@ -609,9 +610,11 @@ impl DocumentMutator<'_> {
+         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
+             // Fall back to loading from the `src` attribute (if any)
+             self.load_iframe(node_id);
+-        } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
+-            self.doc.remove_pending_image_waiter(node_id);
+-            self.doc.nodes[node_id].clear_image_data();
++        } else if *tag == local_name!("img")
++            && matches!(*attr, local_name!("src") | local_name!("srcset"))
++            && node_is_in_document
++        {
++            self.load_image(node_id);
+         }
+         if matches!(
+             name.expanded(),
+@@ -784,6 +787,7 @@ impl DocumentMutator<'_> {
+                     | local_name!("start")
+                     | local_name!("reversed")
+                     | local_name!("src")
++                    | local_name!("srcset")
+                     | local_name!("srcdoc")
+                     | local_name!("span")
+             );
+@@ -1325,6 +1329,7 @@ impl<'doc> DocumentMutator<'doc> {
+     fn process_removed_subtree(&mut self, node_id: NodeId) {
+         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+             doc.reset_node_scroll_state(node_id);
++            doc.responsive_images.remove(&node_id);
+             doc.nodes[node_id]
+                 .flags
+                 .set(NodeFlags::IS_IN_DOCUMENT, false);
+@@ -1496,19 +1501,40 @@ impl<'doc> DocumentMutator<'doc> {
+ 
+     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
+     /// which usvg reads from the image cache when parsing the `<svg>`.
+-    fn load_image(&mut self, target_id: NodeId) {
+-        self.doc.remove_pending_image_waiter(target_id);
+-
++    pub(crate) fn load_image(&mut self, target_id: NodeId) {
+         let Some(element) = self.doc.nodes[target_id].element_data() else {
+             return;
+         };
+         let is_html_img = element.is_html_img();
+         let raw_src = element.image_source_attr();
+         let has_src = raw_src.is_some();
+-        let Some(src) = raw_src
+-            .filter(|src| !src.is_empty())
+-            .and_then(|src| self.doc.resolve_url(src))
+-        else {
++        let src = if let Some(source) = self.doc.responsive_image_source(target_id) {
++            let previous = self.doc.responsive_images.get(&target_id);
++            if previous == Some(&source) {
++                return;
++            }
++            let same_url = previous.is_some_and(|old| old.url == source.url);
++            let url = source.url.clone();
++            self.doc.responsive_images.insert(target_id, source);
++            if same_url {
++                // A new density changes intrinsic dimensions without a new request.
++                let node = &mut self.doc.nodes[target_id];
++                node.clear_layout_cache();
++                node.insert_damage(ALL_DAMAGE);
++                node.mark_ancestors_dirty();
++                return;
++            }
++            url
++        } else {
++            let url = raw_src
++                .filter(|src| !src.is_empty())
++                .and_then(|src| self.doc.resolve_url(src));
++            self.doc.responsive_images.remove(&target_id);
++            url
++        };
++
++        self.doc.remove_pending_image_waiter(target_id);
++        let Some(src) = src else {
+             if is_html_img {
+                 self.doc.nodes[target_id].clear_image_data();
+                 if has_src {
+diff --git a/packages/blitz-dom/src/srcset.rs b/packages/blitz-dom/src/srcset.rs
+new file mode 100644
+index 0000000..bdd53bf
+--- /dev/null
++++ b/packages/blitz-dom/src/srcset.rs
+@@ -0,0 +1,93 @@
++//! Responsive HTML image selection.
++//! <https://html.spec.whatwg.org/multipage/images.html#select-an-image-source>
++
++use crate::{BaseDocument, NodeId, local_name};
++use url::Url;
++
++/// Density belongs to the selected candidate, not the shared image cache.
++#[derive(PartialEq)]
++pub(crate) struct ImageSource {
++    pub url: Option<Url>,
++    pub density: f32,
++}
++
++impl BaseDocument {
++    pub(crate) fn responsive_image_source(&self, id: NodeId) -> Option<ImageSource> {
++        let element = self.nodes[id].element_data()?;
++        if !element.is_html_img() {
++            return None;
++        }
++        let src = element.image_source_attr().filter(|src| !src.is_empty());
++        let srcset = element.attr(local_name!("srcset"))?;
++        let candidate = select_candidate(srcset, src, self.viewport.scale());
++        Some(ImageSource {
++            url: candidate.and_then(|(src, _)| self.resolve_url(src)),
++            density: candidate.map_or(1.0, |(_, density)| density),
++        })
++    }
++}
++
++// https://html.spec.whatwg.org/multipage/images.html#parse-a-srcset-attribute
++fn select_candidate<'a>(
++    mut input: &'a str,
++    src: Option<&'a str>,
++    scale: f32,
++) -> Option<(&'a str, f32)> {
++    let mut best = None;
++    let mut has_1x = false;
++    let mut consider = |url, density| {
++        // Prefer the smallest density at or above the device scale. If none
++        // qualifies, use the largest available. Keep the first on a tie.
++        if best.is_none_or(|(_, current)| {
++            if current < scale {
++                density > current
++            } else {
++                density >= scale && density < current
++            }
++        }) {
++            best = Some((url, density));
++        }
++    };
++
++    loop {
++        input = input.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
++        if input.is_empty() {
++            break;
++        }
++        // A URL can contain commas (notably a data URL). Only trailing
++        // commas end an undescribed candidate.
++        let end = input
++            .find(|c: char| c.is_ascii_whitespace())
++            .unwrap_or(input.len());
++        let (url, rest) = input.split_at(end);
++        input = rest;
++        let (url, density) = if url.ends_with(',') {
++            (url.trim_end_matches(','), 1.0)
++        } else {
++            let (descriptor, rest) = input.split_once(',').unwrap_or((input, ""));
++            input = rest;
++            let descriptor = descriptor.trim_ascii();
++            let density = if descriptor.is_empty() {
++                1.0
++            } else if let Some(value) = descriptor.strip_suffix('x') {
++                let Ok(value) = value.parse::<f32>() else {
++                    continue;
++                };
++                if !value.is_finite() || value <= 0.0 {
++                    continue;
++                }
++                value
++            } else {
++                continue;
++            };
++            (url, density)
++        };
++        has_1x |= density == 1.0;
++        consider(url, density);
++    }
++
++    if !has_1x && let Some(src) = src {
++        consider(src, 1.0);
++    }
++    best
++}

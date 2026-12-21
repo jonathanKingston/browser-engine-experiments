@@ -1,5 +1,6 @@
 """Replay Blitz on a clean checkout."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,21 +9,76 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 
-from setup import BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, affected, cached, check_wpt, checkout, git
+from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_PATHS, WPT_STAGES,
+                   affected, cached, check_wpt, checkout, copy_stylo, git)
+
+# This URL never returned in the full run. Keep it visible as SKIP at every stage.
+FULL_QUARANTINE = "webidl/ecmascript-binding/es-exceptions/exceptions.html"
 
 
-def stages(engine, tracked):
+def apply_table_style(engine, patch):
+    repo = copy_stylo(engine, engine.parent)
+    file = ROOT / "stylo/patches" / patch["stylo_patch"]
+    # Verify only the patched files, independent of registry metadata.
+    paths = [line.split("\t", 2)[2] for line in git(repo, "apply", "--numstat", file).splitlines()]
+    git(repo, "add", "--", *paths)
+    git(repo, "apply", "--index", "--whitespace=error-all", file)
+    if git(repo, "write-tree") != patch["stylo_tree"]:
+        raise ValueError(f"Unexpected Stylo tree for {file.name}")
+    # Put this beside the scratch checkout so builds and Clippy see the
+    # same dependency without editing Blitz's manifest or lockfile.
+    config = engine.parent / ".cargo/config.toml"
+    config.parent.mkdir()
+    config.write_text("paths = " + json.dumps([str(repo / "style")]) + "\n")
+
+
+def stages(engine, tracked, suite="affected"):
     yield "upstream"
     for patch in PINS["patches"]:
-        file = DATA / "patches" / patch["file"]
-        print(f"Applying {file.name}", flush=True)
-        git(engine, "apply", "--index", "--whitespace=error-all", str(file))
+        if suite == "wpt" and patch["stage"] not in WPT_STAGES:
+            break
+        if "stylo_patch" in patch:
+            apply_table_style(engine, patch)
+        for name in [patch["file"], *patch.get("fixes", [])]:
+            file = DATA / "patches" / name
+            print(f"Applying {file.name}", flush=True)
+            git(engine, "apply", "--index", "--whitespace=error-all", str(file))
         git(engine, "diff", "--cached", "--check")
         tree = git(engine, "write-tree")
         if not tracked and tree != patch["tree"]:
             raise SystemExit(f"Unexpected tree for {file.name}: {tree}")
         yield patch["stage"]
+
+
+def suites_for(name):
+    if name == "wpt":
+        return {"wpt": WPT_PATHS}
+    if name == "affected":
+        return {"affected": affected()}
+    samples = {"tables": TABLES, "related": (DATA / "related.txt").read_text().splitlines()}
+    return samples if name == "all" else {name: samples[name]}
+
+
+@contextmanager
+def runner_quarantine(engine, meta):
+    # Blitz compiles the quarantine into the runner. Restore it before applying the next patch.
+    if "full" not in meta["suites"]:
+        yield
+        return
+    file = engine / "wpt/runner/timeout-quarantine.txt"
+    original = file.read_bytes()
+    if any(line.startswith(FULL_QUARANTINE + " ") for line in original.decode().splitlines()):
+        yield
+        return
+    entry = FULL_QUARANTINE + " unbounded-job-execution"
+    meta["quarantine"] = [entry]
+    try:
+        file.write_bytes(original.rstrip(b"\n") + f"\n{entry}\n".encode())
+        yield
+    finally:
+        file.write_bytes(original)
 
 
 def replay(args, out, work):
@@ -37,28 +93,26 @@ def replay(args, out, work):
     revision = PINS["wpt"] if args.fixed_wpt else pin
     print(f"Blitz {base}  WPT {revision}", flush=True)
     if args.apply_only:
-        for name in stages(engine, args.track):
+        for name in stages(engine, args.track, args.suite):
             print(name, git(engine, "write-tree"))
         return
 
-    wpt = args.wpt_dir.resolve() if args.wpt_dir else cached("wpt", WPT, revision)
-    check_wpt(wpt, revision)
+    full = args.suite == "wpt"
+    cache = "wpt-full" if full else "wpt"
+    wpt = args.wpt_dir.resolve() if args.wpt_dir else cached(cache, WPT, revision)
+    check_wpt(wpt, revision, full=full)
     env = dict(os.environ, WPT_DIR=str(wpt), RAYON_NUM_THREADS="8",
                CARGO_TARGET_DIR=str(CACHE / "target"), CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
     build = ["cargo", "build", "--release", "--locked", "-p", "wpt",
              "--no-default-features", "--features", "cpu"]
-    runner = [str(CACHE / "target/release/wpt"), "--renderer", "vello-cpu"]
+    suites = suites_for(args.suite)
     meta = {"blitz": base, "wpt": revision, "platform": platform.platform(),
             "rust": subprocess.check_output(["rustc", "-V"], text=True, cwd=engine).strip(),
-            "trees": {}}
-    suites = {"tables": TABLES, "related": (DATA / "related.txt").read_text().splitlines()}
-    if args.suite == "affected":
-        suites = {"affected": affected()}
-    elif args.suite != "all":
-        suites = {args.suite: suites[args.suite]}
+            "trees": {}, "suites": suites, "renderer": "vello-cpu"}
+    runner = [str(CACHE / "target/release/wpt"), "--renderer", meta["renderer"]]
 
-    for stage in stages(engine, args.track):
+    for stage in stages(engine, args.track, args.suite):
         meta["trees"][stage] = git(engine, "write-tree")
         (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
         if stage != "upstream":
@@ -78,14 +132,22 @@ def replay(args, out, work):
             # Blitz deletes wpt/output at the beginning of every invocation.
             output = engine / "wpt/output"
             shutil.copyfile(output / "wptreport.json", dest / (stage + ".json"))
-            if args.images and suite in ("tables", "affected"):
+            if args.images and suite in ("tables", "affected", "wpt"):
                 output.rename(out / stage)
     if args.lint:
         lint(engine, env, files)
     compare = [sys.executable, str(ROOT / "scripts/compare.py"), str(out)]
     if args.exact:
         compare.append("--exact")
-    return subprocess.call(compare)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return subprocess.call(compare)
+    result = subprocess.run(compare, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(result.stdout, end="")
+    with open(summary, "a") as stream:
+        print("### Blitz WPT comparison\n", file=stream)
+        stream.write(textwrap.indent(result.stdout, "    "))
+    return result.returncode
 
 
 def lint(engine, env, files):
@@ -107,14 +169,15 @@ def lint(engine, env, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="new directory, defaults to .runs/<id>")
-    parser.add_argument("--suite", choices=["affected", "tables", "related", "all"], default="affected")
+    parser.add_argument("--suite", choices=["affected", "tables", "related", "all", "wpt"],
+                        default="affected", help="all runs both table samples, wpt runs CSS and SVG")
     parser.add_argument("--apply-only", action="store_true", help="leave a patched Blitz checkout")
     parser.add_argument("--blitz-source", type=Path, help="fetch from a local Git repo")
     parser.add_argument("--wpt-dir", type=Path, help="reuse a clean WPT checkout")
     parser.add_argument("--track", action="store_true", help="test Blitz main with its WPT pin")
     parser.add_argument("--fixed-wpt", action="store_true", help="keep the historical WPT on main")
     parser.add_argument("--lint", action="store_true", help="run Clippy on affected crates")
-    parser.add_argument("--images", action="store_true", help="keep table images for each stage")
+    parser.add_argument("--images", action="store_true", help="keep images except for the related sample")
     parser.add_argument("--exact", action="store_true", help="match all saved statuses")
     args = parser.parse_args()
     if args.fixed_wpt and not args.track:

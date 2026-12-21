@@ -1,0 +1,328 @@
+Subject: Resolve cyclic author counter styles before built-in list markers
+
+Use Stylo's effective rule map and descriptor parser. Invalidate list
+markers when a stylesheet edit changes the referenced style.
+Requires @counter-style parsing in Stylo's Servo build.
+https://drafts.csswg.org/css-counter-styles-3/#cyclic-system
+
+diff --git a/packages/blitz-dom/src/cssom.rs b/packages/blitz-dom/src/cssom.rs
+index 42c97b5..e3b9259 100644
+--- a/packages/blitz-dom/src/cssom.rs
++++ b/packages/blitz-dom/src/cssom.rs
+@@ -13,6 +13,7 @@ use selectors::matching::QuirksMode;
+ use selectors::parser::{ParseRelative, SelectorList};
+ use style::font_face::FontFaceRule;
+ use style::invalidation::stylesheets::RuleChangeKind;
++use style::properties::counter_style::DescriptorId as CounterStyleDescriptorId;
+ use style::properties::font_face::DescriptorId as FontFaceDescriptorId;
+ use style::properties::{
+     Importance, PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration,
+@@ -259,7 +260,20 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
+             }
+             attrs
+         }
+-        CssRule::CounterStyle(r) => vec![("name", r.read_with(guard).name().to_css_string())],
++        CssRule::CounterStyle(rule) => {
++            let rule = rule.read_with(guard);
++            let mut attrs = vec![("name", rule.name().to_css_string())];
++            for id in [
++                CounterStyleDescriptorId::Symbols,
++                CounterStyleDescriptorId::Prefix,
++                CounterStyleDescriptorId::Suffix,
++            ] {
++                let mut css = CssStringWriter::new();
++                let _ = rule.descriptors().get(id, &mut css);
++                attrs.push((id.name(), css));
++            }
++            attrs
++        }
+         CssRule::FontFeatureValues(r) => {
+             vec![("fontFamily", comma_separated(r.family_names.iter()))]
+         }
+@@ -846,6 +860,48 @@ impl BaseDocument {
+         Ok(removed_value)
+     }
+ 
++    /// Update a counter-style descriptor. Invalid values leave the rule unchanged.
++    pub fn stylesheet_rule_set_counter_descriptor(
++        &mut self,
++        node_id: NodeId,
++        path: &[usize],
++        name: &str,
++        value: &str,
++    ) -> Result<(), CssomError> {
++        let Ok(id) = CounterStyleDescriptorId::from_ident(name) else {
++            return Ok(());
++        };
++        let sheet = self
++            .nodes_to_stylesheet
++            .get(&node_id)
++            .ok_or(CssomError::NotFound)?;
++        let mut ancestors = Vec::with_capacity(path.len());
++        let handle = Self::resolve_rule(sheet, &self.guard.read(), path, |r| {
++            ancestors.push(r.clone())
++        })
++        .ok_or(CssomError::NotFound)?;
++        let RuleHandle::Rule(CssRule::CounterStyle(rule)) = handle else {
++            return Err(CssomError::NotSupported);
++        };
++        let context = self.stylo_parser_context(CssRuleType::CounterStyle);
++        let changed = rule.write_with(&mut self.guard.write()).set_descriptor(
++            id,
++            &context,
++            &mut Parser::new(value),
++        );
++        if matches!(changed, Ok(true)) {
++            let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
++            self.stylist.rule_changed(
++                sheet,
++                &CssRule::CounterStyle(rule),
++                &self.guard.read(),
++                RuleChangeKind::Generic,
++                &ancestor_refs,
++            );
++        }
++        Ok(())
++    }
++
+     /// Replace the selectors of the style rule at `path` with those parsed
+     /// from `selectors` (`CSSStyleRule.selectorText` setter). Per CSSOM, an
+     /// invalid selector list leaves the rule unchanged (without throwing).
+diff --git a/packages/blitz-dom/src/layout/list.rs b/packages/blitz-dom/src/layout/list.rs
+index 5df1262..cf94b68 100644
+--- a/packages/blitz-dom/src/layout/list.rs
++++ b/packages/blitz-dom/src/layout/list.rs
+@@ -4,7 +4,8 @@ use parley::FontFamily;
+ use parley_web::{CaseTransform, InlineBuilder};
+ use style::computed_values::list_style_type::T as ListStyleType;
+ use style::{
+-    computed_values::list_style_position::T as ListStylePosition, counter_style::CounterStyle,
++    computed_values::list_style_position::T as ListStylePosition,
++    counter_style::{CounterStyle, Symbol, System},
+ };
+ use stylo_taffy::CopyStyleGetters;
+ 
+@@ -89,6 +90,7 @@ fn node_list_item_child(
+             )
+         })
+         .map(Marker::Image)
++        .or_else(|| cyclic_marker(doc, list_style_type, index))
+         .or_else(|| marker_for_style(list_style_type, index))?;
+ 
+     let position = match list_style_position {
+@@ -190,6 +192,36 @@ fn marker_image_size(image: &ImageData, font_size: f32, zoom: f32) -> Option<taf
+     Some(taffy::Size { width, height })
+ }
+ 
++fn symbol_text(symbol: &Symbol) -> &str {
++    match symbol {
++        Symbol::String(s) => s,
++        Symbol::Ident(id) => &id.0,
++    }
++}
++
++// A named rule can override a predefined style such as lower-roman.
++fn cyclic_marker(doc: &BaseDocument, style: &ListStyleType, index: usize) -> Option<Marker> {
++    let CounterStyle::Name(name) = &style.0 else {
++        return None;
++    };
++    let rule = doc
++        .stylist
++        .iter_extra_data_origins()
++        .find_map(|(data, _)| data.counter_styles.get(&name.0))?;
++    let guard = doc.guard.read();
++    let rule = rule.read_with(&guard);
++    if !matches!(rule.resolved_system(), System::Cyclic) {
++        return None;
++    }
++    let descriptors = rule.descriptors();
++    let symbols = &descriptors.symbols.as_ref()?.0;
++    // Stylo rejects cyclic rules with an empty symbols descriptor.
++    let symbol = symbol_text(&symbols[index % symbols.len()]);
++    let prefix = descriptors.prefix.as_ref().map_or("", symbol_text);
++    let suffix = descriptors.suffix.as_ref().map_or(". ", symbol_text);
++    Some(Marker::String(format!("{prefix}{symbol}{suffix}")))
++}
++
+ // Determine the marker to render for a given list style type
+ fn marker_for_style(list_style_type: &ListStyleType, index: usize) -> Option<Marker> {
+     Some(match &list_style_type.0 {
+@@ -227,13 +259,7 @@ fn marker_for_style(list_style_type: &ListStyleType, index: usize) -> Option<Mar
+             } else {
+                 // Cycle through symbols based on index: 1st, 2nd, 1st, 2nd, etc.
+                 let idx = if len > 1 { index % len } else { 0 };
+-                // Symbol is String or Ident variant, extract the string value
+-                let sym = &syms[idx];
+-                let marker_str = match sym {
+-                    style::counter_style::Symbol::String(s) => s.to_string(),
+-                    style::counter_style::Symbol::Ident(id) => id.0.to_string(),
+-                };
+-                Marker::String(marker_str)
++                Marker::String(symbol_text(&syms[idx]).to_string())
+             }
+         }
+     })
+@@ -344,6 +370,42 @@ mod tests {
+         ListStyleType(CounterStyle::Name(CustomIdent(Atom::from(s))))
+     }
+ 
++    #[test]
++    fn cyclic_marker_uses_the_effective_author_rule() {
++        use crate::{BaseDocument, DocumentConfig, qual_name};
++        use style::stylesheets::Origin;
++
++        let mut doc = BaseDocument::new(DocumentConfig::default());
++        let root = doc.root_node().id;
++        let mut mutator = doc.mutate();
++        let html = mutator.create_element(qual_name!("html"), vec![]);
++        let style = mutator.create_element(qual_name!("style"), vec![]);
++        mutator.append_children(root, &[html]);
++        mutator.append_children(html, &[style]);
++        drop(mutator);
++
++        let sheet = doc.make_stylesheet(
++            "@counter-style lower-roman { system: cyclic; symbols: x; }
++             @counter-style lower-roman { system: cyclic; symbols: a 'b'; prefix: '('; suffix: ')'; }
++             @media not all { @counter-style lower-roman { system: cyclic; symbols: y; } }",
++            Origin::Author,
++        );
++        doc.add_stylesheet_for_node(sheet, style);
++        doc.resolve_at_frame_time();
++        let name = list_style("lower-roman");
++        assert_eq!(
++            super::cyclic_marker(&doc, &name, 1),
++            Some(Marker::String("(b)".into()))
++        );
++        assert_eq!(
++            super::cyclic_marker(&doc, &name, 2),
++            Some(Marker::String("(a)".into()))
++        );
++        doc.set_stylesheet_disabled(style, true);
++        doc.resolve_at_frame_time();
++        assert_eq!(super::cyclic_marker(&doc, &name, 0), None);
++    }
++
+     #[test]
+     fn test_marker_for_disc() {
+         let result = marker_for_style(&ListStyleType::disc(), 0);
+diff --git a/packages/blitz-dom/src/stylo/traversal.rs b/packages/blitz-dom/src/stylo/traversal.rs
+index 737bf20..76c5a95 100644
+--- a/packages/blitz-dom/src/stylo/traversal.rs
++++ b/packages/blitz-dom/src/stylo/traversal.rs
+@@ -48,6 +48,7 @@ impl crate::document::BaseDocument {
+ 
+         let root = BlitzNode(self.nodes[self.root_node_id].first_element_child().unwrap());
+ 
++        let sheets_changed = self.stylist.stylesheets_have_changed();
+         self.stylist
+             .flush(&guards)
+             .process_style(root, Some(&self.snapshots));
+@@ -76,7 +77,7 @@ impl crate::document::BaseDocument {
+         let mut nodes_needing_style_image_flush = Vec::new();
+         if token.should_traverse() {
+             // Style the elements, resolving their data
+-            let mut traverser = RecalcStyle::new(context);
++            let mut traverser = RecalcStyle::new(context, sheets_changed);
+             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
+             let parallel = matches!(self.style_threading, StyleThreading::Parallel);
+             let _traversal_lock = parallel.then(|| {
+@@ -192,6 +193,7 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
+ }
+ 
+ pub struct RecalcStyle<'a> {
++    sheets_changed: bool,
+     context: SharedStyleContext<'a>,
+     /// Nodes whose `background-image`/`mask-image` layers need flushing to
+     /// dedicated storage on the node (see `flush_image_layers_from_style`)
+@@ -201,8 +203,9 @@ pub struct RecalcStyle<'a> {
+ }
+ 
+ impl<'a> RecalcStyle<'a> {
+-    pub fn new(context: SharedStyleContext<'a>) -> Self {
++    pub fn new(context: SharedStyleContext<'a>, sheets_changed: bool) -> Self {
+         RecalcStyle {
++            sheets_changed,
+             context,
+             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
+             newly_hidden_nodes: Mutex::new(Vec::new()),
+@@ -238,6 +241,17 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+                 el.record_out_of_flow(style);
+             }
+ 
++            // The marker can change even when the computed list-style-type
++            // is still the same name after a stylesheet edit.
++            if self.sheets_changed
++                && was_displayed
++                && data
++                    .styles
++                    .get_primary()
++                    .is_some_and(|style| style.get_box().display.is_list_item())
++            {
++                data.damage.insert(crate::layout::damage::CONSTRUCT_BOX);
++            }
+             if !data.damage.is_empty() {
+                 // Mark the ancestor chain so that the damage propagation pass
+                 // visits this element.
+diff --git a/packages/blitz-vibey-script/src/dom/stylesheet.rs b/packages/blitz-vibey-script/src/dom/stylesheet.rs
+index 71a57fe..c56bf44 100644
+--- a/packages/blitz-vibey-script/src/dom/stylesheet.rs
++++ b/packages/blitz-vibey-script/src/dom/stylesheet.rs
+@@ -27,6 +27,11 @@ pub(crate) fn register(context: &mut Context) {
+         ("__blitz_sheet_insert_rule", 4, insert_rule),
+         ("__blitz_sheet_delete_rule", 3, delete_rule),
+         ("__blitz_sheet_set_selector_text", 3, set_selector_text),
++        (
++            "__blitz_sheet_set_counter_descriptor",
++            4,
++            set_counter_descriptor,
++        ),
+         ("__blitz_sheet_style_css_text", 2, style_css_text),
+         ("__blitz_sheet_style_set_css_text", 3, style_set_css_text),
+         (
+@@ -245,6 +250,23 @@ fn style_css_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     Ok(js_str(&css))
+ }
+ 
++fn set_counter_descriptor(
++    _: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let ctx = dom_ctx(context)?;
++    let node_id = node_arg(args, 0)?;
++    let path = path_arg(args, 1, context)?;
++    let name = string_arg(args, 2, context)?;
++    let value = string_arg(args, 3, context)?;
++    let _ = ctx
++        .doc
++        .borrow_mut()
++        .stylesheet_rule_set_counter_descriptor(node_id, &path, &name, &value);
++    Ok(JsValue::undefined())
++}
++
+ fn set_selector_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+     let node_id = node_arg(args, 0)?;
+diff --git a/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js b/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
+index d717199..2c3ab6d 100644
+--- a/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
++++ b/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
+@@ -356,6 +356,18 @@
+             overrideColors: str,
+         });
+         defineRuleClass("CSSCounterStyleRule", CSSRule, [], { name: str });
++        for (const name of ["symbols", "prefix", "suffix"]) {
++            Object.defineProperty(ruleClasses.CSSCounterStyleRule.prototype, name, {
++                get: attrGetter(name, str),
++                set(value) {
++                    const d = data(this);
++                    __blitz_sheet_set_counter_descriptor(d.owner, d.path, name, String(value));
++                    touchSheet(d.sheet);
++                },
++                configurable: true,
++                enumerable: true,
++            });
++        }
+         defineRuleClass("CSSPropertyRule", CSSRule, [], {
+             name: str,
+             syntax: str,
