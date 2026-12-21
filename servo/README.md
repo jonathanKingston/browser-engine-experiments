@@ -1054,3 +1054,9 @@ In the [Linux comparison](results/focused/objectname.json.gz), `object-attribute
 [CSS Anchor Positioning](https://drafts.csswg.org/css-anchor-position-1/#position-visibility) uses `anchor-visible` as the initial value of `position-visibility`. When the default anchor is invisible, the positioned subtree retains its geometry and drops out of painting and hit testing. The patch tracks computed visibility and existing conditional hiding while collecting anchor rectangles.
 
 With anchor positioning enabled, the [fixed box check](bench/anchor-visible.html) verifies inherited visibility, anchor changes and hit testing. The [22-page comparison](results/focused/visibleanchor.json.gz) gained the inherited visibility and dynamic fixed-anchor tests, moving from 17 to 19 passes. Updates for intervening clipping and scrolling remain separate.
+
+### Missing default anchor references
+
+[Conditional hiding](https://drafts.csswg.org/css-anchor-position-1/#position-visibility) with `anchor-valid` depends on a reference to the default anchor. The [reduction](bench/anchor-valid.html) changes anchor names, supplies fallback lengths and uses an explicitly named anchor. A fallback can resolve the size while a missing default still hides the box.
+
+The [Linux comparison](results/focused/validanchor.json.gz) improved from 19 to 21 of 22 URLs. The remaining `position-visibility-anchor-valid.tentative.html` expects hiding for an unused missing default in its fifth case. That case specifies a different anchor explicitly, so the patch follows the current draft and the newer `position-visibility-anchor-valid-001.html` cases 7 and 11. All original references remain in place.
