@@ -6,7 +6,7 @@ Small patches, the tests they change, and enough evidence to decide when to drop
 
 [First-letter, embedded images and generated counters](blitz/results/coverage/README.md) lifted the 0020 candidate from 23,599 to **24,321 passing URLs** in Blitz’s full WPT run. All 674 survey cases passed. The five regressions now pass in a [separate replay](blitz/results/coverage/README.md#five-regression-controls). The full totals predate those fixes.
 
-[Four Blitz crash fixes](blitz/results/crashes/README.md) took the 126-URL replay from **4 crashes to 0** and **16 passing URLs to 22** after 0020. Canvas fallback, WindowProxy and four lazy-image tests now pass. The scroll-timeline test runs and reports four failures. No passing URL or assertion regressed.
+[Four Blitz crash fixes](blitz/results/crashes/README.md) took the 127-URL replay from **4 crashes to 0** and **17 passing URLs to 24** after 0020. Canvas fallback, both WindowProxy tests and four lazy-image tests now pass. The scroll-timeline test runs and reports four failures. No passing URL or assertion regressed.
 
 ## Blitz WPT baseline
 

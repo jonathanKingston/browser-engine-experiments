@@ -16,7 +16,7 @@ class CrashTests(unittest.TestCase):
         baseline = read_report(SAVED / "full/0020.json.gz", PINS["blitz"], PINS["wpt"])
         paths = (RESULTS / "paths.txt").read_text().splitlines()
         self.assertEqual(paths, sorted(set(paths)))
-        self.assertEqual(len(paths), 126)
+        self.assertEqual(len(paths), 127)
         report = {p: baseline[p] for p in paths}
         with (RESULTS / "stages.csv").open() as stream:
             stages = list(csv.DictReader(stream))
@@ -29,7 +29,14 @@ class CrashTests(unittest.TestCase):
             self.assertTrue((PATCHES / "crashes" / stage["patch"]).is_file())
             previous = passing(report)
             rows = [r for r in changes if r["stage"] == stage["stage"]]
-            if stage["stage"] != "lazy":
+            if stage["stage"] == "window":
+                prefix = "html/browsers/the-windowproxy-exotic-object/"
+                self.assertEqual({r["test"] for r in rows}, {
+                    prefix + "windowproxy-prevent-extensions.html",
+                    prefix + "windowproxy-prototype-setting-same-origin.html",
+                })
+                self.assertEqual(report[prefix + "windowproxy-prevent-extensions.html"], ("CRASH", []))
+            elif stage["stage"] != "lazy":
                 self.assertEqual(len({r["test"] for r in rows}), 1)
                 self.assertEqual(report[rows[0]["test"]], ("CRASH", []))
             for path, group in groupby(rows, key=lambda r: r["test"]):
@@ -48,6 +55,7 @@ class CrashTests(unittest.TestCase):
             self.assertEqual(status_digest(report), stage["digest"])
 
         self.assertFalse([p for p, (status, _) in report.items() if status == "CRASH"])
-        self.assertEqual(sum(status == "PASS" for status, _ in report.values()), 22)
+        self.assertEqual(sum(status == "PASS" for status, _ in report.values()), 24)
+        self.assertEqual(report["js/behaviours/SetPrototypeOf-window.html"][0], "PASS")
         image = "html/semantics/embedded-content/the-img-element/remove-element-and-scroll.html"
         self.assertEqual(report[image][0], "PASS")
