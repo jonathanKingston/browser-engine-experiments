@@ -404,3 +404,11 @@ The second full comparison, through flow alignment, gained 1,325 URLs and lost 4
 The [paired rerun](results/batches/builtin-flowedges.json.gz) covers all 73 URLs with a lost pass or a new error, timeout or crash. It reproduced 29 of 49 URL losses and 58 of 178 assertion losses. Another 16 assertions lost a pass on the rerun. The uncompressed SHA-256 is `726463ceb86225da1713e09f453e35cdf2eafe459f4e68fb2f1a2bfbf6d88d20`.
 
 Of the 29 reproduced URL losses, 26 were in grid lanes, two in gap decorations and one in the form picker test, which reported an unexpected open alert. A separate repeat of the 34 CSS cases with the later layout changes recovered 17 of the 29. The full table keeps the original results. Neither of the two new crashes on previously passing URLs reproduced. The revoked media blob URL test changed from timeout to crash again on the rerun.
+
+### First 106 patches
+
+The third full comparison, through `tryorder`, reached 95,884 of 128,648 pages (74.53%). It gained 645 and lost 40 relative to `flowedges`. The Chrome and Safari intersection rose by 462 to 82,620 of 95,184 (86.80%). CSS Shapes accounted for 288 gains, anchor positioning for 170 and grid for 151. The full run also gained 18,965 assertions and lost 354.
+
+Shard three was interrupted when a WebDriver port was in use. The runner completed the missing 20 URLs separately. The two reports had matching run information and no overlapping URLs. The combined shard matched all 21,513 expected URLs. The six shards matched the complete inventory exactly.
+
+The [paired rerun](results/batches/flowedges-tryorder.json.gz) covers all 79 pages with a lost pass or a new error, crash or timeout. It reproduced 17 URL losses and 31 assertion losses across 15 pages. The 17 pages comprise eight anchor positioning cases, four nested grid lanes cases, two shape zoom cases, two IndexedDB timeouts and a subgrid gap decoration case. Six of the anchor losses involve fixed-position scroll targets and have separate controls in later stages. The full table retains the original results.
