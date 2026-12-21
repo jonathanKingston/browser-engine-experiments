@@ -1,0 +1,209 @@
+Subject: [PATCH] servo: Resolve custom element registries in the appropriate document
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 8d62df34b07c2b1be558a1b2607a43f4763c54a0..69360abe90573178d8dada062abb047ca1c46d28 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -4882,6 +4882,12 @@ impl Document {
+             let node = document.upcast::<Node>();
+             node.set_owner_doc(&document);
+         }
++        // A Window's associated Document starts with a global registry,
++        // even before the first access to window.customElements.
++        if document.has_browsing_context() {
++            let registry = CustomElementRegistry::new(cx, window);
++            document.set_custom_element_registry(&registry);
++        }
+         document
+     }
+ 
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 1f50ba9a5a2a228bfec762fd117d732cea358028..f93464c8d1f94536a403d6fa253f0c20597f6ed1 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -200,7 +200,7 @@ use crate::dom::node::{
+ };
+ use crate::dom::nodelist::NodeList;
+ use crate::dom::range::Range;
+-use crate::dom::raredata::ElementRareData;
++use crate::dom::raredata::{ElementRareData, ElementRegistry};
+ use crate::dom::sanitizer::Sanitizer;
+ use crate::dom::servoparser::ServoParser;
+ use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+@@ -1985,15 +1985,42 @@ impl Element {
+         registry: Option<&CustomElementRegistry>,
+         no_gc: &NoGC,
+     ) {
+-        self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
++        let value = match registry {
++            Some(registry) if registry.is_scoped() => {
++                ElementRegistry::Scoped(Dom::from_ref(registry))
++            },
++            Some(_) => {
++                if let Some(data) = self.rare_data_mut().as_mut() {
++                    data.custom_element_registry = ElementRegistry::Document;
++                }
++                return;
++            },
++            None => ElementRegistry::Null,
++        };
++        self.ensure_rare_data(no_gc).custom_element_registry = value;
++    }
++
++    pub(crate) fn scoped_custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
++        let rare_data = self.rare_data();
++        match &rare_data.as_ref()?.custom_element_registry {
++            ElementRegistry::Scoped(registry) => Some(registry.as_rooted()),
++            _ => None,
++        }
+     }
+ 
+     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
+-        self.rare_data()
+-            .as_ref()?
+-            .custom_element_registry
+-            .as_deref()
+-            .map(DomRoot::from_ref)
++        match self
++            .rare_data()
++            .as_ref()
++            .map(|data| &data.custom_element_registry)
++        {
++            Some(ElementRegistry::Scoped(registry)) => Some(registry.as_rooted()),
++            Some(ElementRegistry::Null) => None,
++            Some(ElementRegistry::Document) | None => self
++                .node
++                .owner_doc()
++                .effective_global_custom_element_registry(),
++        }
+     }
+ 
+     pub(crate) fn attrs(&self) -> &AttributeStorage {
+diff --git a/components/script/dom/node/customelementregistry.rs b/components/script/dom/node/customelementregistry.rs
+index 7c14168c53a6ad6f900ee567805d2753c8a8612a..0fd8d93cf331b6cd27c00912f5942c7699b9d994 100644
+--- a/components/script/dom/node/customelementregistry.rs
++++ b/components/script/dom/node/customelementregistry.rs
+@@ -304,22 +304,9 @@ impl CustomElementRegistry {
+             .traverse_preorder_unrooted(cx, ShadowIncluding::Yes)
+             .filter_map(UnrootedDom::downcast::<Element>)
+         {
+-            // Note: If the registry is scoped, only include elements whose custom
+-            // element registry is explicitly set to this registry. Otherwise,
+-            // include elements with no explicit registry (they inherit the
+-            // document's global registry) as well.
+-            let registry_matches = if self.is_scoped.get() {
+-                candidate
+-                    .custom_element_registry()
+-                    .is_some_and(|registry| *registry == *self)
+-            } else {
+-                candidate
+-                    .custom_element_registry()
+-                    .is_none_or(|registry| *registry == *self)
+-            };
+             if *candidate.local_name() == *local_name &&
+                 *candidate.namespace() == ns!(html) &&
+-                registry_matches &&
++                candidate.custom_element_registry().as_deref() == Some(self) &&
+                 (*name == *local_name || candidate.get_is().as_ref() == Some(name))
+             {
+                 // Step 2. For each element element of upgradeCandidates: enqueue a
+@@ -767,12 +754,7 @@ impl CustomElementRegistryMethods<crate::DomTypeHolder> for CustomElementRegistr
+             };
+ 
+             // Step 4.2. If inclusiveDescendant's custom element registry is null:
+-            // Note: A global registry (set by Node::adopt) is treated the same as null.
+-            //       Both mean the element has no scoped registry, so it should get this one.
+-            if element
+-                .custom_element_registry()
+-                .is_none_or(|registry| Self::is_a_global_element_registry(Some(&*registry)))
+-            {
++            if element.custom_element_registry().is_none() {
+                 // Step 4.2.1. Set inclusiveDescendant's custom element registry to this.
+                 element.set_custom_element_registry(Some(self), cx.no_gc());
+ 
+@@ -1203,23 +1185,11 @@ pub(crate) fn try_upgrade_element(cx: &JSContext, element: &Element) {
+     // Step 1. Let definition be the result of looking up a custom element
+     // definition given element's custom element registry, element's namespace,
+     // element's local name, and element's is value.
+-    let lookup_registry = {
+-        // TODO: Remove this fallback when Node::adopt is aligned according to specs.
+-        //       Currently elements carry stale global registry from another document.
+-        let registry = element.custom_element_registry();
+-        if registry
+-            .as_ref()
+-            .is_some_and(|registry| registry.is_scoped())
+-        {
+-            registry
+-        } else {
+-            element
+-                .owner_document_unrooted(cx.no_gc())
+-                .custom_element_registry()
+-        }
+-    };
++    if element.get_custom_element_state() != CustomElementState::Undefined {
++        return;
++    }
+     if let Some(definition) = CustomElementRegistry::lookup_custom_element_definition(
+-        lookup_registry.as_deref(),
++        element.custom_element_registry().as_deref(),
+         element.namespace(),
+         element.local_name(),
+         element.get_is().as_ref(),
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 92f526b0076aa1c745e846544fe21f2154894c48..b79a57290c5a18e03ceb6963ad4ccbc38e149d6e 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -3059,15 +3059,12 @@ impl Node {
+                 // Step 7.7.3. If inclusiveDescendant is an element
+                 if let Some(element) = descendant.downcast::<Element>() {
+                     // and inclusiveDescendant’s custom element registry is non-null:
+-                    if let Some(registry) = element.custom_element_registry() {
+-                        // Step 7.7.3.1. If inclusiveDescendant’s custom element
+-                        // registry’s is scoped is true, then append
+-                        // inclusiveDescendant’s node document to inclusiveDescendant’s
+-                        // custom element registry’s scoped document set.
+-                        if registry.is_scoped() {
+-                            registry
+-                                .add_scoped_document(&element.owner_document_unrooted(cx.no_gc()));
+-                        }
++                    // Step 7.7.3.1. If inclusiveDescendant’s custom element
++                    // registry’s is scoped is true, then append
++                    // inclusiveDescendant’s node document to inclusiveDescendant’s
++                    // custom element registry’s scoped document set.
++                    if let Some(registry) = element.scoped_custom_element_registry() {
++                        registry.add_scoped_document(&element.owner_document_unrooted(cx.no_gc()));
+                     }
+                     // TODO: As per the spec, following steps should only be
+                     // executed for non-null custom element registry. But, it
+diff --git a/components/script/dom/raredata.rs b/components/script/dom/raredata.rs
+index 214c1805dedbe095b29f174f5bdadab12779954f..88ebe8030c9ada70784e974b9d2fdbeeccb0a44b 100644
+--- a/components/script/dom/raredata.rs
++++ b/components/script/dom/raredata.rs
+@@ -62,6 +62,18 @@ pub(crate) struct NodeRareData {
+     pub(crate) implemented_pseudo_element: Option<PseudoElement>,
+ }
+ 
++/// Ordinary elements use their document's effective global registry, so
++/// creating them does not require allocating rare data. An explicitly null
++/// registry must be distinguishable from that default.
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) enum ElementRegistry {
++    #[default]
++    Document,
++    Scoped(Dom<CustomElementRegistry>),
++    Null,
++}
++
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) struct ElementRareData {
+@@ -76,7 +88,7 @@ pub(crate) struct ElementRareData {
+     /// <https://dom.spec.whatwg.org/#concept-element-custom-element-state>
+     pub(crate) custom_element_state: CustomElementState,
+     /// <https://dom.spec.whatwg.org/#dom-element-customelementregistry>
+-    pub(crate) custom_element_registry: Option<Dom<CustomElementRegistry>>,
++    pub(crate) custom_element_registry: ElementRegistry,
+     /// The "name" content attribute; not used as frequently as id, but used
+     /// in named getter loops so it's worth looking up quickly when present
+     #[no_trace]

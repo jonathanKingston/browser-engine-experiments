@@ -182,3 +182,8 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [imageabort – optiongrowth](focused/optiongrowth.json.gz) | 41 / 66 (62.12%) | 44 / 66 (66.67%) | 3 | 0 | 2 | 0 | 25 | 0 | 3 | 0 |
 | [opaqueancestor – reportsample](focused/reportsample.json.gz) | 110 / 134 (82.09%) | 114 / 134 (85.07%) | 4 | 0 | 3 | 0 | 22 | 0 | 5 | 0 |
 | [keymodifiers](focused/keymodifiers.json.gz) | 9 / 14 (64.29%) | 10 / 14 (71.43%) | 1 | 0 | 0 | 0 | 4 | 0 | 1 | 0 |
+| [registrydefault – registryunsafe](focused/registryunsafe.json.gz) | 336 / 569 (59.05%) | 421 / 569 (73.99%) | 86 | 1 | 58 | 0 | 618 | 5 | 0 | 0 |
+| [inputcompletion](focused/inputcompletion.json.gz) | 9 / 23 (39.13%) | 10 / 23 (43.48%) | 1 | 0 | 1 | 0 | 1 | 0 | 2 | 0 |
+| [sanitizerreactions – sanitizerdeclarative](focused/sanitizerdeclarative.json.gz) | 444 / 643 (69.05%) | 446 / 643 (69.36%) | 2 | 0 | 0 | 0 | 17 | 2 | 0 | 0 |
+| [registryorder – constructorresult](focused/constructorresult.json.gz) | 497 / 704 (70.60%) | 504 / 704 (71.59%) | 7 | 0 | 2 | 0 | 87 | 0 | 0 | 0 |
+| [registrylazy](focused/registrylazy.json.gz) | 504 / 704 (71.59%) | 504 / 704 (71.59%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |

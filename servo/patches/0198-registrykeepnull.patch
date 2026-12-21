@@ -1,0 +1,176 @@
+Subject: [PATCH] servo: Retain explicit null registry choices across insertion
+
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index e6391257a2fc11336f431e2103ede636e45e5ab6..93442671bf9b4320521910fd0816b2640bb2ac0d 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -2008,6 +2008,16 @@ impl Element {
+         self.ensure_rare_data(no_gc).custom_element_registry = value;
+     }
+ 
++    pub(crate) fn keep_custom_element_registry_null(&self) -> bool {
++        self.rare_data()
++            .as_ref()
++            .is_some_and(|data| matches!(&data.custom_element_registry, ElementRegistry::KeepNull))
++    }
++
++    pub(crate) fn set_keep_custom_element_registry_null(&self, no_gc: &NoGC) {
++        self.ensure_rare_data(no_gc).custom_element_registry = ElementRegistry::KeepNull;
++    }
++
+     fn uses_document_registry(&self) -> bool {
+         self.rare_data()
+             .as_ref()
+@@ -2029,7 +2039,7 @@ impl Element {
+             .as_ref()
+             .map(|data| &data.custom_element_registry)
+         {
+-            Some(ElementRegistry::Scoped(_)) => return,
++            Some(ElementRegistry::Scoped(_) | ElementRegistry::KeepNull) => return,
+             Some(ElementRegistry::Null) => false,
+             Some(ElementRegistry::Document) | None if old_document_has_global_registry => return,
+             Some(ElementRegistry::Document) | None => true,
+@@ -2070,7 +2080,7 @@ impl Element {
+             .map(|data| &data.custom_element_registry)
+         {
+             Some(ElementRegistry::Scoped(registry)) => Some(registry.as_rooted()),
+-            Some(ElementRegistry::Null) => None,
++            Some(ElementRegistry::Null | ElementRegistry::KeepNull) => None,
+             Some(ElementRegistry::Document) | None => self
+                 .node
+                 .owner_doc()
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 71586e544f0860f9a5b04bde0be7da19da8af2fd..d13997773c141468b1e5c2bdb201026f2c3deeb5 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -3365,6 +3365,10 @@ impl Node {
+             None => node.owner_doc(),
+         };
+ 
++        // A deliberately null registry suppresses the fallback for this element
++        // and its light descendants. Explicit scoped registries still take precedence.
++        let mut fallback_registry = fallback_registry;
++
+         // Step 2. / Step 3.
+         // XXXabinader: clone() for each node as trait?
+         let copy: DomRoot<Node> = match node.type_id() {
+@@ -3452,7 +3456,11 @@ impl Node {
+             NodeTypeId::Element(..) => {
+                 let element = node.downcast::<Element>().unwrap();
+                 // Step 2.1. Let registry be node’s custom element registry.
+-                // Step 2.2. If registry is null, then set registry to fallbackRegistry.
++                // Step 2.2. Apply the fallback only when the registry may be initialized.
++                let keep_null = element.keep_custom_element_registry_null();
++                if keep_null {
++                    fallback_registry = None;
++                }
+                 let registry = element
+                     .custom_element_registry()
+                     .or_else(|| fallback_registry.map(DomRoot::from_ref));
+@@ -3482,6 +3490,9 @@ impl Node {
+                     None,
+                     registry.as_deref(),
+                 );
++                if keep_null {
++                    element.set_keep_custom_element_registry_null(cx.no_gc());
++                }
+                 DomRoot::upcast::<Node>(element)
+             },
+         };
+diff --git a/components/script/dom/raredata.rs b/components/script/dom/raredata.rs
+index 88ebe8030c9ada70784e974b9d2fdbeeccb0a44b..688c8baf2d2239d7c11cd855eaa4340e168528e9 100644
+--- a/components/script/dom/raredata.rs
++++ b/components/script/dom/raredata.rs
+@@ -72,6 +72,8 @@ pub(crate) enum ElementRegistry {
+     Document,
+     Scoped(Dom<CustomElementRegistry>),
+     Null,
++    /// <https://dom.spec.whatwg.org/#element-keep-custom-element-registry-null>
++    KeepNull,
+ }
+ 
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 6552f8cdb1624d3584de30b33f0e0a4758991170..b158fadc3b58d2fb5b370ae5dc4bc1674538b8ac 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -2286,29 +2286,36 @@ fn create_element_for_token(
+     // Step 4. Let localName be token's tag name.
+     // Passed as argument
+ 
+-    // Step 5. Let is be the value of the "is" attribute in token, if such an attribute
+-    // exists; otherwise null.
+-    let is = attrs
+-        .iter()
+-        .find(|attr| attr.name.local.eq_str_ignore_ascii_case("is"))
+-        .map(|attr| LocalName::from(&attr.value));
+-
+-    // Step 6. Let registry be the result of looking up a custom element registry given intendedParent.
+-    // TODO: Implement registries other than `Document`.
+-
+-    // Step 7. Let definition be the result of looking up a custom element definition
+-    // given registry, namespace, localName, and is.
+-    let definition = CustomElementRegistry::lookup_custom_element_definition(
+-        document.custom_element_registry().as_deref(),
+-        &name.ns,
+-        &name.local,
+-        is.as_ref(),
+-    );
++    // Steps 14-16. Only a parser-provided attribute in the HTML namespace
++    // can establish a registry boundary. Later content attribute changes cannot.
++    let mut is = None;
++    let mut keep_registry_null = false;
++    for attr in &attrs {
++        if is.is_none() && attr.name.local.eq_str_ignore_ascii_case("is") {
++            is = Some(LocalName::from(&attr.value));
++        }
++        if name.ns == ns!(html) &&
++            attr.name.ns == ns!() &&
++            &*attr.name.local == "customelementregistry"
++        {
++            keep_registry_null = true;
++        }
++    }
++    let registry = if keep_registry_null {
++        None
++    } else {
++        document.custom_element_registry()
++    };
+ 
+-    // Step 8. Let willExecuteScript be true if definition is non-null and the parser was
+-    // not created as part of the HTML fragment parsing algorithm; otherwise false.
+-    let will_execute_script =
+-        definition.is_some() && parsing_algorithm != ParsingAlgorithm::Fragment;
++    // Fragment parsing never executes a constructor synchronously.
++    let will_execute_script = parsing_algorithm != ParsingAlgorithm::Fragment &&
++        CustomElementRegistry::lookup_custom_element_definition(
++            registry.as_deref(),
++            &name.ns,
++            &name.local,
++            is.as_ref(),
++        )
++        .is_some();
+ 
+     // Step 9. If willExecuteScript is true:
+     if will_execute_script {
+@@ -2331,7 +2338,19 @@ fn create_element_for_token(
+     } else {
+         CustomElementCreationMode::Asynchronous
+     };
+-    let element = Element::create(cx, name, is, document, creator, creation_mode, None);
++    let element = crate::dom::element::create::create_element_with_registry(
++        cx,
++        name,
++        is,
++        document,
++        creator,
++        creation_mode,
++        None,
++        registry.as_deref(),
++    );
++    if keep_registry_null {
++        element.set_keep_custom_element_registry_null(cx.no_gc());
++    }
+     // html5ever does not emit script tokens for SVG foreign content. Mark
+     // inert scripts at creation so importing or cloning them into a script-
+     // enabled document cannot activate them.
