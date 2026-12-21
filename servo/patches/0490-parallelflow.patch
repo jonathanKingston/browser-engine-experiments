@@ -1,0 +1,287 @@
+Subject: [PATCH] servo: Continue visible overflow independently of later siblings across column breaks
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index d588f6f54428cd11029652e6296a6bba94c5c873..ad1b9d99b2c6b58016a40cacb546e54240e2544a 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -18,7 +18,7 @@ use style::values::computed::{
+     BreakBetween, BreakWithin, ColumnCount, ColumnFill, ColumnSpan, ColumnWrap,
+ };
+ use style::values::generics::length::LengthPercentageOrNormal;
+-use style::values::specified::Contain;
++use style::values::specified::{Contain, Overflow};
+ 
+ use super::float::{Clear, SequentialLayoutState};
+ use super::{
+@@ -443,6 +443,8 @@ struct Block {
+     child_index: usize,
+     start: Au,
+     end: Au,
++    /// How far in-flow descendants extend past this box's border end.
++    parallel_overflow: Au,
+     forced: bool,
+     margin: Au,
+     breakable: bool,
+@@ -548,16 +550,24 @@ impl Cursor {
+         self.has_content = true;
+     }
+ 
+-    /// Count the continuations without constructing them during balancing.
+-    fn continuations(&self, block: &Block, height: Au) -> i32 {
++    /// Count continuations of the box and of its whole fragmented flow.
++    /// Only the former advance the cursor for subsequent siblings.
++    fn continuations(&self, block: &Block, height: Au) -> (i32, i32) {
+         let step = height - block.repeated_decoration;
+-        let overflow = block.end - self.origin - height;
+-        if !block.breakable || step <= Au::zero() || overflow <= Au::zero() {
+-            return 0;
++        if !block.breakable || step <= Au::zero() {
++            return (0, 0);
+         }
+         // Cloned edges take up room in each column without consuming any
+         // of the unfragmented content. Count only the space between them.
+-        1 + (overflow - Au(1)).0 / step.0
++        let count = |overflow: Au| {
++            if overflow <= Au::zero() {
++                0
++            } else {
++                1 + (overflow - Au(1)).0 / step.0
++            }
++        };
++        let overflow = block.end - self.origin - height;
++        (count(overflow), count(overflow + block.parallel_overflow))
+     }
+ 
+     fn advance(&mut self, block: &Block, count: i32, height: Au) {
+@@ -582,7 +592,7 @@ impl Columns {
+                 // block, since there is no preceding break opportunity.
+                 let start = if index == 0 { Au::zero() } else { block.start };
+                 low = low.max(block.end - start);
+-            } else if block.end > block.start {
++            } else if block.end + block.parallel_overflow > block.start {
+                 // A column break may not cut through a border or its padding.
+                 low = low
+                     .max(Au(1))
+@@ -593,10 +603,11 @@ impl Columns {
+             if let Some(end) = block.keep_end {
+                 low = low.max(end - block.start);
+             }
+-            high = high.max(block.end);
++            high = high.max(block.end + block.parallel_overflow);
+             forced += i32::from(block.forced);
+             if continuous_end.is_some() {
+                 continuous_end = (block.breakable &&
++                    block.parallel_overflow.is_zero() &&
+                     block.decoration.start.is_zero() &&
+                     block.decoration.end.is_zero() &&
+                     !block.avoid_inside &&
+@@ -623,8 +634,10 @@ impl Columns {
+             let mut cursor = Cursor::default();
+             let fits = blocks.iter().all(|block| {
+                 cursor.place(block, height);
+-                cursor.advance(block, cursor.continuations(block, height), height);
+-                cursor.column < limit
++                let (additional, flow) = cursor.continuations(block, height);
++                let fits = cursor.column.saturating_add(flow) < limit;
++                cursor.advance(block, additional, height);
++                fits
+             });
+             if fits {
+                 high = height;
+@@ -689,6 +702,34 @@ impl Columns {
+                 }))
+     }
+ 
++    /// <https://drafts.csswg.org/css-break-3/#parallel-flows>
++    /// Measure the unfragmented flow before applying visual effects. This
++    /// walk is limited to the shallow, splittable trees checked above.
++    fn flow_extent(fragment: &BoxFragment, size: LogicalVec2<Au>, mode: WritingMode) -> Au {
++        if fragment.children.is_empty() {
++            return size.block;
++        }
++        let overflow = fragment.style().effective_overflow(fragment.base.flags);
++        let block_overflow = if mode.is_horizontal() {
++            overflow.y
++        } else {
++            overflow.x
++        };
++        if block_overflow != Overflow::Visible {
++            return size.block;
++        }
++        let mut extent = size.block;
++        for child in &fragment.children {
++            let Fragment::Box(item) = child else {
++                unreachable!()
++            };
++            let rect = LogicalRect::from_physical(item.base.rect(), mode, size);
++            let start = rect.start_corner.block;
++            extent = extent.max(start + Self::flow_extent(item, rect.size, mode));
++        }
++        extent
++    }
++
+     pub(super) fn place_blocks(
+         &self,
+         cb: &ContainingBlock,
+@@ -805,6 +846,22 @@ impl Columns {
+             }
+             let undecorated = edges.block_start.is_zero() && edges.block_end.is_zero();
+             let may_split = Self::can_split(&fragment);
++            let breakable =
++                may_split && Self::can_split_children(&fragment, mode, 16, grid_breaks_propagated);
++            let repeated_decoration =
++                if style.get_border().box_decoration_break == BoxDecorationBreak::Clone {
++                    edges.block_sum()
++                } else {
++                    Au::zero()
++                };
++            // Overflow-only fragments do not repeat cloned decorations.
++            // Leave varying fragmentainer capacities to the layout algorithm.
++            let parallel_overflow = if breakable && repeated_decoration.is_zero() {
++                let extent = Self::flow_extent(&fragment, child.logical_rect.size, mode);
++                (position + extent - end).max(Au::zero())
++            } else {
++                Au::zero()
++            };
+             let block = Block {
+                 index,
+                 child_index: 0,
+@@ -813,16 +870,10 @@ impl Columns {
+                 forced: !blocks.is_empty() && (forced(after) || forced(before)),
+                 keep_end: None,
+                 margin: LogicalSides::from_physical(&fragment.margin(), mode).block_start,
+-                breakable: may_split &&
+-                    Self::can_split_children(&fragment, mode, 16, grid_breaks_propagated),
++                breakable,
++                parallel_overflow,
+                 decoration: LogicalSides1D::new(edges.block_start, edges.block_end),
+-                repeated_decoration: if style.get_border().box_decoration_break ==
+-                    BoxDecorationBreak::Clone
+-                {
+-                    edges.block_sum()
+-                } else {
+-                    Au::zero()
+-                },
++                repeated_decoration,
+                 avoid_inside: matches!(
+                     style.get_box().break_inside,
+                     BreakWithin::Avoid | BreakWithin::AvoidColumn
+@@ -864,6 +915,7 @@ impl Columns {
+         // Bound additional storage for extremely tall boxes in tiny
+         // fragmentainers. Keep the remaining content in the last piece.
+         let mut budget = 1000;
++        let mut last_column = 0;
+         let mut output = Vec::new();
+         let mut start = 0;
+         for group in blocks.chunk_by(|a, b| a.index == b.index) {
+@@ -883,18 +935,22 @@ impl Columns {
+                 start = block.index + 1;
+                 continue;
+             }
+-            let additional = cursor.continuations(block, height).min(budget);
++            let (additional, flow) = cursor.continuations(block, height);
++            let additional = additional.min(budget);
++            let flow = flow.min(budget);
+             child.logical_rect.start_corner.block -= cursor.origin;
+-            if additional == 0 {
++            if flow == 0 {
+                 child.logical_rect.start_corner += self.offset(cursor.column, height);
+                 continue;
+             }
+-            budget -= additional;
++            budget -= flow;
++            last_column = last_column.max(cursor.column.saturating_add(flow));
+             output.extend_from_slice(&layout.fragments.0[start..block.index]);
+             self.split_box(
+                 &layout.fragments.0[block.index],
+                 height,
+                 cursor.column..=cursor.column.saturating_add(additional),
++                flow - additional,
+                 &mut budget,
+                 mode,
+                 &mut output,
+@@ -910,7 +966,7 @@ impl Columns {
+             .baselines
+             .last
+             .map(|last| last - cursor.origin + self.offset(cursor.column, height).block);
+-        (height, cursor.column)
++        (height, cursor.column.max(last_column))
+     }
+ 
+     /// Split only at the break opportunities used during balancing.
+@@ -1016,8 +1072,7 @@ impl Columns {
+         FragmentAndLogicalRect::new(Fragment::Box(Arc::new(fragment)), rect)
+     }
+ 
+-    /// Visit each item once plus once for each additional piece. Never
+-    /// scan a large grid for every column. Only construct new fragments
++    /// Never scan a large grid for every column. Only construct new fragments
+     /// after balancing, so the cached child rectangles remain untouched.
+     fn split_items(
+         parent: &BoxFragment,
+@@ -1042,7 +1097,13 @@ impl Columns {
+             let start = rect.start_corner.block;
+             let end = start + rect.size.block;
+             let first = column(start);
+-            let final_column = column(end - Au(1)).clamp(first, first + *budget);
++            let box_end = column(end - Au(1)).clamp(first, first + *budget);
++            let final_column = if box_end < last && !item.children.is_empty() {
++                let extent = Self::flow_extent(item, rect.size, mode);
++                column(start + extent - Au(1)).clamp(box_end, first + *budget)
++            } else {
++                box_end
++            };
+             *budget -= final_column - first;
+             // Child positions are relative to the item's original content
+             // box. Its first piece starts partway down its first column.
+@@ -1063,7 +1124,9 @@ impl Columns {
+                     step * index - offset
+                 };
+                 let from = if index == first { start } else { origin };
+-                let to = if index == final_column {
++                // After the item's border end, only its descendants
++                // continue. Give them a zero-height containing box.
++                let to = if index >= box_end {
+                     end
+                 } else {
+                     step * (index + 1) - offset
+@@ -1075,7 +1138,7 @@ impl Columns {
+                     rect,
+                     children.next().unwrap_or_default(),
+                     index == first,
+-                    index == final_column,
++                    index == box_end,
+                     mode,
+                 ));
+             }
+@@ -1088,6 +1151,7 @@ impl Columns {
+         child: &FragmentAndLogicalRect,
+         height: Au,
+         columns: std::ops::RangeInclusive<i32>,
++        overflow_columns: i32,
+         budget: &mut i32,
+         mode: WritingMode,
+         output: &mut Vec<FragmentAndLogicalRect>,
+@@ -1106,18 +1170,19 @@ impl Columns {
+             };
+         let first = *columns.start();
+         let last = *columns.end();
++        let flow_end = last.saturating_add(overflow_columns);
+         let mut children = Self::split_items(
+             &original,
+             rect.size,
+             mode,
+             rect.start_corner.block - repeated.block_start,
+             height - repeated.block_sum(),
+-            last - first,
++            flow_end - first,
+             budget,
+         )
+         .into_iter();
+-        for index in columns {
+-            rect.size.block = if index == last {
++        for index in first..=flow_end {
++            rect.size.block = if index >= last {
+                 remaining
+             } else {
+                 (height - rect.start_corner.block - repeated.block_end)

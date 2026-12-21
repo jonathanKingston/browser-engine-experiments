@@ -547,6 +547,8 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 486. **Synthesize a central baseline for vertical flex lines.** Use the middle of the box when the child has no matching central baseline.
 487. **Use the originating box as a pseudo-element’s implicit anchor.** Resolve the default anchor for a pseudo-element against its [originating box](bench/pseudo-anchor.html).
 488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result.
+489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
+490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
