@@ -1,0 +1,663 @@
+From: MHHukiewitz <mike.hukiewitz@robotter.ai>
+Date: Wed, 28 Oct 2026 21:51:32 -0300
+Source: https://github.com/DioxusLabs/blitz/pull/1826/commits/12781f924b6590db03ad26ba5b3a78a38830d653
+Subject: [PATCH 2/6] Invalidate :has() anchors after state, attribute and DOM
+ changes
+
+With the has-selector pref enabled, :has() (Selectors 4 section 4.5)
+matched on the first style resolution but never re-matched: toggling a
+checkbox inside .a:has(input:checked), changing a class inside
+.b:has(> .x) or inserting a sibling for .c:has(+ .x) left the anchor's
+style stale. Stylo's snapshot-based invalidation run by the traversal
+never walks up to relative selector anchors; Gecko drives Stylo's
+RelativeSelectorInvalidator separately, and Blitz did not.
+
+Wire it up, following Gecko's glue:
+- before the traversal, run invalidate_relative_selectors_for_this for
+  each in-document snapshot, collecting dependencies from the changed
+  state bits, id, classes and attributes;
+- in the mutator, run invalidate_relative_selectors_for_dom_mutation
+  (plus the prev/next sibling side-effect passes) after insertion and
+  before removal;
+- the invalidated callback marks the anchor's ancestors dirty so the
+  traversal reaches it.
+Everything is skipped unless some stylesheet uses a relative selector.
+each_custom_state becomes a no-op (it was todo!() and the DOM mutation
+collector calls it).
+
+Test: tests/blitz-tests/tests/has_selector_invalidation.rs covers state,
+attribute, child, descendant and sibling changes, the hx-native #44
+repro, and checks unrelated elements are not restyled.
+
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index a78ce45..b7a141e 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -743,6 +743,9 @@ impl DocumentMutator<'_> {
+     /// Remove the node from it's parent but don't drop it
+     pub fn remove_node(&mut self, node_id: NodeId) {
+         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
++        if node_is_in_document {
++            self.doc.invalidate_relative_selectors_for_removal(node_id);
++        }
+         // Process the subtree *before* severing the parent link so that
+         // interaction state referencing removed nodes can retarget to the
+         // nearest surviving ancestor.
+@@ -780,6 +783,9 @@ impl DocumentMutator<'_> {
+         on_drop: &mut dyn FnMut(NodeId),
+     ) -> Option<Node> {
+         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
++        if node_is_in_document {
++            self.doc.invalidate_relative_selectors_for_removal(node_id);
++        }
+         self.process_removed_subtree(node_id);
+ 
+         let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
+@@ -808,8 +814,14 @@ impl DocumentMutator<'_> {
+     }
+ 
+     pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
++        let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
++        if parent_is_in_doc {
++            let doc = &*self.doc;
++            for child_id in doc.nodes[node_id].children.iter().copied() {
++                doc.invalidate_relative_selectors_for_removal(child_id);
++            }
++        }
+         let parent = &mut self.doc.nodes[node_id];
+-        let parent_is_in_doc = parent.flags.is_in_document();
+         let children = mem::take(&mut parent.children);
+         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
+ 
+@@ -1026,8 +1038,11 @@ impl DocumentMutator<'_> {
+                 focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
+             }
+ 
++            let child_was_in_doc = self.doc.nodes[child_id].flags.is_in_document();
++            if child_was_in_doc {
++                self.doc.invalidate_relative_selectors_for_removal(child_id);
++            }
+             let child = &mut self.doc.nodes[child_id];
+-            let child_was_in_doc = child.flags.is_in_document();
+             self.mutations_occurred |= child_was_in_doc;
+             let Some(old_parent_id) = child.parent.take() else {
+                 continue;
+@@ -1110,6 +1125,15 @@ impl DocumentMutator<'_> {
+             }
+         }
+ 
++        // Once all the children are attached (so their siblings are in place),
++        // invalidate the `:has()` anchors that may now match.
++        if new_parent_is_in_document {
++            for child_id in child_ids.iter().copied() {
++                self.doc
++                    .invalidate_relative_selectors_for_insertion(child_id);
++            }
++        }
++
+         // Transfer :focus-within from the old ancestor chain to the new one (the
+         // shared prefix stays). If the subtree left the document, the focus was
+         // cleared with it and only the old chain needs the state removed.
+diff --git a/packages/blitz-dom/src/stylo/dom.rs b/packages/blitz-dom/src/stylo/dom.rs
+index f9b84da..48f616d 100644
+--- a/packages/blitz-dom/src/stylo/dom.rs
++++ b/packages/blitz-dom/src/stylo/dom.rs
+@@ -724,7 +724,7 @@ impl<'a> TElement for BlitzNode<'a> {
+     where
+         F: FnMut(&AtomIdent),
+     {
+-        todo!()
++        // Custom states (`:state()`) need custom elements, which aren't supported.
+     }
+ 
+     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
+diff --git a/packages/blitz-dom/src/stylo/mod.rs b/packages/blitz-dom/src/stylo/mod.rs
+index 0557b59..3f31b97 100644
+--- a/packages/blitz-dom/src/stylo/mod.rs
++++ b/packages/blitz-dom/src/stylo/mod.rs
+@@ -6,6 +6,7 @@ mod device;
+ mod dom;
+ mod prefs;
+ mod presentational_hints;
++mod relative_selector;
+ #[cfg(feature = "svg")]
+ mod svg_attrs;
+ mod traversal;
+diff --git a/packages/blitz-dom/src/stylo/relative_selector.rs b/packages/blitz-dom/src/stylo/relative_selector.rs
+new file mode 100644
+index 0000000..8c2abf2
+--- /dev/null
++++ b/packages/blitz-dom/src/stylo/relative_selector.rs
+@@ -0,0 +1,329 @@
++//! Relative selector (`:has()`) invalidation.
++//!
++//! Stylo's snapshot-driven invalidation run by the style traversal does not
++//! handle relative selectors: a change inside a `:has()` argument must be
++//! propagated *up* (to ancestors and earlier siblings) to find the anchors
++//! whose match may have changed. As in Gecko (`Servo_StyleSet_MaybeInvalidate
++//! RelativeSelector*` in `ports/geckolib/glue.rs`), this is done separately
++//! with Stylo's `RelativeSelectorInvalidator`, which sets restyle hints on the
++//! affected anchors (Selectors 4 §4.5).
++
++use blitz_traits::node_id::NodeId;
++use selectors::{Element, OpaqueElement, attr::CaseSensitivity, matching::ElementSelectorFlags};
++use smallvec::SmallVec;
++use style::Atom;
++use style::context::QuirksMode;
++use style::dom::TElement;
++use style::invalidation::element::element_wrapper::{ElementSnapshot, ElementWrapper, Snapshots};
++use style::invalidation::element::invalidation_map::{Dependency, InvalidationMap};
++use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
++use style::invalidation::element::relative_selector::{
++    DomMutationOperation, RelativeSelectorDependencyCollector, RelativeSelectorInvalidator,
++};
++
++use super::dom::BlitzNode;
++
++impl crate::document::BaseDocument {
++    /// Whether any stylesheet contains a relative selector. Documents without
++    /// `:has()` rules skip relative selector invalidation entirely.
++    fn has_relative_selector_dependencies(&self) -> bool {
++        self.stylist
++            .iter_origins()
++            .any(|(data, _)| data.relative_invalidation_map_attributes().used)
++    }
++
++    /// Invalidate `:has()` anchors affected by the state and attribute changes
++    /// recorded in the document's snapshots. Must run before the style
++    /// traversal consumes the snapshots.
++    pub(super) fn invalidate_relative_selectors_for_snapshots(&self) {
++        if self.snapshots.is_empty() || !self.has_relative_selector_dependencies() {
++            return;
++        }
++        let snapshots = Snapshots::new(&self.snapshots);
++        let quirks_mode = self.stylist.quirks_mode();
++        for opaque in self.snapshots.keys() {
++            let id = NodeId::from_u64(opaque.id() as u64);
++            let Some(element) = self.nodes.get(id).map(BlitzNode) else {
++                continue;
++            };
++            if !element.is_element() || !element.flags.is_in_document() {
++                continue;
++            }
++            let invalidator = RelativeSelectorInvalidator {
++                element,
++                quirks_mode,
++                snapshots: Some(&snapshots),
++                invalidated: relative_selector_invalidated,
++                sibling_traversal_map: SiblingTraversalMap::default(),
++            };
++            invalidator.invalidate_relative_selectors_for_this(
++                &self.stylist,
++                |element, scope, data, quirks_mode, collector| {
++                    collect_snapshot_dependencies(
++                        *element,
++                        scope,
++                        data.relative_selector_invalidation_map(),
++                        quirks_mode,
++                        &snapshots,
++                        collector,
++                    );
++                },
++            );
++        }
++    }
++
++    /// Invalidate `:has()` anchors affected by inserting `node_id` (and its
++    /// subtree) into the document. Call after the node is attached.
++    pub(crate) fn invalidate_relative_selectors_for_insertion(&self, node_id: NodeId) {
++        let element = BlitzNode(&self.nodes[node_id]);
++        if !element.is_element() || !self.has_relative_selector_dependencies() {
++            return;
++        }
++        let inherited = inherit_relative_selector_search_direction(
++            Element::parent_element(&element),
++            element.prev_sibling_element(),
++        );
++        if inherited.is_empty() {
++            return;
++        }
++        let quirks_mode = self.stylist.quirks_mode();
++        // The element may have been inserted between two siblings that were
++        // connected through a next-sibling combinator (`.a:has(+ .b)`).
++        if let (Some(prev), Some(next)) = (
++            element.prev_sibling_element(),
++            element.next_sibling_element(),
++        ) {
++            if prev
++                .relative_selector_search_direction()
++                .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
++            {
++                element.apply_selector_flags(
++                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
++                );
++                // Pretend the inserted element isn't there.
++                let map = SiblingTraversalMap::new(prev, prev.prev_sibling_element(), Some(next));
++                self.invalidate_relative_selector_side_effect(
++                    prev,
++                    map,
++                    DomMutationOperation::SideEffectPrevSibling,
++                );
++                let map = SiblingTraversalMap::new(next, Some(prev), next.next_sibling_element());
++                self.invalidate_relative_selector_side_effect(
++                    next,
++                    map,
++                    DomMutationOperation::SideEffectNextSibling,
++                );
++            }
++        }
++        RelativeSelectorInvalidator {
++            element,
++            quirks_mode,
++            snapshots: None,
++            invalidated: relative_selector_invalidated,
++            sibling_traversal_map: SiblingTraversalMap::default(),
++        }
++        .invalidate_relative_selectors_for_dom_mutation(
++            true,
++            &self.stylist,
++            inherited,
++            DomMutationOperation::Insert,
++        );
++    }
++
++    /// Invalidate `:has()` anchors affected by removing `node_id` (and its
++    /// subtree) from the document. Call while the node is still attached.
++    pub(crate) fn invalidate_relative_selectors_for_removal(&self, node_id: NodeId) {
++        let element = BlitzNode(&self.nodes[node_id]);
++        if !element.is_element() || !self.has_relative_selector_dependencies() {
++            return;
++        }
++        // An in-document element off the relative selector search path can't
++        // affect any `:has()` match.
++        let search_direction = element.relative_selector_search_direction();
++        if search_direction.is_empty() {
++            return;
++        }
++        let (prev, next) = (
++            element.prev_sibling_element(),
++            element.next_sibling_element(),
++        );
++        let inherited =
++            inherit_relative_selector_search_direction(Element::parent_element(&element), prev);
++        if inherited.is_empty() {
++            return;
++        }
++        if let Some(next) = next {
++            // The removed element may have been the one that matched, so the
++            // search continues on its next sibling.
++            next.apply_selector_flags(search_direction);
++        }
++        if let (Some(prev), Some(next)) = (prev, next) {
++            // Pretend the removed element isn't there.
++            let map = SiblingTraversalMap::new(prev, prev.prev_sibling_element(), Some(next));
++            self.invalidate_relative_selector_side_effect(
++                prev,
++                map,
++                DomMutationOperation::SideEffectPrevSibling,
++            );
++            let map = SiblingTraversalMap::new(next, Some(prev), next.next_sibling_element());
++            self.invalidate_relative_selector_side_effect(
++                next,
++                map,
++                DomMutationOperation::SideEffectNextSibling,
++            );
++        }
++        RelativeSelectorInvalidator {
++            element,
++            quirks_mode: self.stylist.quirks_mode(),
++            snapshots: None,
++            invalidated: relative_selector_invalidated,
++            sibling_traversal_map: SiblingTraversalMap::default(),
++        }
++        .invalidate_relative_selectors_for_dom_mutation(
++            true,
++            &self.stylist,
++            inherited,
++            DomMutationOperation::Remove,
++        );
++    }
++
++    fn invalidate_relative_selector_side_effect<'a>(
++        &'a self,
++        element: BlitzNode<'a>,
++        sibling_traversal_map: SiblingTraversalMap<BlitzNode<'a>>,
++        operation: DomMutationOperation,
++    ) {
++        RelativeSelectorInvalidator {
++            element,
++            quirks_mode: self.stylist.quirks_mode(),
++            snapshots: None,
++            invalidated: relative_selector_invalidated,
++            sibling_traversal_map,
++        }
++        .invalidate_relative_selectors_for_dom_mutation(
++            false,
++            &self.stylist,
++            ElementSelectorFlags::empty(),
++            operation,
++        );
++    }
++}
++
++/// Collect the relative selector dependencies of `element` affected by the
++/// changes between its snapshot and its current state and attributes. Mirrors
++/// the change detection of Stylo's `StateAndAttrInvalidationProcessor`.
++fn collect_snapshot_dependencies<'a, 'b>(
++    element: BlitzNode<'a>,
++    scope: Option<OpaqueElement>,
++    map: &'a InvalidationMap,
++    quirks_mode: QuirksMode,
++    snapshots: &Snapshots<'_>,
++    collector: &mut RelativeSelectorDependencyCollector<'a, 'b, BlitzNode<'a>>,
++) {
++    let wrapper = ElementWrapper::new(element, snapshots);
++    let state_changes = wrapper.state_changes();
++    let Some(snapshot) = wrapper.snapshot() else {
++        return;
++    };
++
++    let mut add = |dependency: &'a Dependency| collector.add_dependency(dependency, element, scope);
++
++    let mut removed_id = None;
++    if snapshot.id_changed() {
++        let old_id = snapshot.id_attr();
++        let new_id = element.id();
++        if old_id != new_id {
++            removed_id = old_id;
++            for id in [old_id, new_id].into_iter().flatten() {
++                map.id_to_selector
++                    .get(id, quirks_mode)
++                    .into_iter()
++                    .flatten()
++                    .for_each(&mut add);
++            }
++        }
++    }
++
++    let mut classes_removed = SmallVec::<[Atom; 8]>::new();
++    if snapshot.class_changed() {
++        let mut classes_changed = SmallVec::<[Atom; 8]>::new();
++        snapshot.each_class(|c| {
++            if !element.has_class(c, CaseSensitivity::CaseSensitive) {
++                classes_removed.push(c.0.clone());
++            }
++        });
++        element.each_class(|c| {
++            if !snapshot.has_class(c, CaseSensitivity::CaseSensitive) {
++                classes_changed.push(c.0.clone());
++            }
++        });
++        for class in classes_changed.iter().chain(classes_removed.iter()) {
++            map.class_to_selector
++                .get(class, quirks_mode)
++                .into_iter()
++                .flatten()
++                .for_each(&mut add);
++        }
++    }
++
++    snapshot.each_attr_changed(|attr| {
++        map.other_attribute_affecting_selectors
++            .get(attr)
++            .into_iter()
++            .flatten()
++            .for_each(&mut add);
++    });
++
++    if !state_changes.is_empty() {
++        map.state_affecting_selectors.lookup_with_additional(
++            element,
++            quirks_mode,
++            removed_id,
++            &classes_removed,
++            state_changes,
++            |dependency| {
++                if dependency.state.intersects(state_changes) {
++                    add(&dependency.dep);
++                }
++                true
++            },
++        );
++    }
++}
++
++/// The search directions a newly attached element (or the next sibling of a
++/// removed one) inherits from its parent and previous sibling.
++fn inherit_relative_selector_search_direction(
++    parent: Option<BlitzNode>,
++    prev_sibling: Option<BlitzNode>,
++) -> ElementSelectorFlags {
++    let mut inherited = ElementSelectorFlags::empty();
++    if let Some(parent) = parent {
++        inherited |= parent
++            .relative_selector_search_direction()
++            .intersection(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR);
++    }
++    if let Some(sibling) = prev_sibling {
++        // Inherit both, e.g. for a sibling with `:has(~ .sibling .descendant)`.
++        inherited |= sibling.relative_selector_search_direction().intersection(
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
++        );
++    }
++    inherited
++}
++
++/// Called by `RelativeSelectorInvalidator` once it has set restyle hints on an
++/// anchor (and possibly its descendants or siblings): mark the ancestors dirty
++/// so the style traversal reaches the invalidated elements.
++fn relative_selector_invalidated(element: BlitzNode, result: &InvalidationResult) {
++    if result.has_invalidated_self()
++        || result.has_invalidated_descendants()
++        || result.has_invalidated_siblings_or_sibling_descendants()
++    {
++        // Siblings share the anchor's parent, which this marks too.
++        element.mark_ancestors_dirty();
++    }
++    if result.has_invalidated_descendants() {
++        element.0.set_dirty_descendants();
++    }
++}
+diff --git a/packages/blitz-dom/src/stylo/traversal.rs b/packages/blitz-dom/src/stylo/traversal.rs
+index 791008c..d749d7a 100644
+--- a/packages/blitz-dom/src/stylo/traversal.rs
++++ b/packages/blitz-dom/src/stylo/traversal.rs
+@@ -58,6 +58,10 @@ impl crate::document::BaseDocument {
+         let mut animation_driver = AnimationDriver::new(now, self.frame_time);
+         animation_driver.advance(&self.animations, &mut self.nodes);
+ 
++        // `:has()` anchors are found by walking up from the changed elements,
++        // which the traversal's snapshot-based invalidation does not do.
++        self.invalidate_relative_selectors_for_snapshots();
++
+         // Build the style context used by the style traversal
+         let context = SharedStyleContext {
+             traversal_flags: TraversalFlags::empty(),
+diff --git a/tests/blitz-tests/tests/all.rs b/tests/blitz-tests/tests/all.rs
+index f2f8418..d09dcd1 100644
+--- a/tests/blitz-tests/tests/all.rs
++++ b/tests/blitz-tests/tests/all.rs
+@@ -46,6 +46,7 @@ mod form_change_event;
+ mod fragment_navigation;
+ mod harness_smoke;
+ mod has_selector;
++mod has_selector_invalidation;
+ mod hidden_checkbox_input;
+ mod hit_inline_embedded_box;
+ mod hit_test_dropped_nodes;
+diff --git a/tests/blitz-tests/tests/has_selector_invalidation.rs b/tests/blitz-tests/tests/has_selector_invalidation.rs
+new file mode 100644
+index 0000000..80ac171
+--- /dev/null
++++ b/tests/blitz-tests/tests/has_selector_invalidation.rs
+@@ -0,0 +1,170 @@
++//! `:has()` re-matches after the DOM changes (Selectors 4 §4.5).
++//!
++//! Changes inside a `:has()` argument (an element state, an attribute, or an
++//! inserted or removed element) invalidate the anchor through Stylo's relative
++//! selector invalidation, so the anchor's style follows without restyling the
++//! rest of the document.
++
++use blitz_dom::{LocalName, NodeId, QualName, ns};
++use blitz_test_harness::Harness;
++use style::color::AbsoluteColor;
++use style::properties::ComputedValues;
++use style::servo_arc::Arc;
++
++const RED: [u8; 3] = [255, 0, 0];
++const GREEN: [u8; 3] = [0, 128, 0];
++
++fn styles_of(harness: &Harness, selector: &str) -> Arc<ComputedValues> {
++    let id = harness.node(selector);
++    let doc = harness.base();
++    let styles = doc.get_node(id).unwrap().primary_styles().unwrap();
++    (*styles).clone()
++}
++
++fn background_of(harness: &Harness, selector: &str) -> [u8; 3] {
++    let c = styles_of(harness, selector)
++        .get_background()
++        .background_color
++        .resolve_to_absolute(&AbsoluteColor::BLACK)
++        .components;
++    [c.0, c.1, c.2].map(|v| (v * 255.0).round() as u8)
++}
++
++fn page(body: &str) -> Harness {
++    Harness::from_html(&format!(
++        "<html><head><style>\
++         div {{ background-color: rgb(255, 0, 0); width: 100px; height: 20px; }} \
++         .a:has(input:checked) {{ background-color: rgb(0, 128, 0); }} \
++         .b:has(> .x) {{ background-color: rgb(0, 128, 0); }} \
++         .c:has(+ .x) {{ background-color: rgb(0, 128, 0); }} \
++         .d:has(.x) {{ background-color: rgb(0, 128, 0); }} \
++         </style></head><body>{body}</body></html>"
++    ))
++}
++
++fn qual_name(name: &str) -> QualName {
++    QualName::new(None, ns!(html), LocalName::from(name))
++}
++
++fn attr_name(name: &str) -> QualName {
++    QualName::new(None, ns!(), LocalName::from(name))
++}
++
++fn create_x(harness: &mut Harness, tag: &str) -> NodeId {
++    let mut doc = harness.base_mut();
++    let mut mutator = doc.mutate();
++    let id = mutator.create_element(qual_name(tag), Vec::new());
++    mutator.set_attribute(id, attr_name("class"), "x");
++    id
++}
++
++#[test]
++fn has_rematches_after_a_state_change() {
++    let mut harness = page(
++        "<div id=anchor class=a><input id=box type=checkbox></div>\
++         <div id=other></div>",
++    );
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++    let other = styles_of(&harness, "#other");
++
++    harness.click("#box");
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++
++    harness.click("#box");
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++
++    // Only the anchor is invalidated: an unrelated element keeps its style.
++    assert!(Arc::ptr_eq(&other, &styles_of(&harness, "#other")));
++}
++
++#[test]
++fn has_rematches_after_an_attribute_change() {
++    let mut harness = page("<div id=anchor class=b><span id=child></span></div>");
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++    let child = harness.node("#child");
++
++    harness
++        .base_mut()
++        .mutate()
++        .set_attribute(child, attr_name("class"), "x");
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++
++    harness
++        .base_mut()
++        .mutate()
++        .clear_attribute(child, attr_name("class"));
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++}
++
++#[test]
++fn has_rematches_after_inserting_and_removing_a_child() {
++    let mut harness = page("<div id=anchor class=b><span></span></div><div id=other></div>");
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++    let other = styles_of(&harness, "#other");
++    let anchor = harness.node("#anchor");
++
++    let x = create_x(&mut harness, "span");
++    harness.base_mut().mutate().append_children(anchor, &[x]);
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++
++    harness.base_mut().mutate().remove_node(x);
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++
++    assert!(Arc::ptr_eq(&other, &styles_of(&harness, "#other")));
++}
++
++#[test]
++fn has_rematches_after_inserting_and_removing_a_descendant() {
++    let mut harness = page("<div id=anchor class=d><span><span id=parent></span></span></div>");
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++    let parent = harness.node("#parent");
++
++    let x = create_x(&mut harness, "span");
++    harness.base_mut().mutate().append_children(parent, &[x]);
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++
++    harness.base_mut().mutate().remove_node(x);
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++}
++
++#[test]
++fn has_rematches_after_inserting_and_removing_a_sibling() {
++    let mut harness = page("<div id=anchor class=c></div><p></p>");
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++    let anchor = harness.node("#anchor");
++
++    let x = create_x(&mut harness, "p");
++    harness.base_mut().mutate().insert_nodes_after(anchor, &[x]);
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++
++    harness.base_mut().mutate().remove_node(x);
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++}
++
++#[test]
++fn has_rematches_a_nested_negated_has_after_a_state_change() {
++    // hx-native issue #44: a box is ticked only when it holds an icon and no
++    // unchecked input.
++    let mut harness = Harness::from_html(
++        "<html><head><style>\
++         .box { background-color: rgb(255, 0, 0); width: 100px; height: 20px; } \
++         .ck .box:has(svg):not(:has(input:not(:checked))) { background-color: rgb(0, 128, 0); } \
++         </style></head><body><div class=ck><div id=anchor class=box>\
++         <input id=box type=checkbox><svg width=10 height=10></svg></div></div></body></html>",
++    );
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++
++    harness.click("#box");
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++
++    harness.click("#box");
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++}

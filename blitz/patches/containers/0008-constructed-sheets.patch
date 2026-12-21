@@ -1,0 +1,249 @@
+Subject: Parse constructed stylesheets and replace their rules without loading imports
+
+diff --git a/packages/blitz-dom/src/cssom.rs b/packages/blitz-dom/src/cssom.rs
+index 4bcb850..73a96c6 100644
+--- a/packages/blitz-dom/src/cssom.rs
++++ b/packages/blitz-dom/src/cssom.rs
+@@ -41,14 +41,15 @@ use crate::net::StylesheetLoader;
+ /// `NodeId` to operate on whichever sheet the node currently owns.
+ #[derive(Clone)]
+ pub struct StylesheetHandle {
+-    node: NodeId,
++    // Constructed sheets have no owner, even at creation.
++    node: Option<NodeId>,
+     retained: Option<(usize, DocumentStyleSheet)>,
+ }
+ 
+ impl From<NodeId> for StylesheetHandle {
+     fn from(node: NodeId) -> Self {
+         Self {
+-            node,
++            node: Some(node),
+             retained: None,
+         }
+     }
+@@ -66,14 +67,13 @@ impl StylesheetHandle {
+             if id != doc.id() {
+                 return None;
+             }
+-            let owner =
+-                (doc.nodes_to_stylesheet.get(&self.node) == Some(&sheet)).then_some(self.node);
++            let owner = self
++                .node
++                .filter(|node| doc.nodes_to_stylesheet.get(node) == Some(&sheet));
+             Some((sheet, owner))
+         } else {
+-            Some((
+-                doc.nodes_to_stylesheet.get(&self.node)?.clone(),
+-                Some(self.node),
+-            ))
++            let node = self.node?;
++            Some((doc.nodes_to_stylesheet.get(&node)?.clone(), Some(node)))
+         }
+     }
+ }
+@@ -95,6 +95,8 @@ pub enum CssomError {
+     InvalidState,
+     /// `NotSupportedError`
+     NotSupported,
++    /// `NotAllowedError`
++    NotAllowed,
+ }
+ 
+ impl CssomError {
+@@ -107,6 +109,7 @@ impl CssomError {
+             Self::HierarchyRequest => "HierarchyRequestError",
+             Self::InvalidState => "InvalidStateError",
+             Self::NotSupported => "NotSupportedError",
++            Self::NotAllowed => "NotAllowedError",
+         }
+     }
+ }
+@@ -386,11 +389,74 @@ impl BaseDocument {
+     pub fn stylesheet_handle(&self, node: NodeId) -> Option<StylesheetHandle> {
+         let sheet = self.nodes_to_stylesheet.get(&node)?.clone();
+         Some(StylesheetHandle {
+-            node,
++            node: Some(node),
+             retained: Some((self.id(), sheet)),
+         })
+     }
+ 
++    /// Create an ownerless author stylesheet with the document's lock.
++    /// Constructed sheets cannot load imports, including via insertRule.
++    /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssstylesheet>
++    pub fn construct_stylesheet(
++        &self,
++        base_url: Option<&str>,
++        media: &str,
++        disabled: bool,
++    ) -> StylesheetHandle {
++        use style::media_queries::MediaList;
++        use style::stylesheets::Stylesheet;
++
++        let base = base_url
++            .and_then(|url| self.base_url().join(url).ok())
++            .map(Into::into)
++            .unwrap_or_else(|| self.url.url_extra_data());
++        let mut context = author_parser_context(&base, CssRuleType::Media, QuirksMode::NoQuirks);
++        let media = MediaList::parse(&mut context, &mut Parser::new(media));
++        let sheet = Stylesheet::from_str(
++            "",
++            base,
++            Origin::Author,
++            ServoArc::new(self.guard.wrap(media)),
++            self.guard.clone(),
++            None,
++            None,
++            QuirksMode::NoQuirks,
++            AllowImportRules::No,
++        );
++        sheet.set_disabled(disabled);
++        StylesheetHandle {
++            node: None,
++            retained: Some((self.id(), DocumentStyleSheet(ServoArc::new(sheet)))),
++        }
++    }
++
++    /// Replace a constructed sheet's contents while retaining its live rule list.
++    /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync>
++    pub fn stylesheet_replace_sync(
++        &mut self,
++        handle: StylesheetHandle,
++        text: &str,
++    ) -> Result<(), CssomError> {
++        if handle.node.is_some() {
++            return Err(CssomError::NotAllowed);
++        }
++        let (sheet, _) = handle.resolve(self).ok_or(CssomError::NotAllowed)?;
++        let base = sheet.contents(&self.guard.read()).url_data.clone();
++        let contents = style::stylesheets::StylesheetContents::from_str(
++            text,
++            base,
++            Origin::Author,
++            &self.guard,
++            None,
++            None,
++            QuirksMode::NoQuirks,
++            AllowImportRules::No,
++            None,
++        );
++        *sheet.0.contents.write_with(&mut self.guard.write()) = contents;
++        Ok(())
++    }
++
+     /// Whether the stylesheet has been disabled through the
+     /// CSSOM (`CSSStyleSheet.disabled` / `HTMLStyleElement.disabled` /
+     /// `HTMLLinkElement.disabled`). `false` if the node owns no stylesheet.
+@@ -571,8 +637,10 @@ impl BaseDocument {
+         rule: &str,
+         index: usize,
+     ) -> Result<usize, CssomError> {
+-        let (sheet, owner) = handle.into().resolve(self).ok_or(CssomError::NotFound)?;
+-        let loader = self.stylesheet_loader();
++        let handle = handle.into();
++        let constructed = handle.node.is_none();
++        let (sheet, owner) = handle.resolve(self).ok_or(CssomError::NotFound)?;
++        let loader = (!constructed).then(|| self.stylesheet_loader());
+         let lock = &self.guard;
+ 
+         let (ancestors, list) = {
+@@ -600,8 +668,12 @@ impl BaseDocument {
+                         index,
+                         containing_rule_types,
+                         parse_relative_rule_type,
+-                        Some(&loader),
+-                        AllowImportRules::Yes,
++                        loader.as_ref().map(|loader| loader as _),
++                        if constructed {
++                            AllowImportRules::No
++                        } else {
++                            AllowImportRules::Yes
++                        },
+                     )?
+                 };
+                 {
+diff --git a/packages/blitz-vibey-script/src/dom/stylesheet.rs b/packages/blitz-vibey-script/src/dom/stylesheet.rs
+index efa16af..21b627b 100644
+--- a/packages/blitz-vibey-script/src/dom/stylesheet.rs
++++ b/packages/blitz-vibey-script/src/dom/stylesheet.rs
+@@ -19,6 +19,8 @@ pub(crate) fn register(context: &mut Context) {
+     let fns: &[(&str, usize, super::NativeFnPtr)] = &[
+         ("__blitz_stylesheet_owner_nodes", 0, owner_nodes),
+         ("__blitz_sheet_handle", 1, sheet_handle),
++        ("__blitz_sheet_construct", 3, sheet_construct),
++        ("__blitz_sheet_replace_sync", 2, sheet_replace_sync),
+         ("__blitz_sheet_owner", 1, sheet_owner),
+         ("__blitz_stylesheet_generation", 0, stylesheet_generation),
+         ("__blitz_sheet_disabled", 1, sheet_disabled),
+@@ -126,6 +128,29 @@ fn sheet_handle(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
+     Ok(JsObject::from_proto_and_data(None, Sheet(handle)).into())
+ }
+ 
++fn sheet_construct(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let ctx = dom_ctx(context)?;
++    let base = (!arg(args, 0).is_null_or_undefined())
++        .then(|| string_arg(args, 0, context))
++        .transpose()?;
++    let media = string_arg(args, 1, context)?;
++    let disabled = arg(args, 2).to_boolean();
++    let handle = ctx
++        .doc
++        .borrow()
++        .construct_stylesheet(base.as_deref(), &media, disabled);
++    Ok(JsObject::from_proto_and_data(None, Sheet(handle)).into())
++}
++
++fn sheet_replace_sync(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let ctx = dom_ctx(context)?;
++    let handle = sheet_arg(args)?;
++    let text = string_arg(args, 1, context)?;
++    let result = ctx.doc.borrow_mut().stylesheet_replace_sync(handle, &text);
++    result.map_err(|err| cssom_error(err, context, "Expected a constructed stylesheet"))?;
++    Ok(JsValue::undefined())
++}
++
+ fn sheet_owner(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+     let owner = sheet_arg(args)?.owner(&ctx.doc.borrow());
+diff --git a/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js b/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
+index 060d1d1..02993ce 100644
+--- a/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
++++ b/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
+@@ -91,9 +91,10 @@
+         const makeMediaList = (text) =>
+             indexedProxy(construct(MediaList, (m) => internals.set(m, { text })));
+ 
++        const sheetToken = Symbol();
+         class StyleSheet {
+             constructor() {
+-                if (!constructing) illegal();
++                if (arguments[0] !== sheetToken) illegal();
+             }
+             get type() {
+                 return "text/css";
+@@ -491,8 +492,22 @@
+         };
+ 
+         class CSSStyleSheet extends StyleSheet {
+-            constructor() {
+-                super();
++            constructor(options = {}) {
++                super(sheetToken);
++                if (constructing) return;
++                const base = options?.baseURL;
++                const baseURL = base == null ? null : String(base);
++                const disabled = !!options?.disabled;
++                const mediaOption = options?.media;
++                const media = mediaOption === undefined ? "" : String(mediaOption);
++                const handle = __blitz_sheet_construct(baseURL, media, disabled);
++                internals.set(this, { handle, href: null, title: null, media });
++            }
++            replaceSync(text) {
++                const d = data(this);
++                if (!arguments.length) throw new TypeError("Missing stylesheet text");
++                __blitz_sheet_replace_sync(d.handle, String(text));
++                invalidateRules(this);
+             }
+             get cssRules() {
+                 const d = data(this);
