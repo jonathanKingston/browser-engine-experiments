@@ -1,0 +1,243 @@
+Subject: Intersect canvas clips and apply coverage once during compositing
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index fadaaab..d6eb5bb 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -12,7 +12,8 @@ use blitz_dom::node::{CanvasBitmap, SpecialElementData};
+ use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue};
+ use peniko::color::{Rgba8, Srgb, parse_color};
+ use peniko::kurbo::Affine;
+-use tiny_skia::{BlendMode, Paint, PathBuilder, PixmapMut, Rect, Transform};
++use std::rc::Rc;
++use tiny_skia::{BlendMode, Mask, Paint, PathBuilder, PixmapMut, Rect, Transform};
+ 
+ #[derive(Default)]
+ pub(super) struct Drawing {
+@@ -30,6 +31,7 @@ struct State {
+     fill: Rgba8,
+     stroke: Rgba8,
+     line: line::LineStyle,
++    clip: Option<Rc<Mask>>,
+     smoothing: bool,
+     quality: &'static str,
+ }
+@@ -49,6 +51,7 @@ impl Default for State {
+             fill: black,
+             stroke: black,
+             line: line::LineStyle::default(),
++            clip: None,
+             smoothing: true,
+             quality: "low",
+         }
+@@ -368,16 +371,30 @@ enum Operation {
+ // directly into the target, with no intermediate surface.
+ fn composite(
+     target: &mut PixmapMut<'_>,
+-    mode: BlendMode,
++    state: &State,
+     alpha: bool,
+-    draw: impl FnOnce(&mut PixmapMut<'_>, BlendMode),
++    draw: impl FnOnce(&mut PixmapMut<'_>, BlendMode, Option<&Mask>),
+ ) {
++    let mode = state.composite.1;
++    let clip = state.clip.as_deref();
+     if mode == BlendMode::Clear {
+-        target.fill(if alpha {
++        let color = if alpha {
+             tiny_skia::Color::TRANSPARENT
+         } else {
+             tiny_skia::Color::BLACK
+-        });
++        };
++        if let Some(clip) = clip {
++            let mut paint = Paint::default();
++            paint.set_color(color);
++            paint.blend_mode = BlendMode::Source;
++            if let Some(rect) =
++                Rect::from_xywh(0., 0., target.width() as f32, target.height() as f32)
++            {
++                target.fill_rect(rect, &paint, Transform::identity(), Some(clip));
++            }
++        } else {
++            target.fill(color);
++        }
+         return;
+     }
+     let layer = matches!(
+@@ -392,14 +409,15 @@ fn composite(
+         let Some(mut source) = tiny_skia::Pixmap::new(target.width(), target.height()) else {
+             return;
+         };
+-        draw(&mut source.as_mut(), BlendMode::SourceOver);
++        // Apply clip coverage once, when the layer reaches its destination.
++        draw(&mut source.as_mut(), BlendMode::SourceOver, None);
+         let paint = tiny_skia::PixmapPaint {
+             blend_mode: mode,
+             ..Default::default()
+         };
+-        target.draw_pixmap(0, 0, source.as_ref(), &paint, Transform::identity(), None);
++        target.draw_pixmap(0, 0, source.as_ref(), &paint, Transform::identity(), clip);
+     } else {
+-        draw(target, mode);
++        draw(target, mode, clip);
+     }
+     if !alpha && (layer || matches!(mode, BlendMode::DestinationOut | BlendMode::Xor)) {
+         for pixel in target.data_mut().as_chunks_mut::<4>().0 {
+@@ -413,7 +431,7 @@ fn paint_shape(
+     state: &State,
+     alpha: bool,
+     op: Operation,
+-    draw: impl FnOnce(&mut PixmapMut<'_>, &Paint<'_>),
++    draw: impl FnOnce(&mut PixmapMut<'_>, &Paint<'_>, Option<&Mask>),
+ ) {
+     let (width, height) = bitmap.dimensions();
+     if op == Operation::Clear && bitmap.pixels().is_none() {
+@@ -429,7 +447,7 @@ fn paint_shape(
+     if op == Operation::Clear {
+         paint.blend_mode = BlendMode::Source;
+         paint.set_color_rgba8(0, 0, 0, if alpha { 0 } else { 255 });
+-        draw(&mut pixmap, &paint);
++        draw(&mut pixmap, &paint, state.clip.as_deref());
+         return;
+     }
+     let color = if op == Operation::Fill {
+@@ -439,9 +457,9 @@ fn paint_shape(
+     };
+     let a = (f64::from(color.a) * state.global_alpha).round() as u8;
+     paint.set_color_rgba8(color.r, color.g, color.b, a);
+-    composite(&mut pixmap, state.composite.1, alpha, |target, mode| {
++    composite(&mut pixmap, state, alpha, |target, mode, clip| {
+         paint.blend_mode = mode;
+-        draw(target, &paint);
++        draw(target, &paint, clip);
+     });
+ }
+ 
+@@ -466,7 +484,7 @@ fn draw_rect(
+             return;
+         };
+         let state = &state.current;
+-        paint_shape(bitmap, state, alpha, op, |target, paint| {
++        paint_shape(bitmap, state, alpha, op, |target, paint, clip| {
+             if op == Operation::Stroke {
+                 // Preserve the start corner and direction for dashed strokes.
+                 let mut path = PathBuilder::new();
+@@ -483,10 +501,10 @@ fn draw_rect(
+                 if let Some(path) = path.finish()
+                     && let Some(stroke) = state.line.stroke()
+                 {
+-                    target.stroke_path(&path, paint, &stroke, transform, None);
++                    target.stroke_path(&path, paint, &stroke, transform, clip);
+                 }
+             } else {
+-                target.fill_rect(rect, paint, transform, None);
++                target.fill_rect(rect, paint, transform, clip);
+             }
+         });
+     })?;
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+index d8ac2e0..d21e57c 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -170,7 +170,7 @@ fn draw_image(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
+         } else {
+             FilterQuality::Bilinear
+         };
+-        composite(&mut target, state.composite.1, alpha, |target, mode| {
++        composite(&mut target, state, alpha, |target, mode, clip| {
+             let Some(pixels) = pixels else { return };
+             let paint = Paint {
+                 shader: Pattern::new(
+@@ -183,7 +183,7 @@ fn draw_image(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
+                 blend_mode: mode,
+                 ..Paint::default()
+             };
+-            target.fill_rect(rect, &paint, transform, None);
++            target.fill_rect(rect, &paint, transform, clip);
+         });
+     })?;
+     Ok(JsValue::undefined())
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+index c36593d..3d347de 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+@@ -1,5 +1,6 @@
+ //! The current path retains each point in canvas coordinates. A later change
+ //! of the matrix affects new commands and the stroke, never earlier points.
++use super::{CanvasBitmap, Mask, Rc};
+ use super::{
+     Operation, define_method, numbers, paint_shape, raster_transform, to_rust_string, type_error,
+     with_surface,
+@@ -70,6 +71,7 @@ pub(super) fn init(proto: &JsObject, context: &mut Context) {
+     define_method(proto, "bezierCurveTo", 6, bezier_curve_to, context);
+     define_method(proto, "rect", 4, rect, context);
+     define_method(proto, "fill", 0, fill, context);
++    define_method(proto, "clip", 0, clip, context);
+     define_method(proto, "stroke", 0, stroke, context);
+ }
+ 
+@@ -155,6 +157,33 @@ fn fill_rule(arg: Option<&JsValue>, context: &mut Context) -> JsResult<FillRule>
+     }
+ }
+ 
++fn clip(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let rule = fill_rule(args.first(), context)?;
++    with_surface(this, context, |d, bitmap, _| {
++        let (width, height) = bitmap.dimensions();
++        if CanvasBitmap::byte_len(width, height).is_none() {
++            return;
++        }
++        // Unclipped drawing has no mask. Saved states share the current
++        // coverage until the next intersection.
++        let path = d.path.raster_path(Affine::IDENTITY);
++        if let Some(mask) = &mut d.current.clip {
++            let mask = Rc::make_mut(mask);
++            if let Some(path) = path {
++                mask.intersect_path(&path, rule, true, Transform::identity());
++            } else {
++                mask.clear();
++            }
++        } else if let Some(mut mask) = Mask::new(width, height) {
++            if let Some(path) = path {
++                mask.fill_path(&path, rule, true, Transform::identity());
++            }
++            d.current.clip = Some(Rc::new(mask));
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
+ fn fill(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let rule = fill_rule(args.first(), context)?;
+     with_surface(this, context, |d, bitmap, alpha| {
+@@ -164,8 +193,8 @@ fn fill(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
+                 &d.current,
+                 alpha,
+                 Operation::Fill,
+-                |target, paint| {
+-                    target.fill_path(&path, paint, rule, Transform::identity(), None);
++                |target, paint, clip| {
++                    target.fill_path(&path, paint, rule, Transform::identity(), clip);
+                 },
+             );
+         }
+@@ -184,9 +213,15 @@ fn stroke(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
+             && let Some(path) = d.path.raster_path(state.transform.inverse())
+             && let Some(stroke) = state.line.stroke()
+         {
+-            paint_shape(bitmap, state, alpha, Operation::Stroke, |target, paint| {
+-                target.stroke_path(&path, paint, &stroke, transform, None);
+-            });
++            paint_shape(
++                bitmap,
++                state,
++                alpha,
++                Operation::Stroke,
++                |target, paint, clip| {
++                    target.stroke_path(&path, paint, &stroke, transform, clip);
++                },
++            );
+         }
+     })?;
+     Ok(JsValue::undefined())

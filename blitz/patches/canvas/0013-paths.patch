@@ -1,0 +1,331 @@
+Subject: Retain transformed canvas subpaths and share shape painting
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index 954e51b..fadaaab 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -2,6 +2,7 @@
+ //! arbitrary JavaScript, so never hold a DOM or drawing-state borrow across it.
+ mod image;
+ mod line;
++mod path;
+ 
+ use super::{Context2d, Offscreen, type_error};
+ use crate::dom::{
+@@ -15,6 +16,8 @@ use tiny_skia::{BlendMode, Paint, PathBuilder, PixmapMut, Rect, Transform};
+ 
+ #[derive(Default)]
+ pub(super) struct Drawing {
++    // save() and restore() deliberately exclude the current path.
++    path: path::CanvasPath,
+     current: State,
+     saved: Vec<State>,
+ }
+@@ -93,6 +96,7 @@ pub(super) fn init(proto: &JsObject, context: &mut Context) {
+     );
+     image::init(proto, context);
+     line::init(proto, context);
++    path::init(proto, context);
+     define_method(proto, "fillRect", 4, fill_rect, context);
+     define_method(proto, "clearRect", 4, clear_rect, context);
+     define_method(proto, "strokeRect", 4, stroke_rect, context);
+@@ -352,7 +356,7 @@ pub(super) fn numbers<const N: usize>(
+     Ok(values.iter().all(|n| n.is_finite()).then_some(values))
+ }
+ 
+-#[derive(PartialEq)]
++#[derive(Clone, Copy, PartialEq)]
+ enum Operation {
+     Fill,
+     Stroke,
+@@ -404,6 +408,43 @@ fn composite(
+     }
+ }
+ 
++fn paint_shape(
++    bitmap: &mut CanvasBitmap,
++    state: &State,
++    alpha: bool,
++    op: Operation,
++    draw: impl FnOnce(&mut PixmapMut<'_>, &Paint<'_>),
++) {
++    let (width, height) = bitmap.dimensions();
++    if op == Operation::Clear && bitmap.pixels().is_none() {
++        return;
++    }
++    let Some(mut pixmap) = bitmap
++        .pixels_mut()
++        .and_then(|p| PixmapMut::from_bytes(p, width, height))
++    else {
++        return;
++    };
++    let mut paint = Paint::default();
++    if op == Operation::Clear {
++        paint.blend_mode = BlendMode::Source;
++        paint.set_color_rgba8(0, 0, 0, if alpha { 0 } else { 255 });
++        draw(&mut pixmap, &paint);
++        return;
++    }
++    let color = if op == Operation::Fill {
++        state.fill
++    } else {
++        state.stroke
++    };
++    let a = (f64::from(color.a) * state.global_alpha).round() as u8;
++    paint.set_color_rgba8(color.r, color.g, color.b, a);
++    composite(&mut pixmap, state.composite.1, alpha, |target, mode| {
++        paint.blend_mode = mode;
++        draw(target, &paint);
++    });
++}
++
+ fn draw_rect(
+     this: &JsValue,
+     args: &[JsValue],
+@@ -424,33 +465,8 @@ fn draw_rect(
+         let Some(transform) = raster_transform(state.current.transform) else {
+             return;
+         };
+-        let (width, height) = bitmap.dimensions();
+-        if op == Operation::Clear && bitmap.pixels().is_none() {
+-            return;
+-        }
+-        let Some(mut pixmap) = bitmap
+-            .pixels_mut()
+-            .and_then(|p| PixmapMut::from_bytes(p, width, height))
+-        else {
+-            return;
+-        };
+-        let mut paint = Paint::default();
+-        if op == Operation::Clear {
+-            paint.blend_mode = BlendMode::Source;
+-            paint.set_color_rgba8(0, 0, 0, if alpha { 0 } else { 255 });
+-            pixmap.fill_rect(rect, &paint, transform, None);
+-            return;
+-        }
+         let state = &state.current;
+-        let color = if op == Operation::Fill {
+-            state.fill
+-        } else {
+-            state.stroke
+-        };
+-        let a = (f64::from(color.a) * state.global_alpha).round() as u8;
+-        paint.set_color_rgba8(color.r, color.g, color.b, a);
+-        composite(&mut pixmap, state.composite.1, alpha, |target, mode| {
+-            paint.blend_mode = mode;
++        paint_shape(bitmap, state, alpha, op, |target, paint| {
+             if op == Operation::Stroke {
+                 // Preserve the start corner and direction for dashed strokes.
+                 let mut path = PathBuilder::new();
+@@ -467,10 +483,10 @@ fn draw_rect(
+                 if let Some(path) = path.finish()
+                     && let Some(stroke) = state.line.stroke()
+                 {
+-                    target.stroke_path(&path, &paint, &stroke, transform, None);
++                    target.stroke_path(&path, paint, &stroke, transform, None);
+                 }
+             } else {
+-                target.fill_rect(rect, &paint, transform, None);
++                target.fill_rect(rect, paint, transform, None);
+             }
+         });
+     })?;
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+new file mode 100644
+index 0000000..c36593d
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+@@ -0,0 +1,193 @@
++//! The current path retains each point in canvas coordinates. A later change
++//! of the matrix affects new commands and the stroke, never earlier points.
++use super::{
++    Operation, define_method, numbers, paint_shape, raster_transform, to_rust_string, type_error,
++    with_surface,
++};
++use boa_engine::{Context, JsObject, JsResult, JsValue};
++use peniko::kurbo::{Affine, BezPath, PathEl, Point};
++use tiny_skia::{FillRule, Path, PathBuilder, Transform};
++
++#[derive(Default)]
++pub(super) struct CanvasPath {
++    data: BezPath,
++    start: Point,
++}
++
++impl CanvasPath {
++    fn move_to(&mut self, p: Point) {
++        if matches!(self.data.elements().last(), Some(PathEl::MoveTo(_))) {
++            self.data.pop();
++        }
++        self.start = p;
++        self.data.move_to(p);
++    }
++
++    fn line_to(&mut self, p: Point) {
++        if self.data.elements().is_empty() {
++            self.move_to(p);
++        } else {
++            self.data.line_to(p);
++        }
++    }
++
++    fn close(&mut self) {
++        if matches!(self.data.elements().last(), None | Some(PathEl::MoveTo(_))) {
++            return;
++        }
++        self.data.close_path();
++        self.move_to(self.start);
++    }
++
++    fn raster_path(&self, map: Affine) -> Option<Path> {
++        if self.data.is_empty() {
++            return None;
++        }
++        let mut path = PathBuilder::new();
++        for &el in self.data.elements() {
++            match map * el {
++                PathEl::MoveTo(p) => path.move_to(p.x as f32, p.y as f32),
++                PathEl::LineTo(p) => path.line_to(p.x as f32, p.y as f32),
++                PathEl::QuadTo(a, p) => {
++                    path.quad_to(a.x as f32, a.y as f32, p.x as f32, p.y as f32)
++                }
++                PathEl::CurveTo(a, b, p) => path.cubic_to(
++                    a.x as f32, a.y as f32, b.x as f32, b.y as f32, p.x as f32, p.y as f32,
++                ),
++                PathEl::ClosePath => path.close(),
++            }
++        }
++        path.finish()
++    }
++}
++
++pub(super) fn init(proto: &JsObject, context: &mut Context) {
++    define_method(proto, "beginPath", 0, begin_path, context);
++    define_method(proto, "closePath", 0, close_path, context);
++    define_method(proto, "moveTo", 2, move_to, context);
++    define_method(proto, "lineTo", 2, line_to, context);
++    define_method(proto, "quadraticCurveTo", 4, quadratic_curve_to, context);
++    define_method(proto, "bezierCurveTo", 6, bezier_curve_to, context);
++    define_method(proto, "rect", 4, rect, context);
++    define_method(proto, "fill", 0, fill, context);
++    define_method(proto, "stroke", 0, stroke, context);
++}
++
++fn begin_path(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| d.path.data.truncate(0))?;
++    Ok(JsValue::undefined())
++}
++
++fn close_path(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| d.path.close())?;
++    Ok(JsValue::undefined())
++}
++
++fn command<const N: usize>(
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++    add: impl FnOnce(&mut CanvasPath, Affine, [f64; N]),
++) -> JsResult<JsValue> {
++    if let Some(values) = numbers(args, context)? {
++        with_surface(this, context, |d, _, _| {
++            add(&mut d.path, d.current.transform, values)
++        })?;
++    }
++    Ok(JsValue::undefined())
++}
++
++fn move_to(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    command(this, args, context, |path, m, [x, y]| {
++        path.move_to(m * Point::new(x, y))
++    })
++}
++
++fn line_to(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    command(this, args, context, |path, m, [x, y]| {
++        path.line_to(m * Point::new(x, y))
++    })
++}
++
++fn quadratic_curve_to(
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    command(this, args, context, |path, m, [cx, cy, x, y]| {
++        let control = m * Point::new(cx, cy);
++        if path.data.elements().is_empty() {
++            path.move_to(control);
++        }
++        path.data.quad_to(control, m * Point::new(x, y));
++    })
++}
++
++fn bezier_curve_to(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    command(this, args, context, |path, m, [ax, ay, bx, by, x, y]| {
++        let a = m * Point::new(ax, ay);
++        if path.data.elements().is_empty() {
++            path.move_to(a);
++        }
++        path.data
++            .curve_to(a, m * Point::new(bx, by), m * Point::new(x, y));
++    })
++}
++
++fn rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    command(this, args, context, |path, m, [x, y, w, h]| {
++        path.move_to(m * Point::new(x, y));
++        path.line_to(m * Point::new(x + w, y));
++        path.line_to(m * Point::new(x + w, y + h));
++        path.line_to(m * Point::new(x, y + h));
++        path.close();
++    })
++}
++
++fn fill_rule(arg: Option<&JsValue>, context: &mut Context) -> JsResult<FillRule> {
++    let Some(arg) = arg.filter(|v| !v.is_undefined()) else {
++        return Ok(FillRule::Winding);
++    };
++    match to_rust_string(arg, context)?.as_str() {
++        "nonzero" => Ok(FillRule::Winding),
++        "evenodd" => Ok(FillRule::EvenOdd),
++        _ => Err(type_error("Invalid canvas fill rule")),
++    }
++}
++
++fn fill(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let rule = fill_rule(args.first(), context)?;
++    with_surface(this, context, |d, bitmap, alpha| {
++        if let Some(path) = d.path.raster_path(Affine::IDENTITY) {
++            paint_shape(
++                bitmap,
++                &d.current,
++                alpha,
++                Operation::Fill,
++                |target, paint| {
++                    target.fill_path(&path, paint, rule, Transform::identity(), None);
++                },
++            );
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++fn stroke(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    if !args.is_empty() {
++        return Err(type_error("Expected a path"));
++    }
++    with_surface(this, context, |d, bitmap, alpha| {
++        let state = &d.current;
++        // Offset the outline in user space to preserve anisotropic line widths.
++        if let Some(transform) = raster_transform(state.transform)
++            && let Some(path) = d.path.raster_path(state.transform.inverse())
++            && let Some(stroke) = state.line.stroke()
++        {
++            paint_shape(bitmap, state, alpha, Operation::Stroke, |target, paint| {
++                target.stroke_path(&path, paint, &stroke, transform, None);
++            });
++        }
++    })?;
++    Ok(JsValue::undefined())
++}

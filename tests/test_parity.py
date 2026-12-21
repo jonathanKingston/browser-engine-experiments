@@ -91,6 +91,41 @@ class ParityTests(unittest.TestCase):
                         self.assertEqual(urls, int(step[outcome]))
                         self.assertEqual(len(items) - urls, int(step["checks_" + outcome]))
 
+    def test_canvas_image_changes_match_the_full_run(self):
+        from parity import load_reference, runs
+
+        products = ["chrome", "safari", "firefox", "ladybird"]
+        browsers = [load_reference(product) for product in products]
+        for name, report in runs():
+            if name == "tableboxes":
+                before = report
+            if name == "canvaspaths":
+                after = report
+                break
+        expected = {p for p in before if not before[p][1] and not after[p][1]
+                    and before[p][0] != after[p][0] and "PASS" in (before[p][0], after[p][0])}
+        with (RESULTS / "canvaspaths/images.csv").open() as stream:
+            images = list(csv.DictReader(stream))
+        self.assertEqual(len(images), len(expected))
+        self.assertEqual({r["test"] for r in images}, expected)
+        for row in images:
+            test = row["test"]
+            with self.subTest(test=test):
+                self.assertEqual(row["before"], before[test][0])
+                self.assertEqual(row["after"], after[test][0])
+                self.assertEqual(row["browsers"], "".join(k for k, b in zip("CSFL", browsers)
+                                                        if test in b))
+                for side in ("before", "after"):
+                    for page in ("test", "ref"):
+                        self.assertRegex(row[f"{side}_{page}"], r"^[0-9a-f]{64}$")
+                self.assertEqual(row["before_test"] == row["before_ref"], row["prior_diff"] == "0")
+                same = row["after_test"] == row["after_ref"]
+                self.assertEqual(same, row["different_pixels"] == "0")
+                self.assertEqual(same, row["max_difference"] == "0")
+                if row["before"] == "PASS":
+                    self.assertEqual(row["prior_diff"], "0")
+                    self.assertFalse(same)
+
     def test_table_image_gains_match_the_reference(self):
         folder = RESULTS / "tableboxes"
         with (folder / "changes.csv").open() as stream:

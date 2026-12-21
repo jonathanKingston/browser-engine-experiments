@@ -1,0 +1,241 @@
+Subject: Parse SVG path strings using svgtypes and bounded canvas arcs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ae73fa9..cd245d0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1202,6 +1202,7 @@ dependencies = [
+  "markup5ever",
+  "peniko",
+  "stylo",
++ "svgtypes",
+  "tiny-skia",
+  "tracing",
+  "url",
+diff --git a/packages/blitz-vibey-script/Cargo.toml b/packages/blitz-vibey-script/Cargo.toml
+index b53d379..eab0d46 100644
+--- a/packages/blitz-vibey-script/Cargo.toml
++++ b/packages/blitz-vibey-script/Cargo.toml
+@@ -35,6 +35,7 @@ style = { workspace = true }
+ # Other dependencies
+ keyboard-types = { workspace = true }
+ peniko = { workspace = true }
++svgtypes = { workspace = true }
+ tiny-skia = { workspace = true }
+ log = "0.4"
+ url = { workspace = true }
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+index bfd2b43..4ca884d 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+@@ -4,6 +4,7 @@ mod arc;
+ mod hit;
+ mod object;
+ mod round_rect;
++mod svg;
+ 
+ use super::{CanvasBitmap, Mask, Rc};
+ use super::{
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/path/object.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/path/object.rs
+index 431cb31..a60905a 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/path/object.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/path/object.rs
+@@ -2,9 +2,11 @@
+ //! time. Copies share immutable data until a path command modifies one.
+ use super::super::Drawing;
+ use super::{Affine, CanvasPath, Path, Rc, numbers, type_error};
+-use crate::dom::dom_ctx;
++use crate::dom::{dom_ctx, to_rust_string};
+ use boa_engine::{Context, Finalize, JsData, JsNativeError, JsObject, JsResult, JsValue, Trace};
+ 
++pub(super) const MAX_PATH_ELEMENTS: usize = 1_000_000;
++
+ #[derive(Trace, Finalize, JsData)]
+ pub(super) struct Path2d(#[unsafe_ignore_trace] pub(super) Rc<CanvasPath>);
+ 
+@@ -17,7 +19,12 @@ pub(super) fn constructor(
+         return Err(type_error("Path2D requires new"));
+     }
+     let path = if let Some(value) = args.first().filter(|v| !v.is_undefined()) {
+-        source(value.as_object()).ok_or_else(|| type_error("Expected a path"))?
++        if let Some(path) = source(value.as_object()) {
++            path
++        } else {
++            let data = to_rust_string(value, context)?;
++            Rc::new(CanvasPath::from_svg(&data)?)
++        }
+     } else {
+         Rc::default()
+     };
+@@ -57,7 +64,7 @@ pub(super) fn add_path(
+         .elements()
+         .len()
+         .saturating_add(input.data.elements().len())
+-        > 1_000_000
++        > MAX_PATH_ELEMENTS
+     {
+         return Err(JsNativeError::range().with_message("Path too large").into());
+     }
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/path/svg.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/path/svg.rs
+new file mode 100644
+index 0000000..08c5238
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/path/svg.rs
+@@ -0,0 +1,100 @@
++//! SVG path strings accepted by Path2D. Use the workspace path tokenizer
++//! and the same bounded arc subdivision as the canvas commands.
++use super::{Affine, CanvasPath, Point, object::MAX_PATH_ELEMENTS};
++use boa_engine::{JsNativeError, JsResult};
++use peniko::kurbo::{Arc, SvgArc, Vec2};
++use svgtypes::{PathParser, PathSegment};
++
++impl CanvasPath {
++    pub(super) fn from_svg(data: &str) -> JsResult<Self> {
++        let mut path = Self::default();
++        let mut cubic = None;
++        let mut quadratic = None;
++        // SVG keeps the valid prefix up to the first malformed command.
++        for segment in PathParser::from(data).map_while(Result::ok) {
++            if path.data.elements().len() >= MAX_PATH_ELEMENTS {
++                return Err(JsNativeError::range().with_message("Path too large").into());
++            }
++            let current = path.current_point().unwrap_or(Point::ZERO);
++            let origin = if segment.is_abs() {
++                Point::ZERO
++            } else {
++                current
++            };
++            let point = |x, y| origin + Vec2::new(x, y);
++            let previous_cubic = cubic.take();
++            let previous_quadratic = quadratic.take();
++            let reflected =
++                |control: Option<Point>| current + (current - control.unwrap_or(current));
++            match segment {
++                PathSegment::MoveTo { x, y, .. } => path.move_to(point(x, y)),
++                PathSegment::LineTo { x, y, .. } => path.line_to(point(x, y)),
++                PathSegment::HorizontalLineTo { x, .. } => {
++                    path.line_to(Point::new(origin.x + x, current.y))
++                }
++                PathSegment::VerticalLineTo { y, .. } => {
++                    path.line_to(Point::new(current.x, origin.y + y))
++                }
++                PathSegment::ClosePath { .. } => path.close(),
++                PathSegment::Quadratic { x1, y1, x, y, .. } => {
++                    let a = point(x1, y1);
++                    path.data.quad_to(a, point(x, y));
++                    quadratic = Some(a);
++                }
++                PathSegment::SmoothQuadratic { x, y, .. } => {
++                    let a = reflected(previous_quadratic);
++                    path.data.quad_to(a, point(x, y));
++                    quadratic = Some(a);
++                }
++                PathSegment::CurveTo {
++                    x1,
++                    y1,
++                    x2,
++                    y2,
++                    x,
++                    y,
++                    ..
++                } => {
++                    let b = point(x2, y2);
++                    path.data.curve_to(point(x1, y1), b, point(x, y));
++                    cubic = Some(b);
++                }
++                PathSegment::SmoothCurveTo { x2, y2, x, y, .. } => {
++                    let b = point(x2, y2);
++                    path.data
++                        .curve_to(reflected(previous_cubic), b, point(x, y));
++                    cubic = Some(b);
++                }
++                PathSegment::EllipticalArc {
++                    rx,
++                    ry,
++                    x_axis_rotation,
++                    large_arc,
++                    sweep,
++                    x,
++                    y,
++                    ..
++                } => {
++                    let svg = SvgArc {
++                        from: current,
++                        to: point(x, y),
++                        radii: Vec2::new(rx, ry),
++                        x_rotation: x_axis_rotation.to_radians(),
++                        large_arc,
++                        sweep,
++                    };
++                    if let Some(arc) = Arc::from_svg_arc(&svg) {
++                        path.add_arc(Affine::IDENTITY, arc);
++                    } else {
++                        path.line_to(svg.to);
++                    }
++                }
++            }
++        }
++        // A following command starts a new subpath at the last point.
++        if let Some(end) = path.current_point() {
++            path.move_to(end);
++        }
++        Ok(path)
++    }
++}
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index f138b0f..5611e03 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -1540,3 +1540,52 @@ fn clipboard_events_expose_shared_data_and_bubble_to_ancestor() {
+         )
+     );
+ }
++
++#[test]
++fn canvas_svg_path_copies_and_transforms() {
++    let doc = doc_from_html(
++        r##"<p id="out"></p>
++        <script>
++            const ctx = new OffscreenCanvas(0, 0).getContext("2d");
++            const box = new Path2D("M1 1h8v8H1z");
++            const copy = new Path2D(box);
++            box.rect(20, 20, 5, 5);
++            const shifted = new Path2D();
++            shifted.addPath(copy, {e: 10});
++            shifted.addPath(shifted, {f: 10});
++            ctx.translate(5, 0);
++            document.querySelector("#out").textContent = [
++                ctx.isPointInPath(copy, 10, 5),
++                ctx.isPointInPath(copy, 27, 22),
++                ctx.isPointInPath(box, 27, 22),
++                ctx.isPointInPath(shifted, 20, 5),
++                ctx.isPointInPath(shifted, 20, 15),
++                ctx.isPointInPath(shifted, 10, 5),
++            ].join();
++        </script>"##,
++    );
++    assert_eq!(
++        text_of_selector(&doc, "#out"),
++        "true,false,true,true,true,false"
++    );
++}
++
++#[test]
++fn canvas_svg_arc_and_malformed_suffix() {
++    let doc = doc_from_html(
++        r##"<p id="out"></p>
++        <script>
++            const ctx = new OffscreenCanvas(8, 8).getContext("2d");
++            const circle = new Path2D("M1 4 a3 3 0 1 1 6 0 a3 3 0 1 1 -6 0 z");
++            const partial = new Path2D("M0 0 L4 0 4 4 0 4 z M?");
++            ctx.clip(partial);
++            ctx.fill(circle);
++            document.querySelector("#out").textContent = [
++                ctx.getImageData(3, 3, 1, 1).data[3],
++                ctx.getImageData(5, 3, 1, 1).data[3],
++                ctx.getImageData(0, 0, 1, 1).data[3],
++            ].join();
++        </script>"##,
++    );
++    assert_eq!(text_of_selector(&doc, "#out"), "255,0,0");
++}

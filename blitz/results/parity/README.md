@@ -6,7 +6,7 @@ Each row compares the same URL variants at WPT `c154e12b61df783fb65da501f1b414c4
 
 The first three builds use the historical table series from the [coverage experiment](../coverage/README.md). They predate the separate table and crash stacks. The `fixes` run includes **all six** coverage follow-ups through [counter descriptors](../coverage/fixes.csv). It recovers the five original losses, but introduces **14 other URL losses** and **two lost assertions**. Ten URL losses concern table layout, three involve counters or calculated integers, and one concerns forced colors. The two assertions are from the same table baseline test.
 
-The [combined replay](controls/README.md) starts from that build and records each patch against its own control group. The [inline frame replay](inlineframes/README.md) adds completion events and lazy loading. The [table layout replay](tableboxes/README.md) adds a local Taffy override to the existing Stylo override. The full runs retain the same inventory.
+The [combined replay](controls/README.md) starts from that build and records each patch against its own control group. The [inline frame replay](inlineframes/README.md) adds completion events and lazy loading. The [table layout replay](tableboxes/README.md) adds a local Taffy override to the existing Stylo override. The [canvas replay](canvaspaths/README.md) compares both sides of every changed visual pass. The full runs retain the same inventory.
 
 ## Which failures to work on
 

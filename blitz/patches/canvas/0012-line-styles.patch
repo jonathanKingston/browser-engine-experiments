@@ -1,0 +1,311 @@
+Subject: Apply saved canvas line styles and dash patterns to stroked rectangles
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index 8ff280b..954e51b 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -1,6 +1,7 @@
+ //! Resolve the drawing target after Web IDL conversions. Conversion can run
+ //! arbitrary JavaScript, so never hold a DOM or drawing-state borrow across it.
+ mod image;
++mod line;
+ 
+ use super::{Context2d, Offscreen, type_error};
+ use crate::dom::{
+@@ -10,7 +11,7 @@ use blitz_dom::node::{CanvasBitmap, SpecialElementData};
+ use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue};
+ use peniko::color::{Rgba8, Srgb, parse_color};
+ use peniko::kurbo::Affine;
+-use tiny_skia::{BlendMode, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
++use tiny_skia::{BlendMode, Paint, PathBuilder, PixmapMut, Rect, Transform};
+ 
+ #[derive(Default)]
+ pub(super) struct Drawing {
+@@ -25,6 +26,7 @@ struct State {
+     composite: (&'static str, BlendMode),
+     fill: Rgba8,
+     stroke: Rgba8,
++    line: line::LineStyle,
+     smoothing: bool,
+     quality: &'static str,
+ }
+@@ -43,6 +45,7 @@ impl Default for State {
+             composite: OPERATIONS[0],
+             fill: black,
+             stroke: black,
++            line: line::LineStyle::default(),
+             smoothing: true,
+             quality: "low",
+         }
+@@ -89,6 +92,7 @@ pub(super) fn init(proto: &JsObject, context: &mut Context) {
+         context,
+     );
+     image::init(proto, context);
++    line::init(proto, context);
+     define_method(proto, "fillRect", 4, fill_rect, context);
+     define_method(proto, "clearRect", 4, clear_rect, context);
+     define_method(proto, "strokeRect", 4, stroke_rect, context);
+@@ -410,6 +414,9 @@ fn draw_rect(
+         return Ok(JsValue::undefined());
+     };
+     let [x, y, w, h] = values.map(|v| v as f32);
++    if (w == 0.0 || h == 0.0) && (op != Operation::Stroke || (w == 0.0 && h == 0.0)) {
++        return Ok(JsValue::undefined());
++    }
+     let Some(rect) = Rect::from_xywh(x.min(x + w), y.min(y + h), w.abs(), h.abs()) else {
+         return Ok(JsValue::undefined());
+     };
+@@ -445,13 +452,23 @@ fn draw_rect(
+         composite(&mut pixmap, state.composite.1, alpha, |target, mode| {
+             paint.blend_mode = mode;
+             if op == Operation::Stroke {
+-                target.stroke_path(
+-                    &PathBuilder::from_rect(rect),
+-                    &paint,
+-                    &Stroke::default(),
+-                    transform,
+-                    None,
+-                );
++                // Preserve the start corner and direction for dashed strokes.
++                let mut path = PathBuilder::new();
++                path.move_to(x, y);
++                if w == 0.0 || h == 0.0 {
++                    // A degenerate rectangle has joins, not open end caps.
++                    path.line_to(x + w, y + h);
++                } else {
++                    path.line_to(x + w, y);
++                    path.line_to(x + w, y + h);
++                    path.line_to(x, y + h);
++                }
++                path.close();
++                if let Some(path) = path.finish()
++                    && let Some(stroke) = state.line.stroke()
++                {
++                    target.stroke_path(&path, &paint, &stroke, transform, None);
++                }
+             } else {
+                 target.fill_rect(rect, &paint, transform, None);
+             }
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/line.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/line.rs
+new file mode 100644
+index 0000000..3942ff6
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/line.rs
+@@ -0,0 +1,193 @@
++//! Line properties belong to the drawing state, independent of the current path.
++use super::{define_accessor, define_method, js_str, to_rust_string, type_error, with_surface};
++use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue, object::builtins::JsArray};
++use std::rc::Rc;
++use tiny_skia::{LineCap, LineJoin, Stroke, StrokeDash};
++
++const CAPS: &[(&str, LineCap)] = &[
++    ("butt", LineCap::Butt),
++    ("round", LineCap::Round),
++    ("square", LineCap::Square),
++];
++const JOINS: &[(&str, LineJoin)] = &[
++    ("miter", LineJoin::Miter),
++    ("round", LineJoin::Round),
++    ("bevel", LineJoin::Bevel),
++];
++
++#[derive(Clone)]
++pub(super) struct LineStyle {
++    width: f64,
++    miter_limit: f64,
++    cap: (&'static str, LineCap),
++    join: (&'static str, LineJoin),
++    // Preserve the JS values even when a pattern sums to zero. Share
++    // immutable patterns between save() and restore().
++    segments: Option<Rc<[f64]>>,
++    offset: f64,
++}
++
++impl Default for LineStyle {
++    fn default() -> Self {
++        Self {
++            width: 1.0,
++            miter_limit: 10.0,
++            cap: CAPS[0],
++            join: JOINS[0],
++            segments: None,
++            offset: 0.0,
++        }
++    }
++}
++
++impl LineStyle {
++    pub(super) fn stroke(&self) -> Option<Stroke> {
++        let width = self.width as f32;
++        if !width.is_finite() || width == 0.0 {
++            return None;
++        }
++        let dash = self.segments.as_ref().and_then(|segments| {
++            StrokeDash::new(
++                segments.iter().map(|&n| n as f32).collect(),
++                self.offset as f32,
++            )
++        });
++        Some(Stroke {
++            width,
++            miter_limit: (self.miter_limit as f32).min(f32::MAX),
++            line_cap: self.cap.1,
++            line_join: self.join.1,
++            dash,
++        })
++    }
++}
++
++pub(super) fn init(proto: &JsObject, context: &mut Context) {
++    define_accessor(proto, "lineWidth", Some(width), Some(set_width), context);
++    define_accessor(
++        proto,
++        "miterLimit",
++        Some(miter_limit),
++        Some(set_miter_limit),
++        context,
++    );
++    define_accessor(proto, "lineCap", Some(cap), Some(set_cap), context);
++    define_accessor(proto, "lineJoin", Some(join), Some(set_join), context);
++    define_accessor(
++        proto,
++        "lineDashOffset",
++        Some(offset),
++        Some(set_offset),
++        context,
++    );
++    define_method(proto, "getLineDash", 0, get_dash, context);
++    define_method(proto, "setLineDash", 1, set_dash, context);
++}
++
++fn width(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| d.current.line.width.into())
++}
++
++fn set_width(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let value = args.get_or_undefined(0).to_number(context)?;
++    with_surface(this, context, |d, _, _| {
++        if value.is_finite() && value > 0.0 {
++            d.current.line.width = value;
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++fn miter_limit(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| d.current.line.miter_limit.into())
++}
++
++fn set_miter_limit(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let value = args.get_or_undefined(0).to_number(context)?;
++    with_surface(this, context, |d, _, _| {
++        if value.is_finite() && value > 0.0 {
++            d.current.line.miter_limit = value;
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++fn offset(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| d.current.line.offset.into())
++}
++
++fn set_offset(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let value = args.get_or_undefined(0).to_number(context)?;
++    with_surface(this, context, |d, _, _| {
++        if value.is_finite() {
++            d.current.line.offset = value;
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++fn cap(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| js_str(d.current.line.cap.0))
++}
++
++fn set_cap(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let value = to_rust_string(args.get_or_undefined(0), context)?;
++    with_surface(this, context, |d, _, _| {
++        if let Some(&item) = CAPS.iter().find(|(name, _)| *name == value) {
++            d.current.line.cap = item;
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++fn join(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| js_str(d.current.line.join.0))
++}
++
++fn set_join(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let value = to_rust_string(args.get_or_undefined(0), context)?;
++    with_surface(this, context, |d, _, _| {
++        if let Some(&item) = JOINS.iter().find(|(name, _)| *name == value) {
++            d.current.line.join = item;
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++fn get_dash(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let pattern = with_surface(this, context, |d, _, _| d.current.line.segments.clone())?;
++    let values = pattern
++        .as_deref()
++        .unwrap_or_default()
++        .iter()
++        .copied()
++        .map(JsValue::from);
++    Ok(JsArray::from_iter(values, context).into())
++}
++
++fn set_dash(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let array = args
++        .get_or_undefined(0)
++        .as_object()
++        .ok_or_else(|| type_error("Expected a line dash sequence"))?;
++    let array = JsArray::from_object(array)?;
++    let len = array.length(context)?;
++    if len > 65536 {
++        return Err(type_error("Dash pattern is too long"));
++    }
++    let mut segments = Vec::with_capacity(len as usize);
++    for i in 0..len {
++        let n = array.get(i, context)?.to_number(context)?;
++        if !n.is_finite() || n < 0.0 {
++            return Ok(JsValue::undefined());
++        }
++        segments.push(n);
++    }
++    if !segments.len().is_multiple_of(2) {
++        segments.extend_from_within(..);
++    }
++    with_surface(this, context, |d, _, _| {
++        d.current.line.segments = (!segments.is_empty()).then(|| segments.into());
++    })?;
++    Ok(JsValue::undefined())
++}
+diff --git a/packages/blitz-vibey-script/src/geometry.js b/packages/blitz-vibey-script/src/geometry.js
+index 1138a1b..a2e4445 100644
+--- a/packages/blitz-vibey-script/src/geometry.js
++++ b/packages/blitz-vibey-script/src/geometry.js
+@@ -1100,7 +1100,18 @@
+     // here to share DOMMatrix's alias checks and expose a fresh matrix per read.
+     for (const type of [CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D]) {
+         const proto = type.prototype;
+-        const { getTransform, setTransform } = proto;
++        const { getTransform, setTransform, setLineDash } = proto;
++        proto.setLineDash = function setLineDashSequence(segments) {
++            if (Object(segments) !== segments) throw new TypeError("Expected a sequence");
++            const values = [];
++            // Convert the iterable before borrowing the canvas. A generator
++            // can run script, resize the canvas, or throw during conversion.
++            for (const segment of segments) {
++                if (values.length >= 65536) throw new RangeError("Dash pattern is too long");
++                values.push(toNumber(segment));
++            }
++            return setLineDash.call(this, values);
++        };
+         proto.getTransform = function getTransformMatrix() {
+             return create2DMatrix(DOMMatrix, getTransform.call(this));
+         };

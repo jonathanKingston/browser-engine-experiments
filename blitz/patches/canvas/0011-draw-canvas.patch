@@ -1,0 +1,287 @@
+Subject: Draw canvas snapshots with source clipping and image smoothing
+
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index 729f81e..8dc032c 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -1224,11 +1224,17 @@ impl CanvasBitmap {
+         Some(Arc::make_mut(self.pixels.get_mut()?.as_mut()?).as_mut_slice())
+     }
+ 
+-    fn snapshot(&self) -> Option<&RasterImageData> {
++    /// Share a stable view for painting or drawing onto another canvas.
++    /// A transparent, untouched canvas needs no backing allocation.
++    pub fn image_pixels(&self) -> Option<&Arc<Vec<u8>>> {
+         if self.alpha && self.pixels.get().is_none() {
+             return None;
+         }
+-        let pixels = self.ensure_pixels()?;
++        self.ensure_pixels()
++    }
++
++    fn snapshot(&self) -> Option<&RasterImageData> {
++        let pixels = self.image_pixels()?;
+         Some(
+             self.snapshot
+                 .get_or_init(|| RasterImageData::new(self.width, self.height, Arc::clone(pixels))),
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index 1cae53f..8ff280b 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -1,5 +1,7 @@
+ //! Resolve the drawing target after Web IDL conversions. Conversion can run
+ //! arbitrary JavaScript, so never hold a DOM or drawing-state borrow across it.
++mod image;
++
+ use super::{Context2d, Offscreen, type_error};
+ use crate::dom::{
+     define_accessor, define_method, dom_ctx, js_str, node_id_of_value, to_rust_string,
+@@ -23,6 +25,8 @@ struct State {
+     composite: (&'static str, BlendMode),
+     fill: Rgba8,
+     stroke: Rgba8,
++    smoothing: bool,
++    quality: &'static str,
+ }
+ 
+ impl Default for State {
+@@ -39,6 +43,8 @@ impl Default for State {
+             composite: OPERATIONS[0],
+             fill: black,
+             stroke: black,
++            smoothing: true,
++            quality: "low",
+         }
+     }
+ }
+@@ -82,6 +88,7 @@ pub(super) fn init(proto: &JsObject, context: &mut Context) {
+         Some(set_stroke_style),
+         context,
+     );
++    image::init(proto, context);
+     define_method(proto, "fillRect", 4, fill_rect, context);
+     define_method(proto, "clearRect", 4, clear_rect, context);
+     define_method(proto, "strokeRect", 4, stroke_rect, context);
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+new file mode 100644
+index 0000000..d8ac2e0
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/image.rs
+@@ -0,0 +1,190 @@
++//! Canvas-to-canvas drawing. Acquire the source before borrowing the target:
++//! writes to the same canvas then take the normal copy-on-write path.
++use super::super::{Offscreen, is_canvas, type_error, with_context};
++use super::{composite, numbers, raster_transform, with_surface};
++use crate::dom::{
++    define_accessor, define_method, dom_ctx, dom_exception, js_str, node_id_of_value,
++    to_rust_string,
++};
++use blitz_dom::node::{CanvasBitmap, SpecialElementData};
++use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue};
++use peniko::kurbo::{Affine, Rect};
++use std::sync::Arc;
++use tiny_skia::{FilterQuality, Paint, Pattern, PixmapMut, PixmapRef, SpreadMode};
++
++pub(super) fn init(proto: &JsObject, context: &mut Context) {
++    define_accessor(
++        proto,
++        "imageSmoothingEnabled",
++        Some(smoothing),
++        Some(set_smoothing),
++        context,
++    );
++    define_accessor(
++        proto,
++        "imageSmoothingQuality",
++        Some(quality),
++        Some(set_quality),
++        context,
++    );
++    define_method(proto, "drawImage", 3, draw_image, context);
++}
++
++fn smoothing(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| d.current.smoothing.into())
++}
++
++fn set_smoothing(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let enabled = args.get_or_undefined(0).to_boolean();
++    with_surface(this, context, |d, _, _| d.current.smoothing = enabled)?;
++    Ok(JsValue::undefined())
++}
++
++fn quality(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |d, _, _| js_str(d.current.quality))
++}
++
++fn set_quality(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let value = to_rust_string(args.get_or_undefined(0), context)?;
++    with_surface(this, context, |d, _, _| {
++        if let Some(quality) = ["low", "medium", "high"].into_iter().find(|s| *s == value) {
++            d.current.quality = quality;
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++struct Source {
++    width: u32,
++    height: u32,
++    pixels: Option<Arc<Vec<u8>>>,
++}
++
++impl Source {
++    fn from_canvas(value: &JsValue, context: &mut Context) -> JsResult<Self> {
++        let object = value
++            .as_object()
++            .ok_or_else(|| type_error("Expected a canvas source"))?;
++        if let Some(canvas) = object.downcast_ref::<Offscreen>() {
++            return Ok(Self {
++                width: canvas.width,
++                height: canvas.height,
++                pixels: canvas
++                    .bitmap
++                    .as_ref()
++                    .and_then(CanvasBitmap::image_pixels)
++                    .cloned(),
++            });
++        }
++        let ctx = dom_ctx(context)?;
++        let doc = ctx.doc.borrow();
++        let el = node_id_of_value(value)
++            .and_then(|id| doc.get_node(id))
++            .and_then(|node| node.element_data())
++            .filter(|el| is_canvas(el))
++            .ok_or_else(|| type_error("Expected a canvas source"))?;
++        let (width, height) = el.canvas_dimensions();
++        let pixels = match &el.special_data {
++            SpecialElementData::CanvasBitmap(bitmap) => bitmap.image_pixels().cloned(),
++            SpecialElementData::None => None,
++            _ => return Err(type_error("Unsupported canvas source")),
++        };
++        Ok(Self {
++            width,
++            height,
++            pixels,
++        })
++    }
++}
++
++fn draw_image(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_context(this, |_| ())?;
++    let geometry = match args.len() {
++        3 => numbers(&args[1..], context)?.map(|[x, y]| (None, (x, y), None)),
++        5 => numbers(&args[1..], context)?.map(|[x, y, w, h]| (None, (x, y), Some((w, h)))),
++        9.. => numbers(&args[1..], context)?.map(|[sx, sy, sw, sh, x, y, w, h]| {
++            (
++                Some(Rect::from_origin_size((sx, sy), (sw, sh)).abs()),
++                (x, y),
++                Some((w, h)),
++            )
++        }),
++        _ => return Err(type_error("Expected 3, 5 or 9 drawImage arguments")),
++    };
++    let Some((crop, origin, size)) = geometry else {
++        return Ok(JsValue::undefined());
++    };
++    let source = Source::from_canvas(&args[0], context)?;
++    if source.width == 0 || source.height == 0 {
++        return Err(dom_exception(
++            context,
++            "InvalidStateError",
++            "Empty source canvas",
++        ));
++    }
++    let bounds = Rect::new(0., 0., f64::from(source.width), f64::from(source.height));
++    let src = crop.unwrap_or(bounds);
++    let dst =
++        Rect::from_origin_size(origin, size.unwrap_or((bounds.width(), bounds.height()))).abs();
++    let clipped = src.intersect(bounds);
++    if !src.is_finite() || !dst.is_finite() || clipped.is_zero_area() || dst.is_zero_area() {
++        return Ok(JsValue::undefined());
++    }
++    // Map the intersection through the original rectangles so a source
++    // outside the bitmap clips the destination proportionally.
++    let map = Affine::translate(dst.origin().to_vec2())
++        * Affine::scale_non_uniform(dst.width() / src.width(), dst.height() / src.height())
++        * Affine::translate(-src.origin().to_vec2());
++    let dest = map.transform_rect_bbox(clipped);
++    let Some(rect) = tiny_skia::Rect::from_ltrb(
++        dest.x0 as f32,
++        dest.y0 as f32,
++        dest.x1 as f32,
++        dest.y1 as f32,
++    ) else {
++        return Ok(JsValue::undefined());
++    };
++    let Some(pattern) = raster_transform(map) else {
++        return Ok(JsValue::undefined());
++    };
++    let pixels = source
++        .pixels
++        .as_ref()
++        .and_then(|data| PixmapRef::from_bytes(data, source.width, source.height));
++    with_surface(this, context, |drawing, bitmap, alpha| {
++        let state = &drawing.current;
++        let Some(transform) = raster_transform(state.transform) else {
++            return;
++        };
++        let (width, height) = bitmap.dimensions();
++        let Some(mut target) = bitmap
++            .pixels_mut()
++            .and_then(|p| PixmapMut::from_bytes(p, width, height))
++        else {
++            return;
++        };
++        let quality = if !state.smoothing {
++            FilterQuality::Nearest
++        } else if state.quality == "high" {
++            FilterQuality::Bicubic
++        } else {
++            FilterQuality::Bilinear
++        };
++        composite(&mut target, state.composite.1, alpha, |target, mode| {
++            let Some(pixels) = pixels else { return };
++            let paint = Paint {
++                shader: Pattern::new(
++                    pixels,
++                    SpreadMode::Pad,
++                    quality,
++                    state.global_alpha as f32,
++                    pattern,
++                ),
++                blend_mode: mode,
++                ..Paint::default()
++            };
++            target.fill_rect(rect, &paint, transform, None);
++        });
++    })?;
++    Ok(JsValue::undefined())
++}
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/mod.rs b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+index b0be185..9a16142 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/mod.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+@@ -198,6 +198,10 @@ fn set_height(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
+     Ok(JsValue::undefined())
+ }
+ 
++fn is_canvas(el: &blitz_dom::ElementData) -> bool {
++    el.name.ns == markup5ever::ns!(html) && el.name.local == blitz_dom::local_name!("canvas")
++}
++
+ fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let id = args
+         .first()
+@@ -213,10 +217,7 @@ fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     let existing = if let Some(id) = node {
+         let doc = ctx.doc.borrow();
+         let element = doc.get_node(id).and_then(|node| node.element_data());
+-        if !element.is_some_and(|el| {
+-            el.name.ns == markup5ever::ns!(html)
+-                && el.name.local == blitz_dom::local_name!("canvas")
+-        }) {
++        if !element.is_some_and(is_canvas) {
+             return Err(type_error("Expected a canvas"));
+         }
+         ctx.state.borrow().canvas_contexts.get(&id).cloned()
