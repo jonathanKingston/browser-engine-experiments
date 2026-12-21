@@ -1,0 +1,319 @@
+Subject: [PATCH] servo: Limit directionality rescans and update moveBefore parents
+
+diff --git a/components/script/dom/characterdata/characterdata.rs b/components/script/dom/characterdata/characterdata.rs
+index e8934c4350e74fae205f9615198e64dfadbc11bd..af332a8f12e29ee906996880ec1568d78c8f8be4 100644
+--- a/components/script/dom/characterdata/characterdata.rs
++++ b/components/script/dom/characterdata/characterdata.rs
+@@ -79,10 +79,10 @@ impl CharacterData {
+     pub(crate) fn append_data(&self, cx: &mut JSContext, data: &str) {
+         self.queue_mutation_record(cx);
+         self.data.safe_borrow_mut(cx.no_gc()).push_str(data);
+-        self.content_changed(cx);
++        self.content_changed(cx, Some(data));
+     }
+ 
+-    fn content_changed(&self, cx: &mut JSContext) {
++    fn content_changed(&self, cx: &mut JSContext, appended: Option<&str>) {
+         let node = self.upcast::<Node>();
+         node.dirty(cx.no_gc(), NodeDamage::Other);
+ 
+@@ -92,7 +92,7 @@ impl CharacterData {
+         if self.is::<Text>() &&
+             let Some(parent_node) = node.GetParentNode()
+         {
+-            node.update_assigned_slot_directionality(cx.no_gc());
++            node.directionality_text_changed(cx.no_gc(), &parent_node, appended);
+             let mutation = ChildrenMutation::ChangeText;
+             vtable_for(&parent_node).children_changed(cx, &mutation);
+         }
+@@ -142,7 +142,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
+         self.queue_mutation_record(cx);
+         let old_length = self.Length();
+         *self.data.safe_borrow_mut(cx.no_gc()) = data.into();
+-        self.content_changed(cx);
++        self.content_changed(cx, None);
+ 
+         let mut utf16_length = None;
+         // TODO: ensure that DOMString’s are under 4 GiB?
+@@ -285,7 +285,7 @@ impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
+             new_data.push_str(suffix);
+         }
+         *self.data.safe_borrow_mut(cx.no_gc()) = new_data;
+-        self.content_changed(cx);
++        self.content_changed(cx, None);
+ 
+         let node = self.upcast::<Node>();
+ 
+diff --git a/components/script/dom/element/directionality.rs b/components/script/dom/element/directionality.rs
+index d267bd2468c19fc6b53b9c3623c23b0be365a26d..22afa6b55048f9cb4a49f70aeab7097485431bf2 100644
+--- a/components/script/dom/element/directionality.rs
++++ b/components/script/dom/element/directionality.rs
+@@ -68,6 +68,94 @@ impl Node {
+         None
+     }
+ 
++    /// Most insertions and removals preserve the initial LTR direction
++    /// without acquiring an automatic ancestor. Avoid any tree walk or
++    /// parent lookup in that case. A change of shadow tree can affect
++    /// descendant slots regardless of the direction at the root.
++    pub(crate) fn inherit_directionality(
++        &self,
++        no_gc: &NoGC,
++        parent: Option<&Node>,
++        shadow_changed: bool,
++    ) {
++        let Some(element) = self.downcast::<Element>() else {
++            return;
++        };
++        if !shadow_changed &&
++            !element
++                .state()
++                .intersects(ElementState::RTL | AUTO_ANCESTOR) &&
++            !parent
++                .and_then(|parent| parent.downcast::<Element>())
++                .is_some_and(|parent| {
++                    parent
++                        .state()
++                        .intersects(ElementState::RTL | AUTO | AUTO_ANCESTOR)
++                })
++        {
++            return;
++        }
++        element.update_directionality(no_gc, shadow_changed);
++    }
++
++    /// An insertion cannot change the first strong character when all of
++    /// the new content is neutral or excluded. In particular, don't rescan
++    /// the growing subtree for every empty element created by the parser.
++    pub(crate) fn directionality_children_changed(&self, no_gc: &NoGC, inserted: Option<&[&Node]>) {
++        let Some(element) = self.downcast::<Element>() else {
++            return;
++        };
++        if !element.state().intersects(AUTO | AUTO_ANCESTOR) ||
++            inserted.is_some_and(|nodes| {
++                nodes
++                    .iter()
++                    .all(|node| node.contained_text_direction(no_gc, true).is_none())
++            })
++        {
++            return;
++        }
++        for node in self.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
++            let Some(element) = node.downcast::<Element>() else {
++                break;
++            };
++            if element.state().contains(AUTO) {
++                element.update_directionality(no_gc, false);
++                break;
++            }
++            if !element.state().contains(AUTO_ANCESTOR) {
++                break;
++            }
++            // A slottable can affect an automatic slot independently
++            // of its own node-tree ancestors.
++            node.update_assigned_slot_directionality(no_gc);
++        }
++    }
++
++    pub(crate) fn directionality_text_changed(
++        &self,
++        no_gc: &NoGC,
++        parent: &Node,
++        appended: Option<&str>,
++    ) {
++        let slot = self.assigned_slot_unrooted(no_gc);
++        if slot.is_none() &&
++            !parent
++                .downcast::<Element>()
++                .is_some_and(|element| element.state().intersects(AUTO | AUTO_ANCESTOR))
++        {
++            return;
++        }
++        // The HTML parser can append to the same Text repeatedly. When
++        // appending only neutral characters, the first strong one is unchanged.
++        if appended.is_some_and(|text| first_strong_direction(text).is_none()) {
++            return;
++        }
++        if let Some(slot) = slot {
++            slot.upcast::<Element>().update_auto_directionality(no_gc);
++        }
++        parent.directionality_children_changed(no_gc, None);
++    }
++
+     pub(crate) fn update_assigned_slot_directionality(&self, no_gc: &NoGC) {
+         if let Some(slot) = self.assigned_slot_unrooted(no_gc) {
+             slot.upcast::<Element>().update_auto_directionality(no_gc);
+@@ -167,17 +255,29 @@ impl Element {
+     /// Propagate a direction or automatic-direction dependency change in
+     /// tree order. No descendant walk is needed for an unchanged insertion.
+     pub(crate) fn update_directionality(&self, no_gc: &NoGC, force_descendants: bool) {
+-        if !self.recompute_directionality(no_gc) && !force_descendants {
+-            return;
++        if self.recompute_directionality(no_gc) || force_descendants {
++            self.propagate_directionality(no_gc, force_descendants);
+         }
+-        for node in self
++    }
++
++    fn propagate_directionality(&self, no_gc: &NoGC, force_descendants: bool) {
++        let mut nodes = self
+             .upcast::<Node>()
+-            .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+-            .skip(1)
+-        {
++            .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes);
++        nodes.next();
++        while let Some(node) = nodes.peek() {
+             if let Some(element) = node.downcast::<Element>() {
+-                element.recompute_directionality(no_gc);
++                // A nested auto root has its own text source. Inside a
++                // shadow tree a slot may still depend on the host.
++                let can_skip = !force_descendants && !node.is_in_a_shadow_tree();
++                if (can_skip && element.state().contains(AUTO)) ||
++                    (!element.recompute_directionality(no_gc) && can_skip)
++                {
++                    nodes.next_skipping_children();
++                    continue;
++                }
+             }
++            nodes.next();
+         }
+     }
+ 
+@@ -208,14 +308,14 @@ impl Element {
+         let was_excluded = self.excluded_from_auto_direction();
+         self.set_dir_attribute_state(flags);
+         let changed_auto = was_auto != flags.contains(AUTO);
+-        self.update_directionality(no_gc, changed_auto);
++        if self.recompute_directionality(no_gc) || changed_auto {
++            self.propagate_directionality(no_gc, false);
++        }
+         let node = self.upcast::<Node>();
+         if was_excluded != self.excluded_from_auto_direction() {
+             node.update_assigned_slot_directionality(no_gc);
+-            if let Some(parent) = node.get_parent_node_unrooted(no_gc) &&
+-                let Some(parent) = parent.downcast::<Element>()
+-            {
+-                parent.directionality_children_changed(no_gc);
++            if let Some(parent) = node.get_parent_node_unrooted(no_gc) {
++                parent.directionality_children_changed(no_gc, None);
+             }
+         }
+         if changed_auto && let Some(slot) = self.downcast::<HTMLSlotElement>() {
+@@ -226,29 +326,4 @@ impl Element {
+             }
+         }
+     }
+-
+-    /// Only text that participates in a dir=auto or bdi computation needs
+-    /// to invalidate ancestors. A slottable can also affect an automatic
+-    /// slot independently of its own node-tree ancestors.
+-    pub(crate) fn directionality_children_changed(&self, no_gc: &NoGC) {
+-        if !self.state().intersects(AUTO | AUTO_ANCESTOR) {
+-            return;
+-        }
+-        for node in self
+-            .upcast::<Node>()
+-            .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
+-        {
+-            let Some(element) = node.downcast::<Element>() else {
+-                break;
+-            };
+-            if element.state().contains(AUTO) {
+-                element.update_directionality(no_gc, false);
+-                break;
+-            }
+-            if !element.state().contains(AUTO_ANCESTOR) {
+-                break;
+-            }
+-            node.update_assigned_slot_directionality(no_gc);
+-        }
+-    }
+ }
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 024ba16554ce26b5973bd8dba524f6cae747abd5..e82988e76343f78eb576ddd1f95d5b26585c6a74 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5673,8 +5673,6 @@ impl VirtualMethods for Element {
+             s.children_changed(cx, mutation);
+         }
+ 
+-        self.directionality_children_changed(cx.no_gc());
+-
+         let flags = self.get_selector_flags();
+         // A sibling insertion or removal can change a :has(+ ...) or :has(~ ...)
+         // match without modifying the anchor or any of its descendants.
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 86d4b748bde240c3110a50b161cd26ab3c21e6af..fe8220285f459b26f1f9ec406e3aafe150dd4147 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -412,9 +412,11 @@ impl Node {
+                 MoveOrInsert::Insert => vtable_for(&node).bind_to_tree(cx, &context),
+             }
+         }
+-        if let Some(element) = new_child.downcast::<Element>() {
+-            element.update_directionality(cx.no_gc(), parent_in_shadow_tree);
+-        }
++        new_child.inherit_directionality(
++            cx.no_gc(),
++            Some(self),
++            parent_in_shadow_tree || matches!(operation, MoveOrInsert::Move),
++        );
+     }
+ 
+     /// Clean up flags and runs steps 11-14 of remove a node.
+@@ -499,9 +501,7 @@ impl Node {
+             }
+         }
+ 
+-        if let Some(element) = root.downcast::<Element>() {
+-            element.update_directionality(cx.no_gc(), context.parent.is_in_a_shadow_tree());
+-        }
++        root.inherit_directionality(cx.no_gc(), None, context.parent.is_in_a_shadow_tree());
+ 
+         // Make sure the node and its subtree aren't GCed until the accessibility tree has had a
+         // chance to remove them.
+@@ -1615,6 +1615,11 @@ impl Node {
+         node.GetRootNode(&GetRootNodeOptions::empty())
+             .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+ 
++        old_parent.directionality_children_changed(cx.no_gc(), None);
++        if &*old_parent != new_parent {
++            new_parent.directionality_children_changed(cx.no_gc(), Some(&[node]));
++        }
++
+         // Step 25. For each shadow-including inclusive descendant inclusiveDescendant of node, in
+         // shadow-including tree order:
+         for descendant in node.traverse_preorder(ShadowIncluding::Yes) {
+@@ -3098,6 +3103,7 @@ impl Node {
+ 
+         if let SuppressObserver::Unsuppressed = suppress_observers {
+             // Step 9. Run the children changed steps for parent.
++            parent.directionality_children_changed(cx.no_gc(), Some(new_nodes));
+             // TODO(xiaochengh): If we follow the spec and move it out of the if block, some WPT fail. Investigate.
+             vtable_for(parent).children_changed(
+                 cx,
+@@ -3200,6 +3206,7 @@ impl Node {
+             Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
+         }
+ 
++        parent.directionality_children_changed(cx.no_gc(), None);
+         vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+ 
+         // Step 7. If either addedNodes or removedNodes is not empty, then queue a tree mutation record
+@@ -3327,6 +3334,7 @@ impl Node {
+ 
+         // Step 16.
+         if let SuppressObserver::Unsuppressed = suppress_observers {
++            parent.directionality_children_changed(cx.no_gc(), None);
+             vtable_for(parent).children_changed(
+                 cx,
+                 &ChildrenMutation::replace(
+@@ -4187,6 +4195,7 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
+             SuppressObserver::Suppressed,
+         );
+ 
++        self.directionality_children_changed(cx.no_gc(), None);
+         vtable_for(self).children_changed(
+             cx,
+             &ChildrenMutation::replace(

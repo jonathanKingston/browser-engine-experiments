@@ -1,0 +1,207 @@
+Subject: [PATCH] servo: Split parallel leaf boxes across columns within a shared fragment budget
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 543811626380cc25e04c72b0c62a45ceb3090c1c..c8b0501e6035c09cc8dbe7b8ec0b46e50210fdb8 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -30,7 +30,7 @@ use crate::context::LayoutContext;
+ use crate::formatting_contexts::Baselines;
+ use crate::fragment_tree::{
+     BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, CollapsedMargin, Fragment,
+-    FragmentAndLogicalRect, FragmentChildren, FragmentFlags, PhysicalBoxSides,
++    FragmentAndLogicalRect, FragmentChildren, FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
+ };
+ use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
+ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+@@ -624,6 +624,45 @@ impl Columns {
+         low
+     }
+ 
++    /// Nested fragmentation contexts, table parts and monolithic boxes
++    /// require their own layout algorithm.
++    fn can_split(fragment: &BoxFragment) -> bool {
++        let style = fragment.style();
++        let flags = fragment.base.flags;
++        !fragment.is_replaced() &&
++            matches!(
++                fragment.specific_layout_info().as_deref(),
++                None | Some(SpecificLayoutInfo::Grid(_))
++            ) &&
++            !style.has_containment(flags, Contain::BLOCK_SIZE) &&
++            !style.establishes_scroll_container(flags) &&
++            !style.establishes_containing_block_for_all_descendants(flags)
++    }
++
++    /// <https://drafts.csswg.org/css-break-3/#parallel-flows>
++    /// Leaf boxes can be split independently at the same column edges.
++    /// Leave forced and prohibited breaks to the child layout algorithm.
++    fn can_split_children(fragment: &BoxFragment, mode: WritingMode) -> bool {
++        fragment.children.is_empty() ||
++            (fragment.style().writing_mode == mode &&
++                fragment.children.iter().all(|child| {
++                    let Fragment::Box(item) = child else {
++                        return false;
++                    };
++                    let style = item.style();
++                    let box_style = style.get_box();
++                    let sides =
++                        LogicalSides::from_physical(&(item.padding() + item.border()), mode);
++                    item.children.is_empty() &&
++                        sides.block_sum().is_zero() &&
++                        box_style.break_before == BreakBetween::Auto &&
++                        box_style.break_after == BreakBetween::Auto &&
++                        box_style.break_inside == BreakWithin::Auto &&
++                        !box_style.position.is_absolutely_positioned() &&
++                        Self::can_split(item)
++                }))
++    }
++
+     pub(super) fn place_blocks(
+         &self,
+         cb: &ContainingBlock,
+@@ -682,12 +721,7 @@ impl Columns {
+                 }
+             }
+             let undecorated = edges.block_start.is_zero() && edges.block_end.is_zero();
+-            let may_split = (undecorated || fragment.children.is_empty()) &&
+-                !fragment.is_replaced() &&
+-                fragment.specific_layout_info().is_none() &&
+-                !style.has_containment(fragment.base.flags, Contain::BLOCK_SIZE) &&
+-                !style.establishes_scroll_container(fragment.base.flags) &&
+-                !style.establishes_containing_block_for_all_descendants(fragment.base.flags);
++            let may_split = Self::can_split(&fragment);
+             let block = Block {
+                 index,
+                 child_index: 0,
+@@ -697,7 +731,7 @@ impl Columns {
+                     (forced(after) || forced(style.get_box().break_before)),
+                 keep_end: None,
+                 margin: LogicalSides::from_physical(&fragment.margin(), mode).block_start,
+-                breakable: may_split && fragment.children.is_empty(),
++                breakable: may_split && Self::can_split_children(&fragment, mode),
+                 decoration: LogicalSides1D::new(edges.block_start, edges.block_end),
+                 repeated_decoration: if style.get_border().box_decoration_break ==
+                     BoxDecorationBreak::Clone
+@@ -718,6 +752,8 @@ impl Columns {
+             let join = !blocks.is_empty() && !block.forced && (avoid(after) || avoid(before));
+             let previous = blocks.len();
+             if !may_split ||
++                !undecorated ||
++                block.breakable ||
+                 block.avoid_inside ||
+                 fragment.children.len() < 2 ||
+                 !block.add_lines(&fragment, child.logical_rect.size, mode, &mut blocks)
+@@ -778,6 +814,7 @@ impl Columns {
+                 &layout.fragments.0[block.index],
+                 height,
+                 cursor.column..=cursor.column.saturating_add(additional),
++                &mut budget,
+                 mode,
+                 &mut output,
+             );
+@@ -887,16 +924,78 @@ impl Columns {
+             children,
+             rect.size.to_physical_size(mode),
+             PhysicalBoxSides::from_logical(padding, border, margin, mode),
+-            None,
++            // CSSOM queries use the track sizes of the unfragmented grid.
++            // Retain those once, on its first fragment.
++            if first {
++                original.specific_layout_info().as_deref().cloned()
++            } else {
++                None
++            },
+         );
+         FragmentAndLogicalRect::new(Fragment::Box(Arc::new(fragment)), rect)
+     }
+ 
++    /// Visit each item once plus once for each additional piece. Never
++    /// scan a large grid for every column. Only construct new fragments
++    /// after balancing, so the cached child rectangles remain untouched.
++    fn split_items(
++        parent: &BoxFragment,
++        size: LogicalVec2<Au>,
++        mode: WritingMode,
++        offset: Au,
++        step: Au,
++        last: i32,
++        budget: &mut i32,
++    ) -> Vec<FragmentChildren> {
++        if parent.children.is_empty() {
++            return Vec::new();
++        }
++        debug_assert!(step > Au::zero());
++        let mut pieces = vec![FragmentChildren::default(); last as usize + 1];
++        let column = |position: Au| ((offset + position).0 / step.0).clamp(0, last);
++        for child in &parent.children {
++            let Fragment::Box(item) = child else {
++                unreachable!()
++            };
++            let mut rect = LogicalRect::from_physical(item.base.rect(), mode, size);
++            let start = rect.start_corner.block;
++            let end = start + rect.size.block;
++            let first = column(start);
++            let final_column = column(end - Au(1)).clamp(first, first + *budget);
++            *budget -= final_column - first;
++            for index in first..=final_column {
++                let origin = if index == 0 {
++                    Au::zero()
++                } else {
++                    step * index - offset
++                };
++                let from = if index == first { start } else { origin };
++                let to = if index == final_column {
++                    end
++                } else {
++                    step * (index + 1) - offset
++                };
++                rect.start_corner.block = from - origin;
++                rect.size.block = (to - from).max(Au::zero());
++                pieces[index as usize].0.push(Self::continuation(
++                    item,
++                    rect,
++                    FragmentChildren::default(),
++                    index == first,
++                    index == final_column,
++                    mode,
++                ));
++            }
++        }
++        pieces
++    }
++
+     fn split_box(
+         &self,
+         child: &FragmentAndLogicalRect,
+         height: Au,
+         columns: std::ops::RangeInclusive<i32>,
++        budget: &mut i32,
+         mode: WritingMode,
+         output: &mut Vec<FragmentAndLogicalRect>,
+     ) {
+@@ -914,6 +1013,16 @@ impl Columns {
+             };
+         let first = *columns.start();
+         let last = *columns.end();
++        let mut children = Self::split_items(
++            &original,
++            rect.size,
++            mode,
++            rect.start_corner.block - repeated.block_start,
++            height - repeated.block_sum(),
++            last - first,
++            budget,
++        )
++        .into_iter();
+         for index in columns {
+             rect.size.block = if index == last {
+                 remaining
+@@ -926,7 +1035,7 @@ impl Columns {
+             output.push(Self::continuation(
+                 &original,
+                 rect,
+-                FragmentChildren::default(),
++                children.next().unwrap_or_default(),
+                 index == first,
+                 index == last,
+                 mode,
