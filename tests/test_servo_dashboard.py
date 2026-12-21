@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 import json
 import sys
@@ -6,7 +7,21 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import build, write
-from servo_score import PINS
+from servo_score import PINS, RESULTS
+
+
+def table(name, start):
+    """Map each linked name in a saved Markdown table to its other cells."""
+    rows = {}
+    for line in (RESULTS / name).read_text().splitlines():
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if line.startswith(start) and "[" in cells[0]:
+            rows[cells[0].split("[", 1)[1].split("]", 1)[0]] = cells[1:]
+    return rows
+
+
+def count(cell):
+    return int(cell.split(" ", 1)[0].replace(",", ""))
 
 
 class DashboardTests(unittest.TestCase):
@@ -30,11 +45,35 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(latest["passed"] + misses - extra, totals["browsers"][product]["passed"])
         self.assertEqual(sum(row["urls"] for row in data["combinations"]), totals["two"])
         self.assertEqual(sum(row["misses"] for row in data["combinations"]), latest["two_misses"])
+        self.assertEqual(sum(row["urls"] for row in data["combinations"]
+                             if {"chrome", "safari"} <= set(row["browsers"])), totals["priority"])
         # Every pinned patch has its note and a focused pair, in order.
         self.assertEqual([p["name"] for p in data["patch_list"]], [p["name"] for p in PINS["patches"]])
         self.assertNotIn(None, [p["pair"] for p in data["patch_list"]])
         pending = [row for row in data["focused"] if row["from"] > latest["stage"]]
         self.assertEqual(data["pending"]["gains"], sum(row["gains"] for row in pending))
+
+        # The same figures appear in the saved tables.
+        with (RESULTS / "areas.csv").open() as stream:
+            saved = {row["area"]: row for row in csv.DictReader(stream)}
+        self.assertEqual({row["name"]: [row[key] for key in ("urls", "latest", "priority", "priority_pass",
+                                                            "chrome", "safari", "firefox", "ladybird")]
+                          for row in data["areas"]},
+                         {name: [int(row[key]) for key in ("urls", "servo", "priority", "priority_pass",
+                                                          "chrome", "safari", "firefox", "ladybird")]
+                          for name, row in saved.items()})
+        self.assertEqual({run["name"]: [run[key] for key in ("priority", "broader", "passed", "timeouts",
+                                                            "crashes", "skips")]
+                          for run in data["runs"]},
+                         {name: [count(cell) for cell in cells]
+                          for name, cells in table("progress.md", "| Local [").items()})
+        self.assertEqual({row["last"] if row["first"] == row["last"] else f"{row['first']} – {row['last']}":
+                          [row[key] for key in ("before", "after", "gains", "losses", "priority_gains",
+                                                "priority_losses", "sub_gains", "sub_losses",
+                                                "left_crash", "new_crash")]
+                          for row in data["focused"]},
+                         {name: [count(cell) for cell in cells]
+                          for name, cells in table("focused.md", "| [").items()})
 
         with tempfile.TemporaryDirectory() as folder:
             write(Path(folder), data)
