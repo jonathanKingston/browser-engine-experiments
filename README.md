@@ -4,6 +4,8 @@ Small patches, the tests they change, and enough evidence to decide when to drop
 
 [First-letter, embedded images and generated counters](blitz/results/coverage/README.md) lifted the 0020 candidate from 23,599 to **24,321 passing URLs** in Blitz’s full WPT run. All 674 survey cases passed. The five regressions now pass in a [separate replay](blitz/results/coverage/README.md#five-regression-controls). The full totals predate those fixes.
 
+[Four Blitz crash fixes](blitz/results/crashes/README.md) took the 126-URL replay from **4 crashes to 0** and **16 passing URLs to 22** after 0020. Canvas fallback, WindowProxy and four lazy-image tests now pass. The scroll-timeline test runs and reports four failures. No passing URL or assertion regressed.
+
 ## Blitz WPT baseline
 
 `python3 scripts/run.py --suite wpt` runs `css svg` with Vello CPU, matching [Blitz’s WPT workflow](https://github.com/DioxusLabs/blitz/blob/f2062883f201ee434245fd75564cfbe7f25a4a79/.github/workflows/wpt.yml#L46-L51). The [pinned run](blitz/results/wpt/run.json) selected the same 38,117 URLs as [upstream CI](https://github.com/DioxusLabs/blitz/actions/runs/50364082362/job/155373471032). All three stages below ran on the same Mac.
@@ -72,6 +74,7 @@ Every Monday [CI](.github/workflows/blitz.yml) tracks Blitz main and runs both f
 | When | Command |
 |---|---|
 | Inspect saved results offline | `python3 scripts/compare.py` |
+| Replay the four crash fixes | `python3 scripts/replay_crashes.py --out .runs/crashes` |
 | Edit a patch | `python3 scripts/run.py --lint` |
 | Change layout or painting | `python3 scripts/run.py --suite tables --images` |
 | Reproduce the eight table sample reports | `python3 scripts/run.py --suite all --exact` |
