@@ -1,0 +1,462 @@
+Subject: [PATCH] servo: Keep ready and finished promises in sync with play state
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 94b2d7ccb26ebc21f65f64c17024679ee62c22ea..dd65df26cbfcf02cf9caf8483d93a4f68e8ab139 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -14,7 +14,7 @@ use script_bindings::error::{Error, Fallible};
+ use script_bindings::inheritance::Castable;
+ use script_bindings::num::Finite;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+-use script_bindings::root::DomRoot;
++use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
+ 
+ use crate::dom::animationeffect::AnimationEffect;
+@@ -31,6 +31,8 @@ use crate::dom::node::NodeTraits;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::types::{AnimationTimeline, Document, KeyframeEffect};
+ use crate::dom::window::Window;
++use crate::realms::enter_auto_realm;
++use crate::runtime::job_queue::MicrotaskRunnable;
+ 
+ #[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
+ enum PendingTask {
+@@ -62,6 +64,26 @@ pub(crate) struct Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#current-ready-promise>
+     pending_task: Cell<Option<PendingTask>>,
+     ready_promise: DomRefCell<Option<TracedPromise>>,
++
++    /// <https://drafts.csswg.org/web-animations-1/#current-finished-promise>
++    finished_promise: DomRefCell<Option<TracedPromise>>,
++    finished_notified: Cell<bool>,
++    finish_notification_queued: Cell<bool>,
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct FinishNotification {
++    animation: Dom<Animation>,
++}
++
++impl MicrotaskRunnable for FinishNotification {
++    fn handler(&self, cx: &mut JSContext) {
++        if self.animation.finish_notification_queued.replace(false) {
++            let mut realm = enter_auto_realm(cx, &*self.animation);
++            self.animation.notify_finished(&mut realm);
++        }
++    }
+ }
+ 
+ impl Animation {
+@@ -78,6 +100,9 @@ impl Animation {
+             pending_playback_rate: Cell::new(None),
+             pending_task: Cell::new(None),
+             ready_promise: Default::default(),
++            finished_promise: Default::default(),
++            finished_notified: Cell::new(false),
++            finish_notification_queued: Cell::new(false),
+         }
+     }
+ 
+@@ -90,7 +115,7 @@ impl Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-timeline-of-an-animation>
+-    fn set_the_timeline(&self, timeline: Option<&AnimationTimeline>) {
++    fn set_the_timeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
+         if self.timeline.get().as_deref() == timeline {
+             return;
+         }
+@@ -98,11 +123,11 @@ impl Animation {
+         if self.start_time.get().is_some() {
+             self.hold_time.set(None);
+         }
+-        self.update_finished_state(false);
++        self.update_finished_state(cx, false);
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-associated-effect-of-an-animation>
+-    fn set_the_associated_effect(&self, effect: Option<&AnimationEffect>) {
++    fn set_the_associated_effect(&self, cx: &mut JSContext, effect: Option<&AnimationEffect>) {
+         let old_effect = self.associated_effect.get();
+         if old_effect.as_deref() == effect {
+             return;
+@@ -114,12 +139,12 @@ impl Animation {
+             // An effect can belong to only one animation. Detach it without
+             // cancelling the previous animation or changing its timeline.
+             if let Some(previous) = effect.associated_animation() {
+-                previous.set_the_associated_effect(None);
++                previous.set_the_associated_effect(cx, None);
+             }
+             effect.set_associated_animation(Some(self));
+         }
+         self.associated_effect.set(effect);
+-        self.update_finished_state(false);
++        self.update_finished_state(cx, false);
+     }
+ 
+     fn timeline_time(&self) -> Option<f64> {
+@@ -164,8 +189,9 @@ impl Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#update-an-animations-finished-state>
+-    pub(super) fn update_finished_state(&self, did_seek: bool) {
++    pub(super) fn update_finished_state(&self, cx: &mut JSContext, did_seek: bool) {
+         self.update_hold_time(did_seek);
++        self.update_finish_notification(cx);
+         if self.needs_tick() &&
+             let Some(document) = self.timeline.get().and_then(|timeline| timeline.document()) &&
+             document.is_active()
+@@ -256,13 +282,13 @@ impl Animation {
+         }
+     }
+ 
+-    fn schedule_task(&self, task: PendingTask) {
++    fn schedule_task(&self, cx: &mut JSContext, task: PendingTask) {
+         if self.pending_task.replace(Some(task)).is_none() {
+             // Allocate the new promise lazily. Replacing a pending task must
+             // preserve the identity of the current ready promise.
+             *self.ready_promise.borrow_mut() = None;
+         }
+-        self.update_finished_state(false);
++        self.update_finished_state(cx, false);
+     }
+ 
+     fn resolve_ready(&self, cx: &mut JSContext) {
+@@ -283,7 +309,7 @@ impl Animation {
+             self.start_time.set(None);
+             self.complete_pending_task(cx);
+         }
+-        self.update_finished_state(true);
++        self.update_finished_state(cx, true);
+     }
+ 
+     fn complete_pending_task(&self, cx: &mut JSContext) {
+@@ -330,6 +356,71 @@ impl Animation {
+             self.resolve_ready(cx);
+         }
+         self.update_hold_time(false);
++        self.update_finish_notification(cx);
++    }
++
++    fn current_promise(
++        &self,
++        cx: &mut JSContext,
++        slot: &DomRefCell<Option<TracedPromise>>,
++        resolved: bool,
++    ) -> RootedPromise {
++        if let Some(promise) = slot.borrow().as_ref() {
++            return promise.root(cx);
++        }
++        // Store before resolving. Looking up a thenable can re-enter script.
++        let promise = Promise::new(cx, &self.global());
++        *slot.safe_borrow_mut(cx.no_gc()) = Some(promise.to_traced());
++        if resolved {
++            promise.resolve_native(cx, &self);
++        }
++        promise
++    }
++
++    fn reject_and_reset_promise(cx: &mut JSContext, slot: &DomRefCell<Option<TracedPromise>>) {
++        let promise = slot.borrow_mut().take().map(|promise| promise.root(cx));
++        if let Some(promise) = promise &&
++            promise.is_pending()
++        {
++            promise.reject_error(cx, Error::Abort(None));
++            promise.set_promise_is_handled(cx);
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#update-an-animations-finished-state>
++    fn update_finish_notification(&self, cx: &mut JSContext) {
++        if !self.Pending() && self.hold_time.get().is_none() && !self.finished_notified.get() {
++            return;
++        }
++        if self.PlayState() != AnimationPlayState::Finished {
++            if self.finished_notified.replace(false) {
++                *self.finished_promise.borrow_mut() = None;
++            }
++            return;
++        }
++        if !self.finished_notified.get() && !self.finish_notification_queued.replace(true) {
++            self.global().enqueue_microtask(
++                cx,
++                Box::new(FinishNotification {
++                    animation: Dom::from_ref(self),
++                }),
++            );
++        }
++    }
++
++    fn notify_finished(&self, cx: &mut JSContext) {
++        if self.PlayState() != AnimationPlayState::Finished || self.finished_notified.replace(true)
++        {
++            return;
++        }
++        let promise = self
++            .finished_promise
++            .borrow()
++            .as_ref()
++            .map(|promise| promise.root(cx));
++        if let Some(promise) = promise {
++            promise.resolve_native(cx, &self);
++        }
+     }
+ }
+ 
+@@ -349,16 +440,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         // as the new timeline; or, if the timeline argument is missing, passing the default document
+         // timeline of the Document associated with the Window that is the current global object.
+         if let Some(timeline) = timeline {
+-            animation.set_the_timeline(timeline);
++            animation.set_the_timeline(cx, timeline);
+         } else {
+             let document = window.document_unrooted(cx.no_gc());
+             let timeline = document.Timeline();
+-            animation.set_the_timeline(Some(timeline.upcast()));
++            animation.set_the_timeline(cx, Some(timeline.upcast()));
+         }
+ 
+         // Step 3. Run the procedure to set the associated effect of an animation on animation passing
+         // source as the new effect.
+-        animation.set_the_associated_effect(effect);
++        animation.set_the_associated_effect(cx, effect);
+ 
+         animation
+     }
+@@ -379,10 +470,10 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-effect>
+-    fn SetEffect(&self, effect: Option<&AnimationEffect>) {
++    fn SetEffect(&self, cx: &mut JSContext, effect: Option<&AnimationEffect>) {
+         // > Setting this attribute updates the object’s associated effect using
+         // > the procedure to set the associated effect of an animation.
+-        self.set_the_associated_effect(effect);
++        self.set_the_associated_effect(cx, effect);
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
+@@ -391,10 +482,10 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
+-    fn SetTimeline(&self, timeline: Option<&AnimationTimeline>) {
++    fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
+         // > Setting this attribute updates the object’s timeline using the procedure
+         // > to set the timeline of an animation.
+-        self.set_the_timeline(timeline);
++        self.set_the_timeline(cx, timeline);
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
+@@ -416,7 +507,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             self.hold_time.set(None);
+         }
+         self.complete_pending_task(cx);
+-        self.update_finished_state(true);
++        self.update_finished_state(cx, true);
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-currenttime>
+@@ -453,12 +544,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             self.silently_set_current_time(previous);
+             self.complete_seek(cx, Some(previous));
+         } else {
+-            self.update_finished_state(true);
++            self.update_finished_state(cx, true);
+         }
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#seamlessly-update-the-playback-rate-of-an-animation>
+-    fn UpdatePlaybackRate(&self, rate: Finite<f64>) {
++    fn UpdatePlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
+         let previous = self.PlayState();
+         self.pending_playback_rate.set(Some(rate));
+         if self.Pending() {
+@@ -481,25 +572,25 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+                 }));
+             }
+             self.apply_pending_playback_rate();
+-            self.update_finished_state(false);
++            self.update_finished_state(cx, false);
+         } else {
+             // Play without auto-rewind. A running animation keeps its current
+             // position when the new rate takes effect at the next sample.
+             if self.hold_time.get().is_some() {
+                 self.start_time.set(None);
+             }
+-            self.schedule_task(PendingTask::Play);
++            self.schedule_task(cx, PendingTask::Play);
+         }
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#reverse-an-animation>
+-    fn Reverse(&self) -> Fallible<()> {
++    fn Reverse(&self, cx: &mut JSContext) -> Fallible<()> {
+         if self.timeline_time().is_none() {
+             return Err(Error::InvalidState(None));
+         }
+         let rate = Finite::wrap(-self.effective_playback_rate());
+         let previous = self.pending_playback_rate.replace(Some(rate));
+-        if let Err(error) = self.Play() {
++        if let Err(error) = self.Play(cx) {
+             self.pending_playback_rate.set(previous);
+             return Err(error);
+         }
+@@ -543,19 +634,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-ready>
+     fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+-        if let Some(promise) = self.ready_promise.borrow().as_ref() {
+-            return promise.root(cx);
+-        }
+-        let promise = Promise::new(cx, &self.global());
+-        *self.ready_promise.safe_borrow_mut(cx.no_gc()) = Some(promise.to_traced());
+-        if !self.Pending() {
+-            promise.resolve_native(cx, &self);
+-        }
+-        promise
++        self.current_promise(cx, &self.ready_promise, !self.Pending())
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-finished>
++    fn Finished(&self, cx: &mut JSContext) -> RootedPromise {
++        self.current_promise(cx, &self.finished_promise, self.finished_notified.get())
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#play-an-animation>
+-    fn Play(&self) -> Fallible<()> {
++    fn Play(&self, cx: &mut JSContext) -> Fallible<()> {
+         let rate = self.effective_playback_rate();
+         let current = self.current_time();
+         let end = self.effect_end();
+@@ -579,12 +667,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         {
+             return Ok(());
+         }
+-        self.schedule_task(PendingTask::Play);
++        self.schedule_task(cx, PendingTask::Play);
+         Ok(())
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#pause-an-animation>
+-    fn Pause(&self) -> Fallible<()> {
++    fn Pause(&self, cx: &mut JSContext) -> Fallible<()> {
+         if self.PlayState() == AnimationPlayState::Paused {
+             return Ok(());
+         }
+@@ -599,7 +687,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             }
+             self.hold_time.set(Some(seek));
+         }
+-        self.schedule_task(PendingTask::Pause);
++        self.schedule_task(cx, PendingTask::Pause);
+         Ok(())
+     }
+ 
+@@ -623,23 +711,22 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         if self.start_time.get().is_some() {
+             self.complete_pending_task(cx);
+         }
+-        self.update_finished_state(true);
++        self.update_hold_time(true);
++        self.finish_notification_queued.set(false);
++        self.notify_finished(cx);
+         Ok(())
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
+     fn Cancel(&self, cx: &mut JSContext) {
+-        if self.pending_task.take().is_some() {
+-            self.apply_pending_playback_rate();
+-            let ready = self
+-                .ready_promise
+-                .borrow_mut()
+-                .take()
+-                .map(|promise| promise.root(cx));
+-            if let Some(ready) = ready {
+-                ready.reject_error(cx, Error::Abort(None));
+-                ready.set_promise_is_handled(cx);
++        if self.PlayState() != AnimationPlayState::Idle {
++            if self.pending_task.take().is_some() {
++                self.apply_pending_playback_rate();
++                Self::reject_and_reset_promise(cx, &self.ready_promise);
+             }
++            Self::reject_and_reset_promise(cx, &self.finished_promise);
++            self.finished_notified.set(false);
++            self.finish_notification_queued.set(false);
+         }
+         self.start_time.set(None);
+         self.hold_time.set(None);
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index d305794a52bcb5679aca290d3ab2c062bd6d6370..abe52cf5d2c2edf3bf4b9c6625a5ed93a094a2d7 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -4,6 +4,7 @@
+ 
+ use cssparser::Parser;
+ use dom_struct::dom_struct;
++use js::context::JSContext;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
+     AnimationEffectMethods, ComputedEffectTiming, EffectTiming, FillMode, OptionalEffectTiming,
+@@ -408,12 +409,12 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-updatetiming>
+-    fn UpdateTiming(&self, timing: &OptionalEffectTiming) -> Fallible<()> {
++    fn UpdateTiming(&self, cx: &mut JSContext, timing: &OptionalEffectTiming) -> Fallible<()> {
+         // > Updates the specified timing properties of this animation effect by performing the procedure
+         // > to update the timing properties of an animation effect passing the timing parameter as input.
+         self.update_the_timing_properties(timing)?;
+         if let Some(animation) = self.associated_animation.get() {
+-            animation.update_finished_state(false);
++            animation.update_finished_state(cx, false);
+         }
+         Ok(())
+     }
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index a98c454f3dcdab51323ed09d98d455db6c64c916..1dbfaef188fcc3d68fd60a9d8c91e6f55e5b454c 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5583,7 +5583,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         }
+ 
+         // Step 6. Play the animation with auto-rewind enabled.
+-        animation.Play()?;
++        animation.Play(cx)?;
+ 
+         // Step 7. Return animation.
+         Ok(animation)
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 41e101c7c3d0cf9bdb0f7f7222733a38175fdf2a..43234f2b2768d6efc7b8a400c4235008334e705a 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -36,7 +36,11 @@ DOMInterfaces = {
+ },
+ 
+ 'Animation': {
+-    'cx': ['SetCurrentTime', 'SetStartTime', 'SetPlaybackRate', 'Ready', 'Cancel', 'Finish'],
++    'cx': ['SetEffect', 'SetTimeline', 'SetCurrentTime', 'SetStartTime', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse'],
++},
++
++'AnimationEffect': {
++    'cx': ['UpdateTiming'],
+ },
+ 
+ 'Attr': {
+diff --git a/components/script_bindings/webidls/Animation.webidl b/components/script_bindings/webidls/Animation.webidl
+index ae648eb5849fa9ffa7f1ebc662819b9d0b94dc08..9b3f3ed656ba5012948fd3fcfa247afe78b5c982 100644
+--- a/components/script_bindings/webidls/Animation.webidl
++++ b/components/script_bindings/webidls/Animation.webidl
+@@ -19,7 +19,7 @@ interface Animation : EventTarget {
+   // readonly attribute AnimationReplaceState    replaceState;
+      readonly attribute boolean                  pending;
+      readonly attribute Promise<Animation>       ready;
+-  // readonly attribute Promise<Animation>       finished;
++     readonly attribute Promise<Animation>       finished;
+   //          attribute EventHandler             onfinish;
+   //          attribute EventHandler             oncancel;
+   //          attribute EventHandler             onremove;
