@@ -911,3 +911,11 @@ The [full gridaxes run](results/full/gridaxes.json.xz) passed 97,522 of 128,648 
 The [paired rerun](results/batches/svgroot-gridaxes.json.gz) covers all 43 pages with a lost pass or a newly reported error, timeout or crash. Seven of 25 lost page passes repeated, along with eight of 65 lost assertions. The page losses were four reversed flex cases, two wrap-inside cases and one iframe timing case. The assertion losses involved the iframe, four encoding checks and three SVG path checks. The path test reuses element IDs and leaves a stylesheet behind when an earlier assertion fails. All original outcomes remain in the score.
 
 Six URLs reported a crash, down from 40. Three also crashed at stage 159. None of the three newly reported crashes repeated on the paired selection. Two of the recurring reports are [watchdog timeouts](results/recurring.csv) involving mutation during unload and form validation. These still count as crashes.
+
+### First 394 patches
+
+The [full siblingsubtree run](results/full/siblingsubtree.json.xz) passed 98,575 of 128,648 URLs (76.62%). From stage 265, 1,095 pages gained a pass and 42 lost one. The Chrome and Safari intersection gained 783 and lost 19, reaching 84,668 of 95,184 (88.95%). Individual assertions gained 9,085 passes and lost 97. Both builds use the same Servo and WPT revisions. The [support table](results/progress.md) counts each URL once, using the macOS run.
+
+The [paired rerun](results/batches/gridaxes-siblingsubtree.json.gz) covered all 67 pages that lost a pass at either level or newly reported an error, timeout or crash. It reproduced 24 of the 42 page losses and 21 of the 97 assertion losses. In three Canvas layer tests the test pixels never changed. Both builds lack `beginLayer`, and the reference started painting shadows. Those losses remain in the score.
+
+Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred at stage 265. Two of the 12 new reports reproduced in the paired run. Both involve `font-size: math` on an offscreen canvas, on the page and in a worker. Toggling the MathML preference at the boundary reproduced the failure independently of the Canvas shadow and pattern patches.
