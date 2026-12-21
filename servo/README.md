@@ -246,6 +246,32 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 185. **Opaque ancestors** retain nonmatching origins when evaluating frame policies. Check enforced and report-only dispositions separately.
 186. **Violation samples** count UTF-16 code units and stop at a scalar boundary. Check BMP and supplementary characters at the truncation boundary.
 187. **WebDriver modifiers** distinguish explicit Shift from the Shift synthesized for text and release normalized modifier keys once.
+188. **Implicit registries** represent the document default without allocating per-element registry storage. Scoped and explicitly null choices stay distinct.
+189. **Creation options** validate the registry supplied to createElement and createElementNS before choosing a definition.
+190. **Shadow registries** carry the root's choice through insertion and initialization.
+191. **Cloning and import** preserve scoped registries and resolve global registries in the destination document.
+192. **Constructor lookup** tracks the active custom element registry through nested constructor calls.
+193. **Definition lookup** checks the definition's local name. Include disconnected upgrade candidates.
+194. **Selection filtering** follows the flat tree when resolving user-select. Walk ancestors iteratively.
+195. **Selection movement** maps transformed text back to DOM endpoints. Use a single layout snapshot for a modify operation.
+196. **Registry adoption** updates document defaults without replacing a scoped registry.
+197. **Registry reflection** maps the string property `htmlCustomElementRegistry` to the `customelementregistry` content attribute.
+198. **Null registry markers** survive insertion into a tree with a default registry.
+199. **HTML fragments** use the context registry before insertion can enqueue upgrades.
+200. **Parser insertion** resolves the intended parent's registry when a fresh candidate enters the tree.
+201. **Filtered fragments** keep the temporary document inert until filtering completes. Nested shadow and template contents keep their own scopes.
+202. **Input completion** delivers the pending notification after event dispatch even if the handler removes its own frame.
+203. **Reaction order** queues upgrades of surviving custom elements before disconnected callbacks from the old children.
+204. **Declarative templates** use the same element and attribute filters during parsing and tree sanitization.
+205. **Document order** processes scoped registry documents in association order when upgrading definitions.
+206. **Inert images** defer image selection until the existing adoption steps can resume it in the destination.
+207. **Sanitizer options** copy caller-owned configurations before removing unsafe entries for safe parsing.
+208. **Document parsing** shares its sanitizer with declarative template handling during parsing.
+209. **Construction attributes** apply filtering to the is value and registry marker before element creation can act on either.
+210. **Registry serialization** emits HTML registry boundaries without changing the live attributes.
+211. **Element internals** use the effective registry directly now that adoption maintains it.
+212. **Constructor returns** use the Web IDL conversion for HTMLElement before inspecting the returned object.
+213. **Lazy global registry** delays creation until a caller needs the registry's identity. Keep the implicit default distinct from a detached document or an explicit null.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -412,6 +438,30 @@ Select pages reporting CRASH in all four local full runs through `tryorder`. Of 
 The [paired results](results/batches/svgroot-keymodifiers.json.gz) went from 1 to 20 full passes (2.94% to 58.82%), with 184 new passing assertions. Nine of the 19 new page passes are in the Chrome and Safari agreement set. Four former crashes finished with failing assertions. The other seven pages kept their earlier status. No page or assertion lost a pass. The uncompressed SHA-256 is `ca53575f0539df6d4c6c67298dc5dbe229a842cce5ea0c6a0a0d297b51065e54`.
 
 The [per-page table](results/recurring.csv) includes the nightly and both local outcomes. The 27 initial reports came from distinct browser processes. Watchdogs expired after about 22 or 72 seconds. The four remaining cases involve a detached clipboard target, repeated frame insertion during unload, form pattern matching and pointer boundaries across documents. The worker FontFace case was intermittent in isolation, with one of three earlier attempts passing and all three later attempts passing.
+
+### Registries, selection and input
+
+The first registry changes exposed incorrect global defaults during adoption and fragment parsing. The 12-page repeat after fixing them recovered ten full passes and 127 assertions with no losses. The wider 569-page check still lost four custom element reaction assertions and one declarative shadow assertion. Apply the filtering and reaction changes together before evaluating scoped registries.
+
+The [643-page repeat through 204](results/batches/keymodifiers-sanitizerdeclarative.json.gz) gained 88 full passes. One WebDriver assertion about reading a closed window's URL failed. On the isolated pointer file, both test orders with stages 187, 201, 202 and 204 passed that assertion. The related case that releases the mouse button after closure still failed in all eight runs. Keep both as controls.
+
+The intermediate checks also exposed variation in cross-document upgrade order and image loading in an inert document. Stage 205 preserves document association order. Stage 206 defers image updates until the existing adoption steps can run. The [704-page check through 212](results/batches/keymodifiers-constructorresult.json.gz) gained 95 full passes and 714 assertions, with no losses. The [lazy registry build](results/batches/keymodifiers-registrylazy.json.gz) gained the same 95 pages and 713 assertions. The one difference between stages 212 and 213 was a fractional touch action that failed on the stage 187 control too. A two-page repeat in both build orders found identical results on stages 212 and 213.
+
+The [same 34 recurring crash URLs at stage 204](results/batches/svgroot-sanitizerdeclarative.json.gz) produced 22 full passes and two watchdog expirations, up from one pass and 27 crash reports at stage 159. Eleven of the 13 pages that both Chrome and Safari pass now pass here. The remaining two watchdogs involve repeated mutation during unload and the tentative form backtracking test. Across all 34 URLs, 188 assertions started passing and none stopped passing.
+
+### Blitz overlap
+
+Start with the 4,105 URLs that passed in the [Blitz coverage run](../blitz/results/coverage/full.json.gz) and missed a pass in the pinned public Servo nightly. Chrome and Safari Stable both passed 2,267 of them. This selection deliberately favors Blitz. Its percentages describe only these 2,267 URLs.
+
+| Servo build | Full passes in selection | Remaining | Timeouts | Crash reports |
+|---|---:|---:|---:|---:|
+| Full run, `base` | 149 / 2,267 (6.57%) | 2,118 | 155 | 2 |
+| Full run, `builtin` | 717 / 2,267 (31.63%) | 1,550 | 154 | 2 |
+| Full run, `flowedges` | 902 / 2,267 (39.79%) | 1,365 | 154 | 2 |
+| Full run, `tryorder` | 909 / 2,267 (40.10%) | 1,358 | 153 | 3 |
+| Focused run, `sanitizerdeclarative` | 1,058 / 2,267 (46.67%) | 1,209 | 153 | 0 |
+
+The [per-page comparison](results/blitz-overlap.csv) and [assertions](results/batches/tryorder-sanitizerdeclarative.json.gz) compare the relevant part of the stage 106 full suite with a focused run at stage 204. The worker count, test order and Servo source pin differ. Use the list to prioritize shared work. Only complete runs contribute to the [overall support table](results/progress.md).
 
 ## Replay a patch
 
