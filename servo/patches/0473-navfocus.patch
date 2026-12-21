@@ -1,0 +1,161 @@
+Subject: [PATCH] servo: Reset focus after intercepted navigation
+
+diff --git a/components/script/dom/window/navigateevent.rs b/components/script/dom/window/navigateevent.rs
+index 512a8945c891b22571c88075f842a222d279297d..367afb706706347cdd45360a5f45c4ea63f71e90 100644
+--- a/components/script/dom/window/navigateevent.rs
++++ b/components/script/dom/window/navigateevent.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ 
+ use dom_struct::dom_struct;
++use embedder_traits::FocusSequenceNumber;
+ use js::context::JSContext;
+ use js::jsapi::Heap;
+ use js::jsval::{JSVal, UndefinedValue};
+@@ -16,9 +17,10 @@ use stylo_atoms::Atom;
+ 
+ use crate::dom::abortsignal::AbortSignal;
+ use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::{
+-    NavigateEventInit, NavigateEventMethods, NavigationInterceptHandler,
++    NavigateEventInit, NavigateEventMethods, NavigationFocusReset, NavigationInterceptHandler,
+     NavigationInterceptOptions, NavigationScrollBehavior,
+ };
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
+@@ -28,11 +30,13 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::document::focus::FocusableArea;
+ use crate::dom::element::Element;
+ use crate::dom::event::Event;
+ use crate::dom::formdata::FormData;
+ use crate::dom::navigationdestination::NavigationDestination;
+-use crate::dom::node::NodeTraits;
++use crate::dom::node::focus::FocusTrigger;
++use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::promise::{Promise, RootedPromise};
+ use crate::dom::window::Window;
+ use crate::navigation::NavigationSource;
+@@ -64,6 +68,9 @@ pub(crate) struct NavigateEvent {
+     source_element: Option<Dom<Element>>,
+     interception: Cell<InterceptionState>,
+     manual_scroll: Cell<bool>,
++    manual_focus_reset: Cell<bool>,
++    #[no_trace]
++    focus_sequence: FocusSequenceNumber,
+     handlers: DomRefCell<Vec<TracedCallback<NavigationInterceptHandler>>>,
+ }
+ 
+@@ -88,6 +95,8 @@ impl NavigateEvent {
+             source_element: None,
+             interception: Cell::new(InterceptionState::None),
+             manual_scroll: Cell::new(false),
++            manual_focus_reset: Cell::new(false),
++            focus_sequence: FocusSequenceNumber::default(),
+             handlers: DomRefCell::new(Vec::new()),
+         }
+     }
+@@ -119,6 +128,7 @@ impl NavigateEvent {
+         if !self.intercepted() {
+             return;
+         }
++        self.reset_focus(cx);
+         if fulfilled &&
+             self.interception.get() == InterceptionState::Committed &&
+             !self.manual_scroll.get()
+@@ -128,6 +138,34 @@ impl NavigateEvent {
+         self.interception.set(InterceptionState::Finished);
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#potentially-reset-the-focus>
++    fn reset_focus(&self, cx: &mut JSContext) {
++        let document = self.global().as_window().Document();
++        let handler = document.focus_handler();
++        // Comparing elements would miss a handler moving focus away and
++        // back again, or removing the newly focused element.
++        if self.manual_focus_reset.get() || handler.focus_sequence() != self.focus_sequence {
++            return;
++        }
++        rooted!(&in(cx) let delegate = document.upcast::<Node>().autofocus_delegate(cx, FocusTrigger::Script));
++        let target = if let Some(delegate) = &*delegate {
++            let target = delegate.dom_anchor(&document);
++            handler.focus(cx, delegate, FocusTrigger::Script);
++            target
++        } else {
++            let Some(target) = document
++                .GetBody()
++                .map(DomRoot::upcast::<Node>)
++                .or_else(|| document.GetDocumentElement().map(DomRoot::upcast::<Node>))
++            else {
++                return;
++            };
++            target.run_the_focusing_steps(cx, Some(FocusableArea::Viewport), FocusTrigger::Script);
++            target
++        };
++        handler.set_sequential_focus_navigation_starting_point(&target);
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#process-scroll-behavior>
+     fn process_scroll(&self, cx: &mut JSContext) {
+         // Scrolling to a fragment can synchronously run focus listeners.
+@@ -184,6 +222,7 @@ impl NavigateEvent {
+         event.can_intercept = can_intercept;
+         event.hash_change = hash_change;
+         event.user_initiated = source.user_initiated;
++        event.focus_sequence = window.Document().focus_handler().focus_sequence();
+         // Fragment navigations can have cross-origin initiators. Check the
+         // node's current owner after abort handlers have run.
+         if let Some(element) = source.element &&
+@@ -304,6 +343,10 @@ impl NavigateEventMethods<crate::DomTypeHolder> for NavigateEvent {
+         if let Some(handler) = &options.handler {
+             self.handlers.borrow_mut().push(handler.clone());
+         }
++        if let Some(reset) = options.focusReset {
++            self.manual_focus_reset
++                .set(reset == NavigationFocusReset::Manual);
++        }
+         if let Some(scroll) = options.scroll {
+             self.manual_scroll
+                 .set(scroll == NavigationScrollBehavior::Manual);
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index ac33922f06efe75ce6a102888174d98f0fd245f4..da9b083af0d884afc0cf7a122f9a4692a550e5d1 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -670,9 +670,12 @@ impl Callback for RejectNavigation {
+         {
+             return;
+         }
+-        navigation.ongoing.set(None);
+         event.finish(cx, false);
+-        navigation.abort_with_reason(cx, event, reason);
++        // A focus or blur listener may have started a different navigation.
++        if navigation.ongoing == Some(event) {
++            navigation.ongoing.set(None);
++            navigation.abort_with_reason(cx, event, reason);
++        }
+     }
+ }
+ 
+diff --git a/components/script_bindings/webidls/NavigateEvent.webidl b/components/script_bindings/webidls/NavigateEvent.webidl
+index 8b184279aa06a39d12fbb1113e22440aeb518dd7..98b3a749a507d7f866cc46b62d6f3ccd99f6e35f 100644
+--- a/components/script_bindings/webidls/NavigateEvent.webidl
++++ b/components/script_bindings/webidls/NavigateEvent.webidl
+@@ -39,9 +39,15 @@ dictionary NavigateEventInit : EventInit {
+ 
+ dictionary NavigationInterceptOptions {
+   NavigationInterceptHandler handler;
++  NavigationFocusReset focusReset;
+   NavigationScrollBehavior scroll;
+ };
+ 
++enum NavigationFocusReset {
++  "after-transition",
++  "manual"
++};
++
+ enum NavigationScrollBehavior {
+   "after-transition",
+   "manual"
