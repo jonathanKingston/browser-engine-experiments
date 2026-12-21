@@ -5,3 +5,4 @@ These reports preserve the Linux tests on a separate stack starting at stage 265
 | Main stage | Linux report | Linux commit | URLs | Before | After |
 |---:|---|---|---:|---:|---:|
 | 391 | [shadowpaint](shadowpaint.json.gz) | [`151837ce`](https://github.com/jonathanKingston/browser-engine-experiments/commit/151837ce212d6f6af8686e1077728b1444fd7f8b) | 1,450 | 1,192 | 1,312 |
+| 392 | [patternsource](patternsource.json.gz) | [`aef8f79e`](https://github.com/jonathanKingston/browser-engine-experiments/commit/aef8f79edf5f19040d8309ab5e4244350602eafa) | 171 | 135 | 153 |
