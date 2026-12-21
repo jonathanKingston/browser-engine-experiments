@@ -1,0 +1,134 @@
+Subject: [PATCH] servo: Drain an abandoned upgrade before starting another
+
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 02e2a51a205e8952ca7254cf9766d504cb70b3d9..978ab8b7420e4bac73c47339f2d25f58fa890455 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -678,6 +678,21 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         true
+     }
+ 
++    /// Do not remove a discarded upgrade from the open queue while a
++    /// worker still holds its SQLite connection. The completion message
++    /// will release the writer before the manager removes the database.
++    fn detach_running_upgrade(&mut self, txn: u64) -> bool {
++        if self.running_readwrite != Some(txn) && !self.is_committing_writer(txn) {
++            return false;
++        }
++        let Some(info) = self.txn_info.get_mut(&txn) else {
++            return false;
++        };
++        debug_assert_eq!(info.mode, IndexedDBTxnMode::Versionchange);
++        info.detached = true;
++        true
++    }
++
+     fn abort_transaction(&mut self, txn: u64) {
+         // Dropping the open SQL transaction atomically restores records,
+         // index entries and counters to the state at its first write.
+@@ -1278,10 +1293,19 @@ impl IndexedDBManager {
+                     txn,
+                 } => {
+                     let mut detached = false;
++                    let mut detached_upgrade = None;
+                     let should_notify = self
+                         .get_database_mut(origin.clone(), db_name.clone())
+                         .is_some_and(|db| {
+-                            if db.txn_info.get(&txn).is_some_and(|info| info.detached) {
++                            if let Some(info) = db.txn_info.get(&txn) &&
++                                info.detached
++                            {
++                                if info.mode == IndexedDBTxnMode::Versionchange {
++                                    // A dispatched COMMIT may have crossed the
++                                    // point at which it could still be aborted.
++                                    detached_upgrade =
++                                        Some(db.is_committing_writer(txn) && result.is_ok());
++                                }
+                                 db.finish_transaction(txn);
+                                 detached = true;
+                                 return false;
+@@ -1340,6 +1364,14 @@ impl IndexedDBManager {
+                             name: db_name.clone(),
+                         });
+                     if detached {
++                        if let Some(committed) = detached_upgrade {
++                            self.handle_upgrade_transaction_finished(
++                                db_name.clone(),
++                                origin.clone(),
++                                txn,
++                                committed,
++                            );
++                        }
+                         self.resume_transactions(origin, db_name);
+                     } else if should_notify {
+                         self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
+@@ -1636,6 +1668,15 @@ impl IndexedDBManager {
+         upgrade: &VersionUpgrade,
+         proxy_map: &StorageProxyMap,
+     ) {
++        // The global may have exited after SQLite committed, before the
++        // upgrade completion event could acknowledge the new version.
++        if let Some(db) = self.databases.get_mut(key) &&
++            db.pending_version.is_none() &&
++            db.version().is_ok_and(|version| version == upgrade.new)
++        {
++            db.finish_transaction(upgrade.transaction);
++            return;
++        }
+         if upgrade.old == 0 {
+             if let Some(db) = self.databases.remove(key) {
+                 // Note: ensure db is dropped before deleting directory,
+@@ -1736,10 +1777,28 @@ impl IndexedDBManager {
+                 let Some(queue) = self.connection_queues.get_mut(&key) else {
+                     continue;
+                 };
+-                let front_removed = queue
+-                    .front()
+-                    .is_some_and(|open_request| ids.contains(&open_request.get_id()));
++                let deferred = if let Some(OpenRequest::Open {
++                    id,
++                    pending_upgrade: Some(upgrade),
++                    ..
++                }) = queue.front() &&
++                    ids.contains(id) &&
++                    self.databases
++                        .get_mut(&key)
++                        .is_some_and(|db| db.detach_running_upgrade(upgrade.transaction))
++                {
++                    Some(*id)
++                } else {
++                    None
++                };
++                let front_removed = deferred.is_none() &&
++                    queue
++                        .front()
++                        .is_some_and(|request| ids.contains(&request.get_id()));
+                 queue.retain_mut(|open_request| {
++                    if deferred == Some(open_request.get_id()) {
++                        return true;
++                    }
+                     if ids.contains(&open_request.get_id()) {
+                         let upgrade = open_request.abort();
+                         if upgrade_to_revert.is_none() &&
+@@ -2969,6 +3028,21 @@ mod tests {
+         assert!(env.can_start_by_spec(3));
+     }
+ 
++    #[test]
++    fn test_discarded_upgrade_waits_for_its_worker() {
++        let (_directory, mut env) = test_environment();
++        let txn = 1;
++        env.register_transaction(txn, IndexedDBTxnMode::Versionchange, Vec::new(), None, None);
++        assert!(!env.detach_running_upgrade(txn));
++        env.running_readwrite = Some(txn);
++        assert!(env.detach_running_upgrade(txn));
++        assert!(env.txn_info[&txn].detached);
++        assert_eq!(env.running_readwrite, Some(txn));
++        env.finish_transaction(txn);
++        assert!(env.running_readwrite.is_none());
++        assert!(!env.txn_info.contains_key(&txn));
++    }
++
+     #[test]
+     fn test_upgrade_version_visible_only_after_commit() {
+         let (_directory, mut env) = test_environment();
