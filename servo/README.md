@@ -336,6 +336,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 275. **Forced flex breaks** propagates forced breaks from flex lines and honors interior column boundaries during balancing and placement.
 276. **Retained column styles** shares the current computed values with continuations across repaint-only changes.
 277. **Sliced column decorations** paints repeated backgrounds and shadows using the joined geometry of the original box.
+278. **Root filter groups** paint the authored canvas background and the root foreground in one isolated group.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -649,6 +650,12 @@ The [repaint control](bench/column-repaint.html) improves from 18 to 21 checks a
 The change covers tagged multicolumn box fragments. Fixed images, explicitly overridden positioning, cloned and unsplit decorations keep their own geometry. It leaves border images, masks, anonymous boxes and line fragmentation for separate work. Remove the extra painting geometry when upstream exposes joined decoration rectangles to the painter.
 
 Seven of 1,335 CSS Break URLs gained a full pass, all shared by Chrome and Firefox and six by Safari. The [standalone comparison](bench/column-slice.html) retains all 30 geometry checks and improves the sampled pixels from 1,101 to 1,746 of 1,746. Comparing the entire 800 × 600 frame with Chromium's unbroken clipped reference gives 480,000 matching pixels. Chromium's own fragmented rendering differs on some controls, including inset shadows.
+
+### Root filter groups
+
+The [root element group](https://drafts.csswg.org/compositing-1/#pagebackdrop) contains the authored canvas background. Apply [root and body propagation](https://drafts.csswg.org/css-backgrounds-3/#special-backgrounds) before painting it inside the root effect group. Preserve the parent canvas coordinates, the viewport attachment of fixed layers and the placement of top-layer siblings outside root effects. This applies filters and opacity once to the group. The [propagated background](https://drafts.csswg.org/css-transforms-1/#transform-rendering) stays in canvas coordinates under root transforms. Retire this path when upstream places the propagated background in the root group.
+
+In 560 matched filter and rendering URLs, the [HiDPI invert test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/filter-effects/hidpi-invert-filter-background.html) and seven compositing controls gained a full pass. No page or assertion regressed. The [group](bench/root-filter-group.html) and [boundary](bench/root-filter-edges.html) fixtures include root transforms, propagated backgrounds, clipping, opacity and fixed scrolling. Across both 512 × 384 frames, 296,960 pixels match Chromium exactly and the remaining 96,256 differ by one channel level from opacity rounding.
 
 ## Replay a patch
 
