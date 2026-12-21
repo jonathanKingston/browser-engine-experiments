@@ -1,0 +1,230 @@
+Subject: [PATCH] servo: Commit the database version with schema and record changes
+
+diff --git a/components/storage/indexeddb/engines/mod.rs b/components/storage/indexeddb/engines/mod.rs
+index b3f4c2aba9483f05f39679f72ae578aad50f6566..10d089c47c36541e03946443655bc05c191a17cd 100644
+--- a/components/storage/indexeddb/engines/mod.rs
++++ b/components/storage/indexeddb/engines/mod.rs
+@@ -59,9 +59,11 @@ pub trait KvsEngine: MallocSizeOf {
+         on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     );
+ 
++    /// Publish any upgraded version in the same transaction as its records.
+     fn commit_write(
+         &self,
+         writer: Self::WriteTransaction,
++        version: Option<u64>,
+         on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     );
+ 
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index f284a920b1d4d906bd68ac33671ccb07e1c1ad94..03543e7c03edd3f8f4201f2a57ec1cd2876c9be4 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -122,10 +122,19 @@ impl SqliteWriteTransaction {
+         Ok(connection)
+     }
+ 
+-    fn commit(self) -> BackendResult<()> {
++    fn commit(self, version: Option<u64>) -> BackendResult<()> {
+         let Some(connection) = self.connection.lock().take() else {
+             return Err(BackendError::Abort);
+         };
++        if let Some(version) = version {
++            // A storage error can make SQLite roll back automatically.
++            // Never publish the new version outside the original write.
++            if connection.is_autocommit() {
++                return Err(BackendError::Abort);
++            }
++            SqliteEngine::update_version(&connection, version)
++                .map_err(backend_error_from_sqlite_error)?;
++        }
+         connection
+             .execute_batch("COMMIT")
+             .map_err(backend_error_from_sqlite_error)
+@@ -141,6 +150,17 @@ pub struct SqliteEngine {
+ }
+ 
+ impl SqliteEngine {
++    fn update_version(connection: &Connection, version: u64) -> Result<(), Error> {
++        let rows_affected = connection.execute(
++            "UPDATE database SET version = ?",
++            params![i64::from_ne_bytes(version.to_ne_bytes())],
++        )?;
++        if rows_affected == 0 {
++            return Err(Error::QueryReturnedNoRows);
++        }
++        Ok(())
++    }
++
+     fn object_store_by_name(
+         connection: &Connection,
+         store_name: &str,
+@@ -1085,9 +1105,10 @@ impl KvsEngine for SqliteEngine {
+     fn commit_write(
+         &self,
+         writer: Self::WriteTransaction,
++        version: Option<u64>,
+         on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
+     ) {
+-        self.write_pool.spawn(move || on_complete(writer.commit()));
++        self.write_pool.spawn(move || on_complete(writer.commit(version)));
+     }
+ 
+     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
+@@ -1178,14 +1199,7 @@ impl KvsEngine for SqliteEngine {
+     }
+ 
+     fn set_version(&self, version: u64) -> Result<(), Self::Error> {
+-        let rows_affected = self.connection.execute(
+-            "UPDATE database SET version = ?",
+-            params![i64::from_ne_bytes(version.to_ne_bytes())],
+-        )?;
+-        if rows_affected == 0 {
+-            return Err(Error::QueryReturnedNoRows);
+-        }
+-        Ok(())
++        Self::update_version(&self.connection, version)
+     }
+ }
+ 
+@@ -1704,7 +1718,7 @@ mod tests {
+         );
+         let timeout = std::time::Duration::from_secs(10);
+         done.recv_timeout(timeout).unwrap().unwrap();
+-        writer.commit().unwrap();
++        writer.commit(None).unwrap();
+         let store = SqliteEngine::object_store_by_name(&db.connection, "store").unwrap();
+         assert_eq!(store.auto_increment, 4);
+         for id in 1u8..=3 {
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index c8189e971fe033b6be125a161a3ace2c4ddbf6ae..02e2a51a205e8952ca7254cf9766d504cb70b3d9 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -163,7 +163,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+                 detached: false,
+                 mode: mode.clone(),
+                 scope,
+-                has_writes: false,
++                // An upgrade publishes a new version even if the first
++                // batch consists entirely of reads or schema operations.
++                has_writes: mode == IndexedDBTxnMode::Versionchange,
+                 live: true,
+             },
+         );
+@@ -489,8 +491,13 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             return false;
+         };
+         if let Some(state) = writer.state.take() {
++            let version = self
++                .pending_version
++                .filter(|(upgrade, _)| *upgrade == txn)
++                .map(|(_, version)| version);
+             self.engine.commit_write(
+                 state,
++                version,
+                 self.batch_completion(origin.clone(), db_name.into(), txn, None),
+             );
+         }
+@@ -498,6 +505,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+     }
+ 
+     fn release_writer(&mut self, txn: u64) {
++        if self
++            .pending_version
++            .is_some_and(|(upgrade, _)| upgrade == txn)
++        {
++            self.pending_version = None;
++        }
+         if self.writer.as_ref().is_some_and(|writer| writer.txn == txn) {
+             self.writer = None;
+         }
+@@ -616,12 +629,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+ 
+     fn finish_transaction(&mut self, txn: u64) {
+         self.release_writer(txn);
+-        if self
+-            .pending_version
+-            .is_some_and(|(upgrade, _)| upgrade == txn)
+-        {
+-            self.pending_version = None;
+-        }
+         if let Some(info) = self.txn_info.get_mut(&txn) {
+             info.live = false;
+         }
+@@ -2975,6 +2982,76 @@ mod tests {
+         assert!(env.pending_version.is_none());
+     }
+ 
++    #[test]
++    fn test_upgrade_schema_data_and_version_commit_together() {
++        use profile_traits::generic_callback::GenericCallback;
++        use storage_traits::indexeddb::{
++            AsyncOperation, AsyncReadWriteOperation, AsyncSchemaOperation, IndexedDBThreadMsg,
++        };
++
++        let (_directory, mut env) = test_environment();
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        env.manager_sender = sender;
++        env.create_object_store("books", None, true).unwrap();
++        let wait_for_batch = |txn| {
++            let timeout = std::time::Duration::from_secs(10);
++            assert!(matches!(
++                receiver.try_recv_timeout(timeout),
++                Ok(IndexedDBThreadMsg::EngineTxnBatchComplete { txn: id, result: Ok(()), .. }) if id == txn
++            ));
++        };
++        for txn in 1..=2 {
++            let mode = IndexedDBTxnMode::Versionchange;
++            env.register_transaction(txn, mode.clone(), vec!["books".into()], None, None);
++            env.pending_version = Some((txn, 4));
++            env.queue_operation(
++                "books",
++                txn,
++                mode.clone(),
++                AsyncOperation::Schema(AsyncSchemaOperation::RenameObjectStore {
++                    callback: GenericCallback::new(|_| {}).unwrap(),
++                    new_name: "titles".into(),
++                }),
++            );
++            env.schedule_transactions(test_origin(), "test_db");
++            wait_for_batch(txn);
++            env.running_readwrite = None;
++            env.queue_operation(
++                "titles",
++                txn,
++                mode,
++                AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
++                    callback: GenericCallback::new(|_| {}).unwrap(),
++                    generated_inline: false,
++                    key: None,
++                    value: vec![1],
++                    index_keys: Vec::new(),
++                    should_overwrite: false,
++                }),
++            );
++            env.schedule_transactions(test_origin(), "test_db");
++            wait_for_batch(txn);
++            env.running_readwrite = None;
++
++            // Separate connections see neither batch until commit.
++            assert_eq!(env.object_store_names().unwrap(), ["books"]);
++            assert_eq!(env.version().unwrap(), 0);
++            if txn == 1 {
++                env.abort_transaction(txn);
++                assert_eq!(env.object_store_names().unwrap(), ["books"]);
++                assert_eq!(env.key_generator_current_number("books"), Some(1));
++                assert_eq!(env.version().unwrap(), 0);
++            } else {
++                assert!(env.start_write_commit(&test_origin(), "test_db", txn));
++                wait_for_batch(txn);
++                assert_eq!(env.object_store_names().unwrap(), ["titles"]);
++                assert_eq!(env.key_generator_current_number("titles"), Some(2));
++                assert_eq!(env.version().unwrap(), 4);
++            }
++            env.finish_transaction(txn);
++        }
++    }
++
+     #[test]
+     fn test_restore_object_stores_removes_created_store_and_indexes() {
+         let base_dir = tempfile::tempdir().expect("Failed to create temp dir");
