@@ -1,0 +1,378 @@
+Subject: Collapse table tracks and clip spanning cells after sizing both axes
+
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 07db1ec..6b2989b 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -703,7 +703,7 @@ impl LayoutPassState<'_> {
+                         style: context.style.clone(),
+                         ctx: context,
+                     };
+-                    table_wrapper.size_columns(&mut inputs);
++                    let offsets = table_wrapper.size_columns(&mut inputs);
+                     let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
+ 
+                     // Absolutely positioned children take no part in the table grid. Their
+@@ -735,6 +735,7 @@ impl LayoutPassState<'_> {
+                         }
+                     }
+ 
++                    table_wrapper.collapse_tracks(offsets, &mut output, inputs.run_mode);
+                     table_wrapper.layout_captions(inputs, &mut output);
+ 
+                     // HACK: Cap scrollable overflow at node size to prevent scrolling
+diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/layout/table.rs
+index f0933e2..2355f8b 100644
+--- a/packages/blitz-dom/src/layout/table.rs
++++ b/packages/blitz-dom/src/layout/table.rs
+@@ -178,6 +178,7 @@ impl ColumnCursor {
+ #[derive(Debug, Clone)]
+ pub struct TableColumn {
+     sizing: TrackSizingFunction,
++    collapsed: bool,
+     pub node_id: NodeId,
+     /// The column group (if any) that contains the column
+     pub group: Option<NodeId>,
+@@ -437,7 +438,114 @@ pub(crate) fn build_table_context(
+     (table, layout_children)
+ }
+ 
++// Prefix sums of removed track sizes and adjoining border spacing. The
++// empty case allocates nothing. Each span takes two lookups, regardless of
++// its length or how many collapsed tracks it crosses.
++#[derive(Default)]
++pub(super) struct CollapsedTracks {
++    removed: Vec<f32>,
++    reverse: bool,
++}
++
++impl CollapsedTracks {
++    fn new(
++        tracks: impl ExactSizeIterator<Item = (f32, bool)>,
++        spacing: f32,
++        reverse: bool,
++    ) -> Self {
++        let mut removed = Vec::new();
++        let mut total = 0.0;
++        let count = tracks.len();
++        for (i, (size, collapsed)) in tracks.enumerate() {
++            if collapsed {
++                if removed.is_empty() {
++                    removed.reserve(count + 1);
++                    removed.resize(i + 1, 0.0);
++                }
++                total += size + spacing;
++            }
++            if !removed.is_empty() {
++                removed.push(total);
++            }
++        }
++        Self { removed, reverse }
++    }
++
++    fn total(&self) -> f32 {
++        self.removed.last().copied().unwrap_or(0.)
++    }
++
++    fn adjust(&self, start: usize, span: usize, pos: &mut f32, size: &mut f32) -> bool {
++        let Some(&total) = self.removed.last() else {
++            return false;
++        };
++        // Implicit columns may follow the last explicit col or colgroup.
++        let before = self.removed.get(start).copied().unwrap_or(total);
++        let after = self.removed.get(start + span).copied().unwrap_or(total);
++        *pos -= if self.reverse { total - after } else { before };
++        *size = (*size - (after - before)).max(0.);
++        after > before
++    }
++
++    fn move_tracks(&self, tracks: &mut [taffy::Line<f32>]) {
++        if self.removed.is_empty() {
++            return;
++        }
++        for (i, track) in tracks.iter_mut().enumerate() {
++            let mut size = track.end - track.start;
++            self.adjust(i, 1, &mut track.start, &mut size);
++            track.end = track.start + size;
++        }
++    }
++}
++
+ impl TableTreeWrapper<'_, '_> {
++    // CSS Tables 3: collapse after sizing. Preserving the original line
++    // breaks also preserves the height of rows with disappearing cells.
++    pub(super) fn collapse_tracks(
++        &mut self,
++        offsets: taffy::Size<CollapsedTracks>,
++        output: &mut taffy::LayoutOutput,
++        mode: taffy::RunMode,
++    ) {
++        let taffy::Size {
++            width: columns,
++            height: rows,
++        } = offsets;
++        if rows.removed.is_empty() && columns.removed.is_empty() {
++            return;
++        }
++        output.size.width = (output.size.width - columns.total()).max(0.);
++        output.size.height = (output.size.height - rows.total()).max(0.);
++        if mode != taffy::RunMode::PerformLayout {
++            return;
++        }
++        if let Some(grid) = self.ctx.computed_grid_info.borrow_mut().as_mut() {
++            columns.move_tracks(&mut grid.columns.positions);
++            rows.move_tracks(&mut grid.rows.positions);
++        }
++        for cell in &self.ctx.cells {
++            let node = &mut self.doc.nodes[cell.node_id];
++            let layout = node.unrounded_layout_mut();
++            let horizontal = columns.adjust(
++                usize::from(cell.column),
++                usize::from(cell.colspan),
++                &mut layout.location.x,
++                &mut layout.size.width,
++            );
++            let vertical = rows.adjust(
++                usize::from(cell.row),
++                usize::from(cell.rowspan),
++                &mut layout.location.y,
++                &mut layout.size.height,
++            );
++            node.flags.set(
++                crate::node::NodeFlags::IN_COLLAPSED_TRACK,
++                horizontal || vertical,
++            );
++        }
++    }
++
+     /// Lay captions out as blocks against the table border box, outside the
+     /// grid. Their height contributes to the wrapper, not the row tracks.
+     pub(super) fn layout_captions(
+@@ -617,7 +725,11 @@ fn collect_columns(
+     match display.inside() {
+         DisplayInside::TableColumnGroup => {
+             let first_column = columns.len();
+-            let group_size = column_sizing(&table_taffy_style(&node.primary_styles().unwrap(), wm));
++            let styles = node.primary_styles().unwrap();
++            let group_size = column_sizing(&table_taffy_style(&styles, wm));
++            let collapsed =
++                styles.clone_visibility() == style::computed_values::visibility::T::Collapse;
++            drop(styles);
+             let span = column_span(node);
+             let children = std::mem::take(&mut doc.nodes[node_id].children);
+             for child_id in children.iter().copied() {
+@@ -631,19 +743,24 @@ fn collect_columns(
+                         node_id,
+                         group: None,
+                         sizing: group_size,
++                        collapsed,
+                     });
+                 }
+                 return;
+             }
+             for column in &mut columns[first_column..] {
+                 column.group.get_or_insert(node_id);
++                column.collapsed |= collapsed;
+                 if column.sizing.max.is_auto() && !group_size.max.is_auto() {
+                     column.sizing = group_size;
+                 }
+             }
+         }
+         DisplayInside::TableColumn => {
+-            let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
++            let styles = node.primary_styles().unwrap();
++            let style = table_taffy_style(&styles, wm);
++            let collapsed =
++                styles.clone_visibility() == style::computed_values::visibility::T::Collapse;
+             let column = column_sizing(&style);
+             let span = column_span(node);
+             for _ in 0..span {
+@@ -651,6 +768,7 @@ fn collect_columns(
+                     node_id,
+                     group: None,
+                     sizing: column,
++                    collapsed,
+                 });
+             }
+         }
+@@ -786,6 +904,9 @@ fn collect_table_cells(
+                 .unwrap_or(1);
+             let mut style = table_taffy_style(&stylo_style, wm);
+             drop(stylo_style);
++            doc.nodes[node_id]
++                .flags
++                .remove(crate::node::NodeFlags::IN_COLLAPSED_TRACK);
+             let col = cursor.next_free();
+ 
+             // In the fixed table layout algorithm the widths of columns are not
+diff --git a/packages/blitz-dom/src/layout/table/servo_columns.rs b/packages/blitz-dom/src/layout/table/servo_columns.rs
+index 0a17bb6..031782f 100644
+--- a/packages/blitz-dom/src/layout/table/servo_columns.rs
++++ b/packages/blitz-dom/src/layout/table/servo_columns.rs
+@@ -704,12 +704,17 @@ fn collect_measures(
+ }
+ 
+ impl TableTreeWrapper<'_, '_> {
+-    pub(in crate::layout) fn size_columns(&mut self, inputs: &mut LayoutInput) {
++    pub(in crate::layout) fn size_columns(
++        &mut self,
++        inputs: &mut LayoutInput,
++    ) -> taffy::Size<super::CollapsedTracks> {
+         let ctx = &self.ctx;
+         let count = ctx.column_count;
+         if count == 0 {
+-            self.size_rows(inputs, &[]);
+-            return;
++            return taffy::Size {
++                width: Default::default(),
++                height: self.size_rows(inputs, &[]),
++            };
+         }
+         let fixed = ctx.is_fixed;
+         let style = &mut self.style;
+@@ -826,6 +831,17 @@ impl TableTreeWrapper<'_, '_> {
+                 track.into()
+             })
+             .collect();
+-        self.size_rows(inputs, &widths);
++        let columns = super::CollapsedTracks::new(
++            ctx.columns
++                .iter()
++                .zip(&widths)
++                .map(|(column, width)| (*width, column.collapsed)),
++            spacing.to_f32_px(),
++            style.direction.is_rtl(),
++        );
++        taffy::Size {
++            width: columns,
++            height: self.size_rows(inputs, &widths),
++        }
+     }
+ }
+diff --git a/packages/blitz-dom/src/layout/table/servo_rows.rs b/packages/blitz-dom/src/layout/table/servo_rows.rs
+index c59e3e2..6b5bb99 100644
+--- a/packages/blitz-dom/src/layout/table/servo_rows.rs
++++ b/packages/blitz-dom/src/layout/table/servo_rows.rs
+@@ -158,12 +158,16 @@ fn size_sections(rows: &mut [Row], sections: &[Section], target: f32, gap: f32)
+ }
+ 
+ impl TableTreeWrapper<'_, '_> {
+-    pub(super) fn size_rows(&mut self, inputs: &mut LayoutInput, widths: &[f32]) {
++    pub(super) fn size_rows(
++        &mut self,
++        inputs: &mut LayoutInput,
++        widths: &[f32],
++    ) -> super::CollapsedTracks {
+         if self.ctx.rows.is_empty()
+             || (widths.is_empty() && self.ctx.rows.iter().all(|r| r.group.is_none()))
+             || (inputs.run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal)
+         {
+-            return;
++            return Default::default();
+         }
+         let style = &mut self.style;
+         let gap = style
+@@ -337,11 +341,13 @@ impl TableTreeWrapper<'_, '_> {
+             + adjust;
+         let target = (preferred.unwrap_or(0.).min(maximum).max(minimum) - edges).max(0.);
+         size_sections(&mut rows, &self.ctx.sections, target, gap.height);
+-        for (row, info) in rows.iter_mut().zip(&self.ctx.rows) {
+-            if info.collapsed {
+-                row.size = 0.;
+-            }
+-        }
++        let collapsed = super::CollapsedTracks::new(
++            rows.iter()
++                .zip(&self.ctx.rows)
++                .map(|(row, info)| (row.size, info.collapsed)),
++            gap.height,
++            false,
++        );
+         let height = used(&rows, gap.height) + edges;
+         inputs.known_dimensions.height = Some(height);
+         style.max_size.height = style_helpers::auto();
+@@ -352,5 +358,6 @@ impl TableTreeWrapper<'_, '_> {
+                 track.into()
+             })
+             .collect();
++        collapsed
+     }
+ }
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 5ddda4b..55775f1 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -62,6 +62,8 @@ bitflags! {
+         const IS_IN_DOCUMENT = 0b00000100;
+         /// Whether the node is an inline box whose in-flow content is block-level only
+         const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
++        /// A cell spanning one or more collapsed tracks.
++        const IN_COLLAPSED_TRACK = 0b00010000;
+     }
+ }
+ 
+@@ -71,6 +73,11 @@ impl NodeFlags {
+         self.contains(Self::IS_INLINE_ROOT)
+     }
+ 
++    #[inline(always)]
++    pub fn in_collapsed_track(&self) -> bool {
++        self.contains(Self::IN_COLLAPSED_TRACK)
++    }
++
+     #[inline(always)]
+     pub fn is_table_root(&self) -> bool {
+         self.contains(Self::IS_TABLE_ROOT)
+@@ -86,6 +93,7 @@ impl NodeFlags {
+         self.remove(Self::IS_INLINE_ROOT);
+         self.remove(Self::IS_TABLE_ROOT);
+         self.remove(Self::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
++        self.remove(Self::IN_COLLAPSED_TRACK);
+     }
+ }
+ 
+@@ -1658,6 +1666,17 @@ impl Node {
+             }
+         }
+ 
++        if self.flags.in_collapsed_track() {
++            let layout = self.final_layout();
++            if x < layout.location.x
++                || x >= layout.location.x + layout.size.width
++                || y < layout.location.y
++                || y >= layout.location.y + layout.size.height
++            {
++                return None;
++            }
++        }
++
+         // pointer-events:none makes this element transparent to hits, but its
+         // descendants are still tested (one may restore pointer-events:auto).
+         let pointer_events_none = self
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 2c534fe..cc34d74 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -306,7 +306,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+             !display.is_inline_flow() && !is_internal_table_box_other_than_cell
+         };
+         let element = node.element_data();
+-        let clips_both_axes = element.and_then(|e| e.raster_image_data()).is_some()
++        let clips_both_axes = node.flags.in_collapsed_track()
++            || element.and_then(|e| e.raster_image_data()).is_some()
+             || element.and_then(|e| e.sub_doc_data()).is_some()
+             || element.and_then(|e| e.text_input_data()).is_some()
+             || contain_paint;
+@@ -468,6 +469,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+             return;
+         }
+ 
++        if node.flags.in_collapsed_track()
++            && (node.final_layout().size.width == 0.0 || node.final_layout().size.height == 0.0)
++        {
++            return;
++        }
++
+         // Hide inputs with type=hidden
+         // Implemented here rather than using the style engine for performance reasons
+         if node.data.is_element_with_tag_name(&local_name!("input"))

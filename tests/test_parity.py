@@ -57,6 +57,7 @@ class ParityTests(unittest.TestCase):
         with (RESULTS / "runs.csv").open() as stream:
             batches = list(csv.DictReader(stream))
         self.assertEqual(batches[0]["stage"], "fixes")
+        patched = {"stylo"}
         for batch in batches[1:]:
             folder = RESULTS / batch["stage"]
             with (folder / "stages.csv").open() as stream:
@@ -68,11 +69,15 @@ class ParityTests(unittest.TestCase):
             for step in steps:
                 with self.subTest(batch=batch["stage"], stage=step["stage"]):
                     for item in step["patches"].split():
-                        if item.startswith("stylo/"):
-                            path = ROOT / "stylo/patches" / item[len("stylo/"):]
+                        crate, _, patch = item.partition("/")
+                        if crate in ("stylo", "taffy"):
+                            patched.add(crate)
+                            path = ROOT / crate / "patches" / patch
                         else:
                             path = PATCHES / item.lstrip("-")
                         self.assertTrue(path.is_file(), path)
+                    for crate in patched:
+                        self.assertRegex(step[crate], r"^[0-9a-f]{40}$")
                     with gzip.open(RESULTS / "focus" / (step["focus"] + ".txt.gz"), "rt") as f:
                         paths = set(f.read().splitlines())
                     self.assertEqual(len(paths), int(step["urls"]))
@@ -85,3 +90,22 @@ class ParityTests(unittest.TestCase):
                         urls = sum(r["instance"] == "0" for r in items)
                         self.assertEqual(urls, int(step[outcome]))
                         self.assertEqual(len(items) - urls, int(step["checks_" + outcome]))
+
+    def test_table_image_gains_match_the_reference(self):
+        folder = RESULTS / "tableboxes"
+        with (folder / "changes.csv").open() as stream:
+            gains = {(r["stage"], r["test"]) for r in csv.DictReader(stream)
+                     if r["instance"] == "0" and r["after"] == "PASS"}
+        with (folder / "images.csv").open() as stream:
+            images = list(csv.DictReader(stream))
+        self.assertEqual(len(images), 41)
+        self.assertEqual(len({row["test"] for row in images}), len(images))
+        for row in images:
+            with self.subTest(test=row["test"]):
+                self.assertIn((row["stage"], row["test"]), gains)
+                for column in ("before_test", "before_ref", "after_test", "after_ref"):
+                    self.assertRegex(row[column], r"^[0-9a-f]{64}$")
+                self.assertNotEqual(row["before_test"], row["before_ref"])
+                self.assertEqual(row["after_test"], row["after_ref"])
+        self.assertEqual([r["test"] for r in images if r["before_ref"] != r["after_ref"]],
+                         ["css/css-tables/visibility-collapse-colspan-003.html"])
