@@ -25,3 +25,22 @@ from the [build manifest](../linux/builds.json). It waits on the WPT lock.
 Each round runs the same selection in new runner sessions on stage 564 and
 the integrated binary. Additional matched losses are deduplicated before
 batching. Raw JSON, logs and per-round ledgers stay in the run directory.
+
+## Integrated shard 2
+
+All 21,334 URLs completed with no panic or crash. Two earlier controls
+need matched repeats. Both are in the priority queue.
+
+* History 002 timed out after 28/29 assertions passed. Lines 244336–244342
+  of `zerometrics/shard-2.log` show the known traversal failure. The fragment
+  was empty where the test expected `test5`. The four-worker stage 564 result
+  was CRASH. The [prior investigation](../linux/README.md#history-and-popups)
+  records the same timeout on both later builds.
+* The touch variant of pointer capture in a same-origin frame returned
+  0/6 passing assertions in 10,164 ms. Lines 267705–267711 show a wait for
+  `lostpointercapture` timing out, then an extra event of that type in the
+  next test. The inner release case timed out and the outer release case
+  never ran. Three earlier passes became two failures and one NOTRUN.
+  All three four-worker builds previously passed 3/6. Check event ordering
+  in the matched repeats before attributing these changes. The pen variant
+  has its own [earlier results](../linux/regressions.tsv).
