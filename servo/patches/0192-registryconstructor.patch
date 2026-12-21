@@ -1,0 +1,238 @@
+Subject: [PATCH] servo: Use the active registry during custom element construction
+
+diff --git a/components/script/dom/bindings/constructor.rs b/components/script/dom/bindings/constructor.rs
+index b09cffeeff6b7f95825c5acc570ef4b12be8dc47..0a304f1fd4c8b56e7c7cd2860d16c5f4ba4708f6 100644
+--- a/components/script/dom/bindings/constructor.rs
++++ b/components/script/dom/bindings/constructor.rs
+@@ -68,9 +68,6 @@ fn html_constructor(
+     let window = global.downcast::<Window>().unwrap();
+     let document = window.Document();
+ 
+-    // Step 1. Let registry be current global object's custom element registry.
+-    let registry = window.CustomElements(cx);
+-
+     // Step 2 https://html.spec.whatwg.org/multipage/#htmlconstructor
+     // The custom element definition cannot use an element interface as its constructor
+ 
+@@ -88,10 +85,16 @@ fn html_constructor(
+         return Err(());
+     }
+ 
+-    // Step 3. Let definition be the item in registry's custom element definition set with constructor
+-    // equal to NewTarget. If there is no such item, then throw a TypeError.
+-    rooted!(&in(cx) let new_target = call_args.new_target().to_object());
+-    let definition = match registry.lookup_definition_by_constructor(new_target.handle()) {
++    // Steps 3-4. Only the active constructor uses its invoking registry. A
++    // direct call to another constructor still uses the global registry.
++    let registry = document
++        .custom_element_reaction_stack()
++        .active_registry_for_constructor(new_target_unwrapped.handle())
++        .unwrap_or_else(|| window.CustomElements(cx));
++
++    // Step 5. Throw a TypeError if this registry has no definition for NewTarget.
++    let definition = match registry.lookup_definition_by_constructor(new_target_unwrapped.handle())
++    {
+         Some(definition) => definition,
+         None => {
+             throw_dom_exception(
+@@ -181,6 +184,7 @@ fn html_constructor(
+ 
+             // Step 7.7 Set element's custom element definition to definition.
+             element.set_custom_element_definition(definition, cx.no_gc());
++            element.set_custom_element_registry(Some(&registry), cx.no_gc());
+ 
+             // Step 7.8 Set element's is value to isValue.
+             if let Some(is_value) = is_value {
+diff --git a/components/script/dom/element/create.rs b/components/script/dom/element/create.rs
+index 2b5aac1060afd850d455c74188cdbcb6a98a2e35..6bf488e860f785d3bd336207aa0181f41408d12a 100644
+--- a/components/script/dom/element/create.rs
++++ b/components/script/dom/element/create.rs
+@@ -246,36 +246,48 @@ fn create_html_element(
+                 CustomElementCreationMode::Synchronous => {
+                     let local_name = name.local;
+                     // TODO(jdm) Pass proto to create_element?
+-                    // Steps 4.1.1-4.1.11
+-                    return match definition.create_element(cx, document, prefix.clone(), registry) {
+-                        Ok(element) => {
+-                            element.set_custom_element_definition(definition.clone(), cx.no_gc());
+-                            element
+-                        },
+-                        Err(error) => {
+-                            // If any of these steps threw an exception exception:
+-                            let global =
+-                                GlobalScope::current().unwrap_or_else(|| document.global());
++                    // Steps 5.1.1-5.1.6. Restore the previous registry even when
++                    // the constructor throws or invokes a nested constructor.
++                    return document
++                        .custom_element_reaction_stack()
++                        .with_active_constructor(&definition, registry, || {
++                            match definition.create_element(cx, document, prefix.clone(), registry)
++                            {
++                                Ok(element) => {
++                                    element.set_custom_element_definition(
++                                        definition.clone(),
++                                        cx.no_gc(),
++                                    );
++                                    element
++                                },
++                                Err(error) => {
++                                    // If any of these steps threw an exception exception:
++                                    let global =
++                                        GlobalScope::current().unwrap_or_else(|| document.global());
+ 
+-                            let mut realm = enter_auto_realm(cx, &*global);
+-                            let cx = &mut realm.current_realm();
++                                    let mut realm = enter_auto_realm(cx, &*global);
++                                    let cx = &mut realm.current_realm();
+ 
+-                            // Substep 1. Report exception for definition’s constructor’s corresponding
+-                            // JavaScript object’s associated realm’s global object.
+-                            throw_dom_exception(cx, &global, error);
+-                            report_pending_exception(cx);
++                                    // Substep 1. Report exception for definition’s constructor’s corresponding
++                                    // JavaScript object’s associated realm’s global object.
++                                    throw_dom_exception(cx, &global, error);
++                                    report_pending_exception(cx);
+ 
+-                            // Substep 2. Set result to the result of creating an element internal given document,
+-                            // HTMLUnknownElement, localName, the HTML namespace, prefix, "failed", null, and registry.
+-                            let element = DomRoot::upcast::<Element>(HTMLUnknownElement::new(
+-                                cx, local_name, prefix, document, proto,
+-                            ));
+-                            element
+-                                .set_custom_element_state(CustomElementState::Failed, cx.no_gc());
+-                            element.set_custom_element_registry(registry, cx.no_gc());
+-                            element
+-                        },
+-                    };
++                                    // Substep 2. Set result to the result of creating an element internal given document,
++                                    // HTMLUnknownElement, localName, the HTML namespace, prefix, "failed", null, and registry.
++                                    let element =
++                                        DomRoot::upcast::<Element>(HTMLUnknownElement::new(
++                                            cx, local_name, prefix, document, proto,
++                                        ));
++                                    element.set_custom_element_state(
++                                        CustomElementState::Failed,
++                                        cx.no_gc(),
++                                    );
++                                    element.set_custom_element_registry(registry, cx.no_gc());
++                                    element
++                                },
++                            }
++                        });
+                 },
+                 // Step 4.2. Otherwise:
+                 CustomElementCreationMode::Asynchronous => {
+diff --git a/components/script/dom/node/customelementregistry.rs b/components/script/dom/node/customelementregistry.rs
+index 0fd8d93cf331b6cd27c00912f5942c7699b9d994..17371d3e5c629d4991d6ca4bc4254f4c6273dc09 100644
+--- a/components/script/dom/node/customelementregistry.rs
++++ b/components/script/dom/node/customelementregistry.rs
+@@ -152,7 +152,7 @@ impl CustomElementRegistry {
+             .borrow()
+             .0
+             .values()
+-            .find(|definition| definition.constructor.callback() == constructor.get())
++            .find(|definition| definition.matches_constructor(constructor))
+             .cloned()
+     }
+ 
+@@ -912,6 +912,14 @@ impl CustomElementDefinition {
+         }
+     }
+ 
++    /// Compare with the unwrapped, access-checked new target from the HTML constructor.
++    #[expect(unsafe_code)]
++    fn matches_constructor(&self, new_target: HandleObject) -> bool {
++        let callback = self.constructor.callback();
++        // A definition from another window can hold a cross-compartment wrapper.
++        callback == new_target.get() || unsafe { UnwrapObjectStatic(callback) == new_target.get() }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#autonomous-custom-element>
+     pub(crate) fn is_autonomous(&self) -> bool {
+         self.name == self.local_name
+@@ -1052,8 +1060,13 @@ pub(crate) fn upgrade_element(
+         .safe_borrow_mut(cx.no_gc())
+         .push(ConstructionStackEntry::Element(Dom::from_ref(element)));
+ 
+-    // Steps 7-8, successful case
+-    let result = run_upgrade_constructor(cx, &definition, element);
++    // Steps 7-11. Use this element's registry while the constructor is active.
++    let registry = element.custom_element_registry();
++    let result = custom_element_reaction_stack.with_active_constructor(
++        &definition,
++        registry.as_deref(),
++        || run_upgrade_constructor(cx, &definition, element),
++    );
+ 
+     // "regardless of whether the above steps threw an exception" step
+     definition
+@@ -1257,6 +1270,15 @@ enum BackupElementQueueFlag {
+     NotProcessing,
+ }
+ 
++/// <https://html.spec.whatwg.org/multipage/#active-custom-element-constructor-map>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct ActiveConstructor {
++    #[conditional_malloc_size_of]
++    definition: Rc<CustomElementDefinition>,
++    registry: Option<Dom<CustomElementRegistry>>,
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#custom-element-reactions-stack>
+ /// # Safety
+ /// This can be shared inside an Rc because one of those Rc copies lives
+@@ -1266,6 +1288,7 @@ enum BackupElementQueueFlag {
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
+ pub(crate) struct CustomElementReactionStack {
+     stack: DomRefCell<Vec<ElementQueue>>,
++    active_constructors: DomRefCell<Vec<ActiveConstructor>>,
+     backup_queue: ElementQueue,
+     processing_backup_element_queue: Cell<BackupElementQueueFlag>,
+ }
+@@ -1274,11 +1297,44 @@ impl CustomElementReactionStack {
+     pub(crate) fn new() -> CustomElementReactionStack {
+         CustomElementReactionStack {
+             stack: DomRefCell::new(Vec::new()),
++            active_constructors: DomRefCell::new(Vec::new()),
+             backup_queue: ElementQueue::new(),
+             processing_backup_element_queue: Cell::new(BackupElementQueueFlag::NotProcessing),
+         }
+     }
+ 
++    /// Keep a traced stack instead of using movable JS objects as map keys. Nested
++    /// calls shadow earlier entries only for the same constructor. A null registry
++    /// temporarily removes the mapping, restoring the default lookup for that key.
++    pub(crate) fn with_active_constructor<T>(
++        &self,
++        definition: &Rc<CustomElementDefinition>,
++        registry: Option<&CustomElementRegistry>,
++        construct: impl FnOnce() -> T,
++    ) -> T {
++        self.active_constructors
++            .borrow_mut()
++            .push(ActiveConstructor {
++                definition: Rc::clone(definition),
++                registry: registry.map(Dom::from_ref),
++            });
++        let result = construct();
++        self.active_constructors.borrow_mut().pop();
++        result
++    }
++
++    pub(crate) fn active_registry_for_constructor(
++        &self,
++        new_target: HandleObject,
++    ) -> Option<DomRoot<CustomElementRegistry>> {
++        self.active_constructors
++            .borrow()
++            .iter()
++            .rev()
++            .find(|entry| entry.definition.matches_constructor(new_target))
++            .and_then(|entry| entry.registry.as_ref().map(Dom::as_rooted))
++    }
++
+     pub(crate) fn push_new_element_queue(&self) {
+         self.stack.borrow_mut().push(ElementQueue::new());
+     }
