@@ -1,0 +1,262 @@
+Subject: Respect CSS image-orientation in intrinsic sizing and raster painting
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 695aeb4..8011907 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -429,6 +429,8 @@ pub struct BaseDocument {
+     /// Identities of decoded images whose data may be read by this document.
+     /// An element can retain its old bitmap while a new URL is pending.
+     readable_images: HashSet<u64>,
++    /// Only decoded, readable images with a non-identity EXIF transform.
++    pub(crate) image_orientations: HashMap<u64, crate::image_orientation::OriginalImage>,
+ 
+     /// The current selection for each in-document responsive image. Device
+     /// changes only need to revisit these nodes.
+@@ -668,6 +670,7 @@ impl BaseDocument {
+             deferred_construction_nodes: Vec::new(),
+             image_cache: HashMap::new(),
+             readable_images: HashSet::new(),
++            image_orientations: HashMap::new(),
+             pending_images: HashMap::new(),
+             responsive_images: HashMap::new(),
+             lazy_loads: HashMap::new(),
+@@ -1892,7 +1895,7 @@ impl BaseDocument {
+                 self.stylist
+                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
+             }
+-            Resource::Image(_kind, width, height, image_data) => {
++            Resource::Image(_kind, width, height, image_data, orientation) => {
+                 // Create the ImageData and cache it
+                 let image = RasterImageData::new(width, height, image_data);
+                 if res.resolved_url.as_deref() == Some(res.request_url.as_str())
+@@ -1902,6 +1905,12 @@ impl BaseDocument {
+                         .is_some_and(|p| p.request_id == res.request_id && p.may_read)
+                 {
+                     self.readable_images.insert(image.data.id());
++                    if orientation != image::metadata::Orientation::NoTransforms {
++                        self.image_orientations.insert(
++                            image.data.id(),
++                            crate::image_orientation::OriginalImage::new(orientation),
++                        );
++                    }
+                 }
+                 self.apply_loaded_image(&res.request_url, res.request_id, ImageData::Raster(image));
+             }
+diff --git a/packages/blitz-dom/src/image_orientation.rs b/packages/blitz-dom/src/image_orientation.rs
+new file mode 100644
+index 0000000..2b549e9
+--- /dev/null
++++ b/packages/blitz-dom/src/image_orientation.rs
+@@ -0,0 +1,80 @@
++//! The normal raster is already oriented. Keep just the transform until
++//! CSS requests the encoded orientation of a readable image.
++//! <https://drafts.csswg.org/css-images-3/#the-image-orientation>
++
++use crate::{BaseDocument, node::RasterImageData};
++use image::{ImageBuffer, Rgba, imageops, metadata::Orientation};
++use std::sync::{Arc, OnceLock};
++use style::properties::ComputedValues;
++use style::values::computed::ImageOrientation;
++
++pub(crate) struct OriginalImage {
++    orientation: Orientation,
++    pixels: OnceLock<Option<RasterImageData>>,
++}
++
++impl OriginalImage {
++    pub(crate) fn new(orientation: Orientation) -> Self {
++        Self {
++            orientation,
++            pixels: OnceLock::new(),
++        }
++    }
++
++    pub(crate) fn swaps_axes(&self) -> bool {
++        use Orientation::*;
++        matches!(
++            self.orientation,
++            Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH
++        )
++    }
++
++    fn restore(&self, image: &RasterImageData) -> Option<RasterImageData> {
++        use Orientation::*;
++        let source =
++            ImageBuffer::<Rgba<u8>, _>::from_raw(image.width, image.height, image.data.data())?;
++        // Reflections are self-inverse. Read from the existing pixels so
++        // even a quarter turn needs only the destination allocation.
++        let mut original = match self.orientation {
++            NoTransforms => return None,
++            Rotate90 | Rotate270FlipH => imageops::rotate270(&source),
++            Rotate270 | Rotate90FlipH => imageops::rotate90(&source),
++            Rotate180 => imageops::rotate180(&source),
++            FlipHorizontal => imageops::flip_horizontal(&source),
++            FlipVertical => imageops::flip_vertical(&source),
++        };
++        if matches!(self.orientation, Rotate90FlipH | Rotate270FlipH) {
++            imageops::flip_horizontal_in_place(&mut original);
++        }
++        Some(RasterImageData::new(
++            original.width(),
++            original.height(),
++            Arc::new(original.into_raw()),
++        ))
++    }
++}
++
++pub(crate) fn use_original(style: &ComputedValues) -> bool {
++    style.get_inherited_box().image_orientation == ImageOrientation::None
++}
++
++impl BaseDocument {
++    /// Select a raster for CSS painting. Cross-origin images always keep
++    /// the metadata orientation, regardless of the specified property.
++    pub fn raster_for_style<'a>(
++        &'a self,
++        image: &'a RasterImageData,
++        style: &ComputedValues,
++    ) -> &'a RasterImageData {
++        if use_original(style)
++            && let Some(original) = self.image_orientations.get(&image.data.id())
++        {
++            return original
++                .pixels
++                .get_or_init(|| original.restore(image))
++                .as_ref()
++                .unwrap_or(image);
++        }
++        image
++    }
++}
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 278af4c..d7281f3 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -600,6 +600,21 @@ impl LayoutPassState<'_> {
+                     };
+ 
+                     let mut intrinsic_sizes = intrinsic_sizes;
++                    if !self.doc.image_orientations.is_empty()
++                        && let Some(image) =
++                            node.element_data().and_then(|el| el.raster_image_data())
++                        && self
++                            .doc
++                            .image_orientations
++                            .get(&image.data.id())
++                            .is_some_and(|image| image.swaps_axes())
++                        && node
++                            .primary_styles()
++                            .is_some_and(|style| crate::image_orientation::use_original(&style))
++                    {
++                        std::mem::swap(&mut intrinsic_sizes.width, &mut intrinsic_sizes.height);
++                        intrinsic_sizes.ratio = intrinsic_sizes.ratio.map(f32::recip);
++                    }
+                     let density = if css_replacement {
+                         node.primary_styles()
+                             .map(|style| crate::resolve_style_image(crate::content_image(&style)).1)
+diff --git a/packages/blitz-dom/src/lib.rs b/packages/blitz-dom/src/lib.rs
+index 3eb3a12..72a2466 100644
+--- a/packages/blitz-dom/src/lib.rs
++++ b/packages/blitz-dom/src/lib.rs
+@@ -93,6 +93,7 @@ mod form;
+ mod html;
+ /// Loading of `<iframe>` elements into sub-documents.
+ mod iframe;
++mod image_orientation;
+ /// Integration of taffy and the DOM.
+ mod layout;
+ mod media;
+diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
+index 2a9dded..cf57017 100644
+--- a/packages/blitz-dom/src/net.rs
++++ b/packages/blitz-dom/src/net.rs
+@@ -22,6 +22,7 @@ use style::{
+ use blitz_traits::net::{AbortSignal, Bytes, NetHandler, NetProvider, Request};
+ use blitz_traits::shell::ShellProvider;
+ 
++use image::metadata::Orientation;
+ use parley::FontContext;
+ use url::Url;
+ 
+@@ -47,7 +48,7 @@ pub(crate) fn stylesheet_request(mut request: Request) -> Request {
+ 
+ #[derive(Clone, Debug)]
+ pub enum Resource {
+-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
++    Image(ImageType, u32, u32, Arc<Vec<u8>>, Orientation),
+     #[cfg(feature = "svg")]
+     Svg(ImageType, crate::node::SvgImageData),
+     Css(DocumentStyleSheet),
+@@ -589,7 +590,7 @@ impl NetHandler for ResourceHandler<ImageHandler> {
+     }
+ }
+ 
+-fn decode_raster(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
++fn decode_raster(bytes: &[u8]) -> image::ImageResult<(image::DynamicImage, Orientation)> {
+     use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+ 
+     let mut decoder = ImageReader::new(Cursor::new(bytes))
+@@ -600,18 +601,16 @@ fn decode_raster(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+     let mut limits = Limits::default();
+     limits.reserve(decoder.total_bytes())?;
+     decoder.set_limits(limits)?;
+-    let orientation = decoder.orientation().ok();
++    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+     let mut image = DynamicImage::from_decoder(decoder)?;
+-    if let Some(orientation) = orientation {
+-        image.apply_orientation(orientation);
+-    }
+-    Ok(image)
++    image.apply_orientation(orientation);
++    Ok((image, orientation))
+ }
+ 
+ impl ImageHandler {
+     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
+         let image_err = match decode_raster(&bytes) {
+-            Ok(image) => {
++            Ok((image, orientation)) => {
+                 let width = image.width();
+                 let height = image.height();
+                 let raw_rgba8_data = image.into_rgba8().into_raw();
+@@ -620,6 +619,7 @@ impl ImageHandler {
+                     width,
+                     height,
+                     Arc::new(raw_rgba8_data),
++                    orientation,
+                 ));
+             }
+             Err(e) => e.to_string(),
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 8fddaf5..14b61bd 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -1206,6 +1206,7 @@ impl ElementCx<'_, '_> {
+         }
+         match &image_resource.image {
+             DomImageData::Raster(image) => {
++                let image = self.context.dom.raster_for_style(image, &self.style);
+                 if image.width == 0 || image.height == 0 {
+                     return;
+                 }
+@@ -1510,6 +1511,7 @@ impl ElementCx<'_, '_> {
+ 
+     fn draw_image(&self, scene: &mut impl PaintScene) {
+         if let Some(image) = self.element.raster_image_data() {
++            let image = self.context.dom.raster_for_style(image, &self.style);
+             let content_box = self.frame.content_box();
+             if content_box.width() <= 0.0 || content_box.height() <= 0.0 {
+                 return;
+diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-paint/src/render/background.rs
+index c471b18..37c2e1e 100644
+--- a/packages/blitz-paint/src/render/background.rs
++++ b/packages/blitz-paint/src/render/background.rs
+@@ -633,6 +633,7 @@ impl ElementCx<'_, '_> {
+         let ImageData::Raster(image_data) = &bg_image.image else {
+             return;
+         };
++        let image_data = self.context.dom.raster_for_style(image_data, &self.style);
+ 
+         let image_rendering = self.style.clone_image_rendering();
+         let quality = to_image_quality(image_rendering);

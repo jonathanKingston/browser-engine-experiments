@@ -1,0 +1,349 @@
+Subject: Schedule whole-body WPT trickle delays on the virtual script clock
+
+diff --git a/wpt/runner/src/net_provider.rs b/wpt/runner/src/net_provider.rs
+index 26105b9..9e721a1 100644
+--- a/wpt/runner/src/net_provider.rs
++++ b/wpt/runner/src/net_provider.rs
+@@ -1,4 +1,5 @@
+ use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request};
++use blitz_traits::time::Timestamp;
+ use data_url::DataUrl;
+ use log::{debug, warn};
+ use std::{
+@@ -9,6 +10,7 @@ use std::{
+         Arc, Mutex,
+         atomic::{AtomicUsize, Ordering},
+     },
++    time::Duration,
+ };
+ 
+ static REQUEST_ID: AtomicUsize = AtomicUsize::new(0);
+@@ -23,9 +25,31 @@ pub(crate) fn fixture_path(path: &str) -> Option<&Path> {
+         .then_some(relative)
+ }
+ 
++/// The single-delay form of wptserve's trickle pipe holds the whole body.
++/// Streaming byte ranges and repeat instructions need a streaming handler.
++fn response_delay(url: &url::Url) -> Option<Duration> {
++    if url.scheme() == "data" || url.query().is_none() {
++        return None;
++    }
++    let (_, pipe) = url.query_pairs().find(|(name, _)| name == "pipe")?;
++    pipe.split('|').find_map(|step| {
++        let seconds = step.strip_prefix("trickle(d")?.strip_suffix(')')?;
++        Duration::try_from_secs_f64(seconds.parse().ok()?)
++            .ok()
++            .filter(|d| !d.is_zero())
++    })
++}
++
++#[derive(Default)]
++struct DelayedLoads {
++    now: Option<Timestamp>,
++    pending: Vec<(Timestamp, Request, Box<dyn NetHandler>)>,
++}
++
+ pub struct WptNetProvider<D: Send + Sync + 'static> {
+     base_path: PathBuf,
+     queue: Arc<InternalQueue<D>>,
++    delayed: Mutex<DelayedLoads>,
+ }
+ impl<D: Send + Sync + 'static> WptNetProvider<D> {
+     pub fn new(base_path: &Path) -> Self {
+@@ -33,6 +57,7 @@ impl<D: Send + Sync + 'static> WptNetProvider<D> {
+         Self {
+             base_path,
+             queue: Arc::new(InternalQueue::new()),
++            delayed: Mutex::default(),
+         }
+     }
+ 
+@@ -51,6 +76,32 @@ impl<D: Send + Sync + 'static> WptNetProvider<D> {
+     /// Clear request state (any in-flight requests will be ignored)
+     pub fn reset(&self) {
+         self.queue.reset();
++        *self.delayed.lock().unwrap_or_else(|e| e.into_inner()) = DelayedLoads::default();
++    }
++
++    pub fn next_response(&self) -> Option<Timestamp> {
++        let loads = self.delayed.lock().unwrap_or_else(|e| e.into_inner());
++        loads.pending.iter().map(|entry| entry.0).min()
++    }
++
++    /// Script-driven loads follow the document's virtual clock. Until it
++    /// starts, the parser still waits for all initial resources as usual.
++    pub fn advance_to(&self, now: Timestamp) -> bool {
++        let mut loads = self.delayed.lock().unwrap_or_else(|e| e.into_inner());
++        loads.now = Some(now);
++        if loads.pending.is_empty() {
++            return false;
++        }
++        let ready: Vec<_> = loads
++            .pending
++            .extract_if(.., |entry| entry.0 <= now)
++            .collect();
++        drop(loads);
++        let delivered = !ready.is_empty();
++        for (_, request, handler) in ready {
++            self.deliver(request, handler);
++        }
++        delivered
+     }
+ 
+     fn read(&self, request: &Request) -> Result<Bytes, WptNetProviderError> {
+@@ -64,6 +115,18 @@ impl<D: Send + Sync + 'static> WptNetProvider<D> {
+         Ok(Bytes::from(std::fs::read(path)?))
+     }
+ 
++    fn deliver(&self, request: Request, handler: Box<dyn NetHandler>) {
++        let url = request.url.to_string();
++        let request_id = self.queue.create_request(url.clone());
++        match self.fetch_inner(request, handler) {
++            Ok(()) => self.queue.record_success(None, request_id),
++            Err(error) => {
++                self.queue.record_failure(request_id);
++                warn!("Error loading {url}: {error:?}");
++            }
++        }
++    }
++
+     fn fetch_inner(
+         &self,
+         request: Request,
+@@ -98,15 +161,15 @@ impl<D: Send + Sync + 'static> NetProvider for WptNetProvider<D> {
+     }
+ 
+     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
+-        let url = request.url.to_string();
+-        let request_id = self.queue.create_request(url.clone());
+-        match self.fetch_inner(request, handler) {
+-            Ok(()) => self.queue.record_success(None, request_id),
+-            Err(error) => {
+-                self.queue.record_failure(request_id);
+-                warn!("Error loading {url}: {error:?}");
++        if let Some(delay) = response_delay(&request.url) {
++            let mut loads = self.delayed.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(now) = loads.now {
++                let deadline = Timestamp::from_duration(now.since_origin().saturating_add(delay));
++                loads.pending.push((deadline, request, handler));
++                return;
+             }
+         }
++        self.deliver(request, handler);
+     }
+ }
+ 
+@@ -233,3 +296,29 @@ impl<T> InternalQueue<T> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use url::Url;
++
++    #[test]
++    fn trickle_delays_whole_bodies_only() {
++        let delay = |pipe: &str| {
++            response_delay(&Url::parse(&format!("https://example.org/test?a&pipe={pipe}")).unwrap())
++        };
++        assert_eq!(delay("trickle(d2)"), Some(Duration::from_secs(2)));
++        assert_eq!(
++            delay("sub%7Ctrickle(d0.125)"),
++            Some(Duration::from_millis(125))
++        );
++        for pipe in [
++            "trickle(d1:100:d2)",
++            "trickle(d-1)",
++            "trickle(dNaN)",
++            "trickle(d1e99)",
++        ] {
++            assert_eq!(delay(pipe), None);
++        }
++    }
++}
+diff --git a/wpt/runner/src/test_runners/attr_test.rs b/wpt/runner/src/test_runners/attr_test.rs
+index 05d5fa3..9fc18b0 100644
+--- a/wpt/runner/src/test_runners/attr_test.rs
++++ b/wpt/runner/src/test_runners/attr_test.rs
+@@ -43,12 +43,16 @@ pub fn process_attr_test(
+         // checkLayout() calls done() on load, but testharness defers its
+         // completion callbacks through timers: run JS timers due within a
+         // short budget so the results message can arrive
+-        let harness_results =
+-            pump_timers(&mut script_document, Duration::from_millis(100), |doc| {
++        let harness_results = pump_timers(
++            ctx,
++            &mut script_document,
++            Duration::from_millis(100),
++            |doc| {
+                 doc.take_messages()
+                     .iter()
+                     .find_map(|message| harness_test::parse_results(message))
+-            });
++            },
++        );
+ 
+         // Scripts may have mutated the DOM: re-resolve and load any
+         // newly-requested resources
+diff --git a/wpt/runner/src/test_runners/crash_test.rs b/wpt/runner/src/test_runners/crash_test.rs
+index 670a8d5..9a49382 100644
+--- a/wpt/runner/src/test_runners/crash_test.rs
++++ b/wpt/runner/src/test_runners/crash_test.rs
+@@ -25,7 +25,7 @@ pub fn process_crash_test(
+ 
+         // Run JS timers due within a short budget, re-resolving in between
+         // (crashes are often triggered by post-load DOM/style mutation)
+-        pump_timers(&mut script_document, TIMER_BUDGET, |doc| {
++        pump_timers(ctx, &mut script_document, TIMER_BUDGET, |doc| {
+             let now = doc.clock_now();
+             doc.inner_mut().resolve_frame(now);
+             None::<()>
+diff --git a/wpt/runner/src/test_runners/harness_test.rs b/wpt/runner/src/test_runners/harness_test.rs
+index bedddfa..633f7db 100644
+--- a/wpt/runner/src/test_runners/harness_test.rs
++++ b/wpt/runner/src/test_runners/harness_test.rs
+@@ -150,7 +150,7 @@ pub fn process_harness_test(
+     // completed so far and completes the harness. So they don't end the run on
+     // their own; they only decide the outcome if the harness never reports.
+     let mut js_errors = Vec::new();
+-    let outcome = pump_timers_and_frames(&mut document, HARNESS_TIMEOUT, |document| {
++    let outcome = pump_timers_and_frames(ctx, &mut document, HARNESS_TIMEOUT, |document| {
+         let now = document.clock_now();
+         document.inner_mut().resolve_frame(now);
+         let messages = document.take_messages();
+diff --git a/wpt/runner/src/test_runners/mod.rs b/wpt/runner/src/test_runners/mod.rs
+index fcd1f7f..6057a54 100644
+--- a/wpt/runner/src/test_runners/mod.rs
++++ b/wpt/runner/src/test_runners/mod.rs
+@@ -128,6 +128,7 @@ pub fn run_document_scripts(ctx: &ThreadCtx, document: BaseDocument) -> ScriptDo
+         .without_timer_thread()
+         .with_virtual_timers()
+         .with_fetcher(WptScriptFetcher::new(ctx.wpt_dir.clone()));
++    ctx.net_provider.advance_to(script_document.clock_now());
+     script_document.execute_scripts();
+     script_document
+ }
+@@ -142,25 +143,34 @@ pub fn run_document_scripts(ctx: &ThreadCtx, document: BaseDocument) -> ScriptDo
+ /// bounds both virtual time and (as a backstop for timer callbacks which
+ /// reschedule themselves indefinitely, e.g. rAF loops) real time.
+ pub fn pump_timers<T>(
++    ctx: &ThreadCtx,
+     document: &mut ScriptDocument,
+     budget: Duration,
+     check: impl FnMut(&mut ScriptDocument) -> Option<T>,
+ ) -> Option<T> {
+-    pump(document, budget, ScriptDocument::next_timer_deadline, check)
++    pump(
++        ctx,
++        document,
++        budget,
++        ScriptDocument::next_timer_deadline,
++        check,
++    )
+ }
+ 
+ /// Like [`pump_timers`], but `check` is expected to resolve a frame of the document, and the
+ /// pump also keeps going while the document needs frames (see
+ /// [`ScriptDocument::next_frame_deadline`]) even if it has no timers.
+ pub fn pump_timers_and_frames<T>(
++    ctx: &ThreadCtx,
+     document: &mut ScriptDocument,
+     budget: Duration,
+     check: impl FnMut(&mut ScriptDocument) -> Option<T>,
+ ) -> Option<T> {
+-    pump(document, budget, ScriptDocument::next_deadline, check)
++    pump(ctx, document, budget, ScriptDocument::next_deadline, check)
+ }
+ 
+ fn pump<T>(
++    ctx: &ThreadCtx,
+     document: &mut ScriptDocument,
+     budget: Duration,
+     next_deadline: impl Fn(&ScriptDocument) -> Option<Timestamp>,
+@@ -172,9 +182,13 @@ fn pump<T>(
+         if let Some(result) = check(document) {
+             return Some(result);
+         }
+-        match next_deadline(document) {
++        let next = next_deadline(document)
++            .into_iter()
++            .chain(ctx.net_provider.next_response())
++            .min();
++        match next {
+             Some(deadline) if deadline <= virtual_deadline && Instant::now() < real_deadline => {
+-                document.advance_clock_to(deadline);
++                advance_clock(ctx, document, deadline);
+                 document.poll(None);
+             }
+             // Budget expired, or nothing pending
+@@ -183,6 +197,13 @@ fn pump<T>(
+     }
+ }
+ 
++fn advance_clock(ctx: &ThreadCtx, document: &mut ScriptDocument, deadline: Timestamp) {
++    document.advance_clock_to(deadline);
++    if ctx.net_provider.advance_to(document.clock_now()) {
++        document.inner_mut().handle_messages();
++    }
++}
++
+ pub struct SubtestResult {
+     pub name: String,
+     pub status: TestStatus,
+diff --git a/wpt/runner/src/test_runners/ref_test.rs b/wpt/runner/src/test_runners/ref_test.rs
+index a9b659d..7a04d2f 100644
+--- a/wpt/runner/src/test_runners/ref_test.rs
++++ b/wpt/runner/src/test_runners/ref_test.rs
+@@ -222,7 +222,7 @@ fn render_html_to_buffer(
+         // to render correctly: upgrade it to a `ScriptDocument` (without
+         // reparsing) and execute its scripts before rendering.
+         let mut script_document = run_document_scripts(ctx, document);
+-        wait_for_screenshot_ready(&mut script_document);
++        wait_for_screenshot_ready(ctx, &mut script_document);
+         for error in script_document.take_js_errors() {
+             warn!("{relative_path}: {error}");
+         }
+@@ -252,11 +252,11 @@ const FRAME: Duration = Duration::from_millis(16);
+ /// Mirror wptrunner's `test-wait.js`: wait two frames after load. If the
+ /// root still has `reftest-wait`, fire a bubbling `TestRendered` event once
+ /// and wait another two frames after the class is removed.
+-fn wait_for_screenshot_ready(document: &mut ScriptDocument) {
++fn wait_for_screenshot_ready(ctx: &ThreadCtx, document: &mut ScriptDocument) {
+     let mut settle_start = document.clock_now();
+     let mut waiting = false;
+     let mut test_rendered_fired = false;
+-    pump_timers(document, REFTEST_TIMER_BUDGET, |doc| {
++    pump_timers(ctx, document, REFTEST_TIMER_BUDGET, |doc| {
+         loop {
+             let now = doc.clock_now();
+             // Image and layout events queued during this frame can run
+@@ -272,6 +272,9 @@ fn wait_for_screenshot_ready(document: &mut ScriptDocument) {
+             let settle_deadline = settle_start + FRAME * 2;
+             let idle = doc
+                 .next_timer_deadline()
++                .into_iter()
++                .chain(ctx.net_provider.next_response())
++                .min()
+                 .is_none_or(|deadline| deadline > settle_deadline);
+             if !reftest_wait {
+                 return idle.then_some(());
+@@ -281,7 +284,7 @@ fn wait_for_screenshot_ready(document: &mut ScriptDocument) {
+             }
+             // There need not be a timer at the second frame boundary.
+             if now < settle_deadline {
+-                doc.advance_clock_to(settle_deadline);
++                super::advance_clock(ctx, doc, settle_deadline);
+                 continue;
+             }
+             test_rendered_fired = true;
+@@ -291,7 +294,7 @@ fn wait_for_screenshot_ready(document: &mut ScriptDocument) {
+         }
+     });
+ 
+-    document.advance_clock_to(settle_start + FRAME * 2);
++    super::advance_clock(ctx, document, settle_start + FRAME * 2);
+     let now = document.clock_now();
+     document.resolve_and_settle(now, None);
+ }
