@@ -1,4 +1,4 @@
-"""Replay three crash fixes on a focused WPT selection after Blitz 0020."""
+"""Replay four crash fixes on a focused WPT selection after Blitz 0020."""
 import argparse
 import csv
 import os
@@ -43,7 +43,7 @@ def replay(out):
         shutil.copyfile(engine / "wpt/output/wptreport.json", report)
         results = read_report(report, PINS["blitz"], PINS["wpt"])
         crashes = sum(result[0] == "CRASH" for result in results.values())
-        print(name, len(results), "URLs,", crashes, "crashes", flush=True)
+        print(f"{name} {len(results)} URLs, crashes {crashes}", flush=True)
         if status_digest(results) != row["digest"]:
             raise ValueError(f"Results changed at {name}. Inspect {report}")
 
