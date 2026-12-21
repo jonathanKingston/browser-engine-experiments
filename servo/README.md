@@ -349,6 +349,11 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 288. **Object document getters** expose the current child window and the accessible document of an object element.
 289. **XML end tag matching** stops tree construction at the first mismatched closing tag.
 290. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
+291. **Keep non-rendering SVG descendants out of CSS box construction.** The outer viewport paints the image while descendant computed display values remain observable.
+292. **Invalidate the enclosing SVG image when its subtree changes.** Attribute and child updates use the existing serialization invalidation path.
+293. **Implement SVG length values and unit conversions.** Parse and serialize length units, preserving the distinction between CSS units and legacy numeric SVG unit codes.
+294. **Connect animated SVG lengths to their owner elements.** Create reflected objects on demand and resolve percentage lengths against their current viewport.
+295. **Exclude non-rendered SVG subtrees from focus.** The SVG focus path checks rendering eligibility before honoring links and tab order.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -794,6 +799,18 @@ The [direct checks](bench/zero-font-metrics.html) cover raised and lowered inlin
 With experimental features, Servo went from 42 to 90 passing direct checks out of 90. Defaults went from 18 to 42 out of 42. All 12 positive-size controls were unchanged. Seven assertions improved across 43 matched WPT URLs, with no lost passes. Under WPT settings, the visual Acid3 difference fell from 12,880 to 10,533 pixels. The score suffix and instructions match the reference pixel for pixel, and the numbered result remains 98/100.
 
 Retire the workaround when the platform font paths consistently return zero metrics at zero font size.
+
+### Existing SVG stages for Linux validation
+
+This branch replays existing private changes from [#58](https://github.com/jonathanKingston/browser-engine-experiments/pull/58) and [#77](https://github.com/jonathanKingston/browser-engine-experiments/pull/77) on the earlier Linux series. The integrated sources already include stages 349, 350, 351, 415 and 416. The earlier tree also needs the image invalidation helper extracted in stage 346. Do not apply this validation sequence a second time.
+
+[SVGRectElement](https://svgwg.org/svg2-draft/shapes.html#InterfaceSVGRectElement) returns a live animated length. A write to its [base value](https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__value) must update that same rectangle. The [small rectangle checks](bench/svg-rect-length.html) test value identity and attribute changes. The comparison retains the original SVG length expectations, including cases where the pinned tests and SVG 2 differ about assigning a value with unknown units.
+
+[SVG 2 focus rules](https://svgwg.org/svg2-draft/interact.html#Focus) exclude elements in non-rendered subtrees. When tested without the existing SVG focus change, 18 focus assertions on one page regressed on three paired runs.
+
+Including the focus change restored all 18 passes on every repeat. Four additional focus pages gained 28 passing assertions and two new whole-page passes. On the original 83 Linux URLs, the five existing changes together gained 14 full passes and 244 passing assertions with no losses. An SVGLength setup error now reaches an ex-unit conversion failure. The numbered Acid3 score increased from 98 to 99 with test 75. The separate visual reftest still differed by 10,305 of 480,000 pixels.
+
+These results describe the earlier Linux branch only. Omit this validation batch from integration where these SVG stages already exist.
 
 ## Replay a patch
 
