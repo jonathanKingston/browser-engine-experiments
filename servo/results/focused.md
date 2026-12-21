@@ -26,3 +26,12 @@ Each row compares adjacent builds on identical URLs. The runs overlap and vary i
 | [symbols](focused/symbols.json.gz) | 427 / 906 (47.13%) | 479 / 906 (52.87%) | 53 | 1 | 42 | 0 | 0 | 0 |
 | [descriptors](focused/descriptors.json.gz) | 80 / 125 (64.00%) | 81 / 125 (64.80%) | 1 | 0 | 0 | 0 | 0 | 0 |
 | [builtin](focused/builtin.json.gz) | 480 / 906 (52.98%) | 644 / 906 (71.08%) | 164 | 0 | 135 | 0 | 0 | 0 |
+| [international](focused/international.json.gz) | 644 / 906 (71.08%) | 778 / 906 (85.87%) | 134 | 0 | 5 | 0 | 0 | 0 |
+| [names](focused/names.json.gz) | 778 / 906 (85.87%) | 781 / 906 (86.20%) | 3 | 0 | 0 | 0 | 37 | 0 |
+| [east](focused/east.json.gz) | 781 / 906 (86.20%) | 843 / 906 (93.05%) | 62 | 0 | 52 | 0 | 0 | 0 |
+| [ethiopic](focused/ethiopic.json.gz) | 70 / 82 (85.37%) | 73 / 82 (89.02%) | 3 | 0 | 2 | 0 | 0 | 0 |
+| [nko](focused/nko.json.gz) | 73 / 82 (89.02%) | 74 / 82 (90.24%) | 1 | 0 | 0 | 0 | 0 | 0 |
+| [countermin](focused/countermin.json.gz) | 847 / 906 (93.49%) | 857 / 906 (94.59%) | 10 | 0 | 0 | 0 | 0 | 0 |
+| [cycles](focused/cycles.json.gz) | 74 / 82 (90.24%) | 75 / 82 (91.46%) | 1 | 0 | 1 | 0 | 0 | 0 |
+| [disclosure](focused/disclosure.json.gz) | 75 / 83 (90.36%) | 76 / 83 (91.57%) | 1 | 0 | 1 | 0 | 0 | 0 |
+| [treescope](focused/treescope.json.gz) | 76 / 82 (92.68%) | 78 / 82 (95.12%) | 2 | 0 | 0 | 0 | 0 | 0 |
