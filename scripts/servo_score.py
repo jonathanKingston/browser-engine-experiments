@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import lzma
 from pathlib import Path
 
 from parity import browser_pass, same_urls, score, table, work_queue
@@ -16,6 +17,7 @@ RESULTS = DATA / "results"
 PINS = json.loads((DATA / "pins.json").read_text())
 BROWSERS = json.loads((RESULTS / "browsers.json").read_text())
 REFERENCE = RESULTS / "reference.tsv.gz"
+FULL = RESULTS / "full"
 PRODUCTS = ("chrome", "safari", "firefox", "ladybird")
 
 
@@ -103,6 +105,58 @@ def reference():
     return servo, browsers
 
 
+def source_pins():
+    return {"base": {repo: PINS[repo] for repo in ("servo", "stylo")},
+            **{stage["name"]: stage["trees"] for stage in PINS["patches"]}}
+
+
+def local_runs(directory=FULL):
+    """Rebuild full runs in patch order. Only changed rows are stored after base."""
+    sources = source_pins()
+    stages = list(sources)
+    previous = {}
+    parent = None
+    platform = None
+    entries = json.loads((directory / "runs.json").read_text())
+    if not entries:
+        raise ValueError("Missing local base run")
+    for entry in entries:
+        name = entry["stage"]
+        if name not in sources or (parent is None and name != "base"):
+            raise ValueError(f"Invalid full run stage {name}")
+        if parent and stages.index(name) <= stages.index(parent["stage"]):
+            raise ValueError(f"Out-of-order full run {name}")
+        raw = lzma.decompress((directory / (name + ".json.xz")).read_bytes())
+        if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+            raise ValueError(f"Unexpected full report hash for {name}")
+        data = json.loads(raw)
+        del raw
+        if (data["wpt"], data["stage"], data["sources"], data["parent"]) != (
+                PINS["wpt"], name, sources[name], parent):
+            raise ValueError(f"Unexpected revision, sources or parent for {name}")
+        if parent and data["platform"] != platform:
+            raise ValueError("Different platforms in full runs")
+        platform = data["platform"]
+        rows = data["rows"]
+        if parent:
+            if rows.keys() - previous.keys():
+                raise ValueError(f"New URLs in full run {name}")
+            rows = {**previous, **rows}
+        else:
+            check_inventory(rows)
+        yield entry, platform, rows
+        previous = rows
+        parent = entry
+
+
+def full_scores(nightly):
+    runs = [("Servo nightly", nightly)]
+    for entry, _, rows in local_runs():
+        name = entry["stage"]
+        runs.append((f"Local [{name}](full/{name}.json.xz)", {t: row[0] for t, row in rows.items()}))
+    return runs
+
+
 def targets(browsers):
     chrome = browsers["chrome"]
     safari = browsers["safari"]
@@ -136,14 +190,22 @@ def render(runs, browsers):
                      f"{score(tests, passed)} | {len(passed)-len(ladybird):+,} | "
                      f"{counts['TIMEOUT']:,} | {counts['CRASH']:,} | {counts['SKIP']:,} |")
 
+    gap = len(ladybird) - len(passed)
+    lead = (f"Servo needs **{gap + 1:,}** more net passes to lead." if gap >= 0
+            else f"Servo leads by **{-gap:,}** URLs.")
     lines += [
         "", f"## {name}", "",
         f"Servo passes {len(passed - ladybird):,} URLs that Ladybird misses. "
         f"Ladybird passes {len(ladybird - passed):,} that Servo misses. "
-        f"Servo needs **{max(0, len(ladybird) - len(passed) + 1):,}** more net passes to lead.", "",
+        f"{lead}", "",
         f"Of the {len(priority - passed):,} priority gaps, "
         f"{len((priority - passed) & ladybird):,} also pass in Ladybird. "
         "See [scores by area](areas.csv) and [reproduction instructions](../README.md).", "",
+        "## Local runs", "",
+        "Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. "
+        "Base is the unpatched local build. Compare local stages to that build. The public runs use "
+        "different platforms and builds. The [run index](full/runs.json) pins each compressed report "
+        "by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.", "",
         "## Public runs", "",
         "The public Servo result and Ladybird comparison come from wpt.fyi. "
         "The [report pins](browsers.json) include the OS, download URL and uncompressed SHA-256 for each browser.", "",
@@ -173,7 +235,7 @@ def main():
             raise ValueError("Unexpected reference results")
         REFERENCE.write_bytes(gzip.compress(raw, mtime=0))
     servo, browsers = reference()
-    runs = [("Servo nightly", servo)]
+    runs = full_scores(servo)
     if args.queue:
         current = runs[-1][1]
         for test in work_queue(current, passing(current), browsers):

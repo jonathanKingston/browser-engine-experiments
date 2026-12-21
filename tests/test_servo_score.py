@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_score import RESULTS, check_inventory, passing, reference, render, statuses, targets
+from servo_score import RESULTS, check_inventory, full_scores, passing, reference, render, statuses, targets
 
 
 class ServoScoreTests(unittest.TestCase):
@@ -41,12 +41,17 @@ class ServoScoreTests(unittest.TestCase):
         self.assertEqual(len(ladybird - servo) - len(servo - ladybird) + 1, 13218)
 
     def test_saved_tables(self):
-        tables = render([("Servo nightly", self.servo)], self.browsers)
+        runs = full_scores(self.servo)
+        self.assertEqual(len(passing(runs[1][1])), 92640)
+        current = passing(runs[-1][1])
+        priority, _ = targets(self.browsers)
+        tables = render(runs, self.browsers)
         for name, data in tables.items():
             self.assertEqual(data, (RESULTS / name).read_text())
         areas = list(csv.DictReader(io.StringIO(tables["areas.csv"])))
-        for field, expected in [("urls", 128648), ("servo", 92788), ("priority_gaps", 14456),
-                                ("gap", -13217), ("ladybird", 106005)]:
+        for field, expected in [("urls", 128648), ("servo", len(current)),
+                                ("priority_gaps", len(priority - current)),
+                                ("gap", len(current) - 106005), ("ladybird", 106005)]:
             self.assertEqual(sum(int(row[field]) for row in areas), expected)
 
     def test_partial_run_cannot_enter_full_table(self):

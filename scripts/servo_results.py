@@ -11,6 +11,10 @@ from replay_interop import status_digest
 from servo_score import PINS, RESULTS, reference, url_status
 
 FOCUS = RESULTS / "focused"
+HEADER = (
+    "| Patch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+)
 
 
 def read(paths, stage):
@@ -99,8 +103,7 @@ def render():
         "Each row compares adjacent builds on identical URLs. The runs overlap and vary in scope. "
         "Use the [full support table](progress.md) for the Ladybird comparison. "
         "Priority counts URLs that Chrome Stable and Safari Stable both pass.", "",
-        "| Patch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        *HEADER,
     ]
     previous = "base"
     for stage in PINS["patches"]:
