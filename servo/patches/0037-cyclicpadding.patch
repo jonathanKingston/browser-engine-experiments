@@ -1,0 +1,269 @@
+Subject: [PATCH] servo: Preserve orthogonal intrinsic contributions across cyclic padding queries
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index 974142afa2659c91c5812f2d94ba1ed182db8ed9..fdcabefea3b65fbd8d1ff251d56bb24c70611791 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::collections::HashMap;
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ use app_units::Au;
+ use embedder_traits::UntrustedNodeAddress;
+@@ -38,6 +38,7 @@ use crate::cell::{ArcRefCell, WeakRefCell};
+ use crate::counters::CounterValues;
+ use crate::dom::LayoutBox;
+ use crate::geom::LogicalVec2;
++use crate::sizing::ContentSizes;
+ use crate::style_ext::ComputedValuesExt;
+ 
+ /// Only elements with an auto intrinsic size need tracking. The weak slot
+@@ -142,6 +143,13 @@ pub(crate) struct LayoutContext<'a> {
+     /// Intrinsic sizes recorded at the last rendering update.
+     pub remembered_sizes: &'a RwLock<RememberedSizes>,
+ 
++    /// Inline sizes measured before cyclic percentages resolve. Only active
++    /// during the first layout of a document with orthogonal size queries.
++    pub intrinsic_queries: Option<OnceLock<Mutex<FxHashMap<OpaqueNode, Au>>>>,
++
++    /// Intrinsic contributions preserved across final size-query restyles.
++    pub query_contributions: FxHashMap<OpaqueNode, ContentSizes>,
++
+     /// A FontContext to be used during layout.
+     pub font_context: Arc<FontContext>,
+ 
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 9e2933164a125a43f0cdb05b7812f500c73d4233..9c605e5afbe178556d783ee74e4750480afcbcf8 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -19,6 +19,7 @@ use servo_arc::Arc as ServoArc;
+ use servo_base::text::{AssumeUnder4GB, RangeAny, Utf32CodeUnits};
+ use smallvec::SmallVec;
+ use style::context::SharedStyleContext;
++use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
+ use style::values::computed::ContainerType;
+@@ -42,8 +43,10 @@ use crate::fragment_tree::{Fragment, FragmentFlags};
+ use crate::geom::PhysicalSize;
+ use crate::layout_box_base::LayoutBoxBase;
+ use crate::replaced::{CanvasInfo, IFrameInfo, ImageInfo, VideoInfo};
++use crate::sizing::ContentSizes;
+ use crate::style_ext::{
+     ComputedValuesExt, Display, DisplayGeneratingBox, DisplayLayoutInternal, DisplayOutside,
++    LayoutStyle,
+ };
+ use crate::table::{TableLevelBox, WeakTableLevelBox};
+ use crate::taffy::{TaffyItemBox, TaffyItemBoxInner};
+@@ -168,6 +171,35 @@ impl LayoutBox {
+         }
+     }
+ 
++    /// Find the intrinsic contribution against which cyclic percentage
++    /// padding was resolved. The boxes can be replaced by the next restyle,
++    /// so keep only the element identifier and the measured sizes.
++    /// <https://drafts.csswg.org/css-sizing-3/#cyclic-percentage-contribution>
++    pub(crate) fn cyclic_padding_basis(&self) -> Option<(OpaqueNode, ContentSizes)> {
++        let horizontal = self.with_base(|base| base.style.writing_mode.is_horizontal())?;
++        let mut previous = None;
++        loop {
++            let child = previous.as_ref().unwrap_or(self);
++            let parent = child.parent()?;
++            let mode = parent.with_base(|base| base.style.writing_mode)?;
++            if horizontal != mode.is_horizontal() &&
++                child.with_base(|base| {
++                    let padding = LayoutStyle::Default(&base.style).padding(mode);
++                    padding.block_start.has_percentage() || padding.block_end.has_percentage()
++                })?
++            {
++                return parent.with_base(|base| {
++                    let tag = base.base_fragment_info.tag?;
++                    let cache = base.cached_inline_content_size.borrow();
++                    tag.pseudo_element_chain
++                        .is_empty()
++                        .then_some((tag.node, cache.as_ref()?.2.sizes))
++                })?;
++            }
++            previous = Some(parent);
++        }
++    }
++
+     /// <https://drafts.csswg.org/css-conditional-5/#size-container>
+     pub(crate) fn query_container_size(&self) -> Size2D<Option<Au>> {
+         self.with_base(|base| {
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 7a9d6368396738728417fa7406732216b701430b..4344162de7672e169e106c95011cc0aa4d786f32 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -2036,6 +2036,13 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
+     // https://drafts.csswg.org/css2/#the-width-property
+     // https://drafts.csswg.org/css2/visudet.html#min-max-widths
+     let get_inline_content_sizes = || {
++        if orthogonal &&
++            let Some(tag) = base.base_fragment_info.tag &&
++            tag.pseudo_element_chain.is_empty() &&
++            let Some(sizes) = layout_context.query_contributions.get(&tag.node)
++        {
++            return *sizes;
++        }
+         get_inline_content_sizes(&if has_quirky_block_size {
+             ConstraintSpace::new_quirky(block_size_for_children, style, preferred_aspect_ratio)
+         } else {
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index d2e544a5c6ee2425552bf5b10e3ada25bc941910..211ff325e7f8bff73ce17a3da8d8e93e83be8f9d 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -441,6 +441,9 @@ impl IndependentFormattingContext {
+                     .clamp_between_extremums(min, max)
+             },
+         };
++        if let Some(queries) = &layout_context.intrinsic_queries {
++            queries.get_or_init(Default::default);
++        }
+         let block_size = self.content_block_size_under_default_constraint(
+             layout_context,
+             &mut PositioningContext::default(),
+@@ -596,6 +599,22 @@ impl IndependentFormattingContext {
+         preferred_aspect_ratio: Option<AspectRatio>,
+         lazy_block_size: &LazySize,
+     ) -> (IndependentFormattingContextLayoutResult, bool) {
++        if let Some(queries) = layout_context
++            .intrinsic_queries
++            .as_ref()
++            .and_then(|q| q.get()) &&
++            self.style()
++                .get_box()
++                .container_type
++                .is_size_container_type() &&
++            let Some(tag) = self.base.base_fragment_info.tag &&
++            tag.pseudo_element_chain.is_empty()
++        {
++            queries
++                .lock()
++                .entry(tag.node)
++                .or_insert(containing_block_for_children.inline_size());
++        }
+         let content_block_size_under_default_constraint = match self
+             .base
+             .cached_independent_formatting_context_layout_if_applicable(
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 86fc6cf15c22b4f7bbfe9d988a395f29c165be7e..ad4a88454d5756be8301f6c318f15d3da54d7691 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -141,7 +141,12 @@ static ISO_8859_8_CSS: &[u8] = include_bytes!("./stylesheets/iso-8859-8.css");
+ /// <https://drafts.csswg.org/css-conditional-5/#animated-containers>
+ /// Follow only marked paths. No reference into the DOM or the box tree
+ /// survives the pass, and pages without size queries need a single flag test.
+-fn update_query_containers(root: ServoDangerousStyleElement, pass: usize) -> bool {
++fn update_query_containers(
++    root: ServoDangerousStyleElement,
++    pass: usize,
++    context: &mut LayoutContext,
++    intrinsic: &FxHashMap<OpaqueNode, Au>,
++) -> bool {
+     let flag = ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE;
+     if !root.has_selector_flags(flag) {
+         return false;
+@@ -160,19 +165,38 @@ fn update_query_containers(root: ServoDangerousStyleElement, pass: usize) -> boo
+             // Each enclosing container may have changed the available space
+             // in the previous pass. Once these have settled, allow two extra
+             // rounds for newly generated boxes or orthogonal dependencies.
+-            let size = element
+-                .as_node()
+-                .layout_node()
+-                .inner_layout_data()
+-                .and_then(|data| {
+-                    data.self_box
+-                        .borrow()
+-                        .as_ref()
+-                        .map(|layout_box| layout_box.query_container_size())
+-                })
++            let data_for_layout = element.as_node().layout_node().inner_layout_data();
++            let slot = data_for_layout.as_ref().map(|data| data.self_box.borrow());
++            let layout_box = slot.as_ref().and_then(|slot| slot.as_ref());
++            let size = layout_box
++                .map(|b| b.query_container_size())
+                 .unwrap_or_default();
++            // Resolve the intrinsic contribution first, then keep it stable
++            // while applying the final padded size to the descendants.
++            let mut intrinsic_changed = false;
++            if let Some(inline) = intrinsic.get(&element.as_node().opaque()) &&
++                let Some(layout_box) = layout_box
++            {
++                let mut measured_size = size;
++                let axis = if style.writing_mode.is_horizontal() {
++                    &mut measured_size.width
++                } else {
++                    &mut measured_size.height
++                };
++                if axis.is_some_and(|actual| actual != *inline) &&
++                    let Some((node, sizes)) = layout_box.cyclic_padding_basis()
++                {
++                    if pass == 0 {
++                        *axis = Some(*inline);
++                        intrinsic_changed = element.update_query_container_size(measured_size);
++                    }
++                    if !intrinsic_changed {
++                        context.query_contributions.insert(node, sizes);
++                    }
++                }
++            }
+             if pass <= depth + 1 &&
+-                element.update_query_container_size(size) &&
++                (intrinsic_changed || element.update_query_container_size(size)) &&
+                 !data.styles.is_display_none()
+             {
+                 // Include pseudo-elements of the container itself.
+@@ -1478,6 +1502,8 @@ impl LayoutThread {
+ 
+         let mut counter_values = self.counter_values.borrow_mut();
+         let mut layout_context = LayoutContext {
++            intrinsic_queries: None,
++            query_contributions: Default::default(),
+             counter_values: &mut counter_values,
+             remembered_sizes: &self.remembered_sizes,
+             style_context: self.build_shared_style_context(
+@@ -1516,6 +1542,7 @@ impl LayoutThread {
+         // even for a cycle involving layout outside the contained axis.
+         const MAX_QUERY_PASSES: usize = 64;
+         let mut phases = ReflowPhasesRun::empty();
++        let mut intrinsic = FxHashMap::default();
+         for pass in 0..MAX_QUERY_PASSES {
+             let device_changed = device_has_changed && pass == 0;
+             let traversal = RecalcStyle::new(&layout_context, device_changed);
+@@ -1538,6 +1565,12 @@ impl LayoutThread {
+                 (pass == 0 &&
+                     !layout_context.counter_values.is_empty() &&
+                     reflow_request.stylesheets_changed());
++            if pass == 0 &&
++                dangerous_root_element
++                    .has_selector_flags(ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE)
++            {
++                layout_context.intrinsic_queries = Some(Default::default());
++            }
+             let result = self.layout_styled_tree(
+                 &mut layout_context,
+                 dangerous_root_element,
+@@ -1548,8 +1581,18 @@ impl LayoutThread {
+                 accessibility_damage.as_deref_mut(),
+             );
+             phases.insert(result);
++            if let Some(queries) = layout_context.intrinsic_queries.take() &&
++                let Some(queries) = queries.into_inner()
++            {
++                intrinsic = queries.into_inner();
++            }
+             if pass + 1 == MAX_QUERY_PASSES ||
+-                !update_query_containers(dangerous_root_element, pass)
++                !update_query_containers(
++                    dangerous_root_element,
++                    pass,
++                    &mut layout_context,
++                    &intrinsic,
++                )
+             {
+                 break;
+             }

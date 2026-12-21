@@ -35,3 +35,9 @@ Each row compares adjacent builds on identical URLs. The runs overlap and vary i
 | [cycles](focused/cycles.json.gz) | 74 / 82 (90.24%) | 75 / 82 (91.46%) | 1 | 0 | 1 | 0 | 0 | 0 |
 | [disclosure](focused/disclosure.json.gz) | 75 / 83 (90.36%) | 76 / 83 (91.57%) | 1 | 0 | 1 | 0 | 0 | 0 |
 | [treescope](focused/treescope.json.gz) | 76 / 82 (92.68%) | 78 / 82 (95.12%) | 2 | 0 | 0 | 0 | 0 | 0 |
+| [querycontain](focused/querycontain.json.gz) | 124 / 277 (44.77%) | 126 / 277 (45.49%) | 2 | 0 | 2 | 0 | 5 | 0 |
+| [querysafe](focused/querysafe.json.gz) | 95 / 338 (28.11%) | 163 / 338 (48.22%) | 68 | 0 | 61 | 0 | 373 | 3 |
+| [stylequery](focused/stylequery.json.gz) | 22 / 71 (30.99%) | 52 / 71 (73.24%) | 30 | 0 | 23 | 0 | 207 | 0 |
+| [queryunits](focused/queryunits.json.gz) | 3 / 27 (11.11%) | 23 / 27 (85.19%) | 20 | 0 | 19 | 0 | 53 | 0 |
+| [depth](focused/depth.json.gz) | 39 / 53 (73.58%) | 40 / 53 (75.47%) | 1 | 0 | 1 | 0 | 1 | 0 |
+| [cyclicpadding](focused/cyclicpadding.json.gz) | 40 / 53 (75.47%) | 41 / 53 (77.36%) | 1 | 0 | 0 | 0 | 3 | 0 |
