@@ -1030,3 +1030,9 @@ Later focused checks recovered the file input and popover inside clamped lines, 
 Stage 432 lets the history traversal test reach a state containing ImageData. Reading that state without its object table could stop Servo. Stages 565 and 566 handle missing data as a clone read failure and retain the tables with the live document. State after a full document eviction remains outside this change.
 
 The [77-page comparison](results/focused/historyobjects.json.gz) kept all 70 URL passes and gained 28 passing assertions. The history test now reaches 28 of 29 assertions before timing out on traversal order. It receives no URL pass credit. In a separate same-origin iframe check, the guard alone restored the original pixel values on 0 of 8 traversals. Retaining the table restored them on all 8, including after an earlier result was mutated.
+
+### HTTP status messages
+
+[Fetch](https://fetch.spec.whatwg.org/#concept-response-status-message) exposes the protocol’s reason phrase in both [Response](https://fetch.spec.whatwg.org/#dom-response-statustext) and [XMLHttpRequest](https://xhr.spec.whatwg.org/#the-statustext-attribute). HTTP/2 carries only the [numeric status](https://www.rfc-editor.org/rfc/rfc9113#section-8.3.2). The `httpstatus` patch leaves its message empty and preserves Hyper’s HTTP/1 handling, including custom and empty phrases.
+
+Serve the [two-request check](bench/http-status.html) with a 200 response over HTTP/2. Both messages should be empty. Over HTTP/1.1, add `?reason=OK` on a server that sends the usual phrase. The [Linux comparison](results/focused/httpstatus.json.gz) improved from 14 to 17 passing URLs. The two Fetch contexts and XHR gained 18 passing assertions in total. Separate HTTP/1 probes still returned an empty string for a non-ASCII reason phrase on both builds.

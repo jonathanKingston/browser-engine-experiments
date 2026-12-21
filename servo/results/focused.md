@@ -294,3 +294,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [rootgroup](focused/rootgroup.json.gz) | 5 / 13 (38.46%) | 13 / 13 (100.00%) | 8 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | [areainset](focused/areainset.json.gz) | 4 / 12 (33.33%) | 7 / 12 (58.33%) | 3 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | [nooverflow](focused/nooverflow.json.gz) | 7 / 12 (58.33%) | 12 / 12 (100.00%) | 5 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [httpstatus](focused/httpstatus.json.gz) | 14 / 17 (82.35%) | 17 / 17 (100.00%) | 3 | 0 | 3 | 0 | 18 | 0 | 0 | 0 |
