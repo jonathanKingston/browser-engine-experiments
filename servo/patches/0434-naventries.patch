@@ -1,0 +1,913 @@
+Subject: [PATCH] servo: Expose same-origin Navigation API history entries
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 2a45690ea17a156680868b481506237a0d1fdba6..726aadbd5d7607d5bee6ca638136558f3f4fe734 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -2385,8 +2385,8 @@ impl Document {
+         // TODO
+         // Step 6.4.1. Assert: navigationType is not null.
+         // TODO
+-        // Step 6.4.2. Update the navigation API entries for a same-document navigation given navigation, entry, and navigationType.
+-        // TODO
++        // Step 6.4.2. The caller updated the Navigation API entries together
++        // with the document URL and active session history entry.
+         // Step 6.4.3. Fire an event named popstate at document's relevant global object, using PopStateEvent,
+         // with the state attribute initialized to document's history object's state and hasUAVisualTransition
+         // initialized to true if a visual transition, to display a cached rendered state of the latest entry, was done by the user agent.
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index ac0bb8136210343381de91f61433246ce4fa2dcd..45c4b02a3f5904577e3d4651de88c64d590d3ed1 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -33,9 +33,11 @@ use crate::dom::bindings::structuredclone;
+ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::hashchangeevent::HashChangeEvent;
++use crate::dom::navigation::{Navigation, NavigationHistory};
+ use crate::dom::popstateevent::PopStateEvent;
+ use crate::dom::window::Window;
+ 
++#[derive(Clone, Copy, Eq, PartialEq)]
+ enum PushOrReplace {
+     Push,
+     Replace,
+@@ -50,6 +52,7 @@ pub(crate) struct History {
+     state: Heap<JSVal>,
+     #[no_trace]
+     state_id: Cell<Option<HistoryStateId>>,
++    pub(super) navigation: NavigationHistory,
+ }
+ 
+ impl History {
+@@ -59,6 +62,7 @@ impl History {
+             window: Dom::from_ref(window),
+             state: Heap::default(),
+             state_id: Cell::new(None),
++            navigation: NavigationHistory::default(),
+         }
+     }
+ 
+@@ -70,6 +74,14 @@ impl History {
+ }
+ 
+ impl History {
++    pub(crate) fn navigation_history(&self) -> &NavigationHistory {
++        &self.navigation
++    }
++
++    pub(super) fn navigation(&self, cx: &mut JSContext) -> DomRoot<Navigation> {
++        self.navigation.navigation(cx, &self.window, self)
++    }
++
+     fn traverse_history(&self, direction: TraversalDirection) -> ErrorResult {
+         if !self.window.Document().is_fully_active() {
+             return Err(Error::Security(Some("Document is not fully active".into())));
+@@ -112,8 +124,11 @@ impl History {
+         // Step 11
+         let state_changed = state_id != self.state_id.get();
+         self.state_id.set(state_id);
++        let destination = self.navigation.traversal_target(state_id);
++        // Fragment-only entries have no serialized classic state. Avoid a
++        // synchronous round trip to the resource thread for those entries.
+         let serialized_data = match state_id {
+-            Some(state_id) => {
++            Some(state_id) if destination.is_none_or(|(_, has_state)| has_state) => {
+                 let (tx, rx) =
+                     generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
+                 let _ = self
+@@ -123,7 +138,7 @@ impl History {
+                     .send(CoreResourceMsg::GetHistoryState(state_id, tx));
+                 rx.recv().unwrap()
+             },
+-            None => None,
++            _ => None,
+         };
+ 
+         match serialized_data {
+@@ -150,6 +165,10 @@ impl History {
+             },
+         }
+ 
++        if let Some((index, _)) = destination {
++            self.navigation.traverse(cx, &self.window, index);
++        }
++
+         // TODO: Queue events on DOM Manipulation task source if non-blocking flag is set.
+         // Step 16.1
+         if state_changed {
+@@ -185,6 +204,7 @@ impl History {
+     /// Reuse the same session history steps for fragment and classic history
+     /// updates, including when multiple entries have the same URL.
+     fn update_entry(&self, url: &ServoUrl, behavior: PushOrReplace) -> HistoryStateId {
++        self.navigation.initialize(&self.window);
+         let (state_id, message) = match behavior {
+             PushOrReplace::Push => {
+                 let id = HistoryStateId::new();
+@@ -213,6 +233,7 @@ impl History {
+     /// <https://html.spec.whatwg.org/multipage/#navigate-fragid>
+     pub(crate) fn update_for_fragment_navigation(
+         &self,
++        cx: &mut JSContext,
+         url: &ServoUrl,
+         behavior: NavigationHistoryBehavior,
+     ) {
+@@ -224,9 +245,18 @@ impl History {
+         } else {
+             PushOrReplace::Push
+         };
+-        self.update_entry(url, behavior);
++        let state_id = self.update_entry(url, behavior);
++        self.window.Document().set_url(url.clone());
+         // A fragment navigation has no classic history API state.
+         self.state.set(NullValue());
++        self.navigation.update(
++            cx,
++            &self.window,
++            state_id,
++            url.clone(),
++            behavior == PushOrReplace::Replace,
++            false,
++        );
+     }
+ 
+     pub(crate) fn remove_states(&self, states: Vec<HistoryStateId>) {
+@@ -298,7 +328,7 @@ impl History {
+         // https://github.com/servo/servo/issues/19156
+ 
+         // Step 10
+-        document.set_url(new_url);
++        document.set_url(new_url.clone());
+ 
+         // Step 11
+         rooted!(&in(cx) let mut state = UndefinedValue());
+@@ -316,8 +346,16 @@ impl History {
+         // Step 12
+         self.state.set(state.get());
+ 
+-        // TODO: Step 13 Update Document's latest entry to current entry
+-        // https://github.com/servo/servo/issues/19158
++        // Step 13. Update the current session history entry. Classic history
++        // state and navigation API state are independent.
++        self.navigation.update(
++            cx,
++            &self.window,
++            state_id,
++            new_url,
++            push_or_replace == PushOrReplace::Replace,
++            true,
++        );
+ 
+         Ok(())
+     }
+diff --git a/components/script/dom/window/mod.rs b/components/script/dom/window/mod.rs
+index cd47b1aab46fafcfad8e0f0de8df00904c2ae120..be820482c42c975996d623a6b647ca746e557901 100644
+--- a/components/script/dom/window/mod.rs
++++ b/components/script/dom/window/mod.rs
+@@ -7,6 +7,9 @@ pub(crate) mod dissimilaroriginwindow;
+ pub(crate) mod history;
+ pub(crate) mod layout_image;
+ pub(crate) mod location;
++pub(crate) mod navigation;
++pub(crate) mod navigationcurrententrychangeevent;
++pub(crate) mod navigationhistoryentry;
+ pub(crate) mod screen;
+ pub(crate) mod scrolling_box;
+ pub(crate) mod useractivation;
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..aacb44df698118f61ce7414b83c6364e3be721cb
+--- /dev/null
++++ b/components/script/dom/window/navigation.rs
+@@ -0,0 +1,288 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::reflect_dom_object;
++use servo_base::id::HistoryStateId;
++use servo_url::ServoUrl;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
++    NavigationMethods, NavigationType, NavigationUpdateCurrentEntryOptions,
++};
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::error::{Error, ErrorResult};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot, MutNullableDom};
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::history::History;
++use crate::dom::navigationcurrententrychangeevent::NavigationCurrentEntryChangeEvent;
++use crate::dom::navigationhistoryentry::{NavigationHistoryEntry, NavigationState};
++use crate::dom::window::Window;
++
++/// Keep the session history identity even when the Navigation API has never
++/// been read. Allocate JS wrappers and UUIDs only when an entry is exposed.
++#[derive(JSTraceable, MallocSizeOf)]
++struct HistoryItem {
++    #[no_trace]
++    state_id: Option<HistoryStateId>,
++    #[no_trace]
++    url: ServoUrl,
++    has_classic_state: bool,
++    entry: MutNullableDom<NavigationHistoryEntry>,
++}
++
++#[derive(Default, JSTraceable, MallocSizeOf)]
++pub(super) struct NavigationHistory {
++    navigation: MutNullableDom<Navigation>,
++    entries: DomRefCell<Vec<HistoryItem>>,
++    current: Cell<usize>,
++}
++
++impl NavigationHistory {
++    pub(super) fn navigation(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        history: &History,
++    ) -> DomRoot<Navigation> {
++        self.initialize(window);
++        self.navigation.or_init(|| {
++            reflect_dom_object(
++                cx,
++                Box::new(Navigation {
++                    eventtarget: EventTarget::new_inherited(),
++                    history: Dom::from_ref(history),
++                }),
++                window,
++            )
++        })
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#navigation-has-entries-and-events-disabled>
++    fn disabled(window: &Window) -> bool {
++        let document = window.Document();
++        !document.is_fully_active() ||
++            document.is_initial_about_blank() ||
++            !document.origin().is_tuple()
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#initialize-the-navigation-api-entries-for-a-new-document>
++    pub(super) fn initialize(&self, window: &Window) {
++        if !self.entries.borrow().is_empty() || Self::disabled(window) {
++            return;
++        }
++        self.entries.borrow_mut().push(HistoryItem {
++            state_id: None,
++            url: window.Document().url(),
++            has_classic_state: false,
++            entry: MutNullableDom::default(),
++        });
++    }
++
++    fn entry(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        index: usize,
++    ) -> DomRoot<NavigationHistoryEntry> {
++        let url = {
++            let items = self.entries.borrow();
++            if let Some(entry) = items[index].entry.get() {
++                return entry;
++            }
++            items[index].url.clone()
++        };
++        let entry = NavigationHistoryEntry::new(cx, window, url, index, None, None);
++        self.entries.borrow()[index].entry.set(Some(&entry));
++        entry
++    }
++
++    /// The constellation identifies the destination by session history state,
++    /// not by URL. Check adjacent entries first for back and forward.
++    pub(super) fn traversal_target(&self, id: Option<HistoryStateId>) -> Option<(usize, bool)> {
++        let items = self.entries.borrow();
++        let current = self.current.get();
++        let adjacent = [current.checked_sub(1), Some(current + 1)];
++        let index = adjacent
++            .into_iter()
++            .flatten()
++            .find(|&i| items.get(i).is_some_and(|item| item.state_id == id))
++            .or_else(|| items.iter().position(|item| item.state_id == id))?;
++        Some((index, items[index].has_classic_state))
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#update-the-navigation-api-entries-for-a-same-document-navigation>
++    pub(super) fn traverse(&self, cx: &mut JSContext, window: &Window, index: usize) {
++        if Self::disabled(window) || self.current.get() == index {
++            return;
++        }
++        let previous = self.current.replace(index);
++        if let Some(navigation) = self.navigation.get() {
++            let from = self.entry(cx, window, previous);
++            NavigationCurrentEntryChangeEvent::dispatch(
++                cx,
++                window,
++                navigation.upcast(),
++                Some(NavigationType::Traverse),
++                &from,
++            );
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#update-the-navigation-api-entries-for-a-same-document-navigation>
++    pub(super) fn update(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        state_id: HistoryStateId,
++        url: ServoUrl,
++        replace: bool,
++        has_classic_state: bool,
++    ) {
++        if Self::disabled(window) || self.entries.borrow().is_empty() {
++            return;
++        }
++        let current = self.current.get();
++        let index = if replace { current } else { current + 1 };
++        let item = HistoryItem {
++            state_id: Some(state_id),
++            url,
++            has_classic_state,
++            entry: MutNullableDom::default(),
++        };
++        let navigation = self.navigation.get();
++        let previous = navigation.as_ref().map(|_| self.entry(cx, window, current));
++        if let Some(from) = &previous {
++            let key = replace.then(|| from.key());
++            let state = if has_classic_state {
++                None
++            } else {
++                from.state()
++            };
++            let entry =
++                NavigationHistoryEntry::new(cx, window, item.url.clone(), index, key, state);
++            item.entry.set(Some(&entry));
++        }
++
++        // Commit the new list and detach every removed entry before running
++        // script. Event handlers can synchronously initiate another navigation.
++        let mut disposed = Vec::new();
++        {
++            let mut items = self.entries.borrow_mut();
++            if replace {
++                if let Some(entry) = items[index].entry.get() {
++                    disposed.push(entry);
++                }
++                items[index] = item;
++            } else {
++                disposed.extend(items.drain(index..).filter_map(|item| item.entry.get()));
++                items.push(item);
++            }
++        }
++        self.current.set(index);
++        for entry in &disposed {
++            entry.remove_from_entries();
++        }
++        if let (Some(navigation), Some(from)) = (navigation, previous) {
++            let kind = if replace {
++                NavigationType::Replace
++            } else {
++                NavigationType::Push
++            };
++            NavigationCurrentEntryChangeEvent::dispatch(
++                cx,
++                window,
++                navigation.upcast(),
++                Some(kind),
++                &from,
++            );
++        }
++        for entry in disposed {
++            entry
++                .upcast::<EventTarget>()
++                .fire_event(cx, Atom::from("dispose"));
++        }
++    }
++}
++
++/// <https://html.spec.whatwg.org/multipage/#the-navigation-interface>
++#[dom_struct]
++pub(crate) struct Navigation {
++    eventtarget: EventTarget,
++    history: Dom<History>,
++}
++
++impl NavigationMethods<crate::DomTypeHolder> for Navigation {
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-entries>
++    fn Entries(&self, cx: &mut JSContext) -> Vec<DomRoot<NavigationHistoryEntry>> {
++        let global = self.global();
++        let window = global.as_window();
++        if NavigationHistory::disabled(window) {
++            return Vec::new();
++        }
++        let history = self.history.navigation_history();
++        history.initialize(window);
++        let count = history.entries.borrow().len();
++        (0..count).map(|i| history.entry(cx, window, i)).collect()
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-currententry>
++    fn GetCurrentEntry(&self, cx: &mut JSContext) -> Option<DomRoot<NavigationHistoryEntry>> {
++        let global = self.global();
++        let window = global.as_window();
++        if NavigationHistory::disabled(window) {
++            return None;
++        }
++        let history = self.history.navigation_history();
++        history.initialize(window);
++        Some(history.entry(cx, window, history.current.get()))
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-updatecurrententry>
++    fn UpdateCurrentEntry(
++        &self,
++        cx: &mut JSContext,
++        options: &NavigationUpdateCurrentEntryOptions,
++    ) -> ErrorResult {
++        let entry = self.GetCurrentEntry(cx).ok_or(Error::InvalidState(None))?;
++        // Getters invoked during serialization can change the current entry.
++        // Finish the update on the original entry captured in step 1.
++        let state = NavigationState::serialize(cx, options.state.as_handle_value())?;
++        entry.set_state(state);
++        NavigationCurrentEntryChangeEvent::dispatch(
++            cx,
++            self.global().as_window(),
++            self.upcast(),
++            None,
++            &entry,
++        );
++        Ok(())
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-cangoback>
++    fn CanGoBack(&self) -> bool {
++        !NavigationHistory::disabled(self.global().as_window()) &&
++            self.history.navigation_history().current.get() != 0
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation-cangoforward>
++    fn CanGoForward(&self) -> bool {
++        let history = self.history.navigation_history();
++        !NavigationHistory::disabled(self.global().as_window()) &&
++            history.current.get() + 1 < history.entries.borrow().len()
++    }
++
++    // <https://html.spec.whatwg.org/multipage/#handler-navigation-oncurrententrychange>
++    event_handler!(
++        currententrychange,
++        GetOncurrententrychange,
++        SetOncurrententrychange
++    );
++}
+diff --git a/components/script/dom/window/navigationcurrententrychangeevent.rs b/components/script/dom/window/navigationcurrententrychangeevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e21d269e10d48a53bf813ad73ae215ab6e511286
+--- /dev/null
++++ b/components/script/dom/window/navigationcurrententrychangeevent.rs
+@@ -0,0 +1,101 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
++use crate::dom::bindings::codegen::Bindings::NavigationCurrentEntryChangeEventBinding::{
++    NavigationCurrentEntryChangeEventInit, NavigationCurrentEntryChangeEventMethods,
++};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::event::Event;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::navigationhistoryentry::NavigationHistoryEntry;
++use crate::dom::window::Window;
++
++/// <https://html.spec.whatwg.org/multipage/#the-navigationcurrententrychangeevent-interface>
++#[dom_struct]
++pub(crate) struct NavigationCurrentEntryChangeEvent {
++    event: Event,
++    navigation_type: Option<NavigationType>,
++    from: Dom<NavigationHistoryEntry>,
++}
++
++impl NavigationCurrentEntryChangeEvent {
++    fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        navigation_type: Option<NavigationType>,
++        from: &NavigationHistoryEntry,
++    ) -> DomRoot<Self> {
++        reflect_dom_object_with_proto(
++            cx,
++            Box::new(Self {
++                event: Event::new_inherited(),
++                navigation_type,
++                from: Dom::from_ref(from),
++            }),
++            window,
++            proto,
++        )
++    }
++
++    pub(super) fn dispatch(
++        cx: &mut JSContext,
++        window: &Window,
++        target: &EventTarget,
++        navigation_type: Option<NavigationType>,
++        from: &NavigationHistoryEntry,
++    ) {
++        let event = Self::new(cx, window, None, navigation_type, from);
++        let event = event.upcast::<Event>();
++        event.init_event(Atom::from("currententrychange"), false, false);
++        event.fire(cx, target);
++    }
++}
++
++impl NavigationCurrentEntryChangeEventMethods<crate::DomTypeHolder>
++    for NavigationCurrentEntryChangeEvent
++{
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationcurrententrychangeevent>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &NavigationCurrentEntryChangeEventInit,
++    ) -> DomRoot<Self> {
++        let event = Self::new(cx, window, proto, init.navigationType, &init.from);
++        event.upcast::<Event>().init_event(
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++        );
++        event.upcast::<Event>().set_composed(init.parent.composed);
++        event
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationcurrententrychangeevent-navigationtype>
++    fn GetNavigationType(&self) -> Option<NavigationType> {
++        self.navigation_type
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationcurrententrychangeevent-from>
++    fn From(&self) -> DomRoot<NavigationHistoryEntry> {
++        self.from.as_rooted()
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.event.IsTrusted()
++    }
++}
+diff --git a/components/script/dom/window/navigationhistoryentry.rs b/components/script/dom/window/navigationhistoryentry.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2df8b39b7ce543c108390c9b20513ad553945740
+--- /dev/null
++++ b/components/script/dom/window/navigationhistoryentry.rs
+@@ -0,0 +1,168 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::rc::Rc;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsval::UndefinedValue;
++use js::rust::{HandleValue, MutableHandleValue};
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::reflect_dom_object;
++use servo_constellation_traits::StructuredSerializedData;
++use servo_url::ServoUrl;
++use uuid::Uuid;
++
++use crate::dom::bindings::codegen::Bindings::NavigationHistoryEntryBinding::NavigationHistoryEntryMethods;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::error::{ErrorResult, Fallible};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::{DOMString, USVString};
++use crate::dom::bindings::structuredclone;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::window::Window;
++
++/// Fragment navigations inherit the same serialized state. Sharing the bytes
++/// avoids copying large buffers until a caller actually reads the state.
++#[derive(Clone, MallocSizeOf)]
++pub(super) struct NavigationState {
++    #[conditional_malloc_size_of]
++    data: Rc<StructuredSerializedData>,
++}
++
++impl NavigationState {
++    pub(super) fn serialize(cx: &mut JSContext, value: HandleValue) -> Fallible<Option<Self>> {
++        if value.is_undefined() {
++            return Ok(None);
++        }
++        Ok(Some(Self {
++            data: Rc::new(structuredclone::write(cx, value, None)?),
++        }))
++    }
++
++    pub(super) fn deserialize(
++        state: Option<Self>,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        mut out: MutableHandleValue,
++    ) -> ErrorResult {
++        if let Some(state) = state {
++            // This state is never transferred. Each call returns a fresh copy.
++            structuredclone::read(cx, global, state.data.clone_for_broadcast(), out)?;
++        } else {
++            out.set(UndefinedValue());
++        }
++        Ok(())
++    }
++}
++
++/// <https://html.spec.whatwg.org/multipage/#the-navigationhistoryentry-interface>
++#[dom_struct]
++pub(crate) struct NavigationHistoryEntry {
++    eventtarget: EventTarget,
++    #[no_trace]
++    url: ServoUrl,
++    #[no_trace]
++    key: Uuid,
++    #[no_trace]
++    id: Uuid,
++    index: Cell<i64>,
++    #[no_trace]
++    state: DomRefCell<Option<NavigationState>>,
++}
++
++impl NavigationHistoryEntry {
++    pub(super) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        url: ServoUrl,
++        index: usize,
++        key: Option<Uuid>,
++        state: Option<NavigationState>,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                eventtarget: EventTarget::new_inherited(),
++                url,
++                key: key.unwrap_or_else(Uuid::new_v4),
++                id: Uuid::new_v4(),
++                index: Cell::new(index as i64),
++                state: DomRefCell::new(state),
++            }),
++            window,
++        )
++    }
++
++    fn active(&self) -> bool {
++        self.global().as_window().Document().is_fully_active()
++    }
++
++    pub(super) fn key(&self) -> Uuid {
++        self.key
++    }
++
++    pub(super) fn state(&self) -> Option<NavigationState> {
++        self.state.borrow().clone()
++    }
++
++    pub(super) fn set_state(&self, state: Option<NavigationState>) {
++        *self.state.borrow_mut() = state;
++    }
++
++    pub(super) fn remove_from_entries(&self) {
++        self.index.set(-1);
++    }
++}
++
++impl NavigationHistoryEntryMethods<crate::DomTypeHolder> for NavigationHistoryEntry {
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-url>
++    fn GetUrl(&self) -> Option<USVString> {
++        Some(if self.active() {
++            USVString(self.url.to_string())
++        } else {
++            USVString::new()
++        })
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-key>
++    fn Key(&self) -> DOMString {
++        if self.active() {
++            DOMString::from(self.key.to_string())
++        } else {
++            DOMString::new()
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-id>
++    fn Id(&self) -> DOMString {
++        if self.active() {
++            DOMString::from(self.id.to_string())
++        } else {
++            DOMString::new()
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-index>
++    fn Index(&self) -> i64 {
++        if self.active() { self.index.get() } else { -1 }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-samedocument>
++    fn SameDocument(&self) -> bool {
++        self.active()
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigationhistoryentry-getstate>
++    fn GetState(&self, cx: &mut JSContext, out: MutableHandleValue) -> ErrorResult {
++        let state = if self.active() { self.state() } else { None };
++        NavigationState::deserialize(state, cx, &self.global(), out)
++    }
++
++    // <https://html.spec.whatwg.org/multipage/#handler-navigationhistoryentry-ondispose>
++    event_handler!(dispose, GetOndispose, SetOndispose);
++}
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index ea97b63ae4e2d8c41b060d0dc0621c41e6839da0..79959bba00f3d1a82fe18a9e05c250c814d64cb8 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -176,6 +176,7 @@ use crate::dom::medialist::MediaList;
+ use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
+ use crate::dom::mediaquerylistevent::MediaQueryListEvent;
+ use crate::dom::messageevent::MessageEvent;
++use crate::dom::navigation::Navigation;
+ use crate::dom::navigator::Navigator;
+ use crate::dom::node::focus::FocusTrigger;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+@@ -1654,6 +1655,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         self.Document().history(cx)
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigation>
++    fn Navigation(&self, cx: &mut JSContext) -> DomRoot<Navigation> {
++        self.History(cx).navigation(cx)
++    }
++
+     /// <https://w3c.github.io/IndexedDB/#factory-interface>
+     fn IndexedDB(&self, cx: &mut JSContext) -> DomRoot<IDBFactory> {
+         self.upcast::<GlobalScope>().ensure_indexeddb_factory(cx)
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 50699bb36e382c5c93db4d7180d9e1fecf71dd65..6a70d69302930146980271dcba337597d0d4a39e 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -349,13 +349,11 @@ fn navigate_to_fragment(
+     // Step 9. Let scriptHistoryIndex be history's index.
+     // Step 10. Let scriptHistoryLength be history's length.
+     // Step 11. If historyHandling is "push", then:
+-    // Step 13. Set navigable's active session history entry to historyEntry.
++    // Steps 12–13. Update the document URL and active session history entry.
++    let old_url = doc.url();
+     window
+         .History(cx)
+-        .update_for_fragment_navigation(url, history_handling);
+-    // Step 12. Set navigable's active document's URL to url.
+-    let old_url = doc.url();
+-    doc.set_url(url.clone());
++        .update_for_fragment_navigation(cx, url, history_handling);
+     // Step 14. Update document for history step application given navigable's active document,
+     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
+     doc.update_document_for_history_step_application(cx, &old_url, url);
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index e5d04ae975323a0c126e5dae3f5f182838cd6fd4..50881956f7a8bd3029ec65607ef358cad0bea745 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1315,6 +1315,14 @@ DOMInterfaces = {
+     ],
+ },
+ 
++'Navigation': {
++    'cx': ['Entries', 'GetCurrentEntry', 'UpdateCurrentEntry'],
++},
++
++'NavigationHistoryEntry': {
++    'cx': ['GetState'],
++},
++
+ 'NavigationPreloadManager': {
+     'realm': ['Disable', 'Enable', 'GetState', 'SetHeaderValue'],
+ },
+@@ -2076,6 +2084,7 @@ DOMInterfaces = {
+         'Location',
+         'MatchMedia',
+         'NamedGetter',
++        'Navigation',
+         'Navigator',
+         'Open',
+         'PageXOffset',
+diff --git a/components/script_bindings/webidls/Navigation.webidl b/components/script_bindings/webidls/Navigation.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..d664ac7a881fee8a40a2cb36bee97fdce922a2d2
+--- /dev/null
++++ b/components/script_bindings/webidls/Navigation.webidl
+@@ -0,0 +1,27 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://html.spec.whatwg.org/multipage/#the-navigation-interface
++[Exposed=Window]
++interface Navigation : EventTarget {
++  sequence<NavigationHistoryEntry> entries();
++  readonly attribute NavigationHistoryEntry? currentEntry;
++  [Throws] undefined updateCurrentEntry(NavigationUpdateCurrentEntryOptions options);
++
++  readonly attribute boolean canGoBack;
++  readonly attribute boolean canGoForward;
++
++  attribute EventHandler oncurrententrychange;
++};
++
++dictionary NavigationUpdateCurrentEntryOptions {
++  required any state;
++};
++
++enum NavigationType {
++  "push",
++  "replace",
++  "reload",
++  "traverse"
++};
+diff --git a/components/script_bindings/webidls/NavigationCurrentEntryChangeEvent.webidl b/components/script_bindings/webidls/NavigationCurrentEntryChangeEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca51ea3e96395464bcb12dd8026c42fd7567506e
+--- /dev/null
++++ b/components/script_bindings/webidls/NavigationCurrentEntryChangeEvent.webidl
+@@ -0,0 +1,17 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://html.spec.whatwg.org/multipage/#the-navigationcurrententrychangeevent-interface
++[Exposed=Window]
++interface NavigationCurrentEntryChangeEvent : Event {
++  constructor(DOMString type, NavigationCurrentEntryChangeEventInit eventInitDict);
++
++  readonly attribute NavigationType? navigationType;
++  readonly attribute NavigationHistoryEntry from;
++};
++
++dictionary NavigationCurrentEntryChangeEventInit : EventInit {
++  NavigationType? navigationType = null;
++  required NavigationHistoryEntry from;
++};
+diff --git a/components/script_bindings/webidls/NavigationHistoryEntry.webidl b/components/script_bindings/webidls/NavigationHistoryEntry.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..3650690c56a2f03500f1d1d4cb9dac13c45ac708
+--- /dev/null
++++ b/components/script_bindings/webidls/NavigationHistoryEntry.webidl
+@@ -0,0 +1,17 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://html.spec.whatwg.org/multipage/#the-navigationhistoryentry-interface
++[Exposed=Window]
++interface NavigationHistoryEntry : EventTarget {
++  readonly attribute USVString? url;
++  readonly attribute DOMString key;
++  readonly attribute DOMString id;
++  readonly attribute long long index;
++  readonly attribute boolean sameDocument;
++
++  [Throws] any getState();
++
++  attribute EventHandler ondispose;
++};
+diff --git a/components/script_bindings/webidls/Window.webidl b/components/script_bindings/webidls/Window.webidl
+index b39784e1ad1d660dddaa458c9a16ff8aaeb1a0df..f77279b702839cad1dae7cf26d79fa60d9822982 100644
+--- a/components/script_bindings/webidls/Window.webidl
++++ b/components/script_bindings/webidls/Window.webidl
+@@ -15,6 +15,7 @@
+   [PutForwards=href, LegacyUnforgeable, CrossOriginReadable, CrossOriginWritable]
+     readonly attribute Location location;
+   readonly attribute History history;
++  [Replaceable] readonly attribute Navigation navigation;
+   readonly attribute CustomElementRegistry customElements;
+   //[Replaceable] readonly attribute BarProp locationbar;
+   //[Replaceable] readonly attribute BarProp menubar;
