@@ -1,0 +1,226 @@
+Subject: [PATCH] servo: Order disassociated effects with script animations
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 7d0cfc5041fb3f771c1bb5fef14f5669f35aae54..f41c81f211147546faaa91e70497a90e244af93b 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ use std::cmp::Ordering;
+ 
++use cssparser::ToCss;
+ use dom_struct::dom_struct;
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+@@ -68,7 +69,15 @@ enum PendingTask {
+ 
+ thread_local! {
+     // Objects in different same-origin documents can share a target.
+-    static ANIMATION_SEQUENCE: Cell<u64> = const { Cell::new(0) };
++    static ANIMATION_SEQUENCE: Cell<u64> = const { Cell::new(1) };
++}
++
++fn next_animation_sequence() -> u64 {
++    ANIMATION_SEQUENCE.with(|next| {
++        let sequence = next.get();
++        next.set(sequence.wrapping_add(1).max(1));
++        sequence
++    })
+ }
+ 
+ pub(crate) enum StylePlayback {
+@@ -95,6 +104,7 @@ pub(crate) struct StyleCompositeOrder<'a> {
+     pub(crate) pseudo: Option<PseudoElement>,
+     pub(crate) order: usize,
+     pub(crate) transition_property: Option<&'a str>,
++    pub(crate) canceled_animation: bool,
+ }
+ 
+ impl StyleCompositeOrder<'_> {
+@@ -125,11 +135,16 @@ impl StyleCompositeOrder<'_> {
+             None => 0,
+             Some(PseudoElement::Marker) => 1,
+             Some(PseudoElement::Before) => 2,
+-            Some(PseudoElement::After) => 3,
+-            _ => 4,
++            Some(PseudoElement::After) => 4,
++            _ => 3,
+         };
+         pseudo_order(self.pseudo)
+             .cmp(&pseudo_order(other.pseudo))
++            .then_with(|| match (self.pseudo, other.pseudo) {
++                (Some(a), Some(b)) if a != b => a.to_css_string().cmp(&b.to_css_string()),
++                _ => Ordering::Equal,
++            })
++            .then_with(|| other.canceled_animation.cmp(&self.canceled_animation))
+             .then_with(|| self.order.cmp(&other.order))
+             .then_with(|| self.transition_property.cmp(&other.transition_property))
+     }
+@@ -183,7 +198,7 @@ pub(crate) struct Animation {
+     event_target: EventTarget,
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#global-animation-list>
+-    sequence: u64,
++    sequence: Cell<u64>,
+     registered_target: MutNullableDom<Element>,
+     /// <https://drafts.csswg.org/web-animations-1/#replace-state>
+     replace_state: Cell<AnimationReplaceState>,
+@@ -238,11 +253,7 @@ impl Animation {
+     pub(crate) fn new_inherited() -> Self {
+         Self {
+             event_target: EventTarget::new_inherited(),
+-            sequence: ANIMATION_SEQUENCE.with(|next| {
+-                let sequence = next.get();
+-                next.set(sequence.wrapping_add(1));
+-                sequence
+-            }),
++            sequence: Cell::new(next_animation_sequence()),
+             registered_target: Default::default(),
+             replace_state: Cell::new(AnimationReplaceState::Active),
+             sampled_effect: Cell::new(None),
+@@ -387,8 +398,16 @@ impl Animation {
+         }
+     }
+ 
++    fn disassociate_from_style(&self) {
++        if self.style_association.borrow_mut().take().is_some() {
++            // Disassociated CSS animations and transitions enter the global
++            // list the next time they leave the idle state.
++            self.sequence.set(0);
++        }
++    }
++
+     pub(crate) fn canceled_by_style(&self, cx: &mut JSContext) {
+-        *self.style_association.borrow_mut() = None;
++        self.disassociate_from_style();
+         self.Cancel(cx);
+     }
+ 
+@@ -397,6 +416,7 @@ impl Animation {
+             owner: style.owner.upcast(),
+             pseudo: style.pseudo,
+             order: style.order,
++            canceled_animation: false,
+             transition_property: self
+                 .downcast::<CSSTransition>()
+                 .map(|transition| &**transition.transition_property()),
+@@ -404,6 +424,10 @@ impl Animation {
+     }
+ 
+     pub(crate) fn compare_with_style(&self, no_gc: &NoGC, other: &StyleCompositeOrder) -> Ordering {
++        // A transition retains its animation class after losing its owner.
++        if self.is::<CSSTransition>() && other.transition_property.is_none() {
++            return Ordering::Less;
++        }
+         self.style_association
+             .borrow()
+             .as_ref()
+@@ -414,13 +438,18 @@ impl Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#animation-composite-order>
+     pub(crate) fn composite_order(&self, no_gc: &NoGC, other: &Self) -> Ordering {
++        let transition = self.is::<CSSTransition>();
++        let other_transition = other.is::<CSSTransition>();
++        if transition != other_transition {
++            return other_transition.cmp(&transition);
++        }
+         let a = self.style_association.borrow();
+         let b = other.style_association.borrow();
+         match (a.as_ref(), b.as_ref()) {
+             (Some(a), Some(b)) => self.style_order(a).compare(no_gc, &other.style_order(b)),
+             (Some(_), None) => Ordering::Less,
+             (None, Some(_)) => Ordering::Greater,
+-            (None, None) => self.sequence.cmp(&other.sequence),
++            (None, None) => self.sequence.get().cmp(&other.sequence.get()),
+         }
+     }
+ 
+@@ -524,10 +553,11 @@ impl Animation {
+             animations = Self::replacement_candidates(cx.no_gc(), target);
+         }
+ 
+-        // Only animations without a CSS owner are replaceable, so composite
+-        // order is their creation order. Accumulate coverage from the top of
+-        // the effect stack, separately for the element and each pseudo.
+-        animations.sort_unstable_by_key(|animation| animation.sequence);
++        // Only effects without a CSS owner are replaceable. Detached
++        // transitions sort before the other effects on the global list.
++        animations.sort_unstable_by_key(|animation| {
++            (!animation.is::<CSSTransition>(), animation.sequence.get())
++        });
+         let mut coverage: SmallVec<
+             [(
+                 Option<AnimationPseudo>,
+@@ -584,6 +614,9 @@ impl Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#relevant-animations>
+     fn update_target_registration(&self, no_gc: &NoGC) {
++        if self.sequence.get() == 0 && self.play_state() != AnimationPlayState::Idle {
++            self.sequence.set(next_animation_sequence());
++        }
+         let target = self
+             .associated_effect
+             .get_unrooted(no_gc)
+@@ -644,12 +677,14 @@ impl Animation {
+     }
+ 
+     fn effect_order(&self, style: Option<&StyleAssociation>) -> ScriptOrder {
++        let sequence = self.sequence.get();
+         match style {
+             Some(style) if self.is::<CSSTransition>() => {
+-                ScriptOrder::Transition(style.order, self.sequence)
++                ScriptOrder::Transition(style.order, sequence)
+             },
+-            Some(style) => ScriptOrder::Animation(style.order, self.sequence),
+-            None => ScriptOrder::Script(self.sequence),
++            Some(style) => ScriptOrder::Animation(style.order, sequence),
++            None if self.is::<CSSTransition>() => ScriptOrder::DetachedTransition(sequence),
++            None => ScriptOrder::Script(sequence),
+         }
+     }
+ 
+@@ -723,7 +758,10 @@ impl Animation {
+         // advanced. A single effect with properties cannot be covered.
+         if self.hold_time.get().is_some() &&
+             self.start_time.get().is_some() &&
+-            matches!(order, ScriptOrder::Script(_)) &&
++            matches!(
++                order,
++                ScriptOrder::Script(_) | ScriptOrder::DetachedTransition(_)
++            ) &&
+             (!effect.has_properties() ||
+                 target
+                     .rare_data()
+@@ -1564,7 +1602,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     // <https://drafts.csswg.org/web-animations-1/#dom-animation-oncancel>
+     event_handler!(cancel, GetOncancel, SetOncancel);
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-onremove>
++    // <https://drafts.csswg.org/web-animations-1/#dom-animation-onremove>
+     event_handler!(remove, GetOnremove, SetOnremove);
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-replacestate>
+@@ -1667,7 +1705,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             );
+         }
+         if self.is::<CSSTransition>() {
+-            *self.style_association.borrow_mut() = None;
++            self.disassociate_from_style();
+         }
+         if self.play_state() != AnimationPlayState::Idle {
+             if self.pending_task.take().is_some() {
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index a135fe770a289e854166226424001526e9a8db44..38b7e1b1b6bbeba132462fff877b2f77707f0670 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -1403,6 +1403,10 @@ impl TransitionOrAnimationEvent {
+             owner,
+             pseudo: self.pseudo_element,
+             order: self.order,
++            canceled_animation: matches!(
++                self.event_type,
++                TransitionOrAnimationEventType::AnimationCancel
++            ),
+             transition_property: self
+                 .event_type
+                 .is_transition_event()
