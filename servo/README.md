@@ -1036,3 +1036,9 @@ The [77-page comparison](results/focused/historyobjects.json.gz) kept all 70 URL
 [Fetch](https://fetch.spec.whatwg.org/#concept-response-status-message) exposes the protocol’s reason phrase in both [Response](https://fetch.spec.whatwg.org/#dom-response-statustext) and [XMLHttpRequest](https://xhr.spec.whatwg.org/#the-statustext-attribute). HTTP/2 carries only the [numeric status](https://www.rfc-editor.org/rfc/rfc9113#section-8.3.2). The `httpstatus` patch leaves its message empty and preserves Hyper’s HTTP/1 handling, including custom and empty phrases.
 
 Serve the [two-request check](bench/http-status.html) with a 200 response over HTTP/2. Both messages should be empty. Over HTTP/1.1, add `?reason=OK` on a server that sends the usual phrase. The [Linux comparison](results/focused/httpstatus.json.gz) improved from 14 to 17 passing URLs. The two Fetch contexts and XHR gained 18 passing assertions in total. Separate HTTP/1 probes still returned an empty string for a non-ASCII reason phrase on both builds.
+
+### WebDriver option clicks
+
+[Element Click](https://w3c.github.io/webdriver/#element-click) fires `input` before it reads the option’s selectedness. A single-select control selects the target option. A multi-select control toggles it. The `singleoption` patch reads both properties after synchronous listeners run.
+
+In the [required select](bench/webdriver-option.html), send two WebDriver Element Click commands to `#target`. The first click should log `input 0 false` followed by `change 1 true`. The second click should leave the selection unchanged without another `change` event. The [Linux comparison](results/focused/singleoption.json.gz) improved from five to six passing URLs and gained five passing assertions in `element_click/select.py`.
