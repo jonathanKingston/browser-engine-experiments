@@ -9,12 +9,13 @@ import json
 import lzma
 from pathlib import Path
 
-from parity import browser_pass, same_urls, score, table, work_queue
+from parity import browser_pass, changes, same_urls, score, table, work_queue
 from setup import ROOT
 
 DATA = ROOT / "servo"
 RESULTS = DATA / "results"
 PINS = json.loads((DATA / "pins.json").read_text())
+PREVIOUS = json.loads((DATA / "previous.json").read_text())
 BROWSERS = json.loads((RESULTS / "browsers.json").read_text())
 REFERENCE = RESULTS / "reference.tsv.gz"
 FULL = RESULTS / "full"
@@ -105,14 +106,33 @@ def reference():
     return servo, browsers
 
 
-def source_pins():
-    return {"base": {repo: PINS[repo] for repo in ("servo", "stylo")},
-            **{stage["name"]: stage["trees"] for stage in PINS["patches"]}}
+def previous_pins():
+    """Rebuild the old series from the same patch files and its original Servo trees."""
+    stages = PINS["patches"][:len(PREVIOUS["trees"])]
+    names = [stage["name"] for stage in stages]
+    if names != list(PREVIOUS["trees"]) or names[-1] != PREVIOUS["through"]:
+        raise ValueError("Changed historical stage order")
+    patches = [{**stage, "trees": {**stage["trees"], "servo": PREVIOUS["trees"][stage["name"]]}}
+               for stage in stages]
+    return {**PINS, "servo": PREVIOUS["servo"], "patches": patches}
+
+
+def source_pins(pins=PINS):
+    return {"base": {repo: pins[repo] for repo in ("servo", "stylo")},
+            **{stage["name"]: stage["trees"] for stage in pins["patches"]}}
+
+
+def full_sources():
+    sources = source_pins()
+    historical = source_pins(previous_pins())
+    for name in PREVIOUS["full_runs"]:
+        sources[name] = historical[name]
+    return sources
 
 
 def local_runs(directory=FULL):
     """Rebuild full runs in patch order. Only changed rows are stored after base."""
-    sources = source_pins()
+    sources = full_sources()
     stages = list(sources)
     previous = {}
     parent = None
@@ -167,6 +187,65 @@ def passing(results):
     return {test for test, status in results.items() if status == "PASS"}
 
 
+REBASE_DELTAS = (("upstream", 0, 2), ("local-old", 0, 1), ("local-new", 2, 3), ("patched", 1, 3))
+REBASE_SUITES = {
+    "upstreamfocus": "Upstream areas",
+    "pincontrol": "Shared source files",
+    "rtcconfig": "WebRTC enabled",
+    "glfocus": "Khronos WebGL",
+}
+
+
+def rebase_runs(path=RESULTS / "rebase.json.gz"):
+    raw = gzip.decompress(path.read_bytes())
+    if hashlib.sha256(raw).hexdigest() != PREVIOUS["rebase_sha256"]:
+        raise ValueError("Unexpected rebase report hash")
+    report = json.loads(raw)
+    pins = (source_pins(previous_pins()), source_pins())
+    sources = [p[stage] for p in pins for stage in ("base", PREVIOUS["comparison"])]
+    if report["wpt"] != PINS["wpt"] or report["sources"] != sources:
+        raise ValueError("Wrong sources for the rebase comparison")
+    for name in REBASE_SUITES:
+        # Each of the other three runs is relative to the unpatched old pin.
+        base, patched, upstream, rebased = report["suites"][name]
+        runs = [base, *({**base, **delta} for delta in (patched, upstream, rebased))]
+        for run in runs[1:]:
+            same_urls(base, run)
+        yield name, runs
+
+
+def rebase_table():
+    def delta(before, after):
+        gains = [0, 0]
+        losses = [0, 0]
+        for _, _, occurrence, left, right in changes(before, after):
+            index = int(bool(occurrence))
+            gains[index] += right == "PASS"
+            losses[index] += left == "PASS"
+        return ", ".join(f"+{g}/−{l}" for g, l in zip(gains, losses))
+
+    lines = [
+        "## Focused rebase comparison", "",
+        f"Both patched builds stop at `{PREVIOUS['comparison']}`. "
+        f"[Old Servo](https://github.com/servo/servo/tree/{PREVIOUS['servo']}) and "
+        f"[new Servo](https://github.com/servo/servo/tree/{PINS['servo']}) use the same WPT pin. "
+        "Each change cell shows URL gains/losses, then assertion gains/losses. "
+        "These [focused results](rebase.json.gz) do not update the full score.", "",
+        "| Selection | Old base | Old patched | New base | New patched | Upstream alone | "
+        "Local on old | Local on new | Patched change |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, runs in rebase_runs():
+        title = REBASE_SUITES[name]
+        cells = [score(rows.keys(), {t for t, row in rows.items() if row[0] == "PASS"})
+                 for rows in runs]
+        cells += [delta(runs[i], runs[j]) for _, i, j in REBASE_DELTAS]
+        lines.append(f"| {title} | " + " | ".join(cells) + " |")
+    return [*lines, "",
+            "The first two rows use benchmark settings. WebRTC uses an extra preference. "
+            "The Khronos suite is outside the shared inventory. Selections overlap.", ""]
+
+
 def render(runs, browsers):
     priority, broader = targets(browsers)
     ladybird = browsers["ladybird"]
@@ -201,9 +280,11 @@ def render(runs, browsers):
         f"Of the {len(priority - passed):,} priority gaps, "
         f"{len((priority - passed) & ladybird):,} also pass in Ladybird. "
         "See [scores by area](areas.csv) and [reproduction instructions](../README.md).", "",
+        *rebase_table(),
         "## Local runs", "",
         "Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. "
-        "Base is the unpatched local build. Compare local stages to that build. The public runs use "
+        "The full runs from base through tryorder use the original Servo revision. "
+        "Later full runs include upstream changes. The public runs use "
         "different platforms and builds. The [run index](full/runs.json) pins each compressed report "
         "by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.", "",
         "## Public runs", "",
@@ -228,7 +309,19 @@ def main():
     group.add_argument("--import-reports", type=Path, metavar="DIR")
     group.add_argument("--check", action="store_true")
     group.add_argument("--queue", action="store_true", help="print an include-file in priority order")
+    group.add_argument("--rebase-urls", choices=REBASE_SUITES)
+    group.add_argument("--rebase-changes", choices=REBASE_SUITES)
     args = parser.parse_args()
+    if args.rebase_urls or args.rebase_changes:
+        runs = dict(rebase_runs())[args.rebase_urls or args.rebase_changes]
+        if args.rebase_urls:
+            for test in sorted(runs[0]):
+                print("/" + test)
+        else:
+            for label, i, j in REBASE_DELTAS:
+                for change in changes(runs[i], runs[j]):
+                    print(json.dumps([label, *change], ensure_ascii=False))
+        return
     if args.import_reports:
         raw = build_reference(args.import_reports)
         if hashlib.sha256(raw).hexdigest() != PINS["reference_sha256"]:

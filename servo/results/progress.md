@@ -16,9 +16,22 @@ Servo passes 2,790 URLs that Ladybird misses. Ladybird passes 13,516 that Servo 
 
 Of the 13,026 priority gaps, 9,184 also pass in Ladybird. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
 
+## Focused rebase comparison
+
+Both patched builds stop at `columnlegend`. [Old Servo](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) and [new Servo](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) use the same WPT pin. Each change cell shows URL gains/losses, then assertion gains/losses. These [focused results](rebase.json.gz) do not update the full score.
+
+| Selection | Old base | Old patched | New base | New patched | Upstream alone | Local on old | Local on new | Patched change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Upstream areas | 63 / 123 (51.22%) | 63 / 123 (51.22%) | 63 / 123 (51.22%) | 63 / 123 (51.22%) | +0/−0, +0/−0 | +0/−0, +0/−0 | +0/−0, +0/−0 | +0/−0, +0/−0 |
+| Shared source files | 24 / 75 (32.00%) | 61 / 75 (81.33%) | 24 / 75 (32.00%) | 61 / 75 (81.33%) | +0/−0, +0/−0 | +37/−0, +181/−0 | +37/−0, +181/−0 | +0/−0, +0/−0 |
+| WebRTC enabled | 1 / 15 (6.67%) | 1 / 15 (6.67%) | 6 / 15 (40.00%) | 6 / 15 (40.00%) | +5/−0, +113/−0 | +0/−0, +0/−0 | +0/−0, +0/−0 | +5/−0, +113/−0 |
+| Khronos WebGL | 10 / 15 (66.67%) | 10 / 15 (66.67%) | 10 / 15 (66.67%) | 10 / 15 (66.67%) | +0/−0, +1/−0 | +0/−0, +0/−0 | +0/−0, +0/−0 | +0/−0, +1/−0 |
+
+The first two rows use benchmark settings. WebRTC uses an extra preference. The Khronos suite is outside the shared inventory. Selections overlap.
+
 ## Local runs
 
-Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. Base is the unpatched local build. Compare local stages to that build. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
+Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. The full runs from base through tryorder use the original Servo revision. Later full runs include upstream changes. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
 
 ## Public runs
 
