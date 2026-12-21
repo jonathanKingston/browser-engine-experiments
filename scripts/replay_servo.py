@@ -6,10 +6,14 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from servo_score import DATA, PINS
+from servo_score import DATA, PINS, source_pins
 from setup import checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
+TAFFY_URL = "https://github.com/DioxusLabs/taffy.git"
+TAFFY_PACKAGE = b'\nname = "taffy"\nversion = "0.17.0"\n'
+TAFFY_SOURCE = (b'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                b'checksum = "53d148f24fdaab91dc43a46c92c0f7e5723ed36d5a6b1f3c7bda93203420a574"\n')
 STYLO = {
     "selectors": "selectors",
     "servo_arc": "servo_arc",
@@ -35,40 +39,50 @@ def verify(repo, revision, tree):
 
 
 def prepare(out, sources=None, through=None):
-    """Resume only from a known pair of Git trees. Never reset a checkout."""
+    """Resume only from known Git trees. Never reset a checkout."""
     stages = PINS["patches"]
     names = ["base"] + [stage["name"] for stage in stages]
     end = names.index(through) if through else len(stages)
+    repos = SOURCES.copy()
+    if "taffy" in source_pins()[names[end]]:
+        repos["taffy"] = TAFFY_URL
     trees = {}
-    for name, url in SOURCES.items():
+    for name, url in repos.items():
         repo = out / name
         if not repo.exists():
             checkout(repo, sources / name if sources else url, PINS[name])
         trees[name] = git(repo, "write-tree")
 
-    base = {name: git(out / name, "rev-parse", "HEAD^{tree}") for name in SOURCES}
-    start = [base, *(stage["trees"] for stage in stages)].index(trees)
+    base = {name: git(out / name, "rev-parse", "HEAD^{tree}") for name in repos}
+    # A dependency added later must still be pristine at earlier stages.
+    expected = [base, *({**base, **stage["trees"]} for stage in stages)]
+    start = expected.index(trees)
     if start > end:
         raise ValueError("Use a new directory for an earlier stage")
-    for name in SOURCES:
+    for name in repos:
         verify(out / name, PINS[name], trees[name])
-    for stage in stages[start:end]:
+    for index, stage in enumerate(stages[start:end], start + 1):
         for name, patch in stage["files"].items():
             git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
             git(out / name, "diff", "--cached", "--check")
-        for name in SOURCES:
-            verify(out / name, PINS[name], stage["trees"][name])
+        for name in repos:
+            verify(out / name, PINS[name], expected[index][name])
         print("Verified", stage["name"])
     return names[end]
 
 
-def local_lock(lock):
+def local_lock(lock, taffy=False):
     # Cargo path dependencies have no source line. Leave every version and
     # all other sources alone, then ask Cargo to enforce the resulting lock.
     rev = PINS["stylo"]
     source = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
     if lock.count(source) != len(STYLO):
         raise ValueError("Unexpected locked Stylo crates")
+    if taffy:
+        package = TAFFY_PACKAGE + TAFFY_SOURCE
+        if lock.count(package) != 1:
+            raise ValueError("Unexpected locked Taffy crate")
+        lock = lock.replace(package, TAFFY_PACKAGE)
     return lock.replace(source, b"")
 
 
@@ -79,13 +93,17 @@ def build(out, name, jobs):
     for crate, directory in STYLO.items():
         path = json.dumps(str(out / "stylo" / directory))
         lines.append(f"{crate} = {{ path = {path} }}")
+    taffy = "taffy" in source_pins()[name]
+    if taffy:
+        path = json.dumps(str(out / "taffy"))
+        lines.extend(["[patch.crates-io]", f"taffy = {{ path = {path} }}"])
     config.write_text("\n".join(lines) + "\n")
     lock = engine / "Cargo.lock"
     original = lock.read_bytes()
     env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
     try:
-        lock.write_bytes(local_lock(original))
+        lock.write_bytes(local_lock(original, taffy))
         subprocess.run(["./mach", "build", "-r", "--media-stack", "dummy", "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     finally:
@@ -98,7 +116,7 @@ def build(out, name, jobs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--sources", type=Path, help="read pins from local servo and stylo clones")
+    parser.add_argument("--sources", type=Path, help="read pins from local source clones")
     parser.add_argument("--through", choices=["base", *(s["name"] for s in PINS["patches"])])
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--jobs", type=int, default=12)
