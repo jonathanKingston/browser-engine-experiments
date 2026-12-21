@@ -12,9 +12,10 @@ newer baseline calculations. The column patch omits a formatting change already
 in #63. Conditional hiding uses bit 24 alongside MathML's bit 23.
 
 Stage 457 already implements #76. The second candidate adds #83 with its
-adapted loader from `d45b3d43`, the #84 getter and that kit’s reviewed XML
-matching and SVG text count candidates. The latter two are provisional. Each
-modified input and output file matches its reviewed digest. The loader keeps
+adapted loader from `d45b3d43`, the #84 getter, #86 XML
+matching, the kit’s provisional SVG text count candidate and #87 zero-size
+font metrics. This run stops at PR #87. The kit’s XML edits match #86. The
+object, XML and SVG files match the kit’s reviewed before and after hashes. The loader keeps
 the image code from stages 502 and 530. The Linux stack that lacked it timed
 out in all three #84 invalid PNG runs. Keep this regression open until matched
 repeats verify both event order and fallback. No integration test authorizes a
@@ -32,19 +33,19 @@ directory and save the three executables.
 ```sh
 out="$PWD/.runs/linux"
 runner="$PWD/.runs/runner/scripts"
-for stage in clampbutton iframesvg textcount
+for stage in clampbutton iframesvg zerometrics
 do
   python3 "$runner/replay_servo.py" --out "$out" --through "$stage" --build --jobs 4
   sha256sum "$out/servo/target/release/$stage"
 done
 ```
 
-Use the same four workers for both sides. Run each of the [eight lists](urls)
+Use the same four workers for both sides. Run each of the [nine lists](urls)
 serially on the pinned product. The lists include the exact selections for the
 ten Linux PRs, the history comparison, the 67 earlier full-run flags, crash
 and font repeats, and nearby controls. They are disjoint. The original five lists cover 2,241
-URLs. The objects, raster and parsing lists add 768. Compare the first five
-against `iframesvg` and the combined selection against `textcount`. Keep the
+URLs. The objects, raster and parsing lists add 768. The remaining XML and font controls add 70. Compare the first five
+against `iframesvg` and the combined selection against `zerometrics`. Keep the
 earlier reports available to isolate changes introduced by the second group. For each list, pass
 the same path to both invocations of `servo_wpt.py --urls`. Keep each raw JSON
 and its log with the same stem. Set `GIT_DIR` and `GIT_WORK_TREE` to the WPT
