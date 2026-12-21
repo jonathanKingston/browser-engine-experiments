@@ -1,0 +1,361 @@
+Subject: [PATCH] servo: Parse style values with property-specific grammar and list handling
+
+diff --git a/components/script/dom/css/cssstylevalue.rs b/components/script/dom/css/cssstylevalue.rs
+index 4e26c6375c4139ae4a709b3381fc19429c58743e..809b5d89104e3ae095f96b81e0b773994a72e566 100644
+--- a/components/script/dom/css/cssstylevalue.rs
++++ b/components/script/dom/css/cssstylevalue.rs
+@@ -7,28 +7,152 @@ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_url::ServoUrl;
++use style::context::QuirksMode;
++use style::custom_properties::VariableValue;
++use style::properties::{
++    CSSWideKeyword, Importance, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
++    SourcePropertyDeclaration, parse_one_declaration_into,
++};
++use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
++use style::typed_om::{ToTyped, TypedValue, TypedValueList};
++use style_traits::ParsingMode;
+ 
+ use super::csskeywordvalue::CSSKeywordValue;
+ use super::cssnumericvalue::CSSNumericValue;
+ use super::cssunparsedvalue::CSSUnparsedValue;
++use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
++use crate::dom::bindings::codegen::Bindings::CSSKeywordValueBinding::CSSKeywordValueMethods;
+ use crate::dom::bindings::codegen::Bindings::CSSStyleValueBinding::CSSStyleValueMethods;
++use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::DomRoot;
+-use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::globalscope::GlobalScope;
+ 
++/// Snapshot the Stylo value before creating DOM objects, so no stylesheet
++/// lock needs to be held across allocations or a garbage collection.
++pub(super) enum PropertyValue {
++    Typed(TypedValueList),
++    Unsupported(String),
++}
++
++impl PropertyValue {
++    pub(super) fn from_typed(list: TypedValueList) -> Option<Self> {
++        if list.values.is_empty() ||
++            list.values
++                .iter()
++                .any(|value| matches!(value, TypedValue::Image(_) | TypedValue::Transform(_)))
++        {
++            return None;
++        }
++        Some(Self::Typed(list))
++    }
++
++    pub(super) fn from_block(block: &PropertyDeclarationBlock, id: &PropertyId) -> Option<Self> {
++        if let Some(typed) = block
++            .property_value_to_typed_value_list(id)
++            .ok()?
++            .and_then(Self::from_typed)
++        {
++            return Some(typed);
++        }
++
++        let mut css = String::new();
++        block.property_value_to_css(id, &mut css).ok()?;
++        if let Ok(shorthand) = id.as_shorthand() {
++            if css.is_empty() {
++                return None;
++            }
++            // Shorthands normally reify to a property-specific CSSStyleValue.
++            // CSS-wide keywords and unresolved variables are property independent.
++            if let Ok(keyword) = CSSWideKeyword::parse(&mut Parser::new(&css)) {
++                return keyword.to_typed_value_list().and_then(Self::from_typed);
++            }
++            if let Some(longhand) = shorthand.longhands().next() &&
++                let Some((declaration, _)) = block.get(PropertyDeclarationId::Longhand(longhand)) &&
++                declaration.is_unparsed()
++            {
++                let context = parser_context_for_anonymous_content(
++                    CssRuleType::Style,
++                    ParsingMode::DEFAULT,
++                    &ANONYMOUS_CONTENT_URL_DATA,
++                );
++                if let Ok(value) = VariableValue::parse(&context, &mut Parser::new(&css)) &&
++                    let Some(typed) = value.to_typed_value_list().and_then(Self::from_typed)
++                {
++                    return Some(typed);
++                }
++            }
++        }
++        Some(Self::Unsupported(css))
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#reify-stylevalue>
++    pub(super) fn reify(
++        self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        id: PropertyId,
++        first_only: bool,
++    ) -> Fallible<Vec<DomRoot<CSSStyleValue>>> {
++        let list = match self {
++            Self::Typed(list) => list,
++            Self::Unsupported(css) => {
++                let object = CSSStyleValue {
++                    reflector: Reflector::new(),
++                    text: Some(Box::new(StyleText::Property { id, css })),
++                };
++                return Ok(vec![reflect_dom_object(cx, Box::new(object), global)]);
++            },
++        };
++        let count = if first_only { 1 } else { list.values.len() };
++        let mut result = Vec::with_capacity(count);
++        for value in list.values.into_iter().take(count) {
++            let value = match value {
++                TypedValue::Keyword(keyword) => DomRoot::upcast(CSSKeywordValue::Constructor(
++                    cx,
++                    global,
++                    None,
++                    keyword.0.into(),
++                )?),
++                TypedValue::Numeric(numeric) => DomRoot::upcast(
++                    CSSNumericValue::from_typed(cx, global, &numeric)
++                        .ok_or_else(CSSStyleValue::invalid_value)?,
++                ),
++                TypedValue::Unparsed(segments) => DomRoot::upcast(
++                    CSSUnparsedValue::from_typed(cx, global, segments)
++                        .ok_or_else(CSSStyleValue::invalid_value)?,
++                ),
++                TypedValue::Image(_) | TypedValue::Transform(_) => {
++                    return Err(CSSStyleValue::invalid_value());
++                },
++            };
++            result.push(value);
++        }
++        Ok(result)
++    }
++}
++
++#[derive(MallocSizeOf)]
++enum StyleText {
++    /// Only worklet inputs can supply URLs to canvas.
++    Worklet(String),
++    /// A value without a dedicated Typed OM representation is tied to its property.
++    Property { id: PropertyId, css: String },
++}
++
+ #[dom_struct]
+ pub(crate) struct CSSStyleValue {
+     reflector: Reflector,
+-    /// Only style values from worklet inputs can supply URLs to canvas.
+-    worklet_value: Option<String>,
++    #[no_trace]
++    text: Option<Box<StyleText>>,
+ }
+ 
+ impl CSSStyleValue {
+     pub(super) fn new_inherited(worklet_value: Option<String>) -> CSSStyleValue {
+         CSSStyleValue {
+             reflector: Reflector::new(),
+-            worklet_value,
++            text: worklet_value.map(|text| Box::new(StyleText::Worklet(text))),
+         }
+     }
+ 
+@@ -43,9 +167,76 @@ impl CSSStyleValue {
+             global,
+         )
+     }
++
++    pub(super) fn parse_property(name: &str) -> Fallible<PropertyId> {
++        PropertyId::parse_enabled_for_all_content(name)
++            .ok()
++            .filter(|id| id.allowed_in_rule(CssRuleType::Style.into()))
++            .ok_or_else(|| Error::Type(c"Invalid CSS property".to_owned()))
++    }
++
++    pub(super) fn invalid_value() -> Error {
++        Error::Type(c"Invalid CSS property value".to_owned())
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#parse-a-cssstylevalue>
++    fn parse_values(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        property: &str,
++        css: &str,
++        first_only: bool,
++    ) -> Fallible<Vec<DomRoot<Self>>> {
++        let id = Self::parse_property(property)?;
++        if css.is_empty() {
++            return Err(Self::invalid_value());
++        }
++
++        let mut declarations = SourcePropertyDeclaration::default();
++        parse_one_declaration_into(
++            &mut declarations,
++            id.clone(),
++            css,
++            Origin::Author,
++            &UrlExtraData(global.api_base_url().get_arc()),
++            None,
++            ParsingMode::DEFAULT,
++            QuirksMode::NoQuirks,
++            CssRuleType::Style,
++        )
++        .map_err(|_| Self::invalid_value())?;
++
++        let mut block = PropertyDeclarationBlock::new();
++        block.extend(declarations.drain(), Importance::Normal);
++        PropertyValue::from_block(&block, &id)
++            .ok_or_else(Self::invalid_value)?
++            .reify(cx, global, id, first_only)
++    }
+ }
+ 
+ impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylevalue-parse>
++    fn Parse(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        property: USVString,
++        css_text: USVString,
++    ) -> Fallible<DomRoot<Self>> {
++        Self::parse_values(cx, global, &property, &css_text, true)?
++            .pop()
++            .ok_or_else(Self::invalid_value)
++    }
++
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-cssstylevalue-parseall>
++    fn ParseAll(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        property: USVString,
++        css_text: USVString,
++    ) -> Fallible<Vec<DomRoot<Self>>> {
++        Self::parse_values(cx, global, &property, &css_text, false)
++    }
++
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#CSSStyleValue-stringification-behavior>
+     fn Stringifier(&self) -> DOMString {
+         if let Some(keyword) = self.downcast::<CSSKeywordValue>() {
+@@ -57,7 +248,12 @@ impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
+         if let Some(unparsed) = self.downcast::<CSSUnparsedValue>() {
+             return DOMString::from(unparsed.serialize().unwrap_or_default());
+         }
+-        DOMString::from(self.worklet_value.as_deref().unwrap_or_default())
++        match self.text.as_deref() {
++            Some(StyleText::Worklet(css) | StyleText::Property { css, .. }) => {
++                DOMString::from(css.as_str())
++            },
++            None => DOMString::new(),
++        }
+     }
+ }
+ 
+@@ -67,7 +263,10 @@ impl CSSStyleValue {
+     /// return relative URLs for computed values, so we pass in a base.
+     /// <https://github.com/servo/servo/issues/17625>
+     pub(crate) fn get_url(&self, base_url: ServoUrl) -> Option<ServoUrl> {
+-        let mut parser = Parser::new(self.worklet_value.as_deref()?);
++        let StyleText::Worklet(css) = self.text.as_deref()? else {
++            return None;
++        };
++        let mut parser = Parser::new(css);
+         parser
+             .expect_url()
+             .ok()
+diff --git a/components/script/dom/css/cssunparsedvalue.rs b/components/script/dom/css/cssunparsedvalue.rs
+index 8ae745b303ca44400e4adac32963547e1fe0a75c..1a58190ff8936406aa115fad414c0f52fc65082f 100644
+--- a/components/script/dom/css/cssunparsedvalue.rs
++++ b/components/script/dom/css/cssunparsedvalue.rs
+@@ -9,10 +9,12 @@ use js::rust::HandleObject;
+ use rustc_hash::FxHashSet;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
++use style::typed_om::{UnparsedSegment, UnparsedValue};
+ 
+ use super::cssstylevalue::CSSStyleValue;
+ use super::cssvariablereferencevalue::CSSVariableReferenceValue;
+ use crate::dom::bindings::codegen::Bindings::CSSUnparsedValueBinding::CSSUnparsedValueMethods;
++use crate::dom::bindings::codegen::Bindings::CSSVariableReferenceValueBinding::CSSVariableReferenceValueMethods;
+ use crate::dom::bindings::codegen::UnionTypes::USVStringOrCSSVariableReferenceValue as CSSUnparsedSegment;
+ use crate::dom::bindings::error::{Error, ErrorResult};
+ use crate::dom::bindings::root::{Dom, DomRoot};
+@@ -54,6 +56,51 @@ impl CSSUnparsedValue {
+         }
+     }
+ 
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#reify-a-list-of-component-values>
++    pub(super) fn from_typed(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        value: UnparsedValue,
++    ) -> Option<DomRoot<Self>> {
++        Self::from_segments(cx, global, value, 64)
++    }
++
++    fn from_segments(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        value: UnparsedValue,
++        depth: u8,
++    ) -> Option<DomRoot<Self>> {
++        let mut members = Vec::with_capacity(value.len());
++        for segment in value {
++            members.push(match segment {
++                UnparsedSegment::String(text) => CSSUnparsedSegment::USVString(text.into()),
++                UnparsedSegment::VariableReference(reference) => {
++                    let fallback = if reference.has_fallback {
++                        Some(Self::from_segments(
++                            cx,
++                            global,
++                            reference.fallback,
++                            depth.checked_sub(1)?,
++                        )?)
++                    } else {
++                        None
++                    };
++                    let variable = CSSVariableReferenceValue::Constructor(
++                        cx,
++                        global,
++                        None,
++                        reference.variable.into(),
++                        fallback.as_deref(),
++                    )
++                    .ok()?;
++                    CSSUnparsedSegment::CSSVariableReferenceValue(variable)
++                },
++            });
++        }
++        Some(Self::Constructor(cx, global, None, members))
++    }
++
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#unparsedvalue-serialization>
+     pub(super) fn serialize(&self) -> Option<String> {
+         if let [Segment::Text(text)] = self.members.borrow().as_slice() {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index cd05fa9551845942b24a316b39e358ae9e6f2482..07849383e366fed227cdde017dd94c6682158803 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -286,6 +286,10 @@ DOMInterfaces = {
+     'no_gc': ['SetSelectorText'],
+ },
+ 
++'CSSStyleValue': {
++    'cx': ['Parse', 'ParseAll'],
++},
++
+ 'CSSStyleSheet': {
+     'realm': ['Replace'],
+     'cx': [
+diff --git a/components/script_bindings/webidls/CSSStyleValue.webidl b/components/script_bindings/webidls/CSSStyleValue.webidl
+index d4c92a8c72616846fe06b9a36e158b6261c123eb..062fef5a1f1fa207475b46f9507274ffa03eb193 100644
+--- a/components/script_bindings/webidls/CSSStyleValue.webidl
++++ b/components/script_bindings/webidls/CSSStyleValue.webidl
+@@ -6,4 +6,6 @@
+ [Exposed=(Window,Worker,Worklet)]
+ interface CSSStyleValue {
+     stringifier;
++    [Exposed=Window, Throws] static CSSStyleValue parse(USVString property, USVString cssText);
++    [Exposed=Window, Throws] static sequence<CSSStyleValue> parseAll(USVString property, USVString cssText);
+ };
