@@ -1,0 +1,563 @@
+Subject: [PATCH] servo: Refresh the forward history of other documents
+
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index d53997abfdc4a9e92dbb33d4f8a3962e3d30d85e..8b040960b05f964c88df7a8539af3506e96187ef 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -47,7 +47,9 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::history::History;
+ use crate::dom::navigateevent::NavigateEvent;
+-use crate::dom::navigationactivation::{NavigationActivation, PreviousEntry};
++use crate::dom::navigationactivation::{
++    EntrySnapshot, NavigationActivation, OtherEntryIndex, PreviousEntry,
++};
+ use crate::dom::navigationcurrententrychangeevent::NavigationCurrentEntryChangeEvent;
+ use crate::dom::navigationdestination::NavigationDestination;
+ use crate::dom::navigationhistoryentry::{EntryData, NavigationHistoryEntry, NavigationState};
+@@ -95,6 +97,8 @@ pub(crate) struct NavigationHistory {
+     activation_entry: MutNullableDom<NavigationHistoryEntry>,
+     earlier_count: Cell<usize>,
+     earlier_entries: DomRefCell<Vec<MutNullableDom<NavigationHistoryEntry>>>,
++    later_count: Cell<usize>,
++    later_entries: DomRefCell<Vec<MutNullableDom<NavigationHistoryEntry>>>,
+ }
+ 
+ impl NavigationHistory {
+@@ -154,13 +158,10 @@ impl NavigationHistory {
+         if !self.entries.borrow().is_empty() || Self::disabled(window) {
+             return;
+         }
+-        self.earlier_count.set(
+-            window
+-                .Document()
+-                .navigation_activation()
+-                .borrow()
+-                .earlier_count(),
+-        );
++        let document = window.Document();
++        let activation = document.navigation_activation().borrow();
++        self.earlier_count.set(activation.earlier_count());
++        self.later_count.set(activation.later_count());
+         self.entries.borrow_mut().push(HistoryItem {
+             state_id: None,
+             url: window.Document().url(),
+@@ -248,17 +249,23 @@ impl NavigationHistory {
+         self.current.get() > 0
+     }
+ 
+-    pub(super) fn append_earlier_entries(
++    pub(super) fn append_document_entries(
+         &self,
+         document: &Document,
+         hide_url: bool,
++        before_current: bool,
+         records: &mut Vec<PreviousEntry>,
+     ) {
+-        for (index, item) in self.entries.borrow()[..self.current.get()]
+-            .iter()
+-            .enumerate()
+-        {
++        let entries = self.entries.borrow();
++        let end = if before_current {
++            self.current.get()
++        } else {
++            entries.len()
++        };
++        for (index, item) in entries[..end].iter().enumerate() {
+             records.push(PreviousEntry {
++                pipeline_id: document.pipeline_id(),
++                state_id: item.state_id,
+                 url: (!hide_url).then(|| item.url.clone()),
+                 data: Self::entry_data(document, index, Some(item)),
+             });
+@@ -270,28 +277,36 @@ impl NavigationHistory {
+         cx: &mut JSContext,
+         window: &Window,
+     ) -> Option<DomRoot<NavigationHistoryEntry>> {
+-        self.earlier_entry(cx, window, self.earlier_count.get().checked_sub(1)?)
++        self.other_entry(
++            cx,
++            window,
++            OtherEntryIndex::Earlier(self.earlier_count.get().checked_sub(1)?),
++        )
+     }
+ 
+-    fn earlier_entry(
++    pub(super) fn other_entry(
+         &self,
+         cx: &mut JSContext,
+         window: &Window,
+-        index: usize,
++        position: OtherEntryIndex,
+     ) -> Option<DomRoot<NavigationHistoryEntry>> {
+-        if let Some(entry) = self
+-            .earlier_entries
+-            .borrow()
+-            .get(index)
+-            .and_then(|item| item.get())
+-        {
++        let (cache, count, slot, index) = match position {
++            OtherEntryIndex::Earlier(i) => (&self.earlier_entries, self.earlier_count.get(), i, i),
++            OtherEntryIndex::Later(i) => (
++                &self.later_entries,
++                self.later_count.get(),
++                i,
++                self.earlier_count.get() + self.entries.borrow().len() + i,
++            ),
++        };
++        if let Some(entry) = cache.borrow().get(slot).and_then(|item| item.get()) {
+             return Some(entry);
+         }
+         let previous = window
+             .Document()
+             .navigation_activation()
+             .borrow()
+-            .earlier_entry(index)?;
++            .other_entry(position)?;
+         let entry = NavigationHistoryEntry::new(
+             cx,
+             window,
+@@ -300,15 +315,50 @@ impl NavigationHistory {
+             previous.data,
+             false,
+         );
+-        let mut earlier = self.earlier_entries.borrow_mut();
+-        earlier.resize_with(self.earlier_count.get(), MutNullableDom::default);
+-        earlier[index].set(Some(&entry));
++        let mut entries = cache.borrow_mut();
++        entries.resize_with(count, MutNullableDom::default);
++        entries[slot].set(Some(&entry));
+         Some(entry)
+     }
+ 
+-    pub(super) fn current_entry_data(&self, document: &Document) -> EntryData {
++    pub(super) fn refresh_later_entries(&self, document: &Document, old: Option<&EntrySnapshot>) {
++        let data = document.navigation_activation().borrow();
++        self.later_count.set(data.later_count());
++        let mut entries = self.later_entries.borrow_mut();
++        for (index, slot) in entries.iter().enumerate() {
++            let Some(entry) = slot.get() else {
++                continue;
++            };
++            if let Some(old) = old.and_then(|entries| entries.later_entry(index)) &&
++                let Some(new) = data.other_entry(OtherEntryIndex::Later(index)) &&
++                old.matches(&new)
++            {
++                entry.set_state(new.data.state);
++                continue;
++            }
++            slot.clear();
++            entry.remove_from_entries();
++            if let Some(navigation) = self.navigation.get() {
++                navigation
++                    .deferred_disposals
++                    .borrow_mut()
++                    .push(Dom::from_ref(&*entry));
++            }
++        }
++        entries.truncate(self.later_count.get());
++    }
++
++    pub(super) fn current_entry_data(
++        &self,
++        document: &Document,
++    ) -> (EntryData, Option<HistoryStateId>) {
+         let index = self.current.get();
+-        Self::entry_data(document, index, self.entries.borrow().get(index))
++        let entries = self.entries.borrow();
++        let item = entries.get(index);
++        (
++            Self::entry_data(document, index, item),
++            item.and_then(|item| item.state_id),
++        )
+     }
+ 
+     fn entry_data(document: &Document, index: usize, item: Option<&HistoryItem>) -> EntryData {
+@@ -772,6 +822,19 @@ impl NavigationHistory {
+                 items.push(item);
+             }
+         }
++        if !replace && self.later_count.replace(0) != 0 {
++            window
++                .Document()
++                .navigation_activation()
++                .borrow_mut()
++                .clear_later();
++            disposed.extend(
++                self.later_entries
++                    .borrow_mut()
++                    .drain(..)
++                    .filter_map(|slot| slot.get()),
++            );
++        }
+         self.current.set(index);
+         for entry in &disposed {
+             entry.remove_from_entries();
+@@ -1571,9 +1634,17 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+         history.initialize(window);
+         let count = history.entries.borrow().len();
+         let earlier_count = history.earlier_count.get();
+-        let mut entries = Vec::with_capacity(earlier_count + count);
+-        entries.extend((0..earlier_count).filter_map(|i| history.earlier_entry(cx, window, i)));
++        let later_count = history.later_count.get();
++        let mut entries = Vec::with_capacity(earlier_count + count + later_count);
++        entries.extend(
++            (0..earlier_count)
++                .filter_map(|i| history.other_entry(cx, window, OtherEntryIndex::Earlier(i))),
++        );
+         entries.extend((0..count).map(|i| history.entry(cx, window, i)));
++        entries.extend(
++            (0..later_count)
++                .filter_map(|i| history.other_entry(cx, window, OtherEntryIndex::Later(i))),
++        );
+         entries
+     }
+ 
+diff --git a/components/script/dom/window/navigationactivation.rs b/components/script/dom/window/navigationactivation.rs
+index 77c01f0ec9d1e88096e710a86b77b0968a98d3e3..a949bb9642ab56d465df034d149914dfa43f58b8 100644
+--- a/components/script/dom/window/navigationactivation.rs
++++ b/components/script/dom/window/navigationactivation.rs
+@@ -10,7 +10,7 @@ use js::context::JSContext;
+ use net_traits::ReferrerPolicy;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_base::id::HistoryStateId;
++use servo_base::id::{HistoryStateId, PipelineId};
+ use servo_constellation_traits::LoadData;
+ use servo_url::{MutableOrigin, ServoUrl};
+ 
+@@ -27,44 +27,64 @@ use crate::dom::window::Window;
+ /// be retained by the new document.
+ #[derive(Clone, MallocSizeOf)]
+ pub(super) struct PreviousEntry {
++    pub(super) pipeline_id: PipelineId,
++    pub(super) state_id: Option<HistoryStateId>,
+     pub(super) url: Option<ServoUrl>,
+     pub(super) data: EntryData,
+ }
+ 
+ impl PreviousEntry {
+     fn current(document: &Document) -> Self {
+-        let data = if let Some(history) = document.existing_history() {
++        let (data, state_id) = if let Some(history) = document.existing_history() {
+             history.navigation_history().current_entry_data(document)
+         } else {
+-            document.navigation_activation().borrow().entry_data(true)
++            (
++                document.navigation_activation().borrow().entry_data(true),
++                None,
++            )
+         };
+         let hide_url = matches!(
+             document.get_referrer_policy(),
+             ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin
+         );
+         Self {
++            pipeline_id: document.pipeline_id(),
++            state_id,
+             url: (!hide_url).then(|| document.url()),
+             data,
+         }
+     }
++
++    pub(super) fn matches(&self, other: &Self) -> bool {
++        self.pipeline_id == other.pipeline_id &&
++            self.state_id == other.state_id &&
++            self.url == other.url
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum OtherEntryIndex {
++    Earlier(usize),
++    Later(usize),
+ }
+ 
+ #[derive(MallocSizeOf)]
+ struct Reactivation {
+     from: Option<PreviousEntry>,
++    later: Option<EntrySnapshot>,
+ }
+ 
+ /// Each document sees a fixed prefix of the same-origin history. Appending
+ /// another document normally shares all preceding records. A branch from
+ /// the middle of that history gets its own prefix.
+ #[derive(Clone, MallocSizeOf)]
+-struct EarlierEntries {
++pub(super) struct EntrySnapshot {
+     #[conditional_malloc_size_of]
+     records: Rc<DomRefCell<Vec<PreviousEntry>>>,
+     len: usize,
+ }
+ 
+-impl EarlierEntries {
++impl EntrySnapshot {
+     fn capture(
+         document: &Document,
+         navigation_type: NavigationType,
+@@ -86,19 +106,14 @@ impl EarlierEntries {
+         {
+             return earlier;
+         }
+-        let records = match earlier {
+-            Some(earlier) if earlier.len == earlier.records.borrow().len() => earlier.records,
+-            Some(earlier) => Rc::new(DomRefCell::new(
+-                earlier.records.borrow()[..earlier.len].to_vec(),
+-            )),
+-            None => Rc::default(),
+-        };
++        let records = Self::branch(earlier);
+         let len = {
+             let mut items = records.borrow_mut();
+             if let Some(history) = history {
+-                history
+-                    .navigation_history()
+-                    .append_earlier_entries(document, hide_url, &mut items);
++                history.navigation_history().append_document_entries(
++                    document, hide_url, true, /* before_current */
++                    &mut items,
++                );
+             }
+             if append_current {
+                 items.push(current.clone());
+@@ -107,13 +122,79 @@ impl EarlierEntries {
+         };
+         Some(Self { records, len })
+     }
++
++    fn branch(entries: Option<Self>) -> Rc<DomRefCell<Vec<PreviousEntry>>> {
++        match entries {
++            Some(entries) if entries.len == entries.records.borrow().len() => entries.records,
++            Some(entries) => Rc::new(DomRefCell::new(
++                entries.records.borrow()[..entries.len].to_vec(),
++            )),
++            None => Rc::default(),
++        }
++    }
++
++    /// The forward list is stored in reverse order. Going back one
++    /// document only appends that document's records. Going forward
++    /// reuses a shorter prefix, without cloning the rest of the list.
++    fn forward(target: PipelineId, source: &Document, current: &PreviousEntry) -> Option<Self> {
++        let activation = source.navigation_activation().borrow();
++        let later = activation
++            .reactivation
++            .as_ref()
++            .and_then(|data| data.later.clone());
++        if let Some(earlier) = &activation.earlier {
++            let entries = earlier.records.borrow();
++            let entries = &entries[..earlier.len];
++            if let Some(last) = entries
++                .iter()
++                .rposition(|entry| entry.pipeline_id == target)
++            {
++                let records = Self::branch(later);
++                let len = {
++                    let mut items = records.borrow_mut();
++                    let start = items.len();
++                    items.extend_from_slice(&entries[last + 1..]);
++                    let first = items.len();
++                    if let Some(history) = source.existing_history() {
++                        history.navigation_history().append_document_entries(
++                            source,
++                            current.url.is_none(),
++                            false, // before_current
++                            &mut items,
++                        );
++                    }
++                    if first == items.len() {
++                        items.push(current.clone());
++                    }
++                    items[start..].reverse();
++                    items.len()
++                };
++                return Some(Self { records, len });
++            }
++        }
++
++        // A missing target means the two documents are not in the same
++        // contiguous origin range. Never infer entries across that gap.
++        let later = later?;
++        let len = later.records.borrow()[..later.len]
++            .iter()
++            .position(|entry| entry.pipeline_id == target)?;
++        (len != 0).then_some(Self {
++            records: later.records,
++            len,
++        })
++    }
++
++    pub(super) fn later_entry(&self, index: usize) -> Option<PreviousEntry> {
++        (index < self.len).then(|| self.records.borrow()[self.len - index - 1].clone())
++    }
+ }
+ 
+ #[derive(MallocSizeOf)]
+ pub(crate) struct ActivationData {
+     navigation_type: NavigationType,
+     previous: Option<Box<PreviousEntry>>,
+-    earlier: Option<EarlierEntries>,
++    earlier: Option<EntrySnapshot>,
+     reactivation: Option<Box<Reactivation>>,
+ }
+ 
+@@ -166,7 +247,7 @@ impl ActivationData {
+         };
+         let current = PreviousEntry::current(document);
+         let earlier =
+-            EarlierEntries::capture(document, navigation_type, current.url.is_none(), &current);
++            EntrySnapshot::capture(document, navigation_type, current.url.is_none(), &current);
+         // A push already kept the previous entry in the shared list.
+         let previous = (navigation_type != NavigationType::Push).then(|| Box::new(current));
+         Self {
+@@ -190,20 +271,26 @@ impl ActivationData {
+         if !document.origin().is_tuple() || document.is_initial_about_blank() {
+             return;
+         }
+-        let from = previous
+-            .filter(|previous| {
+-                previous.pipeline_id() != document.pipeline_id() &&
+-                    previous.browsing_context().as_ref() == Some(&context) &&
+-                    !previous.is_initial_about_blank() &&
+-                    previous.origin().same_origin(&document.origin())
+-            })
+-            .map(PreviousEntry::current);
+-        document.navigation_activation().borrow_mut().reactivation =
+-            Some(Box::new(Reactivation { from }));
++        let previous = previous.filter(|previous| {
++            previous.pipeline_id() != document.pipeline_id() &&
++                previous.browsing_context().as_ref() == Some(&context) &&
++                !previous.is_initial_about_blank() &&
++                previous.origin().same_origin(&document.origin())
++        });
++        let from = previous.map(PreviousEntry::current);
++        let later = previous.zip(from.as_ref()).and_then(|(source, current)| {
++            EntrySnapshot::forward(document.pipeline_id(), source, current)
++        });
++        let old = document
++            .navigation_activation()
++            .borrow_mut()
++            .reactivation
++            .replace(Box::new(Reactivation { from, later }));
+         if let Some(history) = document.existing_history() {
+-            history
+-                .navigation_history()
+-                .reactivate(cx, document.window(), state);
++            let navigation = history.navigation_history();
++            navigation
++                .refresh_later_entries(document, old.as_ref().and_then(|data| data.later.as_ref()));
++            navigation.reactivate(cx, document.window(), state);
+         }
+     }
+ 
+@@ -211,9 +298,48 @@ impl ActivationData {
+         self.earlier.as_ref().map_or(0, |earlier| earlier.len)
+     }
+ 
+-    pub(super) fn earlier_entry(&self, index: usize) -> Option<PreviousEntry> {
++    pub(super) fn later_count(&self) -> usize {
++        self.reactivation
++            .as_ref()
++            .and_then(|data| data.later.as_ref())
++            .map_or(0, |entries| entries.len)
++    }
++
++    pub(super) fn clear_later(&mut self) {
++        if let Some(reactivation) = &mut self.reactivation {
++            reactivation.later = None;
++        }
++    }
++
++    pub(super) fn other_entry(&self, index: OtherEntryIndex) -> Option<PreviousEntry> {
++        match index {
++            OtherEntryIndex::Earlier(index) => {
++                let earlier = self.earlier.as_ref()?;
++                (index < earlier.len).then(|| earlier.records.borrow()[index].clone())
++            },
++            OtherEntryIndex::Later(index) => self
++                .reactivation
++                .as_ref()?
++                .later
++                .as_ref()?
++                .later_entry(index),
++        }
++    }
++
++    fn index_of(&self, current: &PreviousEntry) -> Option<OtherEntryIndex> {
++        if let Some(later) = &self.reactivation.as_ref()?.later &&
++            let Some(index) = later.records.borrow()[..later.len]
++                .iter()
++                .rev()
++                .position(|entry| entry.matches(current))
++        {
++            return Some(OtherEntryIndex::Later(index));
++        }
+         let earlier = self.earlier.as_ref()?;
+-        (index < earlier.len).then(|| earlier.records.borrow()[index].clone())
++        earlier.records.borrow()[..earlier.len]
++            .iter()
++            .rposition(|entry| entry.matches(current))
++            .map(OtherEntryIndex::Earlier)
+     }
+ 
+     /// Replacement reuses the key but creates a new entry. Reload keeps
+@@ -272,26 +398,47 @@ impl NavigationActivation {
+         entry: &NavigationHistoryEntry,
+         history: &NavigationHistory,
+     ) {
+-        let (navigation_type, previous) = {
++        let (navigation_type, previous, position) = {
+             let document = window.Document();
+             let data = document.navigation_activation().borrow();
+             if let Some(reactivation) = &data.reactivation {
+-                (NavigationType::Traverse, reactivation.from.clone())
++                let position = reactivation
++                    .from
++                    .as_ref()
++                    .and_then(|from| data.index_of(from));
++                (
++                    NavigationType::Traverse,
++                    reactivation.from.clone(),
++                    position,
++                )
+             } else {
+-                (data.navigation_type, data.previous.as_deref().cloned())
++                (
++                    data.navigation_type,
++                    data.previous.as_deref().cloned(),
++                    None,
++                )
+             }
+         };
+         let from = match (navigation_type, previous) {
+             (NavigationType::Push, _) => history.last_earlier_entry(cx, window),
+             (NavigationType::Reload, Some(_)) => Some(DomRoot::from_ref(entry)),
+-            (_, Some(previous)) => Some(NavigationHistoryEntry::new(
+-                cx,
+-                window,
+-                previous.url,
+-                -1,
+-                previous.data,
+-                false,
+-            )),
++            (_, Some(previous)) => {
++                if let Some(entry) =
++                    position.and_then(|index| history.other_entry(cx, window, index))
++                {
++                    entry.set_state(previous.data.state);
++                    Some(entry)
++                } else {
++                    Some(NavigationHistoryEntry::new(
++                        cx,
++                        window,
++                        previous.url,
++                        -1,
++                        previous.data,
++                        false,
++                    ))
++                }
++            },
+             (_, None) => None,
+         };
+         self.navigation_type.set(navigation_type);
