@@ -1,0 +1,236 @@
+Subject: [PATCH] servo: Use language and surrounding text when mapping case
+
+diff --git a/components/layout/flow/inline/text_transform.rs b/components/layout/flow/inline/text_transform.rs
+index 274826abe6b74b5f0a4c945fc7006a787ffbbbf7..a52318c43f27c2afacf9d619be5ab3f832b4f258 100644
+--- a/components/layout/flow/inline/text_transform.rs
++++ b/components/layout/flow/inline/text_transform.rs
+@@ -14,7 +14,11 @@ use arrayvec::ArrayVec;
+ use icu_casemap::CaseMapper;
+ use icu_casemap::options::TitlecaseOptions;
+ use icu_locale_core::LanguageIdentifier;
+-use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
++use icu_properties::CodePointSetData;
++use icu_properties::props::{
++    CanonicalCombiningClass, CaseIgnorable, Cased, EnumeratedProperty, GeneralCategory,
++    GeneralCategoryGroup, SoftDotted,
++};
+ use icu_segmenter::WordSegmenter;
+ use icu_segmenter::options::WordBreakInvariantOptions;
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -300,6 +304,15 @@ impl<'a> TextTransformationIterator<'a> {
+             TextTransformCase::None | TextTransformCase::MathAuto => {
+                 Box::new(iterator) as Box<dyn Iterator<Item = CharacterTransformIteration>>
+             },
++            case @ (TextTransformCase::Lowercase | TextTransformCase::Uppercase)
++                if *text_security == WebKitTextSecurity::None &&
++                    needs_context(text, &style.get__x_lang().0, case) =>
++            {
++                let language =
++                    LanguageIdentifier::try_from_locale_bytes(style.get__x_lang().0.as_bytes())
++                        .unwrap_or(LanguageIdentifier::UNKNOWN);
++                Box::new(contextual_case(iterator, text, language, case))
++            },
+             TextTransformCase::Lowercase => {
+                 Box::new(simple_case_transform_iterator(iterator, |character| {
+                     CharacterTransformIteration::case_mapped(character.to_lowercase())
+@@ -357,6 +370,145 @@ impl Iterator for TextTransformationIterator<'_> {
+     }
+ }
+ 
++fn needs_context(text: &str, lang: &str, case: TextTransformCase) -> bool {
++    let primary = lang.split('-').next().unwrap_or_default();
++    primary.eq_ignore_ascii_case("tr") ||
++        primary.eq_ignore_ascii_case("az") ||
++        primary.eq_ignore_ascii_case("lt") ||
++        (case == TextTransformCase::Uppercase && primary.eq_ignore_ascii_case("hy")) ||
++        (case == TextTransformCase::Lowercase && text.contains('Σ'))
++}
++
++/// The conditional entries in Unicode SpecialCasing.txt depend on nearby
++/// characters. Work in source order so expansions and removed marks update
++/// the same offset map as ordinary case changes, without buffering the run.
++/// See Unicode §3.13, Table 3-17, and
++/// <https://www.unicode.org/Public/UCD/latest/ucd/SpecialCasing.txt>
++fn contextual_case<'a>(
++    input: impl Iterator<Item = CharacterTransformIteration> + 'a,
++    text: &'a str,
++    language: LanguageIdentifier,
++    case: TextTransformCase,
++) -> impl Iterator<Item = CharacterTransformIteration> + 'a {
++    use CanonicalCombiningClass as Class;
++    let latin = language
++        .script
++        .is_none_or(|script| script.as_str() == "Latn");
++    let turkic = latin && matches!(language.language.as_str(), "tr" | "az");
++    let lithuanian = latin && language.language.as_str() == "lt";
++    let lower = case == TextTransformCase::Lowercase;
++    let armenian = language.language.as_str() == "hy" &&
++        language
++            .script
++            .is_none_or(|script| script.as_str() == "Armn");
++    let mut source = text.chars();
++    let stops_dot_search =
++        |&c: &char| matches!(Class::for_char(c), Class::NotReordered | Class::Above);
++    let significant = |&c: &char| !CodePointSetData::new::<CaseIgnorable>().contains(c);
++    let cased = |c| CodePointSetData::new::<Cased>().contains(c);
++
++    input.map(move |iteration| {
++        // White space can collapse but cannot affect the context across a
++        // word boundary. Advance by the number of original characters.
++        let before = &text[..text.len() - source.as_str().len()];
++        for _ in 0..iteration.consumed.0 {
++            source.next();
++        }
++        if !iteration.is_one_to_one() {
++            return iteration;
++        }
++        let c = iteration.characters[0];
++        let after = source.as_str();
++        match c {
++            'Σ' if lower &&
++                before.chars().rev().find(significant).is_some_and(cased) &&
++                !after.chars().find(significant).is_some_and(cased) =>
++            {
++                CharacterTransformIteration::one_to_one('ς')
++            },
++            // The dot will be removed when its own position is processed.
++            'I' if turkic && lower && after.chars().find(stops_dot_search) == Some('\u{307}') => {
++                CharacterTransformIteration::one_to_one('i')
++            },
++            '\u{307}' if (turkic && lower) || (lithuanian && !lower) => {
++                let base = before.chars().rev().find(stops_dot_search);
++                let remove = if turkic {
++                    base == Some('I')
++                } else {
++                    base.is_some_and(|c| CodePointSetData::new::<SoftDotted>().contains(c))
++                };
++                if remove {
++                    CharacterTransformIteration::collapse(Utf32CodeUnits(1), None)
++                } else {
++                    iteration
++                }
++            },
++            'I' | 'J' | 'Į'
++                if lithuanian &&
++                    lower &&
++                    after
++                        .chars()
++                        .find(stops_dot_search)
++                        .is_some_and(|mark| Class::for_char(mark) == Class::Above) =>
++            {
++                let mut result = CharacterTransformIteration::case_mapped(c.to_lowercase());
++                result.characters.push('\u{307}');
++                result
++            },
++            'I' | 'İ' if turkic && lower => map_case(c, &language, case),
++            'i' if turkic && !lower => map_case(c, &language, case),
++            'Ì' | 'Í' | 'Ĩ' if lithuanian && lower => map_case(c, &language, case),
++            'և' if armenian && !lower => map_case(c, &language, case),
++            _ if lower => CharacterTransformIteration::case_mapped(c.to_lowercase()),
++            _ => CharacterTransformIteration::case_mapped(c.to_uppercase()),
++        }
++    })
++}
++
++#[test]
++fn case_mapping_context_and_offsets() {
++    for (lang, case, text, expected, lengths) in [
++        (
++            "tr",
++            TextTransformCase::Lowercase,
++            "I\u{307}Iİ",
++            "iıi",
++            &[1, 0, 1, 1][..],
++        ),
++        (
++            "lt",
++            TextTransformCase::Lowercase,
++            "I\u{301}Ì",
++            "i\u{307}\u{301}i\u{307}\u{300}",
++            &[2, 1, 3],
++        ),
++        (
++            "lt",
++            TextTransformCase::Uppercase,
++            "i\u{307}x\u{307}",
++            "IX\u{307}",
++            &[1, 0, 1, 1],
++        ),
++        ("el", TextTransformCase::Lowercase, "ΣΑΣ", "σας", &[1, 1, 1]),
++    ] {
++        let iterations = contextual_case(
++            text.chars().map(CharacterTransformIteration::one_to_one),
++            text,
++            lang.parse().unwrap(),
++            case,
++        );
++        let mut output = String::new();
++        let mut counts = Vec::new();
++        for step in iterations {
++            assert_eq!(step.consumed, Utf32CodeUnits(1));
++            counts.push(step.characters().len());
++            output.extend(step.characters());
++        }
++        assert_eq!(output, expected);
++        assert_eq!(counts, lengths);
++    }
++}
++
+ fn simple_case_transform_iterator(
+     input_iterator: impl Iterator<Item = CharacterTransformIteration>,
+     mapping: impl Fn(char) -> CharacterTransformIteration,
+@@ -396,22 +548,31 @@ impl std::fmt::Write for CaseMappingSink {
+     }
+ }
+ 
+-fn title_case(character: char, language: &LanguageIdentifier) -> CharacterTransformIteration {
++fn map_case(
++    character: char,
++    language: &LanguageIdentifier,
++    case: TextTransformCase,
++) -> CharacterTransformIteration {
+     let mut buffer = [0; 4];
+-    let mut titlecase = CaseMappingSink::default();
+-    let result = CaseMapper::new()
+-        .titlecase_segment_with_only_case_data(
+-            character.encode_utf8(&mut buffer),
+-            language,
+-            TitlecaseOptions::default(),
+-        )
+-        .write_to(&mut titlecase);
++    let mut output = CaseMappingSink::default();
++    let text = character.encode_utf8(&mut buffer);
++    let mapper = CaseMapper::new();
++    let result = match case {
++        TextTransformCase::Lowercase => mapper.lowercase(text, language).write_to(&mut output),
++        TextTransformCase::Uppercase => mapper.uppercase(text, language).write_to(&mut output),
++        TextTransformCase::Capitalize => mapper
++            .titlecase_segment_with_only_case_data(text, language, TitlecaseOptions::default())
++            .write_to(&mut output),
++        TextTransformCase::None | TextTransformCase::MathAuto => {
++            return CharacterTransformIteration::one_to_one(character);
++        },
++    };
+     debug_assert!(
+         result.is_ok(),
+         "CaseMapping of {character} for language {language:?} required more than \
+         MAX_CASE_MAPPING_LENGTH ({MAX_CASE_MAPPING_LENGTH}) characters."
+     );
+-    CharacterTransformIteration::case_mapped(titlecase.0.into_iter())
++    CharacterTransformIteration::case_mapped(output.0.into_iter())
+ }
+ 
+ /// ICU recognizes Dutch IJ (including accents) when it sees both letters.
+@@ -496,7 +657,11 @@ pub(crate) fn capitalization_iterator(
+             }
+             // TODO: text-transform-capitalize-007.html disagrees with the is_lowercase condition.
+             if iteration.characters[0].is_lowercase() {
+-                *iteration = title_case(iteration.characters[0], &language);
++                *iteration = map_case(
++                    iteration.characters[0],
++                    &language,
++                    TextTransformCase::Capitalize,
++                );
+             }
+ 
+             pending_word_start = false;
