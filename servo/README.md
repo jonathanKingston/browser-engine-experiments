@@ -342,6 +342,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 281. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 282. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
 283. **Object data URLs** resolve the data attribute against the object’s current document.
+284. **XML decoding errors** stop the XML input stream at the first invalid byte sequence.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -707,6 +708,16 @@ Use the existing [URL reflection rules](https://html.spec.whatwg.org/multipage/c
 The [embedded element reflection tests](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/html/dom/elements-embedded.js#L55-L57) include the object URL property. The [15 direct checks](bench/object-data.html) cover detached elements, base changes, adoption, missing and empty attributes, invalid URLs and Unicode conversion.
 
 The nine matched Linux URLs retained all five full passes. 45 previously failing assertions passed with no losses, including numbered Acid3 test 64. This takes the experimental numbered page to 93 of 100. The visual reftest still fails. Both the default and experimental builds passed all 29 direct observations, up from 13, including a [second check for attribute and collection behavior](bench/object-attributes.html).
+
+### XML decoding errors
+
+[XML 1.0 §4.3.3](https://www.w3.org/TR/xml/#charencoding) makes an illegal byte sequence in the determined encoding a fatal error. The [Encoding Standard](https://encoding.spec.whatwg.org/#error-mode) calls for fatal decoding in XML processors. Servo used a shared replacement decoder that also forwarded all later markup. An XML document served with an explicit UTF-8 charset could therefore create elements beyond an invalid byte.
+
+Keep a valid decoded prefix and stop forwarding the stream when the XML decoder reports an error, including at end of input. If that leaves no document element, show an inert error element following the [XML navigation rules](https://html.spec.whatwg.org/multipage/#read-xml). HTML and plain text continue to use replacement decoding. Script-supplied strings and syntactic XML errors are separate paths.
+
+The [byte-level reduction](bench/xml-bytes.html) distinguishes a lone continuation byte from a correctly encoded replacement character and from a valid two-byte character. It also checks that the same bad byte in an HTML response allows parsing to continue.
+
+The 15 matched Linux URLs retained all 12 full passes. The only change among the 151 assertions was numbered Acid3 test 70, taking the experimental harness from 93 to 94 of 100. The separate visual reftest still fails. The reduction passed all four cases, up from three. Across all 36 local checks, including delayed byte splits and script execution before and after an error, passes rose from 19 to 36 in both modes. These tests follow XML’s fatal-error rule even in cases where other engines still expose later content.
 
 ## Replay a patch
 
