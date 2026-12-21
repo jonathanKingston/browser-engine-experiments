@@ -1,0 +1,274 @@
+Subject: Use in-flow scrollable overflow for anchored absolute containing blocks
+
+diff --git a/packages/blitz-dom/src/anchor.rs b/packages/blitz-dom/src/anchor.rs
+index 0147c20..8b3bf86 100644
+--- a/packages/blitz-dom/src/anchor.rs
++++ b/packages/blitz-dom/src/anchor.rs
+@@ -198,7 +198,7 @@ impl BaseDocument {
+     pub(crate) fn resolve_anchor_values(
+         &self,
+         query: NodeId,
+-        area: Option<(NodeId, taffy::OofPositioningArea)>,
++        area: Option<(NodeId, taffy::OofPositioningArea, taffy::ScrollableOverflow)>,
+         order: &AnchorOrder,
+         style: &style::properties::ComputedValues,
+     ) -> Box<AnchorUsedValues> {
+@@ -206,7 +206,7 @@ impl BaseDocument {
+             order.scrollers.borrow_mut().entry(query).or_default();
+         }
+         let (owner, size, offset) = match area {
+-            Some((owner, area)) => (Some(owner), area.size, area.offset),
++            Some((owner, area, _)) => (Some(owner), area.size, area.offset),
+             None => {
+                 let viewport = self.stylist.device().au_viewport_size();
+                 (
+@@ -240,9 +240,36 @@ impl BaseDocument {
+             offset,
+             order,
+             default_anchor: Default::default(),
++            scroll_edges: None,
+             cached: Default::default(),
+             area: None,
+         };
++        // The containing block for a box with a default anchor extends
++        // to the scroller's in-flow overflow. Do not feed this placement's
++        // own overflow back into its containing block.
++        if let Some((_, local, overflow)) = area
++            && cb.is_scroll_container()
++            && style.get_box().position == Position::Absolute
++            && resolver.default_anchor().is_some()
++        {
++            let rect = overflow.rect();
++            let reversed = overflow.is_reversed();
++            let edges = taffy::Rect {
++                left: if reversed.x { rect.left.min(0.) } else { 0. },
++                right: if reversed.x {
++                    0.
++                } else {
++                    (local.size.width - rect.right).min(0.)
++                },
++                top: if reversed.y { rect.top.min(0.) } else { 0. },
++                bottom: if reversed.y {
++                    0.
++                } else {
++                    (local.size.height - rect.bottom).min(0.)
++                },
++            };
++            resolver.scroll_edges = Some(cb_wm.physical_rect(edges));
++        }
+         let position_area = style.get_position().position_area;
+         let mut center = None;
+         if (!position_area.is_none() || AnchorUsedValues::uses_anchor_center(style))
+@@ -255,8 +282,14 @@ impl BaseDocument {
+                     top: rect.y0 as f32,
+                     bottom: rect.y1 as f32,
+                 };
+-                resolver.area =
+-                    AnchorArea::new(position_area, cb_wm, style.writing_mode, bounds, size);
++                resolver.area = AnchorArea::new(
++                    position_area,
++                    cb_wm,
++                    style.writing_mode,
++                    bounds,
++                    size,
++                    resolver.scroll_edges.unwrap_or(taffy::Rect::ZERO),
++                );
+                 // Absolute boxes can extend the page. Viewport-fixed
+                 // boxes can use only axes in which it already scrolls.
+                 if owner.is_none()
+@@ -271,7 +304,7 @@ impl BaseDocument {
+                 }
+             }
+             let mid = rect.center();
+-            let edges = resolver.area.map_or(taffy::Rect::ZERO, |a| a.offsets);
++            let edges = resolver.offsets().unwrap_or(taffy::Rect::ZERO);
+             center = Some((
+                 cb_wm,
+                 taffy::Rect {
+@@ -283,6 +316,7 @@ impl BaseDocument {
+             ));
+         }
+         let mut values = AnchorUsedValues::resolve(style, &resolver, resolver.area, center);
++        values.offsets = resolver.offsets();
+         let visibility = style.get_position().position_visibility;
+         if visibility.contains(PositionVisibility::ANCHOR_VALID)
+             && resolver.default_anchor.get().is_some_and(Option::is_none)
+@@ -374,11 +408,16 @@ struct GeometryResolver<'a> {
+     offset: taffy::Point<f32>,
+     order: &'a AnchorOrder,
+     area: Option<AnchorArea>,
++    scroll_edges: Option<taffy::Rect<f32>>,
+     default_anchor: OnceCell<Option<AnchorBox>>,
+     cached: OnceCell<(Atom, Option<AnchorBox>)>,
+ }
+ 
+ impl GeometryResolver<'_> {
++    fn offsets(&self) -> Option<taffy::Rect<f32>> {
++        self.area.map(|a| a.offsets).or(self.scroll_edges)
++    }
++
+     fn scope(&self, name: &Atom, mut current: Option<NodeId>) -> Option<NodeId> {
+         while let Some(id) = current {
+             let node = self.document.get_node(id)?;
+@@ -737,11 +776,11 @@ impl AnchorResolver for GeometryResolver<'_> {
+             (rect.y0 as f32, rect.height() as f32, self.size.height)
+         };
+         let offset = start + fraction * size;
+-        let edge = self.area.map_or(0.0, |area| match property {
+-            PhysicalSide::Left => area.offsets.left,
+-            PhysicalSide::Right => area.offsets.right,
+-            PhysicalSide::Top => area.offsets.top,
+-            PhysicalSide::Bottom => area.offsets.bottom,
++        let edge = self.offsets().map_or(0.0, |edges| match property {
++            PhysicalSide::Left => edges.left,
++            PhysicalSide::Right => edges.right,
++            PhysicalSide::Top => edges.top,
++            PhysicalSide::Bottom => edges.bottom,
+         });
+         Some(if end { extent - offset } else { offset } - edge)
+     }
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index 88d24af..2c62e39 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -123,7 +123,11 @@ fn relative_offset(
+ pub struct LayoutPassState<'doc> {
+     doc: &'doc mut BaseDocument,
+     /// The active out-of-flow positioning area. None denotes the viewport.
+-    anchor_area: Option<(DomNodeId, taffy::OofPositioningArea)>,
++    anchor_area: Option<(
++        DomNodeId,
++        taffy::OofPositioningArea,
++        taffy::ScrollableOverflow,
++    )>,
+     anchor_order: crate::anchor::AnchorOrder,
+     /// The writing mode of the box whose layout algorithm is currently running (see
+     /// `layout::writing_mode`). Child styles read during that algorithm are expressed in its axes.
+@@ -278,7 +282,7 @@ impl LayoutPassState<'_> {
+             let parent_area = self.anchor_area;
+             self.anchor_area = output
+                 .oof_positioning_area
+-                .map(|area| (dom_node_id(node_id), area));
++                .map(|area| (dom_node_id(node_id), area, output.scrollable_overflow_rect));
+             compute_oof_layout(self, node_id, &mut output);
+             self.anchor_area = parent_area;
+         }
+@@ -978,7 +982,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
+     fn begin_position_try(&mut self, node_id: NodeId) -> Option<usize> {
+         self.doc.start_position_options(
+             dom_node_id(node_id),
+-            self.anchor_area.map(|(owner, _)| owner),
++            self.anchor_area.map(|(owner, ..)| owner),
+         )
+     }
+ 
+@@ -996,7 +1000,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
+                 crate::anchor::PositionTryStyle {
+                     base,
+                     style,
+-                    owner: self.anchor_area.map(|(owner, _)| owner),
++                    owner: self.anchor_area.map(|(owner, ..)| owner),
+                     index,
+                     stylesheet_generation: self.doc.stylesheet_generation,
+                 },
+diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/resolved_style.rs
+index a50097c..998b0b0 100644
+--- a/packages/blitz-dom/src/resolved_style.rs
++++ b/packages/blitz-dom/src/resolved_style.rs
+@@ -414,7 +414,11 @@ impl BaseDocument {
+                     x: border.left,
+                     y: border.top,
+                 };
+-                (id, taffy::OofPositioningArea { size, offset })
++                (
++                    id,
++                    taffy::OofPositioningArea { size, offset },
++                    self.nodes[id].unrounded_layout().scrollable_overflow_rect,
++                )
+             });
+             self.resolve_anchor_values(node_id, area, &Default::default(), styles)
+         };
+diff --git a/packages/stylo_taffy/src/anchor.rs b/packages/stylo_taffy/src/anchor.rs
+index fd966d1..40b0b0f 100644
+--- a/packages/stylo_taffy/src/anchor.rs
++++ b/packages/stylo_taffy/src/anchor.rs
+@@ -167,13 +167,21 @@ impl AnchorArea {
+         own: WritingMode,
+         anchor: taffy::Rect<f32>,
+         size: taffy::Size<f32>,
++        scroll: taffy::Rect<f32>,
+     ) -> Option<Self> {
+         // The outer grid lines expand to the anchor when it lies outside
+         // the original containing block. Return offsets from the two edges.
+-        fn offsets(track: PositionAreaTrack, start: f32, end: f32, size: f32) -> (f32, f32) {
++        fn offsets(
++            track: PositionAreaTrack,
++            start: f32,
++            end: f32,
++            size: f32,
++            before: f32,
++            after: f32,
++        ) -> (f32, f32) {
+             use PositionAreaTrack::*;
+-            let lo = start.min(0.0);
+-            let hi = (size - end).min(0.0);
++            let lo = start.min(before);
++            let hi = (size - end).min(after);
+             match track {
+                 Start => (lo, size - start),
+                 End => (end, hi),
+@@ -186,8 +194,22 @@ impl AnchorArea {
+         let area = area.to_physical(cb, own);
+         let x = area.first;
+         let y = area.second;
+-        let (left, right) = offsets(x.track()?, anchor.left, anchor.right, size.width);
+-        let (top, bottom) = offsets(y.track()?, anchor.top, anchor.bottom, size.height);
++        let (left, right) = offsets(
++            x.track()?,
++            anchor.left,
++            anchor.right,
++            size.width,
++            scroll.left,
++            scroll.right,
++        );
++        let (top, bottom) = offsets(
++            y.track()?,
++            anchor.top,
++            anchor.bottom,
++            size.height,
++            scroll.top,
++            scroll.bottom,
++        );
+         let (block, inline) = if cb.is_vertical() { (x, y) } else { (y, x) };
+         Some(Self {
+             scroll_axes: taffy::Point { x: false, y: false },
+@@ -207,6 +229,8 @@ impl AnchorArea {
+ pub struct AnchorUsedValues {
+     /// Whether the default anchor fails the position-visibility checks.
+     pub hidden: bool,
++    /// Position area or scrollable containing block relative to the padding box.
++    pub offsets: Option<taffy::Rect<f32>>,
+     pub(crate) area: Option<AnchorArea>,
+     pub(crate) center: Option<taffy::Rect<Option<f32>>>,
+     inset: taffy::Rect<Inset>,
+@@ -353,6 +377,7 @@ impl AnchorUsedValues {
+         };
+         Self {
+             hidden: false,
++            offsets: None,
+             area,
+             center,
+             inset,
+diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrapper.rs
+index d44a8d5..c7c0558 100644
+--- a/packages/stylo_taffy/src/wrapper.rs
++++ b/packages/stylo_taffy/src/wrapper.rs
+@@ -1098,7 +1098,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::OofItemStyle for TaffyStyloStyle<
+ 
+     #[inline]
+     fn position_area_offsets(&self) -> Option<taffy::Rect<f32>> {
+-        Some(self.rect(self.anchor_values.as_ref()?.area?.offsets))
++        Some(self.rect(self.anchor_values.as_ref()?.offsets?))
+     }
+ 
+     #[inline]

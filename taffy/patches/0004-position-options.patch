@@ -1,0 +1,340 @@
+Subject: Measure out-of-flow alternatives before laying out the selected placement
+Target: taffy 0.17.0
+https://drafts.csswg.org/css-anchor-position-1/
+
+diff --git a/src/compute/oof.rs b/src/compute/oof.rs
+index 9bcdd6a..4c4b295 100644
+--- a/src/compute/oof.rs
++++ b/src/compute/oof.rs
+@@ -162,7 +162,21 @@ impl OofAxis {
+     /// The inset-modified containing block (IMCB) in this axis
+     /// <https://www.w3.org/TR/css-position-3/#resolving-insets>
+     fn inset_modified_containing_block(&self) -> Line<f32> {
+-        let (mut imcb, weaker_edge) = match (self.inset.start, self.inset.end) {
++        let (mut imcb, weaker_edge) = self.unclamped_imcb();
++        // Overconstrained insets: the weaker inset is reduced to bring the IMCB size up to zero
++        // <https://www.w3.org/TR/css-position-3/#resolving-insets>
++        if imcb.end < imcb.start {
++            match weaker_edge {
++                AxisStaticEdge::Start => imcb.start = imcb.end,
++                _ => imcb.end = imcb.start,
++            }
++        }
++        imcb
++    }
++
++    /// Compute the IMCB and the weaker edge before correcting negative sizes.
++    fn unclamped_imcb(&self) -> (Line<f32>, AxisStaticEdge) {
++        match (self.inset.start, self.inset.end) {
+             (Some(start), Some(end)) => (Line { start, end: self.cb_size - end }, self.end_edge()),
+             // A lone auto inset resolves to zero, and is the weaker inset
+             (Some(start), None) => (Line { start, end: self.cb_size }, AxisStaticEdge::End),
+@@ -189,17 +203,19 @@ impl OofAxis {
+                 };
+                 (imcb, self.end_edge())
+             }
+-        };
++        }
++    }
+ 
+-        // Overconstrained insets: the weaker inset is reduced to bring the IMCB size up to zero
+-        // <https://www.w3.org/TR/css-position-3/#resolving-insets>
++    /// Check the margin box against the original IMCB. Even a zero-width
++    /// box must fail when overconstrained insets made the IMCB negative.
++    fn fits(&self, size: f32, center: Option<f32>) -> bool {
++        let (imcb, _) = self.unclamped_imcb();
+         if imcb.end < imcb.start {
+-            match weaker_edge {
+-                AxisStaticEdge::Start => imcb.start = imcb.end,
+-                _ => imcb.end = imcb.start,
+-            }
++            return false;
+         }
+-        imcb
++        let margin = self.resolve_margins(size);
++        let start = self.position(size, margin, center);
++        start - margin.start >= imcb.start && start + size + margin.end <= imcb.end
+     }
+ 
+     /// The size of the IMCB in this axis: the space available to the box's margin box
+@@ -265,9 +281,7 @@ impl OofAxis {
+             let start = center - outer / 2.0;
+             let used = match self.safety {
+                 AlignmentSafety::Unsafe => start,
+-                AlignmentSafety::Safe if outer > imcb.end - imcb.start => {
+-                    align_in_line(imcb, outer, self.start_edge())
+-                }
++                AlignmentSafety::Safe if outer > imcb.end - imcb.start => align_in_line(imcb, outer, self.start_edge()),
+                 _ if outer <= imcb.end - imcb.start => f32_max(imcb.start, start.min(imcb.end - outer)),
+                 _ => {
+                     let lo = imcb.start.min(0.0);
+@@ -523,6 +537,158 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+     #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
+     before_layout: impl FnOnce(&mut Tree, &LayoutInput),
+ ) -> OofBoxLayout {
++    // Only measure alternatives. The final layout, including the caller's
++    // cache check and any nested out-of-flow children, runs once.
++    let measure = |tree: &mut Tree| {
++        measure_oof_box(
++            tree,
++            candidate,
++            area_size,
++            area_offset,
++            direction,
++            container_overflow,
++            #[cfg(feature = "grid")]
++            grid_owner,
++        )
++    };
++    tree.set_position_try(candidate.node, None);
++    let mut placement = measure(tree);
++    if placement.try_count != 0 && !placement.fits() {
++        let mut selected = false;
++        for index in 0..placement.try_count {
++            if !tree.set_position_try(candidate.node, Some(index)) {
++                continue;
++            }
++            let alternative = measure(tree);
++            if alternative.fits() {
++                placement = alternative;
++                selected = true;
++                break;
++            }
++        }
++        if !selected {
++            tree.set_position_try(candidate.node, None);
++        }
++    }
++    let OofMeasurement {
++        layout_input,
++        final_size,
++        is_table,
++        horizontal,
++        vertical,
++        anchor_center,
++        area_offset,
++        overflow,
++        scrollbar_width,
++        padding,
++        border,
++        #[cfg(feature = "content_size")]
++        contain,
++        ..
++    } = placement;
++    before_layout(tree, &layout_input);
++    let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
++
++    // A table's tracks can exceed its specified size. Align the wrapper
++    // and resolve its margins using the size returned by table layout.
++    let final_size = if is_table { layout_output.size } else { final_size };
++
++    // Resolve auto margins <https://www.w3.org/TR/css-position-3/#abspos-margins>
++    let horizontal_margin = horizontal.resolve_margins(final_size.width);
++    let vertical_margin = vertical.resolve_margins(final_size.height);
++    let resolved_margin = Rect {
++        left: horizontal_margin.start,
++        right: horizontal_margin.end,
++        top: vertical_margin.start,
++        bottom: vertical_margin.end,
++    };
++
++    // Align the margin box within the IMCB <https://www.w3.org/TR/css-position-3/#abspos-alignment>
++    let location = Point {
++        x: horizontal.position(final_size.width, horizontal_margin, anchor_center.x) + area_offset.x,
++        y: vertical.position(final_size.height, vertical_margin, anchor_center.y) + area_offset.y,
++    };
++
++    // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
++    // to the axis in which scrolling is enabled.
++    let scrollbar_size = Size {
++        width: if overflow.y == Overflow::Scroll { scrollbar_width } else { 0.0 },
++        height: if overflow.x == Overflow::Scroll { scrollbar_width } else { 0.0 },
++    };
++
++    let layout = Layout {
++        order: candidate.order,
++        size: final_size,
++        #[cfg(feature = "content_size")]
++        scrollable_overflow_rect: layout_output.scrollable_overflow_rect,
++        scrollbar_size,
++        location,
++        padding,
++        border,
++        margin: resolved_margin,
++    };
++    tree.set_unrounded_layout(candidate.node, &layout);
++
++    OofBoxLayout {
++        layout,
++        surfaced: layout_output.oof_candidates.take(),
++        #[cfg(feature = "content_size")]
++        overflow,
++        #[cfg(feature = "content_size")]
++        contain,
++    }
++}
++
++/// The inputs and geometry needed to commit one candidate placement.
++struct OofMeasurement {
++    /// Inputs for the final layout pass
++    layout_input: LayoutInput,
++    /// Measured size before final table layout
++    final_size: Size<f32>,
++    /// Whether table tracks can determine the final size
++    is_table: bool,
++    /// Horizontal positioning inputs
++    horizontal: OofAxis,
++    /// Vertical positioning inputs
++    vertical: OofAxis,
++    /// Optional center of the default anchor in each axis
++    anchor_center: Point<Option<f32>>,
++    /// Origin of the positioning area relative to the containing block
++    area_offset: Point<f32>,
++    /// Overflow behavior in each axis
++    overflow: Point<Overflow>,
++    /// Width reserved for scrollbars
++    scrollbar_width: f32,
++    /// Resolved padding
++    padding: Rect<f32>,
++    /// Resolved border widths
++    border: Rect<f32>,
++    #[cfg(feature = "content_size")]
++    /// Layout containment of this box
++    contain: crate::style::Contain,
++    /// Number of fallback styles available for this box
++    try_count: usize,
++}
++
++impl OofMeasurement {
++    /// Whether both axes of this placement fit.
++    fn fits(&self) -> bool {
++        self.horizontal.fits(self.final_size.width, self.anchor_center.x)
++            && self.vertical.fits(self.final_size.height, self.anchor_center.y)
++    }
++}
++
++/// Resolve a placement without committing layout of the subtree.
++#[inline]
++fn measure_oof_box<Tree: LayoutContainingBlock>(
++    tree: &mut Tree,
++    candidate: OofCandidate,
++    area_size: Size<f32>,
++    area_offset: Point<f32>,
++    direction: Direction,
++    container_overflow: Point<Overflow>,
++    #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
++) -> OofMeasurement {
+     let child_style = tree.get_oof_item_style(candidate.node);
+ 
+     // If the current node is a grid container then the box is positioned relative to the
+@@ -612,6 +778,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+ 
+     let is_replaced = child_style.is_replaced();
+     let is_table = child_style.is_table();
++    let try_count = child_style.position_try_count();
+     let anchor_center = child_style.anchor_center();
+     let item_direction = child_style.direction();
+     // Taffy only supports the `horizontal-tb` writing mode, so only the inline axis can be reversed.
+@@ -763,56 +930,21 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+         run_mode: RunMode::PerformLayout,
+         vertical_margins_are_collapsible: Line::FALSE,
+     };
+-    before_layout(tree, &layout_input);
+-    let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
+-
+-    // A table's tracks can exceed its specified size. Align the wrapper
+-    // and resolve its margins using the size returned by table layout.
+-    let final_size = if is_table { layout_output.size } else { final_size };
+-
+-    // Resolve auto margins <https://www.w3.org/TR/css-position-3/#abspos-margins>
+-    let horizontal_margin = horizontal.resolve_margins(final_size.width);
+-    let vertical_margin = vertical.resolve_margins(final_size.height);
+-    let resolved_margin = Rect {
+-        left: horizontal_margin.start,
+-        right: horizontal_margin.end,
+-        top: vertical_margin.start,
+-        bottom: vertical_margin.end,
+-    };
+-
+-    // Align the margin box within the IMCB <https://www.w3.org/TR/css-position-3/#abspos-alignment>
+-    let location = Point {
+-        x: horizontal.position(final_size.width, horizontal_margin, anchor_center.x) + area_offset.x,
+-        y: vertical.position(final_size.height, vertical_margin, anchor_center.y) + area_offset.y,
+-    };
+-
+-    // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
+-    // to the axis in which scrolling is enabled.
+-    let scrollbar_size = Size {
+-        width: if overflow.y == Overflow::Scroll { scrollbar_width } else { 0.0 },
+-        height: if overflow.x == Overflow::Scroll { scrollbar_width } else { 0.0 },
+-    };
+-
+-    let layout = Layout {
+-        order: candidate.order,
+-        size: final_size,
+-        #[cfg(feature = "content_size")]
+-        scrollable_overflow_rect: layout_output.scrollable_overflow_rect,
+-        scrollbar_size,
+-        location,
++    OofMeasurement {
++        layout_input,
++        final_size,
++        is_table,
++        horizontal,
++        vertical,
++        anchor_center,
++        area_offset,
++        overflow,
++        scrollbar_width,
+         padding,
+         border,
+-        margin: resolved_margin,
+-    };
+-    tree.set_unrounded_layout(candidate.node, &layout);
+-
+-    OofBoxLayout {
+-        layout,
+-        surfaced: layout_output.oof_candidates.take(),
+-        #[cfg(feature = "content_size")]
+-        overflow,
+         #[cfg(feature = "content_size")]
+         contain,
++        try_count,
+     }
+ }
+ 
+diff --git a/src/style/mod.rs b/src/style/mod.rs
+index 0c506ed..de186eb 100644
+--- a/src/style/mod.rs
++++ b/src/style/mod.rs
+@@ -211,6 +211,12 @@ pub trait CoreStyle {
+ /// The styles of an out-of-flow (`position: absolute` / `position: fixed`) box that are read by
+ /// its containing block's out-of-flow positioning pass
+ pub trait OofItemStyle: CoreStyle {
++    /// Number of fallback placements to try if the preferred placement overflows.
++    #[inline(always)]
++    fn position_try_count(&self) -> usize {
++        0
++    }
++
+     /// Insets of a selected positioning area from the containing block.
+     /// Percentages are relative to the resulting area.
+     #[inline(always)]
+diff --git a/src/tree/traits.rs b/src/tree/traits.rs
+index af874b7..cd2b473 100644
+--- a/src/tree/traits.rs
++++ b/src/tree/traits.rs
+@@ -224,6 +224,13 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
+     /// Interpreted in the containing block's axes (see [`LayoutPartialTree::get_core_container_style`]).
+     fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_>;
+ 
++    /// Select a zero-based fallback style for the next positioning measurement.
++    /// Return false to skip a missing option. None selects the ordinary style.
++    #[inline(always)]
++    fn set_position_try(&mut self, _node_id: NodeId, index: Option<usize>) -> bool {
++        index.is_none()
++    }
++
+     /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.
+     ///
+     /// This is called (exactly once) for each node laid out with `RunMode::PerformLayout`, before

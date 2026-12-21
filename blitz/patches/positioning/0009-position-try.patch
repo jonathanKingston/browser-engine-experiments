@@ -1,0 +1,245 @@
+Subject: Cascade anchor fallback styles lazily and select the first fitting option
+
+diff --git a/packages/blitz-dom/src/anchor.rs b/packages/blitz-dom/src/anchor.rs
+index 519543e..9e72a17 100644
+--- a/packages/blitz-dom/src/anchor.rs
++++ b/packages/blitz-dom/src/anchor.rs
+@@ -87,6 +87,7 @@ impl BaseDocument {
+         };
+         let mut resolver = GeometryResolver {
+             document: self,
++            style,
+             query,
+             owner,
+             size,
+@@ -163,6 +164,7 @@ impl AnchorOrder {
+ 
+ struct GeometryResolver<'a> {
+     document: &'a BaseDocument,
++    style: &'a style::properties::ComputedValues,
+     query: NodeId,
+     owner: Option<NodeId>,
+     size: taffy::Size<f32>,
+@@ -203,7 +205,7 @@ impl GeometryResolver<'_> {
+     fn lookup(&self, name: &DashedIdent) -> Option<Rect> {
+         let doc = self.document;
+         let query = doc.get_node(self.query)?;
+-        let style = query.primary_styles()?;
++        let style = self.style;
+         if !query.is_out_of_flow() {
+             return None;
+         }
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 5ccf03b..2494e25 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -413,6 +413,9 @@ pub struct BaseDocument {
+     /// Map from form control node ID's to their associated forms node ID's
+     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
+     pub(crate) anchor_index: crate::anchor::AnchorIndex,
++    /// Chosen fallback styles. The base styles remain available to the
++    /// next layout pass even when the winning position option changes.
++    pub(crate) position_try_styles: HashMap<NodeId, ServoArc<ComputedValues>>,
+     /// Nodes that contain sub documents
+     pub(crate) sub_document_nodes: HashSet<NodeId>,
+     /// Load state (abort controller and in-flight request id) for each
+@@ -667,6 +670,7 @@ impl BaseDocument {
+             subdoc_is_animating: false,
+             has_canvas: false,
+             anchor_index: Default::default(),
++            position_try_styles: HashMap::new(),
+             sub_document_nodes: HashSet::new(),
+             iframe_loads: HashMap::new(),
+ 
+@@ -1459,6 +1463,7 @@ impl BaseDocument {
+     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
+         self.clear_interaction_state_for_removed_node(node_id);
+         self.anchor_index.remove(node_id);
++        self.position_try_styles.remove(&node_id);
+         self.nodes.remove(node_id)
+     }
+ 
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index d299d48..68340b9 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -71,6 +71,9 @@ impl BaseDocument {
+         };
+         if !own_damage.is_empty() {
+             self.update_anchor_names(node_id);
++            if !self.position_try_styles.is_empty() && !self.nodes[node_id].is_out_of_flow() {
++                self.position_try_styles.remove(&node_id);
++            }
+         }
+         let mut damage = own_damage;
+ 
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index db207eb..7bccf11 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -900,15 +900,48 @@ impl LayoutPartialTree for LayoutPassState<'_> {
+     }
+ }
+ 
++/// Borrow the original style or the selected fallback without copying
++/// computed values or reference-counting the usual out-of-flow path.
++pub enum PositionedStyle<'a> {
++    Base(ComputedStyleRef<'a>),
++    Fallback(&'a style::properties::ComputedValues),
++}
++
++impl Deref for PositionedStyle<'_> {
++    type Target = style::properties::ComputedValues;
++
++    fn deref(&self) -> &Self::Target {
++        match self {
++            Self::Base(style) => style,
++            Self::Fallback(style) => style,
++        }
++    }
++}
++
+ impl LayoutContainingBlock for LayoutPassState<'_> {
+     type OofItemStyle<'a>
+-        = TaffyStyloStyle<ComputedStyleRef<'a>>
++        = TaffyStyloStyle<PositionedStyle<'a>>
+     where
+         Self: 'a;
+ 
+     fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
+         let node = self.node_from_id(node_id);
+-        let mut style = self.child_layout_style(node);
++        let base = self.child_layout_style(node);
++        #[cfg(feature = "writing-mode")]
++        let wm = base.layout_wm;
++        #[cfg(not(feature = "writing-mode"))]
++        let wm = base.style.writing_mode;
++        let style = match self.doc.position_try_styles.get(&node.id) {
++            Some(style) => PositionedStyle::Fallback(style),
++            None => PositionedStyle::Base(base.style),
++        };
++        let mut style = TaffyStyloStyle::new_in(style, base.flags, wm);
++        style.collapsed_border = base.collapsed_border;
++        #[cfg(feature = "writing-mode")]
++        {
++            style.align_axis_is_inline = base.align_axis_is_inline;
++            style.percent_basis = base.percent_basis;
++        }
+         if stylo_taffy::anchor::AnchorUsedValues::is_needed(&style.style) {
+             style.anchor_values = Some(self.doc.resolve_anchor_values(
+                 node.id,
+@@ -920,6 +953,19 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
+         style
+     }
+ 
++    fn set_position_try(&mut self, node_id: NodeId, index: Option<usize>) -> bool {
++        let id = dom_node_id(node_id);
++        if let Some(index) = index {
++            let Some(style) = self.doc.position_try_style(id, index) else {
++                return false;
++            };
++            self.doc.position_try_styles.insert(id, style);
++        } else if !self.doc.position_try_styles.is_empty() {
++            self.doc.position_try_styles.remove(&id);
++        }
++        true
++    }
++
+     fn clear_hoisted_children(&mut self, node_id: NodeId) {
+         self.doc.clear_hoisted_children(self.node_from_id(node_id));
+     }
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 8b7eac4..a78ce45 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -1438,6 +1438,13 @@ impl<'doc> DocumentMutator<'doc> {
+     fn process_removed_subtree(&mut self, node_id: NodeId) {
+         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+             doc.reset_node_scroll_state(node_id);
++            if !doc.position_try_styles.is_empty() {
++                doc.position_try_styles.remove(&node_id);
++                let node = &doc.nodes[node_id];
++                for pseudo in [node.before(), node.after()].into_iter().flatten() {
++                    doc.position_try_styles.remove(&pseudo);
++                }
++            }
+             if !doc.anchor_index.is_empty() {
+                 let node = &doc.nodes[node_id];
+                 doc.anchor_index.remove(node_id);
+diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/resolved_style.rs
+index 7c671a4..cad3a7a 100644
+--- a/packages/blitz-dom/src/resolved_style.rs
++++ b/packages/blitz-dom/src/resolved_style.rs
+@@ -350,7 +350,7 @@ impl BaseDocument {
+         let undisplayed_styles;
+         let stored_styles = node.primary_styles();
+         let styles: &ComputedValues = match &stored_styles {
+-            Some(styles) => styles,
++            Some(styles) => self.position_try_styles.get(&node_id).unwrap_or(styles),
+             None => match self.resolve_undisplayed_style(node_id) {
+                 Some(styles) => {
+                     undisplayed_styles = styles;
+diff --git a/packages/blitz-dom/src/stylo/traversal.rs b/packages/blitz-dom/src/stylo/traversal.rs
+index 69599ef..791008c 100644
+--- a/packages/blitz-dom/src/stylo/traversal.rs
++++ b/packages/blitz-dom/src/stylo/traversal.rs
+@@ -135,6 +135,34 @@ impl crate::document::BaseDocument {
+         style::thread_state::exit(ThreadState::LAYOUT);
+     }
+ 
++    /// Ask Stylo to cascade only the requested position option, reusing its
++    /// rule tree and the original element's tree scope.
++    pub(crate) fn position_try_style(
++        &self,
++        id: NodeId,
++        index: usize,
++    ) -> Option<Arc<ComputedValues>> {
++        let node = self.get_node(id)?;
++        let base = node.primary_styles()?;
++        let fallbacks = &base.get_position().position_try_fallbacks;
++        let item = fallbacks.value.0.get(index)?;
++        let guard = self.guard.read();
++        let guards = StylesheetGuards {
++            author: &guard,
++            ua_or_user: &guard,
++        };
++        style::thread_state::enter(ThreadState::LAYOUT);
++        let style = self.stylist.resolve_position_try(
++            &base,
++            &guards,
++            fallbacks.scope,
++            BlitzNode(node),
++            item,
++        );
++        style::thread_state::exit(ThreadState::LAYOUT);
++        style
++    }
++
+     /// Compute the style of an element which the regular style traversal
+     /// skipped because it lives inside a `display: none` subtree.
+     ///
+diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrapper.rs
+index 54e1569..aa07a4a 100644
+--- a/packages/stylo_taffy/src/wrapper.rs
++++ b/packages/stylo_taffy/src/wrapper.rs
+@@ -1029,6 +1029,20 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
+ }
+ 
+ impl<T: Deref<Target = ComputedValues>> taffy::OofItemStyle for TaffyStyloStyle<T> {
++    #[inline]
++    fn position_try_count(&self) -> usize {
++        // Limit repeated measurements of the same subtree. CSS permits
++        // an implementation limit of at least five options.
++        const MAX_FALLBACKS: usize = 16;
++        self.style
++            .get_position()
++            .position_try_fallbacks
++            .value
++            .0
++            .len()
++            .min(MAX_FALLBACKS)
++    }
++
+     #[inline]
+     fn anchor_center(&self) -> taffy::Point<Option<f32>> {
+         let Some(mid) = self.anchor_values.as_ref().and_then(|values| values.center) else {
