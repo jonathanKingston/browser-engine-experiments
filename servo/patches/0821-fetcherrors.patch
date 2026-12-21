@@ -1,0 +1,248 @@
+Subject: [PATCH] servo: Discard incomplete response bodies on read failure
+
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 69c82946c2d493cfced07ef0a50db5a40e18b1c3..7f9596c4471bc7b4335110c777e1d8540b1d2109 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -950,9 +950,7 @@ async fn wait_for_response(
+                     target.process_response_chunk(request, bytes);
+                 },
+                 Some(Data::Error(network_error)) => {
+-                    if network_error == NetworkError::DecompressionError {
+-                        response.termination_reason = Some(TerminationReason::Fatal);
+-                    }
++                    response.termination_reason = Some(TerminationReason::Fatal);
+                     response.set_network_error(network_error);
+ 
+                     break;
+diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
+index 2c03f9742856a62f67194742f9dc6f7460b33785..4d2bd0e7fc3124430a0756950f504464b01de487 100644
+--- a/components/net/http_cache.rs
++++ b/components/net/http_cache.rs
+@@ -650,6 +650,7 @@ fn create_cached_response(
+     done_chan: &mut DoneChannel,
+ ) -> Option<CachedResponse> {
+     debug!("creating a cached response for {:?}", request.url());
++    let receiving = matches!(*cached_resource.body.lock(), ResponseBody::Receiving(_));
+     if cached_resource.aborted.load(Ordering::Acquire) {
+         return None;
+     }
+@@ -657,7 +658,7 @@ fn create_cached_response(
+     let mut response = Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
+     response.headers = cached_headers.clone();
+     response.body = cached_resource.body.clone();
+-    if let ResponseBody::Receiving(_) = *cached_resource.body.lock() {
++    if receiving {
+         debug!("existing body is in progress");
+         let (done_sender, done_receiver) = unbounded();
+         *done_chan = Some((done_sender.clone(), done_receiver));
+@@ -1064,7 +1065,8 @@ impl HttpCache {
+         let lock = cached_resources.read().await;
+         let relevant_cached_resources = lock.iter().filter(|resource| {
+             if actual_response.is_network_error() {
+-                return *resource.body.lock() == ResponseBody::Empty;
++                return Arc::ptr_eq(&resource.body, &actual_response.body) ||
++                    *resource.body.lock() == ResponseBody::Empty;
+             }
+             resource.status == actual_response.status
+         });
+@@ -1074,7 +1076,12 @@ impl HttpCache {
+             if awaiting_consumers.is_empty() {
+                 continue;
+             }
+-            let to_send = if cached_resource.aborted.load(Ordering::Acquire) {
++            let to_send = if let Some(error) = response.get_network_error() &&
++                Arc::ptr_eq(&cached_resource.body, &actual_response.body)
++            {
++                // A body read failed after this response was added to the cache.
++                Data::Error(error.clone())
++            } else if cached_resource.aborted.load(Ordering::Acquire) {
+                 // In the case of an aborted fetch,
+                 // wake-up all awaiting consumers.
+                 // Each will then start a new network request.
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 4d353f2af4964c2eb3023b356fad1c453539f24b..ab50522cea7245d34f066604dbc99e231b974be0 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -2021,19 +2021,22 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut
+     if let Some(ref mut ch) = *done_chan {
+         // The cache constructed a response with a body of ResponseBody::Receiving.
+         // We wait for the response in the cache to "finish",
+-        // with a body of either Done or Cancelled.
++        // with completion, cancellation, or a network error.
+         assert!(response.is_some());
+ 
+         loop {
+             match ch.1.recv().await {
+-                Some(Data::ContentLength(_)) | Some(Data::Payload(_, _)) | Some(Data::Error(_)) => {
++                Some(Data::ContentLength(_)) | Some(Data::Payload(_, _)) => {},
++                Some(Data::Error(error)) => {
++                    *response = Some(Response::network_error(error));
++                    break;
+                 },
+                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
+                 Some(Data::Cancelled) => {
+                     // The response was cancelled while the fetch was ongoing.
+                     break;
+                 },
+-                None => panic!("HTTP cache should always send Done or Cancelled"),
++                None => panic!("HTTP cache should always signal completion"),
+             }
+         }
+     }
+@@ -2371,6 +2374,7 @@ async fn http_network_fetch(
+     response.referrer_policy = request.referrer_policy;
+ 
+     let response_body = response.body.clone();
++    let response_aborted = response.aborted.clone();
+ 
+     // We're about to spawn a future to be waited on here
+     let (done_sender, done_receiver) = unbounded_channel();
+@@ -2449,6 +2453,7 @@ async fn http_network_fetch(
+             url2,
+             done_sender,
+             response_body,
++            response_aborted,
+             cancellation_listener,
+             backpressure_state,
+             timing_ptr2,
+@@ -2507,6 +2512,7 @@ async fn handle_response_stream(
+     url: ServoUrl,
+     done_sender: UnboundedSender<Data>,
+     response_body: ServoArc<Mutex<ResponseBody>>,
++    response_aborted: ServoArc<AtomicBool>,
+     cancellation_listener: StdArc<CancellationListener>,
+     mut backpressure_state: Option<BackpressureState>,
+     timing_ptr: ResourceFetchTimingContainer,
+@@ -2519,8 +2525,6 @@ async fn handle_response_stream(
+     let _ = async move {
+         while let Some(chunk) = body_stream.try_next().await? {
+             if cancellation_listener.cancelled() {
+-                *response_body2.lock() = ResponseBody::Done(vec![]);
+-                let _ = done_sender2.send(Data::Cancelled);
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::Interrupted,
+                     "Fetch aborted",
+@@ -2571,8 +2575,6 @@ async fn handle_response_stream(
+                     };
+ 
+                     if let Some(abort_reason) = abort_reason {
+-                        *response_body2.lock() = ResponseBody::Done(vec![]);
+-                        let _ = done_sender2.send(Data::Cancelled);
+                         return Err(std::io::Error::new(
+                             std::io::ErrorKind::Interrupted,
+                             abort_reason,
+@@ -2617,22 +2619,17 @@ async fn handle_response_stream(
+         timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
+         let _ = done_sender.send(Data::Done);
+     }).map_err(|error| {
+-        if let std::io::ErrorKind::InvalidData = error.kind() {
+-            debug!("Content decompression error for {:?}", url);
+-            let _ = done_sender.send(Data::Error(NetworkError::DecompressionError));
+-            let mut body = response_body.lock();
+-
+-            *body = ResponseBody::Done(vec![]);
+-        }
+-        debug!("finished response for {:?}", url);
+-        let mut body = response_body.lock();
+-        let completed_body = match *body {
+-            ResponseBody::Receiving(ref mut body) => std::mem::take(body),
+-            _ => vec![],
+-        };
+-        *body = ResponseBody::Done(completed_body);
++        debug!("failed to read response body for {:?}: {}", url, error);
++        // Invalidate the in-progress cache entry before discarding its partial bytes.
++        response_aborted.store(true, Ordering::Release);
++        *response_body.lock() = ResponseBody::Done(Vec::new());
+         timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
+-        let _ = done_sender.send(Data::Done);
++        let result = match error.kind() {
++            std::io::ErrorKind::Interrupted => Data::Cancelled,
++            std::io::ErrorKind::InvalidData => Data::Error(NetworkError::DecompressionError),
++            _ => Data::Error(NetworkError::ConnectionFailure),
++        };
++        let _ = done_sender.send(result);
+     });
+ }
+ 
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index 5eb4050b69a1db4319ce6c1ae3e6d6fe4fce3bf7..f4a3682253ab1f85e7b1988a2e2e3af4a772d945 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -688,6 +688,42 @@ fn test_load_should_decode_the_response_as_gzip_when_response_headers_have_conte
+     );
+ }
+ 
++#[test]
++fn test_failed_response_body_is_not_cached() {
++    let first = AtomicBool::new(true);
++    let (server, url) = make_server(move |_, response| {
++        response.headers_mut().insert(
++            header::CACHE_CONTROL,
++            HeaderValue::from_static("max-age=60"),
++        );
++        if first.swap(false, Ordering::Relaxed) {
++            response
++                .headers_mut()
++                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
++            *response.body_mut() = make_body(b"invalid gzip data".to_vec());
++        } else {
++            *response.body_mut() = make_body(b"complete".to_vec());
++        }
++    });
++    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
++        .origin(url.origin())
++        .pipeline_id(Some(TEST_PIPELINE_ID))
++        .build();
++    let mut context = new_fetch_context(None, None, None);
++    let failed = fetch_with_context(request.clone(), &mut context);
++    assert_eq!(
++        failed.get_network_error(),
++        Some(&NetworkError::DecompressionError)
++    );
++    let retried = fetch_with_context(request, &mut context);
++    assert!(!retried.is_network_error());
++    assert_eq!(
++        *retried.actual_response().body.lock(),
++        ResponseBody::Done(b"complete".to_vec())
++    );
++    let _ = server.close();
++}
++
+ #[test]
+ fn test_load_doesnt_send_request_body_on_any_redirect() {
+     let post_handler =
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index e1850c22cefd2d81a0a685469a71fbb18c0f11af..97c852bfbe405b9771f983e56687fac4b50b7417 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -113,7 +113,9 @@ impl Response {
+     }
+ 
+     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {
+-        if let Some(body) = self.fetch_body_stream.get() {
++        if let Some(body) = self.fetch_body_stream.get() &&
++            body.is_readable()
++        {
+             body.error_native(cx, error);
+         }
+     }
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index 529aef8a5131c2d5906bf62263e2debcd408308c..300e7665a95ddd9f628c5304737095ded062b63a 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -716,11 +716,12 @@ impl FetchCallState {
+     ) {
+         let mut realm = enter_auto_realm(cx, &*self.response);
+         let cx = &mut realm.current_realm();
+-        if let Err(NetworkError::DecompressionError) = response {
++        if response.is_err() {
+             self.response
+                 .error_stream(cx, Error::Type(c"Network error occurred".to_owned()));
++        } else {
++            self.response.finish(cx);
+         }
+-        self.response.finish(cx);
+         // TODO
+         // ... trailerObject is not supported in Servo yet.
+     }
