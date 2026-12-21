@@ -1,0 +1,307 @@
+Subject: Share top-layer layout while isolating modal focus and hit testing
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index e9de32c..b452e6d 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -261,6 +261,7 @@ pub(crate) struct ResizeObserverEntry {
+ pub(crate) struct TopLayerEntry {
+     node: NodeId,
+     invoker: Option<NodeId>,
++    previous_focus: Option<NodeId>,
+ }
+ 
+ pub struct BaseDocument {
+@@ -2280,20 +2281,26 @@ impl BaseDocument {
+         cb(&mut self.nodes[node_id]);
+     }
+ 
+-    /// Change top-layer membership. Script can show a popover without an invoker.
+-    pub fn set_popover_open(&mut self, id: NodeId, active: bool, invoker: Option<NodeId>) {
++    fn set_layer_state(
++        &mut self,
++        id: NodeId,
++        state: ElementState,
++        active: bool,
++        invoker: Option<NodeId>,
++    ) {
+         use crate::node::NodeFlags;
+-        use blitz_traits::events::BlitzToggleEvent;
+         self.top_layer.retain(|entry| entry.node != id);
+         if active {
+-            self.top_layer.push(TopLayerEntry { node: id, invoker });
++            self.top_layer.push(TopLayerEntry {
++                node: id,
++                invoker,
++                previous_focus: self.focus_node_id,
++            });
+         }
+-        self.snapshot_node_and(id, ElementState::POPOVER_OPEN, |node| {
++        self.snapshot_node_and(id, state, |node| {
+             node.flags.set(NodeFlags::TOP_LAYER, active);
+             if let Some(element) = node.element_data_mut() {
+-                element
+-                    .element_state
+-                    .set(ElementState::POPOVER_OPEN, active);
++                element.element_state.set(state, active);
+             }
+             node.mark_ancestors_dirty();
+             node.insert_damage(ALL_DAMAGE);
+@@ -2301,6 +2308,15 @@ impl BaseDocument {
+         if let Some(parent) = self.nodes[id].parent {
+             self.nodes[parent].insert_damage(ALL_DAMAGE);
+         }
++    }
++
++    /// Change top-layer membership. Script can show a popover without an invoker.
++    pub fn set_popover_open(&mut self, id: NodeId, active: bool, invoker: Option<NodeId>) {
++        use blitz_traits::events::BlitzToggleEvent;
++        if self.nodes[id].is_modal() || self.nodes[id].is_popover_open() == active {
++            return;
++        }
++        self.set_layer_state(id, ElementState::POPOVER_OPEN, active, invoker);
+         self.queue_ua_event(
+             id,
+             DomEventData::Toggle(BlitzToggleEvent {
+@@ -2312,6 +2328,57 @@ impl BaseDocument {
+         );
+     }
+ 
++    /// Only the topmost modal and its descendants participate in ordinary
++    /// hit testing and focus navigation while the document is blocked.
++    fn top_modal(&self) -> Option<NodeId> {
++        self.top_layer
++            .iter()
++            .rev()
++            .map(|entry| entry.node)
++            .find(|&id| self.nodes[id].is_modal())
++    }
++
++    fn blocked_by_modal(&self, id: NodeId) -> bool {
++        self.top_modal()
++            .is_some_and(|modal| modal != id && !self.is_ancestor_of(modal, id))
++    }
++
++    /// Update the modal state independently of the dialog's open attribute.
++    pub fn set_modal(&mut self, id: NodeId, active: bool) {
++        if self.nodes[id].is_modal() == active || self.nodes[id].is_popover_open() {
++            return;
++        }
++        let restore = !active
++            && self
++                .focus_node_id
++                .is_some_and(|focus| focus == id || self.is_ancestor_of(id, focus));
++        let previous = if restore {
++            self.top_layer
++                .iter()
++                .find(|entry| entry.node == id)
++                .and_then(|entry| entry.previous_focus)
++        } else {
++            None
++        };
++        self.set_layer_state(id, ElementState::MODAL, active, None);
++        if active {
++            let target = TreeTraverser::new_with_root(self, id)
++                .filter(|&child| child != id)
++                .find(|&child| self.nodes[child].is_focussable())
++                .unwrap_or(id);
++            self.set_focus_to(target);
++        } else if restore {
++            if let Some(node) = previous.filter(|&node| {
++                self.get_node(node)
++                    .is_some_and(|n| n.flags.is_in_document())
++            }) {
++                self.set_focus_to(node);
++            } else {
++                self.clear_focus();
++            }
++        }
++    }
++
+     /// The button that opened this popover, if it is still in the document.
+     pub fn popover_invoker(&self, id: NodeId) -> Option<NodeId> {
+         let invoker = self
+@@ -2471,7 +2538,9 @@ impl BaseDocument {
+ 
+     pub(crate) fn focus_next_node_at(&mut self, timestamp: Timestamp) -> Option<NodeId> {
+         let focussed_node_id = self.get_focussed_node_id()?;
+-        let id = self.next_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
++        let id = self.next_node(&self.nodes[focussed_node_id], |node| {
++            node.is_focussable() && !self.blocked_by_modal(node.id)
++        })?;
+         self.set_focus_to_at(id, timestamp);
+         Some(id)
+     }
+@@ -2483,7 +2552,9 @@ impl BaseDocument {
+ 
+     pub(crate) fn focus_prev_node_at(&mut self, timestamp: Timestamp) -> Option<NodeId> {
+         let focussed_node_id = self.get_focussed_node_id()?;
+-        let id = self.prev_node(&self.nodes[focussed_node_id], |node| node.is_focussable())?;
++        let id = self.prev_node(&self.nodes[focussed_node_id], |node| {
++            node.is_focussable() && !self.blocked_by_modal(node.id)
++        })?;
+         self.set_focus_to_at(id, timestamp);
+         Some(id)
+     }
+@@ -2574,7 +2645,8 @@ impl BaseDocument {
+             return false;
+         }
+         // A node that is not in the document cannot be focused
+-        if !self.nodes[focus_node_id].flags.is_in_document() {
++        if !self.nodes[focus_node_id].flags.is_in_document() || self.blocked_by_modal(focus_node_id)
++        {
+             return false;
+         }
+ 
+@@ -2790,7 +2862,11 @@ impl BaseDocument {
+         }
+         let scroll = self.viewport_scroll();
+         let mut scrollbar = None;
++        let modal = self.top_modal();
+         for id in self.visible_layer_roots().rev() {
++            if modal.is_some_and(|root| id != root && !self.is_ancestor_of(root, id)) {
++                continue;
++            }
+             let node = &self.nodes[id];
+             let offset = if node.position()
+                 == style::properties::generated::longhands::position::computed_value::T::Fixed
+@@ -2808,6 +2884,9 @@ impl BaseDocument {
+                 return (Some(hit), scrollbar);
+             }
+         }
++        if modal.is_some() {
++            return (None, None);
++        }
+         let hit = self.root_element().hit_inner(
+             x + scroll.x as f32,
+             y + scroll.y as f32,
+diff --git a/packages/blitz-dom/src/events/pointer.rs b/packages/blitz-dom/src/events/pointer.rs
+index 265e834..85c56c9 100644
+--- a/packages/blitz-dom/src/events/pointer.rs
++++ b/packages/blitz-dom/src/events/pointer.rs
+@@ -900,7 +900,7 @@ fn activate_popover(doc: &mut BaseDocument, invoker: NodeId) {
+     let action = button
+         .attr(LocalName::from("popovertargetaction"))
+         .unwrap_or("toggle");
+-    let open = doc.nodes[id].is_layer_root();
++    let open = doc.nodes[id].is_popover_open();
+     if action.eq_ignore_ascii_case(if open { "show" } else { "hide" }) {
+         return;
+     }
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 051144b..675eb93 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -325,7 +325,7 @@ impl DocumentMutator<'_> {
+     }
+ 
+     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
+-        if self.doc.nodes[node_id].is_layer_root()
++        if self.doc.nodes[node_id].is_popover_open()
+             && name.ns == ns!()
+             && &*name.local == "popover"
+             && let Some(mode) = self.doc.nodes[node_id]
+@@ -541,7 +541,12 @@ impl DocumentMutator<'_> {
+     }
+ 
+     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
+-        if self.doc.nodes[node_id].is_layer_root() && name.ns == ns!() && &*name.local == "popover"
++        if self.doc.nodes[node_id].is_modal() && name.expanded() == nsname!("open") {
++            self.doc.set_modal(node_id, false);
++        }
++        if self.doc.nodes[node_id].is_popover_open()
++            && name.ns == ns!()
++            && &*name.local == "popover"
+         {
+             self.doc.set_popover_open(node_id, false, None);
+         }
+@@ -1462,7 +1467,9 @@ impl<'doc> DocumentMutator<'doc> {
+                     doc.anchor_index.remove(pseudo);
+                 }
+             }
+-            if doc.nodes[node_id].is_layer_root() {
++            if doc.nodes[node_id].is_modal() {
++                doc.set_modal(node_id, false);
++            } else if doc.nodes[node_id].is_popover_open() {
+                 doc.set_popover_open(node_id, false, None);
+             }
+             doc.responsive_images.remove(&node_id);
+diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/node.rs
+index 454e105..9bf57d9 100644
+--- a/packages/blitz-dom/src/node/node.rs
++++ b/packages/blitz-dom/src/node/node.rs
+@@ -1295,6 +1295,14 @@ impl Node {
+         self.flags.contains(NodeFlags::POSITION_HIDDEN)
+     }
+ 
++    pub fn is_modal(&self) -> bool {
++        self.is_layer_root() && self.element_state().contains(ElementState::MODAL)
++    }
++
++    pub fn is_popover_open(&self) -> bool {
++        self.is_layer_root() && self.element_state().contains(ElementState::POPOVER_OPEN)
++    }
++
+     /// Whether this box is laid out separately as a top layer root.
+     pub fn is_layer_root(&self) -> bool {
+         self.flags.contains(NodeFlags::TOP_LAYER)
+diff --git a/packages/blitz-dom/src/stylo/dom.rs b/packages/blitz-dom/src/stylo/dom.rs
+index f9b84da..843c555 100644
+--- a/packages/blitz-dom/src/stylo/dom.rs
++++ b/packages/blitz-dom/src/stylo/dom.rs
+@@ -310,7 +310,7 @@ impl selectors::Element for BlitzNode<'_> {
+             NonTSPseudoClass::Default => false,
+ 
+             NonTSPseudoClass::InRange => false,
+-            NonTSPseudoClass::Modal => false,
++            NonTSPseudoClass::Modal => self.element_state().contains(ElementState::MODAL),
+             NonTSPseudoClass::MozTopmostModal => false,
+             NonTSPseudoClass::MozInert => self.element_state().contains(ElementState::INERT),
+             NonTSPseudoClass::Open => self.element_state().contains(ElementState::OPEN),
+diff --git a/packages/blitz-dom/src/traversal.rs b/packages/blitz-dom/src/traversal.rs
+index b075b4a..556de47 100644
+--- a/packages/blitz-dom/src/traversal.rs
++++ b/packages/blitz-dom/src/traversal.rs
+@@ -608,7 +608,7 @@ impl BaseDocument {
+     }
+ 
+     /// Check if `ancestor_id` is an ancestor of `descendant_id`
+-    fn is_ancestor_of(&self, ancestor_id: NodeId, descendant_id: NodeId) -> bool {
++    pub(crate) fn is_ancestor_of(&self, ancestor_id: NodeId, descendant_id: NodeId) -> bool {
+         let mut current = descendant_id;
+         while let Some(parent) = self.nodes[current].parent {
+             if parent == ancestor_id {
+diff --git a/packages/blitz-vibey-script/src/dom/element/popover.rs b/packages/blitz-vibey-script/src/dom/element/popover.rs
+index 41d5524..2d60b28 100644
+--- a/packages/blitz-vibey-script/src/dom/element/popover.rs
++++ b/packages/blitz-vibey-script/src/dom/element/popover.rs
+@@ -57,7 +57,10 @@ fn status(ctx: &DomCtx, id: NodeId, context: &mut Context) -> JsResult<(bool, bo
+         let doc = ctx.doc.borrow();
+         doc.get_node(id).and_then(|node| {
+             node.element_data()?.popover_mode()?;
+-            Some((node.is_layer_root(), node.flags.is_in_document()))
++            Some((
++                node.is_popover_open(),
++                node.flags.is_in_document() && !node.is_modal(),
++            ))
+         })
+     };
+     state.ok_or_else(|| dom_exception(context, "NotSupportedError", "Missing popover attribute"))
+@@ -118,7 +121,7 @@ fn change(
+         return Err(dom_exception(
+             context,
+             "InvalidStateError",
+-            "The popover must be connected",
++            "Cannot show a detached or modal popover",
+         ));
+     }
+ 
+@@ -143,7 +146,7 @@ fn change(
+             return Err(dom_exception(
+                 context,
+                 "InvalidStateError",
+-                "The popover must be connected",
++                "Cannot show a detached or modal popover",
+             ));
+         }
+     }
