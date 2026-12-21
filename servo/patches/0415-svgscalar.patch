@@ -1,0 +1,401 @@
+Subject: [PATCH] servo: Implement SVG length values and unit conversions
+
+diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
+index 39b53bacdcfdc194dbf407a6a4e341b40754e4d1..62960ecf5d82980656bcaf113cc334ba37946a10 100644
+--- a/components/script/dom/svg/mod.rs
++++ b/components/script/dom/svg/mod.rs
+@@ -13,6 +13,7 @@ pub(crate) mod svggeometryelement;
+ pub(crate) mod svggradientelement;
+ pub(crate) mod svggraphicselement;
+ pub(crate) mod svgimageelement;
++pub(crate) mod svglength;
+ pub(crate) mod svglineargradientelement;
+ pub(crate) mod svglineelement;
+ pub(crate) mod svgpathelement;
+diff --git a/components/script/dom/svg/svglength.rs b/components/script/dom/svg/svglength.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4997a7c5c5b412f282bf32fce770fce4a87bf8e0
+--- /dev/null
++++ b/components/script/dom/svg/svglength.rs
+@@ -0,0 +1,277 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++use cssparser::{Parser, Token};
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use style::context::TreeCountingCaches;
++use style::dom::DummyElementContext;
++use style::properties::StyleBuilder;
++use style::rule_cache::RuleCacheConditions;
++use style::stylesheets::container_rule::ContainerSizeQuery;
++use style::values::computed::{Context, ToComputedValue};
++use style::values::specified::NoCalcLength;
++use style::values::specified::length::LengthUnit;
++
++use crate::dom::bindings::codegen::Bindings::SVGLengthBinding::{
++    SVGLengthConstants as constants, SVGLengthMethods,
++};
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::window::Window;
++
++#[derive(Clone, Copy, Default, Eq, MallocSizeOf, PartialEq)]
++enum Unit {
++    #[default]
++    Number,
++    Percentage,
++    Dimension(LengthUnit),
++}
++
++// The legacy SVG unit codes cover only a subset of the CSS length units.
++// Keep other dimensions intact even though unitType reports UNKNOWN.
++const UNITS: &[(u16, Unit)] = &[
++    (constants::SVG_LENGTHTYPE_NUMBER, Unit::Number),
++    (constants::SVG_LENGTHTYPE_PERCENTAGE, Unit::Percentage),
++    (
++        constants::SVG_LENGTHTYPE_EMS,
++        Unit::Dimension(LengthUnit::Em),
++    ),
++    (
++        constants::SVG_LENGTHTYPE_EXS,
++        Unit::Dimension(LengthUnit::Ex),
++    ),
++    (
++        constants::SVG_LENGTHTYPE_PX,
++        Unit::Dimension(LengthUnit::Px),
++    ),
++    (
++        constants::SVG_LENGTHTYPE_CM,
++        Unit::Dimension(LengthUnit::Cm),
++    ),
++    (
++        constants::SVG_LENGTHTYPE_MM,
++        Unit::Dimension(LengthUnit::Mm),
++    ),
++    (
++        constants::SVG_LENGTHTYPE_IN,
++        Unit::Dimension(LengthUnit::In),
++    ),
++    (
++        constants::SVG_LENGTHTYPE_PT,
++        Unit::Dimension(LengthUnit::Pt),
++    ),
++    (
++        constants::SVG_LENGTHTYPE_PC,
++        Unit::Dimension(LengthUnit::Pc),
++    ),
++];
++
++impl Unit {
++    fn from_code(code: u16) -> Fallible<Self> {
++        UNITS
++            .iter()
++            .find_map(|&(id, unit)| (id == code).then_some(unit))
++            .ok_or(Error::NotSupported(None))
++    }
++
++    fn suffix(self) -> &'static str {
++        match self {
++            Self::Number => "",
++            Self::Percentage => "%",
++            Self::Dimension(unit) => unit.as_str(),
++        }
++    }
++}
++
++#[derive(Clone, Copy, Default, MallocSizeOf)]
++struct Length {
++    value: f32,
++    unit: Unit,
++}
++
++impl Length {
++    fn parse(input: &str) -> Option<Self> {
++        let mut parser = Parser::new(input);
++        let (value, unit) = match parser.next().ok()? {
++            Token::Number { value, .. } => (*value, Unit::Number),
++            Token::Percentage { unit_value, .. } => {
++                // Preserve the specified number. Multiplying the parser's
++                // normalized f32 fraction by 100 can change it by an ulp.
++                let value = input
++                    .trim()
++                    .strip_suffix('%')
++                    .and_then(|value| value.parse().ok())
++                    .unwrap_or(*unit_value * 100.);
++                (value, Unit::Percentage)
++            },
++            Token::Dimension { value, unit, .. } => {
++                (*value, Unit::Dimension(LengthUnit::from_str(unit).ok()?))
++            },
++            _ => return None,
++        };
++        parser.expect_exhausted().ok()?;
++        value.is_finite().then_some(Self { value, unit })
++    }
++
++    fn serialize(self) -> DOMString {
++        format!("{}{}", self.value, self.unit.suffix()).into()
++    }
++}
++
++#[dom_struct]
++pub(crate) struct SVGLength {
++    reflector_: Reflector,
++    #[no_trace]
++    value: Cell<Length>,
++}
++
++impl SVGLength {
++    pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                value: Default::default(),
++            }),
++            window,
++        )
++    }
++
++    fn current(&self) -> Length {
++        self.value.get()
++    }
++
++    fn set(&self, _cx: &mut JSContext, length: Length) -> ErrorResult {
++        self.value.set(length);
++        Ok(())
++    }
++
++    /// Resolve one specified unit to user units. Absolute dimensions use
++    /// Stylo's conversion factors and need no style or layout query.
++    fn scale(&self, _cx: &mut JSContext, unit: Unit) -> f64 {
++        let Unit::Dimension(unit) = unit else {
++            // Detached percentages use a basis of 100.
++            return 1.;
++        };
++        let length = NoCalcLength::new(unit, 1.);
++        if let Some(px) = length.to_px_if_absolute() {
++            return f64::from(px);
++        }
++
++        let global = self.global();
++        let layout = global.as_window().layout();
++        let device = layout.device();
++        let builder = StyleBuilder::for_inheritance(device, None, None, None);
++        let mut conditions = RuleCacheConditions::default();
++        let mut caches = TreeCountingCaches::default();
++        let context = Context::new_for_animation(
++            builder,
++            false,
++            device.quirks_mode(),
++            &mut conditions,
++            ContainerSizeQuery::none(),
++            &DummyElementContext,
++            &mut caches,
++        );
++        f64::from(length.to_computed_value(&context).px())
++    }
++
++    fn set_in_user_units(&self, cx: &mut JSContext, value: f32, unit: Unit) -> ErrorResult {
++        let scale = self.scale(cx, unit);
++        let specified = (f64::from(value) / scale) as f32;
++        let length = if specified.is_finite() {
++            Length {
++                value: specified,
++                unit,
++            }
++        } else {
++            // A zero basis cannot represent a nonzero user-unit value.
++            Length {
++                value,
++                unit: Unit::Number,
++            }
++        };
++        self.set(cx, length)
++    }
++}
++
++impl SVGLengthMethods<crate::DomTypeHolder> for SVGLength {
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__unitType>
++    fn UnitType(&self) -> u16 {
++        let unit = self.current().unit;
++        UNITS
++            .iter()
++            .find_map(|&(code, item)| (unit == item).then_some(code))
++            .unwrap_or(constants::SVG_LENGTHTYPE_UNKNOWN)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__value>
++    fn Value(&self, cx: &mut JSContext) -> Finite<f32> {
++        let length = self.current();
++        Finite::new((f64::from(length.value) * self.scale(cx, length.unit)) as f32)
++            .unwrap_or_default()
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__value>
++    fn SetValue(&self, cx: &mut JSContext, value: Finite<f32>) -> ErrorResult {
++        self.set_in_user_units(cx, *value, self.current().unit)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueInSpecifiedUnits>
++    fn ValueInSpecifiedUnits(&self) -> Finite<f32> {
++        Finite::wrap(self.current().value)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueInSpecifiedUnits>
++    fn SetValueInSpecifiedUnits(&self, cx: &mut JSContext, value: Finite<f32>) -> ErrorResult {
++        self.set(
++            cx,
++            Length {
++                value: *value,
++                unit: self.current().unit,
++            },
++        )
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueAsString>
++    fn ValueAsString(&self) -> DOMString {
++        self.current().serialize()
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueAsString>
++    fn SetValueAsString(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
++        let length = Length::parse(&value.str()).ok_or(Error::Syntax(None))?;
++        self.set(cx, length)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__newValueSpecifiedUnits>
++    fn NewValueSpecifiedUnits(
++        &self,
++        cx: &mut JSContext,
++        unit: u16,
++        value: Finite<f32>,
++    ) -> ErrorResult {
++        self.set(
++            cx,
++            Length {
++                value: *value,
++                unit: Unit::from_code(unit)?,
++            },
++        )
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__convertToSpecifiedUnits>
++    fn ConvertToSpecifiedUnits(&self, cx: &mut JSContext, unit: u16) -> ErrorResult {
++        let unit = Unit::from_code(unit)?;
++        let value = *self.Value(cx);
++        self.set_in_user_units(cx, value, unit)
++    }
++}
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 37fcce8623559843d818023d85a28910d3436f2f..ab4790cb4f48ffab50603479a9c81e18ec6b0fb5 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -26,6 +26,7 @@ use xml5ever::serialize::TraversalScope;
+ 
+ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
++use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, LayoutDom};
+@@ -38,6 +39,7 @@ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext};
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svglength::SVGLength;
+ 
+ #[dom_struct]
+ pub(crate) struct SVGSVGElement {
+@@ -353,6 +355,13 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
+     }
+ }
+ 
++impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
++    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGLength>
++    fn CreateSVGLength(&self, cx: &mut JSContext) -> DomRoot<SVGLength> {
++        SVGLength::new(cx, &self.owner_window())
++    }
++}
++
+ impl VirtualMethods for SVGSVGElement {
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index f62928f24eed3faf337a8abdcb35814a43572cfc..a6f00d62e49f24c29cda88eab30c1a770ef85221 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1361,6 +1361,11 @@ DOMInterfaces = {
+     'weakReferenceable': True,
+ },
+ 
++'SVGLength': {
++    'cx': ['ConvertToSpecifiedUnits', 'NewValueSpecifiedUnits', 'SetValue',
++           'SetValueAsString', 'SetValueInSpecifiedUnits', 'Value'],
++},
++
+ 'SVGLineElement': {
+     'weakReferenceable': True,
+ },
+@@ -1404,6 +1409,7 @@ DOMInterfaces = {
+ 
+ 'SVGSVGElement': {
+     'weakReferenceable': True,
++    'cx': ['CreateSVGLength'],
+ },
+ 
+ 'SVGSymbolElement': {
+diff --git a/components/script_bindings/webidls/SVGLength.webidl b/components/script_bindings/webidls/SVGLength.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd09ef2bab6a2f207a6e43fa6067a595819119ef
+--- /dev/null
++++ b/components/script_bindings/webidls/SVGLength.webidl
+@@ -0,0 +1,27 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://svgwg.org/svg2-draft/types.html#InterfaceSVGLength
++[Exposed=Window]
++interface SVGLength {
++  const unsigned short SVG_LENGTHTYPE_UNKNOWN = 0;
++  const unsigned short SVG_LENGTHTYPE_NUMBER = 1;
++  const unsigned short SVG_LENGTHTYPE_PERCENTAGE = 2;
++  const unsigned short SVG_LENGTHTYPE_EMS = 3;
++  const unsigned short SVG_LENGTHTYPE_EXS = 4;
++  const unsigned short SVG_LENGTHTYPE_PX = 5;
++  const unsigned short SVG_LENGTHTYPE_CM = 6;
++  const unsigned short SVG_LENGTHTYPE_MM = 7;
++  const unsigned short SVG_LENGTHTYPE_IN = 8;
++  const unsigned short SVG_LENGTHTYPE_PT = 9;
++  const unsigned short SVG_LENGTHTYPE_PC = 10;
++
++  readonly attribute unsigned short unitType;
++  [SetterThrows] attribute float value;
++  [SetterThrows] attribute float valueInSpecifiedUnits;
++  [SetterThrows] attribute DOMString valueAsString;
++
++  [Throws] undefined newValueSpecifiedUnits(unsigned short unitType, float valueInSpecifiedUnits);
++  [Throws] undefined convertToSpecifiedUnits(unsigned short unitType);
++};
+diff --git a/components/script_bindings/webidls/SVGSVGElement.webidl b/components/script_bindings/webidls/SVGSVGElement.webidl
+index c444697b797c4a4febb5c4603c12db3002670981..553cc33920c03e6bcc92d36ae8df01977b5df546 100644
+--- a/components/script_bindings/webidls/SVGSVGElement.webidl
++++ b/components/script_bindings/webidls/SVGSVGElement.webidl
+@@ -22,7 +22,7 @@ interface SVGSVGElement : SVGGraphicsElement {
+   //void deselectAll();
+ 
+   //SVGNumber createSVGNumber();
+-  //SVGLength createSVGLength();
++  [NewObject] SVGLength createSVGLength();
+   //SVGAngle createSVGAngle();
+   //DOMPoint createSVGPoint();
+   //DOMMatrix createSVGMatrix();

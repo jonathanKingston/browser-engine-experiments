@@ -1,0 +1,307 @@
+Subject: [PATCH] servo: Release transactions when a database global is discarded
+
+diff --git a/components/script/dom/indexeddb/idbdatabase.rs b/components/script/dom/indexeddb/idbdatabase.rs
+index f259838ead549c91c740dd51f38faa3df8324f05..a9d6800c5e303ec825f1d0fb8de17c01dc094f0f 100644
+--- a/components/script/dom/indexeddb/idbdatabase.rs
++++ b/components/script/dom/indexeddb/idbdatabase.rs
+@@ -96,6 +96,10 @@ impl IDBDatabase {
+         self.global().storage_threads().sender()
+     }
+ 
++    pub(super) fn connection_id(&self) -> Uuid {
++        self.id
++    }
++
+     pub fn get_name(&self) -> DOMString {
+         self.name.clone().root()
+     }
+diff --git a/components/script/dom/indexeddb/idbtransaction.rs b/components/script/dom/indexeddb/idbtransaction.rs
+index b22b10c567b2a653af1f069ff12960ae3144b579..cacec4e3944b0f6ead053e01d9e2b2b755718c8e 100644
+--- a/components/script/dom/indexeddb/idbtransaction.rs
++++ b/components/script/dom/indexeddb/idbtransaction.rs
+@@ -142,8 +142,7 @@ impl IDBTransaction {
+         durability: IDBTransactionDurability,
+         scope: &DOMStringList,
+     ) -> DomRoot<IDBTransaction> {
+-        let serial_number =
+-            IDBTransaction::create_transaction(global, connection.get_name(), mode, scope);
++        let serial_number = IDBTransaction::create_transaction(global, connection, mode, scope);
+         IDBTransaction::new_with_serial(
+             cx,
+             global,
+@@ -179,7 +178,7 @@ impl IDBTransaction {
+ 
+     fn create_transaction(
+         global: &GlobalScope,
+-        db_name: DOMString,
++        connection: &IDBDatabase,
+         mode: IDBTransactionMode,
+         scope: &DOMStringList,
+     ) -> u64 {
+@@ -199,7 +198,8 @@ impl IDBTransaction {
+             .send(IndexedDBThreadMsg::Sync(SyncOperation::CreateTransaction {
+                 sender,
+                 origin: global.origin().immutable().clone(),
+-                db_name: String::from(db_name),
++                db_name: String::from(connection.get_name()),
++                connection_id: connection.connection_id(),
+                 mode: backend_mode,
+                 scope,
+             }))
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index 33b7cf878313f248344f81d4aaa4313fc4a8b586..56e2057663d24f30308455970b27ab62a9ca7def 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -650,6 +650,7 @@ pub enum SyncOperation {
+         sender: GenericSender<BackendResult<u64>>,
+         origin: ImmutableOrigin,
+         db_name: String,
++        connection_id: Uuid,
+         mode: IndexedDBTxnMode,
+         scope: Vec<String>,
+     },
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 34c1fc6ceb240ca6972a0466c5ca154b8a13dcc3..04b3a11df17983aab9f596092b0e1e27f8ee175e 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -89,6 +89,8 @@ struct TxnScopeStore {
+ #[derive(MallocSizeOf)]
+ struct TxnInfo {
+     created_seq: u64,
++    connection_id: Option<Uuid>,
++    detached: bool,
+     mode: IndexedDBTxnMode,
+     scope: Vec<TxnScopeStore>,
+     live: bool,
+@@ -142,7 +144,13 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         }
+     }
+ 
+-    fn register_transaction(&mut self, txn: u64, mode: IndexedDBTxnMode, scope: Vec<String>) {
++    fn register_transaction(
++        &mut self,
++        txn: u64,
++        mode: IndexedDBTxnMode,
++        scope: Vec<String>,
++        connection_id: Option<Uuid>,
++    ) {
+         if self.txn_info.contains_key(&txn) {
+             return;
+         }
+@@ -171,6 +179,8 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             txn,
+             TxnInfo {
+                 created_seq,
++                connection_id,
++                detached: false,
+                 mode: mode.clone(),
+                 scope,
+                 live: true,
+@@ -560,6 +570,32 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         self.handled_next_unhandled_request_id.remove(&txn);
+         self.handled_pending.remove(&txn);
+         self.pending_commit_callbacks.remove(&txn);
++        self.pending_abort_callbacks.remove(&txn);
++    }
++
++    /// A discarded global cannot deliver TransactionFinished. Release its
++    /// ordinary transactions, keeping each running batch in the scheduler
++    /// until its worker has released the database. Upgrades are handled by
++    /// abort_pending_upgrades using the open request's rollback state.
++    fn detach_connections(&mut self, ids: &HashSet<Uuid>) -> bool {
++        let mut finished = Vec::new();
++        for (&txn, info) in &mut self.txn_info {
++            if !info.connection_id.is_some_and(|id| ids.contains(&id)) {
++                continue;
++            }
++            if self.running_readwrite == Some(txn) || self.running_readonly.contains(&txn) {
++                info.detached = true;
++            } else {
++                finished.push(txn);
++            }
++        }
++        if finished.is_empty() {
++            return false;
++        }
++        for txn in finished {
++            self.finish_transaction(txn);
++        }
++        true
+     }
+ 
+     fn abort_transaction(&mut self, txn: u64) {
+@@ -1176,9 +1212,15 @@ impl IndexedDBManager {
+                     db_name,
+                     txn,
+                 } => {
++                    let mut detached = false;
+                     let should_notify = self
+                         .get_database_mut(origin.clone(), db_name.clone())
+                         .is_some_and(|db| {
++                            if db.txn_info.get(&txn).is_some_and(|info| info.detached) {
++                                db.finish_transaction(txn);
++                                detached = true;
++                                return false;
++                            }
+                             // Decide which running flag to clear based on txn mode.
+                             let mode = db.transactions.get(&txn).map(|t| t.mode.clone());
+ 
+@@ -1226,7 +1268,9 @@ impl IndexedDBManager {
+                             origin: origin.clone(),
+                             name: db_name.clone(),
+                         });
+-                    if should_notify {
++                    if detached {
++                        self.resume_transactions(origin, db_name);
++                    } else if should_notify {
+                         self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
+                             origin,
+                             db_name,
+@@ -1293,6 +1337,16 @@ impl IndexedDBManager {
+         }
+     }
+ 
++    fn resume_transactions(&mut self, origin: ImmutableOrigin, db_name: String) {
++        let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) else {
++            return;
++        };
++        db.schedule_transactions(origin.clone(), &db_name);
++        for candidate in db.maybe_commit_candidates() {
++            self.handle_txn_maybe_commit(origin.clone(), db_name.clone(), candidate);
++        }
++    }
++
+     fn handle_txn_maybe_commit(&mut self, origin: ImmutableOrigin, db_name: String, txn: u64) {
+         let key = IndexedDBDescription {
+             origin: origin.clone(),
+@@ -1604,6 +1658,13 @@ impl IndexedDBManager {
+             for id in ids.iter() {
+                 self.remove_connection(&key, id);
+             }
++            if self
++                .databases
++                .get_mut(&key)
++                .is_some_and(|db| db.detach_connections(&ids))
++            {
++                self.resume_transactions(origin.clone(), name.clone());
++            }
+             let (front_removed, queue_has_remaining) = {
+                 let Some(queue) = self.connection_queues.get_mut(&key) else {
+                     continue;
+@@ -1748,7 +1809,12 @@ impl IndexedDBManager {
+ 
+         // Step 4: Set db’s upgrade transaction to transaction.
+         // Backend tracks the active upgrade transaction in `pending_upgrade` below.
+-        db.register_transaction(transaction, IndexedDBTxnMode::Versionchange, scope.clone());
++        db.register_transaction(
++            transaction,
++            IndexedDBTxnMode::Versionchange,
++            scope.clone(),
++            None,
++        );
+ 
+         // Step 5: Set transaction’s state to inactive.
+         // Step 6: Start transaction.
+@@ -2502,22 +2568,16 @@ impl IndexedDBManager {
+                 db_name,
+                 txn,
+             } => {
+-                let maybe_commit_txns =
+-                    if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
+-                        db.finish_transaction(txn);
+-                        db.schedule_transactions(origin.clone(), &db_name);
+-                        db.maybe_commit_candidates()
+-                    } else {
+-                        Vec::new()
+-                    };
+-                for candidate in maybe_commit_txns {
+-                    self.handle_txn_maybe_commit(origin.clone(), db_name.clone(), candidate);
++                if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
++                    db.finish_transaction(txn);
++                    self.resume_transactions(origin, db_name);
+                 }
+             },
+             SyncOperation::CreateTransaction {
+                 sender,
+                 origin,
+                 db_name,
++                connection_id,
+                 mode,
+                 scope,
+             } => {
+@@ -2528,7 +2588,7 @@ impl IndexedDBManager {
+                 if let Some(db) = self.databases.get_mut(&key) {
+                     let transaction_id = self.serial_number_counter;
+                     self.serial_number_counter += 1;
+-                    db.register_transaction(transaction_id, mode, scope);
++                    db.register_transaction(transaction_id, mode, scope, Some(connection_id));
+                     db.schedule_transactions(origin, &db_name);
+                     let _ = sender.send(Ok(transaction_id));
+                 } else {
+@@ -2646,21 +2706,48 @@ mod tests {
+         )
+     }
+ 
+-    #[test]
+-    fn test_upgrade_version_visible_only_after_commit() {
++    fn test_environment() -> (tempfile::TempDir, IndexedDBEnvironment<SqliteEngine>) {
+         let directory = tempfile::tempdir().unwrap();
+         let engine = SqliteEngine::new(
+             directory.path().to_path_buf(),
+             true,
+             &IndexedDBDescription {
+-                name: "versions".into(),
++                name: "test_db".into(),
+                 origin: test_origin(),
+             },
+             ThreadPool::global(),
+         )
+         .unwrap();
+         let (sender, _receiver) = generic_channel::channel().unwrap();
+-        let mut env = IndexedDBEnvironment::new(engine, sender);
++        (directory, IndexedDBEnvironment::new(engine, sender))
++    }
++
++    #[test]
++    fn test_detach_waits_for_running_worker_batches() {
++        let (_directory, mut env) = test_environment();
++        let worker = uuid::Uuid::from_u128(1);
++        let window = uuid::Uuid::from_u128(2);
++        for (id, owner) in [(1, worker), (2, worker), (3, window)] {
++            env.register_transaction(
++                id,
++                IndexedDBTxnMode::Readwrite,
++                vec!["store".into()],
++                Some(owner),
++            );
++        }
++        env.running_readwrite = Some(1);
++        assert!(env.detach_connections(&[worker].into()));
++        assert!(!env.txn_info.contains_key(&2));
++        assert!(env.txn_info[&1].detached);
++        assert!(!env.txn_info[&3].detached);
++        assert!(!env.can_start_by_spec(3));
++        env.finish_transaction(1);
++        assert!(env.can_start_by_spec(3));
++    }
++
++    #[test]
++    fn test_upgrade_version_visible_only_after_commit() {
++        let (_directory, mut env) = test_environment();
+         env.pending_version = Some((1, 5));
+         assert_eq!(env.version().unwrap(), 0);
+         env.commit_transaction(1).unwrap();
+@@ -2728,7 +2815,12 @@ mod tests {
+         env.create_object_store("books", None, true).unwrap();
+         assert_eq!(env.key_generator_current_number("books"), Some(1));
+ 
+-        env.register_transaction(1, IndexedDBTxnMode::Readwrite, vec!["books".to_string()]);
++        env.register_transaction(
++            1,
++            IndexedDBTxnMode::Readwrite,
++            vec!["books".to_string()],
++            None,
++        );
+         env.set_key_generator_current_number("books", 345680)
+             .unwrap();
+ 

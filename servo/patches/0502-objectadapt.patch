@@ -1,0 +1,614 @@
+Subject: [PATCH] servo: Load raster image resources for object elements
+
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index c8873b573937f474730e6e73802d2b9e0bbbb6b5..ab9b220be66c69b6eae8a1df06b765c6ea82f7e2 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -608,7 +608,6 @@ pub(crate) trait NodeExt<'dom> {
+     fn as_iframe(&self) -> Option<IFrameInfo>;
+     fn as_video(&self) -> Option<(VideoInfo, Option<PhysicalSize<f64>>)>;
+     fn as_svg(&self) -> Option<SVGElementData<'dom>>;
+-    fn as_typeless_object_with_data_attribute(&self) -> Option<String>;
+ 
+     fn ensure_inner_layout_data(&self) -> AtomicRefMut<'dom, InnerDOMLayoutData>;
+     fn inner_layout_data(&self) -> Option<AtomicRef<'dom, InnerDOMLayoutData>>;
+@@ -827,27 +826,6 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
+         }
+     }
+ 
+-    fn as_typeless_object_with_data_attribute(&self) -> Option<String> {
+-        if self.type_id() !=
+-            Some(ScriptLayoutNodeType::Element(
+-                LayoutElementType::HTMLObjectElement,
+-            ))
+-        {
+-            return None;
+-        }
+-
+-        // TODO: This is the what the legacy layout system did, but really if Servo
+-        // supports any `<object>` that's an image, it should support those with URLs
+-        // and `type` attributes with image mime types.
+-        let element = self.as_element()?;
+-        if element.attribute(&ns!(), &local_name!("type")).is_some() {
+-            return None;
+-        }
+-        element
+-            .attribute_as_str(&ns!(), &local_name!("data"))
+-            .map(|string| string.to_owned())
+-    }
+-
+     fn ensure_inner_layout_data(&self) -> AtomicRefMut<'dom, InnerDOMLayoutData> {
+         if self.layout_data().is_none() {
+             self.initialize_layout_data::<DOMLayoutData>();
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index 4356db09435e742d26ba98c1ed828d388d31ebce..789d4f659cd10a4edb8f2bce8f2165db5a350b06 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -6,7 +6,6 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use app_units::Au;
+-use data_url::DataUrl;
+ use embedder_traits::ViewportDetails;
+ use euclid::{Scale, Size2D};
+ use layout_api::{IFrameSize, LayoutElement, LayoutImageDestination, LayoutNode, SVGElementData};
+@@ -30,7 +29,6 @@ use style::values::computed::Content;
+ use style::values::computed::image::Image as ComputedImage;
+ use style::values::generics::counters::{GenericContentItem, GenericContentItems};
+ use style::values::specified::length::LengthPercentage;
+-use url::Url;
+ use web_atoms::local_name;
+ use webrender_api::ImageKey;
+ 
+@@ -246,13 +244,6 @@ impl ReplacedContentKind {
+ 
+ impl ReplacedContents {
+     pub fn for_element(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
+-        if let Some(ref data_attribute_string) = node.as_typeless_object_with_data_attribute() &&
+-            let Some(url) = try_to_parse_image_data_url(data_attribute_string)
+-        {
+-            let image = ComputedImage::Url(ComputedUrl::Valid(ServoArc::new(url)));
+-            return Self::from_image(node, context, &image);
+-        }
+-
+         let (kind, natural_size) = {
+             if let Some((image_info, natural_size)) = node.as_image() {
+                 if let Some(content_image) = Self::from_content_property(node, context) {
+@@ -911,25 +902,3 @@ impl ComputeInlineContentSizes for ReplacedContents {
+         }
+     }
+ }
+-
+-fn try_to_parse_image_data_url(string: &str) -> Option<Url> {
+-    if !string.starts_with("data:") {
+-        return None;
+-    }
+-    let data_url = DataUrl::process(string).ok()?;
+-    let mime_type = data_url.mime_type();
+-    if mime_type.type_ != "image" {
+-        return None;
+-    }
+-
+-    // TODO: Find a better way to test for supported image formats. Currently this type of check is
+-    // repeated several places in Servo, but should be centralized somehow.
+-    if !matches!(
+-        mime_type.subtype.as_str(),
+-        "png" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
+-    ) {
+-        return None;
+-    }
+-
+-    Url::parse(string).ok()
+-}
+diff --git a/components/script/dom/html/embedded_content/embedded_image.rs b/components/script/dom/html/embedded_content/embedded_image.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e15c35f5c8b86f2713016148799f8d98d0b1441
+--- /dev/null
++++ b/components/script/dom/html/embedded_content/embedded_image.rs
+@@ -0,0 +1,304 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::sync::Arc;
++
++use atomic_refcell::AtomicRefCell;
++use bytes::Bytes;
++use html5ever::{LocalName, local_name};
++use js::context::JSContext;
++use mime::Mime;
++use net_traits::image_cache::{
++    Image, ImageCache, ImageCacheRequest, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse,
++};
++use net_traits::request::{CredentialsMode, Destination, RequestBuilder, RequestId, RequestMode};
++use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
++use script_bindings::cell::DomRefCell;
++use servo_url::ServoUrl;
++
++use crate::dom::bindings::cell::AtomicSafeBorrowMut;
++use crate::dom::bindings::conversions::DerivedFrom;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::csp::{GlobalCspReporting, Violation};
++use crate::dom::element::Element;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::html::htmlmediaelement::HTMLMediaElement;
++use crate::dom::html::htmlobjectelement::HTMLObjectElement;
++use crate::dom::node::{Node, NodeDamage, NodeTraits};
++use crate::dom::srcset::is_supported_image_mime_type;
++use crate::event_loop::document_loader::{LoadBlocker, LoadType};
++use crate::fetch::fetch::RequestWithGlobalScope;
++use crate::fetch::network_listener::FetchResponseListener;
++use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
++
++/// State for a raster image represented by an embedded content element.
++/// XML resources, including SVG, require a child navigable instead.
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct EmbeddedImage {
++    generation: Cell<u64>,
++    blocker: DomRefCell<Option<LoadBlocker>>,
++    #[no_trace]
++    pub(crate) current: AtomicRefCell<Option<(Image, ServoUrl)>>,
++}
++
++fn is_raster_image(mime: &Mime) -> bool {
++    mime.type_() == mime::IMAGE &&
++        mime.suffix() != Some(mime::XML) &&
++        is_supported_image_mime_type(mime.essence_str())
++}
++
++pub(crate) trait EmbeddedImageElement: DerivedFrom<Element> + DerivedFrom<Node> {
++    const DESTINATION: Destination;
++    const CACHE_REQUEST: ImageCacheRequest;
++
++    fn source_attribute() -> LocalName;
++    fn embedded_image(&self) -> &EmbeddedImage;
++
++    fn discard_image(&self, cx: &mut JSContext) {
++        let state = self.embedded_image();
++        state.generation.set(state.generation.get().wrapping_add(1));
++        if state.current.safe_borrow_mut(cx.no_gc()).take().is_some() {
++            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
++        }
++        LoadBlocker::terminate(cx, &state.blocker);
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#the-object-element>
++    fn update_image(&self, cx: &mut JSContext) {
++        self.discard_image(cx);
++        let element = self.upcast::<Element>();
++        let node = element.upcast::<Node>();
++        if !node.is_connected_with_browsing_context(cx.no_gc()) {
++            return;
++        }
++        let document = node.owner_document();
++        if !document.is_fully_active() ||
++            node.ancestors().any(|ancestor| {
++                ancestor.is::<HTMLMediaElement>() ||
++                    ancestor
++                        .downcast::<HTMLObjectElement>()
++                        .is_some_and(|object| object.embedded_image().current.borrow().is_some())
++            })
++        {
++            return;
++        }
++        let Some(source) = element
++            .get_attribute_string_value(&Self::source_attribute())
++            .filter(|s| !s.is_empty())
++        else {
++            return;
++        };
++        if let Some(type_) = element.get_attribute_string_value(&local_name!("type")) &&
++            !type_.trim().is_empty() &&
++            !type_.parse::<Mime>().is_ok_and(|mime| {
++                mime == mime::APPLICATION_OCTET_STREAM || is_raster_image(&mime)
++            })
++        {
++            return;
++        }
++
++        let state = self.embedded_image();
++        let generation = state.generation.get();
++        let target = Trusted::new(self);
++        let global = node.owner_global();
++        let url = document
++            .encoding_parse_a_url(&source)
++            .ok()
++            .filter(|url| matches!(url.scheme(), "http" | "https" | "data" | "blob"))
++            .map(|url| ensure_blob_referenced_by_url_is_kept_alive(&global, url));
++        if let Some(url) = &url {
++            *state.blocker.safe_borrow_mut(cx.no_gc()) =
++                Some(LoadBlocker::new(&document, LoadType::Image(url.url())));
++        }
++
++        global
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(setup_embedded_image: move |cx| {
++                let owner = target.root();
++                if owner.embedded_image().generation.get() != generation {
++                    return;
++                }
++                let node = owner.upcast::<Node>();
++                let Some(url) = url else {
++                    owner.finish_image(cx, generation, ImageResponse::FailedToLoadOrDecode);
++                    return;
++                };
++                let document = node.owner_document();
++                let global = node.owner_global();
++                let request = RequestBuilder::new(Some(document.webview_id()), url, global.get_referrer())
++                    .destination(Self::DESTINATION)
++                    .mode(RequestMode::Navigate)
++                    .credentials_mode(CredentialsMode::Include)
++                    .use_url_credentials(true)
++                    .with_global_scope(&global);
++                document.fetch_background(request, EmbeddedImageContext {
++                    owner: target,
++                    generation,
++                    cache: global.image_cache(),
++                    result: None,
++                });
++            }));
++    }
++
++    fn finish_image(&self, cx: &mut JSContext, generation: u64, response: ImageResponse) {
++        let state = self.embedded_image();
++        if generation != state.generation.get() {
++            return;
++        }
++        let element = self.upcast::<Element>();
++        let event = match response {
++            ImageResponse::MetadataLoaded(_) => return,
++            ImageResponse::Loaded(image, url) => {
++                *state.current.safe_borrow_mut(cx.no_gc()) = Some((image, url));
++                element
++                    .upcast::<Node>()
++                    .dirty(cx.no_gc(), NodeDamage::Other);
++                atom!("load")
++            },
++            ImageResponse::FailedToLoadOrDecode => atom!("error"),
++        };
++        // Do not run script in an image cache callback. A load handler can
++        // replace the source and start a new request for this same element.
++        let owner = Trusted::new(self);
++        element
++            .owner_global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(embedded_image_event: move |cx| {
++                let owner = owner.root();
++                let state = owner.embedded_image();
++                if generation != state.generation.get() {
++                    return;
++                }
++                owner.upcast::<Element>().upcast::<EventTarget>().fire_event(cx, event);
++                if generation == state.generation.get() {
++                    LoadBlocker::terminate(cx, &state.blocker);
++                }
++            }));
++    }
++}
++
++struct EmbeddedImageContext<T: EmbeddedImageElement> {
++    owner: Trusted<T>,
++    generation: u64,
++    cache: Arc<dyn ImageCache>,
++    result: Option<ImageCacheResult>,
++}
++
++impl<T: EmbeddedImageElement> FetchResponseListener for EmbeddedImageContext<T> {
++    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
++
++    fn process_response(
++        &mut self,
++        _: &mut JSContext,
++        global: &GlobalScope,
++        id: RequestId,
++        response: Result<FetchMetadata, NetworkError>,
++    ) {
++        let Ok(metadata) = &response else {
++            return;
++        };
++        let metadata = metadata.metadata();
++        if !metadata.status.is_success() ||
++            self.owner.root().embedded_image().generation.get() != self.generation
++        {
++            return;
++        }
++        let Some(content_type) = &metadata.content_type else {
++            return;
++        };
++        let mime: Mime = content_type.clone().into_inner().into();
++        if !is_raster_image(&mime) {
++            return;
++        }
++
++        // Even a cache hit requires a successful fetch for this destination.
++        // Never consult the list of images fetched under img-src.
++        let result = self.cache.get_image_status_for_request(
++            metadata.final_url.clone(),
++            global.origin().immutable(),
++            T::CACHE_REQUEST,
++        );
++        if let ImageCacheResult::ReadyForRequest(key) = result {
++            self.cache
++                .notify_pending_response(key, FetchResponseMsg::ProcessResponse(id, response));
++        }
++        self.result = Some(result);
++    }
++
++    fn process_response_chunk(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        id: RequestId,
++        data: Bytes,
++    ) {
++        if let Some(ImageCacheResult::ReadyForRequest(key)) = self.result {
++            self.cache
++                .notify_pending_response(key, FetchResponseMsg::ProcessResponseChunk(id, data));
++        }
++    }
++
++    fn process_response_eof(
++        self,
++        cx: &mut JSContext,
++        _: &GlobalScope,
++        id: RequestId,
++        result: Result<(), NetworkError>,
++        timing: ResourceFetchTiming,
++    ) {
++        let failed = result.is_err();
++        if let Some(ImageCacheResult::ReadyForRequest(key)) = self.result {
++            self.cache.notify_pending_response(
++                key,
++                FetchResponseMsg::ProcessResponseEOF(id, result, timing),
++            );
++        }
++
++        let target = self.owner.root();
++        let generation = self.generation;
++        if target.embedded_image().generation.get() != generation {
++            return;
++        }
++        match self.result.filter(|_| !failed) {
++            Some(ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
++                image,
++                url,
++            })) => {
++                target.finish_image(cx, generation, ImageResponse::Loaded(image, url));
++            },
++            Some(
++                ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, key)) |
++                ImageCacheResult::Pending(key) |
++                ImageCacheResult::ReadyForRequest(key),
++            ) => {
++                let owner = self.owner;
++                target
++                    .upcast::<Element>()
++                    .owner_window()
++                    .register_image_cache_listener(key, move |response, cx| {
++                        owner.root().finish_image(cx, generation, response.response);
++                    });
++            },
++            Some(ImageCacheResult::FailedToLoadOrDecode) | None => {
++                target.finish_image(cx, generation, ImageResponse::FailedToLoadOrDecode);
++            },
++        }
++    }
++
++    fn process_csp_violations(
++        &mut self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        violations: Vec<Violation>,
++    ) {
++        global.report_csp_violations(cx, violations, None, None);
++    }
++}
+diff --git a/components/script/dom/html/embedded_content/htmlobjectelement.rs b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+index 07b89746ee2bcbfc68d8d8baf0e7bc49c3dfbaa3..bfcc6c171473af52b9427ad9a02de3aa95b7134e 100644
+--- a/components/script/dom/html/embedded_content/htmlobjectelement.rs
++++ b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+@@ -9,12 +9,12 @@ use dom_struct::dom_struct;
+ use html5ever::{LocalName, Prefix, local_name};
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+-use pixels::RasterImage;
+-use script_bindings::cell::DomRefCell;
++use net_traits::image_cache::ImageCacheRequest;
++use net_traits::request::Destination;
+ use script_bindings::dom::UnrootedDom;
+-use servo_arc::Arc;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+ 
++use super::embedded_image::{EmbeddedImage, EmbeddedImageElement};
+ use crate::dom::bindings::codegen::Bindings::HTMLObjectElementBinding::HTMLObjectElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
+@@ -24,17 +24,15 @@ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element};
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
+-use crate::dom::node::Node;
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{Node, UnbindContext};
+ use crate::dom::validation::Validatable;
+ use crate::dom::validitystate::{ValidityState, ValidityStateData};
+ 
+ #[dom_struct]
+ pub(crate) struct HTMLObjectElement {
+     htmlelement: HTMLElement,
+-    #[no_trace]
+-    #[conditional_malloc_size_of]
+-    image: DomRefCell<Option<Arc<RasterImage>>>,
++    image: EmbeddedImage,
+     form_owner: MutNullableDom<HTMLFormElement>,
+     validity_state: ValidityStateData,
+ }
+@@ -47,7 +45,7 @@ impl HTMLObjectElement {
+     ) -> HTMLObjectElement {
+         HTMLObjectElement {
+             htmlelement: HTMLElement::new_inherited(local_name, prefix, document),
+-            image: DomRefCell::new(None),
++            image: Default::default(),
+             form_owner: Default::default(),
+             validity_state: Default::default(),
+         }
+@@ -71,23 +69,16 @@ impl HTMLObjectElement {
+     }
+ }
+ 
+-trait ProcessDataURL {
+-    fn process_data_url(&self);
+-}
++impl EmbeddedImageElement for HTMLObjectElement {
++    const DESTINATION: Destination = Destination::Object;
++    const CACHE_REQUEST: ImageCacheRequest = ImageCacheRequest::Object;
+ 
+-impl ProcessDataURL for &HTMLObjectElement {
+-    // Makes the local `data` member match the status of the `data` attribute and starts
+-    /// prefetching the image. This method must be called after `data` is changed.
+-    fn process_data_url(&self) {
+-        let element = self.upcast::<Element>();
+-
+-        // TODO: support other values
+-        if let (None, Some(_uri)) = (
+-            element.get_attribute_string_value(&local_name!("type")),
+-            element.get_attribute_string_value(&local_name!("data")),
+-        ) {
+-            // TODO(gw): Prefetch the image here.
+-        }
++    fn source_attribute() -> LocalName {
++        local_name!("data")
++    }
++
++    fn embedded_image(&self) -> &EmbeddedImage {
++        &self.image
+     }
+ }
+ 
+@@ -185,6 +176,16 @@ impl VirtualMethods for HTMLObjectElement {
+         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+     }
+ 
++    fn post_connection_steps(&self, cx: &mut JSContext) {
++        self.super_type().unwrap().post_connection_steps(cx);
++        self.update_image(cx);
++    }
++
++    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
++        self.super_type().unwrap().unbind_from_tree(cx, context);
++        self.discard_image(cx);
++    }
++
+     fn attribute_mutated(
+         &self,
+         cx: &mut js::context::JSContext,
+@@ -195,11 +196,7 @@ impl VirtualMethods for HTMLObjectElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+         match *attr.local_name() {
+-            local_name!("data") => {
+-                if let AttributeMutation::Set(_) = mutation {
+-                    self.process_data_url();
+-                }
+-            },
++            local_name!("data") | local_name!("type") => self.update_image(cx),
+             local_name!("form") => {
+                 self.form_attribute_mutated(cx, mutation);
+             },
+diff --git a/components/script/dom/html/embedded_content/mod.rs b/components/script/dom/html/embedded_content/mod.rs
+index e20818eda9b83a7bee44252dc91b45689a0d2235..a64451e74d249afffda18b866c3dd0a906dca962 100644
+--- a/components/script/dom/html/embedded_content/mod.rs
++++ b/components/script/dom/html/embedded_content/mod.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++pub(crate) mod embedded_image;
+ pub(crate) mod htmlareaelement;
+ pub(crate) mod htmlaudioelement;
+ pub(crate) mod htmlcanvaselement;
+diff --git a/components/script/dom/node/layout_dom.rs b/components/script/dom/node/layout_dom.rs
+index 909aa61476207faa1dbc5a8635a8c11cae23c313..e46502113da0da0e4fb432ccd64bc829b9484c94 100644
+--- a/components/script/dom/node/layout_dom.rs
++++ b/components/script/dom/node/layout_dom.rs
+@@ -25,10 +25,12 @@ use crate::dom::bindings::inheritance::{CharacterDataTypeId, NodeTypeId};
+ use crate::dom::bindings::root::{LayoutDom, ToLayout, ToLayoutOptional};
+ use crate::dom::document::Document;
+ use crate::dom::element::Element;
++use crate::dom::html::embedded_image::{EmbeddedImage, EmbeddedImageElement};
+ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+ use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
+ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::html::htmlimageelement::HTMLImageElement;
++use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+ use crate::dom::html::htmlslotelement::HTMLSlotElement;
+ use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+@@ -315,14 +317,32 @@ impl<'dom> LayoutDom<'dom, Node> {
+         !range.is_collapsed()
+     }
+ 
++    fn embedded_image(self) -> Option<&'dom EmbeddedImage> {
++        Some(
++            self.downcast::<HTMLObjectElement>()?
++                .unsafe_get()
++                .embedded_image(),
++        )
++    }
++
+     pub(crate) fn image_url(self) -> Option<ServoUrl> {
+-        self.downcast::<HTMLImageElement>()
+-            .expect("not an image!")
+-            .image_url()
++        if let Some(image) = self.downcast::<HTMLImageElement>() {
++            return image.image_url();
++        }
++        self.embedded_image()?
++            .current
++            .borrow()
++            .as_ref()
++            .map(|(_, url)| url.clone())
+     }
+ 
+     pub(crate) fn image_data(self) -> Option<(Option<Image>, Option<ImageMetadata>)> {
+-        self.downcast::<HTMLImageElement>().map(|e| e.image_data())
++        if let Some(image) = self.downcast::<HTMLImageElement>() {
++            return Some(image.image_data());
++        }
++        let current = self.embedded_image()?.current.borrow();
++        let (image, _) = current.as_ref()?;
++        Some((Some(image.clone()), Some(image.metadata())))
+     }
+ 
+     pub(crate) fn load_time(self) -> Option<CrossProcessInstant> {
+@@ -331,9 +351,7 @@ impl<'dom> LayoutDom<'dom, Node> {
+     }
+ 
+     pub(crate) fn image_density(self) -> Option<f64> {
+-        self.downcast::<HTMLImageElement>()
+-            .expect("not an image!")
+-            .image_density()
++        self.downcast::<HTMLImageElement>()?.image_density()
+     }
+ 
+     pub(crate) fn showing_broken_image_icon(self) -> bool {
+diff --git a/components/script/dom/srcset.rs b/components/script/dom/srcset.rs
+index 17246c55df10da368fb76d4f120bf35c55ed9357..5c37ab23ec30f95d7da3327286c8234c18b5a10a 100644
+--- a/components/script/dom/srcset.rs
++++ b/components/script/dom/srcset.rs
+@@ -681,7 +681,7 @@ pub fn parse_a_srcset_attribute(input: &str) -> SmallVec<[ImageSource; 1]> {
+ }
+ 
+ /// Returns true if the given image MIME type is supported.
+-fn is_supported_image_mime_type(input: &str) -> bool {
++pub(crate) fn is_supported_image_mime_type(input: &str) -> bool {
+     // Remove any leading and trailing HTTP whitespace from input.
+     let mime_type = input.trim();
+ 

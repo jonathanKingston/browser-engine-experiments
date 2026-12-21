@@ -1,0 +1,939 @@
+Subject: [PATCH] servo: Recheck generated keys at write time
+
+diff --git a/components/script/dom/indexeddb/idbcursor.rs b/components/script/dom/indexeddb/idbcursor.rs
+index b73afdacb2ff3c2a4cddca3be4e63c95c9158c12..36cb05230a958f9cecf748445643969143b68e27 100644
+--- a/components/script/dom/indexeddb/idbcursor.rs
++++ b/components/script/dom/indexeddb/idbcursor.rs
+@@ -697,6 +697,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
+             |callback| {
+                 AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                     callback,
++                    generated_inline: false,
+                     key: self.effective_key(),
+                     value: serialized_value,
+                     index_keys,
+diff --git a/components/script/dom/indexeddb/idbfactory.rs b/components/script/dom/indexeddb/idbfactory.rs
+index 5137c42bd72a242c64e72dd5fe9996281f492f3b..8a541b3471e57629a1241616b0b396100e5a0cf0 100644
+--- a/components/script/dom/indexeddb/idbfactory.rs
++++ b/components/script/dom/indexeddb/idbfactory.rs
+@@ -32,6 +32,7 @@ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::trace::HashMapTracedValues;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+ use crate::dom::indexeddb::idbopendbrequest::IDBOpenDBRequest;
+ use crate::dom::indexeddb::key::{convert_value_to_key, map_backend_error_to_dom_error};
+ use crate::dom::promise::Promise;
+@@ -380,6 +381,9 @@ impl IDBFactory {
+                 // Step 10.4: fire a version change event named blocked at request with db’s version and version.
+                 request.dispatch_blocked(cx, old_version, Some(version));
+             },
++            ConnectionMsg::UpdateInlineKey(update) => {
++                IDBObjectStore::update_inline_key(cx, &self.global(), *update);
++            },
+             ConnectionMsg::TxnMaybeCommit { db_name, txn } => {
+                 let factory = Trusted::new(self);
+                 self.global()
+diff --git a/components/script/dom/indexeddb/idbobjectstore.rs b/components/script/dom/indexeddb/idbobjectstore.rs
+index 66186577b897f03bb1f80d479a981ca5d757ab3e..ccc2c02ae85700939b2a1edcc478a52352e76430 100644
+--- a/components/script/dom/indexeddb/idbobjectstore.rs
++++ b/components/script/dom/indexeddb/idbobjectstore.rs
+@@ -21,7 +21,8 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::generic_channel::{GenericSend, GenericSender, SendError};
+ use storage_traits::indexeddb::{
+     self, AsyncOperation, AsyncReadWriteOperation, AsyncSchemaOperation, BackendError,
+-    IndexRecordBatch, IndexedDBIndexKeys, IndexedDBKeyType, IndexedDBThreadMsg,
++    IndexRecordBatch, IndexedDBIndexKeys, IndexedDBKeyType, IndexedDBThreadMsg, InlineKeyUpdate,
++    UpdatedRecord,
+ };
+ 
+ use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
+@@ -364,6 +365,44 @@ impl IDBObjectStore {
+         .map_err(|_| Error::Operation(None))
+     }
+ 
++    /// A prior request can fail after we prepared this clone, or a writer
++    /// on another connection can commit before this transaction starts.
++    /// Recompute index keys as well, including compound paths and aliases.
++    pub(super) fn update_inline_key(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        update: InlineKeyUpdate,
++    ) {
++        let mut realm = enter_auto_realm(cx, global);
++        let cx: &mut JSContext = &mut realm;
++        let result = (|| -> Fallible<UpdatedRecord> {
++            rooted!(&in(cx) let mut value = UndefinedValue());
++            read_record_value(cx, global, &update.value, value.handle_mut())?;
++            if !inject_key_into_value(cx, value.handle(), &update.key, &update.key_path.into())? {
++                return Err(Error::Data(None));
++            }
++            let mut index_keys = Vec::with_capacity(update.indexes.len());
++            for index in update.indexes {
++                let keys = extract_index_keys(
++                    cx,
++                    value.handle(),
++                    &KeyPath::from(index.key_path),
++                    index.multi_entry,
++                )?;
++                index_keys.push(IndexedDBIndexKeys {
++                    name: index.name,
++                    keys,
++                });
++            }
++            let clone = structuredclone::write(cx, value.handle(), None)?;
++            Ok(UpdatedRecord {
++                value: postcard::to_stdvec(&clone).map_err(|_| Error::Data(None))?,
++                index_keys,
++            })
++        })();
++        let _ = update.reply.send(result.map_err(|_| BackendError::Abort));
++    }
++
+     pub(crate) fn extract_index_keys(
+         &self,
+         cx: &mut JSContext,
+@@ -413,6 +452,7 @@ impl IDBObjectStore {
+ 
+         // Step 8. If key was given, then:
+         let mut serialized_key = None;
++        let mut generated_inline = false;
+ 
+         if !key.is_undefined() {
+             // Step 8.1. Let r be the result of converting a value to a key with key.
+@@ -460,6 +500,7 @@ impl IDBObjectStore {
+                             return Err(Error::Data(None));
+                         }
+ 
++                        generated_inline = true;
+                         // Leave the key unset on exhaustion so the request
+                         // reports ConstraintError asynchronously.
+                         if let Some(generated_key) = self
+@@ -506,6 +547,7 @@ impl IDBObjectStore {
+             |callback| {
+                 AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                     callback,
++                    generated_inline,
+                     key: serialized_key,
+                     value: serialized_value,
+                     index_keys,
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index 56e2057663d24f30308455970b27ab62a9ca7def..78af47271ab19dedc9be9b6f9eb7e6704a3630e8 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -402,6 +402,8 @@ pub enum AsyncReadWriteOperation {
+     /// Sets the value of the given key in the associated idb data
+     PutItem {
+         callback: GenericCallback<BackendResult<PutItemResult>>,
++        /// The clone contains a provisional key, not an explicit user key.
++        generated_inline: bool,
+         key: Option<IndexedDBKeyType>,
+         value: Vec<u8>,
+         index_keys: Vec<IndexedDBIndexKeys>,
+@@ -427,6 +429,29 @@ impl AsyncReadWriteOperation {
+     }
+ }
+ 
++/// The script realm owns structured clones. The database owns both
++/// the counter and the index definitions at this point in request order.
++#[derive(Clone, Deserialize, MallocSizeOf, Serialize)]
++pub struct InlineKeyUpdate {
++    pub value: Vec<u8>,
++    pub key: IndexedDBKeyType,
++    pub key_path: String,
++    pub indexes: Vec<IndexedDBIndex>,
++    pub reply: GenericCallback<BackendResult<UpdatedRecord>>,
++}
++
++impl Debug for InlineKeyUpdate {
++    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("InlineKeyUpdate").finish_non_exhaustive()
++    }
++}
++
++#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct UpdatedRecord {
++    pub value: Vec<u8>,
++    pub index_keys: Vec<IndexedDBIndexKeys>,
++}
++
+ /// Storage retains the primary keys and receives one list of index keys per
+ /// record. The script thread owns structured clone deserialization.
+ #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+@@ -571,6 +596,8 @@ pub enum ConnectionMsg {
+         id: Uuid,
+         error: BackendError,
+     },
++    /// Re-inject an inline key after a preceding write changed the counter.
++    UpdateInlineKey(Box<InlineKeyUpdate>),
+     /// Ask script to recheck whether a transaction can commit now.
+     TxnMaybeCommit { db_name: String, txn: u64 },
+ }
+diff --git a/components/storage/indexeddb/engines/mod.rs b/components/storage/indexeddb/engines/mod.rs
+index a154cd6fc4eda5f3b1ba78ae11b5461ad1af59ab..b3f4c2aba9483f05f39679f72ae578aad50f6566 100644
+--- a/components/storage/indexeddb/engines/mod.rs
++++ b/components/storage/indexeddb/engines/mod.rs
+@@ -6,8 +6,10 @@ use std::collections::VecDeque;
+ 
+ use malloc_size_of::MallocSizeOf;
+ use malloc_size_of_derive::MallocSizeOf;
++use profile_traits::generic_callback::GenericCallback;
+ use storage_traits::indexeddb::{
+-    AsyncOperation, BackendResult, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
++    AsyncOperation, BackendResult, ConnectionMsg, CreateObjectResult, IndexedDBIndex,
++    IndexedDBTxnMode, KeyPath,
+ };
+ 
+ pub use self::sqlite::SqliteEngine;
+@@ -26,6 +28,9 @@ pub struct KvsTransaction {
+     // that has different allocated threadpools for reading and writing
+     pub mode: IndexedDBTxnMode,
+     pub requests: VecDeque<KvsOperation>,
++    // Writable transactions reuse the connection's existing script callback
++    // instead of passing another IPC endpoint with each generated key.
++    pub script: Option<GenericCallback<ConnectionMsg>>,
+ }
+ 
+ pub trait KvsEngine: MallocSizeOf {
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index 3192c3179416c09f7b60a8e39778389875a11fa4..29cd1039ff8b5abb431dc0c661a7fcfcb3dd38d3 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -15,12 +15,13 @@ use sea_query_rusqlite::RusqliteBinder;
+ use servo_base::threadpool::ThreadPool;
+ use storage_traits::indexeddb::{
+     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
+-    BackendError, BackendResult, CreateObjectResult, IndexedDBCursorPosition,
++    BackendError, BackendResult, ConnectionMsg, CreateObjectResult, IndexedDBCursorPosition,
+     IndexedDBCursorRequest, IndexedDBGetAllOptions, IndexedDBIndex, IndexedDBIndexKeys,
+-    IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
++    IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, InlineKeyUpdate,
++    KeyPath, PutItemResult, UpdatedRecord,
+ };
+ 
+-use crate::indexeddb::engines::{KvsEngine, KvsTransaction};
++use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction};
+ use crate::indexeddb::{IndexedDBDescription, backend_error_from_sqlite_error};
+ use crate::shared::{DB_INIT_PRAGMAS, DB_PRAGMAS};
+ 
+@@ -32,6 +33,7 @@ mod index_population;
+ mod object_data_model;
+ mod object_store_index_model;
+ mod object_store_model;
++mod script_reply;
+ 
+ fn range_to_query(range: IndexedDBKeyRange) -> Condition {
+     range_on_column(range, Expr::col(object_data_model::Column::Key))
+@@ -631,63 +633,66 @@ impl SqliteEngine {
+         )?;
+         Ok(())
+     }
+-}
+-
+-impl KvsEngine for SqliteEngine {
+-    type Error = Error;
+-    type WriteTransaction = SqliteWriteTransaction;
+-
+-    fn create_store(
+-        &self,
+-        store_name: &str,
+-        key_path: Option<KeyPath>,
+-        auto_increment: bool,
+-    ) -> Result<CreateObjectResult, Self::Error> {
+-        Self::create_store(&self.connection, store_name, key_path, auto_increment)
+-    }
+-    fn create_index(
+-        &self,
+-        store_name: &str,
+-        index_name: String,
+-        key_path: KeyPath,
+-        unique: bool,
+-        multi_entry: bool,
+-    ) -> Result<CreateObjectResult, Self::Error> {
+-        Self::create_index(
+-            &self.connection,
+-            store_name,
+-            index_name,
+-            key_path,
+-            unique,
+-            multi_entry,
+-        )
+-    }
+ 
+-    fn delete_store(&self, store_name: &str) -> Result<(), Self::Error> {
+-        Self::delete_store(&self.connection, store_name)
++    fn indexes_for_store(
++        connection: &Connection,
++        store_id: i32,
++    ) -> Result<Vec<IndexedDBIndex>, Error> {
++        let mut stmt = connection
++            .prepare_cached("SELECT * FROM object_store_index WHERE object_store_id = ?")?;
++        stmt.query_map(params![store_id], |row| {
++            let model = object_store_index_model::Model::try_from(row)?;
++            let key_path = postcard::from_bytes(&model.key_path).map_err(|_| {
++                Error::FromSqlConversionFailure(
++                    3,
++                    rusqlite::types::Type::Blob,
++                    "Invalid IndexedDB index key path".into(),
++                )
++            })?;
++            Ok(IndexedDBIndex {
++                name: model.name,
++                key_path,
++                unique: model.unique_index,
++                multi_entry: model.multi_entry_index,
++            })
++        })?
++        .collect()
+     }
+ 
+-    fn rename_store(&self, store_name: &str, new_name: &str) -> Result<(), Self::Error> {
+-        Self::rename_store(&self.connection, store_name, new_name)
++    fn inline_key_metadata(
++        connection: &Connection,
++        store: &object_store_model::Model,
++        has_indexes: bool,
++    ) -> BackendResult<(String, Vec<IndexedDBIndex>)> {
++        let Some(KeyPath::String(path)) = store
++            .key_path
++            .as_deref()
++            .and_then(|bytes| postcard::from_bytes(bytes).ok())
++        else {
++            return Err(BackendError::Abort);
++        };
++        let indexes = if has_indexes {
++            Self::indexes_for_store(connection, store.id)
++                .map_err(backend_error_from_sqlite_error)?
++        } else {
++            Vec::new()
++        };
++        Ok((path, indexes))
+     }
+ 
+-    fn close_store(&self, _store_name: &str) -> Result<(), Self::Error> {
+-        // TODO: do something
+-        Ok(())
++    fn return_connection(connection: Connection, writer: Option<&SqliteWriteTransaction>) {
++        if let Some(writer) = writer {
++            *writer.connection.lock() = Some(connection);
++        }
+     }
+ 
+-    fn process_transaction(
+-        &self,
+-        transaction: KvsTransaction,
+-        writer: Option<Self::WriteTransaction>,
+-        on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
++    fn process_batch(
++        spawning_pool: Arc<ThreadPool>,
++        path: PathBuf,
++        mut transaction: KvsTransaction,
++        writer: Option<SqliteWriteTransaction>,
++        on_complete: Box<dyn FnOnce(BackendResult<()>) + Send>,
+     ) {
+-        let spawning_pool = if transaction.mode == IndexedDBTxnMode::Readonly {
+-            self.read_pool.clone()
+-        } else {
+-            self.write_pool.clone()
+-        };
+-        let path = self.db_path.clone();
+         let pool = spawning_pool.clone();
+         spawning_pool.spawn(move || {
+             let connection = match &writer {
+@@ -706,7 +711,7 @@ impl KvsEngine for SqliteEngine {
+                     return;
+                 },
+             };
+-            for request in transaction.requests {
++            while let Some(request) = transaction.requests.pop_front() {
+                 // SQLite can roll back the whole transaction after a disk
+                 // error. Never execute the remaining requests in autocommit.
+                 if writer.is_some() && connection.is_autocommit() {
+@@ -758,11 +763,85 @@ impl KvsEngine for SqliteEngine {
+                     },
+                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                         callback,
++                        generated_inline,
+                         key,
+                         value,
+                         index_keys,
+                         should_overwrite,
+                     }) => {
++                        // The provisional clone normally needs no work. Only a
++                        // counter mismatch requires a trip to its script realm.
++                        if generated_inline {
++                            let Some(actual) =
++                                IndexedDBKeyType::from_key_generator(object_store.auto_increment)
++                            else {
++                                let _ = callback.send(Err(BackendError::Constraint));
++                                continue;
++                            };
++                            if key.as_ref() != Some(&actual) {
++                                let Some(script) = transaction.script.clone() else {
++                                    let _ = callback.send(Err(BackendError::Abort));
++                                    continue;
++                                };
++                                let metadata = Self::inline_key_metadata(
++                                    &connection,
++                                    &object_store,
++                                    !index_keys.is_empty(),
++                                );
++                                let (key_path, indexes) = match metadata {
++                                    Ok(metadata) => metadata,
++                                    Err(error) => {
++                                        let _ = callback.send(Err(error));
++                                        continue;
++                                    },
++                                };
++                                // Pause this batch without occupying a worker.
++                                // The corrected operation goes first, ahead of
++                                // requests already queued against the same store.
++                                Self::return_connection(connection, writer.as_ref());
++                                let primary_key = actual.clone();
++                                let resume = move |result: BackendResult<UpdatedRecord>| {
++                                    match result {
++                                        Ok(record) => {
++                                            let put = AsyncReadWriteOperation::PutItem {
++                                                callback,
++                                                generated_inline: false,
++                                                key: Some(primary_key),
++                                                value: record.value,
++                                                index_keys: record.index_keys,
++                                                should_overwrite,
++                                            };
++                                            transaction.requests.push_front(KvsOperation {
++                                                store_name: request.store_name,
++                                                operation: AsyncOperation::ReadWrite(put),
++                                            });
++                                        },
++                                        Err(error) => {
++                                            let _ = callback.send(Err(error));
++                                        },
++                                    }
++                                    Self::process_batch(
++                                        pool,
++                                        path,
++                                        transaction,
++                                        writer,
++                                        on_complete,
++                                    );
++                                };
++                                if let Ok(reply) = script_reply::new(resume) {
++                                    let _ = script.send(ConnectionMsg::UpdateInlineKey(Box::new(
++                                        InlineKeyUpdate {
++                                            value,
++                                            key: actual,
++                                            key_path,
++                                            indexes,
++                                            reply,
++                                        },
++                                    )));
++                                }
++                                return;
++                            }
++                        }
+                         // Read the counter after all earlier requests in this batch.
+                         // An inline key must already be injected into the clone.
+                         let key = match key {
+@@ -959,14 +1038,69 @@ impl KvsEngine for SqliteEngine {
+             }
+             // Return the connection before notifying the manager, which
+             // can immediately start another batch, commit or abort.
+-            if let Some(writer) = writer {
+-                *writer.connection.lock() = Some(connection);
+-            } else {
+-                drop(connection);
+-            }
++            Self::return_connection(connection, writer.as_ref());
+             on_complete(Ok(()));
+         });
+     }
++}
++
++impl KvsEngine for SqliteEngine {
++    type Error = Error;
++    type WriteTransaction = SqliteWriteTransaction;
++
++    fn create_store(
++        &self,
++        store_name: &str,
++        key_path: Option<KeyPath>,
++        auto_increment: bool,
++    ) -> Result<CreateObjectResult, Self::Error> {
++        Self::create_store(&self.connection, store_name, key_path, auto_increment)
++    }
++    fn create_index(
++        &self,
++        store_name: &str,
++        index_name: String,
++        key_path: KeyPath,
++        unique: bool,
++        multi_entry: bool,
++    ) -> Result<CreateObjectResult, Self::Error> {
++        Self::create_index(
++            &self.connection,
++            store_name,
++            index_name,
++            key_path,
++            unique,
++            multi_entry,
++        )
++    }
++
++    fn delete_store(&self, store_name: &str) -> Result<(), Self::Error> {
++        Self::delete_store(&self.connection, store_name)
++    }
++
++    fn rename_store(&self, store_name: &str, new_name: &str) -> Result<(), Self::Error> {
++        Self::rename_store(&self.connection, store_name, new_name)
++    }
++
++    fn close_store(&self, _store_name: &str) -> Result<(), Self::Error> {
++        // TODO: do something
++        Ok(())
++    }
++
++    fn process_transaction(
++        &self,
++        transaction: KvsTransaction,
++        writer: Option<Self::WriteTransaction>,
++        on_complete: Box<dyn FnOnce(BackendResult<()>) + Send + 'static>,
++    ) {
++        let spawning_pool = if transaction.mode == IndexedDBTxnMode::Readonly {
++            self.read_pool.clone()
++        } else {
++            self.write_pool.clone()
++        };
++        let path = self.db_path.clone();
++        Self::process_batch(spawning_pool, path, transaction, writer, on_complete);
++    }
+ 
+     fn commit_write(
+         &self,
+@@ -1048,27 +1182,8 @@ impl KvsEngine for SqliteEngine {
+     }
+ 
+     fn indexes(&self, store_name: &str) -> Result<Vec<IndexedDBIndex>, Self::Error> {
+-        let object_store = self.connection.query_row(
+-            "SELECT * FROM object_store WHERE name = ?",
+-            params![store_name.to_string()],
+-            |row| object_store_model::Model::try_from(row),
+-        )?;
+-
+-        let mut stmt = self
+-            .connection
+-            .prepare("SELECT * FROM object_store_index WHERE object_store_id = ?")?;
+-        let indexes = stmt
+-            .query_map(params![object_store.id], |row| {
+-                let model = object_store_index_model::Model::try_from(row)?;
+-                Ok(IndexedDBIndex {
+-                    name: model.name,
+-                    key_path: postcard::from_bytes(&model.key_path).unwrap(),
+-                    unique: model.unique_index,
+-                    multi_entry: model.multi_entry_index,
+-                })
+-            })?
+-            .collect::<Result<Vec<_>, _>>()?;
+-        Ok(indexes)
++        let store = Self::object_store_by_name(&self.connection, store_name)?;
++        Self::indexes_for_store(&self.connection, store.id)
+     }
+ 
+     fn delete_index(&self, store_name: &str, index_name: String) -> Result<(), Self::Error> {
+@@ -1529,6 +1644,103 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn test_correct_stale_generated_key_before_subsequent_requests() {
++        use storage_traits::indexeddb::{ConnectionMsg, UpdatedRecord};
++
++        let (_directory, path, created, _proxy_map, _handle) = create_db("rekey".into());
++        let db = SqliteEngine::new(
++            path,
++            created,
++            &IndexedDBDescription {
++                name: "rekey".into(),
++                origin: test_origin(),
++            },
++            get_pool(),
++        )
++        .unwrap();
++        let path = KeyPath::String("id".into());
++        db.create_store("store", Some(path.clone()), true).unwrap();
++        db.create_index("store", "by_id".into(), path, true, false)
++            .unwrap();
++
++        // The second put was prepared before a previous write moved
++        // the generator. Correct the clone and its index entry in place.
++        let script = GenericCallback::new(move |message: Result<ConnectionMsg, _>| {
++            let Ok(ConnectionMsg::UpdateInlineKey(update)) = message else {
++                return;
++            };
++            let IndexedDBKeyType::Number(key) = update.key else {
++                return;
++            };
++            let Some(index) = update.indexes.first() else {
++                return;
++            };
++            let _ = update.reply.send(Ok(UpdatedRecord {
++                value: vec![update.value[0], key as u8],
++                index_keys: vec![IndexedDBIndexKeys {
++                    name: index.name.clone(),
++                    keys: vec![IndexedDBKeyType::Number(key)],
++                }],
++            }));
++        })
++        .unwrap();
++        let (result_tx, results) = std::sync::mpsc::channel();
++        let callback = GenericCallback::new(move |message| {
++            if let Ok(result) = message {
++                let _ = result_tx.send(result);
++            }
++        })
++        .unwrap();
++        let put = |marker, provisional: u8| {
++            let key = IndexedDBKeyType::Number(f64::from(provisional));
++            KvsOperation {
++                store_name: "store".into(),
++                operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
++                    callback: callback.clone(),
++                    generated_inline: true,
++                    key: Some(key.clone()),
++                    value: vec![marker, provisional],
++                    index_keys: vec![IndexedDBIndexKeys {
++                        name: "by_id".into(),
++                        keys: vec![key],
++                    }],
++                    should_overwrite: true,
++                }),
++            }
++        };
++        let writer = super::SqliteWriteTransaction::default();
++        let (done_tx, done) = std::sync::mpsc::channel();
++        db.process_transaction(
++            KvsTransaction {
++                mode: IndexedDBTxnMode::Readwrite,
++                script: Some(script),
++                requests: VecDeque::from([put(1, 1), put(2, 1), put(3, 3)]),
++            },
++            Some(writer.clone()),
++            Box::new(move |result| {
++                let _ = done_tx.send(result);
++            }),
++        );
++        let timeout = std::time::Duration::from_secs(10);
++        done.recv_timeout(timeout).unwrap().unwrap();
++        writer.commit().unwrap();
++        let store = SqliteEngine::object_store_by_name(&db.connection, "store").unwrap();
++        assert_eq!(store.auto_increment, 4);
++        for id in 1u8..=3 {
++            let key = IndexedDBKeyType::Number(f64::from(id));
++            assert_eq!(
++                results.recv_timeout(timeout).unwrap().unwrap(),
++                PutItemResult::Key(key.clone())
++            );
++            let range = IndexedDBKeyRange::only(key);
++            assert_eq!(
++                SqliteEngine::get_item(&db.connection, store.clone(), range).unwrap(),
++                Some(vec![id, id])
++            );
++        }
++    }
++
+     #[test]
+     fn test_populate_index_from_multiple_batches() {
+         use storage_traits::indexeddb::{AsyncSchemaOperation, BackendError, IndexRecordBatch};
+@@ -1583,6 +1795,7 @@ mod tests {
+             db.process_transaction(
+                 KvsTransaction {
+                     mode: IndexedDBTxnMode::Versionchange,
++                    script: None,
+                     requests: VecDeque::from([KvsOperation {
+                         store_name: "store".into(),
+                         operation: AsyncOperation::Schema(operation),
+@@ -1666,11 +1879,13 @@ mod tests {
+         db.process_transaction(
+             KvsTransaction {
+                 mode: IndexedDBTxnMode::Readwrite,
++                script: None,
+                 requests: VecDeque::from(vec![
+                     KvsOperation {
+                         store_name: store_name.to_owned(),
+                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                             callback: get_callback(put.0),
++                            generated_inline: false,
+                             key: Some(IndexedDBKeyType::Number(1.0)),
+                             value: vec![1, 2, 3],
+                             index_keys: Vec::new(),
+@@ -1681,6 +1896,7 @@ mod tests {
+                         store_name: store_name.to_owned(),
+                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                             callback: get_callback(put2.0),
++                            generated_inline: false,
+                             key: Some(IndexedDBKeyType::String("2.0".to_string())),
+                             value: vec![4, 5, 6],
+                             index_keys: Vec::new(),
+@@ -1691,6 +1907,7 @@ mod tests {
+                         store_name: store_name.to_owned(),
+                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                             callback: get_callback(put3.0),
++                            generated_inline: false,
+                             key: Some(IndexedDBKeyType::Array(vec![
+                                 IndexedDBKeyType::String("3".to_string()),
+                                 IndexedDBKeyType::Number(0.0),
+@@ -1705,6 +1922,7 @@ mod tests {
+                         store_name: store_name.to_owned(),
+                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                             callback: get_callback(put_dup.0),
++                            generated_inline: false,
+                             key: Some(IndexedDBKeyType::Number(1.0)),
+                             value: vec![10, 11, 12],
+                             index_keys: Vec::new(),
+@@ -1715,6 +1933,7 @@ mod tests {
+                         store_name: store_name.to_owned(),
+                         operation: AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                             callback: get_callback(put_overwrite.0),
++                            generated_inline: false,
+                             key: Some(IndexedDBKeyType::Number(1.0)),
+                             value: vec![13, 14, 15],
+                             index_keys: Vec::new(),
+diff --git a/components/storage/indexeddb/engines/sqlite/index_population.rs b/components/storage/indexeddb/engines/sqlite/index_population.rs
+index 75ac08bf976fb647275ece7e460bcf6751658b4b..89c0126b1ec81aaf6edc5f4e79b8a31e66419581 100644
+--- a/components/storage/indexeddb/engines/sqlite/index_population.rs
++++ b/components/storage/indexeddb/engines/sqlite/index_population.rs
+@@ -7,11 +7,11 @@ use std::sync::Arc;
+ use log::warn;
+ use profile_traits::generic_callback::GenericCallback;
+ use rusqlite::{Connection, Error, params};
+-use servo_base::generic_channel::SendError;
+ use servo_base::threadpool::ThreadPool;
+ use storage_traits::indexeddb::{BackendError, BackendResult, IndexRecordBatch, IndexedDBKeyType};
+ 
+ use super::index_data::IndexData;
++use super::script_reply;
+ use crate::indexeddb::backend_error_from_sqlite_error;
+ 
+ /// <https://w3c.github.io/IndexedDB/#index-construct>
+@@ -82,13 +82,18 @@ impl IndexPopulation {
+         }
+ 
+         let populate = self.populate.clone();
+-        let mut pending = PendingBatch(Some((self, primary_keys)));
+-        let reply = GenericCallback::new(
+-            move |message: Result<BackendResult<IndexKeys>, SendError>| {
+-                pending.resume(message.unwrap_or(Err(BackendError::Abort)));
+-            },
+-        );
+-        // Dropped callbacks resume the batch with an abort on disconnection.
++        let reply = script_reply::new(move |result: BackendResult<IndexKeys>| {
++            let pool = self.pool.clone();
++            pool.spawn(move || {
++                let mut population = self;
++                let result = result.and_then(|keys| population.insert_batch(&primary_keys, keys));
++                match (result, primary_keys.last()) {
++                    (Ok(()), Some(last)) => population.next_batch(last),
++                    (Err(error), _) => population.finish(Err(error)),
++                    (Ok(()), None) => population.finish(Err(BackendError::Abort)),
++                }
++            });
++        });
+         if let Ok(reply) = reply {
+             let _ = populate.send(IndexRecordBatch { values, reply });
+         }
+@@ -132,31 +137,3 @@ impl IndexPopulation {
+         (self.on_complete)(result);
+     }
+ }
+-
+-/// Script may exit or discard a queued task without sending a reply. In that
+-/// case, release the transaction just as for an explicit abort. Never run
+-/// SQLite operations on the IPC router or script thread.
+-struct PendingBatch(Option<(IndexPopulation, Vec<Vec<u8>>)>);
+-
+-impl PendingBatch {
+-    fn resume(&mut self, result: BackendResult<IndexKeys>) {
+-        let Some((mut population, primary_keys)) = self.0.take() else {
+-            return;
+-        };
+-        let pool = population.pool.clone();
+-        pool.spawn(move || {
+-            let result = result.and_then(|keys| population.insert_batch(&primary_keys, keys));
+-            match (result, primary_keys.last()) {
+-                (Ok(()), Some(last)) => population.next_batch(last),
+-                (Err(error), _) => population.finish(Err(error)),
+-                (Ok(()), None) => population.finish(Err(BackendError::Abort)),
+-            }
+-        });
+-    }
+-}
+-
+-impl Drop for PendingBatch {
+-    fn drop(&mut self) {
+-        self.resume(Err(BackendError::Abort));
+-    }
+-}
+diff --git a/components/storage/indexeddb/engines/sqlite/script_reply.rs b/components/storage/indexeddb/engines/sqlite/script_reply.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..869826f0a1ca9e12c73001c789a177b00b60f4f9
+--- /dev/null
++++ b/components/storage/indexeddb/engines/sqlite/script_reply.rs
+@@ -0,0 +1,41 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use profile_traits::generic_callback::GenericCallback;
++use serde::{Deserialize, Serialize};
++use servo_base::generic_channel::SendError;
++use storage_traits::indexeddb::{BackendError, BackendResult};
++
++type Resume<T> = Box<dyn FnOnce(BackendResult<T>) + Send>;
++
++/// A worker batch waiting for script must also resume when the owning
++/// global is discarded. The continuation may run on the IPC router or
++/// script thread, so it must dispatch database work to a worker.
++struct PendingReply<T>(Option<Resume<T>>);
++
++impl<T> PendingReply<T> {
++    fn resume(&mut self, result: BackendResult<T>) {
++        if let Some(resume) = self.0.take() {
++            resume(result);
++        }
++    }
++}
++
++impl<T> Drop for PendingReply<T> {
++    fn drop(&mut self) {
++        self.resume(Err(BackendError::Abort));
++    }
++}
++
++pub(super) fn new<T>(
++    resume: impl FnOnce(BackendResult<T>) + Send + 'static,
++) -> Result<GenericCallback<BackendResult<T>>, SendError>
++where
++    T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
++{
++    let mut pending = PendingReply(Some(Box::new(resume)));
++    GenericCallback::new(move |message| {
++        pending.resume(message.unwrap_or(Err(BackendError::Abort)));
++    })
++}
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 43a40318549239fc0378b8251886a29d7f18fe05..7c843d3338033068d0128090aac8a7acea33d4b7 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -147,6 +147,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         mode: IndexedDBTxnMode,
+         scope: Vec<String>,
+         connection_id: Option<Uuid>,
++        script: Option<GenericCallback<ConnectionMsg>>,
+     ) {
+         if self.txn_info.contains_key(&txn) {
+             return;
+@@ -170,6 +171,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             .entry(txn)
+             .or_insert_with(|| KvsTransaction {
+                 requests: VecDeque::new(),
++                script,
+                 mode,
+             });
+     }
+@@ -272,6 +274,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+                 entry
+                     .insert(KvsTransaction {
+                         requests: VecDeque::new(),
++                        script: None,
+                         mode: mode.clone(),
+                     })
+                     .requests
+@@ -384,9 +387,10 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         // Take the current queued batch of requests for this txn.
+         // If more requests arrive while the engine is running, they’ll be queued into
+         // transaction.requests and scheduled in a later batch once we receive EngineTxnBatchComplete.
+-        let (mode, requests) = match self.transactions.get_mut(&txn) {
++        let (mode, requests, script) = match self.transactions.get_mut(&txn) {
+             Some(transaction) => {
+                 let mode = transaction.mode.clone();
++                let script = transaction.script.clone();
+                 // Creating an index may need several asynchronous passes through
+                 // script. Later operations must not observe a partial index.
+                 let requests = if mode == IndexedDBTxnMode::Versionchange &&
+@@ -404,7 +408,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+                 } else {
+                     std::mem::take(&mut transaction.requests)
+                 };
+-                (mode, requests)
++                (mode, requests, script)
+             },
+             None => {
+                 // If a manual starter is waiting, treat as "nothing to do".
+@@ -430,7 +434,11 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             .filter(|writer| writer.txn == txn)
+             .and_then(|writer| writer.state.clone());
+         self.engine.process_transaction(
+-            KvsTransaction { mode, requests },
++            KvsTransaction {
++                mode,
++                requests,
++                script,
++            },
+             writer,
+             self.batch_completion(origin, db_name, txn, sender),
+         );
+@@ -1850,6 +1858,7 @@ impl IndexedDBManager {
+             IndexedDBTxnMode::Versionchange,
+             scope.clone(),
+             None,
++            Some(sender.clone()),
+         );
+ 
+         // Step 5: Set transaction’s state to inactive.
+@@ -2622,7 +2631,21 @@ impl IndexedDBManager {
+                 if let Some(db) = self.databases.get_mut(&key) {
+                     let transaction_id = self.serial_number_counter;
+                     self.serial_number_counter += 1;
+-                    db.register_transaction(transaction_id, mode, scope, Some(connection_id));
++                    let script = if mode == IndexedDBTxnMode::Readwrite {
++                        self.connections
++                            .get(&key)
++                            .and_then(|connections| connections.get(&connection_id))
++                            .map(|connection| connection.sender.clone())
++                    } else {
++                        None
++                    };
++                    db.register_transaction(
++                        transaction_id,
++                        mode,
++                        scope,
++                        Some(connection_id),
++                        script,
++                    );
+                     db.schedule_transactions(origin, &db_name);
+                     let _ = sender.send(Ok(transaction_id));
+                 } else {
+@@ -2767,6 +2790,7 @@ mod tests {
+                 IndexedDBTxnMode::Readwrite,
+                 vec!["store".into()],
+                 Some(owner),
++                None,
+             );
+         }
+         env.running_readwrite = Some(1);
+@@ -2847,6 +2871,7 @@ mod tests {
+                 IndexedDBTxnMode::Readwrite,
+                 vec!["books".to_string()],
+                 None,
++                None,
+             );
+             // Both batches run in one SQL transaction. A later transaction
+             // reuses the keys after aborting the first one.
+@@ -2864,6 +2889,7 @@ mod tests {
+                     IndexedDBTxnMode::Readwrite,
+                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
+                         callback,
++                        generated_inline: false,
+                         key: None,
+                         value: vec![expected],
+                         index_keys: Vec::new(),

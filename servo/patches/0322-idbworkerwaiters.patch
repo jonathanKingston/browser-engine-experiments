@@ -1,0 +1,498 @@
+Subject: [PATCH] servo: Retire discarded version change waiters
+
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index a93ca9cab4c9845dee0ea4d9ffb9aea9c80b6840..1c2b069c434f6565befc393b1643dee23d436f8c 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -805,6 +805,34 @@ struct PendingDelete {
+     blocked_sent: bool,
+ }
+ 
++/// Existing connections must finish their versionchange events before
++/// an upgrade can report that it is blocked. A close can arrive first.
++#[derive(Default, MallocSizeOf)]
++struct UpgradeWait {
++    old_version: u64,
++    close: HashSet<Uuid>,
++    versionchange: HashSet<Uuid>,
++}
++
++impl UpgradeWait {
++    fn is_empty(&self) -> bool {
++        self.close.is_empty() && self.versionchange.is_empty()
++    }
++
++    /// A discarded global cannot acknowledge a queued versionchange.
++    /// Resume only on the last event or last close, so an already
++    /// blocked request does not fire a second blocked event.
++    fn detach(&mut self, ids: &HashSet<Uuid>) -> bool {
++        if self.is_empty() {
++            return false;
++        }
++        let waiting_for_event = !self.versionchange.is_empty();
++        self.versionchange.retain(|id| !ids.contains(id));
++        self.close.retain(|id| !ids.contains(id));
++        self.versionchange.is_empty() && (waiting_for_event || self.close.is_empty())
++    }
++}
++
+ /// <https://w3c.github.io/IndexedDB/#request-open-request>
+ /// Used here to implement the
+ /// <https://w3c.github.io/IndexedDB/#connection-queue>
+@@ -827,14 +855,7 @@ enum OpenRequest {
+         /// Optionally, a version pending upgrade.
+         pending_upgrade: Option<VersionUpgrade>,
+ 
+-        /// This request is pending on these connections to close.
+-        pending_close: HashSet<Uuid>,
+-
+-        /// This request is pending on these connections to fire a versionchange event.
+-        /// Note: This starts as equal to `pending_close`, but when all events have fired,
+-        /// not all connections need to have closed, in which case the `blocked` event
+-        /// is fired on this request.
+-        pending_versionchange: HashSet<Uuid>,
++        wait: UpgradeWait,
+ 
+         id: Uuid,
+ 
+@@ -871,8 +892,7 @@ impl OpenRequest {
+                 version: _,
+                 processed: _,
+                 pending_upgrade: _,
+-                pending_close: _,
+-                pending_versionchange: _,
++                wait: _,
+                 id,
+                 proxy_map: _,
+             } => id,
+@@ -897,8 +917,7 @@ impl OpenRequest {
+                 version: _,
+                 processed: _,
+                 pending_upgrade: _,
+-                pending_close: _,
+-                pending_versionchange: _,
++                wait: _,
+                 id: _,
+                 proxy_map: _,
+             } => true,
+@@ -924,16 +943,10 @@ impl OpenRequest {
+                 version: _,
+                 processed,
+                 pending_upgrade,
+-                pending_close,
+-                pending_versionchange,
++                wait,
+                 id: _,
+                 proxy_map: _,
+-            } => {
+-                !processed ||
+-                    pending_upgrade.is_some() ||
+-                    !pending_close.is_empty() ||
+-                    !pending_versionchange.is_empty()
+-            },
++            } => !processed || pending_upgrade.is_some() || !wait.is_empty(),
+             OpenRequest::Delete {
+                 sender: _,
+                 pending: _,
+@@ -955,8 +968,7 @@ impl OpenRequest {
+                 db_name,
+                 version: _,
+                 processed: _,
+-                pending_close: _,
+-                pending_versionchange: _,
++                wait: _,
+                 pending_upgrade,
+                 id,
+                 proxy_map: _,
+@@ -1322,8 +1334,7 @@ impl IndexedDBManager {
+                 version: _,
+                 processed: _,
+                 pending_upgrade: Some(pending_upgrade),
+-                pending_close: _,
+-                pending_versionchange: _,
++                wait: _,
+                 id,
+                 proxy_map: _,
+             } = open_request
+@@ -1566,7 +1577,7 @@ impl IndexedDBManager {
+             {
+                 self.resume_transactions(origin.clone(), name.clone());
+             }
+-            let (front_removed, queue_has_remaining) = {
++            let (front_removed, queue_has_remaining, resume_open) = {
+                 let Some(queue) = self.connection_queues.get_mut(&key) else {
+                     continue;
+                 };
+@@ -1588,7 +1599,7 @@ impl IndexedDBManager {
+                     queue
+                         .front()
+                         .is_some_and(|request| ids.contains(&request.get_id()));
+-                queue.retain_mut(|open_request| {
++                queue.retain(|open_request| {
+                     if deferred == Some(open_request.get_id()) {
+                         return true;
+                     }
+@@ -1601,27 +1612,35 @@ impl IndexedDBManager {
+                         }
+                         false
+                     } else {
+-                        if let OpenRequest::Delete {
+-                            pending: Some(wait),
+-                            ..
+-                        } = open_request
+-                        {
+-                            wait.pending_versionchange.retain(|id| !ids.contains(id));
+-                        }
+                         true
+                     }
+                 });
++                // Only the head of the queue can already be waiting on
++                // connections, and that wait can outlive their globals.
++                let resume_open = match queue.front_mut() {
++                    Some(OpenRequest::Open { wait, .. }) => wait.detach(&ids),
++                    Some(OpenRequest::Delete {
++                        pending: Some(wait),
++                        ..
++                    }) => {
++                        wait.pending_versionchange.retain(|id| !ids.contains(id));
++                        false
++                    },
++                    _ => false,
++                };
+                 let is_empty = queue.is_empty();
+                 if is_empty {
+                     self.connection_queues.remove(&key);
+                 }
+-                (front_removed, !is_empty)
++                (front_removed, !is_empty, resume_open)
+             };
+             if let Some(upgrade) = upgrade_to_revert {
+                 self.revert_aborted_upgrade(&key, &upgrade, &proxy_map);
+             }
+             if front_removed && queue_has_remaining {
+                 self.advance_connection_queue(key);
++            } else if resume_open {
++                self.resume_waiting_open(key);
+             } else if queue_has_remaining {
+                 self.advance_pending_delete(key);
+             }
+@@ -1647,8 +1666,7 @@ impl IndexedDBManager {
+             db_name,
+             version,
+             processed: false,
+-            pending_close: Default::default(),
+-            pending_versionchange: Default::default(),
++            wait: UpgradeWait::default(),
+             pending_upgrade: None,
+             id,
+             proxy_map,
+@@ -1711,8 +1729,7 @@ impl IndexedDBManager {
+             version: _,
+             processed,
+             id,
+-            pending_close: _,
+-            pending_versionchange: _,
++            wait: _,
+             pending_upgrade,
+             proxy_map: _,
+         } = open_request
+@@ -1792,91 +1809,73 @@ impl IndexedDBManager {
+         old_version: u64,
+         origin: ImmutableOrigin,
+     ) {
+-        let key = IndexedDBDescription {
+-            name: name.clone(),
+-            origin,
++        let key = IndexedDBDescription { name, origin };
++        // A discarded connection or open request may have already
++        // released this wait while its acknowledgement was in flight.
++        let Some(request) = self
++            .connection_queues
++            .get_mut(&key)
++            .and_then(|q| q.front_mut())
++        else {
++            return;
+         };
+-        let (can_upgrade, version) = {
+-            let Some(queue) = self.connection_queues.get_mut(&key) else {
+-                return debug_assert!(false, "A connection queue should exist.");
+-            };
+-            let Some(open_request) = queue.front_mut() else {
+-                return debug_assert!(false, "An open request should be in the queue.");
+-            };
+-            if let OpenRequest::Delete { pending, .. } = open_request {
++        match request {
++            OpenRequest::Delete { pending, .. } => {
+                 if let Some(wait) = pending &&
++                    wait.version == old_version &&
+                     wait.pending_versionchange.remove(&from_id) &&
+                     wait.pending_versionchange.is_empty()
+                 {
+                     self.advance_connection_queue(key);
+                 }
+-                return;
+-            }
+-            let OpenRequest::Open {
+-                sender,
+-                db_name: _,
+-                version,
+-                id,
+-                pending_upgrade: _,
+-                processed: _,
+-                pending_versionchange,
+-                pending_close,
+-                proxy_map: _,
+-            } = open_request
+-            else {
+-                return debug_assert!(
+-                    false,
+-                    "An request to open a connection should be in the queue."
+-                );
+-            };
+-            debug_assert!(
+-                pending_versionchange.contains(&from_id),
+-                "The open request should be pending on the versionchange event for the connection sending the message."
+-            );
+-
+-            pending_versionchange.remove(&from_id);
+-
+-            // Step 10.3: Wait for all of the events to be fired.
+-            if !pending_versionchange.is_empty() {
+-                return;
+-            }
++            },
++            OpenRequest::Open { wait, .. } => {
++                if wait.old_version == old_version &&
++                    wait.versionchange.remove(&from_id) &&
++                    wait.versionchange.is_empty()
++                {
++                    self.resume_waiting_open(key);
++                }
++            },
++        }
++    }
+ 
+-            let Some(version) = *version else {
+-                return debug_assert!(
+-                    false,
+-                    "An upgrade version should have been determined by now."
+-                );
+-            };
++    /// <https://w3c.github.io/IndexedDB/#open-a-database-connection>
++    fn resume_waiting_open(&mut self, key: IndexedDBDescription) {
++        let Some(OpenRequest::Open {
++            sender,
++            id,
++            version: Some(version),
++            pending_upgrade: None,
++            wait,
++            ..
++        }) = self.connection_queues.get(&key).and_then(|q| q.front())
++        else {
++            return;
++        };
+ 
+-            // Step 10.4: If any of the connections in openConnections are still not closed,
+-            // queue a database task to fire a version change event named blocked
+-            // at request with db’s version and version.
+-            if !pending_close.is_empty() &&
+-                sender
+-                    .send(ConnectionMsg::Blocked {
+-                        name,
+-                        id: *id,
+-                        version,
+-                        old_version,
+-                    })
+-                    .is_err()
++        // Steps 10.3–5. All versionchange events have fired. Wait for
++        // any remaining connections to close before starting the upgrade.
++        debug_assert!(wait.versionchange.is_empty());
++        if !wait.close.is_empty() {
++            if sender
++                .send(ConnectionMsg::Blocked {
++                    name: key.name,
++                    id: *id,
++                    version: *version,
++                    old_version: wait.old_version,
++                })
++                .is_err()
+             {
+-                return debug!("Script exit during indexeddb database open");
++                debug!("Script exit during indexeddb database open");
+             }
++            return;
++        }
+ 
+-            (pending_close.is_empty(), version)
+-        };
+-
+-        // Step 10.5: Wait until all connections in openConnections are closed.
+-        // Note: if we still need to wait, the algorithm will continue in the handling of the close message.
+-        if can_upgrade {
+-            // Step 10.6: Run upgrade a database using connection, version and request.
+-            self.upgrade_database(key.clone(), version);
+-
+-            let was_pruned = self.maybe_remove_front_from_queue(&key);
+-            if was_pruned {
+-                self.advance_connection_queue(key);
+-            }
++        // Step 10.6: Run upgrade a database using connection, version and request.
++        self.upgrade_database(key.clone(), *version);
++        if self.maybe_remove_front_from_queue(&key) {
++            self.advance_connection_queue(key);
+         }
+     }
+ 
+@@ -1896,8 +1895,7 @@ impl IndexedDBManager {
+             id,
+             processed,
+             pending_upgrade: _pending_upgrade,
+-            pending_close,
+-            pending_versionchange,
++            wait,
+             proxy_map,
+         } = open_request
+         else {
+@@ -2051,11 +2049,12 @@ impl IndexedDBManager {
+ 
+         // Step 10: If db’s version is less than version, then:
+         if db_version < version {
++            wait.old_version = db_version;
+             // Step 10.1: Let openConnections be the set of all connections,
+             // except connection, associated with db.
+             let open_connections = entry.iter_mut().filter(|(other_id, _)| *other_id != id);
+             for (id_to_close, conn) in open_connections {
+-                pending_close.insert(*id_to_close);
++                wait.close.insert(*id_to_close);
+                 if conn.close_pending.is_some() {
+                     continue;
+                 }
+@@ -2074,15 +2073,15 @@ impl IndexedDBManager {
+                 {
+                     error!("Failed to send ConnectionMsg::Connection to script.");
+                 };
+-                pending_versionchange.insert(*id_to_close);
++                wait.versionchange.insert(*id_to_close);
+             }
+             // Step 10.3: Wait for all of the events to be fired.
+-            if !pending_versionchange.is_empty() {
++            if !wait.versionchange.is_empty() {
+                 return;
+             }
+             // Steps 10.4–5. All remaining connections already requested
+             // close, so no versionchange handler will resume this request.
+-            if !pending_close.is_empty() {
++            if !wait.close.is_empty() {
+                 let _ = sender.send(ConnectionMsg::Blocked {
+                     name: db_name.clone(),
+                     id: *id,
+@@ -2322,65 +2321,19 @@ impl IndexedDBManager {
+     }
+ 
+     fn finish_closing_connection(&mut self, key: IndexedDBDescription, id: Uuid) {
+-        let (can_upgrade, version) = {
+-            self.remove_connection(&key, &id);
+-
+-            let Some(queue) = self.connection_queues.get_mut(&key) else {
+-                return;
+-            };
+-            let Some(open_request) = queue.front_mut() else {
+-                return;
+-            };
+-            if matches!(open_request, OpenRequest::Delete { .. }) {
+-                self.advance_connection_queue(key);
+-                return;
+-            }
+-            if let OpenRequest::Open {
+-                sender: _,
+-                db_name: _,
+-                version,
+-                id: _,
+-                processed: _,
+-                pending_upgrade,
+-                pending_versionchange,
+-                pending_close,
+-                proxy_map: _,
+-            } = open_request
+-            {
+-                if !pending_close.remove(&id) {
+-                    return;
++        self.remove_connection(&key, &id);
++        match self
++            .connection_queues
++            .get_mut(&key)
++            .and_then(|q| q.front_mut())
++        {
++            Some(OpenRequest::Delete { .. }) => self.advance_connection_queue(key),
++            Some(OpenRequest::Open { wait, .. }) => {
++                if wait.close.remove(&id) && wait.is_empty() {
++                    self.resume_waiting_open(key);
+                 }
+-                (
+-                    // Note: need to exclude requests that have already started upgrading.
+-                    pending_close.is_empty() &&
+-                        pending_versionchange.is_empty() &&
+-                        !pending_upgrade.is_some(),
+-                    *version,
+-                )
+-            } else {
+-                (false, None)
+-            }
+-        };
+-
+-        // <https://w3c.github.io/IndexedDB/#open-a-database-connection>
+-        // Step 10.3: Wait for all of the events to be fired.
+-        // Step 10.5: Wait until all connections in openConnections are closed.
+-        // Note: both conditions must be checked here,
+-        // because that is the condition enabling the upgrade to proceed.
+-        if can_upgrade {
+-            // Step 10.6: Run upgrade a database using connection, version and request.
+-            let Some(version) = version else {
+-                return debug_assert!(
+-                    false,
+-                    "An upgrade version should have been determined by now."
+-                );
+-            };
+-            self.upgrade_database(key.clone(), version);
+-
+-            let was_pruned = self.maybe_remove_front_from_queue(&key);
+-            if was_pruned {
+-                self.advance_connection_queue(key);
+-            }
++            },
++            None => {},
+         }
+     }
+ 
+@@ -2746,6 +2699,31 @@ mod tests {
+         (directory, IndexedDBEnvironment::new(engine, sender))
+     }
+ 
++    #[test]
++    fn test_discarded_upgrade_waiters_resume_once() {
++        let worker = uuid::Uuid::from_u128(1);
++        let window = uuid::Uuid::from_u128(2);
++        let other = uuid::Uuid::from_u128(3);
++        let mut wait = super::UpgradeWait {
++            old_version: 1,
++            versionchange: [worker, window].into(),
++            close: [worker, window, other].into(),
++        };
++
++        // The worker closed during its handler, then exited before
++        // acknowledging the event. The window is still handling its own.
++        wait.close.remove(&worker);
++        assert!(!wait.detach(&[worker].into()));
++        // Dropping the final event reports blocked once.
++        assert!(wait.detach(&[window].into()));
++        assert!(!wait.is_empty());
++        assert!(!wait.detach(&[window].into()));
++        // The last close unblocks the upgrade.
++        assert!(wait.detach(&[other].into()));
++        assert!(wait.is_empty());
++        assert!(!wait.detach(&[other].into()));
++    }
++
+     #[test]
+     fn test_close_waits_only_for_transactions_on_that_connection() {
+         use profile_traits::generic_callback::GenericCallback;

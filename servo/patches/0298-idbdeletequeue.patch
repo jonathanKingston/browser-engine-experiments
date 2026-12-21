@@ -1,0 +1,383 @@
+Subject: [PATCH] servo: Queue deletion behind active connections
+
+diff --git a/components/script/dom/indexeddb/idbfactory.rs b/components/script/dom/indexeddb/idbfactory.rs
+index 8a541b3471e57629a1241616b0b396100e5a0cf0..df472a7ed895aeae4ec715328d2646f6e9d67200 100644
+--- a/components/script/dom/indexeddb/idbfactory.rs
++++ b/components/script/dom/indexeddb/idbfactory.rs
+@@ -347,7 +347,7 @@ impl IDBFactory {
+                 let connection = request.connection();
+ 
+                 // Step 10.2: fire a version change event named versionchange at entry with db’s version and version.
+-                connection.dispatch_versionchange(cx, old_version, Some(version));
++                connection.dispatch_versionchange(cx, old_version, version);
+ 
+                 // Step 10.3: Wait for all of the events to be fired.
+                 // Note: backend is at this step; sending a message to continue algo there.
+diff --git a/components/script/dom/indexeddb/idbopendbrequest.rs b/components/script/dom/indexeddb/idbopendbrequest.rs
+index 261c2343004eef6c2cee290b5b196878896ce374..391b337e0005ed496466eefed25e6647b46bcbea 100644
+--- a/components/script/dom/indexeddb/idbopendbrequest.rs
++++ b/components/script/dom/indexeddb/idbopendbrequest.rs
+@@ -12,7 +12,7 @@ use script_bindings::reflector::reflect_dom_object;
+ use servo_base::generic_channel::GenericSend;
+ use servo_url::origin::ImmutableOrigin;
+ use storage_traits::client_storage::StorageProxyMap;
+-use storage_traits::indexeddb::{BackendResult, IndexedDBThreadMsg, SyncOperation};
++use storage_traits::indexeddb::{BackendResult, DeleteResult, IndexedDBThreadMsg, SyncOperation};
+ use stylo_atoms::Atom;
+ use uuid::Uuid;
+ 
+@@ -41,7 +41,7 @@ struct OpenRequestListener {
+ impl OpenRequestListener {
+     /// The continuation of the parallel steps of
+     /// <https://www.w3.org/TR/IndexedDB/#dom-idbfactory-deletedatabase>
+-    fn handle_delete_db(&self, cx: &mut JSContext, result: BackendResult<u64>) {
++    fn handle_delete_db(&self, cx: &mut JSContext, result: BackendResult<DeleteResult>) {
+         // Step 4.1: Let result be the result of deleting a database, with storageKey, name, and request.
+         // Note: done with the `result` argument.
+ 
+@@ -54,14 +54,21 @@ impl OpenRequestListener {
+         let open_request = self.open_request.root();
+         let global = open_request.global();
+ 
+-        // Note: setting the done flag here as it is done in both branches below.
+-        open_request.idbrequest.set_ready_state_done();
+-
+-        rooted!(&in(cx) let mut rval = UndefinedValue());
+-
+         let mut realm = enter_auto_realm(cx, &*open_request);
+         let cx = &mut realm.current_realm();
+ 
++        let result = match result {
++            Ok(DeleteResult::Blocked(version)) => {
++                open_request.dispatch_blocked(cx, version, None);
++                return;
++            },
++            Ok(DeleteResult::Deleted(version)) => Ok(version),
++            Err(error) => Err(error),
++        };
++
++        open_request.idbrequest.set_ready_state_done();
++        rooted!(&in(cx) let mut rval = UndefinedValue());
++
+         match result {
+             Ok(version) => {
+                 // Step 4.3.2: Otherwise,
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index 78af47271ab19dedc9be9b6f9eb7e6704a3630e8..e2666b10213d226217cbd17c9edfcb41889aa6a6 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -545,6 +545,13 @@ pub enum CreateObjectResult {
+     AlreadyExists,
+ }
+ 
++/// A delete request stays pending while other connections are still open.
++#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
++pub enum DeleteResult {
++    Blocked(u64),
++    Deleted(u64),
++}
++
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ /// Messaging used in the context of connection lifecycle management.
+ pub enum ConnectionMsg {
+@@ -580,7 +587,7 @@ pub enum ConnectionMsg {
+         id: Uuid,
+         /// The name of the connection.
+         name: String,
+-        version: u64,
++        version: Option<u64>,
+         old_version: u64,
+     },
+     /// A `blocked` event should be fired for a connection.
+@@ -716,7 +723,7 @@ pub enum SyncOperation {
+ 
+     /// Deletes the database
+     DeleteDatabase(
+-        GenericCallback<BackendResult<u64>>,
++        GenericCallback<BackendResult<DeleteResult>>,
+         ImmutableOrigin,
+         // Database name.
+         String,
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 7c843d3338033068d0128090aac8a7acea33d4b7..2e0a6420ed4e6904de6d848b0508677b5c17b4ff 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -26,7 +26,7 @@ use servo_url::origin::ImmutableOrigin;
+ use storage_traits::client_storage::StorageProxyMap;
+ use storage_traits::indexeddb::{
+     AsyncOperation, AsyncSchemaOperation, BackendError, BackendResult, ConnectionMsg,
+-    CreateObjectResult, DatabaseInfo, DbResult, IndexedDBIndex, IndexedDBObjectStore,
++    CreateObjectResult, DatabaseInfo, DbResult, DeleteResult, IndexedDBIndex, IndexedDBObjectStore,
+     IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation, TxnCompleteMsg,
+ };
+ use uuid::Uuid;
+@@ -972,6 +972,16 @@ fn backend_error_from_sqlite_error(err: RusqliteError) -> BackendError {
+     }
+ }
+ 
++/// Once deletion reaches the head of the connection queue no new
++/// connections can open until it finishes. The live connection map
++/// therefore tracks the remaining closes, including inside event handlers.
++#[derive(MallocSizeOf)]
++struct PendingDelete {
++    version: u64,
++    pending_versionchange: HashSet<Uuid>,
++    blocked_sent: bool,
++}
++
+ /// <https://w3c.github.io/IndexedDB/#request-open-request>
+ /// Used here to implement the
+ /// <https://w3c.github.io/IndexedDB/#connection-queue>
+@@ -1010,8 +1020,9 @@ enum OpenRequest {
+     },
+     Delete {
+         /// The callback used to send a result to script.
+-        sender: GenericCallback<BackendResult<u64>>,
++        sender: GenericCallback<BackendResult<DeleteResult>>,
+ 
++        pending: Option<PendingDelete>,
+         _origin: ImmutableOrigin,
+ 
+         /// The name of the database.
+@@ -1044,6 +1055,7 @@ impl OpenRequest {
+             } => id,
+             OpenRequest::Delete {
+                 sender: _,
++                pending: _,
+                 _origin: _,
+                 db_name: _,
+                 processed: _,
+@@ -1069,6 +1081,7 @@ impl OpenRequest {
+             } => true,
+             OpenRequest::Delete {
+                 sender: _,
++                pending: _,
+                 _origin: _,
+                 db_name: _,
+                 processed: _,
+@@ -1100,6 +1113,7 @@ impl OpenRequest {
+             },
+             OpenRequest::Delete {
+                 sender: _,
++                pending: _,
+                 _origin: _,
+                 db_name: _,
+                 processed,
+@@ -1137,6 +1151,7 @@ impl OpenRequest {
+             },
+             OpenRequest::Delete {
+                 sender,
++                pending: _,
+                 _origin: _,
+                 db_name: _,
+                 processed: _,
+@@ -1726,6 +1741,13 @@ impl IndexedDBManager {
+                         }
+                         false
+                     } else {
++                        if let OpenRequest::Delete {
++                            pending: Some(wait),
++                            ..
++                        } = open_request
++                        {
++                            wait.pending_versionchange.retain(|id| !ids.contains(id));
++                        }
+                         true
+                     }
+                 });
+@@ -1740,6 +1762,8 @@ impl IndexedDBManager {
+             }
+             if front_removed && queue_has_remaining {
+                 self.advance_connection_queue(key);
++            } else if queue_has_remaining {
++                self.advance_pending_delete(key);
+             }
+         }
+     }
+@@ -1923,6 +1947,15 @@ impl IndexedDBManager {
+             let Some(open_request) = queue.front_mut() else {
+                 return debug_assert!(false, "An open request should be in the queue.");
+             };
++            if let OpenRequest::Delete { pending, .. } = open_request {
++                if let Some(wait) = pending &&
++                    wait.pending_versionchange.remove(&from_id) &&
++                    wait.pending_versionchange.is_empty()
++                {
++                    self.advance_connection_queue(key);
++                }
++                return;
++            }
+             let OpenRequest::Open {
+                 sender,
+                 db_name: _,
+@@ -2176,7 +2209,7 @@ impl IndexedDBManager {
+                     .send(ConnectionMsg::VersionChange {
+                         name: db_name.clone(),
+                         id: *id_to_close,
+-                        version,
++                        version: Some(version),
+                         old_version: db_version,
+                     })
+                     .is_err()
+@@ -2224,10 +2257,11 @@ impl IndexedDBManager {
+         key: IndexedDBDescription,
+         id: Uuid,
+         proxy_map: StorageProxyMap,
+-        sender: GenericCallback<BackendResult<u64>>,
++        sender: GenericCallback<BackendResult<DeleteResult>>,
+     ) {
+         let open_request = OpenRequest::Delete {
+             sender,
++            pending: None,
+             _origin: key.origin.clone(),
+             db_name: key.name.clone(),
+             processed: false,
+@@ -2253,15 +2287,6 @@ impl IndexedDBManager {
+ 
+     /// <https://www.w3.org/TR/IndexedDB/#delete-a-database>
+     fn delete_database(&mut self, key: IndexedDBDescription) {
+-        // A worker may retain a connection between batches of a write.
+-        // Leave this request at the head of the queue until all such connections
+-        // have been closed. Removing the database earlier can unlink an active
+-        // SQLite WAL or remove the directory before the worker opens it.
+-        if self.databases.get(&key).is_some_and(|db| {
+-            db.running_readwrite.is_some() || !db.running_readonly.is_empty() || db.writer.is_some()
+-        }) {
+-            return;
+-        }
+         let Some(queue) = self.connection_queues.get_mut(&key) else {
+             return debug_assert!(false, "A connection queue should exist.");
+         };
+@@ -2270,6 +2295,7 @@ impl IndexedDBManager {
+         };
+         let OpenRequest::Delete {
+             sender,
++            pending,
+             _origin: _,
+             db_name,
+             processed,
+@@ -2284,36 +2310,77 @@ impl IndexedDBManager {
+         };
+ 
+         // Step 4: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
+-        let version = if let Some(db) = self.databases.remove(&key) {
+-            // Step 5: Let openConnections be the set of all connections associated with db.
+-            // Step6: For each entry of openConnections that does not have its close pending flag set to true,
+-            // queue a database task to fire a version change event named versionchange
+-            // at entry with db’s version and null.
+-            // Step 7: Wait for all of the events to be fired.
+-            // Step 8: If any of the connections in openConnections are still not closed,
+-            // queue a database task to fire a version change event
+-            // named blocked at request with db’s version and null.
+-            // Step 9: Wait until all connections in openConnections are closed.
+-            // TODO: implement connections.
+-
+-            // Step 10: Let version be db’s version.
+-            let res = db.version();
+-            let Ok(version) = res else {
+-                *processed = true;
+-                if sender
+-                    .send(BackendResult::Err(BackendError::DbErr(
+-                        res.unwrap_err().to_string(),
+-                    )))
+-                    .is_err()
+-                {
+-                    debug!("Script went away during pending database delete.");
++        let version = if let Some(db) = self.databases.get(&key) {
++            // Steps 5–6. Queue one versionchange with a null new version for
++            // each connection that is not already closing.
++            let wait = if let Some(wait) = pending {
++                wait
++            } else {
++                let version = match db.version() {
++                    Ok(version) => version,
++                    Err(error) => {
++                        *processed = true;
++                        let _ = sender.send(Err(BackendError::DbErr(error.to_string())));
++                        return;
++                    },
++                };
++                let mut pending_versionchange = HashSet::new();
++                if let Some(connections) = self.connections.get_mut(&key) {
++                    connections.retain(|id, connection| {
++                        if connection.close_pending {
++                            return true;
++                        }
++                        let sent = connection.sender.send(ConnectionMsg::VersionChange {
++                            name: db_name.clone(),
++                            id: *id,
++                            version: None,
++                            old_version: version,
++                        });
++                        if sent.is_err() {
++                            return false;
++                        }
++                        pending_versionchange.insert(*id);
++                        true
++                    });
+                 }
+-                return;
++                pending.insert(PendingDelete {
++                    version,
++                    pending_versionchange,
++                    blocked_sent: false,
++                })
+             };
+ 
+-            // Note: ensure db is dropped before deleting directory,
+-            // to get around windows file locks.
+-            drop(db);
++            // Step 7. A handler may have closed its connection before the
++            // notification that its versionchange event has finished.
++            if !wait.pending_versionchange.is_empty() {
++                return;
++            }
++            // Steps 8–9. Report blocked once, then wait for the last close.
++            if self
++                .connections
++                .get(&key)
++                .is_some_and(|connections| !connections.is_empty())
++            {
++                if !wait.blocked_sent {
++                    wait.blocked_sent = true;
++                    let _ = sender.send(Ok(DeleteResult::Blocked(wait.version)));
++                }
++                return;
++            }
++            // A worker may still hold a connection between batches. Never
++            // unlink an active SQLite WAL or remove a directory in use.
++            if !db.txn_info.is_empty() ||
++                db.running_readwrite.is_some() ||
++                !db.running_readonly.is_empty() ||
++                db.writer.is_some()
++            {
++                return;
++            }
++
++            // Step 10. Release the physical database before removing its files.
++            let version = wait.version;
++            self.connections.remove(&key);
++            self.databases.remove(&key);
+ 
+             // Step 11: Delete db.
+             // If this fails for any reason,
+@@ -2352,7 +2419,7 @@ impl IndexedDBManager {
+         };
+ 
+         // step 12: Return version.
+-        if sender.send(BackendResult::Ok(version)).is_err() {
++        if sender.send(Ok(DeleteResult::Deleted(version))).is_err() {
+             debug!("Script went away during pending database delete.");
+         }
+ 
+@@ -2387,6 +2454,10 @@ impl IndexedDBManager {
+             let Some(open_request) = queue.front_mut() else {
+                 return;
+             };
++            if matches!(open_request, OpenRequest::Delete { .. }) {
++                self.advance_connection_queue(key);
++                return;
++            }
+             if let OpenRequest::Open {
+                 sender: _,
+                 db_name: _,

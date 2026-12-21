@@ -1,0 +1,181 @@
+Subject: [PATCH] servo: Keep positioned descendants out of the formula argument list
+
+diff --git a/components/layout/flow/inline/math.rs b/components/layout/flow/inline/math.rs
+index a487bc43d4623b8599be8f381df6be226aca9aa3..fa1bbc363a62294609222e1ac594ce5d92825d17 100644
+--- a/components/layout/flow/inline/math.rs
++++ b/components/layout/flow/inline/math.rs
+@@ -16,6 +16,7 @@ use scripts::Scripts;
+ use smallvec::SmallVec;
+ use style::Zero;
+ use style::computed_values::position::T as Position;
++use style::values::specified::align::AlignFlags;
+ use style::values::specified::box_::{DisplayInside, DisplayOutside};
+ use style::values::specified::{MathShift, TextAlignKeyword};
+ 
+@@ -31,7 +32,10 @@ use crate::fragment_tree::{
+ };
+ use crate::geom::{LogicalRect, LogicalVec2};
+ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+-use crate::positioned::{PositioningContext, PositioningContextLength, relative_adjustement};
++use crate::positioned::{
++    AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
++    relative_adjustement,
++};
+ use crate::sizing::{ContentSizes, InlineContentSizesResult};
+ 
+ #[derive(Clone, Copy, Debug, MallocSizeOf)]
+@@ -59,6 +63,8 @@ impl MathKind {
+ 
+ pub(in crate::flow) struct MathRow<'a> {
+     context: &'a InlineFormattingContext,
++    /// Only allocated for a row containing positioned children.
++    in_flow: Option<Vec<usize>>,
+     scripts: Option<Scripts>,
+ }
+ 
+@@ -69,6 +75,7 @@ struct MathItem {
+     ascent: Au,
+     offset: LogicalVec2<Au>,
+     positioning_context: PositioningContext,
++    fragment: WithLogicalRect<Fragment>,
+ }
+ 
+ impl<'a> MathRow<'a> {
+@@ -76,21 +83,36 @@ impl<'a> MathRow<'a> {
+         context: &'a InlineFormattingContext,
+         kind: MathKind,
+     ) -> Option<Self> {
+-        // Text, out-of-flow children and author display overrides continue
+-        // through normal inline formatting.
+-        if !context
+-            .inline_items
+-            .iter()
+-            .all(|item| matches!(item, InlineItem::Atomic(..)))
+-        {
+-            return None;
++        // Only in-flow boxes supply the base and scripts. Retain other
++        // children in document order for positioning and painting.
++        let mut in_flow: Option<Vec<usize>> = None;
++        for (index, item) in context.inline_items.iter().enumerate() {
++            match item {
++                InlineItem::Atomic(..) => {
++                    if let Some(indices) = &mut in_flow {
++                        indices.push(index);
++                    }
++                },
++                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) => {
++                    in_flow.get_or_insert_with(|| (0..index).collect());
++                },
++                _ => return None,
++            }
+         }
++        let length = in_flow
++            .as_ref()
++            .map_or(context.inline_items.len(), Vec::len);
++        let flow_index = |index: usize| in_flow.as_ref().map_or(index, |indices| indices[index]);
+         let scripts = Scripts::new(
+             kind,
+-            context.inline_items.len(),
+-            |index| matches!(&context.inline_items[index], InlineItem::Atomic(child, ..) if child.borrow().is_math_prescripts()),
++            length,
++            |index| matches!(&context.inline_items[flow_index(index)], InlineItem::Atomic(child, ..) if child.borrow().is_math_prescripts()),
+         );
+-        Some(Self { context, scripts })
++        Some(Self {
++            context,
++            in_flow,
++            scripts,
++        })
+     }
+ 
+     fn children(&self) -> impl Iterator<Item = &ArcRefCell<IndependentFormattingContext>> {
+@@ -124,7 +146,11 @@ impl<'a> MathRow<'a> {
+         let sizes = if let Some(scripts) = &self.scripts {
+             scripts.inline_sizes(
+                 self.script_metrics().space_after_script,
+-                |index| match &self.context.inline_items[index] {
++                |index| match &self.context.inline_items[self
++                    .in_flow
++                    .as_ref()
++                    .map_or(index, |indices| indices[index])]
++                {
+                     InlineItem::Atomic(child, ..) => outer_sizes(child),
+                     _ => ContentSizes::zero(),
+                 },
+@@ -173,13 +199,6 @@ impl<'a> MathRow<'a> {
+             let ascent = child
+                 .pick_baseline(&fragment.baselines())
+                 .map_or(size.block, |baseline| pbm_sums.block_start + baseline);
+-            items.push(MathItem {
+-                size,
+-                ascent,
+-                offset: LogicalVec2::zero(),
+-                positioning_context: child_positioning_context,
+-            });
+-
+             logical_rect.start_corner = LogicalVec2 {
+                 inline: pbm_sums.inline_start,
+                 block: pbm_sums.block_start,
+@@ -189,7 +208,13 @@ impl<'a> MathRow<'a> {
+             }
+             let fragment = Fragment::Box(Arc::new(fragment));
+             child.base.set_fragment(fragment.clone());
+-            fragments.push(WithLogicalRect::new(fragment, logical_rect));
++            items.push(MathItem {
++                size,
++                ascent,
++                offset: LogicalVec2::zero(),
++                positioning_context: child_positioning_context,
++                fragment: WithLogicalRect::new(fragment, logical_rect),
++            });
+         }
+ 
+         let width = if let Some(scripts) = &self.scripts {
+@@ -225,8 +250,37 @@ impl<'a> MathRow<'a> {
+         } else {
+             Au::zero()
+         };
+-        for (mut item, child) in items.into_iter().zip(&mut fragments) {
+-            let rect = &mut child.logical_rect;
++        let mut items = items.into_iter();
++        let mut cursor = start;
++        for child in &self.context.inline_items {
++            if let InlineItem::OutOfFlowAbsolutelyPositionedBox(positioned, ..) = child {
++                let writing_mode = style.writing_mode;
++                let static_position = LogicalRect {
++                    start_corner: LogicalVec2 {
++                        inline: cursor,
++                        block: Au::zero(),
++                    },
++                    size: LogicalVec2::zero(),
++                };
++                let hoisted = AbsolutelyPositionedBox::to_hoisted(
++                    positioned.clone(),
++                    StaticPositionRect::new(static_position, writing_mode),
++                    LogicalVec2 {
++                        inline: AlignFlags::START,
++                        block: AlignFlags::START,
++                    },
++                    writing_mode,
++                );
++                fragments.push(WithLogicalRect::new(
++                    Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted.fragment.clone()),
++                    LogicalRect::zero(),
++                ));
++                positioning_context.push(hoisted);
++                continue;
++            }
++            let Some(mut item) = items.next() else { break };
++            cursor = start + item.offset.inline + item.size.inline;
++            let rect = &mut item.fragment.logical_rect;
+             rect.start_corner.inline += start + item.offset.inline;
+             rect.start_corner.block += ascent + item.offset.block - item.ascent;
+             item.positioning_context
+@@ -236,6 +290,7 @@ impl<'a> MathRow<'a> {
+                     PositioningContextLength::zero(),
+                 );
+             positioning_context.append(item.positioning_context);
++            fragments.push(item.fragment);
+         }
+         // As with ordinary atomic inlines, paint and hit testing visit the
+         // boxes through the line containing them. Keep the logical offsets

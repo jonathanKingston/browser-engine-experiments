@@ -1,0 +1,201 @@
+Subject: [PATCH] servo: Scroll intercepted navigations to their fragment
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index ca54e0fe036d7fed6917ade9d4c8bd880b760436..71f597910884ebc71d6030929a4d35806e977170 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -1593,14 +1593,15 @@ impl Document {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#scroll-to-the-fragment-identifier>
+-    pub(crate) fn scroll_to_the_fragment(&self, cx: &mut JSContext, fragment: &str) {
++    /// Returns whether the document had an indicated part, including its top.
++    pub(crate) fn scroll_to_the_fragment(&self, cx: &mut JSContext, fragment: &str) -> bool {
+         // Step 1. If document's indicated part is null, then set document's target element to null.
+         //
+         // > For an HTML document document, its indicated part is the result of
+         // > selecting the indicated part given document and document's URL.
+         let Some(indicated_part) = self.select_indicated_part(cx, fragment) else {
+             self.set_target_element(cx.no_gc(), None);
+-            return;
++            return false;
+         };
+         // Step 2. Otherwise, if document's indicated part is top of the document, then:
+         if *indicated_part == *self.upcast() {
+@@ -1612,7 +1613,7 @@ impl Document {
+             // which may differ under the influence of writing mode.
+             self.window.scroll(cx, 0.0, 0.0, ScrollBehavior::Instant);
+             // Step 2.3. Return.
+-            return;
++            return true;
+         }
+         // Step 3. Otherwise:
+         // Step 3.2. Let target be document's indicated part.
+@@ -1645,6 +1646,7 @@ impl Document {
+         // Step 3.7. Move the sequential focus navigation starting point to target.
+         self.focus_handler()
+             .set_sequential_focus_navigation_starting_point(target.upcast());
++        true
+     }
+ 
+     fn get_anchor_by_name(&self, cx: &mut JSContext, name: &str) -> Option<DomRoot<Element>> {
+diff --git a/components/script/dom/window/navigateevent.rs b/components/script/dom/window/navigateevent.rs
+index 3178d96e6087b7830d69af7f44e8616983e4828b..512a8945c891b22571c88075f842a222d279297d 100644
+--- a/components/script/dom/window/navigateevent.rs
++++ b/components/script/dom/window/navigateevent.rs
+@@ -18,10 +18,11 @@ use crate::dom::abortsignal::AbortSignal;
+ use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::{
+-    NavigateEventInit, NavigateEventMethods, NavigationInterceptHandler, NavigationInterceptOptions,
++    NavigateEventInit, NavigateEventMethods, NavigationInterceptHandler,
++    NavigationInterceptOptions, NavigationScrollBehavior,
+ };
+ use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
+-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
+ use crate::dom::bindings::error::{Error, ErrorResult, ErrorToJsval};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -41,6 +42,7 @@ enum InterceptionState {
+     None,
+     Intercepted,
+     Committed,
++    Scrolled,
+     Finished,
+ }
+ 
+@@ -61,6 +63,7 @@ pub(crate) struct NavigateEvent {
+     has_ua_visual_transition: bool,
+     source_element: Option<Dom<Element>>,
+     interception: Cell<InterceptionState>,
++    manual_scroll: Cell<bool>,
+     handlers: DomRefCell<Vec<TracedCallback<NavigationInterceptHandler>>>,
+ }
+ 
+@@ -84,6 +87,7 @@ impl NavigateEvent {
+             has_ua_visual_transition: false,
+             source_element: None,
+             interception: Cell::new(InterceptionState::None),
++            manual_scroll: Cell::new(false),
+             handlers: DomRefCell::new(Vec::new()),
+         }
+     }
+@@ -110,9 +114,31 @@ impl NavigateEvent {
+         self.interception.set(InterceptionState::Committed);
+     }
+ 
+-    pub(super) fn finish(&self) {
+-        if self.intercepted() {
+-            self.interception.set(InterceptionState::Finished);
++    /// <https://html.spec.whatwg.org/multipage/#finish-a-navigate-event>
++    pub(super) fn finish(&self, cx: &mut JSContext, fulfilled: bool) {
++        if !self.intercepted() {
++            return;
++        }
++        if fulfilled &&
++            self.interception.get() == InterceptionState::Committed &&
++            !self.manual_scroll.get()
++        {
++            self.process_scroll(cx);
++        }
++        self.interception.set(InterceptionState::Finished);
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#process-scroll-behavior>
++    fn process_scroll(&self, cx: &mut JSContext) {
++        // Scrolling to a fragment can synchronously run focus listeners.
++        self.interception.set(InterceptionState::Scrolled);
++        let global = self.global();
++        let window = global.as_window();
++        let document = window.Document();
++        let url = document.url();
++        if !document.scroll_to_the_fragment(cx, url.fragment().unwrap_or_default()) {
++            // An unknown fragment has already cleared the old :target.
++            window.scroll(cx, 0.0, 0.0, ScrollBehavior::Instant);
+         }
+     }
+ 
+@@ -278,6 +304,20 @@ impl NavigateEventMethods<crate::DomTypeHolder> for NavigateEvent {
+         if let Some(handler) = &options.handler {
+             self.handlers.borrow_mut().push(handler.clone());
+         }
++        if let Some(scroll) = options.scroll {
++            self.manual_scroll
++                .set(scroll == NavigationScrollBehavior::Manual);
++        }
++        Ok(())
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-navigateevent-scroll>
++    fn Scroll(&self, cx: &mut JSContext) -> ErrorResult {
++        self.check_interception()?;
++        if self.interception.get() != InterceptionState::Committed || self.signal.aborted() {
++            return Err(Error::InvalidState(None));
++        }
++        self.process_scroll(cx);
+         Ok(())
+     }
+ 
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index ef5b48fd8c6765de4a70ae5316809dad3995f262..ac33922f06efe75ce6a102888174d98f0fd245f4 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -634,7 +634,7 @@ impl MicrotaskRunnable for FinishNavigation {
+         let global = self.navigation.global();
+         if global.as_window().Document().is_fully_active() {
+             let mut realm = enter_auto_realm(cx, &*global);
+-            self.event.finish();
++            self.event.finish(&mut realm, true);
+             if let Some((promise, entry)) = result {
+                 promise.resolve_native(&mut realm, &entry);
+             }
+@@ -671,7 +671,7 @@ impl Callback for RejectNavigation {
+             return;
+         }
+         navigation.ongoing.set(None);
+-        event.finish();
++        event.finish(cx, false);
+         navigation.abort_with_reason(cx, event, reason);
+     }
+ }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index efe5885513ccfda5ae0e74ac8398958ae69e1aea..e477fe1c9e20cd63c65034cbf9d58d43b50de1d4 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1315,6 +1315,10 @@ DOMInterfaces = {
+     ],
+ },
+ 
++'NavigateEvent': {
++    'cx': ['Scroll'],
++},
++
+ 'Navigation': {
+     'cx': ['Entries', 'GetCurrentEntry', 'Navigate', 'Reload', 'UpdateCurrentEntry'],
+ },
+diff --git a/components/script_bindings/webidls/NavigateEvent.webidl b/components/script_bindings/webidls/NavigateEvent.webidl
+index 46173024c02b1786dabdee3fc74073182e262eb6..8b184279aa06a39d12fbb1113e22440aeb518dd7 100644
+--- a/components/script_bindings/webidls/NavigateEvent.webidl
++++ b/components/script_bindings/webidls/NavigateEvent.webidl
+@@ -20,6 +20,7 @@ interface NavigateEvent : Event {
+   readonly attribute Element? sourceElement;
+ 
+   [Throws] undefined intercept(optional NavigationInterceptOptions options = {});
++  [Throws] undefined scroll();
+ };
+ 
+ dictionary NavigateEventInit : EventInit {
+@@ -38,6 +39,12 @@ dictionary NavigateEventInit : EventInit {
+ 
+ dictionary NavigationInterceptOptions {
+   NavigationInterceptHandler handler;
++  NavigationScrollBehavior scroll;
++};
++
++enum NavigationScrollBehavior {
++  "after-transition",
++  "manual"
+ };
+ 
+ callback NavigationInterceptHandler = Promise<undefined> ();
