@@ -2,6 +2,7 @@
 import csv
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -29,6 +30,19 @@ def affected():
 
 def git(cwd, *args):
     return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+
+def copy_stylo(engine, out):
+    """Copy the locked registry source for a local Cargo path override."""
+    host = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True)
+    meta = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1",
+                                    "--filter-platform", host.strip()], cwd=engine)
+    [stylo] = [p for p in json.loads(meta)["packages"]
+               if p["name"] == "stylo" and p["version"] == "0.26.0"]
+    repo = out / "stylo"
+    shutil.copytree(Path(stylo["manifest_path"]).parent, repo / "style")
+    git(repo, "init", "-q")
+    return repo
 
 
 def checkout(dest, url, revision, sparse=False):

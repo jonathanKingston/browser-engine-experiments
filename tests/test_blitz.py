@@ -68,8 +68,8 @@ class BlitzTests(unittest.TestCase):
         changed = set()
         upstream = {}
         for suite, total, expected, passed_checks in [
-            ("tables", 732, [347, 367, 439, 465], [883, 1024, 1097, 1205]),
-            ("related", 1768, [954, 983, 1094, 1110], [1577, 1605, 1718, 1738]),
+            ("tables", 732, [347, 367, 439, 465, 610], [883, 1024, 1097, 1205, 1371]),
+            ("related", 1768, [954, 983, 1094, 1110, 1202], [1577, 1605, 1718, 1738, 1868]),
         ]:
             runs = load_suite(SAVED, suite, PINS)
             upstream.update(runs[0])
@@ -83,17 +83,61 @@ class BlitzTests(unittest.TestCase):
                 self.assertEqual(compare(suite, runs, runs), [])
             changed.update(p for p in runs[0] if any(run[p] != runs[0][p] for run in runs[1:]))
         controls = (DATA / "controls.txt").read_text().splitlines()
-        self.assertEqual(len(controls), 82)
+        self.assertEqual(len(controls), 85)
         self.assertEqual(len(set(controls)), len(controls))
         self.assertTrue(changed.isdisjoint(controls))
         extra = set(controls) - upstream.keys()
-        self.assertEqual(len(extra), 14)
+        self.assertEqual(len(extra), 17)
         for run in affected_reference():
             self.assertEqual(set(run), set(affected()))
             self.assertTrue(all(run[p][0] == "PASS" for p in extra))
         self.assertEqual(sum(upstream[p][0] == "PASS" for p in controls if p in upstream), 67)
         self.assertEqual(set(affected()), changed.union(controls))
-        self.assertEqual(len(affected()), 374)
+        self.assertEqual(len(affected()), 617)
+
+    def test_table_regressions_stay_fixed(self):
+        paths = {
+            "css/css-break/table/break-before-second-row.html",
+            "css/css-multicol/table/balance-table-with-fractional-height-row.html",
+            "css/css-text/wrap-inside/wrap-inside-avoid-inline-table-child.html",
+        }
+        self.assertTrue(paths.issubset(affected()))
+        with (SAVED / "table-fixes.csv").open() as stream:
+            evidence = {(row["stage"], row["test"]): row for row in csv.DictReader(stream)}
+        for path in paths:
+            self.assertEqual(evidence["unfixed", path]["status"], "FAIL")
+            for stage, run in zip(STAGES, load_suite(SAVED, "related", PINS)):
+                status, subs = run[path]
+                self.assertEqual(status, "PASS", (stage, path))
+                if stage in STAGES[:STAGES.index("anonymous")]:
+                    continue
+                item = evidence[stage, path]
+                self.assertEqual(item["status"], "PASS")
+                if "fractional-height" in path:
+                    self.assertEqual(subs, [("If we have room for the line, we have room for all we need", "PASS")])
+                    self.assertEqual(item["assertion"], "PASS")
+                else:
+                    self.assertTrue(item["test_png_sha256"])
+                    self.assertEqual(item["test_png_sha256"], item["reference_png_sha256"])
+
+    def test_anonymous_table_controls(self):
+        before, after = load_suite(SAVED, "tables", PINS)[-2:]
+        cases = [p for p in before if p.startswith("css/CSS2/tables/table-anonymous-objects-")]
+        self.assertEqual(len(cases), 162)
+        self.assertEqual(sum(before[p][0] == "PASS" for p in cases), 43)
+        self.assertTrue(all(after[p][0] == "PASS" for p in cases))
+        with (SAVED / "anonymous-images.csv").open() as stream:
+            images = list(csv.DictReader(stream))
+        self.assertEqual(len({r["Path"] for r in images}), 545)
+        for r in images:
+            self.assertEqual(before[r["Path"]][0], r["Rows"])
+            self.assertEqual(after[r["Path"]][0], r["Full patch"])
+            self.assertEqual(r["Width fix only"], r["Rows"])
+        wins = [r for r in images if r["Rows"] == "FAIL" and r["Full patch"] == "PASS"]
+        self.assertEqual(len(wins), 143)
+        self.assertTrue(all(r["Bit-identical after"] == "True" for r in wins))
+        self.assertEqual(sum(r["Without width fix"] == "PASS" for r in wins), 53)
+        self.assertEqual(sum(r["Reference PNG changed"] == "True" for r in wins), 90)
 
     def test_subtest_loss_in_failing_file_with_duplicate_names(self):
         before = ("FAIL", [("a", "FAIL"), ("a", "PASS")])

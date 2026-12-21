@@ -4,12 +4,11 @@ import csv
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
 
 from compare import SAVED
 from run import runner_quarantine
-from setup import BLITZ, PINS, ROOT, cached, checkout, git
+from setup import BLITZ, PINS, ROOT, cached, checkout, copy_stylo, git
 
 # Keep this comparison on the same branches of the table patches as the full 0020 report.
 BASE = "9308f3d6ee47477c13f52f996d8a025b25218ff6"
@@ -46,14 +45,7 @@ def prepare(out):
     if git(engine, "write-tree") != STAGES["0020"][1]:
         raise ValueError("Unexpected 0020 tree")
 
-    host = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True)
-    meta = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1",
-                                    "--filter-platform", host.strip()], cwd=engine)
-    [stylo] = [p for p in json.loads(meta)["packages"]
-               if p["name"] == "stylo" and p["version"] == "0.26.0"]
-    repo = out / "stylo"
-    shutil.copytree(Path(stylo["manifest_path"]).parent, repo / "style")
-    git(repo, "init", "-q")
+    repo = copy_stylo(engine, out)
     parser = "style/stylesheets/rule_parser.rs"
     git(repo, "add", parser)
     apply(repo, ROOT / "stylo/patches/0001-enable-counter-style.patch")

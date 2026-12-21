@@ -12,10 +12,26 @@ import tempfile
 import textwrap
 
 from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_PATHS, WPT_STAGES,
-                   affected, cached, check_wpt, checkout, git)
+                   affected, cached, check_wpt, checkout, copy_stylo, git)
 
 # This URL never returned in the full run. Keep it visible as SKIP at every stage.
 FULL_QUARANTINE = "webidl/ecmascript-binding/es-exceptions/exceptions.html"
+
+
+def apply_table_style(engine, patch):
+    repo = copy_stylo(engine, engine.parent)
+    file = ROOT / "stylo/patches" / patch["stylo_patch"]
+    # Verify only the patched files, independent of registry metadata.
+    paths = [line.split("\t", 2)[2] for line in git(repo, "apply", "--numstat", file).splitlines()]
+    git(repo, "add", "--", *paths)
+    git(repo, "apply", "--index", "--whitespace=error-all", file)
+    if git(repo, "write-tree") != patch["stylo_tree"]:
+        raise ValueError(f"Unexpected Stylo tree for {file.name}")
+    # Put this beside the scratch checkout so builds and Clippy see the
+    # same dependency without editing Blitz's manifest or lockfile.
+    config = engine.parent / ".cargo/config.toml"
+    config.parent.mkdir()
+    config.write_text("paths = " + json.dumps([str(repo / "style")]) + "\n")
 
 
 def stages(engine, tracked, suite="affected"):
@@ -23,9 +39,12 @@ def stages(engine, tracked, suite="affected"):
     for patch in PINS["patches"]:
         if suite == "wpt" and patch["stage"] not in WPT_STAGES:
             break
-        file = DATA / "patches" / patch["file"]
-        print(f"Applying {file.name}", flush=True)
-        git(engine, "apply", "--index", "--whitespace=error-all", str(file))
+        if "stylo_patch" in patch:
+            apply_table_style(engine, patch)
+        for name in [patch["file"], *patch.get("fixes", [])]:
+            file = DATA / "patches" / name
+            print(f"Applying {file.name}", flush=True)
+            git(engine, "apply", "--index", "--whitespace=error-all", str(file))
         git(engine, "diff", "--cached", "--check")
         tree = git(engine, "write-tree")
         if not tracked and tree != patch["tree"]:
