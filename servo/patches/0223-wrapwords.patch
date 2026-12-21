@@ -1,0 +1,306 @@
+Subject: [PATCH] servo: Break overflowing words at grapheme and shaped cluster boundaries
+
+diff --git a/components/fonts/glyph.rs b/components/fonts/glyph.rs
+index 09b4240c9aa3acf168cbbc3752bf607e08038d28..78564c76e790e031b6a8e8d06e9dfcbda12e37be 100644
+--- a/components/fonts/glyph.rs
++++ b/components/fonts/glyph.rs
+@@ -594,6 +594,20 @@ pub struct ShapedTextSlice {
+ }
+ 
+ impl ShapedTextSlice {
++    /// Start a new slicer at this slice's logical start. The caller can subdivide
++    /// the original run without reshaping it or walking earlier glyphs.
++    pub fn slicer(&self) -> ShapedTextSlicer {
++        ShapedTextSlicer {
++            current_glyph_offset: if self.is_rtl() {
++                self.glyph_range.end
++            } else {
++                self.glyph_range.start
++            },
++            current_character_offset: Utf32CodeUnits(0),
++            shaped_text: self.shaped_text.clone(),
++        }
++    }
++
+     /// Return the number of glyphs represented by this [`ShapedTextSlice`].
+     #[inline]
+     pub fn glyph_count(&self) -> usize {
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 1fcb3844641cb12b895bde62edcb9a6872a7e3ea..ea8c9ff1e6af7fcea7df2c46d91d656294412513 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -74,6 +74,7 @@ pub mod inline_box;
+ pub mod line;
+ mod line_breaker;
+ mod mathml_italics;
++mod overflow_wrap;
+ mod shaping_queue;
+ mod small_kana;
+ pub mod text_run;
+@@ -2195,9 +2196,10 @@ impl InlineFormattingContext {
+             LineBreak::Auto => LineBreakStrictness::Normal,
+         });
+         options.word_option = Some(match word_break {
+-            WordBreak::Normal | WordBreak::KeepAll => LineBreakWordOption::Normal,
+-            // TODO: also apply `overflow-wrap: anywhere` for `break-word` once overflow-wrap is supported
+-            WordBreak::BreakWord => LineBreakWordOption::Normal,
++            // `break-word` takes effect only when an ordinary break would overflow.
++            WordBreak::Normal | WordBreak::KeepAll | WordBreak::BreakWord => {
++                LineBreakWordOption::Normal
++            },
+             WordBreak::BreakAll => LineBreakWordOption::BreakAll,
+         });
+ 
+diff --git a/components/layout/flow/inline/overflow_wrap.rs b/components/layout/flow/inline/overflow_wrap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f2f35385680c4cf54bc225645a3d1ccef109603
+--- /dev/null
++++ b/components/layout/flow/inline/overflow_wrap.rs
+@@ -0,0 +1,193 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Emergency wrapping of already shaped text. See
++//! <https://drafts.csswg.org/css-text-3/#overflow-wrap-property>.
++
++use app_units::Au;
++use fonts::ShapedTextSlice;
++use icu_segmenter::GraphemeClusterSegmenter;
++use servo_base::text::{AssumeUnder4GB, Utf8CodeUnits, Utf32CodeUnits};
++use style::Zero;
++use style::computed_values::text_wrap_mode::T as TextWrapMode;
++use style::computed_values::word_break::T as WordBreak;
++use style::properties::ComputedValues;
++use style::values::computed::OverflowWrap;
++
++use super::shaping_queue::trailing_white_space_of;
++use super::{
++    FontAndScriptInfo, InlineFormattingContext, InlineFormattingContextLayout, TextRun,
++    TextRunSegment,
++};
++
++pub(super) fn allows_breaks(style: &ComputedValues) -> bool {
++    let text = style.get_inherited_text();
++    text.text_wrap_mode == TextWrapMode::Wrap &&
++        (text.overflow_wrap != OverflowWrap::Normal || text.word_break == WordBreak::BreakWord)
++}
++
++impl TextRunSegment {
++    /// Access successive slices in logical order. Only advance through UTF-8
++    /// text if a run actually needs a break inside it.
++    pub(super) fn run_text<'a>(
++        &self,
++        ifc: &'a InlineFormattingContext,
++    ) -> impl FnMut(Utf32CodeUnits, Utf32CodeUnits) -> &'a str + use<'a> {
++        let mut start = self.character_range.start;
++        let mut remaining = &ifc.text_content()[Utf8CodeUnits::to_usize_range(&self.byte_range)];
++        move |offset: Utf32CodeUnits, count: Utf32CodeUnits| {
++            let skip = (offset - start).to_utf8_code_units_in(AssumeUnder4GB, remaining);
++            let rest = &remaining[usize::from(skip)..];
++            let len = count.to_utf8_code_units_in(AssumeUnder4GB, rest);
++            let (text, tail) = rest.split_at(usize::from(len));
++            start = offset + count;
++            remaining = tail;
++            text
++        }
++    }
++}
++
++/// Break only where both the grapheme and the shaping cluster end. Keep
++/// zero-character glyphs with their cluster, even for right-to-left text.
++fn clusters<'a>(
++    run: &'a ShapedTextSlice,
++    text: &'a str,
++) -> impl Iterator<Item = (usize, Utf32CodeUnits, Au)> + 'a {
++    let mut glyphs = run.glyphs();
++    let logical_glyphs = std::iter::from_fn(move || {
++        if run.is_rtl() {
++            glyphs.next_back()
++        } else {
++            glyphs.next()
++        }
++    });
++    cluster_advances(
++        text,
++        logical_glyphs.map(|glyph| (glyph.character_count(), glyph.advance())),
++    )
++}
++
++fn cluster_advances<'a>(
++    text: &'a str,
++    glyphs: impl Iterator<Item = (Utf32CodeUnits, Au)> + 'a,
++) -> impl Iterator<Item = (usize, Utf32CodeUnits, Au)> + 'a {
++    let mut glyphs = glyphs.peekable();
++    let mut last_byte = 0;
++    let mut characters = Utf32CodeUnits(0);
++    let mut shaped = Utf32CodeUnits(0);
++    let mut advance = Au::zero();
++    GraphemeClusterSegmenter::new()
++        .segment_str(text)
++        .skip(1)
++        .filter_map(move |end| {
++            characters += Utf32CodeUnits::length_of(AssumeUnder4GB, &text[last_byte..end]);
++            last_byte = end;
++            while let Some((count, width)) =
++                glyphs.next_if(|(count, _)| shaped < characters || count.0 == 0)
++            {
++                shaped += count;
++                advance += width;
++            }
++            (shaped == characters).then(|| (end, characters, std::mem::take(&mut advance)))
++        })
++}
++
++impl InlineFormattingContextLayout<'_> {
++    fn space_for_text(&self) -> Au {
++        self.available_line_space() -
++            self.current_line.inline_position -
++            self.current_line_segment.inline_size -
++            self.cloneable_inline_box_pbm_size.end
++    }
++
++    pub(super) fn needs_emergency_break(&mut self, run: &ShapedTextSlice) -> bool {
++        let advance = run.total_advance() - run.removable_advance() - run.hangable_advance();
++        if !run.has_non_hangable_non_removable_content() || advance <= self.space_for_text() {
++            return false;
++        }
++
++        // Committed content precedes a normal wrap opportunity. Prefer that
++        // break even if part of the word could fit on the current line.
++        if self.current_line.has_content {
++            self.rewind_trailing_inline_box_starts();
++            self.process_line_break(
++                false, /* forced_line_break */
++                false, /* for_block_level */
++            );
++        }
++        advance > self.space_for_text()
++    }
++
++    pub(super) fn wrap_overflowing_slice(
++        &mut self,
++        run: &ShapedTextSlice,
++        text: &str,
++        text_run: &TextRun,
++        info: &FontAndScriptInfo,
++        start: Utf32CodeUnits,
++    ) {
++        let style = text_run.inline_styles().style.borrow();
++        let (trailing, _) = trailing_white_space_of(text, &style);
++        let content_end = run.character_count() - trailing.removable - trailing.hangable;
++        let mut slicer = run.slicer();
++        let mut slice_start = 0;
++        let mut position = start;
++        let mut push = |layout: &mut Self, end, offset| {
++            let (trailing, all_white_space) =
++                trailing_white_space_of(&text[slice_start..end], &style);
++            if let Some(slice) =
++                slicer.slice_until_character_offset(offset, trailing, all_white_space)
++            {
++                let next = position + slice.character_count();
++                layout.push_shaped_text_slice_to_unbreakable_segment(
++                    slice,
++                    text_run,
++                    info,
++                    position..next,
++                );
++                position = next;
++            }
++            slice_start = end;
++        };
++
++        let mut width = Au::zero();
++        let mut last_break = None;
++        for (end, offset, advance) in clusters(run, text) {
++            if offset > content_end {
++                break;
++            }
++            if width + advance > self.space_for_text() &&
++                (last_break.is_some() || self.current_line_segment.has_content)
++            {
++                if let Some((byte, character)) = last_break {
++                    push(self, byte, character);
++                }
++                self.commit_current_segment_to_line();
++                self.rewind_trailing_inline_box_starts();
++                self.process_line_break(
++                    false, /* forced_line_break */
++                    false, /* for_block_level */
++                );
++                width = Au::zero();
++            }
++            last_break = Some((end, offset));
++            width += advance;
++        }
++        push(self, text.len(), run.character_count());
++    }
++}
++
++#[test]
++fn emergency_breaks_preserve_graphemes_and_shaping_clusters() {
++    // A decomposed accent, a single ligature spanning two graphemes,
++    // an extra glyph in the ligature cluster and a final ordinary glyph.
++    let glyphs = [(1, 8), (1, 0), (2, 13), (0, 2), (1, 7)]
++        .into_iter()
++        .map(|(count, width)| (Utf32CodeUnits(count), Au(width)));
++    let mut clusters = cluster_advances("a\u{301}fi!", glyphs);
++    assert_eq!(clusters.next(), Some((3, Utf32CodeUnits(2), Au(8))));
++    assert_eq!(clusters.next(), Some((5, Utf32CodeUnits(4), Au(15))));
++    assert_eq!(clusters.next(), Some((6, Utf32CodeUnits(5), Au(7))));
++    assert_eq!(clusters.next(), None);
++}
+diff --git a/components/layout/flow/inline/shaping_queue.rs b/components/layout/flow/inline/shaping_queue.rs
+index 5d5f60f3f8fd5828c7e0220500816d018c70c6b0..fdf3cfc2f40bbf8a51e4898fa1d175cc255e05e5 100644
+--- a/components/layout/flow/inline/shaping_queue.rs
++++ b/components/layout/flow/inline/shaping_queue.rs
+@@ -251,7 +251,7 @@ pub(crate) fn breaks_for_break_spaces(character: char) -> bool {
+ 
+ /// Returns a tuple containing the [`TrailingWhiteSpace`] values for the text and boolean
+ /// indicating whether all of the content was white space.
+-fn trailing_white_space_of(
++pub(super) fn trailing_white_space_of(
+     text: &str,
+     style: &ComputedValues,
+ ) -> (TrailingWhiteSpace<Utf32CodeUnits>, bool) {
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index 9e4a563933c2ddddba7b8fb1035c28b47a5bbf85..720be3422dc17d32fa7e39158890a7b8494056c3 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -294,6 +294,9 @@ impl TextRunSegment {
+             soft_wrap_policy = SegmentStartSoftWrapPolicy::Force;
+         }
+ 
++        let mut run_text =
++            super::overflow_wrap::allows_breaks(&text_run.inline_styles().style.borrow())
++                .then(|| self.run_text(ifc.ifc));
+         let mut character_range_start = self.character_range.start;
+         for (run_index, run) in self.runs.iter().enumerate() {
+             let new_character_range_end = character_range_start + run.character_count();
+@@ -305,12 +308,20 @@ impl TextRunSegment {
+             }
+ 
+             let run_start = text_run.run_data.character_range_in_ifc_text.start;
+-            ifc.push_shaped_text_slice_to_unbreakable_segment(
+-                run.clone(),
+-                text_run,
+-                &self.info,
+-                character_range_start - run_start..new_character_range_end - run_start,
+-            );
++            let range = character_range_start - run_start..new_character_range_end - run_start;
++            if let Some(run_text) = &mut run_text &&
++                ifc.needs_emergency_break(run)
++            {
++                let slice_text = run_text(character_range_start, run.character_count());
++                ifc.wrap_overflowing_slice(run, slice_text, text_run, &self.info, range.start);
++            } else {
++                ifc.push_shaped_text_slice_to_unbreakable_segment(
++                    run.clone(),
++                    text_run,
++                    &self.info,
++                    range,
++                );
++            }
+ 
+             character_range_start = new_character_range_end;
+         }
