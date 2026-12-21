@@ -1,0 +1,244 @@
+Subject: Defer lazy image requests until layout brings them near the viewport
+Reference: https://html.spec.whatwg.org/multipage/images.html#updating-the-image-data
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 671f92d..2d0883a 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -429,6 +429,9 @@ pub struct BaseDocument {
+     /// changes only need to revisit these nodes.
+     pub(crate) responsive_images: HashMap<NodeId, crate::srcset::ImageSource>,
+ 
++    /// Selected image URLs awaiting layout and proximity to the viewport.
++    pub(crate) lazy_images: HashMap<NodeId, Url>,
++
+     /// Tracks in-flight image requests. When an image is being fetched, additional
+     /// requests for the same URL are queued here instead of starting new fetches.
+     pub(crate) pending_images: HashMap<String, PendingImage>,
+@@ -624,6 +627,7 @@ impl BaseDocument {
+             image_cache: HashMap::new(),
+             pending_images: HashMap::new(),
+             responsive_images: HashMap::new(),
++            lazy_images: HashMap::new(),
+             pending_style_image_nodes: Vec::new(),
+             pending_critical_resources: HashSet::new(),
+             controls_to_form: HashMap::new(),
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 33956b1..9aa31e6 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -482,7 +482,9 @@ impl DocumentMutator<'_> {
+             return;
+         }
+ 
+-        if (tag, attr) == tag_and_attr!("input", "checked") {
++        if element.is_html_img() && &**attr == "loading" && !element.is_lazy_image() {
++            self.resume_lazy_image(node_id);
++        } else if (tag, attr) == tag_and_attr!("input", "checked") {
+             set_input_checked_state(element, value.to_string());
+         } else if (*tag == local_name!("img")
+             && matches!(
+@@ -635,6 +637,8 @@ impl DocumentMutator<'_> {
+         if name.expanded() == nsname!("style") {
+             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
+             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
++        } else if element.is_html_img() && &**attr == "loading" {
++            self.resume_lazy_image(node_id);
+         } else if (tag, attr) == tag_and_attr!("input", "checked") {
+             element.set_checkbox_input_checked(false);
+         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
+@@ -1379,6 +1383,7 @@ impl<'doc> DocumentMutator<'doc> {
+         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+             doc.reset_node_scroll_state(node_id);
+             doc.responsive_images.remove(&node_id);
++            doc.lazy_images.remove(&node_id);
+             doc.nodes[node_id]
+                 .flags
+                 .set(NodeFlags::IS_IN_DOCUMENT, false);
+@@ -1578,6 +1583,7 @@ impl<'doc> DocumentMutator<'doc> {
+             && element
+                 .attr(local_name!("src"))
+                 .is_some_and(|src| src.trim().eq_ignore_ascii_case("about:blank"));
++        let lazy = element.is_lazy_image();
+         let raw_src = element.image_source_attr();
+         let has_src = raw_src.is_some();
+         let src = if let Some(source) = self.doc.responsive_image_source(target_id) {
+@@ -1605,6 +1611,7 @@ impl<'doc> DocumentMutator<'doc> {
+             url
+         };
+ 
++        self.doc.lazy_images.remove(&target_id);
+         self.doc.remove_pending_image_waiter(target_id);
+         if embedded {
+             // Restore fallback children while a different resource is pending.
+@@ -1635,6 +1642,22 @@ impl<'doc> DocumentMutator<'doc> {
+             return;
+         };
+ 
++        // Defer even cache hits: sharing a URL with an eager image must
++        // not deliver a load event before the lazy image is ready.
++        if lazy {
++            self.doc.lazy_images.insert(target_id, src);
++        } else {
++            self.load_selected_image(target_id, src, is_html_image || embedded);
++        }
++    }
++
++    pub(crate) fn resume_lazy_image(&mut self, id: NodeId) {
++        if let Some(src) = self.doc.lazy_images.remove(&id) {
++            self.load_selected_image(id, src, true);
++        }
++    }
++
++    fn load_selected_image(&mut self, target_id: NodeId, src: url::Url, fires_load: bool) {
+         // Check cache first
+         if let Some(cached_image) = self.doc.image_cache.get(src.as_str()) {
+             #[cfg(feature = "tracing")]
+@@ -1644,7 +1667,7 @@ impl<'doc> DocumentMutator<'doc> {
+                 SpecialElementData::Image(Box::new(cached_image.clone()));
+             node.clear_layout_cache();
+             node.insert_damage(ALL_DAMAGE);
+-            if is_html_image || embedded {
++            if fires_load {
+                 let timestamp = self.doc.frame_time();
+                 self.doc.queue_ua_event(
+                     target_id,
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index a48d405..60ba23e 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -679,6 +679,13 @@ impl ElementData {
+         self.name.expanded() == nsname!(html:"img")
+     }
+ 
++    pub(crate) fn is_lazy_image(&self) -> bool {
++        self.is_html_img()
++            && self
++                .attr(LocalName::from("loading"))
++                .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
++    }
++
+     pub(crate) fn is_image_input(&self) -> bool {
+         self.name.expanded() == nsname!(html:"input")
+             && self
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 860b34c..db0bf46 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -172,6 +172,7 @@ impl BaseDocument {
+         // restyle is picked up on the next resolve pass; a redraw is requested
+         // if the hovered node actually changes.
+         self.refresh_hover();
++        self.resume_visible_images();
+ 
+         let mut subdoc_is_animating = false;
+         for &node_id in &self.sub_document_nodes {
+@@ -287,6 +288,39 @@ impl BaseDocument {
+         full.transform_rect_bbox(overflow)
+     }
+ 
++    fn resume_visible_images(&mut self) {
++        if self.lazy_images.is_empty() {
++            return;
++        }
++        let (width, height) = self.viewport.logical_size();
++        // Allow one viewport of lead time in each direction. Include zero-size
++        // images, which can acquire their intrinsic size only after loading.
++        let mut ready = Vec::new();
++        for &id in self.lazy_images.keys() {
++            let node = &self.nodes[id];
++            if node.has_boxes()
++                && node.layout_parent.get().is_some()
++                && let Some(rect) = self.get_client_bounding_rect(id)
++                && rect.x <= 2.0 * width as f64
++                && rect.x + rect.width >= -(width as f64)
++                && rect.y <= 2.0 * height as f64
++                && rect.y + rect.height >= -(height as f64)
++            {
++                ready.push(id);
++            }
++        }
++        if !ready.is_empty() {
++            let mut mutator = self.mutate();
++            for id in ready {
++                mutator.resume_lazy_image(id);
++            }
++            // A synchronous provider may already have delivered the response.
++            // Queue its load event even when no further frame is scheduled.
++            drop(mutator);
++            self.handle_messages();
++        }
++    }
++
+     /// Ensure that the layout_children field is populated for all nodes
+     pub fn resolve_layout_children(&mut self) {
+         resolve_layout_children_recursive(self, self.root_node().id);
+diff --git a/packages/blitz-dom/src/srcset.rs b/packages/blitz-dom/src/srcset.rs
+index 7d02f72..f228268 100644
+--- a/packages/blitz-dom/src/srcset.rs
++++ b/packages/blitz-dom/src/srcset.rs
+@@ -19,7 +19,10 @@ impl BaseDocument {
+     pub fn current_image_url(&self, id: NodeId) -> Option<Url> {
+         let node = self.get_node(id)?;
+         let element = node.element_data()?;
+-        if !node.flags.is_in_document() || !element.is_html_img() {
++        if !node.flags.is_in_document()
++            || !element.is_html_img()
++            || self.lazy_images.contains_key(&id)
++        {
+             return None;
+         }
+         if let Some(source) = self.responsive_images.get(&id) {
+diff --git a/packages/blitz-vibey-script/src/dom/element.rs b/packages/blitz-vibey-script/src/dom/element.rs
+index f6e3652..e148c63 100644
+--- a/packages/blitz-vibey-script/src/dom/element.rs
++++ b/packages/blitz-vibey-script/src/dom/element.rs
+@@ -548,6 +548,13 @@ fn previous_element_sibling(
+ 
+ pub(crate) fn init_image_proto(proto: &JsObject, context: &mut Context) {
+     init_image_source_accessors(proto, context);
++    define_accessor(
++        proto,
++        "loading",
++        Some(attributes::get_loading),
++        Some(attributes::set_loading),
++        context,
++    );
+     define_accessor(
+         proto,
+         "currentSrc",
+diff --git a/packages/blitz-vibey-script/src/dom/element/attributes.rs b/packages/blitz-vibey-script/src/dom/element/attributes.rs
+index 4d13209..b4f9ed7 100644
+--- a/packages/blitz-vibey-script/src/dom/element/attributes.rs
++++ b/packages/blitz-vibey-script/src/dom/element/attributes.rs
+@@ -214,6 +214,30 @@ pub(super) fn get_current_src(
+     Ok(js_str(url.as_ref().map_or("", |url| url.as_str())))
+ }
+ 
++pub(super) fn get_loading(
++    this: &JsValue,
++    _: &[JsValue],
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    let ctx = dom_ctx(context)?;
++    let value = read_attr(&ctx, this_node_id(this)?, "loading");
++    Ok(js_str(
++        if value.is_some_and(|v| v.eq_ignore_ascii_case("lazy")) {
++            "lazy"
++        } else {
++            "eager"
++        },
++    ))
++}
++
++pub(super) fn set_loading(
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++) -> JsResult<JsValue> {
++    attr_setter("loading", this, args, context)
++}
++
+ pub(super) fn get_srcset(
+     this: &JsValue,
+     _: &[JsValue],

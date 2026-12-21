@@ -37,17 +37,14 @@ def stages(engine, manifest="stages.csv"):
             yield row
 
 
-def replay(out, focused, full, fixes, full_fixes=False):
-    meta = json.loads((RESULTS / "run.json").read_text())
-    # Share the historical table patches, 0020 tree and isolated Stylo override.
-    engine = prepare(out)
-    if focused or full or fixes or full_fixes:
-        wpt = check_wpt(cached("wpt-full", WPT, PINS["wpt"]), PINS["wpt"], full=True)
-        target = Path(os.environ.get("CARGO_TARGET_DIR", out / "target")).resolve()
-        env = dict(os.environ, WPT_DIR=str(wpt), RAYON_NUM_THREADS="8", CARGO_TARGET_DIR=str(target),
-                   CARGO_PROFILE_RELEASE_OPT_LEVEL="1", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64",
-                   CARGO_PROFILE_RELEASE_INCREMENTAL="true", RUST_LOG="warn,xml5ever=error")
-        env.pop("BLITZ_TEST_URLS", None)
+def runner(out, engine, meta):
+    """Build the staged engine and check exact filtered or full WPT results."""
+    wpt = check_wpt(cached("wpt-full", WPT, PINS["wpt"]), PINS["wpt"], full=True)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", out / "target")).resolve()
+    env = dict(os.environ, WPT_DIR=str(wpt), RAYON_NUM_THREADS="8", CARGO_TARGET_DIR=str(target),
+               CARGO_PROFILE_RELEASE_OPT_LEVEL="1", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64",
+               CARGO_PROFILE_RELEASE_INCREMENTAL="true", RUST_LOG="warn,xml5ever=error")
+    env.pop("BLITZ_TEST_URLS", None)
 
     def run(name, expected, selection=None, paths=None):
         with filter_runner(engine) if selection else runner_quarantine(engine, meta):
@@ -65,6 +62,17 @@ def replay(out, focused, full, fixes, full_fixes=False):
         print(name, sum(row[0] == "PASS" for row in rows.values()), "/", len(rows), flush=True)
         if status_digest(rows) != expected:
             raise ValueError(f"Results changed at {name}. Inspect {report}")
+        return rows
+
+    return run
+
+
+def replay(out, focused, full, fixes, full_fixes=False):
+    meta = json.loads((RESULTS / "run.json").read_text())
+    # Share the historical table patches, 0020 tree and isolated Stylo override.
+    engine = prepare(out)
+    if focused or full or fixes or full_fixes:
+        run = runner(out, engine, meta)
 
     for row in stages(engine):
         print(row["stage"], row["tree"], flush=True)
