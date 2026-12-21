@@ -1,0 +1,176 @@
+From 8b78db7464eeac9f4e66b95781633fe861fc5d01 Mon Sep 17 00:00:00 2001
+From: Nico Burns <nico@nicoburns.com>
+Date: Fri, 11 Dec 2026 03:06:58 +0000
+Subject: Resolve computed SVG transforms against the nearest user viewport
+
+Adapted from https://github.com/DioxusLabs/blitz/pull/1924
+Reuse the reference-box and zoom handling in the existing usvg snapshot path.
+
+diff --git a/packages/blitz-dom/src/node/serialize.rs b/packages/blitz-dom/src/node/serialize.rs
+index f95b0ed..8fba01b 100644
+--- a/packages/blitz-dom/src/node/serialize.rs
++++ b/packages/blitz-dom/src/node/serialize.rs
+@@ -26,6 +26,8 @@ struct SerializeOpts {
+     skip_root_transform: bool,
+     /// Leave the root background to CSS box painting rather than usvg
+     skip_root_background: bool,
++    #[cfg(feature = "svg")]
++    svg_viewport: Option<euclid::default::Size2D<f32>>,
+ }
+ 
+ impl SerializeOpts {
+@@ -36,10 +38,25 @@ impl SerializeOpts {
+             xml_namespaces: false,
+             skip_root_transform: false,
+             skip_root_background: false,
++            #[cfg(feature = "svg")]
++            svg_viewport: None,
+         }
+     }
+ }
+ 
++// Keep the computed matrix ahead of the authored declaration. usvg
++// keeps the first important declaration when parsing inline styles.
++#[cfg(feature = "svg")]
++fn write_svg_transform(writer: &mut String, matrix: kurbo::Affine) {
++    use std::fmt::Write;
++    let [a, b, c, d, x, y] = matrix.as_coeffs();
++    write!(
++        writer,
++        "transform-origin:0 0!important;transform:matrix({a} {b} {c} {d} {x} {y})!important;"
++    )
++    .unwrap();
++}
++
+ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+ 
+ /// Writes an attribute's serialized name, per the HTML fragment serialization algorithm
+@@ -167,6 +184,7 @@ impl Node {
+             xml_namespaces: true,
+             skip_root_transform: true,
+             skip_root_background: true,
++            svg_viewport: Some(euclid::default::Size2D::zero()),
+         };
+         self.write_outer_html_in_style(&mut output, opts, 0);
+         output
+@@ -246,6 +264,24 @@ impl Node {
+                     }
+                 }
+ 
++                #[cfg(feature = "svg")]
++                let (opts, matrix) = if let Some(viewport) = opts.svg_viewport
++                    && data.name.ns == ns!(svg)
++                {
++                    let mut opts = opts;
++                    let matrix = if nesting == 0 {
++                        None
++                    } else {
++                        self.svg_transform(viewport)
++                    };
++                    if data.name.local == local_name!("svg") {
++                        opts.svg_viewport = Some(self.svg_viewport(viewport));
++                    }
++                    (opts, matrix)
++                } else {
++                    (opts, None)
++                };
++
+                 let mut declared_prefixes = Vec::new();
+                 for attr in data.attrs() {
+                     if opts.skip_root_transform
+@@ -264,6 +300,12 @@ impl Node {
+                         write_attr_name(&attr.name, writer);
+                     }
+                     writer.push_str("=\"");
++                    #[cfg(feature = "svg")]
++                    if attr.name.expanded() == nsname!("style")
++                        && let Some(matrix) = matrix
++                    {
++                        write_svg_transform(writer, matrix);
++                    }
+                     #[allow(clippy::unnecessary_unwrap)] // Convert to if-let chain once stabilised
+                     if current_color.is_some() && attr.value.contains("currentColor") {
+                         let value = attr
+@@ -290,6 +332,14 @@ impl Node {
+                 {
+                     writer.push_str(" style=\"background-color:initial!important\"");
+                 }
++                #[cfg(feature = "svg")]
++                if let Some(matrix) = matrix
++                    && data.attr(local_name!("style")).is_none()
++                {
++                    writer.push_str(" style=\"");
++                    write_svg_transform(writer, matrix);
++                    writer.push('"');
++                }
+                 if !has_children {
+                     writer.push_str(" /");
+                 }
+diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/svg.rs
+index 114a049..3f19619 100644
+--- a/packages/blitz-dom/src/node/svg.rs
++++ b/packages/blitz-dom/src/node/svg.rs
+@@ -398,3 +398,63 @@ fn view_box_transform(
+     let ty = (height - view_box.height() * sy) * align_y - view_box.y() * sy;
+     usvg::Transform::from_row(sx, 0.0, 0.0, sy, tx, ty)
+ }
++
++impl super::Node {
++    /// User-space percentage basis for the inline SVG snapshot. At box
++    /// construction time a CSS viewport can still be auto-sized, but a
++    /// viewBox or absolute size is independent of the eventual layout.
++    pub(super) fn svg_viewport(
++        &self,
++        parent: euclid::default::Size2D<f32>,
++    ) -> euclid::default::Size2D<f32> {
++        use style::values::computed::{CSSPixelLength, Size};
++        if let Some(view) = self
++            .attr(markup5ever::local_name!("viewBox"))
++            .and_then(|s| s.parse::<svgtypes::ViewBox>().ok())
++        {
++            return euclid::default::Size2D::new(view.w as f32, view.h as f32);
++        }
++        let Some(style) = self.primary_styles() else {
++            return parent;
++        };
++        let zoom = style.effective_zoom.value();
++        let dimension = |size: &Size, basis| match size {
++            Size::LengthPercentage(value) => {
++                value.0.resolve(CSSPixelLength::new(basis * zoom)).px() / zoom
++            }
++            _ => basis,
++        };
++        let pos = style.get_position();
++        euclid::default::Size2D::new(
++            dimension(&pos.width, parent.width),
++            dimension(&pos.height, parent.height),
++        )
++    }
++
++    /// usvg understands SVG transform lists, not the CSS syntax used by
++    /// the cascade. Flatten the computed list in user units for the snapshot.
++    pub(super) fn svg_transform(
++        &self,
++        viewport: euclid::default::Size2D<f32>,
++    ) -> Option<kurbo::Affine> {
++        use style::values::computed::{CSSPixelLength, TransformBox};
++        let styles = self.primary_styles()?;
++        let style = styles.get_box();
++        if !style.has_transform_or_perspective() || style.transform_box != TransformBox::ViewBox {
++            return None;
++        }
++        let zoom = styles.effective_zoom.value();
++        let reference = euclid::default::Rect::new(
++            euclid::default::Point2D::new(CSSPixelLength::new(0.), CSSPixelLength::new(0.)),
++            euclid::default::Size2D::new(
++                CSSPixelLength::new(viewport.width * zoom),
++                CSSPixelLength::new(viewport.height * zoom),
++            ),
++        );
++        let transform = crate::stylo_to_kurbo::resolve_box_transform(style, reference, zoom)
++            .unwrap_or_default();
++        let [a, b, c, d, x, y] = transform.as_coeffs();
++        let matrix = kurbo::Affine::new([a, b, c, d, x / zoom as f64, y / zoom as f64]);
++        matrix.is_finite().then_some(matrix)
++    }
++}

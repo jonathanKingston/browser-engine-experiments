@@ -1,0 +1,149 @@
+Subject: Parse inline SVG natural dimensions as absolute lengths
+
+diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/svg.rs
+index e7cda49..5b819f9 100644
+--- a/packages/blitz-dom/src/node/svg.rs
++++ b/packages/blitz-dom/src/node/svg.rs
+@@ -32,11 +32,12 @@ impl SvgIntrinsicDimensions {
+     /// these (it always resolves to a concrete size), so they are read from
+     /// the XML document here.
+     pub fn from_xmltree(doc: &roxmltree::Document) -> Self {
+-        let root = doc.root_element();
++        Self::read(doc, |s| s.parse().ok())
++    }
+ 
+-        let parse_length = |name: &str| -> Option<svgtypes::Length> {
+-            root.attribute(name)?.parse::<svgtypes::Length>().ok()
+-        };
++    fn read(doc: &roxmltree::Document, parse: impl Fn(&str) -> Option<svgtypes::Length>) -> Self {
++        let root = doc.root_element();
++        let parse_length = |name: &str| parse(root.attribute(name)?);
+         // Parsed manually rather than via `svgtypes::ViewBox`, which rejects
+         // zero sizes: a zero `viewBox` width/height is distinguished from an
+         // invalid `viewBox` as it disables rendering of the element.
+@@ -67,6 +68,24 @@ impl SvgIntrinsicDimensions {
+     }
+ }
+ 
++// Unlike the presentation hint, an inline SVG's natural size is
++// independent of the element's font and the size of its containing block.
++fn inline_length(value: &str) -> Option<svgtypes::Length> {
++    use style::values::specified::LengthPercentage;
++    use svgtypes::{Length, LengthUnit};
++
++    match crate::stylo::parse_svg_size_attr(value)? {
++        LengthPercentage::Length(length) => Some(Length::new(
++            f64::from(length.to_px_if_absolute()?),
++            LengthUnit::Px,
++        )),
++        LengthPercentage::Percentage(p) => {
++            Some(Length::new(f64::from(p.get()) * 100.0, LengthUnit::Percent))
++        }
++        _ => None,
++    }
++}
++
+ // Without a viewBox, usvg may expand its viewport to the content
+ // bounds when either axis is a percentage. Keep declared pixel lengths
+ // independent of that expansion. Delegate other unit conversions to usvg.
+@@ -178,7 +197,11 @@ impl SvgImageData {
+         };
+         let doc = roxmltree::Document::parse_with_options(text, xml_options)
+             .map_err(usvg::Error::ParsingFailed)?;
+-        let intrinsic_dimensions = SvgIntrinsicDimensions::from_xmltree(&doc);
++        let intrinsic_dimensions = if kind == SvgSource::Inline {
++            SvgIntrinsicDimensions::read(&doc, inline_length)
++        } else {
++            SvgIntrinsicDimensions::from_xmltree(&doc)
++        };
+         // Bound the extra source retained for resizing. Match the
+         // ordinary decode path for larger images.
+         const MAX_VIEWPORT_SOURCE: usize = 1024 * 1024;
+diff --git a/packages/blitz-dom/src/stylo/mod.rs b/packages/blitz-dom/src/stylo/mod.rs
+index 3f31b97..551a34d 100644
+--- a/packages/blitz-dom/src/stylo/mod.rs
++++ b/packages/blitz-dom/src/stylo/mod.rs
+@@ -16,6 +16,8 @@ pub(crate) use device::{DeviceChanges, make_device, make_media_data};
+ pub(crate) use dom::BlitzNode;
+ pub(crate) use prefs::init_stylo_prefs;
+ pub(crate) use presentational_hints::PresentationalHints;
++#[cfg(feature = "svg")]
++pub(crate) use presentational_hints::parse_svg_size_attr;
+ pub use user_agent::UserAgentStylesheet;
+ 
+ use crate::BaseDocument;
+diff --git a/packages/blitz-dom/src/stylo/presentational_hints.rs b/packages/blitz-dom/src/stylo/presentational_hints.rs
+index b40b04f..2aa4de0 100644
+--- a/packages/blitz-dom/src/stylo/presentational_hints.rs
++++ b/packages/blitz-dom/src/stylo/presentational_hints.rs
+@@ -35,6 +35,33 @@ fn px(px: f32) -> LengthPercentage {
+     LengthPercentage::Length(NoCalcLength::from_px(px))
+ }
+ 
++/// SVG width and height accept CSS length-percentage values and
++/// unitless numbers in user units. Natural dimensions can only use
++/// the absolute lengths from this same grammar.
++pub(crate) fn parse_svg_size_attr(value: &str) -> Option<LengthPercentage> {
++    use cssparser::{Parser, Token};
++    use style_traits::ParsingMode;
++
++    let mut parser = Parser::new(value);
++    let length = match parser.next().ok()? {
++        Token::Number { value, .. } if value.is_finite() && *value >= 0.0 => {
++            LengthPercentage::Length(NoCalcLength::from_px(*value))
++        }
++        Token::Dimension { value, unit, .. } if value.is_finite() && *value >= 0.0 => {
++            LengthPercentage::Length(
++                NoCalcLength::parse_dimension_with_flags(ParsingMode::DEFAULT, false, *value, unit)
++                    .ok()?,
++            )
++        }
++        Token::Percentage { unit_value, .. } if unit_value.is_finite() && *unit_value >= 0.0 => {
++            LengthPercentage::Percentage(NoCalcPercentage::new(*unit_value))
++        }
++        _ => return None,
++    };
++    parser.expect_exhausted().ok()?;
++    Some(length)
++}
++
+ /// The value of a `width`/`height` property for a `<length-percentage>`.
+ fn size(length: LengthPercentage) -> Size<NonNegative<LengthPercentage>> {
+     Size::LengthPercentage(NonNegative(length))
+@@ -173,36 +200,6 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+         }
+     }
+ 
+-    /// Parse the value of an SVG `width`/`height` presentation attribute.
+-    /// Unlike the legacy HTML dimension attributes, these accept any CSS
+-    /// <length-percentage> (e.g. `1em`), and a unitless number means user
+-    /// units, which map to CSS px.
+-    fn parse_svg_size_attr(value: &str) -> Option<LengthPercentage> {
+-        use style_traits::ParsingMode;
+-
+-        let value = value.trim();
+-        if let Some(number) = value.strip_suffix('%') {
+-            let val: f32 = number.trim().parse().ok()?;
+-            return (val >= 0.0)
+-                .then(|| LengthPercentage::Percentage(NoCalcPercentage::new(val / 100.0)));
+-        }
+-
+-        // Split into number and unit: the unit is the trailing run of
+-        // ASCII alphabetic characters (this never eats into a scientific
+-        // exponent such as `1e3`, which ends in a digit).
+-        let number_len = value
+-            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+-            .len();
+-        let (number, unit) = value.split_at(number_len);
+-        let val: f32 = number.trim().parse().ok().filter(|v| *v >= 0.0)?;
+-        let length = if unit.is_empty() {
+-            NoCalcLength::from_px(val)
+-        } else {
+-            NoCalcLength::parse_dimension_with_flags(ParsingMode::DEFAULT, false, val, unit).ok()?
+-        };
+-        Some(LengthPercentage::Length(length))
+-    }
+-
+     /// The rules for parsing a legacy font size: an integer from 1 to 7, either
+     /// absolute or relative (`+n`, `-n`) to the default size 3.
+     ///
