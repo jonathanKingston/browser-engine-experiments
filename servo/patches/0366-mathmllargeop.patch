@@ -1,0 +1,260 @@
+Subject: [PATCH] servo: Select a display-size variant for a large math operator
+
+diff --git a/components/layout/flow/inline/math.rs b/components/layout/flow/inline/math.rs
+index c807343d9d5fe3bde2f347d7b13f72503211a74e..7b3a0716b38474b4ca66d2636ddf625501ec039b 100644
+--- a/components/layout/flow/inline/math.rs
++++ b/components/layout/flow/inline/math.rs
+@@ -8,6 +8,7 @@
+ 
+ mod dictionary;
+ mod fraction;
++mod glyph;
+ mod limits;
+ mod radical;
+ mod scripts;
+@@ -16,6 +17,7 @@ use std::sync::Arc;
+ 
+ use app_units::Au;
+ use dictionary::Form;
++use glyph::OperatorGlyph;
+ use layout_api::{LayoutElement, LayoutNode};
+ use limits::{LimitKind, Limits};
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -149,6 +151,13 @@ impl MathBox {
+             };
+             Arc::new(Operator {
+                 limit_kind,
++                stretchy,
++                symmetric: boolean(local_name!("symmetric")).unwrap_or(matches!(
++                    category,
++                    dictionary::Category::Large |
++                        dictionary::Category::Integral |
++                        dictionary::Category::Fence
++                )),
+                 key,
+                 form,
+                 movable_limits: boolean(local_name!("movablelimits"))
+@@ -222,6 +231,8 @@ struct Operator {
+     form: Option<Form>,
+     movable_limits: bool,
+     limit_kind: LimitKind,
++    stretchy: bool,
++    symmetric: bool,
+     em: Au,
+     lspace: Option<LengthPercentage>,
+     rspace: Option<LengthPercentage>,
+@@ -377,6 +388,7 @@ pub(in crate::flow) struct MathRow<'a> {
+ 
+ enum MathLayout<'a> {
+     Row,
++    Operator(Box<OperatorGlyph<'a>>),
+     Fraction(Option<&'a LengthPercentage>),
+     Root,
+     Scripts(Scripts),
+@@ -424,6 +436,17 @@ impl<'a> MathRow<'a> {
+     ) -> Option<Self> {
+         // Table cells use an anonymous row.
+         let kind = math.map_or(MathKind::Row, |math| math.kind);
++        if matches!(kind, MathKind::Token) &&
++            let Some(operator) = math.and_then(|math| math.operator.as_deref()) &&
++            let Some(glyph) = OperatorGlyph::for_operator(operator, context)
++        {
++            return Some(Self {
++                context,
++                in_flow: None,
++                layout: MathLayout::Operator(Box::new(glyph)),
++                operator_range: None,
++            });
++        }
+         // Only in-flow boxes supply the base and scripts. Retain other
+         // children in document order for positioning and painting.
+         // Token children and rows made entirely of CSS inline-level
+@@ -566,6 +589,7 @@ impl<'a> MathRow<'a> {
+             result.sizes
+         };
+         let sizes = match &self.layout {
++            MathLayout::Operator(op) => op.width().into(),
+             MathLayout::Root => {
+                 let mut sizes = self.children().map(|child| outer_sizes(&child.borrow()));
+                 let base = sizes.next().unwrap_or_else(ContentSizes::zero);
+@@ -661,6 +685,7 @@ impl<'a> MathRow<'a> {
+         }
+ 
+         let placement = match &self.layout {
++            MathLayout::Operator(op) => op.placement(),
+             MathLayout::Fraction(thickness) => {
+                 let display = *containing_block.style.get_math_style() == MathStyle::Normal;
+                 let metrics = self
+@@ -720,6 +745,9 @@ impl<'a> MathRow<'a> {
+         } else {
+             Au::zero()
+         };
++        if let MathLayout::Operator(op) = &self.layout {
++            fragments.push(op.fragment(context, start));
++        }
+         let mut items = items.into_iter();
+         let mut cursor = start;
+         for child in &self.context.inline_items {
+diff --git a/components/layout/flow/inline/math/glyph.rs b/components/layout/flow/inline/math/glyph.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2182ac1c7cec0cb375adaf60e73a47aed08aea3
+--- /dev/null
++++ b/components/layout/flow/inline/math/glyph.rs
+@@ -0,0 +1,143 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://w3c.github.io/mathml-core/#layout-of-mo>
++
++use std::sync::Arc;
++
++use app_units::Au;
++use fonts::{FontRef, MathGlyph, MathStretchAxis, ShapedTextSlice};
++use servo_base::text::Utf32CodeUnits;
++use style::Zero;
++use style::values::specified::MathStyle;
++
++use super::{InlineFormattingContext, InlineItem, LimitKind, Operator, Placement, dictionary};
++use crate::cell::ArcRefCell;
++use crate::context::LayoutContext;
++use crate::flow::inline::text_run::{TextRun, TextRunItem};
++use crate::flow::inline::typeset_orientation::TypesetOrientation;
++use crate::fragment_tree::{BaseFragment, Fragment, TextFragment, WithLogicalRect};
++use crate::geom::{LogicalRect, LogicalVec2, PhysicalSize};
++
++/// The font comes from the shaped run, including normal font fallback.
++/// Only substitute a single glyph for a single operator character.
++pub(super) struct OperatorGlyph<'a> {
++    run: &'a ArcRefCell<TextRun>,
++    font: FontRef,
++    glyph: MathGlyph,
++    character: char,
++    rtl: bool,
++    ascent: Au,
++}
++
++impl<'a> OperatorGlyph<'a> {
++    pub(super) fn for_operator(
++        operator: &Operator,
++        context: &'a InlineFormattingContext,
++    ) -> Option<Self> {
++        if !matches!(operator.limit_kind, LimitKind::LargeOperator) ||
++            operator.stretchy ||
++            *context.shared_inline_styles.style.borrow().get_math_style() != MathStyle::Normal
++        {
++            return None;
++        }
++        let [InlineItem::TextRun(run)] = context.inline_items.as_slice() else {
++            return None;
++        };
++        let text = run.borrow();
++        let [TextRunItem::TextSegment(segment)] = text.items.as_slice() else {
++            return None;
++        };
++        let [slice] = segment.runs.as_slice() else {
++            return None;
++        };
++        if slice.glyph_count() != 1 ||
++            slice.character_count() != Utf32CodeUnits(1) ||
++            segment.info.orientation != TypesetOrientation::Horizontal
++        {
++            return None;
++        }
++        let character = context.text_content.get()?.chars().next()?;
++        if dictionary::has_inline_stretch_axis(character) {
++            return None;
++        }
++        let font = &segment.info.font_info.font;
++        let target = font.math_display_operator_min_height()?;
++        let original = slice.glyphs().next()?.id();
++        let glyph = font.math_glyph_variant(original, MathStretchAxis::Vertical, target)?;
++        if glyph.id == original || glyph.ascent + glyph.descent <= Au::zero() {
++            return None;
++        }
++
++        let ascent = if operator.symmetric {
++            (glyph.ascent + glyph.descent) / 2 + font.math_fraction_metrics(false).axis_height
++        } else {
++            glyph.ascent
++        };
++        Some(Self {
++            run,
++            font: font.clone(),
++            glyph,
++            character,
++            rtl: slice.is_rtl(),
++            ascent,
++        })
++    }
++
++    pub(super) fn width(&self) -> Au {
++        self.glyph.advance
++    }
++
++    pub(super) fn placement(&self) -> Placement {
++        Placement {
++            width: self.width(),
++            extra_ascent: self.ascent,
++            extra_descent: self.glyph.ascent + self.glyph.descent - self.ascent,
++            rule: None,
++        }
++    }
++
++    pub(super) fn fragment(&self, context: &LayoutContext, start: Au) -> WithLogicalRect<Fragment> {
++        let text = self.run.borrow();
++        let orientation = TypesetOrientation::Horizontal;
++        let font_key = self.font.key(
++            context.painter_id,
++            &context.font_context,
++            orientation.webrender_font_instance_flags(),
++        );
++        // The text painter adds the normal font ascent to the fragment
++        // origin. Shift the ink to use this variant's ascent instead.
++        let offset = self.glyph.ascent - self.font.horizontal_metrics().ascent;
++        let text = TextFragment {
++            base: BaseFragment::new(text.base_fragment_info, PhysicalSize::zero()),
++            run_data: text.run_data.clone(),
++            font: self.font.clone(),
++            font_key,
++            orientation,
++            shaped_text_slice: ShapedTextSlice::math_variant(
++                self.character,
++                self.glyph,
++                offset,
++                self.rtl,
++            ),
++            justification_adjustment: Au::zero(),
++            character_range_in_dom_node: Utf32CodeUnits(0)..Utf32CodeUnits(1),
++            is_empty_for_text_cursor: false,
++            synthetic_oblique: self.font.synthetic_oblique(),
++        };
++        WithLogicalRect::new(
++            Fragment::Text(Arc::new(text)),
++            LogicalRect {
++                start_corner: LogicalVec2 {
++                    inline: start,
++                    block: Au::zero(),
++                },
++                size: LogicalVec2 {
++                    inline: self.width(),
++                    block: self.glyph.ascent + self.glyph.descent,
++                },
++            },
++        )
++    }
++}
+diff --git a/components/script/dom/mathml/mathmlelement.rs b/components/script/dom/mathml/mathmlelement.rs
+index d54dec851f386ca4c6aa175814629fcbf9e7c93b..5d72288aa12904e4eaa7c90ea747e74e129b42de 100644
+--- a/components/script/dom/mathml/mathmlelement.rs
++++ b/components/script/dom/mathml/mathmlelement.rs
+@@ -125,7 +125,8 @@ impl VirtualMethods for MathMLElement {
+                     local_name!("rspace") |
+                     local_name!("movablelimits") |
+                     local_name!("largeop") |
+-                    local_name!("stretchy")
++                    local_name!("stretchy") |
++                    local_name!("symmetric")
+             ),
+             _ => false,
+         };
