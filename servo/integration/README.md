@@ -27,6 +27,10 @@ merge.
 
 ## Linux evidence
 
+The separate [full Linux run](full/README.md) uses the same integrated binary.
+The [download and embedded content investigations](investigations/README.md)
+include isolated controls, source locations and a pending SVG test batch.
+
 The [report](linux/README.md) separates the main selection from the additional
 controls and records each unresolved case. Review the [ledger](linux/regressions.tsv)
 alongside the [per-batch results](linux/batches.json) before considering any merge.
