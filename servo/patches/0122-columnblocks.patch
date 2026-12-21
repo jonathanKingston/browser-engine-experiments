@@ -1,0 +1,170 @@
+Subject: [PATCH] servo: Balance block children using their laid-out border edges
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index ec6dd97f039a307b1fdad7f6e0ab357b2caaa40f..8910ade45f52061a3b061d5b2eb2549db121f36c 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -7,11 +7,12 @@
+ use app_units::Au;
+ use style::Zero;
+ use style::properties::ComputedValues;
+-use style::values::computed::{ColumnCount, ColumnFill};
++use style::values::computed::{BreakBetween, ColumnCount, ColumnFill};
+ use style::values::generics::length::LengthPercentageOrNormal;
+ 
+ use crate::containing_block::ContainingBlock;
+-use crate::fragment_tree::FragmentAndLogicalRect;
++use crate::fragment_tree::{Fragment, FragmentAndLogicalRect};
++use crate::geom::LogicalSides;
+ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+ use crate::sizing::SizeConstraint;
+ 
+@@ -135,3 +136,121 @@ impl Columns {
+         height
+     }
+ }
++
++/// Border edges in the unfragmented flow. Keep these separate from the
++/// logical content rectangles, which must retain padding and border offsets.
++struct Block {
++    index: usize,
++    start: Au,
++    end: Au,
++    forced: bool,
++    margin: Au,
++}
++
++#[derive(Default)]
++struct Cursor {
++    column: i32,
++    origin: Au,
++    has_content: bool,
++}
++
++impl Cursor {
++    /// <https://drafts.csswg.org/css-break-3/#break-margins>
++    /// Discard adjoining margins at a soft break. After a forced break,
++    /// keep the start margin of the following box.
++    fn place(&mut self, block: &Block, height: Au) {
++        if block.forced || (self.has_content && block.end > self.origin + height) {
++            self.column += 1;
++            self.origin = block.start -
++                if block.forced {
++                    block.margin
++                } else {
++                    Au::zero()
++                };
++        }
++        self.has_content = true;
++    }
++}
++
++impl Columns {
++    /// Determine how tall columns must be for a series of unbreakable
++    /// boxes. The search visits only border edges, never reflows children,
++    /// and is bounded by the precision of an app unit.
++    fn balance_blocks(&self, blocks: &[Block], content_size: Au) -> Au {
++        let mut low = Au::zero();
++        let mut high = content_size;
++        let mut forced = 1;
++        for block in blocks {
++            low = low.max(block.end - block.start);
++            high = high.max(block.end);
++            forced += i32::from(block.forced);
++        }
++        let limit = self.count.max(forced);
++        while low < high {
++            let height = low + (high - low) / 2;
++            let mut cursor = Cursor::default();
++            let fits = blocks.iter().all(|block| {
++                cursor.place(block, height);
++                cursor.column < limit
++            });
++            if fits {
++                high = height;
++            } else {
++                low = height + Au(1);
++            }
++        }
++        low
++    }
++
++    pub(super) fn place_blocks(
++        &self,
++        cb: &ContainingBlock,
++        layout: &mut IndependentFormattingContextLayoutResult,
++        content_size: Au,
++    ) -> Au {
++        let mode = cb.style.writing_mode;
++        let forced = |value| matches!(value, BreakBetween::Column | BreakBetween::Always);
++        let mut after = false;
++        let mut blocks = Vec::new();
++        for (index, child) in layout.fragments.0.iter().enumerate() {
++            if matches!(child.fragment, Fragment::Float(..)) {
++                continue;
++            }
++            let Some(fragment) = child.fragment.retrieve_box_fragment() else {
++                continue;
++            };
++            let edges =
++                LogicalSides::from_physical(&(fragment.padding() + fragment.border()), mode);
++            let style = fragment.style();
++            let position = child.logical_rect.start_corner.block;
++            let size = child.logical_rect.size.block;
++            blocks.push(Block {
++                index,
++                start: position - edges.block_start,
++                end: position + size + edges.block_end,
++                forced: !blocks.is_empty() && (after || forced(style.get_box().break_before)),
++                margin: LogicalSides::from_physical(&fragment.margin(), mode).block_start,
++            });
++            after = forced(style.get_box().break_after);
++        }
++        if blocks.len() < 2 {
++            return content_size;
++        }
++        layout.depends_on_block_constraints = true;
++        let balance = if cb.style.get_column().column_fill == ColumnFill::Auto {
++            content_size
++        } else {
++            self.balance_blocks(&blocks, content_size)
++        };
++        let height = self.block_size(cb, balance, content_size);
++        let mut cursor = Cursor::default();
++        for block in blocks {
++            cursor.place(&block, height);
++            let child = &mut layout.fragments.0[block.index];
++            child.logical_rect.start_corner.inline += (self.width + self.gap) * cursor.column;
++            child.logical_rect.start_corner.block -= cursor.origin;
++        }
++        layout.baselines.last = layout.baselines.last.map(|last| last - cursor.origin);
++        height
++    }
++}
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index e7142c4256b0b169aed675761356df282d89c3d2..d92e1df51fef936763f89637a753fcebb1a28621 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -594,12 +594,16 @@ impl BlockFormattingContext {
+             flow_layout.collapsible_margins_in_children.end.solve() +
+             clearance.unwrap_or_default();
+ 
+-        let content_block_size = if let Some(columns) = columns &&
+-            matches!(self.contents, BlockContainer::InlineFormattingContext(_))
+-        {
+-            columns.place_lines(containing_block, &mut flow_layout, content_block_size)
+-        } else {
+-            content_block_size
++        let content_block_size = match columns {
++            Some(columns) => match self.contents {
++                BlockContainer::InlineFormattingContext(_) => {
++                    columns.place_lines(containing_block, &mut flow_layout, content_block_size)
++                },
++                BlockContainer::BlockLevelBoxes(_) => {
++                    columns.place_blocks(containing_block, &mut flow_layout, content_block_size)
++                },
++            },
++            None => content_block_size,
+         };
+ 
+         let intrinsic_block_size = (|| match &self.kind.0 {

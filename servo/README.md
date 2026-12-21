@@ -150,6 +150,36 @@ python3 scripts/servo_score.py --check
 112. **Viewport scrolling** attaches the affected axes to the existing scroll tree. A sticky frame holds the other axis still when needed.
 113. **Focus scrolling** follows an anchored fixed subtree when bringing a target into view. Preserve ordinary fixed boxes and scrollParent semantics.
 114. **Bounded sizes** eliminate options that overflow their minimum even before layout. Use cached inline measurements when the block size is bounded.
+115. **Column filling** parses the three fill modes behind the experimental multicol preference.
+116. **Break properties** support column and page keywords and translate legacy page-break shorthands. Keep the shorthand and invalid-value cases.
+117. **Paragraph limits** parse positive inherited orphans and widows counts using Stylo's integer type.
+118. **Column width** establishes the available inline size before laying out a flow. Replace with upstream column sizing once both percentages and auto counts agree.
+119. **Line placement** distributes existing complete line boxes without laying out the text a second time.
+120. **Sequential columns** respect definite, maximum and indefinite block sizes when filling in order.
+121. **Floats** use the column's available width and carry clearance into the content height.
+122. **Block balancing** searches the existing border edges for a usable height. Recheck forced breaks and margins when upstream fragments blocks.
+123. **Intrinsic sizes** include widths and gaps in shrink-to-fit layout. Ignore indefinite percentage gaps at this stage.
+124. **Spanners** use the full inline size for blocks spanning the formatting context.
+125. **Rows** lay out runs of spanning children together and balance the content between them.
+126. **Scope** stops spanners crossing a containing block for fixed descendants.
+127. **Block continuations** retain the box tag, style and outer margins. Cap extra fragments from tiny columns and extreme heights.
+128. **Fragmented anchors** use the union of same-element fragments. Keep pseudo-elements distinct.
+129. **Positioned descendants** contribute to balancing when their containing block participates. Recheck partial relayout after a resize.
+130. **Outside markers** stay beside the first spanning list child.
+131. **Rule properties** use the existing Stylo preference alongside experimental columns.
+132. **Rule painting** uses the occupied gaps, logical coordinates and WebRender border sides. Keep the ridge and groove comparisons.
+133. **Rule serialization** shares Stylo's directional border parser and serializer. Drop when the upstream shorthand omits default components.
+134. **Break avoidance** moves a box to a fresh column before allowing a necessary split. Keep its leading margin in the minimum height.
+135. **Row properties** parse column height and wrapping and reset them via the columns shorthand.
+136. **Overflow rows** account for the row gap and wrapping direction. A zero-height row still makes progress.
+137. **Height alone** establishes a single column per row when count and width are automatic.
+138. **Spanner placement** moves content past a row gap when a spanning block protrudes into it.
+139. **Continuous blocks** use the exact balanced height when there are no gaps or prohibited breaks. Keep the resize check on rebase.
+140. **Fractional progression** rounds each column's final position independently. Recheck the far edge over hundreds of columns.
+141. **Paragraph splitting** groups lines at allowed break opportunities and keeps the original line positions intact for reuse.
+142. **Sibling breaks** keep adjacent blocks together where a column break is discouraged and both fit.
+143. **Size containment** retains the intrinsic contribution of an empty column set unless a size override replaces it.
+144. **Fieldsets** keep the first in-flow legend outside the columns. Drop this when upstream lays out the anonymous fieldset content box.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -235,6 +265,31 @@ The [position resize check](bench/position-resize.html) measures eight synchrono
 | Anchor name only | 1.60 | 1.63 | 1.63 |
 | Anchor functions | — | 2.34 | 2.32 |
 | Position area | — | 1.95 | 1.89 |
+
+### Multicolumn regression checks
+
+The [combined report](results/batches/trybounds-columnlegend.json.gz) compares stages 114 and 144 on 2,433 identical URLs. Passes rose from 638 to 935 (26.22% to 38.43%). Of 343 gains and 46 losses, 231 gains and 25 losses were on URLs passed by both Chrome and Safari. The uncompressed SHA-256 is `cc19e2ac122daaf450702fff339532c764370a834e17fc1b7e217c611b3abba6`.
+
+| Directory | URLs | Before | After |
+| --- | ---: | ---: | ---: |
+| CSS Multicolumn | 733 | 319 (43.52%) | 520 (70.94%) |
+| CSS Fragmentation | 1,330 | 242 (18.20%) | 332 (24.96%) |
+
+The 46 URL losses and eight assertion losses repeated exactly on 51 pages. Twelve URL losses involve flex fragmentation, seven involve tables, eight involve CSS2 float clearance, twelve are in Multicolumn and seven are other fragmentation cases. The assertion losses concern transformed, relatively positioned and repeated table hit testing. Both builds had seven errors and one timeout on this set. The separate containment check hit the same three replaced-element crashes on both builds.
+
+The baseline ignored the column layout in many of the failing pairs. In some cases the test and its reference both rendered as a single block. In `widows-block-in-inline-001.html` the reference now splits a paragraph, while the nested block inside the inline still overflows. Keep the lost cases in the checks when replacing these patches. Remaining work includes splitting descendants across parallel flows, spanners inside mixed wrappers, absolute positions across columns and rules in nested flows. The experiment limits the number of extra continuations generated from extreme dimensions to 1,000 per row group. It leaves any remaining content in the last piece.
+
+The [column resize check](bench/column-resize.html) measures eight synchronous resizes of 300 children or lines in milliseconds. These are medians of 80 measurements per build with experimental preferences, interleaved while WPT was running. Stages 138 and 144 gave matching geometry checksums. Stage 114 had no column layout, so only the ordinary block workload does equivalent work across all three builds.
+
+| Fragment | Stage 114 | Stage 138 | Stage 144 |
+| --- | ---: | ---: | ---: |
+| `#plain` | 1.44 | 1.63 | 1.57 |
+| `#balanced` | 1.74 | 2.12 | 1.95 |
+| `#fixed` | 1.71 | 1.78 | 1.94 |
+| `#lines` | 5.83 | 5.74 | 5.65 |
+| `#wrap` | 1.52 | 1.71 | 1.69 |
+
+A dedicated repeat of 200 samples per build for ordinary blocks measured 1.34 ms both before and after, with identical checksums. The continuous-block shortcut saved time in the balancing case. The fixed-height result deserves further measurement. These checks cover layout on a single host and do not measure paint throughput.
 
 ## Replay a patch
 

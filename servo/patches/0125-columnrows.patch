@@ -1,0 +1,165 @@
+Subject: [PATCH] servo: Group spanning blocks and lay out the columns between them
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 4e98b1d05300e40605c2780b29bb90e354346914..1bd62be6870b4ac8d1ccbc1262f43d8c348863ad 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -10,12 +10,20 @@ use style::properties::ComputedValues;
+ use style::values::computed::{BreakBetween, ColumnCount, ColumnFill, ColumnSpan};
+ use style::values::generics::length::LengthPercentageOrNormal;
+ 
+-use super::{BlockContainer, BlockLevelBox};
++use super::float::{Clear, SequentialLayoutState};
++use super::{
++    BlockContainer, BlockLevelBox, CollapsibleWithParentStartMargin, layout_block_level_children,
++};
+ use crate::cell::ArcRefCell;
+ use crate::containing_block::ContainingBlock;
+-use crate::fragment_tree::{Fragment, FragmentAndLogicalRect};
+-use crate::geom::LogicalSides;
++use crate::context::LayoutContext;
++use crate::formatting_contexts::Baselines;
++use crate::fragment_tree::{
++    CollapsedBlockMargins, CollapsedMargin, Fragment, FragmentAndLogicalRect, FragmentChildren,
++};
++use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
+ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
++use crate::positioned::PositioningContext;
+ use crate::sizing::{ContentSizes, SizeConstraint};
+ 
+ /// <https://drafts.csswg.org/css-multicol-1/#spanning-columns>
+@@ -114,6 +122,81 @@ impl Columns {
+         }
+     }
+ 
++    /// <https://drafts.csswg.org/css-multicol-1/#spanning-columns>
++    /// Layout consecutive spanning blocks together so margins between
++    /// them still collapse. Each intervening row gets its own float state.
++    pub(super) fn layout_rows(
++        &self,
++        boxes: &[ArcRefCell<BlockLevelBox>],
++        context: &LayoutContext,
++        positioning: &mut PositioningContext,
++        cb: &ContainingBlock,
++        column: &ContainingBlock,
++    ) -> IndependentFormattingContextLayoutResult {
++        let mut fragments = FragmentChildren::default();
++        let mut offset = Au::zero();
++        let mut baselines = Baselines::default();
++        for row in boxes.chunk_by(|a, b| is_spanner(a) == is_spanner(b)) {
++            let spanning = is_spanner(&row[0]);
++            let containing_block = if spanning { cb } else { column };
++            let mut sequential = (!context.allow_parallel_layout ||
++                row.iter().any(|child| child.borrow().contains_floats()))
++            .then(|| SequentialLayoutState::new(containing_block.inline_size()));
++            let start = positioning.len();
++            let mut result = layout_block_level_children(
++                context,
++                positioning,
++                row,
++                containing_block,
++                sequential.as_mut(),
++                CollapsibleWithParentStartMargin(false),
++                LogicalSides1D::new(false, false),
++            );
++            let clearance = sequential
++                .and_then(|state| state.calculate_clearance(Clear::Both, &CollapsedMargin::zero()));
++            let content = result.content_block_size +
++                result.collapsible_margins_in_children.end.solve() +
++                clearance.unwrap_or_default();
++            let height = if spanning {
++                content
++            } else {
++                self.place_blocks(cb, &mut result, content)
++            };
++            let rect = LogicalRect {
++                start_corner: LogicalVec2 {
++                    inline: Au::zero(),
++                    block: offset,
++                },
++                size: LogicalVec2 {
++                    inline: containing_block.inline_size(),
++                    block: height,
++                },
++            };
++            positioning.adjust_static_position_of_hoisted_fragments(
++                &rect,
++                cb.style.writing_mode,
++                start,
++            );
++            let row_baselines = result.baselines.offset(offset);
++            baselines.first = baselines.first.or(row_baselines.first);
++            baselines.last = row_baselines.last.or(baselines.last);
++            for mut child in result.fragments.0 {
++                child.logical_rect.start_corner.block += offset;
++                fragments.0.push(child);
++            }
++            offset += height;
++        }
++        IndependentFormattingContextLayoutResult {
++            fragments,
++            content_block_size: offset,
++            content_inline_size_for_table: None,
++            collapsible_margins_in_children: CollapsedBlockMargins::zero(),
++            baselines,
++            depends_on_block_constraints: true,
++            specific_layout_info: None,
++        }
++    }
++
+     /// Place complete line boxes in flow-relative coordinates, before
+     /// their parent converts them to physical coordinates. No storage
+     /// is allocated for empty columns.
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 08c8dc58d353e7da99b9ee17c0979dca3f3779f3..3df756a774bb93a3dde7b7cbf43a629efc2960f1 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -570,14 +570,31 @@ impl BlockFormattingContext {
+         // adjust the static positions of the abspos within this BFC.
+         let previous_positioning_context_len = positioning_context.len();
+ 
+-        let mut flow_layout = self.contents.layout(
+-            layout_context,
+-            positioning_context,
+-            child_containing_block,
+-            sequential_layout_state.as_mut(),
+-            CollapsibleWithParentStartMargin(false),
+-            ignore_block_margins_for_stretch,
+-        );
++        let rows = if let Some(columns) = &columns &&
++            let BlockContainer::BlockLevelBoxes(boxes) = &self.contents &&
++            boxes.iter().any(columns::is_spanner)
++        {
++            Some(columns.layout_rows(
++                boxes,
++                layout_context,
++                positioning_context,
++                containing_block,
++                child_containing_block,
++            ))
++        } else {
++            None
++        };
++        let has_spanners = rows.is_some();
++        let mut flow_layout = rows.unwrap_or_else(|| {
++            self.contents.layout(
++                layout_context,
++                positioning_context,
++                child_containing_block,
++                sequential_layout_state.as_mut(),
++                CollapsibleWithParentStartMargin(false),
++                ignore_block_margins_for_stretch,
++            )
++        });
+         debug_assert!(
+             !flow_layout
+                 .collapsible_margins_in_children
+@@ -595,7 +612,7 @@ impl BlockFormattingContext {
+             flow_layout.collapsible_margins_in_children.end.solve() +
+             clearance.unwrap_or_default();
+ 
+-        let content_block_size = match columns {
++        let content_block_size = match columns.filter(|_| !has_spanners) {
+             Some(columns) => match self.contents {
+                 BlockContainer::InlineFormattingContext(_) => {
+                     columns.place_lines(containing_block, &mut flow_layout, content_block_size)
