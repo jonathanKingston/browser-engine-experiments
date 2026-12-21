@@ -655,6 +655,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 589. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
 590. **Break single flex items between lines.** Use the paragraph’s line boundaries in auto-sized flex containers and preserve wrapper offsets across columns.
 591. **Expose SVG filter properties in the cascade.** Support flood color and opacity, lighting color and filter color interpolation in CSS and presentation attributes.
+592. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1118,3 +1119,11 @@ This change leaves multiple parallel items, constrained block sizes, line-level 
 [Filter Effects](https://drafts.fxtf.org/filter-effects-1/#FloodColorProperty) defines `flood-color`, `flood-opacity`, `lighting-color` and `color-interpolation-filters`. Servo uses Stylo’s existing value types for these four properties by default. [SVG presentation attributes](https://svgwg.org/svg2-draft/styling.html#PresentationAttributes) participate in the author cascade. The SVG renderer recognizes the same color-space keywords regardless of ASCII case.
 
 The [style check](bench/filter-properties.html) passed 55/55 in both profiles. The [Linux comparison](results/focused/filtercss.json.gz) improved from 9 to 18 of 24 URLs. It gained 88 passing assertions on existing names and 12 on newly reported names. Painting still differs from the computed style in some SVG stylesheet cases and when an invalid child color-space attribute should inherit its parent’s value.
+
+### Experimental view transition classes
+
+[CSS View Transitions 2](https://drafts.csswg.org/css-view-transitions-2/#view-transition-class-prop) defines `view-transition-class` as a non-inherited list of tree-scoped names or `none`. The experimental setting enables Stylo’s existing implementation of this property. The default setting leaves it off. Transition names, capture and the JavaScript API remain gated separately.
+
+Open the [enabled check](bench/class-restore.html#enabled) with experimental features or the [disabled check](bench/class-restore.html#disabled) with the default settings. A paused CSS animation switches class lists at [50% progress](https://drafts.csswg.org/web-animations-1/#discrete). Removing the animation restores the inline declaration, then clearing the declaration restores the stylesheet value. All 13 checks passed in both profiles and with each explicit preference override.
+
+The [Linux comparison](results/focused/classcss.json.gz) rose from 9 to 11 passing pages out of 14. All 17 newly passing assertions were in the valid and computed value tests. The 12 other pages were unchanged.
