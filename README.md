@@ -6,6 +6,8 @@ Small patches, the tests they change, and enough evidence to decide when to drop
 
 [Blitz WPT support](blitz/results/parity/progress.md) tracks the URLs that Chrome and Safari both pass, the broader Chrome, Safari and Firefox sample, and full results against Ladybird. [Scores by area](blitz/results/parity/areas.csv) show wins unique to each engine. [Losses](blitz/results/parity/losses.csv) include individual assertions.
 
+[Inline frame loading](blitz/results/parity/inlineframes/README.md) reduced timeouts by 418. One more URL passed, bringing Blitz to **24,804 passes** with no lost passes or crashes.
+
 [Combining the coverage, crash and table changes](blitz/results/parity/controls/README.md) reached **24,803 passing URLs** with no reported crashes. The full run gained 383 URLs and lost two compared with the six coverage follow-ups.
 
 [First-letter, embedded images and generated counters](blitz/results/coverage/README.md) lifted the 0020 candidate from 23,599 to **24,321 passing URLs** in Blitz’s full WPT run. All 674 survey cases passed. The five regressions now pass in a [separate replay](blitz/results/coverage/README.md#five-regression-controls). The full totals predate those fixes.

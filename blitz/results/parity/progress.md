@@ -8,8 +8,9 @@ The priority column counts URLs both Chrome Stable and Safari Stable pass. The b
 | coverage | 21,039 / 45,540 (46.20%) | 23,724 / 61,387 (38.65%) | 24,321 / 68,026 (35.75%) | 48,099 / 68,026 (70.71%) | 727 | 5 | 3,560 | 7 | 2,115 |
 | fixes | 21,122 / 45,540 (46.38%) | 23,810 / 61,387 (38.79%) | 24,422 / 68,026 (35.90%) | 48,099 / 68,026 (70.71%) | 115 | 14 | 3,560 | 7 | 2,115 |
 | controls | 21,420 / 45,540 (47.04%) | 24,174 / 61,387 (39.38%) | 24,803 / 68,026 (36.46%) | 48,099 / 68,026 (70.71%) | 383 | 2 | 3,556 | 0 | 2,115 |
+| inlineframes | 21,420 / 45,540 (47.04%) | 24,175 / 61,387 (39.38%) | 24,804 / 68,026 (36.46%) | 48,099 / 68,026 (70.71%) | 1 | 0 | 3,138 | 0 | 2,115 |
 
-## Latest full run (controls)
+## Latest full run (inlineframes)
 
 Across the full inventory Blitz leads Ladybird in 24 of [the 789 areas](areas.csv) and trails in 514. Both engines have the same positive score in 64 and neither passes a URL in 187.
 
@@ -17,14 +18,14 @@ Across the full inventory Blitz leads Ladybird in 24 of [the 789 areas](areas.cs
 |---|---:|---:|---:|---:|---:|---:|
 | Chrome and Safari | 45,540 | 21,420 (47.04%) | 40,571 (89.09%) | -19,151 | 804 | 19,955 |
 | All three stable browsers | 43,236 | 20,986 (48.54%) | 39,276 (90.84%) | -18,290 | 735 | 19,025 |
-| Any stable browser | 61,387 | 24,174 (39.38%) | 47,040 (76.63%) | -22,866 | 1,656 | 24,522 |
-| All selected | 68,140 | 24,803 (36.40%) | 48,204 (70.74%) | -23,401 | 2,064 | 25,465 |
-| All reported | 68,026 | 24,803 (36.46%) | 48,099 (70.71%) | -23,296 | 2,064 | 25,360 |
+| Any stable browser | 61,387 | 24,175 (39.38%) | 47,040 (76.63%) | -22,865 | 1,656 | 24,521 |
+| All selected | 68,140 | 24,804 (36.40%) | 48,204 (70.74%) | -23,400 | 2,064 | 25,464 |
+| All reported | 68,026 | 24,804 (36.46%) | 48,099 (70.71%) | -23,295 | 2,064 | 25,359 |
 | CSS and SVG | 38,113 | 21,972 (57.65%) | 28,894 (75.81%) | -6,922 | 1,645 | 8,567 |
 | Tables | 732 | 648 (88.52%) | 663 (90.57%) | -15 | 41 | 56 |
 | css | 36,487 | 21,492 (58.90%) | 27,884 (76.42%) | -6,392 | 1,547 | 7,939 |
 | svg | 1,626 | 480 (29.52%) | 1,010 (62.12%) | -530 | 98 | 628 |
-| html | 9,969 | 1,445 (14.49%) | 7,269 (72.92%) | -5,824 | 317 | 6,141 |
+| html | 9,969 | 1,446 (14.50%) | 7,269 (72.92%) | -5,823 | 317 | 6,140 |
 | html/canvas | 3,132 | 424 (13.54%) | 2,287 (73.02%) | -1,863 | 261 | 2,124 |
 
 Gains and losses are relative to the previous full run. [Individual losses](losses.csv) include named assertions and new skips, crashes and timeouts. See the [method and replay instructions](README.md).
