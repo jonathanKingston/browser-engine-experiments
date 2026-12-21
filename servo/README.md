@@ -450,6 +450,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 389. **Reuse one idle database reader for read-only batches.** The cache retains a connection without a live transaction. Concurrent readers still open their own connections.
 390. **Resolve grid track flags while computing item indices.** Fold the aspect ratio and baseline checks into the existing item traversal and share index resolution with grid lanes.
 391. **Paint Canvas 2D shadows from the source alpha in bitmap space.** Use the source alpha and the bitmap shadow offset before painting the foreground. See the [shadow checks](bench/canvas-shadows.html) and [stress test](bench/canvas-shadow-stress.html).
+392. **Composite bounded Canvas patterns after applying source alpha.** Preserve transparent samples beyond a bounded pattern when applying the composite operator. The [pattern](bench/canvas-pattern.html) and [alpha](bench/canvas-pattern-alpha.html) checks cover those edges.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 

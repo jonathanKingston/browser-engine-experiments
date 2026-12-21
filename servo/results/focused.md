@@ -227,3 +227,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [idbreadreuse](focused/idbreadreuse.json.gz) | 365 / 376 (97.07%) | 363 / 376 (96.54%) | 0 | 2 | 0 | 2 | 0 | 2 | 0 | 0 |
 | [gridpasses](focused/gridpasses.json.gz) | 4,184 / 5,558 (75.28%) | 4,185 / 5,558 (75.30%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [shadowpaint](focused/shadowpaint.json.gz) | 1,196 / 1,450 (82.48%) | 1,316 / 1,450 (90.76%) | 120 | 0 | 114 | 0 | 116 | 0 | 0 | 0 |
+| [patternsource](focused/patternsource.json.gz) | 135 / 171 (78.95%) | 153 / 171 (89.47%) | 18 | 0 | 15 | 0 | 15 | 0 | 0 | 0 |
