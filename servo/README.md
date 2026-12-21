@@ -1048,3 +1048,9 @@ In the [required select](bench/webdriver-option.html), send two WebDriver Elemen
 [HTMLObjectElement.name](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-object-name) reflects the `name` attribute as a DOMString with custom element reactions. The [object name check](bench/object-name.html) covers missing and empty values, string conversion, mutations and the child window. The initial name applies when creating the child. Later attribute changes leave its existing window name alone.
 
 In the [Linux comparison](results/focused/objectname.json.gz), `object-attributes.html` gained its last assertion and the reflection suite gained 38 more. Four of the ten URLs now pass. Document named access is separate and `nameditem-07.html` still fails.
+
+### Invisible default anchors
+
+[CSS Anchor Positioning](https://drafts.csswg.org/css-anchor-position-1/#position-visibility) uses `anchor-visible` as the initial value of `position-visibility`. When the default anchor is invisible, the positioned subtree retains its geometry and drops out of painting and hit testing. The patch tracks computed visibility and existing conditional hiding while collecting anchor rectangles.
+
+With anchor positioning enabled, the [fixed box check](bench/anchor-visible.html) verifies inherited visibility, anchor changes and hit testing. The [22-page comparison](results/focused/visibleanchor.json.gz) gained the inherited visibility and dynamic fixed-anchor tests, moving from 17 to 19 passes. Updates for intervening clipping and scrolling remain separate.
