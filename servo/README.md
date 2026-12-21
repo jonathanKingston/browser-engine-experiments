@@ -341,6 +341,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 280. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
 281. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 282. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+283. **Object data URLs** resolve the data attribute against the object’s current document.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -696,6 +697,16 @@ Track iterators weakly in their root’s document and transfer them after adopti
 Across 17 paired Linux WPT URLs, both removal pages became full passes. 28 assertions changed from fail to pass and none regressed. This includes test 2 on the numbered Acid3 page, which now passes 92 of 100. The separate visual reftest still fails.
 
 The [child-window reduction](bench/iterator-window.html) improved from 21 to 34 of 34. The wider checks improved from 15 to 41 of 41. Chromium 156 passed every child-window check and 39 of the other 41. The two differences involve a filter that catches a nested traversal exception and then removes itself. The DOM active-flag check requires an exception. Servo protects the original filter’s candidate during that check. These extra observations are separate from the numbered test.
+
+### Object data URLs
+
+[HTMLObjectElement.data](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-object-data) was missing from Servo’s WebIDL. Reading it after `setAttribute` returned `undefined`, and assigning a URL created a JavaScript property without changing the attribute.
+
+Use the existing [URL reflection rules](https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflect) with scalar string conversion and custom element reactions. The getter resolves a relative URL against the current base, returns an empty string for a missing attribute and preserves an unparseable string. The setter uses the normal attribute mutation path. Resource loading and embedded documents are unchanged.
+
+The [embedded element reflection tests](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/html/dom/elements-embedded.js#L55-L57) include the object URL property. The [15 direct checks](bench/object-data.html) cover detached elements, base changes, adoption, missing and empty attributes, invalid URLs and Unicode conversion.
+
+The nine matched Linux URLs retained all five full passes. 45 previously failing assertions passed with no losses, including numbered Acid3 test 64. This takes the experimental numbered page to 93 of 100. The visual reftest still fails. Both the default and experimental builds passed all 29 direct observations, up from 13, including a [second check for attribute and collection behavior](bench/object-attributes.html).
 
 ## Replay a patch
 
