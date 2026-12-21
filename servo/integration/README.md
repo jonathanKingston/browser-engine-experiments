@@ -25,6 +25,14 @@ out in all three #84 invalid PNG runs. Keep this regression open until matched
 repeats verify both event order and fallback. No integration test authorizes a
 merge.
 
+## Linux evidence
+
+[Build records](linux/builds.json) identify the three executables and the failed
+first attempt. On the final executable, both [Acid3 runs](linux/acid3/summary.json)
+passed all 100 numbered tests. Both visual comparisons failed with the same
+image hashes. The [raw reports and logs](linux/acid3) are preserved together.
+These focused checks leave the full scores unchanged.
+
 ## Replay
 
 Run `python3 scripts/servo_integration.py --out .runs/runner` in a clean checkout
