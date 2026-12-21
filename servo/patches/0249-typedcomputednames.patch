@@ -1,0 +1,615 @@
+Subject: [PATCH] servo: Enumerate computed style names with the current layout snapshot
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 102f00481e46f8855dca2691f5bc80fe6b36bb31..74bfa4ab4f6e586b2d7650984d8f75fedf8b0db8 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -659,9 +659,10 @@ impl Layout for LayoutThread {
+     }
+ 
+     #[servo_tracing::instrument(skip_all)]
+-    fn query_unstyled_element_style(
++    fn query_element_style(
+         &self,
+         node: TrustedNodeAddress,
++        pseudo: Option<PseudoElement>,
+         animations: DocumentAnimationSet,
+         animation_timeline_value: f64,
+     ) -> Option<ServoArc<ComputedValues>> {
+@@ -669,7 +670,15 @@ impl Layout for LayoutThread {
+             node,
+             animations,
+             animation_timeline_value,
+-            resolve_style_for_unstyled_node,
++            |context, node| {
++                let Some(pseudo) = pseudo else {
++                    return resolve_style_for_unstyled_node(context, node);
++                };
++                let element = node.as_element()?;
++                // No pseudo-element exists below a display:none ancestor.
++                element.style_data()?;
++                Some(element.with_pseudo(pseudo)?.style(context))
++            },
+         )
+     }
+ 
+diff --git a/components/script/dom/css/computedstylemap.rs b/components/script/dom/css/computedstylemap.rs
+index 2f02d66f315143f777c5ca34a325511cbf1cfe73..742c63e65d9f0f164ebca0c718468e9ffe7abf27 100644
+--- a/components/script/dom/css/computedstylemap.rs
++++ b/components/script/dom/css/computedstylemap.rs
+@@ -2,15 +2,15 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::RefCell;
++use std::cell::{OnceCell, RefCell};
+ 
+ use js::context::JSContext;
+ use servo_arc::Arc;
+ use servo_base::id::PipelineId;
+-use style::custom_properties::ComputedCustomProperties;
+ use style::properties::{
+     ComputedValues, Importance, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
+ };
++use style::selector_parser::PseudoElement;
+ use style::typed_om::{ToTyped, TypedValue, TypedValueList, UnparsedSegment};
+ use style_traits::ToCss;
+ use stylo_atoms::Atom;
+@@ -27,97 +27,115 @@ use crate::dom::window::LayoutValue;
+ #[derive(Default, MallocSizeOf)]
+ struct CustomKeys {
+     layout: Option<LayoutValue<PipelineId>>,
+-    #[ignore_malloc_size_of = "Shared with the computed style"]
+-    properties: ComputedCustomProperties,
+     names: Vec<Atom>,
+ }
+ 
+ /// <https://drafts.css-houdini.org/css-typed-om-1/#computed-stylepropertymapreadonly-objects>
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+-pub(super) struct ComputedProperties {
+-    element: Dom<Element>,
++pub(crate) struct ComputedProperties {
++    pub(super) element: Dom<Element>,
++    /// Only enumeration needs a cache. Retain property names, never values.
+     #[no_trace]
+-    keys: RefCell<CustomKeys>,
++    keys: OnceCell<Box<RefCell<CustomKeys>>>,
+ }
+ 
+ impl ComputedProperties {
+     pub(super) fn new(element: &Element) -> Self {
+         Self {
+             element: Dom::from_ref(element),
+-            keys: RefCell::default(),
++            keys: OnceCell::new(),
+         }
+     }
+ 
+-    fn style(&self, cx: &mut JSContext) -> Option<Arc<ComputedValues>> {
++    fn style(
++        &self,
++        cx: &mut JSContext,
++        pseudo: Option<PseudoElement>,
++    ) -> Option<Arc<ComputedValues>> {
+         let node = self.element.upcast::<Node>();
+         if !node.owner_doc().is_fully_active() || !node.is_in_flat_tree(cx.no_gc()) {
+             return None;
+         }
+-        self.element
+-            .style(cx)
+-            .or_else(|| self.unstyled_element_style())
++        let style = self.element.style(cx);
++        if pseudo.is_none() && style.is_some() {
++            return style;
++        }
++        self.style_from_layout(pseudo)
+     }
+ 
+-    fn unstyled_element_style(&self) -> Option<Arc<ComputedValues>> {
++    fn style_from_layout(&self, pseudo: Option<PseudoElement>) -> Option<Arc<ComputedValues>> {
+         let node = self.element.upcast::<Node>();
+         node.owner_window()
+-            .unstyled_element_style(node.to_trusted_node_address())
++            .query_element_style(node.to_trusted_node_address(), pseudo)
+     }
+ 
+     pub(super) fn get(&self, cx: &mut JSContext, id: &PropertyId) -> Option<PropertyValue> {
+-        let style = self.style(cx)?;
++        let style = self.style(cx, None)?;
+         Self::from_style(&style, id)
+     }
+ 
+     pub(super) fn has(&self, cx: &mut JSContext, id: &PropertyId) -> bool {
+-        self.style(cx).is_some_and(|style| match id {
++        self.style(cx, None).is_some_and(|style| match id {
+             PropertyId::Custom(name) => style.custom_properties().get_for_cssom(name).is_some(),
+             PropertyId::NonCustom(_) => true,
+         })
+     }
+ 
+     pub(super) fn size(&self, cx: &mut JSContext) -> u32 {
+-        // Reuse the same layout invalidation token as Element::client_rect.
+-        // Child frames still need their ancestor layout flush, and adoption
+-        // must never reuse the old document's list of properties.
++        self.size_for_style(cx, None).unwrap_or_default()
++    }
++
++    fn cached_size(&self, pipeline: PipelineId) -> Option<u32> {
++        let keys = self.keys.get()?.borrow();
++        if keys.layout.as_ref()?.get().ok()? != pipeline {
++            return None;
++        }
++        Some((ENABLED_LONGHAND_PROPERTIES.len() + keys.names.len()) as u32)
++    }
++
++    /// Each live CSSOM declaration or Typed OM map has a fixed target and pseudo.
++    /// Use the same layout invalidation token as Element::client_rect. Adoption
++    /// must never reuse the source document's custom properties.
++    pub(super) fn size_for_style(
++        &self,
++        cx: &mut JSContext,
++        pseudo: Option<PseudoElement>,
++    ) -> Option<u32> {
+         let document = self.element.owner_document();
+         let window = document.window();
++        if !document.is_fully_active() || !self.element.upcast::<Node>().is_connected() {
++            return None;
++        }
++        if window.parent_info().is_none() &&
++            document.restyle_reason(cx.no_gc()).is_empty() &&
++            let Some(size) = self.cached_size(document.pipeline_id())
+         {
+-            let keys = self.keys.borrow();
+-            if window.parent_info().is_none() &&
+-                keys.layout.as_ref().and_then(|layout| layout.get().ok()) ==
+-                    Some(document.pipeline_id()) &&
+-                document.is_fully_active() &&
+-                self.element.upcast::<Node>().is_connected() &&
+-                document.restyle_reason(cx.no_gc()).is_empty()
+-            {
+-                return (ENABLED_LONGHAND_PROPERTIES.len() + keys.names.len()) as u32;
+-            }
++            return Some(size);
+         }
+-        let Some(style) = self.style(cx) else {
+-            return 0;
+-        };
++
++        let style = self.style(cx, pseudo)?;
++        // A child frame needs an ancestor layout flush, but may still have the
++        // same local style. Avoid rebuilding the list for every iterator step.
++        if let Some(size) = self.cached_size(document.pipeline_id()) {
++            return Some(size);
++        }
++
+         let properties = style.custom_properties();
+-        // Iterator steps recheck the live map's length. Use Stylo's shared
+-        // copy-on-write maps to avoid enumerating and sorting on every step.
+-        let mut keys = self.keys.borrow_mut();
++        let mut keys = self.keys.get_or_init(Box::default).borrow_mut();
+         keys.layout = Some(window.cache_layout_value(document.pipeline_id()));
+-        if &keys.properties != properties {
+-            keys.properties = properties.clone();
+-            keys.names.clear();
+-            keys.names.extend(
+-                properties
+-                    .inherited
+-                    .iter()
+-                    .chain(properties.non_inherited.iter())
+-                    .filter(|(_, value)| value.is_some())
+-                    .map(|(name, _)| name.clone()),
+-            );
+-            keys.names
+-                .sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+-        }
+-        (ENABLED_LONGHAND_PROPERTIES.len() + keys.names.len()) as u32
++        keys.names.clear();
++        keys.names.extend(
++            properties
++                .inherited
++                .iter()
++                .chain(properties.non_inherited.iter())
++                .filter(|(_, value)| value.is_some())
++                .map(|(name, _)| name.clone()),
++        );
++        keys.names
++            .sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
++        Some((ENABLED_LONGHAND_PROPERTIES.len() + keys.names.len()) as u32)
+     }
+ 
+     fn id_at(&self, index: usize) -> Option<PropertyId> {
+@@ -126,6 +144,7 @@ impl ComputedProperties {
+         }
+         let index = index - ENABLED_LONGHAND_PROPERTIES.len();
+         self.keys
++            .get()?
+             .borrow()
+             .names
+             .get(index)
+@@ -149,7 +168,7 @@ impl ComputedProperties {
+         let style = self
+             .element
+             .style_without_reflow()
+-            .or_else(|| self.unstyled_element_style())?;
++            .or_else(|| self.style_from_layout(None))?;
+         let value = Self::from_style(&style, &id)?;
+         Some((id, value))
+     }
+diff --git a/components/script/dom/css/csspositiontrydescriptors.rs b/components/script/dom/css/csspositiontrydescriptors.rs
+index 2d91e08fa793ed15d4a4a318564860b87ef9b38f..5f23efb4aea2f01fcda80331fc0f4c214e36aadb 100644
+--- a/components/script/dom/css/csspositiontrydescriptors.rs
++++ b/components/script/dom/css/csspositiontrydescriptors.rs
+@@ -475,10 +475,10 @@ impl CSSPositionTryDescriptorsMethods<crate::DomTypeHolder> for CSSPositionTryDe
+     );
+ 
+     fn Length(&self, cx: &mut JSContext) -> u32 {
+-        self.style_declaration.Length(cx.no_gc())
++        self.style_declaration.Length(cx)
+     }
+ 
+     fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DOMString> {
+-        self.style_declaration.IndexedGetter(cx.no_gc(), index)
++        self.style_declaration.IndexedGetter(cx, index)
+     }
+ }
+diff --git a/components/script/dom/css/cssstyledeclaration.rs b/components/script/dom/css/cssstyledeclaration.rs
+index 5c6dc871cdec724962d3b5ef545c6ea0bccec5ef..d658c8afd63e74dfce6d7d2c548173d2c4322301 100644
+--- a/components/script/dom/css/cssstyledeclaration.rs
++++ b/components/script/dom/css/cssstyledeclaration.rs
+@@ -23,6 +23,7 @@ use style::shared_lock::Locked;
+ use style::stylesheets::{CssRuleType, CssRuleTypes, Origin, StylesheetInDocument, UrlExtraData};
+ use style_traits::{ParsingMode, ToCss};
+ 
++use super::computedstylemap::ComputedProperties;
+ use super::cssrule::CSSRule;
+ use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+@@ -58,6 +59,7 @@ pub(crate) enum CSSStyleOwner {
+     /// See <https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle>
+     Null,
+     Element(Dom<Element>),
++    Computed(ComputedProperties),
+     CSSRule(
+         Dom<CSSRule>,
+         #[ignore_malloc_size_of = "Stylo"]
+@@ -88,9 +90,9 @@ impl CSSStyleOwner {
+         // This is somewhat complex but the complexity is encapsulated.
+         let mut changed = true;
+         match *self {
+-            CSSStyleOwner::Null => unreachable!(
+-                "CSSStyleDeclaration should always be read-only when CSSStyleOwner is Null"
+-            ),
++            CSSStyleOwner::Null | CSSStyleOwner::Computed(_) => {
++                unreachable!("Computed styles are always read-only")
++            },
+             CSSStyleOwner::Element(ref element) => {
+                 let document = element.owner_document();
+                 let shared_lock = document.style_shared_author_lock();
+@@ -165,8 +167,8 @@ impl CSSStyleOwner {
+         F: FnOnce(CSSPropertyDeclarationBlockRef) -> R,
+     {
+         match *self {
+-            CSSStyleOwner::Null => {
+-                unreachable!("Should never call with_block for CSStyleOwner::Null")
++            CSSStyleOwner::Null | CSSStyleOwner::Computed(_) => {
++                unreachable!("Computed styles have no associated declaration block")
+             },
+             CSSStyleOwner::Element(ref el) => match *el.style_attribute().borrow() {
+                 Some(ref pdb) => {
+@@ -206,6 +208,7 @@ impl CSSStyleOwner {
+                 unreachable!("Should never try to access window of CSStyleOwner::Null")
+             },
+             CSSStyleOwner::Element(ref el) => el.owner_window(),
++            CSSStyleOwner::Computed(ref style) => style.element.owner_window(),
+             CSSStyleOwner::CSSRule(ref rule, _) => DomRoot::from_ref(rule.global().as_window()),
+         }
+     }
+@@ -216,6 +219,7 @@ impl CSSStyleOwner {
+                 unreachable!("Should never try to access base URL of CSStyleOwner::Null")
+             },
+             CSSStyleOwner::Element(ref el) => el.owner_document().base_url(),
++            CSSStyleOwner::Computed(ref style) => style.element.owner_document().base_url(),
+             CSSStyleOwner::CSSRule(ref rule, _) => ServoUrl::from({
+                 let guard = rule.shared_lock().read();
+                 rule.parent_stylesheet()
+@@ -259,6 +263,15 @@ impl CSSStyleDeclaration {
+                 modification_access == CSSModificationAccess::Readonly
+         );
+ 
++        let owner = match owner {
++            CSSStyleOwner::Element(element)
++                if modification_access == CSSModificationAccess::Readonly =>
++            {
++                CSSStyleOwner::Computed(ComputedProperties::new(&element))
++            },
++            owner => owner,
++        };
++
+         CSSStyleDeclaration {
+             reflector_: Reflector::new(),
+             owner,
+@@ -270,11 +283,8 @@ impl CSSStyleDeclaration {
+     fn is_empty(&self, no_gc: &NoGC) -> bool {
+         match &self.owner {
+             CSSStyleOwner::Null => true,
+-            CSSStyleOwner::Element(element) => {
+-                if !self.readonly {
+-                    return false;
+-                }
+-                let node = element.upcast::<Node>();
++            CSSStyleOwner::Computed(style) => {
++                let node = style.element.upcast::<Node>();
+                 if node.is_in_flat_tree(no_gc) {
+                     return false;
+                 }
+@@ -284,7 +294,7 @@ impl CSSStyleDeclaration {
+                 !node.is_connected() ||
+                     (!node.is::<HTMLOptionElement>() && !node.is::<HTMLOptGroupElement>())
+             },
+-            CSSStyleOwner::CSSRule(..) => false,
++            CSSStyleOwner::Element(_) | CSSStyleOwner::CSSRule(..) => false,
+         }
+     }
+ 
+@@ -302,14 +312,14 @@ impl CSSStyleDeclaration {
+ 
+     fn get_computed_style(&self, cx: &mut JSContext, property: PropertyId) -> DOMString {
+         match self.owner {
+-            CSSStyleOwner::CSSRule(..) => {
+-                panic!("get_computed_style called on CSSStyleDeclaration with a CSSRule owner")
++            CSSStyleOwner::CSSRule(..) | CSSStyleOwner::Element(_) => {
++                unreachable!("Only computed declarations can query resolved style")
+             },
+-            CSSStyleOwner::Element(ref element) => {
++            CSSStyleOwner::Computed(ref style) => {
+                 if self.is_empty(cx.no_gc()) {
+                     return DOMString::new();
+                 }
+-                let node = element.upcast::<Node>();
++                let node = style.element.upcast::<Node>();
+                 let addr = node.to_trusted_node_address();
+                 node.owner_window()
+                     .resolved_style_query(cx, addr, self.pseudo, property)
+@@ -443,9 +453,10 @@ impl CSSStyleDeclaration {
+             {
+                 rule.rule_type()
+             },
+-            CSSStyleOwner::CSSRule(_, _) | CSSStyleOwner::Element(_) | CSSStyleOwner::Null => {
+-                CssRuleType::Style
+-            },
++            CSSStyleOwner::CSSRule(_, _) |
++            CSSStyleOwner::Element(_) |
++            CSSStyleOwner::Computed(_) |
++            CSSStyleOwner::Null => CssRuleType::Style,
+         }
+     }
+ 
+@@ -575,15 +586,14 @@ enum PotentiallyParsedPropertyId {
+ 
+ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
+     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-length>
+-    fn Length(&self, no_gc: &NoGC) -> u32 {
+-        if self.is_empty(no_gc) {
++    fn Length(&self, cx: &mut JSContext) -> u32 {
++        if self.is_empty(cx.no_gc()) {
+             return 0;
+         }
+-
+-        if self.is_computed_style() {
+-            // Readonly style declarations are used for getComputedStyle.
+-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
+-            return ENABLED_LONGHAND_PROPERTIES.len() as u32;
++        if let CSSStyleOwner::Computed(style) = &self.owner {
++            return style
++                .size_for_style(cx, self.pseudo)
++                .unwrap_or(ENABLED_LONGHAND_PROPERTIES.len() as u32);
+         }
+         self.owner.with_block(|pdb| match pdb {
+             CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) => {
+@@ -596,8 +606,8 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
+     }
+ 
+     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-item>
+-    fn Item(&self, no_gc: &NoGC, index: u32) -> DOMString {
+-        self.IndexedGetter(no_gc, index).unwrap_or_default()
++    fn Item(&self, cx: &mut JSContext, index: u32) -> DOMString {
++        self.IndexedGetter(cx, index).unwrap_or_default()
+     }
+ 
+     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertyvalue>
+@@ -696,18 +706,21 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
+     }
+ 
+     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-item>
+-    fn IndexedGetter(&self, no_gc: &NoGC, index: u32) -> Option<DOMString> {
++    fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DOMString> {
+         // > The item(index) method must return the property name of
+         // > the CSS declaration at position index. If there is no indexth object
+         // > in the collection, then the method must return the empty string.
+-        if self.is_empty(no_gc) {
++        if self.is_empty(cx.no_gc()) {
+             return None;
+         }
+-        if self.is_computed_style() {
+-            // Readonly style declarations are used for getComputedStyle.
+-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
+-            let longhand = ENABLED_LONGHAND_PROPERTIES.get(index as usize)?;
+-            return Some(DOMString::from(longhand.name()));
++        if let CSSStyleOwner::Computed(style) = &self.owner {
++            if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index as usize) {
++                return Some(DOMString::from(longhand.name()));
++            }
++            if index >= style.size_for_style(cx, self.pseudo)? {
++                return None;
++            }
++            return Some(DOMString::from(style.key_at(index).0));
+         }
+         self.owner.with_block(|pdb| match pdb {
+             CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) => {
+diff --git a/components/script/dom/css/cssstyleproperties.rs b/components/script/dom/css/cssstyleproperties.rs
+index 1354e09b4f826158c18fd449e9f4cee8e3426086..09033d5e6c6360edac21f25486c5e818d2272fde 100644
+--- a/components/script/dom/css/cssstyleproperties.rs
++++ b/components/script/dom/css/cssstyleproperties.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use dom_struct::dom_struct;
+-use js::context::{JSContext, NoGC};
++use js::context::JSContext;
+ use script_bindings::reflector::reflect_dom_object;
+ use style::properties::{LonghandId, PropertyId, ShorthandId};
+ use style::selector_parser::PseudoElement;
+@@ -95,12 +95,12 @@ impl CSSStylePropertiesMethods<crate::DomTypeHolder> for CSSStyleProperties {
+         )
+     }
+ 
+-    fn IndexedGetter(&self, no_gc: &NoGC, index: u32) -> Option<DOMString> {
+-        self.style_declaration.IndexedGetter(no_gc, index)
++    fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DOMString> {
++        self.style_declaration.IndexedGetter(cx, index)
+     }
+ 
+-    fn Length(&self, cx: &JSContext) -> u32 {
+-        self.style_declaration.Length(cx.no_gc())
++    fn Length(&self, cx: &mut JSContext) -> u32 {
++        self.style_declaration.Length(cx)
+     }
+ 
+     // https://drafts.csswg.org/cssom/#dom-cssstyleproperties-camel-cased-attribute
+diff --git a/components/script/dom/css/stylepropertymap.rs b/components/script/dom/css/stylepropertymap.rs
+index 72a3fdd0af40b775e6fbd6c0ac79cee0678e07d2..10ff9253f76038321895bbdc4200d6bbb3f0834f 100644
+--- a/components/script/dom/css/stylepropertymap.rs
++++ b/components/script/dom/css/stylepropertymap.rs
+@@ -178,7 +178,7 @@ impl StylePropertyMapMethods<crate::DomTypeHolder> for StylePropertyMap {
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-clear>
+     fn Clear(&self, cx: &mut JSContext) -> ErrorResult {
+         let style = self.readonly.declaration();
+-        if style.Length(cx.no_gc()) == 0 {
++        if style.Length(cx) == 0 {
+             return Ok(());
+         }
+         style.SetCssText(cx, DOMString::new())
+diff --git a/components/script/dom/css/stylepropertymapreadonly.rs b/components/script/dom/css/stylepropertymapreadonly.rs
+index 4979487b7f7c975d2ffaa4d895796e241a3064db..e6f0a35ff9a2a5bdf78ae20ef0e6f77d9d5c6abb 100644
+--- a/components/script/dom/css/stylepropertymapreadonly.rs
++++ b/components/script/dom/css/stylepropertymapreadonly.rs
+@@ -55,7 +55,7 @@ impl WorkletProperties {
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ enum Source {
+     Worklet(Box<WorkletProperties>),
+-    Computed(Box<ComputedProperties>),
++    Computed(ComputedProperties),
+     Declared(Dom<CSSStyleDeclaration>),
+ }
+ 
+@@ -71,7 +71,7 @@ impl StylePropertyMapReadOnly {
+             cx,
+             Box::new(Self {
+                 reflector: Reflector::new(),
+-                source: Source::Computed(Box::new(ComputedProperties::new(element))),
++                source: Source::Computed(ComputedProperties::new(element)),
+             }),
+             element.global().as_window(),
+         )
+@@ -171,7 +171,7 @@ impl Iterable for StylePropertyMapReadOnly {
+                 .unwrap_or_default()
+                 .into(),
+             Source::Computed(properties) => properties.key_at(index),
+-            Source::Declared(style) => USVString(style.Item(cx.no_gc(), index).into()),
++            Source::Declared(style) => USVString(style.Item(cx, index).into()),
+         }
+     }
+ 
+@@ -249,7 +249,7 @@ impl StylePropertyMapReadOnlyMethods<crate::DomTypeHolder> for StylePropertyMapR
+         match &self.source {
+             Source::Worklet(properties) => properties.entries.0.len() as u32,
+             Source::Computed(properties) => properties.size(cx),
+-            Source::Declared(style) => style.Length(cx.no_gc()),
++            Source::Declared(style) => style.Length(cx),
+         }
+     }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index d7fe5eda463f672ea8b30e8d2879ed6ca4fbdc8b..e3358ff2840253e6e1afc2c9df043cb2e60c99df 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3332,15 +3332,17 @@ impl Window {
+         self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+     }
+ 
+-    /// The caller has already performed a style query but found no primary
+-    /// style, as happens below a display:none ancestor.
+-    pub(crate) fn unstyled_element_style(
++    /// Retrieve a computed style that isn't available as a primary style
++    /// after the caller's style flush.
++    pub(crate) fn query_element_style(
+         &self,
+         element: TrustedNodeAddress,
++        pseudo: Option<PseudoElement>,
+     ) -> Option<ServoArc<ComputedValues>> {
+         let document = self.Document();
+-        self.layout.borrow().query_unstyled_element_style(
++        self.layout.borrow().query_element_style(
+             element,
++            pseudo,
+             document.animation_manager().sets(),
+             document.current_animation_timeline_value(),
+         )
+diff --git a/components/script/event_loop/devtools.rs b/components/script/event_loop/devtools.rs
+index 5d876e83b7fb1d08b3ee0f2ca99ee157a932bdb0..c36c3aef333e001c84a23fbd35ec1e9baa801ac8 100644
+--- a/components/script/event_loop/devtools.rs
++++ b/components/script/event_loop/devtools.rs
+@@ -704,9 +704,9 @@ pub(crate) fn handle_get_computed_style(
+     let computed_style = window.GetComputedStyle(cx, elem, None);
+     let computed_style = computed_style.upcast::<CSSStyleDeclaration>();
+ 
+-    let msg = (0..computed_style.Length(cx.no_gc()))
++    let msg = (0..computed_style.Length(cx))
+         .map(|i| {
+-            let name = computed_style.Item(cx.no_gc(), i);
++            let name = computed_style.Item(cx, i);
+             NodeStyle {
+                 value: String::from(computed_style.GetPropertyValue(cx, name.clone())),
+                 priority: String::from(computed_style.GetPropertyPriority(name.clone())),
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 59221fe2eb4846ad489537bceb0ef21b2a83784a..57750555160a57fe555914768e432e14c2be94ba 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -328,16 +328,14 @@ DOMInterfaces = {
+ },
+ 
+ 'CSSStyleDeclaration': {
+-    'cx': ['GetPropertyValue', 'RemoveProperty', 'SetCssText', 'SetProperty'],
+-    'no_gc': ['CssText', 'GetParentRule', 'IndexedGetter', 'Item', 'Length'],
++    'cx': ['GetPropertyValue', 'RemoveProperty', 'SetCssText', 'SetProperty', 'IndexedGetter', 'Item', 'Length'],
++    'no_gc': ['CssText', 'GetParentRule'],
+ },
+ 
+ 'CSSStyleProperties': {
+     'implicitCxSetters': True,
+     'implicitCxGetters': True,
+-    'no_gc': ['IndexedGetter'],
+-    'cx_no_gc': ['Length'],
+-    'cx': ['CssFloat'],
++    'cx': ['CssFloat', 'IndexedGetter', 'Length'],
+ },
+ 
+ 'CustomElementRegistry': {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 8945160449b1701b0a892d9dfdfc84fbff79b4d4..06b5eab71eb977fd2fb9f91146c99ba80741bd62 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -405,9 +405,11 @@ pub trait Layout {
+         node: Option<TrustedNodeAddress>,
+         flags: ScrollContainerQueryFlags,
+     ) -> Option<ScrollContainerResponse>;
+-    fn query_unstyled_element_style(
++    /// Resolve a pseudo-element or a node with no primary computed style.
++    fn query_element_style(
+         &self,
+         node: TrustedNodeAddress,
++        pseudo: Option<PseudoElement>,
+         animations: DocumentAnimationSet,
+         animation_timeline_value: f64,
+     ) -> Option<ServoArc<ComputedValues>>;

@@ -1,0 +1,647 @@
+Subject: [PATCH] servo: Read computed style maps through the shared layout query
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 75435da8ef55653461d645e0262e23e74b2ba8fe..102f00481e46f8855dca2691f5bc80fe6b36bb31 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -103,7 +103,7 @@ use crate::query::{
+     process_current_css_zoom_query, process_effective_overflow_query,
+     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+     process_resolved_font_style_query, process_resolved_style_request,
+-    process_scroll_container_query,
++    process_scroll_container_query, resolve_style_for_unstyled_node,
+ };
+ use crate::selection::PositionInInlineFormattingContext;
+ use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
+@@ -637,37 +637,40 @@ impl Layout for LayoutThread {
+         animations: DocumentAnimationSet,
+         animation_timeline_value: f64,
+     ) -> String {
+-        with_layout_state(|| {
+-            let node = unsafe { ServoLayoutNode::new(&node) };
+-            let document = unsafe { node.dangerous_style_node() }.owner_doc();
+-            let shared_locks = document.shared_style_locks();
+-            let guards = StylesheetGuards {
+-                author: &shared_locks.author.read(),
+-                ua_or_user: &shared_locks.ua_or_user.read(),
+-            };
+-            let snapshot_map = SnapshotMap::new();
+-
+-            let shared_style_context = self.build_shared_style_context(
+-                guards,
+-                &snapshot_map,
+-                animation_timeline_value,
+-                &animations,
+-                TraversalFlags::empty(),
+-            );
+-
+-            let fragment_tree = self.fragment_tree.borrow();
+-            let initial_containing_block = fragment_tree
+-                .as_ref()
+-                .map(|fragment_tree| &fragment_tree.initial_containing_block);
++        self.with_style_query(
++            node,
++            animations,
++            animation_timeline_value,
++            |shared_style_context, node| {
++                let fragment_tree = self.fragment_tree.borrow();
++                let initial_containing_block = fragment_tree
++                    .as_ref()
++                    .map(|fragment_tree| &fragment_tree.initial_containing_block);
++
++                process_resolved_style_request(
++                    shared_style_context,
++                    initial_containing_block,
++                    node,
++                    &pseudo,
++                    &property_id,
++                )
++            },
++        )
++    }
+ 
+-            process_resolved_style_request(
+-                &shared_style_context,
+-                initial_containing_block,
+-                node,
+-                &pseudo,
+-                &property_id,
+-            )
+-        })
++    #[servo_tracing::instrument(skip_all)]
++    fn query_unstyled_element_style(
++        &self,
++        node: TrustedNodeAddress,
++        animations: DocumentAnimationSet,
++        animation_timeline_value: f64,
++    ) -> Option<ServoArc<ComputedValues>> {
++        self.with_style_query(
++            node,
++            animations,
++            animation_timeline_value,
++            resolve_style_for_unstyled_node,
++        )
+     }
+ 
+     fn query_accesskit_node(&self, node: TrustedNodeAddress) -> Option<Node> {
+@@ -1072,6 +1075,35 @@ impl LayoutThread {
+         }
+     }
+ 
++    fn with_style_query<R>(
++        &self,
++        node: TrustedNodeAddress,
++        animations: DocumentAnimationSet,
++        animation_timeline_value: f64,
++        query: impl FnOnce(&SharedStyleContext, ServoLayoutNode<'_>) -> R,
++    ) -> R {
++        with_layout_state(|| {
++            let node = unsafe { ServoLayoutNode::new(&node) };
++            let document = unsafe { node.dangerous_style_node() }.owner_doc();
++            let shared_locks = document.shared_style_locks();
++            let guards = StylesheetGuards {
++                author: &shared_locks.author.read(),
++                ua_or_user: &shared_locks.ua_or_user.read(),
++            };
++            let snapshot_map = SnapshotMap::new();
++
++            let shared_style_context = self.build_shared_style_context(
++                guards,
++                &snapshot_map,
++                animation_timeline_value,
++                &animations,
++                TraversalFlags::empty(),
++            );
++
++            query(&shared_style_context, node)
++        })
++    }
++
+     fn build_shared_style_context<'a>(
+         &'a self,
+         guards: StylesheetGuards<'a>,
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 7f44325aa35bd860fa29844a501c754936c78a01..6fdef2ededa8300aad9de686b3b9cac4831dbe38 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -568,37 +568,48 @@ fn resolve_grid_template(
+     }
+ }
+ 
++/// Resolve the style of a connected element below a display:none ancestor.
++/// Both CSSOM and Typed OM need this style, but only CSSOM needs used values.
+ #[expect(unsafe_code)]
+-pub fn process_resolved_style_request_for_unstyled_node(
++pub fn resolve_style_for_unstyled_node(
+     context: &SharedStyleContext,
+     node: ServoLayoutNode<'_>,
+-    pseudo: &Option<PseudoElement>,
+-    property: &PropertyId,
+-) -> String {
+-    // In a display: none subtree. No pseudo-element exists.
+-    if pseudo.is_some() {
+-        return String::new();
+-    }
+-
++) -> Option<ServoArc<ComputedValues>> {
+     let mut tlc = ThreadLocalStyleContext::new();
+     let mut context = StyleContext {
+         shared: context,
+         thread_local: &mut tlc,
+     };
+ 
+-    let element = node.as_element().unwrap();
+-    let styles = resolve_style(
++    let element = node.as_element()?;
++    resolve_style(
+         &mut context,
+         unsafe { element.dangerous_style_element() },
+         RuleInclusion::All,
+-        pseudo.as_ref(),
+         None,
+-    );
+-    let style = styles.primary();
++        None,
++    )
++    .primary
++}
++
++pub fn process_resolved_style_request_for_unstyled_node(
++    context: &SharedStyleContext,
++    node: ServoLayoutNode<'_>,
++    pseudo: &Option<PseudoElement>,
++    property: &PropertyId,
++) -> String {
++    // In a display: none subtree. No pseudo-element exists.
++    if pseudo.is_some() {
++        return String::new();
++    }
++
++    let Some(style) = resolve_style_for_unstyled_node(context, node) else {
++        return String::new();
++    };
+     let longhand_id = match *property {
+         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+             Ok(longhand_id) => longhand_id,
+-            Err(shorthand_id) => return shorthand_to_css_string(shorthand_id, style),
++            Err(shorthand_id) => return shorthand_to_css_string(shorthand_id, &style),
+         },
+         PropertyId::Custom(ref name) => {
+             return style.computed_value_to_string(PropertyDeclarationId::Custom(name));
+diff --git a/components/script/dom/css/computedstylemap.rs b/components/script/dom/css/computedstylemap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f02d66f315143f777c5ca34a325511cbf1cfe73
+--- /dev/null
++++ b/components/script/dom/css/computedstylemap.rs
+@@ -0,0 +1,207 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::RefCell;
++
++use js::context::JSContext;
++use servo_arc::Arc;
++use servo_base::id::PipelineId;
++use style::custom_properties::ComputedCustomProperties;
++use style::properties::{
++    ComputedValues, Importance, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
++};
++use style::typed_om::{ToTyped, TypedValue, TypedValueList, UnparsedSegment};
++use style_traits::ToCss;
++use stylo_atoms::Atom;
++
++use super::cssstyledeclaration::ENABLED_LONGHAND_PROPERTIES;
++use super::cssstylevalue::PropertyValue;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::Dom;
++use crate::dom::bindings::str::USVString;
++use crate::dom::element::Element;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::window::LayoutValue;
++
++#[derive(Default, MallocSizeOf)]
++struct CustomKeys {
++    layout: Option<LayoutValue<PipelineId>>,
++    #[ignore_malloc_size_of = "Shared with the computed style"]
++    properties: ComputedCustomProperties,
++    names: Vec<Atom>,
++}
++
++/// <https://drafts.css-houdini.org/css-typed-om-1/#computed-stylepropertymapreadonly-objects>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(super) struct ComputedProperties {
++    element: Dom<Element>,
++    #[no_trace]
++    keys: RefCell<CustomKeys>,
++}
++
++impl ComputedProperties {
++    pub(super) fn new(element: &Element) -> Self {
++        Self {
++            element: Dom::from_ref(element),
++            keys: RefCell::default(),
++        }
++    }
++
++    fn style(&self, cx: &mut JSContext) -> Option<Arc<ComputedValues>> {
++        let node = self.element.upcast::<Node>();
++        if !node.owner_doc().is_fully_active() || !node.is_in_flat_tree(cx.no_gc()) {
++            return None;
++        }
++        self.element
++            .style(cx)
++            .or_else(|| self.unstyled_element_style())
++    }
++
++    fn unstyled_element_style(&self) -> Option<Arc<ComputedValues>> {
++        let node = self.element.upcast::<Node>();
++        node.owner_window()
++            .unstyled_element_style(node.to_trusted_node_address())
++    }
++
++    pub(super) fn get(&self, cx: &mut JSContext, id: &PropertyId) -> Option<PropertyValue> {
++        let style = self.style(cx)?;
++        Self::from_style(&style, id)
++    }
++
++    pub(super) fn has(&self, cx: &mut JSContext, id: &PropertyId) -> bool {
++        self.style(cx).is_some_and(|style| match id {
++            PropertyId::Custom(name) => style.custom_properties().get_for_cssom(name).is_some(),
++            PropertyId::NonCustom(_) => true,
++        })
++    }
++
++    pub(super) fn size(&self, cx: &mut JSContext) -> u32 {
++        // Reuse the same layout invalidation token as Element::client_rect.
++        // Child frames still need their ancestor layout flush, and adoption
++        // must never reuse the old document's list of properties.
++        let document = self.element.owner_document();
++        let window = document.window();
++        {
++            let keys = self.keys.borrow();
++            if window.parent_info().is_none() &&
++                keys.layout.as_ref().and_then(|layout| layout.get().ok()) ==
++                    Some(document.pipeline_id()) &&
++                document.is_fully_active() &&
++                self.element.upcast::<Node>().is_connected() &&
++                document.restyle_reason(cx.no_gc()).is_empty()
++            {
++                return (ENABLED_LONGHAND_PROPERTIES.len() + keys.names.len()) as u32;
++            }
++        }
++        let Some(style) = self.style(cx) else {
++            return 0;
++        };
++        let properties = style.custom_properties();
++        // Iterator steps recheck the live map's length. Use Stylo's shared
++        // copy-on-write maps to avoid enumerating and sorting on every step.
++        let mut keys = self.keys.borrow_mut();
++        keys.layout = Some(window.cache_layout_value(document.pipeline_id()));
++        if &keys.properties != properties {
++            keys.properties = properties.clone();
++            keys.names.clear();
++            keys.names.extend(
++                properties
++                    .inherited
++                    .iter()
++                    .chain(properties.non_inherited.iter())
++                    .filter(|(_, value)| value.is_some())
++                    .map(|(name, _)| name.clone()),
++            );
++            keys.names
++                .sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
++        }
++        (ENABLED_LONGHAND_PROPERTIES.len() + keys.names.len()) as u32
++    }
++
++    fn id_at(&self, index: usize) -> Option<PropertyId> {
++        if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index) {
++            return Some(PropertyId::NonCustom((*longhand).into()));
++        }
++        let index = index - ENABLED_LONGHAND_PROPERTIES.len();
++        self.keys
++            .borrow()
++            .names
++            .get(index)
++            .cloned()
++            .map(PropertyId::Custom)
++    }
++
++    pub(super) fn key_at(&self, index: u32) -> USVString {
++        let name = match self.id_at(index as usize) {
++            Some(PropertyId::NonCustom(id)) => id.name().to_owned(),
++            Some(PropertyId::Custom(name)) => format!("--{name}"),
++            None => String::new(),
++        };
++        USVString(name)
++    }
++
++    pub(super) fn value_at(&self, index: u32) -> Option<(PropertyId, PropertyValue)> {
++        // The iterable step just refreshed style and the list of custom keys
++        // when checking its length. Do not trigger a second reflow.
++        let id = self.id_at(index as usize)?;
++        let style = self
++            .element
++            .style_without_reflow()
++            .or_else(|| self.unstyled_element_style())?;
++        let value = Self::from_style(&style, &id)?;
++        Some((id, value))
++    }
++
++    fn from_style(style: &ComputedValues, id: &PropertyId) -> Option<PropertyValue> {
++        // Typed OM exposes computed values, e.g. a percentage width remains
++        // a percentage even when getComputedStyle() reports a used length.
++        let mut css = String::new();
++        match id.as_shorthand() {
++            Ok(shorthand) => {
++                let mut block = PropertyDeclarationBlock::new();
++                for longhand in shorthand.longhands() {
++                    block.push(
++                        style.computed_or_resolved_declaration(longhand, None),
++                        Importance::Normal,
++                    );
++                }
++                block.shorthand_to_css(shorthand, &mut css).ok()?;
++            },
++            Err(PropertyDeclarationId::Longhand(longhand)) => {
++                if let Some(value) = style
++                    .property_value_to_typed_value_list(longhand)
++                    .and_then(PropertyValue::from_typed)
++                {
++                    return Some(value);
++                }
++                style
++                    .computed_or_resolved_value(longhand, None, &mut css)
++                    .ok()?;
++            },
++            Err(PropertyDeclarationId::Custom(name)) => {
++                let value = style.custom_properties().get_for_cssom(name)?;
++                if let Some(universal) = value.as_universal() {
++                    return universal
++                        .to_typed_value_list()
++                        .and_then(PropertyValue::from_typed);
++                }
++                // Preserve the computed serialization of registered values
++                // for which Stylo has no dedicated Typed OM representation.
++                if let Some(value) = value
++                    .to_typed_value_list()
++                    .and_then(PropertyValue::from_typed)
++                {
++                    return Some(value);
++                }
++                let segment = UnparsedSegment::String(value.to_css_string());
++                let value = TypedValue::Unparsed([segment].into_iter().collect());
++                return Some(PropertyValue::Typed(TypedValueList {
++                    values: [value].into_iter().collect(),
++                }));
++            },
++        }
++        Some(PropertyValue::Unsupported(css))
++    }
++}
+diff --git a/components/script/dom/css/mod.rs b/components/script/dom/css/mod.rs
+index d285f33219f842ea9a7e95be21c57caebb038e60..10c23eb469acc5a2fd1d4376ddc59b2c38457c28 100644
+--- a/components/script/dom/css/mod.rs
++++ b/components/script/dom/css/mod.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod computedstylemap;
+ #[expect(clippy::module_inception, reason = "The interface name is CSS")]
+ pub(crate) mod css;
+ pub(crate) mod cssconditionrule;
+diff --git a/components/script/dom/css/stylepropertymapreadonly.rs b/components/script/dom/css/stylepropertymapreadonly.rs
+index 69facdd8133d56defecd3eae6605f66ac2fdc9d9..4979487b7f7c975d2ffaa4d895796e241a3064db 100644
+--- a/components/script/dom/css/stylepropertymapreadonly.rs
++++ b/components/script/dom/css/stylepropertymapreadonly.rs
+@@ -12,6 +12,7 @@ use style::custom_properties;
+ use style::properties::{PropertyDeclarationId, PropertyId};
+ use stylo_atoms::Atom;
+ 
++use super::computedstylemap::ComputedProperties;
+ use super::cssstyledeclaration::CSSStyleDeclaration;
+ use super::cssstylevalue::{CSSStyleValue, PropertyValue};
+ use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
+@@ -23,6 +24,7 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::bindings::trace::HashMapTracedValues;
++use crate::dom::element::Element;
+ use crate::dom::globalscope::GlobalScope;
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -53,6 +55,7 @@ impl WorkletProperties {
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ enum Source {
+     Worklet(Box<WorkletProperties>),
++    Computed(Box<ComputedProperties>),
+     Declared(Dom<CSSStyleDeclaration>),
+ }
+ 
+@@ -63,6 +66,17 @@ pub(crate) struct StylePropertyMapReadOnly {
+ }
+ 
+ impl StylePropertyMapReadOnly {
++    pub(crate) fn new_computed(cx: &mut JSContext, element: &Element) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector: Reflector::new(),
++                source: Source::Computed(Box::new(ComputedProperties::new(element))),
++            }),
++            element.global().as_window(),
++        )
++    }
++
+     pub(super) fn new_declared(style: &CSSStyleDeclaration) -> Self {
+         Self {
+             reflector: Reflector::new(),
+@@ -128,6 +142,7 @@ impl StylePropertyMapReadOnly {
+                     .into_iter()
+                     .collect());
+             },
++            Source::Computed(properties) => properties.get(cx, &id),
+             Source::Declared(style) => {
+                 style.with_style_block(|block| PropertyValue::from_block(block, &id))
+             },
+@@ -155,6 +170,7 @@ impl Iterable for StylePropertyMapReadOnly {
+                 .cloned()
+                 .unwrap_or_default()
+                 .into(),
++            Source::Computed(properties) => properties.key_at(index),
+             Source::Declared(style) => USVString(style.Item(cx.no_gc(), index).into()),
+         }
+     }
+@@ -168,6 +184,10 @@ impl Iterable for StylePropertyMapReadOnly {
+                 .map(Dom::as_rooted)
+                 .into_iter()
+                 .collect(),
++            Source::Computed(properties) => properties
++                .value_at(index)
++                .and_then(|(id, value)| value.reify(cx, &self.global(), id, false).ok())
++                .unwrap_or_default(),
+             Source::Declared(style) => {
+                 // Use the declaration at this index directly. Looking it up again
+                 // by name would make iteration over a declaration block quadratic.
+@@ -207,13 +227,14 @@ impl StylePropertyMapReadOnlyMethods<crate::DomTypeHolder> for StylePropertyMapR
+     }
+ 
+     /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymapreadonly-has>
+-    fn Has(&self, _cx: &mut JSContext, property: USVString) -> Fallible<bool> {
++    fn Has(&self, cx: &mut JSContext, property: USVString) -> Fallible<bool> {
+         let id = CSSStyleValue::parse_property(&property)?;
+         Ok(match &self.source {
+             Source::Worklet(properties) => {
+                 let key = id.non_custom_id().map_or(property.as_ref(), |id| id.name());
+                 properties.entries.contains_key(&Atom::from(key))
+             },
++            Source::Computed(properties) => properties.has(cx, &id),
+             Source::Declared(style) => style.with_style_block(|block| match id.as_shorthand() {
+                 Ok(shorthand) => shorthand
+                     .longhands()
+@@ -227,6 +248,7 @@ impl StylePropertyMapReadOnlyMethods<crate::DomTypeHolder> for StylePropertyMapR
+     fn Size(&self, cx: &mut JSContext) -> u32 {
+         match &self.source {
+             Source::Worklet(properties) => properties.entries.0.len() as u32,
++            Source::Computed(properties) => properties.size(cx),
+             Source::Declared(style) => style.Length(cx.no_gc()),
+         }
+     }
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 88d96c3fa8f31c37732d796543fd74ac4178e033..aa059ff71b673eb86344bab64caaf837a5ff6086 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -130,6 +130,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayo
+ use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
+ use crate::dom::bindings::weakref::WeakRef;
+ use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
++use crate::dom::css::stylepropertymapreadonly::StylePropertyMapReadOnly;
+ use crate::dom::customelementregistry::{
+     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
+     CustomElementState, is_valid_custom_element_name,
+@@ -3931,6 +3932,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         DOMRectList::new(cx, &win, rects)
+     }
+ 
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemap>
++    fn ComputedStyleMap(&self, cx: &mut JSContext) -> DomRoot<StylePropertyMapReadOnly> {
++        if let Some(map) = self
++            .rare_data()
++            .as_ref()
++            .and_then(|data| data.computed_style_map.get())
++        {
++            return map;
++        }
++        let map = StylePropertyMapReadOnly::new_computed(cx, self);
++        self.ensure_rare_data(cx.no_gc())
++            .computed_style_map
++            .set(Some(&map));
++        map
++    }
++
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-getboundingclientrect>
+     fn GetBoundingClientRect(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
+         let win = self.owner_window();
+diff --git a/components/script/dom/raredata.rs b/components/script/dom/raredata.rs
+index 688c8baf2d2239d7c11cd855eaa4340e168528e9..c8c5f18d23a35c0d27b6909c77626d7a74e2ee01 100644
+--- a/components/script/dom/raredata.rs
++++ b/components/script/dom/raredata.rs
+@@ -17,6 +17,7 @@ use crate::dom::bindings::root::{Dom, MutNullableDom};
+ use crate::dom::bindings::trace::HashMapTracedValues;
+ use crate::dom::bindings::weakref::WeakRef;
+ use crate::dom::closewatcher::internalclosewatcher::InternalCloseWatcher;
++use crate::dom::css::stylepropertymapreadonly::StylePropertyMapReadOnly;
+ use crate::dom::customelementregistry::{
+     CustomElementDefinition, CustomElementReaction, CustomElementRegistry, CustomElementState,
+ };
+@@ -79,6 +80,8 @@ pub(crate) enum ElementRegistry {
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) struct ElementRareData {
++    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemap>
++    pub(crate) computed_style_map: MutNullableDom<StylePropertyMapReadOnly>,
+     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
+     /// The ShadowRoot this element is host of.
+     pub(crate) shadow_root: Option<Dom<ShadowRoot>>,
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 3f6e21c499fe132d051a352b9db2c51f84b3208c..d7fe5eda463f672ea8b30e8d2879ed6ca4fbdc8b 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -101,8 +101,8 @@ use storage_traits::StorageThreads;
+ use storage_traits::webstorage_thread::WebStorageType;
+ use style::dom::OpaqueNode;
+ use style::error_reporting::{ContextualParseError, ParseErrorReporter};
+-use style::properties::PropertyId;
+ use style::properties::style_structs::Font;
++use style::properties::{ComputedValues, PropertyId};
+ use style::selector_parser::{PseudoElement, SelectorParser};
+ use style::str::HTML_SPACE_CHARACTERS;
+ use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
+@@ -3332,6 +3332,20 @@ impl Window {
+         self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+     }
+ 
++    /// The caller has already performed a style query but found no primary
++    /// style, as happens below a display:none ancestor.
++    pub(crate) fn unstyled_element_style(
++        &self,
++        element: TrustedNodeAddress,
++    ) -> Option<ServoArc<ComputedValues>> {
++        let document = self.Document();
++        self.layout.borrow().query_unstyled_element_style(
++            element,
++            document.animation_manager().sets(),
++            document.current_animation_timeline_value(),
++        )
++    }
++
+     pub(crate) fn resolved_style_query(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 9fb4393fcc6ec53968bf7c688c7bd8cfae34ff2c..88ed8560135b18da61696b4f0070fc9ecd4a36aa 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -505,6 +505,7 @@ DOMInterfaces = {
+         'ClientTop',
+         'ClientWidth',
+         'Closest',
++        'ComputedStyleMap',
+         'CurrentCSSZoom',
+         'GetAttributeNode',
+         'GetAttributeNodeNS',
+diff --git a/components/script_bindings/webidls/Element.webidl b/components/script_bindings/webidls/Element.webidl
+index 9d257c37e79d9df93009f28f426f6cddb6ecb958..6270918a32d3546a3bde973622cef40e3f690849 100644
+--- a/components/script_bindings/webidls/Element.webidl
++++ b/components/script_bindings/webidls/Element.webidl
+@@ -198,3 +198,9 @@ partial interface Element {
+ 
+ // https://drafts.csswg.org/web-animations-1/#extensions-to-the-element-interface
+ Element includes Animatable;
++
++// https://drafts.css-houdini.org/css-typed-om-1/#dom-element-computedstylemap
++partial interface Element {
++    // Enforce [SameObject] in Element, as WebIDL only accepts it on attributes.
++    StylePropertyMapReadOnly computedStyleMap();
++};
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 0fd699e80344a0c676c7524d4052ae5ae1ba20b7..8945160449b1701b0a892d9dfdfc84fbff79b4d4 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -405,6 +405,13 @@ pub trait Layout {
+         node: Option<TrustedNodeAddress>,
+         flags: ScrollContainerQueryFlags,
+     ) -> Option<ScrollContainerResponse>;
++    fn query_unstyled_element_style(
++        &self,
++        node: TrustedNodeAddress,
++        animations: DocumentAnimationSet,
++        animation_timeline_value: f64,
++    ) -> Option<ServoArc<ComputedValues>>;
++
+     fn query_resolved_style(
+         &self,
+         node: TrustedNodeAddress,

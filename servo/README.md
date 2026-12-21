@@ -286,6 +286,42 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 225. **Physical alignment** resolves left and right in grid and flex formatting contexts with the same writing-mode logic.
 226. **Legacy word breaking** enables Stylo’s `word-break: break-word` value under the experimental feature flag. Use the same behavior as `overflow-wrap: anywhere` even when an element overrides overflow wrapping.
 227. **Inline line breaking** uses the line-break and word-break values on each run. A cursor per distinct policy preserves surrounding text for ICU.
+228. **CSS keywords** expose identifiers through CSSKeywordValue.
+229. **Unparsed values** preserve variable references and their fallback lists. Serialization walks an explicit stack and bounds expansion.
+230. **Unit values** use Stylo’s numeric dimensions and conversions.
+231. **Numeric factories** provide the CSS namespace functions for supported units.
+232. **Math objects** retain typed operands and expose them as numeric arrays.
+233. **Arithmetic** uses dimensional checks and compatible-unit conversions.
+234. **Numeric parsing** uses the CSS math grammar.
+235. **Style value parsing** respects the target property and any list structure.
+236. **WebIDL unions** accept the undefined arm only for an undefined argument.
+237. **Declared property maps** read and write CSS declarations for elements and rules.
+238. **Computed property maps** share layout queries with computed style.
+239. **Images** retain image values through a typed property map.
+240. **Transform lists** expose components and matrix operations.
+241. **Translations** preserve length and percentage operands.
+242. **Rotation and scale** reuse the geometry matrix code.
+243. **Skew** supports both axes together or separately.
+244. **Perspective** accepts typed lengths and the none keyword.
+245. **Parsed transforms** return their component list through CSSStyleValue.
+246. **Numeric sums** convert the requested units and retain the remaining dimensions.
+247. **Property registration** invalidates styles affected by a new initial value or inheritance rule.
+248. **Indexed lengths** honor the context required by inherited WebIDL length getters.
+249. **Computed property names** follow the current layout snapshot.
+250. **Dimensions** preserve typed units for properties including frequencies.
+251. **Typed zero** must have a unit compatible with the property grammar.
+252. **Shorthand reads** use the existing declaration map.
+253. **MathML inline styles** share the element style interfaces.
+254. **Registered properties** distinguish specified tokens and typed computed values.
+255. **Property lists** keep objects rooted until parsing and map access have completed.
+256. **Unparsed lists** maintain rooting order when a fallback cannot be converted.
+257. **Operand lists** avoid repeated insertion ahead of an existing sum or product.
+258. **Fallback whitespace** preserves spaces exposed by Typed OM.
+259. **Comments** preserve token boundaries when omitted from a value.
+260. **Relative units** can be converted to themselves without a layout basis.
+261. **Direct sums** reduce compatible units in source order.
+262. **Clamp** uses the same bound ordering as CSS calculations when the minimum exceeds the maximum.
+263. **Transform roots** are released in reverse order if component construction fails.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -488,6 +524,16 @@ The [geometry check](bench/column-geometry.html) exercises column placement, the
 On the same 3,335 URLs, the final layout batch gained 86 passes and lost one, with 20 additional passing assertions and no assertion losses. The one loss was `shape-outside-ellipse-031.html`. Both versions passed it on four paired repeats of 32 pages and ten further pairs on four pages. Its neighbor `shape-outside-ellipse-030.html` failed once in the larger repeats with the same pair of image hashes. The [repeat results](results/column-repetitions.csv) are separate from the original score. The cause of the intermittent image difference remains open.
 
 A separate zoom change was left out after regressions in the preliminary batch. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
+
+### CSS Typed OM
+
+The initial value and arithmetic check went from 6 to 63 complete passes on 95 URLs. The property and transform check went from 62 to 220 on 388 URLs. Newly reachable tests account for 10,538 of the 11,113 assertion gains in the second check.
+
+Two previously passing assertions in `css/css-typed-om/idlharness.html` now fail. The transition is between stages 244 and 245 on a seven-page repeat. Previously, parsing a translation returned a generic CSSStyleValue. A CSSTransformValue inherits the static methods `parse` and `parseAll` from CSSStyleValue. The pinned IDL harness requires own properties on the returned instance’s constructor. The pinned Chrome, Safari and Firefox reports fail both checks with the same message. The [direct check](bench/typed-inheritance.html) verifies the component type, method inheritance and TypeError for too few arguments. It fails on stage 244 and passes on 245. Both WPT losses remain in the table.
+
+The [seven-page bisection](results/batches/typedperspective-typedtransformparse.json.gz) retains the original assertion names. The two subsequent batches used the same 494 URLs. The [end-to-end pair](results/batches/inlinebreaks-typedtransformroots.json.gz) compares stage 227 with stage 263 on all of them, including the first two batches’ tests. Whole-page passes increased from 70 to 333 (14.17% to 67.41%), gaining 263 and losing none. There were 12,274 newly passing assertions and no lost assertions against stage 227. Of those gains, 11,242 had no earlier result. Both builds had one timeout. These are focused scores.
+
+The [value checks](bench/typed-values.html) cover relative units, clamp bounds, large operand lists, transform method lookup and token boundaries. All eight groups pass on stage 263.
 
 ## Replay a patch
 

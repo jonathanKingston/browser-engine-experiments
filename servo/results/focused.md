@@ -189,3 +189,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [registrylazy](focused/registrylazy.json.gz) | 504 / 704 (71.59%) | 504 / 704 (71.59%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
 | [lookuptiming – inputinitiator](focused/inputinitiator.json.gz) | 25 / 53 (47.17%) | 27 / 53 (50.94%) | 2 | 0 | 2 | 0 | 3 | 0 | 0 | 0 |
 | [singlebalance – inlinebreaks](focused/inlinebreaks.json.gz) | 2,166 / 3,335 (64.95%) | 2,251 / 3,335 (67.50%) | 86 | 1 | 78 | 1 | 20 | 0 | 0 | 0 |
+| [typedkeyword – typedparse](focused/typedparse.json.gz) | 6 / 95 (6.32%) | 63 / 95 (66.32%) | 57 | 0 | 51 | 0 | 939 | 0 | 0 | 0 |
+| [typedundefined – typedtransformparse](focused/typedtransformparse.json.gz) | 62 / 388 (15.98%) | 220 / 388 (56.70%) | 158 | 0 | 126 | 0 | 11,113 | 2 | 0 | 0 |
+| [typedtosum – typedregistered](focused/typedregistered.json.gz) | 291 / 494 (58.91%) | 332 / 494 (67.21%) | 41 | 0 | 35 | 0 | 170 | 0 | 0 | 0 |
+| [typedlistroots – typedtransformroots](focused/typedtransformroots.json.gz) | 332 / 494 (67.21%) | 333 / 494 (67.41%) | 1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |
