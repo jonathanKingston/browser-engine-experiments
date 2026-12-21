@@ -1,0 +1,463 @@
+Subject: [PATCH] servo: Abort the upgrade on a schema error
+
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index 4f1ed4673ee05500032f4a3532a0bb76a4450d3f..aa8de3215457eba4ab449957a77e4747198e7768 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -502,8 +502,8 @@ pub enum AsyncSchemaOperation {
+ impl AsyncSchemaOperation {
+     pub fn notify_error(&self, error: BackendError) {
+         match self {
+-            AsyncSchemaOperation::RenameIndex { .. } | AsyncSchemaOperation::DeleteIndex { .. } => {
+-            },
++            AsyncSchemaOperation::RenameIndex { callback, .. } |
++            AsyncSchemaOperation::DeleteIndex { callback, .. } |
+             AsyncSchemaOperation::CreateIndex { callback, .. } |
+             AsyncSchemaOperation::CreateObjectStore { callback, .. } |
+             AsyncSchemaOperation::RenameObjectStore { callback, .. } |
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index ada6d46e28cdbdf70c1b321089fdc46237630f68..bad37132e0e9baa6d4946384f1d343b2cd3b5c48 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -167,7 +167,7 @@ impl SqliteEngine {
+     ) -> Result<object_store_model::Model, Error> {
+         connection.query_row(
+             "SELECT * FROM object_store WHERE name = ?",
+-            params![store_name.to_string()],
++            params![store_name],
+             |row| object_store_model::Model::try_from(row),
+         )
+     }
+@@ -578,21 +578,15 @@ impl SqliteEngine {
+ 
+     fn create_index(
+         connection: &Connection,
+-        store_name: &str,
++        store_id: i32,
+         index_name: String,
+         key_path: KeyPath,
+         unique: bool,
+         multi_entry: bool,
+     ) -> Result<CreateObjectResult, Error> {
+-        let object_store = connection.query_row(
+-            "SELECT * FROM object_store WHERE name = ?",
+-            params![store_name.to_string()],
+-            |row| object_store_model::Model::try_from(row),
+-        )?;
+-
+         let index_exists: bool = connection.query_row(
+             "SELECT EXISTS(SELECT * FROM object_store_index WHERE name = ? AND object_store_id = ?)",
+-            params![index_name, object_store.id],
++            params![index_name, store_id],
+             |row| row.get(0),
+         )?;
+         if index_exists {
+@@ -605,7 +599,7 @@ impl SqliteEngine {
+             "INSERT INTO object_store_index (object_store_id, name, key_path, unique_index, multi_entry_index)\
+             VALUES (?, ?, ?, ?, ?)",
+             params![
+-                object_store.id,
++                store_id,
+                 index_name,
+                 postcard::to_stdvec(&key_path).unwrap(),
+                 unique,
+@@ -621,39 +615,75 @@ impl SqliteEngine {
+         index_name: &str,
+         new_name: &str,
+     ) -> Result<(), Error> {
+-        let object_store = connection.query_row(
+-            "SELECT * FROM object_store WHERE name = ?",
+-            params![store_name],
+-            |row| object_store_model::Model::try_from(row),
+-        )?;
+-
+-        // Rename the index if it exists
+-        let _ = connection.execute(
++        let store = Self::object_store_by_name(connection, store_name)?;
++        let changed = connection.execute(
+             "UPDATE object_store_index SET name = ? WHERE name = ? AND object_store_id = ?",
+-            params![new_name, index_name, object_store.id],
++            params![new_name, index_name, store.id],
+         )?;
++        if changed == 0 {
++            return Err(Error::QueryReturnedNoRows);
++        }
+         Ok(())
+     }
+ 
+     fn delete_index(
+         connection: &Connection,
+         store_name: &str,
+-        index_name: String,
++        index_name: &str,
+     ) -> Result<(), Error> {
+-        let object_store = connection.query_row(
+-            "SELECT * FROM object_store WHERE name = ?",
+-            params![store_name.to_string()],
+-            |row| Ok(object_store_model::Model::try_from(row).unwrap()),
+-        )?;
+-
+-        // Delete the index if it exists
+-        let _ = connection.execute(
++        let store = Self::object_store_by_name(connection, store_name)?;
++        let changed = connection.execute(
+             "DELETE FROM object_store_index WHERE name = ? AND object_store_id = ?",
+-            params![index_name, object_store.id],
++            params![index_name, store.id],
+         )?;
++        if changed == 0 {
++            return Err(Error::QueryReturnedNoRows);
++        }
+         Ok(())
+     }
+ 
++    /// These changes have no request whose error handler could cancel
++    /// the failure. A failed schema change aborts the entire upgrade.
++    fn apply_schema_change(
++        connection: &Connection,
++        store_name: &str,
++        operation: &AsyncSchemaOperation,
++    ) -> BackendResult<()> {
++        match operation {
++            AsyncSchemaOperation::CreateObjectStore {
++                key_path,
++                auto_increment,
++                ..
++            } => {
++                let result =
++                    Self::create_store(connection, store_name, key_path.clone(), *auto_increment)
++                        .map_err(backend_error_from_sqlite_error)?;
++                if result == CreateObjectResult::AlreadyExists {
++                    return Err(BackendError::Constraint);
++                }
++                Ok(())
++            },
++            AsyncSchemaOperation::RenameObjectStore { new_name, .. } => {
++                Self::rename_store(connection, store_name, new_name)
++            },
++            AsyncSchemaOperation::DeleteObjectStore { .. } => {
++                Self::delete_store(connection, store_name)
++            },
++            AsyncSchemaOperation::DeleteIndex { index_name, .. } => {
++                Self::delete_index(connection, store_name, index_name)
++            },
++            AsyncSchemaOperation::RenameIndex {
++                index_name,
++                new_name,
++                ..
++            } => Self::rename_index(connection, store_name, index_name, new_name),
++            AsyncSchemaOperation::CreateIndex { .. } => {
++                unreachable!("Index population runs asynchronously")
++            },
++        }
++        .map_err(backend_error_from_sqlite_error)
++    }
++
+     fn indexes_for_store(
+         connection: &Connection,
+         store_id: i32,
+@@ -721,56 +751,51 @@ impl SqliteEngine {
+             let mut connection = match connection {
+                 Ok(connection) => connection,
+                 Err(error) => {
++                    let error = backend_error_from_sqlite_error(error);
+                     for request in transaction.requests {
+-                        request
+-                            .operation
+-                            .notify_error(BackendError::DbErr(format!("{error:?}")));
++                        request.operation.notify_error(error.clone());
+                     }
+-                    on_complete(Ok(()));
++                    on_complete(Err(error));
+                     return;
+                 },
+             };
+-            while let Some(request) = transaction.requests.pop_front() {
++            let result = loop {
++                let Some(request) = transaction.requests.pop_front() else {
++                    break Ok(());
++                };
+                 // SQLite can roll back the whole transaction after a disk
+                 // error. Never execute the remaining requests in autocommit.
+                 if writer.is_some() && connection.is_autocommit() {
+                     request.operation.notify_error(BackendError::Abort);
+-                    continue;
++                    break Err(BackendError::Abort);
+                 }
+-                if let AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore {
+-                    callback,
+-                    key_path,
+-                    auto_increment
+-                }) = &request.operation {
++                if let AsyncOperation::Schema(operation) = &request.operation &&
++                    !matches!(operation, AsyncSchemaOperation::CreateIndex { .. })
++                {
+                     if let Err(error) =
+-                        Self::create_store(&connection, &request.store_name, key_path.clone(), *auto_increment)
++                        Self::apply_schema_change(&connection, &request.store_name, operation)
+                     {
+-                        let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
++                        operation.notify_error(error.clone());
++                        break Err(error);
+                     }
+                     continue;
+                 }
+ 
+-                let object_store = connection
+-                    .prepare("SELECT * FROM object_store WHERE name = ?")
+-                    .and_then(|mut stmt| {
+-                        stmt.query_row(params![request.store_name.to_string()], |row| {
+-                            object_store_model::Model::try_from(row)
+-                        })
+-                        .optional()
+-                    });
+-                let object_store = match object_store {
+-                    Ok(Some(store)) => store,
+-                    Ok(None) => {
+-                        request.operation.notify_error(BackendError::StoreNotFound);
+-                        continue;
+-                    },
+-                    Err(error) => {
+-                        request
+-                            .operation
+-                            .notify_error(BackendError::DbErr(format!("{error:?}")));
+-                        continue;
+-                    },
+-                };
++                let object_store =
++                    match Self::object_store_by_name(&connection, &request.store_name) {
++                        Ok(store) => store,
++                        Err(error) => {
++                            let error = match error {
++                                Error::QueryReturnedNoRows => BackendError::StoreNotFound,
++                                error => backend_error_from_sqlite_error(error),
++                            };
++                            request.operation.notify_error(error.clone());
++                            if matches!(request.operation, AsyncOperation::Schema(_)) {
++                                break Err(error);
++                            }
++                            continue;
++                        },
++                    };
+ 
+                 match request.operation {
+                     AsyncOperation::ReadIndex { name, operation } => {
+@@ -973,16 +998,16 @@ impl SqliteEngine {
+                         index_name,
+                         key_path,
+                         unique,
+-                        multi_entry
++                        multi_entry,
+                     }) => {
+                         // The manager ends this batch at the first CreateIndex.
+                         let error = match Self::create_index(
+                             &connection,
+-                            &request.store_name,
++                            object_store.id,
+                             index_name.clone(),
+                             key_path,
+                             unique,
+-                            multi_entry
++                            multi_entry,
+                         ) {
+                             Ok(CreateObjectResult::Created) => {
+                                 index_population::IndexPopulation {
+@@ -994,52 +1019,31 @@ impl SqliteEngine {
+                                     populate,
+                                     callback,
+                                     on_complete,
+-                                }.start();
++                                }
++                                .start();
+                                 return;
+                             },
+                             Ok(CreateObjectResult::AlreadyExists) => BackendError::Constraint,
+-                            Err(error) => crate::indexeddb::backend_error_from_sqlite_error(error),
++                            Err(error) => backend_error_from_sqlite_error(error),
+                         };
+                         let _ = callback.send(error.clone());
+-                        drop(connection);
+-                        on_complete(Err(error));
+-                        return;
+-                    },
+-                    AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore { .. }) => {
+-                        unreachable!("Should be handled above");
+-                    },
+-                    AsyncOperation::Schema(AsyncSchemaOperation::DeleteIndex { index_name, callback }) => {
+-                        if let Err(error) = Self::delete_index(&connection, &request.store_name, index_name) {
+-                            let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
+-                        }
+-                    },
+-                    AsyncOperation::Schema(AsyncSchemaOperation::RenameObjectStore { callback, new_name }) => {
+-                        if let Err(error) = Self::rename_store(&connection, &request.store_name, &new_name) {
+-                            let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
+-                        }
+-                    },
+-                    AsyncOperation::Schema(AsyncSchemaOperation::DeleteObjectStore { callback }) => {
+-                        if let Err(error) = Self::delete_store(&connection, &request.store_name) {
+-                            let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
+-                        }
+-                    },
+-                    AsyncOperation::Schema(AsyncSchemaOperation::RenameIndex { index_name, new_name, callback }) =>  {
+-                        if let Err(error) = Self::rename_index(
+-                            &connection,
+-                            &request.store_name,
+-                            &index_name,
+-                            &new_name
+-                        ) {
+-                            let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
+-                        }
++                        break Err(error);
+                     },
++                    AsyncOperation::Schema(_) => unreachable!("Handled before store lookup"),
++                }
++            };
++            // Release the worker's connection before notifying the manager,
++            // which can immediately schedule a new batch or commit.
++            if result.is_ok() {
++                Self::return_connection(connection, writer.as_ref());
++            } else {
++                drop(connection);
++                for request in transaction.requests {
++                    request.operation.notify_error(BackendError::Abort);
+                 }
+             }
+-            // Return the connection before notifying the manager, which
+-            // can immediately start another batch, commit or abort.
+-            Self::return_connection(connection, writer.as_ref());
+             drop(writer);
+-            on_complete(Ok(()));
++            on_complete(result);
+         });
+     }
+ }
+@@ -1066,9 +1070,10 @@ impl KvsEngine for SqliteEngine {
+         unique: bool,
+         multi_entry: bool,
+     ) -> Result<CreateObjectResult, Self::Error> {
++        let store = Self::object_store_by_name(&self.connection, store_name)?;
+         Self::create_index(
+             &self.connection,
+-            store_name,
++            store.id,
+             index_name,
+             key_path,
+             unique,
+@@ -1605,16 +1610,16 @@ mod tests {
+         let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+         super::create::create_tables(&connection).unwrap();
+         SqliteEngine::create_store(&connection, "store", None, true).unwrap();
++        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
+         SqliteEngine::create_index(
+             &connection,
+-            "store",
++            store.id,
+             "name".into(),
+             KeyPath::String("name".into()),
+             true,
+             false,
+         )
+         .unwrap();
+-        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
+         connection.execute_batch("BEGIN").unwrap();
+         let put = |connection: &mut rusqlite::Connection, id: i64, name: &str, value| {
+             SqliteEngine::put_item(
+@@ -1779,6 +1784,75 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_schema_failure_rolls_back_prior_changes_and_stops_the_batch() {
++        use storage_traits::indexeddb::{AsyncSchemaOperation, BackendError};
++
++        let (_directory, path, created, _proxy_map, _handle) = create_db("schema_abort".into());
++        let db = SqliteEngine::new(
++            path,
++            created,
++            &IndexedDBDescription {
++                name: "schema_abort".into(),
++                origin: test_origin(),
++            },
++            get_pool(),
++        )
++        .unwrap();
++        db.create_store("books", None, false).unwrap();
++        let writer = super::SqliteWriteTransaction::default();
++        let (sender, errors) = std::sync::mpsc::channel();
++        let callback = GenericCallback::new(move |result: Result<BackendError, _>| {
++            let _ = sender.send(result.ok());
++        })
++        .unwrap();
++        let create = |name: &str| KvsOperation {
++            store_name: name.into(),
++            operation: AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore {
++                callback: callback.clone(),
++                key_path: None,
++                auto_increment: false,
++            }),
++        };
++        let (sender, receiver) = std::sync::mpsc::channel();
++        db.process_transaction(
++            KvsTransaction {
++                mode: IndexedDBTxnMode::Versionchange,
++                script: None,
++                requests: VecDeque::from([
++                    create("authors"),
++                    create("books"),
++                    KvsOperation {
++                        store_name: "books".into(),
++                        operation: AsyncOperation::Schema(AsyncSchemaOperation::DeleteIndex {
++                            callback: callback.clone(),
++                            index_name: "by_title".into(),
++                        }),
++                    },
++                ]),
++            },
++            Some(writer.clone()),
++            Box::new(move |result| {
++                let _ = sender.send(result);
++            }),
++        );
++        let timeout = std::time::Duration::from_secs(10);
++        assert_eq!(
++            receiver.recv_timeout(timeout).unwrap(),
++            Err(BackendError::Constraint)
++        );
++        assert_eq!(
++            errors.recv_timeout(timeout).unwrap(),
++            Some(BackendError::Constraint)
++        );
++        assert_eq!(
++            errors.recv_timeout(timeout).unwrap(),
++            Some(BackendError::Abort)
++        );
++        assert!(writer.connection.lock().is_none());
++        assert_eq!(db.object_store_names().unwrap(), ["books"]);
++    }
++
+     #[test]
+     fn test_populate_index_from_multiple_batches() {
+         use storage_traits::indexeddb::{AsyncSchemaOperation, BackendError, IndexRecordBatch};
+diff --git a/components/storage/indexeddb/engines/sqlite/index_data.rs b/components/storage/indexeddb/engines/sqlite/index_data.rs
+index b2b7104c9e081ef20bc35db29e7353dbbc4e490e..bc5785044223a86524b54eef69452c5bc02dca98 100644
+--- a/components/storage/indexeddb/engines/sqlite/index_data.rs
++++ b/components/storage/indexeddb/engines/sqlite/index_data.rs
+@@ -304,16 +304,16 @@ mod tests {
+         let mut connection = Connection::open_in_memory().unwrap();
+         create::create_tables(&connection).unwrap();
+         SqliteEngine::create_store(&connection, "store", None, false).unwrap();
++        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
+         SqliteEngine::create_index(
+             &connection,
+-            "store",
++            store.id,
+             "group".into(),
+             KeyPath::String("group".into()),
+             false,
+             false,
+         )
+         .unwrap();
+-        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
+         let number = |n: u8| IndexedDBKeyType::Number(f64::from(n));
+         for (id, group) in [(1, 10), (2, 10), (3, 20), (4, 30), (5, 30)] {
+             SqliteEngine::put_item(
