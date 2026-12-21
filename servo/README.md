@@ -347,6 +347,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 286. **Parser completion callbacks** notify the tree sink for every element removed by a bulk pop.
 287. **Object child documents** load supported HTML, XML, SVG and text resources in real child browsing contexts.
 288. **Object document getters** expose the current child window and the accessible document of an object element.
+289. **XML end tag matching** stops tree construction at the first mismatched closing tag.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -766,6 +767,20 @@ The [15 direct checks](bench/object-getters.html) load a single SVG URL in an if
 [Acid3 test 79](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/acid/acid3/test.html#L2954-L2963) removes every child of the embedded document and inserts a new SVG root. The [replacement check](bench/object-replace.html) exercises the ordinary DOM [pre-insert algorithm](https://dom.spec.whatwg.org/#concept-node-pre-insert) on that same document. Serve the page and [replacement.svg](bench/replacement.svg) together over HTTP with the SVG MIME type.
 
 Linux gained three complete passes on 21 paired URLs. The SVG resize harness now reaches all three assertions. Its initial width remains wrong, and the two other expected values match the file's intrinsic size. The invalid-image fallback test now reaches the resize step and times out waiting for an image error. The preceding Linux document loader has no raster decoder. Keep this change on hold for integration testing with the separate raster path in private stages 502 and 530.
+
+### XML end tag matching
+
+The [Element Type Match constraint](https://www.w3.org/TR/xml/#GIMatch) requires the end tag to use the exact name of the open element. Unmatched tags are [fatal errors](https://www.w3.org/TR/xml/#dt-fatal). Servo previously let its recovery-oriented XML tree builder continue to create nodes and execute scripts in the rest of the document.
+
+Compare the original qualified names before the tree builder resolves namespaces or recovers. A mismatched end tag terminates normal XML processing while preserving already-processed nodes and script side effects. Document loading can still complete. This check leaves HTML error recovery alone. It does not treat every tokenizer warning as fatal, since the tokenizer also warns on some legal character references and internal DTD subsets.
+
+The [standalone script checks](bench/xml-script.html) include well-formed XML, differing prefixes, invalid closing tags, HTML recovery, and scripts before and after a malformed element. Other XML well-formedness constraints and the presentation of diagnostics in string-parsed documents are separate issues.
+
+An [internal DTD subset](https://www.w3.org/TR/xml/#sec-prolog-dtd) can contain markup inside a quoted entity declaration. The tokenizer currently stops at the first greater-than character in that subset. Isolate the declarations before checking element boundaries, preserving the rest of the doctype and the line breaks. The [entity literal check](bench/xml-entity-literal.html) confirms that the declaration cannot contribute document tags. Only actual tags in the document can trigger the new mismatch check.
+
+The tokenizer still lacks the internal entity expansion required by [XML 1.0 §5.1](https://www.w3.org/TR/xml/#proc-types). This limits the existing entity assertions. Retire the guard when the tokenizer processes internal declarations correctly and retire the matching check when the XML parser stops normal processing at unmatched closing tags.
+
+Both the default and experimental Linux runs improved from 35/66 to 66/66 direct checks. Of 117 matched WPT URLs, 90 passed on both builds. The only changed assertion was Acid3 test 80, which passed. The valid XHTML entity case completed on both builds with the same existing assertion failure. A speculative fetch may still start before the mismatch is reported, but no later script executed or contributed DOM nodes in these checks.
 
 ## Replay a patch
 
