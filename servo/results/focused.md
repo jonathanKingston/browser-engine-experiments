@@ -41,3 +41,8 @@ Each row compares adjacent builds on identical URLs. The runs overlap and vary i
 | [queryunits](focused/queryunits.json.gz) | 3 / 27 (11.11%) | 23 / 27 (85.19%) | 20 | 0 | 19 | 0 | 53 | 0 |
 | [depth](focused/depth.json.gz) | 39 / 53 (73.58%) | 40 / 53 (75.47%) | 1 | 0 | 1 | 0 | 1 | 0 |
 | [cyclicpadding](focused/cyclicpadding.json.gz) | 40 / 53 (75.47%) | 41 / 53 (77.36%) | 1 | 0 | 0 | 0 | 3 | 0 |
+| [blockstretch](focused/blockstretch.json.gz) | 41 / 60 (68.33%) | 41 / 60 (68.33%) | 0 | 0 | 0 | 0 | 16 | 0 |
+| [selfaxis](focused/selfaxis.json.gz) | 90 / 153 (58.82%) | 118 / 153 (77.12%) | 28 | 0 | 12 | 0 | 64 | 0 |
+| [imgsizes](focused/imgsizes.json.gz) | 9 / 29 (31.03%) | 10 / 29 (34.48%) | 1 | 0 | 1 | 0 | 15 | 0 |
+| [gridareas](focused/gridareas.json.gz) | 47 / 62 (75.81%) | 51 / 62 (82.26%) | 4 | 0 | 4 | 0 | 0 | 0 |
+| [orthogrid](focused/orthogrid.json.gz) | 75 / 133 (56.39%) | 77 / 133 (57.89%) | 2 | 0 | 0 | 0 | 0 | 0 |

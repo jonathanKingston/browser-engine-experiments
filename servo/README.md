@@ -73,6 +73,11 @@ python3 scripts/servo_score.py --check
 35. **Container units** find the closest eligible container separately on each axis and fall back to the small viewport. Lookup is iterative. Keep the tests for vertical writing modes, nested names and contexts that require computationally independent lengths.
 36. **Depth** limits feedback according to the number of enclosing containers with an overall limit of 64 passes. That allows the 50-level dependency chain to settle without giving shallow cycles the same budget. Retire this guard once layout can resolve the queries in dependency order.
 37. **Cyclic padding** uses the orthogonal intrinsic measurement before resolving percentage padding. It holds the resulting contribution across the final size-query restyle for this reflow. Recheck both the initial layout and a subsequent resize when replacing this measurement path.
+38. **Block stretch** applies explicit stretch to the child’s block axis when that is the parent’s inline axis. Keep the automatic inline sizing rule separate. Check the last item in both directions of each orthogonal block alignment case.
+39. **Alignment edges** compares the actual physical starts of the subject and alignment container for `self-start` and `self-end`. Both in-flow and positioned boxes use the same helper. Check inline and block alignment across opposite block progressions before removing it.
+40. **Image sizes** applies the [HTML default rule for images](https://html.spec.whatwg.org/multipage/rendering.html#images-3) with auto sizes. The attribute match is ASCII case-insensitive and the containment declaration has UA priority. The intrinsic fallback remains overridable. Retire when Servo includes that rule.
+41. **Grid areas** let Servo resolve the fallback aspect ratio of a replaced item when both dimensions come from the grid or specified sizes. Taffy can otherwise transfer a fallback too early. Preserve ratio transfer for one-axis stretch, auto margins and percentage maximum sizes on rebase.
+42. **Orthogonal grids** use definite available inline space for grids and flex containers. Orthogonal block containers retain their shrink-to-fit calculation. Recheck auto-fill repetition inside floated and in-flow vertical parents before retiring this distinction.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -101,6 +106,12 @@ The optional styles contribute to the full inventory even where Chrome or Safari
 The [combined report](results/batches/treescope-cyclicpadding.json.gz) covers all focused URLs from stages 32 through 37. It went from 604 to 731 passes out of 971 URLs (62.20% to 75.28%). Both Chrome and Safari pass 109 of the 127 gains. The report includes 711 assertion gains and no lost passes. The uncompressed SHA-256 is `583453662f0e2496e4b51efe1b260c0543cf42d09bf2d9c8ff4929abcdd94a96`.
 
 The rules stage lost one assertion in `query-container-name-dynamic.html` and two in `percentage-padding-orthogonal.html`. The style and cyclic padding stages recover those assertions. Seven crashes and nine timeouts were unchanged. The bounded loop can still stop before very deep or cyclic dependencies settle. Remaining gaps include hidden subtrees, scroll-state and animation cases. Avoid extrapolating the focused percentage to the full inventory.
+
+### Alignment and replaced element regression checks
+
+The [combined report](results/batches/cyclicpadding-orthogrid.json.gz) covers the 377 distinct focused URLs from stages 38 through 42. It went from 221 to 256 passes (58.62% to 67.90%). Both Chrome and Safari pass 17 of the 35 gains. There were 91 assertion gains and no lost passing URLs or assertions. One timeout remained. The uncompressed SHA-256 is `824e6ee8cae2a57be377cb523ae5e472f5d131a2cc8031715a1a263ffd9fb65f`.
+
+These cases include losses found in the first three shards of the first patched full run. In particular, the old engine could pass the image stylesheet comparison while ignoring containment on both sides. Check the computed values and author overrides. Remaining work includes grid baseline groups, the percentage maximum on auto-fill and mixed writing modes.
 
 ## Replay a patch
 
