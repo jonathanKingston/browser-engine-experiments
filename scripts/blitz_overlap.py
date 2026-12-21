@@ -8,14 +8,14 @@ import json
 from parity import COVERAGE, area, blitz, same_urls, score
 from replay_interop import status_digest
 from servo_results import comparisons, load_pair
-from servo_score import FULL, PINS, RESULTS, local_runs, passing, reference, targets
+from servo_score import PINS, RESULTS, local_runs, passing, reference, targets
 from setup import DATA, PINS as BLITZ_PINS
 
 REPORT = DATA / "results/servo.md"
 OVERLAP = RESULTS / "blitz-overlap.csv"
 BASE = "tryorder"
 STAGE = "sanitizerdeclarative"
-FOCUSED_THROUGH = "gridaxes"
+REPORT_THROUGH = "gridaxes"
 
 
 def select(report, nightly, browsers):
@@ -65,19 +65,21 @@ def snapshot():
 
 
 def observations(urls, nightly, through=None):
-    """Use later focused pairs, starting afresh after a newer full run for live queries."""
+    """Use complete runs through the selected build, then only newer focused pairs."""
     stages = {"base": 0, **{step["name"]: i for i, step in enumerate(PINS["patches"], 1)}}
     start = stages[STAGE]
     end = stages[through] if through else len(PINS["patches"])
-    # The saved table describes the focused measurements between two fixed stages.
-    # Live queries can replace the entire selection with the newest full measurement.
-    if through is None:
-        last = json.loads((FULL / "runs.json").read_text())[-1]["stage"]
-        if stages[last] > start:
-            for entry, _, rows in local_runs():
-                if entry["stage"] == last:
-                    yield last, {url: rows[url][0] for url in urls}
-            start = stages[last]
+    # A full run supersedes any earlier estimates, including focused results
+    # from that same build. Keep completed runs as comparable checkpoints.
+    for entry, _, rows in local_runs():
+        name = entry["stage"]
+        if stages[name] > end:
+            break
+        if stages[name] > start:
+            yield name, {url: rows[url][0] for url in urls}
+            start = stages[name]
+        if start == end:
+            return
     for previous, group in comparisons(PINS["patches"]):
         step = group[-1]
         if start < stages[step["name"]] <= end:
@@ -100,12 +102,16 @@ def progress(results, nightly, through=None):
     return current, history
 
 
-def render(gaps, before, results, browsers, nightly, through=FOCUSED_THROUGH):
+def render(gaps, before, results, browsers, nightly, through=REPORT_THROUGH):
     current, history = progress(results, nightly, through)
     old = passing(before)
     verified = passing(results)
     new = passing(current)
     urls = set(results)
+    complete, complete_score = STAGE, score(urls, verified)
+    for name, tested, _, _, measured in history:
+        if tested == len(urls):
+            complete, complete_score = name, measured
     areas = defaultdict(set)
     for url in urls:
         areas[area(url)].add(url)
@@ -115,12 +121,14 @@ def render(gaps, before, results, browsers, nightly, through=FOCUSED_THROUGH):
         f"[Servo nightly](../../servo/results/reference.tsv.gz) missed on WPT `{PINS['wpt'][:10]}`. "
         f"Chrome Stable and Safari Stable both passed {len(urls):,} of these. "
         "Each query variant counts separately. This selection favors Blitz by design.", "",
-        f"Servo passed **{score(urls, verified)}** on the [complete selection](../../servo/results/blitz-overlap.csv). "
-        f"**{len(urls - verified):,} remained**. The [run history](../../servo/README.md#blitz-overlap) "
+        f"Servo passed **{complete_score}** at `{complete}`, the latest build to test the whole selection. "
+        f"Ladybird passed **{score(urls, browsers['ladybird'])}** on those URLs. "
+        "The [run history](../../servo/README.md#blitz-overlap) "
         "covers changes to the Servo revision, workers and test order. "
         "See [full-suite scores](../../servo/results/progress.md) for overall support.", "",
-        "## Later measurements", "",
-        "Each row replaces the previous result for every URL tested in that build. "
+        "## Complete runs and subsequent focused tests", "",
+        "The [original comparison](../../servo/results/blitz-overlap.csv) is the starting point. "
+        "Each complete run replaces earlier focused estimates. "
         "Gains and losses count changes in full URL passes. A row testing fewer than "
         f"{len(urls):,} URLs combines builds, so its total is provisional.", "",
         "| Build | Tested | Gained | Lost | Passing in selection |",
@@ -133,18 +141,19 @@ def render(gaps, before, results, browsers, nightly, through=FOCUSED_THROUGH):
         "", "## Remaining by area", "",
         f"The last observation of each URL leaves **{len(urls - new):,} remaining**. "
         "The last column counts those where Firefox Stable also passes.", "",
-        f"| Area | `{BASE}` | `{STAGE}` | Last observed | Remaining | Also Firefox |",
-        "|---|---:|---:|---:|---:|---:|",
+        f"| Area | `{BASE}` | `{STAGE}` | Last observed | Ladybird | Remaining | Also Firefox |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     ordered = sorted(areas.items(), key=lambda item: (-len(item[1] - new), item[0]))
     for name, tests in [("All", urls), *ordered]:
         pending = tests - new
         lines.append(f"| {name} | {score(tests, old)} | {score(tests, verified)} | {score(tests, new)} | "
-                     f"{len(pending):,} | {len(pending & browsers['firefox']):,} |")
+                     f"{score(tests, browsers['ladybird'])} | {len(pending):,} | "
+                     f"{len(pending & browsers['firefox']):,} |")
     lines += ["", "## Reproduce", "",
               "Run `python3 scripts/blitz_overlap.py --check` to verify this table against the "
-              f"[paired results](../../servo/results/batches/{BASE}-{STAGE}.json.gz) and "
-              "[focused runs](../../servo/results/focused). "
+              f"[paired results](../../servo/results/batches/{BASE}-{STAGE}.json.gz), "
+              "[complete runs](../../servo/results/full) and [focused runs](../../servo/results/focused). "
               f"Use `--urls` for the complete selection or `--queue` for gaps at `{STAGE}`. "
               "Add `--area css/css-text` to narrow either list.", "",
               "Use `--latest` to print the table with newer full runs and subsequent verified focused pairs. "
