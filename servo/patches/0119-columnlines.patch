@@ -1,0 +1,196 @@
+Subject: [PATCH] servo: Distribute complete line boxes between columns
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 6c654beaf8942e5efc9662e60e8b5c1e56a7bf5c..fa1fe721194ed5abe67d84f7865e4e7b62653c74 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -7,9 +7,20 @@
+ use app_units::Au;
+ use style::Zero;
+ use style::properties::ComputedValues;
+-use style::values::computed::ColumnCount;
++use style::values::computed::{ColumnCount, ColumnFill};
+ use style::values::generics::length::LengthPercentageOrNormal;
+ 
++use crate::containing_block::ContainingBlock;
++use crate::fragment_tree::FragmentAndLogicalRect;
++use crate::layout_box_base::IndependentFormattingContextLayoutResult;
++use crate::sizing::SizeConstraint;
++
++pub(super) struct Columns {
++    pub width: Au,
++    gap: Au,
++    count: i32,
++}
++
+ fn gap(style: &ComputedValues, basis: Au) -> Au {
+     match style.get_column_gap() {
+         LengthPercentageOrNormal::Normal => style.get_font().font_size.computed_size().into(),
+@@ -17,26 +28,103 @@ fn gap(style: &ComputedValues, basis: Au) -> Au {
+     }
+ }
+ 
+-/// <https://drafts.csswg.org/css-multicol-1/#pseudo-algorithm>
+-pub(super) fn inline_size(style: &ComputedValues, available: Au) -> Option<Au> {
+-    let column = style.get_column();
+-    if !column.is_multicol() {
+-        return None;
++impl Columns {
++    /// <https://drafts.csswg.org/css-multicol-1/#pseudo-algorithm>
++    pub(super) fn new(style: &ComputedValues, available: Au) -> Option<Self> {
++        let column = style.get_column();
++        if !column.is_multicol() {
++            return None;
++        }
++        let gap = gap(style, available);
++        let count = match column.column_count {
++            ColumnCount::Integer(count) => count.0,
++            ColumnCount::Auto => i32::MAX,
++        };
++        // Clamp only the used width. Work in app units without saturating
++        // the sum of a large gap and the available inline size.
++        let extent = available.0 + gap.0;
++        let count = if let Some(width) = column.column_width.non_auto() {
++            let width = Au::from(width).max(Au::from_px(1));
++            count.min(extent / (width.0 + gap.0))
++        } else {
++            count
++        }
++        .max(1);
++        Some(Self {
++            width: Au(extent / count - gap.0).max(Au::zero()),
++            gap,
++            count,
++        })
+     }
+-    let gap = gap(style, available);
+-    let count = match column.column_count {
+-        ColumnCount::Integer(count) => count.0,
+-        ColumnCount::Auto => i32::MAX,
+-    };
+-    // Clamp only the used width. Work in app units without saturating
+-    // the sum of a large gap and the available inline size.
+-    let extent = available.0 + gap.0;
+-    let count = if let Some(width) = column.column_width.non_auto() {
+-        let width = Au::from(width).max(Au::from_px(1));
+-        count.min(extent / (width.0 + gap.0))
+-    } else {
+-        count
++
++    /// <https://drafts.csswg.org/css-multicol-1/#filling-columns>
++    fn block_size(&self, cb: &ContainingBlock, balance: Au) -> Au {
++        let fill = cb.style.get_column().column_fill;
++        match cb.maybe_quirky_block_size() {
++            SizeConstraint::Definite(limit) if fill == ColumnFill::Auto => limit,
++            SizeConstraint::Definite(limit) => limit.min(balance),
++            SizeConstraint::MinMax(min, Some(max)) => balance.min(max.max(min)),
++            SizeConstraint::MinMax(_, None) => balance,
++        }
++    }
++
++    /// Place complete line boxes in flow-relative coordinates, before
++    /// their parent converts them to physical coordinates. No storage
++    /// is allocated for empty columns.
++    pub(super) fn place_lines(
++        &self,
++        cb: &ContainingBlock,
++        layout: &mut IndependentFormattingContextLayoutResult,
++        content_size: Au,
++    ) -> Au {
++        let lines = &mut layout.fragments.0;
++        if lines.is_empty() {
++            return content_size;
++        }
++        layout.depends_on_block_constraints = true;
++        let end = |line: &FragmentAndLogicalRect| {
++            line.logical_rect.start_corner.block + line.logical_rect.size.block
++        };
++        let per_column = lines.len().div_ceil(self.count as usize);
++        let balance = if self.count == 1 {
++            content_size
++        } else {
++            end(&lines[per_column - 1])
++        };
++        let height = self.block_size(cb, balance);
++        let text = cb.style.get_inherited_text();
++        let orphans = text.orphans.max(1) as usize;
++        let widows = text.widows.max(1) as usize;
++        let mut remaining = lines.as_mut_slice();
++        let mut offset = Au::zero();
++        let mut column = 0;
++        while !remaining.is_empty() {
++            // A column must always make progress, even with zero height
++            // or a single line taller than the fragmentainer.
++            let mut count = remaining
++                .iter()
++                .take_while(|line| end(line) <= offset + height)
++                .count()
++                .max(1);
++            if count < remaining.len() && remaining.len() - count < widows {
++                let reduced = remaining.len().saturating_sub(widows);
++                if reduced >= orphans {
++                    count = reduced;
++                }
++            }
++            let (current, rest) = remaining.split_at_mut(count);
++            let inline = (self.width + self.gap) * column;
++            for line in current {
++                line.logical_rect.start_corner.inline += inline;
++                line.logical_rect.start_corner.block -= offset;
++            }
++            remaining = rest;
++            if let Some(first) = remaining.first() {
++                offset = first.logical_rect.start_corner.block;
++                column += 1;
++            }
++        }
++        layout.baselines.last = layout.baselines.last.map(|last| last - offset);
++        height
+     }
+-    .max(1);
+-    Some(Au(extent / count - gap.0).max(Au::zero()))
+ }
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 3a5108964b22d9766546d822b2e71a58cd1b02a9..e7142c4256b0b169aed675761356df282d89c3d2 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -541,16 +541,14 @@ impl BlockFormattingContext {
+     ) -> IndependentFormattingContextLayoutResult {
+         // A multicol container establishes the containing block for
+         // positioned children. In-flow content uses the column width.
+-        let column = base.and_then(|base| {
+-            columns::inline_size(&base.style, containing_block.inline_size()).map(|inline_size| {
+-                ContainingBlock {
+-                    size: ContainingBlockSize {
+-                        inline_size,
+-                        ..containing_block.size.clone()
+-                    },
+-                    style: containing_block.style,
+-                }
+-            })
++        let columns = base
++            .and_then(|base| columns::Columns::new(&base.style, containing_block.inline_size()));
++        let column = columns.as_ref().map(|columns| ContainingBlock {
++            size: ContainingBlockSize {
++                inline_size: columns.width,
++                ..containing_block.size.clone()
++            },
++            style: containing_block.style,
+         });
+         let child_containing_block = column.as_ref().unwrap_or(containing_block);
+         let mut sequential_layout_state =
+@@ -596,6 +594,14 @@ impl BlockFormattingContext {
+             flow_layout.collapsible_margins_in_children.end.solve() +
+             clearance.unwrap_or_default();
+ 
++        let content_block_size = if let Some(columns) = columns &&
++            matches!(self.contents, BlockContainer::InlineFormattingContext(_))
++        {
++            columns.place_lines(containing_block, &mut flow_layout, content_block_size)
++        } else {
++            content_block_size
++        };
++
+         let intrinsic_block_size = (|| match &self.kind.0 {
+             BlockFormattingContextKindInner::TextArea(textarea_size) => {
+                 // Use the "textarea effective height" as the intrinsic block size.

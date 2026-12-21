@@ -1,0 +1,229 @@
+Subject: [PATCH] servo: Split tall empty blocks into bounded column continuations
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 9721850c386c57a76c9bc3f71c813c970cc04b44..4bbecaa13bfa8dac8050a38c4c7da26bac817453 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -4,11 +4,15 @@
+ 
+ //! Multi-column layout for block formatting contexts.
+ 
++use std::sync::Arc;
++
+ use app_units::Au;
+ use style::Zero;
++use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+-use style::values::computed::{BreakBetween, ColumnCount, ColumnFill, ColumnSpan};
++use style::values::computed::{BreakBetween, BreakWithin, ColumnCount, ColumnFill, ColumnSpan};
+ use style::values::generics::length::LengthPercentageOrNormal;
++use style::values::specified::Contain;
+ 
+ use super::float::{Clear, SequentialLayoutState};
+ use super::{
+@@ -19,7 +23,8 @@ use crate::containing_block::ContainingBlock;
+ use crate::context::LayoutContext;
+ use crate::formatting_contexts::Baselines;
+ use crate::fragment_tree::{
+-    CollapsedBlockMargins, CollapsedMargin, Fragment, FragmentAndLogicalRect, FragmentChildren,
++    BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, CollapsedMargin, Fragment,
++    FragmentAndLogicalRect, FragmentChildren, PhysicalBoxSides,
+ };
+ use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
+ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+@@ -279,9 +284,10 @@ struct Block {
+     end: Au,
+     forced: bool,
+     margin: Au,
++    breakable: bool,
+ }
+ 
+-#[derive(Default)]
++#[derive(Clone, Copy, Default)]
+ struct Cursor {
+     column: i32,
+     origin: Au,
+@@ -293,8 +299,13 @@ impl Cursor {
+     /// Discard adjoining margins at a soft break. After a forced break,
+     /// keep the start margin of the following box.
+     fn place(&mut self, block: &Block, height: Au) {
+-        if block.forced || (self.has_content && block.end > self.origin + height) {
+-            self.column += 1;
++        let boundary = self.origin + height;
++        if block.forced ||
++            (self.has_content &&
++                block.end > boundary &&
++                (!block.breakable || block.start >= boundary))
++        {
++            self.column = self.column.saturating_add(1);
+             self.origin = block.start -
+                 if block.forced {
+                     block.margin
+@@ -304,18 +315,34 @@ impl Cursor {
+         }
+         self.has_content = true;
+     }
++
++    /// Count the continuations without constructing them during balancing.
++    fn continuations(&self, block: &Block, height: Au) -> i32 {
++        if !block.breakable || height <= Au::zero() {
++            return 0;
++        }
++        ((block.end - self.origin - Au(1)).0 / height.0).max(0)
++    }
++
++    fn advance(&mut self, count: i32, height: Au) {
++        self.origin += height * count;
++        self.column = self.column.saturating_add(count);
++    }
+ }
+ 
+ impl Columns {
+-    /// Determine how tall columns must be for a series of unbreakable
+-    /// boxes. The search visits only border edges, never reflows children,
+-    /// and is bounded by the precision of an app unit.
++    /// Determine how tall columns must be. The search only visits border
++    /// edges, never reflows children, and is bounded by app unit precision.
+     fn balance_blocks(&self, blocks: &[Block], content_size: Au) -> Au {
+         let mut low = Au::zero();
+         let mut high = content_size;
+         let mut forced = 1;
+         for block in blocks {
+-            low = low.max(block.end - block.start);
++            if !block.breakable {
++                low = low.max(block.end - block.start);
++            } else if block.end > block.start {
++                low = low.max(Au(1));
++            }
+             high = high.max(block.end);
+             forced += i32::from(block.forced);
+         }
+@@ -325,6 +352,7 @@ impl Columns {
+             let mut cursor = Cursor::default();
+             let fits = blocks.iter().all(|block| {
+                 cursor.place(block, height);
++                cursor.advance(cursor.continuations(block, height), height);
+                 cursor.column < limit
+             });
+             if fits {
+@@ -364,10 +392,22 @@ impl Columns {
+                 end: position + size + edges.block_end,
+                 forced: !blocks.is_empty() && (after || forced(style.get_box().break_before)),
+                 margin: LogicalSides::from_physical(&fragment.margin(), mode).block_start,
++                breakable: fragment.children.is_empty() &&
++                    edges.block_start.is_zero() &&
++                    edges.block_end.is_zero() &&
++                    !fragment.is_replaced() &&
++                    fragment.specific_layout_info().is_none() &&
++                    !matches!(
++                        style.get_box().break_inside,
++                        BreakWithin::Avoid | BreakWithin::AvoidColumn
++                    ) &&
++                    !style.has_containment(fragment.base.flags, Contain::BLOCK_SIZE) &&
++                    !style.establishes_scroll_container(fragment.base.flags) &&
++                    !style.establishes_containing_block_for_all_descendants(fragment.base.flags),
+             });
+             after = forced(style.get_box().break_after);
+         }
+-        if blocks.len() < 2 {
++        if blocks.is_empty() || (blocks.len() == 1 && !blocks[0].breakable) {
+             return content_size;
+         }
+         layout.depends_on_block_constraints = true;
+@@ -378,13 +418,96 @@ impl Columns {
+         };
+         let height = self.block_size(cb, balance, content_size);
+         let mut cursor = Cursor::default();
++        // Bound additional storage for extremely tall boxes in tiny
++        // fragmentainers. Keep the remaining content in the last piece.
++        let mut budget = 1000;
++        let mut output = Vec::new();
++        let mut start = 0;
+         for block in blocks {
+             cursor.place(&block, height);
++            let additional = cursor.continuations(&block, height).min(budget);
+             let child = &mut layout.fragments.0[block.index];
+             child.logical_rect.start_corner.inline += (self.width + self.gap) * cursor.column;
+             child.logical_rect.start_corner.block -= cursor.origin;
++            if additional == 0 {
++                continue;
++            }
++            budget -= additional;
++            output.extend_from_slice(&layout.fragments.0[start..block.index]);
++            self.split_box(
++                &layout.fragments.0[block.index],
++                height,
++                additional,
++                mode,
++                &mut output,
++            );
++            cursor.advance(additional, height);
++            start = block.index + 1;
++        }
++        if start > 0 {
++            output.extend_from_slice(&layout.fragments.0[start..]);
++            layout.fragments.0 = output;
+         }
+         layout.baselines.last = layout.baselines.last.map(|last| last - cursor.origin);
+         height
+     }
++
++    /// <https://drafts.csswg.org/css-break-3/#break-decoration>
++    /// Each continuation needs a distinct box and fragment identity, but
++    /// shares the element tag and style with its siblings.
++    fn split_box(
++        &self,
++        child: &FragmentAndLogicalRect,
++        height: Au,
++        additional: i32,
++        mode: WritingMode,
++        output: &mut Vec<FragmentAndLogicalRect>,
++    ) {
++        let original = child
++            .fragment
++            .retrieve_box_fragment()
++            .expect("A block has a box fragment");
++        let style = original.style();
++        let info = BaseFragmentInfo {
++            tag: original.base.tag,
++            flags: original.base.flags,
++        };
++        let mut rect = child.logical_rect;
++        let mut remaining = rect.size.block;
++        for index in 0..=additional {
++            let mut margin = LogicalSides::from_physical(&original.margin(), mode);
++            if index > 0 {
++                margin.block_start = Au::zero();
++            }
++            if index < additional {
++                margin.block_end = Au::zero();
++            }
++            rect.size.block = if index == additional {
++                remaining
++            } else {
++                (height - rect.start_corner.block)
++                    .max(Au::zero())
++                    .min(remaining)
++            };
++            let fragment = BoxFragment::new(
++                info,
++                style.clone(),
++                FragmentChildren::default(),
++                rect.size.to_physical_size(mode),
++                PhysicalBoxSides {
++                    border: original.border(),
++                    padding: original.padding(),
++                    margin: margin.to_physical(mode),
++                },
++                None,
++            );
++            output.push(FragmentAndLogicalRect::new(
++                Fragment::Box(Arc::new(fragment)),
++                rect,
++            ));
++            remaining -= rect.size.block;
++            rect.start_corner.inline += self.width + self.gap;
++            rect.start_corner.block = Au::zero();
++        }
++    }
+ }

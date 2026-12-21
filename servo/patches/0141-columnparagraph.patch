@@ -1,0 +1,331 @@
+Subject: [PATCH] servo: Split paragraphs at line boundaries without moving cached line boxes
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 1a4bd8fd00416e74b4c6136a5945f0c91b05258e..ccbc90785946921b363cb137fdc731fa708d1062 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -403,8 +403,10 @@ impl Columns {
+ 
+ /// Border edges in the unfragmented flow. Keep these separate from the
+ /// logical content rectangles, which must retain padding and border offsets.
++#[derive(Clone, Copy)]
+ struct Block {
+     index: usize,
++    child_index: usize,
+     start: Au,
+     end: Au,
+     forced: bool,
+@@ -413,6 +415,62 @@ struct Block {
+     avoid_inside: bool,
+ }
+ 
++impl Block {
++    /// <https://drafts.csswg.org/css-break-3/#widows-orphans>
++    /// Group the first and last lines of a paragraph before balancing.
++    /// Each remaining boundary is a break opportunity. The lines
++    /// themselves stay in their original layout until the final pass.
++    fn add_lines(
++        self,
++        fragment: &BoxFragment,
++        size: LogicalVec2<Au>,
++        mode: WritingMode,
++        blocks: &mut Vec<Block>,
++    ) -> bool {
++        let lines = &fragment.children;
++        let style = fragment.style();
++        let text = style.get_inherited_text();
++        let first = text.orphans.max(1) as usize;
++        let last = lines.len().saturating_sub(text.widows.max(1) as usize);
++        if first > last ||
++            style.writing_mode != mode ||
++            !lines
++                .iter()
++                .all(|child| matches!(child, Fragment::Positioning(line) if line.is_line_box()))
++        {
++            return false;
++        }
++        let saved = blocks.len();
++        let mut current = self;
++        for (index, line) in lines.iter().enumerate().take(last + 1).skip(first) {
++            let rect = LogicalRect::from_physical(
++                line.base().expect("A line has a base fragment").rect(),
++                mode,
++                size,
++            );
++            let boundary = self.start + rect.start_corner.block;
++            if boundary < current.start || boundary > self.end {
++                // Overflow needs a parallel flow of its own.
++                blocks.truncate(saved);
++                return false;
++            }
++            blocks.push(Self {
++                end: boundary,
++                ..current
++            });
++            current = Self {
++                start: boundary,
++                child_index: index,
++                forced: false,
++                margin: Au::zero(),
++                ..self
++            };
++        }
++        blocks.push(current);
++        true
++    }
++}
++
+ #[derive(Clone, Copy, Default)]
+ struct Cursor {
+     column: i32,
+@@ -563,25 +621,33 @@ impl Columns {
+                     }
+                 }
+             }
+-            blocks.push(Block {
++            let may_split = edges.block_start.is_zero() &&
++                edges.block_end.is_zero() &&
++                !fragment.is_replaced() &&
++                fragment.specific_layout_info().is_none() &&
++                !style.has_containment(fragment.base.flags, Contain::BLOCK_SIZE) &&
++                !style.establishes_scroll_container(fragment.base.flags) &&
++                !style.establishes_containing_block_for_all_descendants(fragment.base.flags);
++            let block = Block {
+                 index,
++                child_index: 0,
+                 start: position - edges.block_start,
+                 end,
+                 forced: !blocks.is_empty() && (after || forced(style.get_box().break_before)),
+                 margin: LogicalSides::from_physical(&fragment.margin(), mode).block_start,
+-                breakable: fragment.children.is_empty() &&
+-                    edges.block_start.is_zero() &&
+-                    edges.block_end.is_zero() &&
+-                    !fragment.is_replaced() &&
+-                    fragment.specific_layout_info().is_none() &&
+-                    !style.has_containment(fragment.base.flags, Contain::BLOCK_SIZE) &&
+-                    !style.establishes_scroll_container(fragment.base.flags) &&
+-                    !style.establishes_containing_block_for_all_descendants(fragment.base.flags),
++                breakable: may_split && fragment.children.is_empty(),
+                 avoid_inside: matches!(
+                     style.get_box().break_inside,
+                     BreakWithin::Avoid | BreakWithin::AvoidColumn
+                 ),
+-            });
++            };
++            if !may_split ||
++                block.avoid_inside ||
++                fragment.children.len() < 2 ||
++                !block.add_lines(&fragment, child.logical_rect.size, mode, &mut blocks)
++            {
++                blocks.push(block);
++            }
+             after = forced(style.get_box().break_after);
+         }
+         if blocks.is_empty() || (blocks.len() == 1 && !blocks[0].breakable) {
+@@ -601,10 +667,24 @@ impl Columns {
+         let mut budget = 1000;
+         let mut output = Vec::new();
+         let mut start = 0;
+-        for block in blocks {
+-            cursor.place(&block, height);
+-            let additional = cursor.continuations(&block, height).min(budget);
++        for group in blocks.chunk_by(|a, b| a.index == b.index) {
++            let block = &group[0];
++            cursor.place(block, height);
+             let child = &mut layout.fragments.0[block.index];
++            if group.len() > 1 && group.last().unwrap().end > cursor.origin + height {
++                output.extend_from_slice(&layout.fragments.0[start..block.index]);
++                self.split_lines(
++                    &layout.fragments.0[block.index],
++                    group,
++                    height,
++                    &mut cursor,
++                    mode,
++                    &mut output,
++                );
++                start = block.index + 1;
++                continue;
++            }
++            let additional = cursor.continuations(block, height).min(budget);
+             child.logical_rect.start_corner.block -= cursor.origin;
+             if additional == 0 {
+                 child.logical_rect.start_corner += self.offset(cursor.column, height);
+@@ -633,9 +713,98 @@ impl Columns {
+         (height, cursor.column)
+     }
+ 
++    /// Split only at the break opportunities used during balancing.
++    fn split_lines(
++        &self,
++        child: &FragmentAndLogicalRect,
++        group: &[Block],
++        height: Au,
++        cursor: &mut Cursor,
++        mode: WritingMode,
++        output: &mut Vec<FragmentAndLogicalRect>,
++    ) {
++        let original = child
++            .fragment
++            .retrieve_box_fragment()
++            .expect("A paragraph has a box fragment");
++        let mut first = 0;
++        let mut start = group[0].start;
++        let last = group.last().unwrap().end;
++        let mut place = |end: Au, until: usize, column: Cursor| {
++            let mut lines = FragmentChildren::default();
++            for line in &original.children[first..until] {
++                let Fragment::Positioning(line) = line else {
++                    unreachable!()
++                };
++                let mut rect =
++                    LogicalRect::from_physical(line.base.rect(), mode, child.logical_rect.size);
++                rect.start_corner.block -= start - group[0].start;
++                lines.0.push(FragmentAndLogicalRect::new(
++                    Fragment::Positioning(line.clone_line_box()),
++                    rect,
++                ));
++            }
++            let mut rect = child.logical_rect;
++            rect.start_corner.block = start - column.origin;
++            rect.start_corner += self.offset(column.column, height);
++            rect.size.block = end - start;
++            output.push(Self::continuation(
++                &original,
++                rect,
++                lines,
++                first == 0,
++                end == last,
++                mode,
++            ));
++            start = end;
++            first = until;
++        };
++        for next in &group[1..] {
++            let previous = *cursor;
++            cursor.place(next, height);
++            if previous.column != cursor.column {
++                place(next.start, next.child_index, previous);
++            }
++        }
++        place(last, original.children.len(), *cursor);
++    }
++
+     /// <https://drafts.csswg.org/css-break-3/#break-decoration>
+     /// Each continuation needs a distinct box and fragment identity, but
+     /// shares the element tag and style with its siblings.
++    fn continuation(
++        original: &BoxFragment,
++        rect: LogicalRect<Au>,
++        children: FragmentChildren,
++        first: bool,
++        last: bool,
++        mode: WritingMode,
++    ) -> FragmentAndLogicalRect {
++        let mut margin = LogicalSides::from_physical(&original.margin(), mode);
++        if !first {
++            margin.block_start = Au::zero();
++        }
++        if !last {
++            margin.block_end = Au::zero();
++        }
++        let fragment = BoxFragment::new(
++            BaseFragmentInfo {
++                tag: original.base.tag,
++                flags: original.base.flags,
++            },
++            original.style().clone(),
++            children,
++            rect.size.to_physical_size(mode),
++            PhysicalBoxSides {
++                border: original.border(),
++                padding: original.padding(),
++                margin: margin.to_physical(mode),
++            },
++            None,
++        );
++        FragmentAndLogicalRect::new(Fragment::Box(Arc::new(fragment)), rect)
++    }
++
+     fn split_box(
+         &self,
+         child: &FragmentAndLogicalRect,
+@@ -648,23 +817,11 @@ impl Columns {
+             .fragment
+             .retrieve_box_fragment()
+             .expect("A block has a box fragment");
+-        let style = original.style();
+-        let info = BaseFragmentInfo {
+-            tag: original.base.tag,
+-            flags: original.base.flags,
+-        };
+         let mut rect = child.logical_rect;
+         let mut remaining = rect.size.block;
+         let first = *columns.start();
+         let last = *columns.end();
+         for index in columns {
+-            let mut margin = LogicalSides::from_physical(&original.margin(), mode);
+-            if index > first {
+-                margin.block_start = Au::zero();
+-            }
+-            if index < last {
+-                margin.block_end = Au::zero();
+-            }
+             rect.size.block = if index == last {
+                 remaining
+             } else {
+@@ -672,22 +829,14 @@ impl Columns {
+                     .max(Au::zero())
+                     .min(remaining)
+             };
+-            let fragment = BoxFragment::new(
+-                info,
+-                style.clone(),
+-                FragmentChildren::default(),
+-                rect.size.to_physical_size(mode),
+-                PhysicalBoxSides {
+-                    border: original.border(),
+-                    padding: original.padding(),
+-                    margin: margin.to_physical(mode),
+-                },
+-                None,
+-            );
+             rect.start_corner += self.offset(index, height);
+-            output.push(FragmentAndLogicalRect::new(
+-                Fragment::Box(Arc::new(fragment)),
++            output.push(Self::continuation(
++                &original,
+                 rect,
++                FragmentChildren::default(),
++                index == first,
++                index == last,
++                mode,
+             ));
+             remaining -= rect.size.block;
+             rect.start_corner.inline = child.logical_rect.start_corner.inline;
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index a8ae3e9144d01f72e7cd201da650d422e1a755cc..c84042fc52baaa30f62de17b4d47eb0b90d5ef59 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -84,6 +84,22 @@ impl PositioningFragment {
+         )
+     }
+ 
++    /// A line moved to a continuation needs its own rectangle. Keep the
++    /// inline contents, whose coordinates relative to the line are unchanged.
++    pub(crate) fn clone_line_box(&self) -> Arc<Self> {
++        debug_assert!(self.is_line_box);
++        Self::new_with_base_fragment_info(
++            BaseFragmentInfo {
++                tag: self.base.tag,
++                flags: self.base.flags,
++            },
++            self.style.borrow().clone(),
++            self.base.rect().size,
++            self.children.clone(),
++            true,
++        )
++    }
++
+     pub fn new_empty(
+         base_fragment_info: BaseFragmentInfo,
+         content_size: PhysicalSize<Au>,
