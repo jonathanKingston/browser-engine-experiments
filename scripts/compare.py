@@ -42,6 +42,25 @@ def load_suite(folder, suite, meta):
             for name in STAGES]
 
 
+def affected_reference():
+    """Use the original samples first, then the saved control and CSS/SVG runs."""
+    paths = set(affected())
+    tables = load_suite(SAVED, "tables", PINS)
+    related = load_suite(SAVED, "related", PINS)
+    reports = []
+    for stage, table, other in zip(STAGES, tables, related):
+        controls = read_report(SAVED / "coverage/default" / (stage + ".json"),
+                               PINS["blitz"], PINS["wpt"])
+        sample = {**controls, **other, **table}
+        report = {p: sample[p] for p in paths & sample.keys()}
+        missing = paths - report.keys()
+        if missing:
+            wpt = read_report(SAVED / "wpt" / (stage + ".json.gz"), PINS["blitz"], PINS["wpt"])
+            report.update((p, wpt[p]) for p in missing)
+        reports.append(report)
+    return reports
+
+
 def outcomes(path, row):
     status, subs = row
     # Occurrence zero identifies the file, even if a subtest has an empty name.
@@ -160,9 +179,7 @@ def main():
         if not args.run:
             saved = reports
         elif suite == "affected":
-            tables = load_suite(SAVED, "tables", PINS)
-            related = load_suite(SAVED, "related", PINS)
-            saved = [{p: (a if p in a else b)[p] for p in affected()} for a, b in zip(tables, related)]
+            saved = affected_reference()
         else:
             saved = load_suite(SAVED, suite, PINS)
         fixed = suite in ("affected", "related") or meta["wpt"] == PINS["wpt"]

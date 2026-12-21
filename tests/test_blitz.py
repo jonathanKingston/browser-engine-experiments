@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from compare import KNOWN, SAVED, compare, load_suite, losses, write_areas
+from compare import KNOWN, SAVED, affected_reference, compare, load_suite, losses, write_areas
 from run import suites_for
 from setup import DATA, PINS, affected
 
@@ -31,7 +31,8 @@ class BlitzTests(unittest.TestCase):
         self.assertEqual(len(runs[0]), 38113)
         self.assertEqual(sum(p.startswith("css/") for p in runs[0]), 36487)
         self.assertEqual(sum(p.startswith("svg/") for p in runs[0]), 1626)
-        self.assertTrue(set(affected()).issubset(runs[0]))
+        self.assertEqual(set(affected()) - runs[0].keys(),
+                         {"forced-colors-mode/forced-colors-mode-19.html"})
         self.assertEqual([sum(r[0] == "PASS" for r in run.values()) for run in runs],
                          [20398, 20447, 20632])
         with (folder / "changes.csv").open() as stream:
@@ -75,12 +76,17 @@ class BlitzTests(unittest.TestCase):
                 self.assertEqual(compare(suite, runs, runs), [])
             changed.update(p for p in runs[0] if not runs[0][p] == runs[1][p] == runs[2][p])
         controls = (DATA / "controls.txt").read_text().splitlines()
-        self.assertEqual(len(controls), 67)
+        self.assertEqual(len(controls), 82)
         self.assertEqual(len(set(controls)), len(controls))
         self.assertTrue(changed.isdisjoint(controls))
-        self.assertEqual(sum(upstream[p][0] == "PASS" for p in controls), 65)
+        extra = set(controls) - upstream.keys()
+        self.assertEqual(len(extra), 14)
+        for run in affected_reference():
+            self.assertEqual(set(run), set(affected()))
+            self.assertTrue(all(run[p][0] == "PASS" for p in extra))
+        self.assertEqual(sum(upstream[p][0] == "PASS" for p in controls if p in upstream), 66)
         self.assertEqual(set(affected()), changed.union(controls))
-        self.assertEqual(len(affected()), 310)
+        self.assertEqual(len(affected()), 325)
 
     def test_subtest_loss_in_failing_file_with_duplicate_names(self):
         before = ("FAIL", [("a", "FAIL"), ("a", "PASS")])

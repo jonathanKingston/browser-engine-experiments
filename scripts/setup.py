@@ -15,6 +15,7 @@ TABLES = ["css/CSS2/tables", "css/css-tables"]
 # Match Blitz's .github/workflows/wpt.yml. Its runner's "full" selects more.
 WPT_PATHS = ["css", "svg"]
 RESOURCES = ["fonts", "images", "resources", "common"]
+CONTROL_DIR = "forced-colors-mode"
 
 
 def affected():
@@ -34,7 +35,7 @@ def checkout(dest, url, revision, sparse=False):
     git(dest, "remote", "add", "origin", str(url))
     options = []
     if sparse:
-        git(dest, "sparse-checkout", "set", "css", *RESOURCES)
+        git(dest, "sparse-checkout", "set", "css", CONTROL_DIR, *RESOURCES)
         git(dest, "config", "remote.origin.promisor", "true")
         git(dest, "config", "remote.origin.partialclonefilter", "blob:none")
         options.append("--filter=blob:none")
@@ -51,6 +52,11 @@ def cached(name, url, revision):
             src = Path(tmp) / name
             checkout(src, url, revision, sparse=name == "wpt")
             src.rename(target)
+    elif name == "wpt" and not (target / CONTROL_DIR).is_dir():
+        # Older sparse caches predate the forced-colors control. Only expand
+        # the managed checkout, leaving any user-provided WPT tree alone.
+        if git(target, "config", "--bool", "--default", "false", "core.sparseCheckout") == "true":
+            git(target, "sparse-checkout", "add", CONTROL_DIR)
     return target
 
 
