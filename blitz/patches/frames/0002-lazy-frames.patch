@@ -1,0 +1,211 @@
+Subject: Use the deferred image queue for lazy iframe navigations
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index bfaa1eb..306895f 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -429,8 +429,8 @@ pub struct BaseDocument {
+     /// changes only need to revisit these nodes.
+     pub(crate) responsive_images: HashMap<NodeId, crate::srcset::ImageSource>,
+ 
+-    /// Selected image URLs awaiting layout and proximity to the viewport.
+-    pub(crate) lazy_images: HashMap<NodeId, Url>,
++    /// Deferred resources awaiting layout and proximity to the viewport.
++    pub(crate) lazy_loads: HashMap<NodeId, LazyLoad>,
+ 
+     /// Tracks in-flight image requests. When an image is being fetched, additional
+     /// requests for the same URL are queued here instead of starting new fetches.
+@@ -473,6 +473,12 @@ pub struct BaseDocument {
+     pub(crate) scratch: DocumentScratch,
+ }
+ 
++pub(crate) enum LazyLoad {
++    Image(Url),
++    // Keep the potentially large srcdoc string on the element.
++    Iframe,
++}
++
+ /// An in-flight image fetch and the nodes waiting on it.
+ pub(crate) struct PendingImage {
+     pub(crate) request_id: usize,
+@@ -627,7 +633,7 @@ impl BaseDocument {
+             image_cache: HashMap::new(),
+             pending_images: HashMap::new(),
+             responsive_images: HashMap::new(),
+-            lazy_images: HashMap::new(),
++            lazy_loads: HashMap::new(),
+             pending_style_image_nodes: Vec::new(),
+             pending_critical_resources: HashSet::new(),
+             controls_to_form: HashMap::new(),
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 6897b99..4d0f3e3 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -9,6 +9,7 @@ use std::mem;
+ use std::ops::{Deref, DerefMut};
+ use std::range::Range;
+ 
++use crate::document::LazyLoad;
+ use crate::layout::damage::ALL_DAMAGE;
+ use crate::net::{ResourceHandler, StylesheetHandler};
+ use crate::node::{CanvasData, NodeFlags, SpecialElementData};
+@@ -488,8 +489,8 @@ impl DocumentMutator<'_> {
+             return;
+         }
+ 
+-        if element.is_html_img() && &**attr == "loading" && !element.is_lazy_image() {
+-            self.resume_lazy_image(node_id);
++        if name.expanded() == nsname!("loading") && !element.is_lazy_loading() {
++            self.resume_lazy_load(node_id);
+         } else if (tag, attr) == tag_and_attr!("input", "checked") {
+             set_input_checked_state(element, value.to_string());
+         } else if (*tag == local_name!("img")
+@@ -649,8 +650,8 @@ impl DocumentMutator<'_> {
+         if name.expanded() == nsname!("style") {
+             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
+             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+-        } else if element.is_html_img() && &**attr == "loading" {
+-            self.resume_lazy_image(node_id);
++        } else if name.expanded() == nsname!("loading") {
++            self.resume_lazy_load(node_id);
+         } else if (tag, attr) == tag_and_attr!("input", "checked") {
+             element.set_checkbox_input_checked(false);
+         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
+@@ -1403,7 +1404,7 @@ impl<'doc> DocumentMutator<'doc> {
+         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+             doc.reset_node_scroll_state(node_id);
+             doc.responsive_images.remove(&node_id);
+-            doc.lazy_images.remove(&node_id);
++            doc.lazy_loads.remove(&node_id);
+             doc.nodes[node_id]
+                 .flags
+                 .set(NodeFlags::IS_IN_DOCUMENT, false);
+@@ -1603,7 +1604,7 @@ impl<'doc> DocumentMutator<'doc> {
+             && element
+                 .attr(local_name!("src"))
+                 .is_some_and(|src| src.trim().eq_ignore_ascii_case("about:blank"));
+-        let lazy = element.is_lazy_image();
++        let lazy = element.is_lazy_loading();
+         let raw_src = element.image_source_attr();
+         let has_src = raw_src.is_some();
+         let src = if let Some(source) = self.doc.responsive_image_source(target_id) {
+@@ -1631,7 +1632,7 @@ impl<'doc> DocumentMutator<'doc> {
+             url
+         };
+ 
+-        self.doc.lazy_images.remove(&target_id);
++        self.doc.lazy_loads.remove(&target_id);
+         self.doc.remove_pending_image_waiter(target_id);
+         if embedded {
+             // Restore fallback children while a different resource is pending.
+@@ -1665,15 +1666,17 @@ impl<'doc> DocumentMutator<'doc> {
+         // Defer even cache hits: sharing a URL with an eager image must
+         // not deliver a load event before the lazy image is ready.
+         if lazy {
+-            self.doc.lazy_images.insert(target_id, src);
++            self.doc.lazy_loads.insert(target_id, LazyLoad::Image(src));
+         } else {
+             self.load_selected_image(target_id, src, is_html_image || embedded);
+         }
+     }
+ 
+-    pub(crate) fn resume_lazy_image(&mut self, id: NodeId) {
+-        if let Some(src) = self.doc.lazy_images.remove(&id) {
+-            self.load_selected_image(id, src, true);
++    pub(crate) fn resume_lazy_load(&mut self, id: NodeId) {
++        match self.doc.lazy_loads.remove(&id) {
++            Some(LazyLoad::Image(src)) => self.load_selected_image(id, src, true),
++            Some(LazyLoad::Iframe) => self.load_iframe_source(id),
++            None => {}
+         }
+     }
+ 
+@@ -1702,6 +1705,19 @@ impl<'doc> DocumentMutator<'doc> {
+     }
+ 
+     fn load_iframe(&mut self, target_id: NodeId) {
++        if self.doc.nodes[target_id]
++            .element_data()
++            .is_some_and(ElementData::is_lazy_loading)
++        {
++            self.doc.cancel_iframe_load(target_id);
++            self.doc.lazy_loads.insert(target_id, LazyLoad::Iframe);
++            return;
++        }
++        self.doc.lazy_loads.remove(&target_id);
++        self.load_iframe_source(target_id);
++    }
++
++    fn load_iframe_source(&mut self, target_id: NodeId) {
+         if self.doc.subdocument_depth >= crate::iframe::MAX_SUBDOCUMENT_DEPTH {
+             #[cfg(feature = "tracing")]
+             tracing::warn!(
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index c776452..ddde5dd 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -686,8 +686,8 @@ impl ElementData {
+         self.name.expanded() == nsname!(html:"img")
+     }
+ 
+-    pub(crate) fn is_lazy_image(&self) -> bool {
+-        self.is_html_img()
++    pub(crate) fn is_lazy_loading(&self) -> bool {
++        (self.is_html_img() || self.name.expanded() == nsname!(html:"iframe"))
+             && self
+                 .attr(LocalName::from("loading"))
+                 .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 3080ff7..92721ae 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -172,7 +172,7 @@ impl BaseDocument {
+         // restyle is picked up on the next resolve pass; a redraw is requested
+         // if the hovered node actually changes.
+         self.refresh_hover();
+-        self.resume_visible_images();
++        self.resume_visible_loads();
+ 
+         let mut subdoc_is_animating = false;
+         let mut loaded_frames = thin_vec::ThinVec::new();
+@@ -311,15 +311,15 @@ impl BaseDocument {
+         full.transform_rect_bbox(overflow)
+     }
+ 
+-    fn resume_visible_images(&mut self) {
+-        if self.lazy_images.is_empty() {
++    fn resume_visible_loads(&mut self) {
++        if self.lazy_loads.is_empty() {
+             return;
+         }
+         let (width, height) = self.viewport.logical_size();
+         // Allow one viewport of lead time in each direction. Include zero-size
+         // images, which can acquire their intrinsic size only after loading.
+         let mut ready = Vec::new();
+-        for &id in self.lazy_images.keys() {
++        for &id in self.lazy_loads.keys() {
+             let node = &self.nodes[id];
+             if node.has_boxes()
+                 && node.layout_parent.get().is_some()
+@@ -335,7 +335,7 @@ impl BaseDocument {
+         if !ready.is_empty() {
+             let mut mutator = self.mutate();
+             for id in ready {
+-                mutator.resume_lazy_image(id);
++                mutator.resume_lazy_load(id);
+             }
+             // A synchronous provider may already have delivered the response.
+             // Queue its load event even when no further frame is scheduled.
+diff --git a/packages/blitz-dom/src/srcset.rs b/packages/blitz-dom/src/srcset.rs
+index f228268..5de5c03 100644
+--- a/packages/blitz-dom/src/srcset.rs
++++ b/packages/blitz-dom/src/srcset.rs
+@@ -21,7 +21,7 @@ impl BaseDocument {
+         let element = node.element_data()?;
+         if !node.flags.is_in_document()
+             || !element.is_html_img()
+-            || self.lazy_images.contains_key(&id)
++            || self.lazy_loads.contains_key(&id)
+         {
+             return None;
+         }
