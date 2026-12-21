@@ -344,6 +344,8 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 283. **Object data URLs** resolve the data attribute against the object’s current document.
 284. **XML decoding errors** stop the XML input stream at the first invalid byte sequence.
 285. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
+286. **Parser completion callbacks** notify the tree sink for every element removed by a bulk pop.
+287. **Object child documents** load supported HTML, XML, SVG and text resources in real child browsing contexts.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -729,6 +731,30 @@ The [15 direct checks](bench/iframe-svg.html) cover SVG identity, root removal, 
 The Linux comparison rose from 8 to 9 fully passing URLs out of 15. The cross-origin iframe check now passes both assertions, consistent with Chrome, Firefox and Safari. This was the only change in pass status among 119 matched assertions. The local page rose from 7 to 15 passes out of 15. Across the wider set of direct checks, 40 of 88 became 82 of 88 with no losses. The six remaining checks require object support.
 
 Acid3 stayed at 94/100. Test 74 passed the iframe identity checks and reached the object document check. The separate visual result was unchanged.
+
+### Finish parsing children at their closing tag
+
+[HTML stack removal](https://html.spec.whatwg.org/multipage/parsing.html#remove-an-element-from-the-stack-of-open-elements) finishes parsing an element’s children. The [in body](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody) rules close an object by popping through its matching start tag. A parser pause can occur between that tag and the end of the document.
+
+Both bulk pop helpers use the same callback as a single pop. This lets an [object](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element) queue resource selection after its closing tag, including inside a parsed fragment. The existing end-of-file path still handles unclosed elements once. [XHTML](https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-documents) already reports both paired and self-closing elements.
+
+The source pin uses the same registry markup5ever as Servo’s XML parser. Six isolated Rust checks exercise script pauses, a split closing tag, implicit descendants, a table context, a fragment and end-of-file completion. Five failed on the original parser. All six pass after this change.
+
+### Object child documents
+
+An [object element](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element) can represent a document or show its fallback children. Servo previously reflected the URL without loading that document. Queue representation selection after insertion and parsing, defer it while hidden, and reconsider it on changes to rendering, activity, ancestor fallback or the resource attributes.
+
+Use the existing [child navigable](https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable) path for the document, including the frame registry, navigation, history replacement, painting and teardown. The same-origin-domain check stays in the shared [content document](https://html.spec.whatwg.org/multipage/document-sequences.html#concept-bcc-content-document) getter. Superseded requests and child navigations cannot finish a later load.
+
+The response type takes precedence over the attribute hint. If neither supplies a type, consult Servo’s [MIME classifier](https://mimesniff.spec.whatwg.org/#reading-the-resource-header). The initial object fetch and child navigation can make separate requests for uncached resources. Raster image loading remains a separate path.
+
+The [seven-child setup](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/acid/acid3/test.html#L2318-L2359) creates six iframes and one object. [The later check](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/acid/acid3/test.html#L2449-L2464) waits for their load events before removing a text node from the SVG iframe. A local reduction checks each event exactly once without assuming an order.
+
+An object can only show fallback if its ancestors allow it. A suppressed nested object must stay inactive until its parent selects fallback. For HTTP failures, submit the [resource timing entry](https://www.w3.org/TR/resource-timing/#processing-model) before dispatching the error event so the handler can inspect the request.
+
+Serve [seven child loads](bench/seven.html) and [parser-created objects](bench/object-parser.html) over HTTP. Both pages use local Blob URLs by default. The parser page went from two of six checks to all six on Linux. Retire the local parser patch once the pinned tree builder reports bulk pops. Retire the document loader once Servo handles selection, lifecycle and fallback natively.
+
+On Linux the 181 matched WPT URLs gained six complete passes and 21 individual assertions with no lost passes. The numbered Acid3 test gained test 69. One SVG resize test that previously timed out reached an error because it calls the separate object document getter. A second change supplies that getter.
 
 ## Replay a patch
 
