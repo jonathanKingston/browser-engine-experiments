@@ -1,0 +1,292 @@
+Subject: [PATCH] servo: Complete outstanding rasterization waits when an SVG is evicted
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index d29a6ff6016860552d8be396ee23142a45faa3cf..5874fc251b618dab458a9514eff64ea64aa54b21 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -418,6 +418,20 @@ struct RasterizationTask {
+     result: Option<RasterImage>,
+ }
+ 
++impl RasterizationTask {
++    fn notify_listeners(&mut self, image_id: PendingImageId, requested_size: DeviceIntSize) {
++        for (pipeline_id, callback) in self.listeners.drain(..) {
++            callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
++                RasterizationCompleteResponse {
++                    pipeline_id,
++                    image_id,
++                    requested_size,
++                },
++            ));
++        }
++    }
++}
++
+ /// Used for storing images that do not have a `WebRenderImageKey` yet.
+ #[derive(Debug, MallocSizeOf)]
+ enum PendingKey {
+@@ -658,24 +672,12 @@ impl ImageCacheStore {
+         pending_image_id: PendingImageId,
+         requested_size: DeviceIntSize,
+     ) {
+-        let listeners = {
+-            self.rasterized_vector_images
+-                .get_mut(&(pending_image_id, requested_size))
+-                .map(|task| {
+-                    task.result = Some(rasterized_image);
+-                    std::mem::take(&mut task.listeners)
+-                })
+-                .unwrap_or_default()
+-        };
+-
+-        for (pipeline_id, callback) in listeners {
+-            callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+-                RasterizationCompleteResponse {
+-                    pipeline_id,
+-                    image_id: pending_image_id,
+-                    requested_size,
+-                },
+-            ));
++        if let Some(task) = self
++            .rasterized_vector_images
++            .get_mut(&(pending_image_id, requested_size))
++        {
++            task.result = Some(rasterized_image);
++            task.notify_listeners(pending_image_id, requested_size);
+         }
+     }
+ 
+@@ -755,32 +757,23 @@ impl ImageCacheStore {
+         &mut self,
+         image_id: &PendingImageId,
+         device_size: &DeviceIntSize,
+-    ) {
+-        if let Some(entry) = self
++    ) -> Option<RasterizationTask> {
++        let task = self
+             .rasterized_vector_images
+-            .remove(&(*image_id, *device_size))
+-        {
+-            if let Some(result) = entry.result {
+-                if let Some(image_id) = result.id {
+-                    self.paint_api.update_images(
+-                        self.webview_id.into(),
+-                        vec![ImageUpdate::DeleteImage(image_id)].into(),
+-                    );
+-                }
+-            } else {
+-                // If there is no corresponding rasterized_vector_image result,
+-                // then the vector image is either being rasterized or is in
+-                // self.store.key_cache.pending_image_keys. Either way, we need to notify the
+-                // KeyCache that it was evicted.
+-                self.evict_image_from_keycache(image_id, device_size);
++            .remove(&(*image_id, *device_size))?;
++        if let Some(result) = task.result {
++            if let Some(image_id) = result.id {
++                self.paint_api.update_images(
++                    self.webview_id.into(),
++                    vec![ImageUpdate::DeleteImage(image_id)].into(),
++                );
+             }
+-        } else {
+-            // If there is no corresponding rasterized_vector_image result,
+-            // then the vector image is either being rasterized or is in
+-            // self.store.key_cache.pending_image_keys. Either way, we need to notify the
+-            // KeyCache that it was evicted.
+-            self.evict_image_from_keycache(image_id, device_size);
++            return None;
+         }
++
++        // Discard the pixels if the worker or key cache finishes after eviction.
++        self.evict_image_from_keycache(image_id, device_size);
++        Some(task)
+     }
+ 
+     /// Return a completed image if it exists, or None if there is no complete load
+@@ -1048,19 +1041,13 @@ impl ImageCache for ImageCacheImpl {
+     ) {
+         {
+             let mut store = self.store.lock();
+-            let key = (image_id, requested_size);
+-            if !store.vector_images.contains_key(&image_id) {
+-                warn!("Unknown image requested for rasterization for key {key:?}");
+-                return;
+-            };
+-
+-            let Some(task) = store.rasterized_vector_images.get_mut(&key) else {
+-                warn!("Image rasterization task not found in the cache for key {key:?}");
+-                return;
+-            };
+-
+-            // If `result` is `None`, the task is still pending.
+-            if task.result.is_none() {
++            // Eviction can race with registration. In either order, the caller
++            // must stop waiting for the old image and recheck the cache.
++            if let Some(task) = store
++                .rasterized_vector_images
++                .get_mut(&(image_id, requested_size)) &&
++                task.result.is_none()
++            {
+                 task.listeners.push((pipeline_id, callback));
+                 return;
+             }
+@@ -1265,20 +1252,33 @@ impl ImageCache for ImageCacheImpl {
+     }
+ 
+     fn evict_rasterized_image(&self, svg_id: &Uuid) {
+-        let mut store = self.store.lock();
+-        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
+-            store.pending_loads.remove(&mapped_image_id);
+-            store.vector_images.remove(&mapped_image_id);
+-            let images_to_remove = store
++        let mut cancelled = Vec::new();
++        {
++            let mut store = self.store.lock();
++            let Some(image_id) = self.svg_id_image_id_map.lock().remove(svg_id) else {
++                return;
++            };
++            store.pending_loads.remove(&image_id);
++            store.vector_images.remove(&image_id);
++            let sizes = store
+                 .rasterized_vector_images
+                 .keys()
+-                .filter(|(id, _size)| *id == mapped_image_id)
+-                .cloned()
++                .filter_map(|(id, size)| (*id == image_id).then_some(*size))
+                 .collect::<Vec<_>>();
+-            for (id, requested_size) in images_to_remove {
+-                store.remove_rasterized_vector_image(&id, &requested_size);
++            for size in sizes {
++                if let Some(task) = store.remove_rasterized_vector_image(&image_id, &size) &&
++                    !task.listeners.is_empty()
++                {
++                    cancelled.push((image_id, size, task));
++                }
+             }
+         }
++
++        // Completion only releases the window's wait for this key. It never
++        // supplies stale pixels. Invoke callbacks outside the cache locks.
++        for (image_id, size, mut task) in cancelled {
++            task.notify_listeners(image_id, size);
++        }
+     }
+ 
+     /// Inform the image cache about a response for a pending request.
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index bd4e10d7cbeadbf292544500af23799fd562ee5e..74ec004a00892dcd0ff7de8ab12fa8c5311f8d8f 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -664,10 +664,7 @@ fn test_rasterization_listener() {
+     }
+ }
+ 
+-#[test]
+-/// Test if multiple rasterization requests rasterize the svg only once.
+-fn test_svg_rasterization_do_not_double_rasterize() {
+-    let (cache, _key_receiver) = create_test_image_cache();
++fn load_test_vector_image(cache: &dyn ImageCache) -> PendingImageId {
+     let url = ServoUrl::parse("http://example.com/image.svg").unwrap();
+     let origin = mock_origin();
+ 
+@@ -695,7 +692,7 @@ fn test_svg_rasterization_do_not_double_rasterize() {
+         FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+     );
+ 
+-    let vec_img = loop {
++    loop {
+         std::thread::sleep(std::time::Duration::from_millis(10));
+         let result = cache.get_cached_image_status(url.clone(), &origin, None);
+         let ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable { image, .. }) =
+@@ -707,22 +704,72 @@ fn test_svg_rasterization_do_not_double_rasterize() {
+         let net_traits::image_cache::Image::Vector(vec_img) = image else {
+             panic!("Expected vector image");
+         };
+-        break vec_img;
+-    };
++        return vec_img.id;
++    }
++}
+ 
++#[test]
++/// Test if multiple rasterization requests rasterize the svg only once.
++fn test_svg_rasterization_do_not_double_rasterize() {
++    let (cache, _key_receiver) = create_test_image_cache();
++    let image_id = load_test_vector_image(cache.as_ref());
+     let size = webrender_api::units::DeviceIntSize::new(100, 100);
+     // Because we do not set image keys yet, the rasterization task will never finish, so we know the added tasks will stay in the queue.
+     assert!(matches!(
+-        cache.rasterize_vector_image(vec_img.id, size, None),
++        cache.rasterize_vector_image(image_id, size, None),
+         RasterizationResult::PendingRasterization
+     ));
+     assert!(matches!(
+-        cache.rasterize_vector_image(vec_img.id, size, None),
++        cache.rasterize_vector_image(image_id, size, None),
+         RasterizationResult::PendingRasterization
+     ));
+     assert_eq!(cache.number_of_rasterize_tasks(), 1);
+ }
+ 
++#[test]
++fn test_svg_eviction_completes_rasterization_listeners() {
++    // Withhold image keys so the rasterization cannot finish before eviction.
++    let (cache, _key_receiver) = create_test_image_cache();
++    let image_id = load_test_vector_image(cache.as_ref());
++    let svg_id = Uuid::new_v4();
++    let size = webrender_api::units::DeviceIntSize::new(100, 100);
++    assert!(matches!(
++        cache.rasterize_vector_image(image_id, size, Some(svg_id)),
++        RasterizationResult::PendingRasterization
++    ));
++
++    let (sender, receiver) = unbounded();
++    let listen = || {
++        let sender = sender.clone();
++        cache.add_rasterization_complete_listener(
++            TEST_PIPELINE_ID,
++            image_id,
++            size,
++            Box::new(move |message| sender.send(message).unwrap()),
++        );
++    };
++    listen();
++    assert!(receiver.is_empty());
++    cache.evict_rasterized_image(&svg_id);
++    listen();
++
++    for _ in 0..2 {
++        let ImageCacheResponseMessage::VectorImageRasterizationComplete(response) =
++            receiver.recv_timeout(Duration::from_secs(2)).unwrap()
++        else {
++            panic!("Expected rasterization completion");
++        };
++        assert_eq!(response.image_id, image_id);
++        assert_eq!(response.requested_size, size);
++        assert_eq!(response.pipeline_id, TEST_PIPELINE_ID);
++    }
++    assert!(receiver.is_empty());
++    assert!(matches!(
++        cache.rasterize_vector_image(image_id, size, Some(svg_id)),
++        RasterizationResult::InvalidSvgParameters
++    ));
++}
++
+ #[test]
+ fn test_svg_rasterize_zero_size_fallback() {
+     let (cache, key_receiver) = create_test_image_cache();
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index f072d3c3b6b22f7cc25168f9cd7d3e2d3cef25ed..ea1f41be7d6bb29b01000be3deee3aa98b7aabc8 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -268,8 +268,8 @@ pub trait ImageCache: Sync + Send {
+ 
+     /// Adds a new listener to be notified once the given `image_id` has been rasterized at
+     /// the given `size`. The listener will receive a `VectorImageRasterizationComplete`
+-    /// message on the given `sender`, even if the listener is called after rasterization
+-    /// at has already completed.
++    /// message even if the task has already completed or was evicted. The listener
++    /// should check the cache again to determine whether pixels are available.
+     fn add_rasterization_complete_listener(
+         &self,
+         pipeline_id: PipelineId,

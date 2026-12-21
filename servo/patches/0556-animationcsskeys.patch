@@ -1,0 +1,225 @@
+Subject: [PATCH] servo: Refresh CSS keyframes after pending style changes
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 4b8d074496ae712c80281042da424af567fbaee1..49b3b4a4d0808b27fa124c975db180b4122297b0 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -31,7 +31,9 @@ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+     AnimationMethods, AnimationPlayState,
+ };
+ use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+-use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
++use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
++    CompositeOperation, KeyframeEffectMethods,
++};
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::MutNullableDom;
+@@ -83,6 +85,7 @@ pub(crate) struct StyleAnimation {
+     pub(crate) start: f64,
+     pub(crate) paused_at: Option<f64>,
+     pub(crate) timing: SpecifiedTimingProperties,
++    pub(crate) composite: CompositeOperation,
+     pub(crate) keyframes: Vec<Keyframe>,
+ }
+ 
+@@ -203,7 +206,14 @@ impl Animation {
+                 DomRoot::upcast(CSSTransition::new(cx, &window, property))
+             },
+         };
+-        let effect = KeyframeEffect::new_for_style(cx, &window, owner, pseudo, style.keyframes);
++        let effect = KeyframeEffect::new_for_style(
++            cx,
++            &window,
++            owner,
++            pseudo,
++            style.composite,
++            style.keyframes,
++        );
+         let effect = effect.upcast::<AnimationEffect>();
+         effect.set_style_timing(style.timing);
+         effect.set_associated_animation(Some(&animation));
+@@ -234,6 +244,21 @@ impl Animation {
+         animation
+     }
+ 
++    /// Synchronize pending style changes without borrowing the association
++    /// across reflow, which may remove or replace the effect.
++    pub(super) fn flush_style(&self, cx: &mut JSContext) {
++        let document = self
++            .style_association
++            .borrow()
++            .as_ref()
++            .map(|style| style.document.as_rooted());
++        if let Some(document) = document &&
++            document.is_active()
++        {
++            document.window().layout_reflow(cx, QueryMsg::StyleQuery);
++        }
++    }
++
+     pub(crate) fn update_from_style(&self, cx: &mut JSContext, style: StyleAnimation) {
+         let paused = style.paused_at.is_some();
+         let changed_play_state = {
+@@ -249,6 +274,9 @@ impl Animation {
+         };
+         if let Some(effect) = self.associated_effect.get() {
+             effect.set_style_timing(style.timing);
++            if let Some(effect) = effect.downcast::<KeyframeEffect>() {
++                effect.update_style_keyframes(style.composite, style.keyframes);
++            }
+         }
+         if changed_play_state {
+             let task = if paused {
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index 2730d13308ba765500aee8a8b53b8a5a2a02d043..7ec430d6d92b9abb1ff89d969b2f9524c266d714 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -158,6 +158,9 @@ pub(crate) struct KeyframeEffect {
+     keyframes: DomRefCell<Vec<Keyframe>>,
+     /// Avoid scanning the keyframes or creating style state for timing-only effects.
+     has_properties: Cell<bool>,
++    /// Script can take over the keyframes and composition independently.
++    follows_style_keyframes: Cell<bool>,
++    follows_style_composite: Cell<bool>,
+ }
+ 
+ impl KeyframeEffect {
+@@ -243,6 +246,8 @@ impl KeyframeEffect {
+             iteration_composite: Cell::new(IterationCompositeOperation::Replace),
+             keyframes: Default::default(),
+             has_properties: Cell::new(false),
++            follows_style_keyframes: Cell::new(false),
++            follows_style_composite: Cell::new(false),
+         }
+     }
+ 
+@@ -251,16 +256,32 @@ impl KeyframeEffect {
+         window: &Window,
+         target: &Element,
+         pseudo: Option<PseudoElement>,
++        composite: CompositeOperation,
+         keyframes: Vec<Keyframe>,
+     ) -> DomRoot<Self> {
+         let effect = Self::new_with_proto(cx, window, None);
+         effect.target_element.set(Some(target));
+         *effect.target_pseudo.borrow_mut() = pseudo.map(AnimationPseudo::Style);
+-        effect.has_properties.set(!keyframes.is_empty());
+-        *effect.keyframes.borrow_mut() = keyframes;
++        effect.follows_style_keyframes.set(true);
++        effect.follows_style_composite.set(true);
++        effect.update_style_keyframes(composite, keyframes);
+         effect
+     }
+ 
++    pub(super) fn update_style_keyframes(
++        &self,
++        composite: CompositeOperation,
++        keyframes: Vec<Keyframe>,
++    ) {
++        if self.follows_style_composite.get() {
++            self.composite.set(composite);
++        }
++        if self.follows_style_keyframes.get() {
++            self.has_properties.set(!keyframes.is_empty());
++            *self.keyframes.borrow_mut() = keyframes;
++        }
++    }
++
+     fn new_with_proto(
+         cx: &mut JSContext,
+         window: &Window,
+@@ -404,6 +425,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+     fn SetComposite(&self, no_gc: &NoGC, composite: CompositeOperation) {
++        self.follows_style_composite.set(false);
+         if self.composite.replace(composite) != composite {
+             self.keyframes_changed(no_gc);
+         }
+@@ -438,6 +460,11 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         // the computed keyframes for this keyframe effect.
+         // Otherwise,
+         // the result of applying the procedure compute missing keyframe offsets to the keyframes for this keyframe effect.
++        if self.follows_style_keyframes.get() &&
++            let Some(animation) = self.animationeffect.associated_animation()
++        {
++            animation.flush_style(cx);
++        }
+         let keyframes = self.keyframes.borrow();
+ 
+         // Step 3. For each keyframe in keyframes perform the following steps:
+@@ -507,6 +534,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         // > keyframes are not modified.
+         let document = self.upcast::<AnimationEffect>().window().Document();
+         let keyframes = process_a_keyframes_argument(cx, &document, keyframes)?;
++        self.follows_style_keyframes.set(false);
+         self.has_properties
+             .set(keyframes.iter().any(|frame| !frame.declarations.is_empty()));
+         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 6283d07c6b3b208970246e28be8448cdf16f8ac8..acc0e5d0b75833b70e8c01df4816eea47387c3d8 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -20,7 +20,9 @@ use paint_api::ImageUpdate;
+ use parking_lot::RwLock;
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+-use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::CompositeOperationOrAuto;
++use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
++    CompositeOperation, CompositeOperationOrAuto,
++};
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::refcounted::Trusted;
+@@ -35,6 +37,7 @@ use style::animation::{
+ };
+ use style::dom::OpaqueNode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
++use style::properties::longhands::animation_composition::computed_value::single_value::T as AnimationComposition;
+ use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use style::selector_parser::PseudoElement;
+ use style::values::computed::TimingFunction;
+@@ -136,7 +139,33 @@ impl StyleAnimation {
+             start: animation.started_at - animation.delay - iteration * animation.duration,
+             paused_at,
+             timing: SpecifiedTimingProperties::from_css_animation(animation),
+-            keyframes: Vec::new(),
++            composite: match animation.composition {
++                AnimationComposition::Replace => CompositeOperation::Replace,
++                AnimationComposition::Add => CompositeOperation::Add,
++                AnimationComposition::Accumulate => CompositeOperation::Accumulate,
++            },
++            keyframes: animation
++                .computed_keyframes()
++                .iter()
++                .filter_map(|frame| {
++                    let mut values = frame.values().peekable();
++                    values.peek()?;
++                    let composite = match frame.composition {
++                        None => CompositeOperationOrAuto::Auto,
++                        Some(AnimationComposition::Replace) => CompositeOperationOrAuto::Replace,
++                        Some(AnimationComposition::Add) => CompositeOperationOrAuto::Add,
++                        Some(AnimationComposition::Accumulate) => {
++                            CompositeOperationOrAuto::Accumulate
++                        },
++                    };
++                    Some(Keyframe::from_style(
++                        frame.start_percentage,
++                        frame.timing_function.clone(),
++                        composite,
++                        values,
++                    ))
++                })
++                .collect(),
+         }
+     }
+ 
+@@ -150,6 +179,7 @@ impl StyleAnimation {
+             start: transition.start_time - transition.delay,
+             paused_at: None,
+             timing: SpecifiedTimingProperties::from_transition(transition),
++            composite: CompositeOperation::Replace,
+             // The transition's easing is on its effect. Both keyframes are linear.
+             keyframes: transition
+                 .property_animation

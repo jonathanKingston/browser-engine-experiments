@@ -1,0 +1,200 @@
+Subject: [PATCH] servo: Synchronize script playback changes with style effects
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 085d00d0428798c39c81d3106d7e16422bba1aca..9a0670129a2a67c78d83d2e3571cdd1b300ab54d 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -60,6 +60,15 @@ thread_local! {
+     static ANIMATION_SEQUENCE: Cell<u64> = const { Cell::new(0) };
+ }
+ 
++pub(crate) enum StylePlayback {
++    Cancel,
++    Seek {
++        now: f64,
++        local_time: f64,
++        paused: bool,
++    },
++}
++
+ pub(crate) enum StyleAnimationKind {
+     Animation(Atom),
+     Transition(Atom),
+@@ -416,6 +425,30 @@ impl Animation {
+         result
+     }
+ 
++    /// Keep the original style effect in the animation cascade. At normal speed
++    /// Stylo resumes sampling its own clock as soon as a seek is applied.
++    fn sync_style_playback(&self, no_gc: &NoGC) {
++        let association = self.style_association.borrow();
++        let Some(style) = association.as_ref() else {
++            return;
++        };
++        let Some(time) = self.current_time() else {
++            return;
++        };
++        let paused = self.start_time.get().is_none() || *self.playback_rate.get() != 1.0;
++        style.document.animation_manager().update_style_playback(
++            no_gc,
++            style.owner.upcast(),
++            style.pseudo,
++            style.id,
++            StylePlayback::Seek {
++                now: style.document.current_animation_timeline_value(),
++                local_time: time / 1000.0,
++                paused,
++            },
++        );
++    }
++
+     fn timeline_time(&self) -> Option<f64> {
+         self.timeline.get()?.GetCurrentTime().map(|time| *time)
+     }
+@@ -460,6 +493,9 @@ impl Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#update-an-animations-finished-state>
+     pub(super) fn update_finished_state(&self, cx: &mut JSContext, did_seek: bool) {
+         self.update_hold_time(did_seek);
++        if did_seek {
++            self.sync_style_playback(cx.no_gc());
++        }
+         self.update_target_registration(cx.no_gc());
+         self.update_finish_notification(cx);
+         if self.needs_tick() &&
+@@ -513,12 +549,14 @@ impl Animation {
+ 
+     fn needs_tick(&self) -> bool {
+         if !self.Pending() {
+-            // Running clocks are sampled lazily. Only a reachable playback
+-            // boundary needs frame notifications from the timing document.
++            if self.start_time.get().is_none() || self.hold_time.get().is_some() {
++                return false;
++            }
++            // At normal speed Stylo samples CSS effects. Other rates need
++            // explicit samples even when they have no playback boundary.
+             let rate = *self.playback_rate.get();
+-            return self.start_time.get().is_some() &&
+-                self.hold_time.get().is_none() &&
+-                (rate < 0.0 || (rate > 0.0 && self.effect_end().is_finite()));
++            let needs_sample = rate != 1.0 && self.style_association.borrow().is_some();
++            return rate < 0.0 || (rate > 0.0 && (needs_sample || self.effect_end().is_finite()));
+         }
+         // An effect targeting a document with no browsing context cannot
+         // become ready, even when its timeline belongs to an active document.
+@@ -590,6 +628,9 @@ impl Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#waiting-for-the-associated-effect>
+     pub(crate) fn tick(&self, cx: &mut JSContext) {
++        let changed_playback = self.pending_task.get() == Some(PendingTask::Pause) ||
++            self.hold_time.get().is_some() ||
++            self.pending_playback_rate.get().is_some();
+         if let Some(task) = self.pending_task.get() &&
+             let Some(now) = self.timeline_time()
+         {
+@@ -626,6 +667,9 @@ impl Animation {
+             self.resolve_ready(cx);
+         }
+         self.update_hold_time(false);
++        if changed_playback || *self.playback_rate.get() != 1.0 {
++            self.sync_style_playback(cx.no_gc());
++        }
+         self.update_target_registration(cx.no_gc());
+         self.update_finish_notification(cx);
+     }
+@@ -987,6 +1031,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             return Ok(());
+         }
+         self.schedule_task(cx, PendingTask::Play);
++        self.sync_style_playback(cx.no_gc());
+         Ok(())
+     }
+ 
+@@ -1031,6 +1076,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             self.complete_pending_task(cx);
+         }
+         self.update_hold_time(true);
++        self.sync_style_playback(cx.no_gc());
+         self.update_target_registration(cx.no_gc());
+         self.finish_notification_queued.set(false);
+         self.notify_finished(cx);
+@@ -1047,11 +1093,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     fn Cancel(&self, cx: &mut JSContext) {
+         if let Some(style) = self.style_association.borrow_mut().take() {
+             let owner = style.owner.upcast::<Node>();
+-            style.document.animation_manager().cancel_style_animation(
++            style.document.animation_manager().update_style_playback(
+                 cx.no_gc(),
+                 owner,
+                 style.pseudo,
+                 style.id,
++                StylePlayback::Cancel,
+             );
+         }
+         if self.PlayState() != AnimationPlayState::Idle {
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 06524f93407f461113588cdbbb1afa9567a66aaa..a8b0acdccf1e36e73e49da90843d5c500a3d37ab 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -39,7 +39,7 @@ use stylo_atoms::Atom;
+ use timers::TimerId;
+ 
+ use crate::dom::NodeFlags;
+-use crate::dom::animation::{StyleAnimation, StyleAnimationKind};
++use crate::dom::animation::{StyleAnimation, StyleAnimationKind, StylePlayback};
+ use crate::dom::animationeffect::SpecifiedTimingProperties;
+ use crate::dom::animationevent::AnimationEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+@@ -582,14 +582,17 @@ impl AnimationManager {
+         Some(object)
+     }
+ 
+-    pub(crate) fn cancel_style_animation(
++    pub(crate) fn update_style_playback(
+         &self,
+         no_gc: &NoGC,
+         owner: &Node,
+         pseudo: Option<PseudoElement>,
+         id: u64,
++        change: StylePlayback,
+     ) {
+-        let _ = self.forget_style_animation(id);
++        if matches!(change, StylePlayback::Cancel) {
++            let _ = self.forget_style_animation(id);
++        }
+         let key = AnimationSetKey::new(owner.to_opaque(), pseudo);
+         let mut sets = self.sets.sets.write();
+         let Some(set) = sets.get_mut(&key) else {
+@@ -600,13 +603,31 @@ impl AnimationManager {
+             .iter_mut()
+             .find(|entry| entry.script_id == id)
+         {
+-            animation.state = AnimationState::Canceled;
++            match change {
++                StylePlayback::Cancel => animation.state = AnimationState::Canceled,
++                StylePlayback::Seek {
++                    now,
++                    local_time,
++                    paused,
++                } => {
++                    animation.seek(now, local_time, paused);
++                },
++            }
+         } else if let Some(transition) = set
+             .transitions
+             .iter_mut()
+             .find(|entry| entry.script_id == id)
+         {
+-            transition.state = AnimationState::Canceled;
++            match change {
++                StylePlayback::Cancel => transition.state = AnimationState::Canceled,
++                StylePlayback::Seek {
++                    now,
++                    local_time,
++                    paused,
++                } => {
++                    transition.seek(now, local_time, paused);
++                },
++            }
+         } else {
+             return;
+         }

@@ -1,0 +1,204 @@
+Subject: [PATCH] servo: Roll back one failed operation within a live transaction
+
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index 9d8568e0473f8c8bd254f6997ebee952ebf0fe89..bf84940bf68d86a865d519dd9b8cff3befeb2050 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -361,7 +361,7 @@ impl SqliteEngine {
+ 
+     /// <https://w3c.github.io/IndexedDB/#object-store-storage-operation>
+     fn put_item(
+-        connection: &Connection,
++        connection: &mut Connection,
+         store: object_store_model::Model,
+         key: IndexedDBKeyType,
+         value: Vec<u8>,
+@@ -369,13 +369,15 @@ impl SqliteEngine {
+         should_overwrite: bool,
+         key_generator_current_number: Option<i64>,
+     ) -> Result<PutItemResult, Error> {
+-        // Replacing a record, its old and new index entries, and the key
+-        // generator is one operation. An early return rolls everything back.
+-        let transaction = if !index_keys.is_empty() || key_generator_current_number.is_some() {
+-            Some(connection.unchecked_transaction()?)
+-        } else {
+-            None
+-        };
++        // A canceled ConstraintError leaves the enclosing transaction
++        // active. Roll back this request's record, indexes and counter together.
++        let mut savepoint = None;
++        let connection: &Connection =
++            if !index_keys.is_empty() || key_generator_current_number.is_some() {
++                savepoint.insert(connection.savepoint()?)
++            } else {
++                connection
++            };
+         let serialized_key = encoding::serialize(&key);
+         let sql = if should_overwrite {
+             "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)
+@@ -406,8 +408,8 @@ impl SqliteEngine {
+                 params![next_key_generator_current_number, store.id],
+             )?;
+         }
+-        if let Some(transaction) = transaction {
+-            transaction.commit()?;
++        if let Some(savepoint) = savepoint {
++            savepoint.commit()?;
+         }
+         Ok(PutItemResult::Key(key))
+     }
+@@ -657,7 +659,7 @@ impl KvsEngine for SqliteEngine {
+         let path = self.db_path.clone();
+         let pool = spawning_pool.clone();
+         spawning_pool.spawn(move || {
+-            let connection = match Connection::open(path) {
++            let mut connection = match Connection::open(path) {
+                 Ok(connection) => connection,
+                 Err(error) => {
+                     for request in transaction.requests {
+@@ -739,7 +741,7 @@ impl KvsEngine for SqliteEngine {
+                             key.next_generator_number(object_store.auto_increment);
+                         let _ = callback.send(
+                             Self::put_item(
+-                                &connection,
++                                &mut connection,
+                                 object_store,
+                                 key,
+                                 value,
+@@ -1320,7 +1322,7 @@ mod tests {
+         let (_data_directory, path, created, _proxy_map, _handle) =
+             create_db("test_db".to_string());
+         let thread_pool = get_pool();
+-        let db = SqliteEngine::new(
++        let mut db = SqliteEngine::new(
+             path,
+             created,
+             &IndexedDBDescription {
+@@ -1336,7 +1338,7 @@ mod tests {
+         let object_store = SqliteEngine::object_store_by_name(&db.connection, "test_store")
+             .expect("Failed to fetch store metadata");
+         SqliteEngine::put_item(
+-            &db.connection,
++            &mut db.connection,
+             object_store.clone(),
+             IndexedDBKeyType::Number(1.0),
+             vec![1, 2, 3],
+@@ -1388,7 +1390,7 @@ mod tests {
+ 
+     #[test]
+     fn test_unique_index_write_is_atomic() {
+-        let connection = rusqlite::Connection::open_in_memory().unwrap();
++        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+         super::create::create_tables(&connection).unwrap();
+         SqliteEngine::create_store(&connection, "store", None, true).unwrap();
+         SqliteEngine::create_index(
+@@ -1401,9 +1403,10 @@ mod tests {
+         )
+         .unwrap();
+         let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
+-        let put = |id: i64, name: &str, value| {
++        connection.execute_batch("BEGIN").unwrap();
++        let put = |connection: &mut rusqlite::Connection, id: i64, name: &str, value| {
+             SqliteEngine::put_item(
+-                &connection,
++                connection,
+                 store.clone(),
+                 IndexedDBKeyType::Number(id as f64),
+                 vec![value],
+@@ -1417,10 +1420,22 @@ mod tests {
+             .unwrap()
+         };
+         let key = |id| IndexedDBKeyRange::only(IndexedDBKeyType::Number(id));
+-        assert!(matches!(put(1, "one", 1), PutItemResult::Key(_)));
+-        assert!(matches!(put(2, "two", 2), PutItemResult::Key(_)));
+-        assert_eq!(put(1, "two", 3), PutItemResult::CannotOverwrite);
+-        assert_eq!(put(3, "one", 3), PutItemResult::CannotOverwrite);
++        assert!(matches!(
++            put(&mut connection, 1, "one", 1),
++            PutItemResult::Key(_)
++        ));
++        assert!(matches!(
++            put(&mut connection, 2, "two", 2),
++            PutItemResult::Key(_)
++        ));
++        assert_eq!(
++            put(&mut connection, 1, "two", 3),
++            PutItemResult::CannotOverwrite
++        );
++        assert_eq!(
++            put(&mut connection, 3, "one", 3),
++            PutItemResult::CannotOverwrite
++        );
+         assert_eq!(
+             SqliteEngine::get_item(&connection, store.clone(), key(1.0)).unwrap(),
+             Some(vec![1])
+@@ -1432,9 +1447,27 @@ mod tests {
+             3
+         );
+         SqliteEngine::delete_item(&connection, store.clone(), key(1.0)).unwrap();
+-        assert!(matches!(put(3, "one", 3), PutItemResult::Key(_)));
++        assert!(matches!(
++            put(&mut connection, 3, "one", 3),
++            PutItemResult::Key(_)
++        ));
+         SqliteEngine::clear(&connection, store.clone()).unwrap();
+-        assert!(matches!(put(4, "two", 4), PutItemResult::Key(_)));
++        assert!(matches!(
++            put(&mut connection, 4, "two", 4),
++            PutItemResult::Key(_)
++        ));
++
++        connection.execute_batch("ROLLBACK").unwrap();
++        assert_eq!(
++            SqliteEngine::get_item(&connection, store, key(4.0)).unwrap(),
++            None
++        );
++        assert_eq!(
++            SqliteEngine::object_store_by_name(&connection, "store")
++                .unwrap()
++                .auto_increment,
++            1
++        );
+     }
+ 
+     #[test]
+@@ -1721,7 +1754,7 @@ mod tests {
+             let (_data_directory, path, created, _proxy_map, _handle) =
+                 create_db("test_db".to_string());
+             let thread_pool = get_pool();
+-            let db = SqliteEngine::new(
++            let mut db = SqliteEngine::new(
+                 path,
+                 created,
+                 &IndexedDBDescription {
+@@ -1739,7 +1772,7 @@ mod tests {
+ 
+             for key in 1..=10 {
+                 SqliteEngine::put_item(
+-                    &db.connection,
++                    &mut db.connection,
+                     store.clone(),
+                     IndexedDBKeyType::Number(key as f64),
+                     vec![key as u8],
+diff --git a/components/storage/indexeddb/engines/sqlite/index_data.rs b/components/storage/indexeddb/engines/sqlite/index_data.rs
+index e59ef2acef7fa0018ae4fcd769dc30b5582c4fbf..b2b7104c9e081ef20bc35db29e7353dbbc4e490e 100644
+--- a/components/storage/indexeddb/engines/sqlite/index_data.rs
++++ b/components/storage/indexeddb/engines/sqlite/index_data.rs
+@@ -301,7 +301,7 @@ mod tests {
+ 
+     #[test]
+     fn test_cursor_seeks_in_record_order() {
+-        let connection = Connection::open_in_memory().unwrap();
++        let mut connection = Connection::open_in_memory().unwrap();
+         create::create_tables(&connection).unwrap();
+         SqliteEngine::create_store(&connection, "store", None, false).unwrap();
+         SqliteEngine::create_index(
+@@ -317,7 +317,7 @@ mod tests {
+         let number = |n: u8| IndexedDBKeyType::Number(f64::from(n));
+         for (id, group) in [(1, 10), (2, 10), (3, 20), (4, 30), (5, 30)] {
+             SqliteEngine::put_item(
+-                &connection,
++                &mut connection,
+                 store.clone(),
+                 number(id),
+                 vec![id],

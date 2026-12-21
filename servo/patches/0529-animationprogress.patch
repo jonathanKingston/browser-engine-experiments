@@ -1,0 +1,183 @@
+Subject: [PATCH] servo: Calculate effect phase and iteration progress
+
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index cb3fac51aae1fe01ec972a70a11251436ff6acd4..d305794a52bcb5679aca290d3ab2c062bd6d6370 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -17,11 +17,13 @@ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
+ use style::parser::Parse;
+ use style::stylesheets::CssRuleType;
+-use style::values::generics::easing::TimingKeyword;
+-use style::values::specified::TimingFunction;
++use style::values::computed::TimingFunction;
++use style::values::generics::easing::{BeforeFlag, TimingKeyword};
++use style::values::specified::TimingFunction as SpecifiedTimingFunction;
+ use style_traits::{ParsingMode, ToCss};
+ 
+ use crate::css::css::parser_context_for_document;
++use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
+ use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::types::Animation;
+@@ -69,6 +71,18 @@ struct SpecifiedTimingProperties {
+     easing_function: TimingFunction,
+ }
+ 
++#[derive(Clone, Copy, PartialEq)]
++enum EffectPhase {
++    Before,
++    Active,
++    After,
++}
++
++struct IterationProgress {
++    iteration: f64,
++    progress: Finite<f64>,
++}
++
+ impl SpecifiedTimingProperties {
+     /// <https://drafts.csswg.org/web-animations-1/#active-duration>
+     fn active_duration(&self) -> f64 {
+@@ -84,6 +98,98 @@ impl SpecifiedTimingProperties {
+     fn end_time(&self) -> f64 {
+         (*self.start_delay + self.active_duration() + *self.end_delay).max(0.0)
+     }
++
++    /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
++    fn phase(&self, local_time: f64, backwards: bool) -> EffectPhase {
++        let end = self.end_time();
++        let before = self.start_delay.min(end).max(0.0);
++        let after = (*self.start_delay + self.active_duration())
++            .min(end)
++            .max(0.0);
++        if local_time < before || (backwards && local_time == before) {
++            EffectPhase::Before
++        } else if local_time > after || (!backwards && local_time == after) {
++            EffectPhase::After
++        } else {
++            EffectPhase::Active
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#calculating-the-active-time>
++    fn active_time(&self, local_time: f64, phase: EffectPhase) -> Option<f64> {
++        let time = local_time - *self.start_delay;
++        match phase {
++            EffectPhase::Before
++                if matches!(self.fill_mode, FillMode::Backwards | FillMode::Both) =>
++            {
++                Some(time.max(0.0))
++            },
++            EffectPhase::Active => Some(time),
++            EffectPhase::After if matches!(self.fill_mode, FillMode::Forwards | FillMode::Both) => {
++                Some(time.min(self.active_duration()).max(0.0))
++            },
++            _ => None,
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#calculating-the-directed-progress>
++    fn reverse_iteration(&self, iteration: f64) -> bool {
++        match self.playback_direction {
++            PlaybackDirection::Normal => false,
++            PlaybackDirection::Reverse => true,
++            PlaybackDirection::Alternate => iteration % 2.0 == 1.0,
++            PlaybackDirection::Alternate_reverse => iteration % 2.0 == 0.0,
++        }
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#calculating-progress>
++    fn iteration_progress(&self, local_time: f64, backwards: bool) -> Option<IterationProgress> {
++        let phase = self.phase(local_time, backwards);
++        let active_time = self.active_time(local_time, phase)?;
++        let duration = self.iteration_duration.computed_value();
++        let overall = *self.iteration_start +
++            if duration != 0.0 {
++                active_time / duration
++            } else if phase == EffectPhase::Before {
++                0.0
++            } else {
++                self.iteration_count
++            };
++        let mut simple = if overall.is_infinite() {
++            self.iteration_start.fract()
++        } else {
++            overall.fract()
++        };
++        // At an integral endpoint, fill with the final iteration's end.
++        if simple == 0.0 &&
++            phase != EffectPhase::Before &&
++            active_time == self.active_duration() &&
++            self.iteration_count != 0.0
++        {
++            simple = 1.0;
++        }
++
++        let iteration = if phase == EffectPhase::After && self.iteration_count.is_infinite() {
++            f64::INFINITY
++        } else if simple == 1.0 {
++            overall.floor() - 1.0
++        } else {
++            overall.floor()
++        };
++        let reverse = self.reverse_iteration(iteration);
++        let directed = if reverse { 1.0 - simple } else { simple };
++        let before = match (phase, reverse) {
++            (EffectPhase::Before, false) | (EffectPhase::After, true) => BeforeFlag::Set,
++            _ => BeforeFlag::Unset,
++        };
++        let value = self
++            .easing_function
++            .calculate_output(directed, before, f32::EPSILON.into());
++        Some(IterationProgress {
++            iteration,
++            progress: Finite::new(value)?,
++        })
++    }
+ }
+ 
+ impl AnimationEffect {
+@@ -136,7 +242,8 @@ impl AnimationEffect {
+         let context =
+             parser_context_for_document(document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
+         Parser::new(easing)
+-            .parse_entirely(|input| TimingFunction::parse(&context, input))
++            .parse_entirely(|input| SpecifiedTimingFunction::parse(&context, input))
++            .map(|easing| easing.to_computed_value_without_context())
+             .map_err(|_| Error::Type(c"Invalid easing function".to_owned()))
+     }
+ 
+@@ -279,20 +386,24 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+             parent.fill = FillMode::None;
+         }
+ 
++        let animation = self.associated_animation.get();
++        let local_time = animation
++            .as_ref()
++            .and_then(|animation| animation.current_time())
++            .and_then(Finite::new);
++        let progress = animation.as_ref().and_then(|animation| {
++            timing.iteration_progress(*local_time?, *animation.PlaybackRate() < 0.0)
++        });
++
+         ComputedEffectTiming {
+             parent,
+             // A top-level effect starts at zero, independent of its delay.
+             startTime: Some(Finite::default()),
+             endTime: Some(timing.end_time()),
+             activeDuration: Some(timing.active_duration()),
+-            localTime: Some(
+-                self.associated_animation
+-                    .get()
+-                    .and_then(|animation| animation.current_time())
+-                    .and_then(Finite::new),
+-            ),
+-            progress: Some(None),
+-            currentIteration: Some(None),
++            localTime: Some(local_time),
++            progress: Some(progress.as_ref().map(|sample| sample.progress)),
++            currentIteration: Some(progress.map(|sample| sample.iteration)),
+         }
+     }
+ 

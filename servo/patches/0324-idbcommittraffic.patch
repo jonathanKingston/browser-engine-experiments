@@ -1,0 +1,630 @@
+Subject: [PATCH] servo: Send the commit once script has finished queuing work
+
+diff --git a/components/script/dom/indexeddb/idbfactory.rs b/components/script/dom/indexeddb/idbfactory.rs
+index 45d7d71582d0bf5b2fda38c0134728cffa89082e..92493faf3019f24ee40bae22bd9b91a81db674c0 100644
+--- a/components/script/dom/indexeddb/idbfactory.rs
++++ b/components/script/dom/indexeddb/idbfactory.rs
+@@ -158,24 +158,6 @@ impl IDBFactory {
+         true
+     }
+ 
+-    pub(crate) fn maybe_commit_txn(&self, cx: &mut JSContext, db_name: &str, txn_serial: u64) {
+-        let key = DBName(db_name.to_string());
+-        let snapshot: Vec<DomRoot<IDBTransaction>> = {
+-            let map = self.indexeddb_transactions.borrow();
+-            let Some(bucket) = map.get(&key) else {
+-                return;
+-            };
+-            bucket.iter().map(|t| DomRoot::from_ref(&**t)).collect()
+-        };
+-
+-        for txn in snapshot {
+-            if txn.get_serial_number() == txn_serial {
+-                txn.maybe_commit(cx);
+-                break;
+-            }
+-        }
+-    }
+-
+     /// <https://w3c.github.io/IndexedDB/#dom-idbrequest-transaction>
+     /// Clear IDBOpenDBRequest.transaction once the upgrade transaction is finished.
+     pub(crate) fn clear_open_request_transaction_for_txn(&self, transaction: &IDBTransaction) {
+@@ -384,16 +366,6 @@ impl IDBFactory {
+             ConnectionMsg::UpdateInlineKey(update) => {
+                 IDBObjectStore::update_inline_key(cx, &self.global(), *update);
+             },
+-            ConnectionMsg::TxnMaybeCommit { db_name, txn } => {
+-                let factory = Trusted::new(self);
+-                self.global()
+-                    .task_manager()
+-                    .dom_manipulation_task_source()
+-                    .queue(task!(indexeddb_maybe_commit_txn: move |cx| {
+-                        let factory = factory.root();
+-                        factory.maybe_commit_txn(cx, &db_name, txn);
+-                    }));
+-            },
+         }
+     }
+ 
+diff --git a/components/script/dom/indexeddb/idbrequest.rs b/components/script/dom/indexeddb/idbrequest.rs
+index 4be82c6d0b840e6d7f821c6796d08bde30ed2e8a..f056c5c020005535fe7a02e3973d8b8cac0abf00 100644
+--- a/components/script/dom/indexeddb/idbrequest.rs
++++ b/components/script/dom/indexeddb/idbrequest.rs
+@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{GenericSend, SendError};
+ use storage_traits::indexeddb::{
+     AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
+-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
++    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult,
+ };
+ use stylo_atoms::Atom;
+ 
+@@ -188,30 +188,17 @@ impl IdbResult {
+ }
+ 
+ impl RequestListener {
+-    fn send_request_handled(cx: &mut JSContext, transaction: &IDBTransaction, request_id: u64) {
++    /// <https://w3c.github.io/IndexedDB/#transaction-lifetime>
++    fn finish_request(cx: &mut JSContext, transaction: &IDBTransaction, request_id: u64) {
++        transaction.request_finished();
+         if transaction.is_finished() {
+             return;
+         }
+-        let global = transaction.global();
+-        // https://w3c.github.io/IndexedDB/#transaction-lifecycle
+-        // A transaction is inactive after control returns to the event loop and
+-        // when events are not being dispatched. We call this after dispatching
+-        // the request event, so the backend can reevaluate commit eligibility.
+-        let send_result = global.storage_threads().send(IndexedDBThreadMsg::Sync(
+-            SyncOperation::RequestHandled {
+-                origin: global.origin().immutable().clone(),
+-                db_name: String::from(transaction.get_db_name()),
+-                txn: transaction.get_serial_number(),
+-                request_id,
+-            },
+-        ));
+-        if send_result.is_err() {
+-            error!("Failed to send SyncOperation::RequestHandled");
+-        }
++        // Only script knows when the handler returned and whether it
++        // queued another request. Send a commit once the transaction is
++        // ready. The backend waits for any outstanding batch or earlier
++        // transaction before completing it.
+         transaction.mark_request_handled(request_id);
+-
+-        // This request's result has been handled by script, the
+-        // transaction might finally be ready to auto-commit.
+         transaction.maybe_commit(cx);
+     }
+ 
+@@ -287,9 +274,7 @@ impl RequestListener {
+                     transaction.request_backend_abort();
+                 }
+             }
+-            transaction.request_finished();
+-
+-            Self::send_request_handled(cx, &transaction, self.request_id);
++            Self::finish_request(cx, &transaction, self.request_id);
+         } else if let Err(error) = result {
+             // Substep 2
+             Self::handle_async_request_error(
+@@ -378,8 +363,7 @@ impl RequestListener {
+                 transaction.request_backend_abort();
+             }
+         }
+-        transaction.request_finished();
+-        Self::send_request_handled(cx, &transaction, request_id);
++        Self::finish_request(cx, &transaction, request_id);
+     }
+ }
+ 
+@@ -768,7 +752,6 @@ impl IDBRequest {
+                 String::from(transaction.get_db_name()),
+                 String::from(store.get_name()),
+                 transaction.get_serial_number(),
+-                request_id,
+                 transaction_mode,
+                 operation,
+             ))
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index e2666b10213d226217cbd17c9edfcb41889aa6a6..4f1ed4673ee05500032f4a3532a0bb76a4450d3f 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -605,8 +605,6 @@ pub enum ConnectionMsg {
+     },
+     /// Re-inject an inline key after a preceding write changed the counter.
+     UpdateInlineKey(Box<InlineKeyUpdate>),
+-    /// Ask script to recheck whether a transaction can commit now.
+-    TxnMaybeCommit { db_name: String, txn: u64 },
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+@@ -667,19 +665,6 @@ pub enum SyncOperation {
+         txn: u64,
+         committed: bool,
+     },
+-    /// <https://w3c.github.io/IndexedDB/#transaction-lifetime
+-    /// Step 3:
+-    /// When each request associated with a transaction is processed,
+-    /// a success or error event will be fired. While the event is
+-    /// being dispatched, the transaction state is set to active, allowing
+-    /// additional requests to be made against the transaction. Once the
+-    /// event dispatch is complete, the transaction’s state is set to inactive again.
+-    RequestHandled {
+-        origin: ImmutableOrigin,
+-        db_name: String,
+-        txn: u64,
+-        request_id: u64,
+-    },
+     CreateTransaction {
+         sender: GenericSender<BackendResult<u64>>,
+         origin: ImmutableOrigin,
+@@ -688,12 +673,6 @@ pub enum SyncOperation {
+         mode: IndexedDBTxnMode,
+         scope: Vec<String>,
+     },
+-    /// Request script to recheck transaction commit eligibility.
+-    TxnMaybeCommit {
+-        origin: ImmutableOrigin,
+-        db_name: String,
+-        txn: u64,
+-    },
+     TransactionFinished {
+         origin: ImmutableOrigin,
+         db_name: String,
+@@ -765,7 +744,6 @@ pub enum IndexedDBThreadMsg {
+         String, // Database
+         String, // ObjectStore
+         u64,    // Serial number of the transaction that requests this operation
+-        u64,    // Monotonic request id in the transaction
+         IndexedDBTxnMode,
+         AsyncOperation,
+     ),
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 9076f73797f500d58eb03ad1e963485d761ae283..6bacee72a0c066c188fb2240f68b101f5d2b0b40 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -109,8 +109,6 @@ struct IndexedDBEnvironment<E: KvsEngine> {
+     running_readwrite: Option<u64>,
+     writer: Option<DatabaseWriter<E::WriteTransaction>>,
+     running_readonly: HashSet<u64>,
+-    handled_next_unhandled_request_id: FxHashMap<u64, u64>,
+-    handled_pending: FxHashMap<u64, HashSet<u64>>,
+     pending_commit_callbacks: FxHashMap<u64, Vec<GenericCallback<TxnCompleteMsg>>>,
+     pending_abort_callbacks: FxHashMap<u64, Vec<GenericCallback<TxnCompleteMsg>>>,
+ }
+@@ -134,8 +132,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             running_readwrite: None,
+             writer: None,
+             running_readonly: HashSet::new(),
+-            handled_next_unhandled_request_id: FxHashMap::default(),
+-            handled_pending: FxHashMap::default(),
+             pending_commit_callbacks: FxHashMap::default(),
+             pending_abort_callbacks: FxHashMap::default(),
+         }
+@@ -466,6 +462,50 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         })
+     }
+ 
++    fn finish_batch(
++        &mut self,
++        origin: &ImmutableOrigin,
++        db_name: &str,
++        txn: u64,
++        result: BackendResult<()>,
++    ) {
++        if self.is_committing_writer(txn) {
++            self.release_writer(txn);
++            self.send_commit_results(origin, db_name, txn, result);
++            self.schedule_transactions(origin.clone(), db_name);
++            return;
++        }
++        if self.running_readwrite == Some(txn) {
++            self.running_readwrite = None;
++        } else {
++            self.running_readonly.remove(&txn);
++        }
++
++        // A failed index population aborts the upgrade. The schema
++        // callback already reports the original error.
++        if result.is_err() &&
++            let Some(transaction) = self.transactions.get_mut(&txn)
++        {
++            for request in transaction.requests.drain(..) {
++                request.operation.notify_error(BackendError::Abort);
++            }
++        }
++        if self.abort(origin, db_name, txn) {
++            return;
++        }
++        if result.is_err() {
++            self.abort_transaction(txn);
++            return;
++        }
++
++        // Script can request a commit before the final worker batch
++        // completes. Run any queued operations before resuming it.
++        self.schedule_transactions(origin.clone(), db_name);
++        if self.pending_commit_callbacks.contains_key(&txn) && self.can_commit_now(txn) {
++            self.resume_commit(origin, db_name, txn);
++        }
++    }
++
+     fn is_committing_writer(&self, txn: u64) -> bool {
+         self.writer
+             .as_ref()
+@@ -502,32 +542,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         }
+     }
+ 
+-    fn mark_request_handled(&mut self, txn: u64, request_id: u64) {
+-        let current = self
+-            .handled_next_unhandled_request_id
+-            .get(&txn)
+-            .copied()
+-            .unwrap_or(0);
+-        if request_id == current {
+-            let mut next = current + 1;
+-            if let Some(pending) = self.handled_pending.get_mut(&txn) {
+-                while pending.remove(&next) {
+-                    next += 1;
+-                }
+-                if pending.is_empty() {
+-                    self.handled_pending.remove(&txn);
+-                }
+-            }
+-            self.handled_next_unhandled_request_id.insert(txn, next);
+-        } else if request_id > current {
+-            self.handled_pending
+-                .entry(txn)
+-                .or_default()
+-                .insert(request_id);
+-        }
+-    }
+-
+-    fn can_notify_txn_maybe_commit(&self, txn: u64) -> bool {
++    fn can_commit_now(&self, txn: u64) -> bool {
+         if self.running_readwrite == Some(txn) ||
+             self.running_readonly.contains(&txn) ||
+             self.is_committing_writer(txn)
+@@ -540,11 +555,8 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         }
+         self.transactions
+             .get(&txn)
+-            .is_some_and(|t| t.requests.is_empty())
+-    }
+-
+-    fn can_commit_now(&self, txn: u64) -> bool {
+-        self.can_start_by_spec(txn) && self.can_notify_txn_maybe_commit(txn)
++            .is_some_and(|t| t.requests.is_empty()) &&
++            self.can_start_by_spec(txn)
+     }
+ 
+     fn queue_pending_commit_callback(
+@@ -586,19 +598,29 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         }
+     }
+ 
+-    fn maybe_commit_candidates(&self) -> Vec<u64> {
+-        let mut candidates: Vec<(u64, u64)> = self
+-            .txn_info
+-            .iter()
+-            .filter_map(|(txn, info)| {
+-                if !info.live || !self.can_commit_now(*txn) {
+-                    return None;
+-                }
+-                Some((*txn, info.created_seq))
++    /// Script has already dispatched all request events for these
++    /// transactions. Resume commits that were waiting on earlier work
++    /// in creation order, without polling other open connections.
++    fn resume_pending_commits(&mut self, origin: &ImmutableOrigin, db_name: &str) {
++        let mut candidates: Vec<_> = self
++            .pending_commit_callbacks
++            .keys()
++            .filter_map(|&txn| {
++                let info = self.txn_info.get(&txn)?;
++                self.can_commit_now(txn).then_some((info.created_seq, txn))
+             })
+             .collect();
+-        candidates.sort_by_key(|(_, created_seq)| *created_seq);
+-        candidates.into_iter().map(|(txn, _)| txn).collect()
++        candidates.sort_unstable();
++        for (_, txn) in candidates {
++            self.resume_commit(origin, db_name, txn);
++        }
++    }
++
++    fn resume_commit(&mut self, origin: &ImmutableOrigin, db_name: &str, txn: u64) {
++        if !self.start_write_commit(origin, db_name, txn) {
++            let result = self.commit_transaction(txn);
++            self.send_commit_results(origin, db_name, txn, result);
++        }
+     }
+ 
+     /// <https://w3c.github.io/IndexedDB/#commit-transaction>
+@@ -627,8 +649,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             self.running_readwrite = None;
+         }
+         self.running_readonly.remove(&txn);
+-        self.handled_next_unhandled_request_id.remove(&txn);
+-        self.handled_pending.remove(&txn);
+         self.pending_commit_callbacks.remove(&txn);
+         self.pending_abort_callbacks.remove(&txn);
+     }
+@@ -694,8 +714,6 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+             self.running_readwrite = None;
+         }
+         self.running_readonly.remove(&txn);
+-        self.handled_next_unhandled_request_id.remove(&txn);
+-        self.handled_pending.remove(&txn);
+         self.pending_commit_callbacks.remove(&txn);
+     }
+ 
+@@ -1068,15 +1086,7 @@ impl IndexedDBManager {
+                 IndexedDBThreadMsg::Sync(operation) => {
+                     self.handle_sync_operation(operation);
+                 },
+-                IndexedDBThreadMsg::Async(
+-                    origin,
+-                    db_name,
+-                    store_name,
+-                    txn,
+-                    _request_id,
+-                    mode,
+-                    operation,
+-                ) => {
++                IndexedDBThreadMsg::Async(origin, db_name, store_name, txn, mode, operation) => {
+                     if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
+                         // Queues an operation for a transaction without starting it
+                         db.queue_operation(&store_name, txn, mode, operation);
+@@ -1091,66 +1101,22 @@ impl IndexedDBManager {
+                 } => {
+                     let mut detached = false;
+                     let mut detached_upgrade = None;
+-                    let should_notify = self
+-                        .get_database_mut(origin.clone(), db_name.clone())
+-                        .is_some_and(|db| {
+-                            if let Some(info) = db.txn_info.get(&txn) &&
+-                                info.detached
+-                            {
+-                                if info.mode == IndexedDBTxnMode::Versionchange {
+-                                    // A dispatched COMMIT may have crossed the
+-                                    // point at which it could still be aborted.
+-                                    detached_upgrade =
+-                                        Some(db.is_committing_writer(txn) && result.is_ok());
+-                                }
+-                                db.finish_transaction(txn);
+-                                detached = true;
+-                                return false;
+-                            }
+-                            if db.is_committing_writer(txn) {
+-                                db.release_writer(txn);
+-                                db.send_commit_results(&origin, &db_name, txn, result);
+-                                db.schedule_transactions(origin.clone(), &db_name);
+-                                return false;
+-                            }
+-                            // Decide which running flag to clear based on txn mode.
+-                            let mode = db.transactions.get(&txn).map(|t| t.mode.clone());
+-
+-                            match mode {
+-                                Some(IndexedDBTxnMode::Readonly) => {
+-                                    db.running_readonly.remove(&txn);
+-                                },
+-                                Some(_) if db.running_readwrite == Some(txn) => {
+-                                    db.running_readwrite = None;
+-                                },
+-                                Some(_) => {},
+-                                None => {
+-                                    // txn might have been aborted/removed; nothing to clear
+-                                },
+-                            }
+-
+-                            // A failed index population aborts the upgrade. The
+-                            // schema callback already reports the original error.
+-                            if result.is_err() &&
+-                                let Some(transaction) = db.transactions.get_mut(&txn)
+-                            {
+-                                for request in transaction.requests.drain(..) {
+-                                    request.operation.notify_error(BackendError::Abort);
+-                                }
+-                            }
+-                            if db.abort(&origin, &db_name, txn) {
+-                                return false;
+-                            }
+-                            if result.is_err() {
+-                                db.abort_transaction(txn);
+-                                return false;
++                    if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
++                        if let Some(info) = db.txn_info.get(&txn) &&
++                            info.detached
++                        {
++                            if info.mode == IndexedDBTxnMode::Versionchange {
++                                // A dispatched COMMIT may have crossed the
++                                // point at which it could still be aborted.
++                                detached_upgrade =
++                                    Some(db.is_committing_writer(txn) && result.is_ok());
+                             }
+-
+-                            // If more requests were queued while this batch was running,
+-                            // schedule again now.
+-                            db.schedule_transactions(origin.clone(), &db_name);
+-                            db.can_notify_txn_maybe_commit(txn)
+-                        });
++                            db.finish_transaction(txn);
++                            detached = true;
++                        } else {
++                            db.finish_batch(&origin, &db_name, txn, result);
++                        }
++                    }
+ 
+                     // A close and delete can be queued while the last requests
+                     // are executing on a worker. Deliver any deferred commit
+@@ -1170,12 +1136,6 @@ impl IndexedDBManager {
+                             );
+                         }
+                         self.resume_transactions(origin, db_name);
+-                    } else if should_notify {
+-                        self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
+-                            origin,
+-                            db_name,
+-                            txn,
+-                        });
+                     }
+                     if let Some(key) = queue_key {
+                         self.advance_pending_delete(key);
+@@ -1211,32 +1171,12 @@ impl IndexedDBManager {
+         }
+     }
+ 
+-    fn dispatch_txn_maybe_commit(&self, origin: ImmutableOrigin, db_name: String, txn: u64) {
+-        let key = IndexedDBDescription {
+-            origin,
+-            name: db_name.clone(),
+-        };
+-        let Some(connections) = self.connections.get(&key) else {
+-            return;
+-        };
+-        // A closing connection still needs commit notifications until
+-        // the last of its transactions has finished.
+-        for connection in connections.values() {
+-            let _ = connection.sender.send(ConnectionMsg::TxnMaybeCommit {
+-                db_name: db_name.clone(),
+-                txn,
+-            });
+-        }
+-    }
+-
+     fn resume_transactions(&mut self, origin: ImmutableOrigin, db_name: String) {
+         let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) else {
+             return;
+         };
+         db.schedule_transactions(origin.clone(), &db_name);
+-        for candidate in db.maybe_commit_candidates() {
+-            self.handle_txn_maybe_commit(origin.clone(), db_name.clone(), candidate);
+-        }
++        db.resume_pending_commits(&origin, &db_name);
+         // An abort between batches can release the last writer without
+         // another worker completion to restart a waiting delete.
+         if !self.connection_queues.is_empty() {
+@@ -1258,27 +1198,6 @@ impl IndexedDBManager {
+         }
+     }
+ 
+-    fn handle_txn_maybe_commit(&mut self, origin: ImmutableOrigin, db_name: String, txn: u64) {
+-        let key = IndexedDBDescription {
+-            origin: origin.clone(),
+-            name: db_name.clone(),
+-        };
+-        let Some(db) = self.databases.get_mut(&key) else {
+-            return;
+-        };
+-        if !db.can_commit_now(txn) {
+-            return;
+-        }
+-        if !db.pending_commit_callbacks.contains_key(&txn) {
+-            self.dispatch_txn_maybe_commit(origin, db_name, txn);
+-            return;
+-        }
+-        if !db.start_write_commit(&origin, &db_name, txn) {
+-            let result = db.commit_transaction(txn);
+-            db.send_commit_results(&origin, &db_name, txn, result);
+-        }
+-    }
+-
+     /// Handle when an upgrade transaction finishes in script.
+     fn handle_upgrade_transaction_finished(
+         &mut self,
+@@ -2461,42 +2380,6 @@ impl IndexedDBManager {
+             } => {
+                 self.handle_upgrade_transaction_finished(db_name, origin, txn, committed);
+             },
+-            SyncOperation::RequestHandled {
+-                origin,
+-                db_name,
+-                txn,
+-                request_id,
+-            } => {
+-                // https://w3c.github.io/IndexedDB/#transaction-lifecycl
+-                // The implementation must attempt to commit an inactive transaction
+-                // when all requests placed against the transaction have completed
+-                // and their returned results handled, no new requests have been
+-                // placed against the transaction, and the transaction has not been aborted
+-
+-                let should_notify = if let Some(db) =
+-                    self.get_database_mut(origin.clone(), db_name.clone()) &&
+-                    db.transactions.contains_key(&txn)
+-                {
+-                    db.mark_request_handled(txn, request_id);
+-                    db.can_notify_txn_maybe_commit(txn)
+-                } else {
+-                    false
+-                };
+-                if should_notify {
+-                    self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
+-                        origin,
+-                        db_name,
+-                        txn,
+-                    });
+-                }
+-            },
+-            SyncOperation::TxnMaybeCommit {
+-                origin,
+-                db_name,
+-                txn,
+-            } => {
+-                self.handle_txn_maybe_commit(origin, db_name, txn);
+-            },
+             SyncOperation::TransactionFinished {
+                 origin,
+                 db_name,
+@@ -2925,6 +2808,50 @@ mod tests {
+         assert!(env.indexes("not_books").is_err());
+     }
+ 
++    #[test]
++    fn test_deferred_commits_wait_for_earlier_transactions_and_running_batches() {
++        use profile_traits::generic_callback::GenericCallback;
++        use storage_traits::indexeddb::TxnCompleteMsg;
++
++        let (_directory, mut env) = test_environment();
++        for txn in [1, 2, 3] {
++            env.register_transaction(
++                txn,
++                IndexedDBTxnMode::Readwrite,
++                vec!["books".into()],
++                None,
++                None,
++            );
++        }
++        for txn in [2, 3] {
++            let (sender, receiver) = std::sync::mpsc::channel();
++            let callback = GenericCallback::new(move |message: Result<TxnCompleteMsg, _>| {
++                let _ = sender.send(message.ok().map(|msg| (msg.txn, msg.result)));
++            })
++            .unwrap();
++            if txn == 3 {
++                env.running_readwrite = Some(txn);
++            }
++            env.queue_pending_commit_callback(txn, callback);
++            env.resume_pending_commits(&test_origin(), "test_db");
++            assert!(env.pending_commit_callbacks.contains_key(&txn));
++            if txn == 2 {
++                env.finish_transaction(1);
++                env.resume_pending_commits(&test_origin(), "test_db");
++            } else {
++                env.finish_batch(&test_origin(), "test_db", txn, Ok(()));
++            }
++            assert!(env.pending_commit_callbacks.is_empty());
++            assert_eq!(
++                receiver
++                    .recv_timeout(std::time::Duration::from_secs(10))
++                    .unwrap(),
++                Some((txn, Ok(())))
++            );
++            env.finish_transaction(txn);
++        }
++    }
++
+     #[test]
+     fn test_aborted_transaction_rejects_late_operations() {
+         use profile_traits::generic_callback::GenericCallback;

@@ -1,0 +1,434 @@
+Subject: [PATCH] servo: Defer line breaks inside avoiding inline boxes
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 38c69ba1b603c45bf2dd8438007c8af26d3c6f4d..fb866cc32c7c79f969fb7558886723ff0283dd39 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -134,6 +134,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.word-break.break-word.enabled",
+         preferences.layout_css_word_break_break_word_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.wrap-inside.enabled",
++        preferences.layout_css_wrap_inside_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.writing-mode.enabled",
+         preferences.layout_css_writing_mode_enabled
+@@ -409,6 +413,7 @@ pub struct Preferences {
+     pub layout_css_text_indent_keywords_enabled: bool,
+     pub layout_css_webkit_text_fill_color_enabled: bool,
+     pub layout_css_word_break_break_word_enabled: bool,
++    pub layout_css_wrap_inside_enabled: bool,
+     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
+     pub layout_css_writing_mode_enabled: bool,
+     pub layout_style_sharing_cache_enabled: bool,
+@@ -678,6 +683,7 @@ impl Preferences {
+             layout_css_text_indent_keywords_enabled: false,
+             layout_css_webkit_text_fill_color_enabled: false,
+             layout_css_word_break_break_word_enabled: false,
++            layout_css_wrap_inside_enabled: false,
+             layout_css_writing_mode_enabled: false,
+             layout_style_sharing_cache_enabled: true,
+             // TODO(mrobinson): This should likely be based on the number of processors.
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 5c717ed92e0a5385f3395e670f119b052fa4b738..19b30655b58de27185213959ad1072fd77595461 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -81,6 +81,7 @@ mod small_kana;
+ pub mod text_run;
+ pub mod text_transform;
+ mod typeset_orientation;
++mod wrap_inside;
+ 
+ use std::cell::{Cell, OnceCell};
+ use std::mem;
+@@ -1023,6 +1024,7 @@ struct InlineFormattingContextLayout<'layout_data> {
+ 
+     /// Information about the unbreakable line segment currently being laid out into [`LineItem`]s.
+     current_line_segment: UnbreakableSegmentUnderConstruction,
++    wrap_opportunities: Option<Box<wrap_inside::WrapOpportunities>>,
+ 
+     /// After a forced line break (for instance from a `<br>` element) we wait to actually
+     /// break the line until seeing more content. This allows ongoing inline boxes to finish,
+@@ -1116,6 +1118,7 @@ impl InlineFormattingContextLayout<'_> {
+         let style_text = style.get_inherited_text();
+         self.white_space_collapse = style_text.white_space_collapse;
+         self.text_wrap_mode = style_text.text_wrap_mode;
++        self.update_wrap_depth();
+     }
+ 
+     fn processing_br_element(&self) -> bool {
+@@ -1162,6 +1165,7 @@ impl InlineFormattingContextLayout<'_> {
+             );
+         }
+ 
++        self.enter_wrap_box(&inline_box_state.base.style);
+         let inline_box_state = Rc::new(inline_box_state);
+         let pbm_inline_start = inline_box_state.pbm_inline_start();
+         self.current_line_segment.inline_size += pbm_inline_start;
+@@ -1200,6 +1204,8 @@ impl InlineFormattingContextLayout<'_> {
+             .max_block_size
+             .max_assign(&inline_box_state.base.nested_strut_block_sizes);
+ 
++        self.leave_wrap_box(&inline_box_state.base.style);
++
+         // If the inline box that we just finished had any content at all, we want to propagate
+         // the `white-space` property of its parent to future inline children. This is because
+         // when a soft wrap opportunity is defined by the boundary between two elements, the
+@@ -1744,11 +1750,7 @@ impl InlineFormattingContextLayout<'_> {
+         // If the current portion of the unbreakable segment does not fit on the current line
+         // we need to put it on a new line *before* actually triggering the hard line break.
+         if !self.unbreakable_segment_fits_on_line() {
+-            self.rewind_trailing_inline_box_starts();
+-            self.process_line_break(
+-                false, /* forced_line_break */
+-                false, /* for_block_level */
+-            );
++            self.break_at_preferred_opportunity();
+         }
+ 
+         // Defer the actual line break until we've cleared all ending inline boxes.
+@@ -2048,18 +2050,19 @@ impl InlineFormattingContextLayout<'_> {
+             return;
+         }
+         if !self.unbreakable_segment_fits_on_line() {
+-            self.rewind_trailing_inline_box_starts();
+-            self.process_line_break(
+-                false, /* forced_line_break */
+-                false, /* for_block_level */
+-            );
++            self.break_at_preferred_opportunity();
+         }
+-        self.commit_current_segment_to_line();
++        self.accept_soft_wrap();
+     }
+ 
+     /// Commit the current unbreakable segment to the current line. In addition, this will
+     /// place all floats in the unbreakable segment and expand the line dimensions.
+     fn commit_current_segment_to_line(&mut self) {
++        self.commit_deferred_segments();
++        self.commit_segment();
++    }
++
++    fn commit_segment(&mut self) {
+         // Take a snapshot of the IFC layout's current cloneable PBM. This ensures that the
+         // line reflects the reality of *only* the committed segments.
+         self.current_line.cloneable_inline_box_pbm_size = self.cloneable_inline_box_pbm_size;
+@@ -2077,33 +2080,7 @@ impl InlineFormattingContextLayout<'_> {
+ 
+         let potential_line_length = self.hypothetical_line_size().inline;
+ 
+-        let old_removable_space =
+-            std::mem::take(&mut self.current_line.trailing_removable_white_space);
+-        let old_hangable_space =
+-            std::mem::take(&mut self.current_line.trailing_hangable_white_space);
+-        let mut new_removable_space = self.current_line_segment.trailing_removable_white_space;
+-        let mut new_hangable_space = self.current_line_segment.trailing_hangable_white_space;
+-
+-        // If the white space of the current line is not incorporated into the content by the
+-        // new segment, add it to the segment's white space values.
+-        if !self.current_line_segment.incorporates_trailing_white_space {
+-            // When hangable space follows space previously considered removable, it can
+-            // no longer be trimmed from the end of the line, but it can hang.
+-            if new_hangable_space > Au::zero() {
+-                new_hangable_space += old_removable_space;
+-            } else {
+-                new_removable_space += old_removable_space;
+-            }
+-            new_hangable_space += old_hangable_space;
+-        }
+-
+-        self.current_line.trailing_hangable_white_space = new_hangable_space;
+-        self.current_line.trailing_removable_white_space = new_removable_space;
+-
+-        self.current_line.inline_position += self.current_line_segment.inline_size;
+-        self.current_line.max_block_size = self
+-            .current_line_max_block_size_including_nested_containers()
+-            .max(&self.current_line_segment.max_block_size);
++        self.extend_line_measurements();
+ 
+         // Place all floats in this unbreakable segment.
+         let mut segment_items = mem::take(&mut self.current_line_segment.line_items);
+@@ -2148,6 +2125,36 @@ impl InlineFormattingContextLayout<'_> {
+         self.current_line_segment.reset();
+     }
+ 
++    fn extend_line_measurements(&mut self) {
++        let old_removable_space =
++            std::mem::take(&mut self.current_line.trailing_removable_white_space);
++        let old_hangable_space =
++            std::mem::take(&mut self.current_line.trailing_hangable_white_space);
++        let mut new_removable_space = self.current_line_segment.trailing_removable_white_space;
++        let mut new_hangable_space = self.current_line_segment.trailing_hangable_white_space;
++
++        // If the white space of the current line is not incorporated into the content by the
++        // new segment, add it to the segment's white space values.
++        if !self.current_line_segment.incorporates_trailing_white_space {
++            // When hangable space follows space previously considered removable, it can
++            // no longer be trimmed from the end of the line, but it can hang.
++            if new_hangable_space > Au::zero() {
++                new_hangable_space += old_removable_space;
++            } else {
++                new_removable_space += old_removable_space;
++            }
++            new_hangable_space += old_hangable_space;
++        }
++
++        self.current_line.trailing_hangable_white_space = new_hangable_space;
++        self.current_line.trailing_removable_white_space = new_removable_space;
++
++        self.current_line.inline_position += self.current_line_segment.inline_size;
++        self.current_line.max_block_size = self
++            .current_line_max_block_size_including_nested_containers()
++            .max(&self.current_line_segment.max_block_size);
++    }
++
+     #[inline]
+     fn containing_block(&self) -> &ContainingBlock<'_> {
+         self.placement_state.containing_block
+@@ -2340,6 +2347,7 @@ impl InlineFormattingContext {
+             cloneable_inline_box_pbm_size: Default::default(),
+             inline_box_states: Vec::with_capacity(self.inline_boxes.len()),
+             current_line_segment: UnbreakableSegmentUnderConstruction::new(),
++            wrap_opportunities: None,
+             force_line_break_before_new_content: false,
+             caret_placeholder: None,
+             deferred_br_clear: Clear::None,
+diff --git a/components/layout/flow/inline/overflow_wrap.rs b/components/layout/flow/inline/overflow_wrap.rs
+index f502eb98ef76d0750894a3e57a6a4fe3c5c46eef..eebee34bebea029837e6b73cef4048081ea365ea 100644
+--- a/components/layout/flow/inline/overflow_wrap.rs
++++ b/components/layout/flow/inline/overflow_wrap.rs
+@@ -116,14 +116,13 @@ impl InlineFormattingContextLayout<'_> {
+ 
+         // Committed content precedes a normal wrap opportunity. Prefer that
+         // break even if part of the word could fit on the current line.
+-        if self.current_line.has_content {
+-            self.rewind_trailing_inline_box_starts();
+-            self.process_line_break(
+-                false, /* forced_line_break */
+-                false, /* for_block_level */
+-            );
++        while self.current_line.has_content {
++            self.break_at_preferred_opportunity();
++            if advance <= self.space_for_text() {
++                return false;
++            }
+         }
+-        advance > self.space_for_text()
++        true
+     }
+ 
+     pub(super) fn wrap_overflowing_slice(
+diff --git a/components/layout/flow/inline/wrap_inside.rs b/components/layout/flow/inline/wrap_inside.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..987b80fefff3f91a30efe5b64e4ec2116bbd62e5
+--- /dev/null
++++ b/components/layout/flow/inline/wrap_inside.rs
+@@ -0,0 +1,194 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Prefer a soft break outside a `wrap-inside: avoid` box. Within nested
++//! boxes prefer the shallowest break, then the latest one at that depth.
++//! <https://drafts.csswg.org/css-text-4/#wrap-inside>
++
++use std::mem;
++
++use app_units::Au;
++use style::computed_values::wrap_inside::T as WrapInside;
++use style::properties::ComputedValues;
++
++use super::{
++    InlineFormattingContextLayout, LineBlockSizes, LineUnderConstruction,
++    UnbreakableSegmentUnderConstruction,
++};
++use crate::geom::LogicalSides1D;
++
++/// Allocated only for formatting contexts containing an avoiding inline.
++#[derive(Default)]
++pub(super) struct WrapOpportunities {
++    open: usize,
++    /// Depth at the last content, excluding opening boxes with no content yet.
++    depth: usize,
++    /// Depth of the break at the end of the committed line.
++    committed: usize,
++    saved: Option<LineMeasurements>,
++    deferred: Vec<DeferredSegment>,
++}
++
++/// Reserving space for deferred segments must not place floats or build fragments.
++struct LineMeasurements {
++    position: Au,
++    block_size: LineBlockSizes,
++    hangable: Au,
++    removable: Au,
++}
++
++impl LineMeasurements {
++    fn save(line: &LineUnderConstruction) -> Self {
++        Self {
++            position: line.inline_position,
++            block_size: line.max_block_size.clone(),
++            hangable: line.trailing_hangable_white_space,
++            removable: line.trailing_removable_white_space,
++        }
++    }
++
++    fn restore(self, line: &mut LineUnderConstruction) {
++        line.inline_position = self.position;
++        line.max_block_size = self.block_size;
++        line.trailing_hangable_white_space = self.hangable;
++        line.trailing_removable_white_space = self.removable;
++    }
++}
++
++struct DeferredSegment {
++    depth: usize,
++    segment: UnbreakableSegmentUnderConstruction,
++    cloneable: LogicalSides1D<Au>,
++}
++
++impl DeferredSegment {
++    fn swap_with(&mut self, layout: &mut InlineFormattingContextLayout) {
++        mem::swap(&mut self.segment, &mut layout.current_line_segment);
++        mem::swap(
++            &mut self.cloneable,
++            &mut layout.cloneable_inline_box_pbm_size,
++        );
++    }
++}
++
++impl InlineFormattingContextLayout<'_> {
++    pub(super) fn enter_wrap_box(&mut self, style: &ComputedValues) {
++        if style.get_box().wrap_inside == WrapInside::Avoid {
++            self.wrap_opportunities
++                .get_or_insert_with(Default::default)
++                .open += 1;
++        }
++    }
++
++    pub(super) fn leave_wrap_box(&mut self, style: &ComputedValues) {
++        if let Some(wrap) = &mut self.wrap_opportunities &&
++            style.get_box().wrap_inside == WrapInside::Avoid
++        {
++            wrap.open -= 1;
++        }
++    }
++
++    pub(super) fn update_wrap_depth(&mut self) {
++        if let Some(wrap) = &mut self.wrap_opportunities {
++            wrap.depth = wrap.open;
++        }
++    }
++
++    #[inline]
++    pub(super) fn accept_soft_wrap(&mut self) {
++        if let Some(wrap) = &self.wrap_opportunities {
++            self.accept_at_depth(wrap.depth);
++        } else {
++            self.commit_segment();
++        }
++    }
++
++    fn accept_at_depth(&mut self, depth: usize) {
++        let wrap = self.wrap_opportunities.as_mut().unwrap();
++        if !self.current_line.has_content || depth <= wrap.committed {
++            wrap.committed = depth;
++            self.commit_current_segment_to_line();
++            return;
++        }
++
++        // This segment fits, but there is a better opportunity before it.
++        // Keep the shaped items until we know which line they belong to.
++        wrap.saved
++            .get_or_insert_with(|| LineMeasurements::save(&self.current_line));
++        self.extend_line_measurements();
++        self.wrap_opportunities
++            .as_mut()
++            .unwrap()
++            .deferred
++            .push(DeferredSegment {
++                depth,
++                segment: mem::replace(
++                    &mut self.current_line_segment,
++                    UnbreakableSegmentUnderConstruction::new(),
++                ),
++                cloneable: self.cloneable_inline_box_pbm_size,
++            });
++    }
++
++    fn take_deferred_segments(&mut self) -> Option<Vec<DeferredSegment>> {
++        let wrap = self.wrap_opportunities.as_mut()?;
++        wrap.saved.take()?.restore(&mut self.current_line);
++        Some(mem::take(&mut wrap.deferred))
++    }
++
++    #[inline]
++    pub(super) fn commit_deferred_segments(&mut self) {
++        if let Some(segments) = self.take_deferred_segments() {
++            for mut pending in segments {
++                pending.swap_with(self);
++                self.commit_segment();
++                pending.swap_with(self);
++            }
++        }
++    }
++
++    #[inline]
++    pub(super) fn break_at_preferred_opportunity(&mut self) {
++        if let Some(segments) = self.take_deferred_segments() {
++            self.reconsider_deferred_segments(segments);
++        } else {
++            self.break_before_segment();
++        }
++    }
++
++    fn break_before_segment(&mut self) {
++        self.rewind_trailing_inline_box_starts();
++        self.process_line_break(
++            false, /* forced_line_break */
++            false, /* for_block_level */
++        );
++    }
++
++    fn reconsider_deferred_segments(&mut self, mut segments: Vec<DeferredSegment>) {
++        let mut remaining = Vec::new();
++        loop {
++            // Put the first deferred segment at the head of the new line.
++            // Each entry now stores the segment *following* its break.
++            for mut pending in segments.into_iter().rev() {
++                pending.swap_with(self);
++                remaining.push(pending);
++            }
++
++            self.break_before_segment();
++            // A new line can have different float constraints or indentation.
++            // Reconsider the saved opportunities without recursion or reshaping.
++            loop {
++                let Some(mut next) = remaining.pop() else {
++                    return;
++                };
++                self.accept_at_depth(next.depth);
++                next.swap_with(self);
++                if !self.unbreakable_segment_fits_on_line() {
++                    segments = self.take_deferred_segments().unwrap_or_default();
++                    break;
++                }
++            }
++        }
++    }
++}
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index f2c1e2de0785ea56694ef21e55dfed33f62edaf6..414c11592f6a983c7c397afa0796b1c4b9e0317d 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -61,6 +61,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_shapes_enabled",
+     "layout_css_text_indent_keywords_enabled",
+     "layout_css_word_break_break_word_enabled",
++    "layout_css_wrap_inside_enabled",
+     "layout_css_writing_mode_enabled",
+     "mathml_core_enabled",
+ ];

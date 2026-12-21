@@ -1,0 +1,185 @@
+Subject: [PATCH] servo: Reject operations submitted after a transaction aborts
+
+diff --git a/components/storage/indexeddb/mod.rs b/components/storage/indexeddb/mod.rs
+index 1c2b069c434f6565befc393b1643dee23d436f8c..9076f73797f500d58eb03ad1e963485d761ae283 100644
+--- a/components/storage/indexeddb/mod.rs
++++ b/components/storage/indexeddb/mod.rs
+@@ -249,45 +249,31 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         mode: IndexedDBTxnMode,
+         operation: AsyncOperation,
+     ) {
+-        if matches!(&operation, AsyncOperation::ReadWrite(_)) &&
+-            let Some(info) = self.txn_info.get_mut(&serial_number) &&
+-            info.mode == IndexedDBTxnMode::Readwrite
++        // Registration precedes every operation. On an asynchronous
++        // failure, script can still enqueue requests before receiving the
++        // abort. Never recreate a transaction whose writer was rolled back.
++        let Some(transaction) = self.transactions.get_mut(&serial_number) else {
++            operation.notify_error(BackendError::Abort);
++            return;
++        };
++        if mode != transaction.mode {
++            operation.notify_error(BackendError::Abort);
++            return;
++        }
++        if mode == IndexedDBTxnMode::Readwrite &&
++            matches!(&operation, AsyncOperation::ReadWrite(_)) &&
++            let Some(info) = self.txn_info.get_mut(&serial_number)
+         {
+             info.has_writes = true;
+         }
+-        let mut enqueue_mode = None;
+-        match self.transactions.entry(serial_number) {
+-            Entry::Occupied(mut entry) => {
+-                let transaction = entry.get_mut();
+-                let transaction_mode = transaction.mode.clone();
+-                let was_empty = transaction.requests.is_empty();
+-                transaction.requests.push_back(KvsOperation {
+-                    operation,
+-                    store_name: String::from(store_name),
+-                });
+-                if was_empty {
+-                    // If the queue was empty and we just added work, we must enqueue the txn
+-                    // even if it is currently running a prior batch. The next batch will run
+-                    // after EngineTxnBatchComplete triggers scheduling again.
+-                    enqueue_mode = Some(transaction_mode);
+-                }
+-            },
+-            Entry::Vacant(entry) => {
+-                entry
+-                    .insert(KvsTransaction {
+-                        requests: VecDeque::new(),
+-                        script: None,
+-                        mode: mode.clone(),
+-                    })
+-                    .requests
+-                    .push_back(KvsOperation {
+-                        operation,
+-                        store_name: String::from(store_name),
+-                    });
+-                enqueue_mode = Some(mode);
+-            },
+-        };
+-        if let Some(mode) = enqueue_mode {
++        let was_empty = transaction.requests.is_empty();
++        transaction.requests.push_back(KvsOperation {
++            operation,
++            store_name: store_name.into(),
++        });
++        // A previous batch can still be running. The next batch will
++        // run after EngineTxnBatchComplete triggers scheduling again.
++        if was_empty {
+             self.enqueue_txn(serial_number, &mode);
+         }
+     }
+@@ -552,10 +538,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
+         if self.queued_readonly_set.contains(&txn) || self.queued_readwrite_set.contains(&txn) {
+             return false;
+         }
+-        match self.transactions.get(&txn) {
+-            Some(t) => t.requests.is_empty(),
+-            None => true,
+-        }
++        self.transactions
++            .get(&txn)
++            .is_some_and(|t| t.requests.is_empty())
+     }
+ 
+     fn can_commit_now(&self, txn: u64) -> bool {
+@@ -2427,7 +2412,9 @@ impl IndexedDBManager {
+                 // https://w3c.github.io/IndexedDB/#commit-a-transaction
+                 // A write returns asynchronously through EngineTxnBatchComplete.
+                 // Keep its callback pending until the COMMIT has reached SQLite.
+-                if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
++                if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) &&
++                    db.transactions.contains_key(&txn)
++                {
+                     if db.can_commit_now(txn) && !db.start_write_commit(&origin, &db_name, txn) {
+                         if callback
+                             .send(TxnCompleteMsg {
+@@ -2452,14 +2439,13 @@ impl IndexedDBManager {
+                         origin,
+                         db_name: db_name.clone(),
+                         txn,
+-                        // If the database entry has already been removed, treat commit as a
+-                        // no-op success so script side completion does not spuriously abort.
+-                        result: Ok(()),
++                        // The transaction was already discarded or rolled back.
++                        result: Err(BackendError::Abort),
+                     })
+                     .is_err()
+                 {
+                     error!(
+-                        "Failed to send commit completion for missing db '{}' txn {}.",
++                        "Failed to send commit completion for missing transaction in db '{}' txn {}.",
+                         db_name, txn
+                     );
+                 }
+@@ -2487,13 +2473,15 @@ impl IndexedDBManager {
+                 // and their returned results handled, no new requests have been
+                 // placed against the transaction, and the transaction has not been aborted
+ 
+-                let should_notify =
+-                    if let Some(db) = self.get_database_mut(origin.clone(), db_name.clone()) {
+-                        db.mark_request_handled(txn, request_id);
+-                        db.can_notify_txn_maybe_commit(txn)
+-                    } else {
+-                        false
+-                    };
++                let should_notify = if let Some(db) =
++                    self.get_database_mut(origin.clone(), db_name.clone()) &&
++                    db.transactions.contains_key(&txn)
++                {
++                    db.mark_request_handled(txn, request_id);
++                    db.can_notify_txn_maybe_commit(txn)
++                } else {
++                    false
++                };
+                 if should_notify {
+                     self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
+                         origin,
+@@ -2937,6 +2925,44 @@ mod tests {
+         assert!(env.indexes("not_books").is_err());
+     }
+ 
++    #[test]
++    fn test_aborted_transaction_rejects_late_operations() {
++        use profile_traits::generic_callback::GenericCallback;
++        use storage_traits::indexeddb::{AsyncOperation, AsyncSchemaOperation, BackendError};
++
++        let (_directory, mut env) = test_environment();
++        let txn = 1;
++        let mode = IndexedDBTxnMode::Versionchange;
++        env.register_transaction(txn, mode.clone(), Vec::new(), None, None);
++        env.abort_transaction(txn);
++        // The scheduling metadata still exists until TransactionFinished.
++        assert!(env.txn_info.contains_key(&txn));
++        let (sender, receiver) = std::sync::mpsc::channel();
++        let callback = GenericCallback::new(move |message: Result<BackendError, _>| {
++            let _ = sender.send(message.ok());
++        })
++        .unwrap();
++        env.queue_operation(
++            "books",
++            txn,
++            mode,
++            AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore {
++                callback,
++                key_path: None,
++                auto_increment: false,
++            }),
++        );
++        assert_eq!(
++            receiver
++                .recv_timeout(std::time::Duration::from_secs(10))
++                .unwrap(),
++            Some(BackendError::Abort)
++        );
++        assert!(!env.transactions.contains_key(&txn));
++        assert!(env.queued_readwrite.is_empty());
++        assert!(!env.can_commit_now(txn));
++    }
++
+     #[test]
+     fn test_abort_transaction_restores_readwrite_key_generator_current_number() {
+         use profile_traits::generic_callback::GenericCallback;

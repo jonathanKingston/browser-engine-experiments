@@ -1,0 +1,203 @@
+Subject: [PATCH] servo: Notify affected frames when forward entries are discarded
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 9d4bf52a0262524d7bca97a5dbe8738fef7d4922..79904e5f760ad657469bd0fc73a7899fcddaf2c8 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -1303,6 +1303,9 @@ impl Document {
+                 let event = event.upcast::<Event>();
+                 event.set_trusted(true);
+                 window.dispatch_event_with_target_override(cx, event);
++                if let Some(history) = document.existing_history() {
++                    history.navigation_history().queue_deferred_disposals();
++                }
+             }))
+     }
+ 
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index cf8c5bd898deff365d07e58a17b8c065f1466805..8c682e70cc127f87bddef0ea41a6ae34a15b1f86 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -12,6 +12,7 @@ use js::jsapi::Heap;
+ use js::jsval::{JSVal, UndefinedValue};
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
++use rustc_hash::FxHashSet;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ use script_bindings::settings_stack::run_a_script;
+@@ -113,6 +114,7 @@ impl NavigationHistory {
+                     ongoing: MutNullableDom::default(),
+                     method: DomRefCell::new(None),
+                     upcoming: DomRefCell::default(),
++                    deferred_disposals: DomRefCell::default(),
+                     traversal: DomRefCell::default(),
+                     history_traversals: DomRefCell::default(),
+                     awaiting_history_commit: DomRefCell::default(),
+@@ -535,6 +537,74 @@ impl NavigationHistory {
+         }
+     }
+ 
++    /// A different frame's push can truncate our forward history. A push
++    /// in this document has already pruned its own entries synchronously.
++    pub(crate) fn discard_forward_entries(&self, cx: &mut JSContext, states: &[HistoryStateId]) {
++        let disposed: Vec<_> = {
++            let mut entries = self.entries.borrow_mut();
++            let keep = self.current.get() + 1;
++            if keep >= entries.len() || states.is_empty() {
++                return;
++            }
++
++            // A newer push may have created a different forward branch
++            // before this message arrived. Only remove the matching suffix.
++            let ids: FxHashSet<_> = states.iter().copied().collect();
++            let start = entries[keep..]
++                .iter()
++                .rposition(|item| item.state_id.is_none_or(|id| !ids.contains(&id)))
++                .map_or(keep, |offset| keep + offset + 1);
++            entries
++                .drain(start..)
++                .filter_map(|item| item.entry.get())
++                .collect()
++        };
++
++        if disposed.is_empty() {
++            return;
++        }
++        let Some(navigation) = self.navigation.get() else {
++            return;
++        };
++        for entry in &disposed {
++            entry.remove_from_entries();
++        }
++        if !navigation.global().as_window().Document().is_fully_active() {
++            navigation
++                .deferred_disposals
++                .borrow_mut()
++                .extend(disposed.iter().map(|entry| Dom::from_ref(&**entry)));
++            return;
++        }
++        navigation.dispose_forward_entries(cx, disposed);
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#update-the-navigation-api-entries-for-reactivation>
++    pub(crate) fn queue_deferred_disposals(&self) {
++        let Some(navigation) = self.navigation.get() else {
++            return;
++        };
++        if navigation.deferred_disposals.borrow().is_empty() {
++            return;
++        }
++        let target = Trusted::new(&*navigation);
++        let task = task!(dispose_history_entries: move |cx| {
++            let navigation = target.root();
++            let entries = navigation
++                .deferred_disposals
++                .borrow_mut()
++                .drain(..)
++                .map(|entry| entry.as_rooted())
++                .collect();
++            navigation.dispose_forward_entries(cx, entries);
++        });
++        navigation
++            .global()
++            .task_manager()
++            .navigation_and_traversal_task_source()
++            .queue(task);
++    }
++
+     pub(super) fn record_scroll(&self, window: &Window, mode: ScrollRestoration) {
+         if let Some(item) = self.entries.borrow_mut().get_mut(self.current.get()) {
+             item.scroll = Some(HistoryScroll {
+@@ -723,6 +793,7 @@ pub(crate) struct Navigation {
+     ongoing: MutNullableDom<NavigateEvent>,
+     method: DomRefCell<Option<OngoingMethod>>,
+     upcoming: DomRefCell<Vec<UpcomingTraversal>>,
++    deferred_disposals: DomRefCell<Vec<Dom<NavigationHistoryEntry>>>,
+     #[no_trace]
+     #[ignore_malloc_size_of = "Opaque UUID"]
+     traversal: DomRefCell<Option<TraversalId>>,
+@@ -1195,17 +1266,21 @@ impl Navigation {
+             {
+                 self.run_handlers(cx, event);
+             }
+-            for entry in disposed {
+-                entry
+-                    .upcast::<EventTarget>()
+-                    .fire_event(cx, Atom::from("dispose"));
+-            }
++            Self::fire_dispose(cx, disposed);
+             if let Some(transition) = transition {
+                 transition.commit(cx);
+             }
+         });
+     }
+ 
++    fn fire_dispose(cx: &mut JSContext, disposed: Vec<DomRoot<NavigationHistoryEntry>>) {
++        for entry in disposed {
++            entry
++                .upcast::<EventTarget>()
++                .fire_event(cx, Atom::from("dispose"));
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#navigate-event-intercept-commit-handler-steps>
+     fn run_handlers(&self, cx: &mut CurrentRealm, event: &NavigateEvent) {
+         let promises = event.run_handlers(cx);
+@@ -1247,6 +1322,24 @@ impl Navigation {
+         }
+     }
+ 
++    fn dispose_forward_entries(
++        &self,
++        cx: &mut JSContext,
++        disposed: Vec<DomRoot<NavigationHistoryEntry>>,
++    ) {
++        // A precommit handler can remain pending indefinitely. Abort only
++        // the traversal whose target was removed, before dispose can start
++        // another navigation.
++        if let Some(event) = self.ongoing.get() {
++            let destination = event.Destination();
++            if disposed.iter().any(|entry| destination.targets(entry)) {
++                self.ongoing.clear();
++                self.abort(cx, &event);
++            }
++        }
++        Self::fire_dispose(cx, disposed);
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#inner-navigate-event-firing-algorithm>
+     fn dispatch_navigate(&self, cx: &mut JSContext, event: &NavigateEvent) -> bool {
+         self.transition.clear();
+diff --git a/components/script/dom/window/navigationdestination.rs b/components/script/dom/window/navigationdestination.rs
+index ed76c5262c0214f56ea3bb5804f0a54babb1166f..334211604d86a5648461254c4edf3d226959ba29 100644
+--- a/components/script/dom/window/navigationdestination.rs
++++ b/components/script/dom/window/navigationdestination.rs
+@@ -72,6 +72,10 @@ impl NavigationDestination {
+         }
+     }
+ 
++    pub(super) fn targets(&self, entry: &NavigationHistoryEntry) -> bool {
++        self.entry.as_deref() == Some(entry)
++    }
++
+     pub(super) fn url(&self) -> ServoUrl {
+         self.url.borrow().clone()
+     }
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 256764944fa5d3d5f343ef901f547015d9b4e8fa..cd6761b3f2a202f1ef491d8f8e7a108a0376e8d8 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3267,7 +3267,11 @@ impl ScriptThread {
+         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
+             return warn!("update history state after pipeline {pipeline_id} closed.",);
+         };
+-        window.History(cx).remove_states(history_states);
++        let history = window.History(cx);
++        history
++            .navigation_history()
++            .discard_forward_entries(cx, &history_states);
++        history.remove_states(history_states);
+     }
+ 
+     /// Window was resized, but this script was not active, so don't reflow yet
