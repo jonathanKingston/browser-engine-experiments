@@ -878,6 +878,8 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 817. **Use pending destinations for nested scrolling.** Account for scrolls already scheduled on a child when calculating a parent destination.
 818. **Round offsets in scrolling box coordinates.** Apply rounding to the content offset before transforming it to viewport coordinates.
 819. **Queue scroll completion after the final change.** Track actual scrolling so a canceled or unchanged request cannot generate a spurious completion.
+820. **Ignore superseded JavaScript navigation completions.** Preserve a newer document request when an earlier script returns a string, including before the page first accesses History.
+821. **Share the editing color override between backColor and hiliteColor.** Keep the selection’s background color available through either command after inserting HTML at the caret.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1292,7 +1294,7 @@ Two balanced text cases ignored clamping when a prefixed declaration was also pr
 
 All shards used the same pinned Servo, WPT, dummy media backend and experimental settings as stage 531. The measured Servo tree was `3ed2d8bcc416609fb84231294a2f9ac6ec43e140`. Replay includes Rust formatting changes verified by comparing the formatted sources.
 
-### Focused checks through stage 819
+### Focused checks through stage 821
 
 The [batch table](results/focused.md) identifies the exact endpoints of each matched pair. Page and assertion changes belong to the pair as a whole. The selections overlap.
 
@@ -1300,3 +1302,6 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * The [1,278-page animation check](results/batches/svgeventoffsets-scrollsettle.json.gz) used the regular experimental settings at stages 690 and 819. It gained 618 pages and 18,430 assertions with no lost passes at either level. After enabling Web Animations, slot reindexing, invalid range handling and cycle detection needed follow-up corrections. The custom property check retains animation provenance without skipping CSS-wide keyword handling.
 * The [47-page review](results/batches/historyobjects-scrollsettle.json.gz) repeats every page with a lost pass at either level or a new error, timeout or crash in a focused pair from 567 through 819. Compared with stage 566, 22 pages gained a pass and two lost one. Assertions gained 111 and lost none. Both losses are outer SVG transform comparisons. Applying equivalent CSS matrices to the old build reproduces the raster differences. The zoom case also needs CSS zoom. Five previously failing pages now time out, covering transition completion, iframe scroll completion, seeking past an SVG repeat and two cross-document history traversals.
 * The history traversal check now passes all 38 assertions, including ImageData after a round trip. Dynamic MathML operator spacing and an SVG background with unspecified dimensions again match their references. The corrected SVG paints all 10,000 pixels of the 100 by 100 tile, up from 2,178.
+* [Stage 820](results/focused/navjscompletion.json.gz) restored navigation cases that stalled when a script returned a string after starting a new document request. The 88-page comparison gained three pages and 20 assertions with no losses. Both native tests for superseded and delayed navigation approvals passed.
+* [Stage 821](results/focused/coloroverride.json.gz) restored an editing assertion after inserting HTML at a collapsed selection. All 13 pages still have failures, with 33 more passing assertions and no losses.
+* The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.

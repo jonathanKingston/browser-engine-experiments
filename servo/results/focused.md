@@ -344,3 +344,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [fetchpriority](focused/fetchpriority.json.gz) | 25 / 28 (89.29%) | 28 / 28 (100.00%) | 3 | 0 | 3 | 0 | 5 | 0 | 0 | 0 |
 | [pointersecure – pointerdevice](focused/pointerdevice.json.gz) | 118 / 227 (51.98%) | 126 / 227 (55.51%) | 8 | 0 | 6 | 0 | 31 | 0 | 0 | 0 |
 | [scrollnested – scrollsettle](focused/scrollsettle.json.gz) | 139 / 170 (81.76%) | 143 / 170 (84.12%) | 4 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
+| [navjscompletion](focused/navjscompletion.json.gz) | 66 / 88 (75.00%) | 69 / 88 (78.41%) | 3 | 0 | 3 | 0 | 20 | 0 | 0 | 0 |
+| [coloroverride](focused/coloroverride.json.gz) | 0 / 13 (0.00%) | 0 / 13 (0.00%) | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 0 |
