@@ -154,3 +154,11 @@ python3 scripts/servo_full.py --summary
 The import verifies the WPT pin, product, stage, platform, duplicates and exact URL inventory. The compressed baseline retains every normalized URL status and ordered assertion name and status. Later files store complete replacement rows only where the outcomes changed. Each file identifies the Servo and Stylo source commits for base or trees for patched builds and pins its predecessor by hash. The index uses SHA-256 of the uncompressed JSON. This keeps the table reproducible without publishing timestamps, console output or per-test diagnostics.
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
+
+### First 22 patches
+
+The first full comparison went from 92,640 to 94,003 passing URLs. There were 1,406 gains and 43 losses. The Chrome and Safari priority set gained 1,192 and lost 22. Individual assertions gained 5,433 passes and lost 251.
+
+The [paired rerun](results/batches/base-builtin.json.gz) covers all 79 URLs that lost a pass at either level or changed to an error, timeout or crash. Of the original losses, 27 URL losses and 34 assertion losses reproduced. The rerun also lost 14 other assertions. The two new crashes on formerly passing iframe and DOM tests did not reproduce as pass-to-crash changes. All full results stand, including the inconsistent ones.
+
+Follow up on orthogonal grid and block sizing, vertical text alignment, shapes, ellipsis and negative calculated counter weights. Later patches already address some of these in focused runs. The next full comparison measures their overall effect. The rerun’s uncompressed SHA-256 is `076772189a80ec966df7040472838e54dd050df557d85de272ad1d4c7021a2ef`.
