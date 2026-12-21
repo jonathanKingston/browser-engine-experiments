@@ -1,0 +1,1278 @@
+Subject: [PATCH] servo: Seek directly to the next IndexedDB cursor record
+
+diff --git a/components/script/dom/indexeddb/idbcursor.rs b/components/script/dom/indexeddb/idbcursor.rs
+index a2a3e78d5e1a18401c1acd6934fcfd3df52ffb7e..a79d7dc0fb227b3cf24c8ec71b97f2783d785afe 100644
+--- a/components/script/dom/indexeddb/idbcursor.rs
++++ b/components/script/dom/indexeddb/idbcursor.rs
+@@ -14,8 +14,8 @@ use js::rust::{HandleValue, MutableHandleValue};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use storage_traits::indexeddb::{
+-    AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, IndexedDBKeyRange,
+-    IndexedDBKeyType, IndexedDBRecord,
++    AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, IndexedDBCursorPosition,
++    IndexedDBCursorRequest, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
+ };
+ 
+ use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::{
+@@ -34,7 +34,7 @@ use crate::dom::indexeddb::idbrecord::read_record_value;
+ use crate::dom::indexeddb::idbrequest::IDBRequest;
+ use crate::dom::indexeddb::idbtransaction::IDBTransaction;
+ use crate::dom::indexeddb::key::{
+-    ExtractionResult, convert_value_to_key, extract_key, key_type_to_jsval,
++    ExtractionResult, convert_value_to_key, extract_key, key_type_to_jsval, ordered_query,
+ };
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -163,8 +163,96 @@ impl IDBCursor {
+         }
+     }
+ 
+-    pub(crate) fn set_request(&self, request: &IDBRequest) {
+-        self.request.set(Some(request));
++    pub(super) fn open(&self, cx: &mut JSContext) -> Fallible<DomRoot<IDBRequest>> {
++        self.iterate(cx, None, None, None, 1)
++            .inspect(|request| self.request.set(Some(request)))
++    }
++
++    /// <https://w3c.github.io/IndexedDB/#iterate-a-cursor>
++    fn iterate(
++        &self,
++        cx: &mut JSContext,
++        request: Option<DomRoot<IDBRequest>>,
++        key: Option<IndexedDBKeyType>,
++        primary_key: Option<IndexedDBKeyType>,
++        count: u32,
++    ) -> Fallible<DomRoot<IDBRequest>> {
++        let query = ordered_query(self.range.clone(), Some(1), self.direction);
++        // An explicit key was checked against the current position by the
++        // caller. Otherwise seek strictly beyond the last record. Unique
++        // directions skip the entire group with the previous index key.
++        let position = match key {
++            Some(key) => Some(IndexedDBCursorPosition {
++                key,
++                primary_key,
++                inclusive: true,
++            }),
++            None => self
++                .position
++                .borrow()
++                .clone()
++                .map(|key| IndexedDBCursorPosition {
++                    key,
++                    primary_key: if query.unique {
++                        None
++                    } else {
++                        self.object_store_position.borrow().clone()
++                    },
++                    inclusive: false,
++                }),
++        };
++        let cursor = IndexedDBCursorRequest {
++            query,
++            position,
++            skip: count - 1,
++            key_only: self.key_only,
++        };
++        IDBRequest::execute_async(
++            cx,
++            &self.source,
++            |callback| {
++                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { callback, cursor })
++            },
++            request,
++            Some(Trusted::new(self)),
++        )
++    }
++
++    /// <https://w3c.github.io/IndexedDB/#iterate-a-cursor>
++    pub(super) fn apply_iteration(
++        &self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        record: Option<IndexedDBRecord>,
++    ) -> Fallible<bool> {
++        // Step 9.2. No record remains in range.
++        let Some(record) = record else {
++            self.set_key(None);
++            self.set_position(None);
++            if matches!(self.source, ObjectStoreOrIndex::Index(_)) {
++                self.set_object_store_position(None);
++            }
++            if !self.key_only {
++                self.value.set(UndefinedValue());
++            }
++            return Ok(false);
++        };
++
++        // Steps 10–12. Update the cursor and effective object store positions.
++        self.set_position(Some(record.key.clone()));
++        if matches!(self.source, ObjectStoreOrIndex::Index(_)) {
++            self.set_object_store_position(Some(record.primary_key));
++        }
++        self.set_key(Some(record.key));
++
++        // Steps 13–15. Only value cursors deserialize a stored value.
++        if !self.key_only {
++            rooted!(&in(cx) let mut value = UndefinedValue());
++            read_record_value(cx, global, &record.value, value.handle_mut())?;
++            self.value.set(value.get());
++        }
++        self.got_value.set(true);
++        Ok(true)
+     }
+ 
+     pub(crate) fn value(&self, mut out: MutableHandleValue) {
+@@ -322,27 +410,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
+         // Step 10: Run the steps to asynchronously execute a request with the cursor's source as
+         // source, the steps to iterate a cursor as operation and request, using the current Realm
+         // as targetRealm, this cursor and count.
+-        let iteration_param = IterationParam {
+-            cursor: Trusted::new(self),
+-            key: None,
+-            primary_key: None,
+-            count: Some(count),
+-        };
+-
+-        let range = self.range.clone();
+-        IDBRequest::execute_async(
+-            cx,
+-            &self.source,
+-            |callback| {
+-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+-                    callback,
+-                    key_range: range,
+-                })
+-            },
+-            Some(request),
+-            Some(iteration_param),
+-        )?;
+-
++        self.iterate(cx, Some(request), None, None, count)?;
+         Ok(())
+     }
+ 
+@@ -413,27 +481,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
+         // Step 9: Run the steps to asynchronously execute a request with the cursor's source as
+         // source, the steps to iterate a cursor as operation and request, using the current Realm
+         // as targetRealm, this cursor and key (if given).
+-        let iteration_param = IterationParam {
+-            cursor: Trusted::new(self),
+-            key,
+-            primary_key: None,
+-            count: None,
+-        };
+-
+-        let range = self.range.clone();
+-        IDBRequest::execute_async(
+-            cx,
+-            &self.source,
+-            |callback| {
+-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+-                    callback,
+-                    key_range: range,
+-                })
+-            },
+-            Some(request),
+-            Some(iteration_param),
+-        )?;
+-
++        self.iterate(cx, Some(request), key, None, 1)?;
+         Ok(())
+     }
+ 
+@@ -556,27 +604,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
+         // Step 20: Run the steps to asynchronously execute a request with the cursor's source as
+         // source, the steps to iterate a cursor as operation and request, using the current Realm
+         // as targetRealm, this cursor, key and primaryKey.
+-        let iteration_param = IterationParam {
+-            cursor: Trusted::new(self),
+-            key: Some(key),
+-            primary_key: Some(primary_key),
+-            count: None,
+-        };
+-
+-        let range = self.range.clone();
+-        IDBRequest::execute_async(
+-            cx,
+-            &self.source,
+-            |callback| {
+-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+-                    callback,
+-                    key_range: range,
+-                })
+-            },
+-            Some(request),
+-            Some(iteration_param),
+-        )?;
+-
++        self.iterate(cx, Some(request), Some(key), Some(primary_key), 1)?;
+         Ok(())
+     }
+ 
+@@ -734,309 +762,3 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
+         )
+     }
+ }
+-
+-/// A struct containing parameters for
+-/// <https://www.w3.org/TR/IndexedDB-3/#iterate-a-cursor>
+-#[derive(Clone)]
+-pub(crate) struct IterationParam {
+-    pub(crate) cursor: Trusted<IDBCursor>,
+-    pub(crate) key: Option<IndexedDBKeyType>,
+-    pub(crate) primary_key: Option<IndexedDBKeyType>,
+-    pub(crate) count: Option<u32>,
+-}
+-
+-/// <https://www.w3.org/TR/IndexedDB-3/#iterate-a-cursor>
+-///
+-/// NOTE: Be cautious: this part of the specification seems to assume the cursor’s source is an
+-/// index. Therefore,
+-///   "record’s key" means the key of the record,
+-///   "record’s value" means the primary key of the record, and
+-///   "record’s referenced value" means the value of the record.
+-pub(crate) fn iterate_cursor(
+-    global: &GlobalScope,
+-    cx: &mut JSContext,
+-    param: &IterationParam,
+-    records: Vec<IndexedDBRecord>,
+-) -> Result<Option<DomRoot<IDBCursor>>, Error> {
+-    // Unpack IterationParam
+-    let cursor = param.cursor.root();
+-    let key = param.key.clone();
+-    let primary_key = param.primary_key.clone();
+-    let count = param.count;
+-
+-    // Step 1. Let source be cursor’s source.
+-    let source = &cursor.source;
+-
+-    // Step 2. Let direction be cursor’s direction.
+-    let direction = cursor.direction;
+-
+-    // Step 3. Assert: if primaryKey is given, source is an index and direction is "next" or "prev".
+-    if primary_key.is_some() {
+-        assert!(matches!(source, ObjectStoreOrIndex::Index(..)));
+-        assert!(matches!(
+-            direction,
+-            IDBCursorDirection::Next | IDBCursorDirection::Prev
+-        ));
+-    }
+-
+-    // Step 4. Let records be the list of records in source.
+-    // NOTE: It is given as a function parameter.
+-
+-    // Step 5. Let range be cursor’s range.
+-    let range = &cursor.range;
+-
+-    // Step 6. Let position be cursor’s position.
+-    let mut position = cursor.position.borrow().clone();
+-
+-    // Step 7. Let object store position be cursor’s object store position.
+-    let mut object_store_position = cursor.object_store_position.borrow().clone();
+-
+-    // Step 8. If count is not given, let count be 1.
+-    let mut count = count.unwrap_or(1);
+-
+-    let mut found_record: Option<&IndexedDBRecord> = None;
+-
+-    // Step 9. While count is greater than 0:
+-    while count > 0 {
+-        // Step 9.1. Switch on direction:
+-        found_record = match direction {
+-            // "next"
+-            IDBCursorDirection::Next => records.iter().find(|record| {
+-                // Let found record be the first record in records which satisfy all of the
+-                // following requirements:
+-
+-                // If key is defined, the record’s key is greater than or equal to key.
+-                let requirement1 = || match &key {
+-                    Some(key) => &record.key >= key,
+-                    None => true,
+-                };
+-
+-                // If primaryKey is defined, the record’s key is equal to key and the record’s
+-                // value is greater than or equal to primaryKey, or the record’s key is greater
+-                // than key.
+-                let requirement2 = || match &primary_key {
+-                    Some(primary_key) => key.as_ref().is_some_and(|key| {
+-                        (&record.key == key && &record.primary_key >= primary_key) ||
+-                            &record.key > key
+-                    }),
+-                    _ => true,
+-                };
+-
+-                // If position is defined, and source is an object store, the record’s key is
+-                // greater than position.
+-                let requirement3 = || match (&position, source) {
+-                    (Some(position), ObjectStoreOrIndex::ObjectStore(_)) => &record.key > position,
+-                    _ => true,
+-                };
+-
+-                // If position is defined, and source is an index, the record’s key is equal to
+-                // position and the record’s value is greater than object store position or the
+-                // record’s key is greater than position.
+-                let requirement4 = || match (&position, source) {
+-                    (Some(position), ObjectStoreOrIndex::Index(_)) => {
+-                        (&record.key == position &&
+-                            object_store_position.as_ref().is_some_and(
+-                                |object_store_position| &record.primary_key > object_store_position,
+-                            )) ||
+-                            &record.key > position
+-                    },
+-                    _ => true,
+-                };
+-
+-                // The record’s key is in range.
+-                let requirement5 = || range.contains(&record.key);
+-
+-                // NOTE: Use closures here for lazy computation on requirements.
+-                requirement1() &&
+-                    requirement2() &&
+-                    requirement3() &&
+-                    requirement4() &&
+-                    requirement5()
+-            }),
+-            // "nextunique"
+-            IDBCursorDirection::Nextunique => records.iter().find(|record| {
+-                // Let found record be the first record in records which satisfy all of the
+-                // following requirements:
+-
+-                // If key is defined, the record’s key is greater than or equal to key.
+-                let requirement1 = || match &key {
+-                    Some(key) => &record.key >= key,
+-                    None => true,
+-                };
+-
+-                // If position is defined, the record’s key is greater than position.
+-                let requirement2 = || match &position {
+-                    Some(position) => &record.key > position,
+-                    None => true,
+-                };
+-
+-                // The record’s key is in range.
+-                let requirement3 = || range.contains(&record.key);
+-
+-                // NOTE: Use closures here for lazy computation on requirements.
+-                requirement1() && requirement2() && requirement3()
+-            }),
+-            // "prev"
+-            IDBCursorDirection::Prev => {
+-                records.iter().rev().find(|&record| {
+-                    // Let found record be the last record in records which satisfy all of the
+-                    // following requirements:
+-
+-                    // If key is defined, the record’s key is less than or equal to key.
+-                    let requirement1 = || match &key {
+-                        Some(key) => &record.key <= key,
+-                        None => true,
+-                    };
+-
+-                    // If primaryKey is defined, the record’s key is equal to key and the record’s
+-                    // value is less than or equal to primaryKey, or the record’s key is less than
+-                    // key.
+-                    let requirement2 = || match &primary_key {
+-                        Some(primary_key) => key.as_ref().is_some_and(|key| {
+-                            (&record.key == key && &record.primary_key <= primary_key) ||
+-                                &record.key < key
+-                        }),
+-                        _ => true,
+-                    };
+-
+-                    // If position is defined, and source is an object store, the record’s key is
+-                    // less than position.
+-                    let requirement3 = || match (&position, source) {
+-                        (Some(position), ObjectStoreOrIndex::ObjectStore(_)) => {
+-                            &record.key < position
+-                        },
+-                        _ => true,
+-                    };
+-
+-                    // If position is defined, and source is an index, the record’s key is equal to
+-                    // position and the record’s value is less than object store position or the
+-                    // record’s key is less than position.
+-                    let requirement4 = || match (&position, source) {
+-                        (Some(position), ObjectStoreOrIndex::Index(_)) => {
+-                            (&record.key == position &&
+-                                object_store_position.as_ref().is_some_and(
+-                                    |object_store_position| {
+-                                        &record.primary_key < object_store_position
+-                                    },
+-                                )) ||
+-                                &record.key < position
+-                        },
+-                        _ => true,
+-                    };
+-
+-                    // The record’s key is in range.
+-                    let requirement5 = || range.contains(&record.key);
+-
+-                    // NOTE: Use closures here for lazy computation on requirements.
+-                    requirement1() &&
+-                        requirement2() &&
+-                        requirement3() &&
+-                        requirement4() &&
+-                        requirement5()
+-                })
+-            },
+-            // "prevunique"
+-            IDBCursorDirection::Prevunique => records
+-                .iter()
+-                .rev()
+-                .find(|&record| {
+-                    // Let temp record be the last record in records which satisfy all of the
+-                    // following requirements:
+-
+-                    // If key is defined, the record’s key is less than or equal to key.
+-                    let requirement1 = || match &key {
+-                        Some(key) => &record.key <= key,
+-                        None => true,
+-                    };
+-
+-                    // If position is defined, the record’s key is less than position.
+-                    let requirement2 = || match &position {
+-                        Some(position) => &record.key < position,
+-                        None => true,
+-                    };
+-
+-                    // The record’s key is in range.
+-                    let requirement3 = || range.contains(&record.key);
+-
+-                    // NOTE: Use closures here for lazy computation on requirements.
+-                    requirement1() && requirement2() && requirement3()
+-                })
+-                // If temp record is defined, let found record be the first record in records
+-                // whose key is equal to temp record’s key.
+-                .map(|temp_record| {
+-                    records
+-                        .iter()
+-                        .find(|&record| record.key == temp_record.key)
+-                        .expect(
+-                            "Record with key equal to temp record's key should exist in records",
+-                        )
+-                }),
+-        };
+-
+-        match found_record {
+-            // Step 9.2. If found record is not defined, then:
+-            None => {
+-                // Step 9.2.1. Set cursor’s key to undefined.
+-                cursor.set_key(None);
+-
+-                // Step 9.2.2. If source is an index, set cursor’s object store position to undefined.
+-                if matches!(source, ObjectStoreOrIndex::Index(_)) {
+-                    cursor.set_object_store_position(None);
+-                }
+-
+-                // Step 9.2.3. If cursor’s key only flag is unset, set cursor’s value to undefined.
+-                if !cursor.key_only {
+-                    cursor.value.set(UndefinedValue());
+-                }
+-
+-                // Step 9.2.4. Return null.
+-                return Ok(None);
+-            },
+-            Some(found_record) => {
+-                // Step 9.3. Let position be found record’s key.
+-                position = Some(found_record.key.clone());
+-
+-                // Step 9.4. If source is an index, let object store position be found record’s value.
+-                if matches!(source, ObjectStoreOrIndex::Index(_)) {
+-                    object_store_position = Some(found_record.primary_key.clone());
+-                }
+-
+-                // Step 9.5. Decrease count by 1.
+-                count -= 1;
+-            },
+-        }
+-    }
+-    let found_record =
+-        found_record.expect("The while loop above guarantees found_record is defined");
+-
+-    // Step 10. Set cursor’s position to position.
+-    cursor.set_position(position);
+-
+-    // Step 11. If source is an index, set cursor’s object store position to object store position.
+-    if let ObjectStoreOrIndex::Index(_) = source {
+-        cursor.set_object_store_position(object_store_position);
+-    }
+-
+-    // Step 12. Set cursor’s key to found record’s key.
+-    cursor.set_key(Some(found_record.key.clone()));
+-
+-    // Step 13. If cursor’s key only flag is unset, then:
+-    if !cursor.key_only {
+-        // Step 13.1. Let serialized be found record’s referenced value.
+-        // Step 13.2. Set cursor’s value to ! StructuredDeserialize(serialized, targetRealm)
+-        rooted!(&in(cx) let mut new_cursor_value = UndefinedValue());
+-        read_record_value(
+-            cx,
+-            global,
+-            &found_record.value,
+-            new_cursor_value.handle_mut(),
+-        )?;
+-        cursor.value.set(new_cursor_value.get());
+-    }
+-
+-    // Step 14. Set cursor’s got value flag.
+-    cursor.got_value.set(true);
+-
+-    // Step 15. Return cursor.
+-    Ok(Some(cursor))
+-}
+diff --git a/components/script/dom/indexeddb/idbindex.rs b/components/script/dom/indexeddb/idbindex.rs
+index 2b2300fbecb2c3be6dbadb2bda0896af130337ff..634757cefc9f5410bb67de3c1b7e6ed9ffd2de46 100644
+--- a/components/script/dom/indexeddb/idbindex.rs
++++ b/components/script/dom/indexeddb/idbindex.rs
+@@ -15,16 +15,15 @@ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::error::{Error, ErrorResult, Fallible};
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::str::DOMString;
+-use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation, IndexedDBIndexKeys};
++use storage_traits::indexeddb::IndexedDBIndexKeys;
+ 
+ use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
+ use crate::dom::bindings::codegen::Bindings::IDBObjectStoreBinding::IDBGetAllOptions;
+-use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::idbobjectstore::KeyPath;
+-use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
++use crate::dom::indexeddb::idbcursor::{IDBCursor, ObjectStoreOrIndex};
+ use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
+ use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+ use crate::dom::indexeddb::idbrequest::{IDBRequest, ReadQuery};
+@@ -149,7 +148,7 @@ impl IDBIndex {
+                 direction,
+                 false,
+                 ObjectStoreOrIndex::Index(Dom::from_ref(self)),
+-                range.clone(),
++                range,
+                 key_only,
+             )
+         } else {
+@@ -160,32 +159,13 @@ impl IDBIndex {
+                 direction,
+                 false,
+                 ObjectStoreOrIndex::Index(Dom::from_ref(self)),
+-                range.clone(),
++                range,
+                 key_only,
+             ))
+         };
+ 
+-        // Step 6. Asynchronously execute a request with iteration_param.
+-        let iteration_param = IterationParam {
+-            cursor: Trusted::new(&cursor),
+-            key: None,
+-            primary_key: None,
+-            count: None,
+-        };
+-
+-        IDBRequest::execute_async(
+-            cx,
+-            self,
+-            |callback| {
+-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+-                    callback,
+-                    key_range: range,
+-                })
+-            },
+-            None,
+-            Some(iteration_param),
+-        )
+-        .inspect(|request| cursor.set_request(request))
++        // Step 6. Asynchronously execute a request to iterate the cursor.
++        cursor.open(cx)
+     }
+ }
+ 
+diff --git a/components/script/dom/indexeddb/idbobjectstore.rs b/components/script/dom/indexeddb/idbobjectstore.rs
+index fc9a728fba22437562a045aff79197955e86761c..bc1a2278a5edf71644b1d45e26c2f1e5e619c85b 100644
+--- a/components/script/dom/indexeddb/idbobjectstore.rs
++++ b/components/script/dom/indexeddb/idbobjectstore.rs
+@@ -20,8 +20,8 @@ use script_bindings::error::ErrorResult;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::generic_channel::{GenericSend, GenericSender, SendError};
+ use storage_traits::indexeddb::{
+-    self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
+-    BackendError, IndexRecordBatch, IndexedDBIndexKeys, IndexedDBKeyType, IndexedDBThreadMsg,
++    self, AsyncOperation, AsyncReadWriteOperation, AsyncSchemaOperation, BackendError,
++    IndexRecordBatch, IndexedDBIndexKeys, IndexedDBKeyType, IndexedDBThreadMsg,
+ };
+ 
+ use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
+@@ -42,7 +42,7 @@ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::structuredclone;
+ use crate::dom::domstringlist::DOMStringList;
+ use crate::dom::globalscope::GlobalScope;
+-use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
++use crate::dom::indexeddb::idbcursor::{IDBCursor, ObjectStoreOrIndex};
+ use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
+ use crate::dom::indexeddb::idbindex::IDBIndex;
+ use crate::dom::indexeddb::idbrecord::read_record_value;
+@@ -603,7 +603,7 @@ impl IDBObjectStore {
+                 direction,
+                 false,
+                 ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+-                range.clone(),
++                range,
+                 key_only,
+             )
+         } else {
+@@ -614,7 +614,7 @@ impl IDBObjectStore {
+                 direction,
+                 false,
+                 ObjectStoreOrIndex::ObjectStore(Dom::from_ref(self)),
+-                range.clone(),
++                range,
+                 key_only,
+             ))
+         };
+@@ -623,26 +623,7 @@ impl IDBObjectStore {
+         // created by these steps. The steps are run with this object store handle as source and
+         // the steps to iterate a cursor as operation, using the current Realm as targetRealm, and
+         // cursor.
+-        let iteration_param = IterationParam {
+-            cursor: Trusted::new(&cursor),
+-            key: None,
+-            primary_key: None,
+-            count: None,
+-        };
+-
+-        IDBRequest::execute_async(
+-            cx,
+-            self,
+-            |callback| {
+-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+-                    callback,
+-                    key_range: range,
+-                })
+-            },
+-            None,
+-            Some(iteration_param),
+-        )
+-        .inspect(|request| cursor.set_request(request))
++        cursor.open(cx)
+     }
+ 
+     pub(crate) fn add_index(
+diff --git a/components/script/dom/indexeddb/idbrequest.rs b/components/script/dom/indexeddb/idbrequest.rs
+index 0c65bc0dcab602b87fc172dd768f9a216549bf86..9e30205087d5ea35da38baedfcfe91dba042a6f4 100644
+--- a/components/script/dom/indexeddb/idbrequest.rs
++++ b/components/script/dom/indexeddb/idbrequest.rs
+@@ -38,9 +38,7 @@ use crate::dom::domexception::DOMException;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+-use crate::dom::indexeddb::idbcursor::{
+-    IDBCursor, IterationParam, ObjectStoreOrIndex, iterate_cursor,
+-};
++use crate::dom::indexeddb::idbcursor::{IDBCursor, ObjectStoreOrIndex};
+ use crate::dom::indexeddb::idbindex::IDBIndex;
+ use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+ use crate::dom::indexeddb::idbrecord::{IDBRecord, read_record_value};
+@@ -53,7 +51,7 @@ use crate::realms::enter_auto_realm;
+ #[derive(Clone)]
+ struct RequestListener {
+     request: Trusted<IDBRequest>,
+-    iteration_param: Option<IterationParam>,
++    cursor: Option<Trusted<IDBCursor>>,
+     request_id: u64,
+ }
+ 
+@@ -64,6 +62,7 @@ pub enum IdbResult {
+     Values(Vec<Vec<u8>>),
+     Count(u64),
+     Records(Vec<IndexedDBRecord>),
++    Cursor(Option<IndexedDBRecord>),
+     Error(Error),
+     None,
+ }
+@@ -113,15 +112,21 @@ impl From<()> for IdbResult {
+     }
+ }
+ 
+-impl<T> From<Option<T>> for IdbResult
+-where
+-    T: Into<IdbResult>,
+-{
+-    fn from(value: Option<T>) -> Self {
+-        match value {
+-            Some(value) => value.into(),
+-            None => IdbResult::None,
+-        }
++impl From<Option<IndexedDBKeyType>> for IdbResult {
++    fn from(value: Option<IndexedDBKeyType>) -> Self {
++        value.map_or(Self::None, Self::Key)
++    }
++}
++
++impl From<Option<Vec<u8>>> for IdbResult {
++    fn from(value: Option<Vec<u8>>) -> Self {
++        value.map_or(Self::None, Self::Value)
++    }
++}
++
++impl From<Option<IndexedDBRecord>> for IdbResult {
++    fn from(value: Option<IndexedDBRecord>) -> Self {
++        Self::Cursor(value)
+     }
+ }
+ 
+@@ -136,7 +141,7 @@ impl IdbResult {
+         self,
+         cx: &mut JSContext,
+         global: &GlobalScope,
+-        iteration_param: Option<&IterationParam>,
++        cursor: Option<&Trusted<IDBCursor>>,
+         mut answer: MutableHandleValue,
+     ) -> Fallible<()> {
+         match self {
+@@ -158,19 +163,21 @@ impl IdbResult {
+             },
+             Self::Count(count) => answer.set(DoubleValue(count as f64)),
+             Self::Records(records) => {
+-                if let Some(param) = iteration_param {
+-                    if let Some(cursor) = iterate_cursor(global, cx, param, records)? {
+-                        cursor.to_jsval(cx, answer);
+-                    } else {
+-                        answer.set(NullValue());
+-                    }
++                rooted!(&in(cx) let mut values = vec![JSVal::default(); records.len()]);
++                for (i, record) in records.into_iter().enumerate() {
++                    let snapshot = IDBRecord::new(cx, global, record)?;
++                    snapshot.to_jsval(cx, values.handle_mut_at(i));
++                }
++                values.to_jsval(cx, answer);
++            },
++            Self::Cursor(record) => {
++                let cursor = cursor
++                    .expect("Iterate requests always have a cursor")
++                    .root();
++                if cursor.apply_iteration(cx, global, record)? {
++                    cursor.to_jsval(cx, answer);
+                 } else {
+-                    rooted!(&in(cx) let mut values = vec![JSVal::default(); records.len()]);
+-                    for (i, record) in records.into_iter().enumerate() {
+-                        let snapshot = IDBRecord::new(cx, global, record)?;
+-                        snapshot.to_jsval(cx, values.handle_mut_at(i));
+-                    }
+-                    values.to_jsval(cx, answer);
++                    answer.set(NullValue());
+                 }
+             },
+             Self::None => {},
+@@ -223,12 +230,9 @@ impl RequestListener {
+         rooted!(&in(cx) let mut answer = UndefinedValue());
+ 
+         if let Ok(data) = result {
+-            if let Err(error) = data.into_jsval(
+-                cx,
+-                &global,
+-                self.iteration_param.as_ref(),
+-                answer.handle_mut(),
+-            ) {
++            if let Err(error) =
++                data.into_jsval(cx, &global, self.cursor.as_ref(), answer.handle_mut())
++            {
+                 // Substep 2
+                 Self::handle_async_request_error(&global, cx, request, error, self.request_id);
+                 return;
+@@ -636,7 +640,7 @@ impl IDBRequest {
+         source: impl Into<RequestSource>,
+         operation_fn: F,
+         request: Option<DomRoot<IDBRequest>>,
+-        iteration_param: Option<IterationParam>,
++        cursor: Option<Trusted<IDBCursor>>,
+     ) -> Fallible<DomRoot<IDBRequest>>
+     where
+         T: Into<IdbResult> + for<'a> Deserialize<'a> + Serialize + Send + Sync + 'static,
+@@ -678,7 +682,7 @@ impl IDBRequest {
+ 
+         let response_listener = RequestListener {
+             request: Trusted::new(&request),
+-            iteration_param: iteration_param.clone(),
++            cursor: cursor.clone(),
+             request_id,
+         };
+ 
+@@ -707,14 +711,11 @@ impl IDBRequest {
+             operation,
+             AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { .. })
+         ) {
+-            assert!(
+-                iteration_param.is_some(),
+-                "iteration_param must be provided for Iterate"
+-            );
++            assert!(cursor.is_some(), "cursor must be provided for Iterate");
+         } else {
+             assert!(
+-                iteration_param.is_none(),
+-                "iteration_param should not be provided for operation other than Iterate"
++                cursor.is_none(),
++                "cursor should not be provided for operation other than Iterate"
+             );
+         }
+ 
+diff --git a/components/script/dom/indexeddb/key.rs b/components/script/dom/indexeddb/key.rs
+index 4612e3141f504c3a936d51e89572bae58e8d6796..49ccd874681c3452b382e5d766a4f748f2a06ec1 100644
+--- a/components/script/dom/indexeddb/key.rs
++++ b/components/script/dom/indexeddb/key.rs
+@@ -462,18 +462,30 @@ pub(crate) fn convert_get_all_options(
+     cx: &mut JSContext,
+     options: &IDBGetAllOptions,
+ ) -> Result<IndexedDBGetAllOptions, Error> {
+-    Ok(IndexedDBGetAllOptions {
+-        key_range: convert_value_to_key_range(cx, options.query.as_handle_value(), None)?,
+-        count: options.count,
++    Ok(ordered_query(
++        convert_value_to_key_range(cx, options.query.as_handle_value(), None)?,
++        options.count,
++        options.direction,
++    ))
++}
++
++pub(super) fn ordered_query(
++    key_range: IndexedDBKeyRange,
++    count: Option<u32>,
++    direction: IDBCursorDirection,
++) -> IndexedDBGetAllOptions {
++    IndexedDBGetAllOptions {
++        key_range,
++        count,
+         reverse: matches!(
+-            options.direction,
++            direction,
+             IDBCursorDirection::Prev | IDBCursorDirection::Prevunique
+         ),
+         unique: matches!(
+-            options.direction,
++            direction,
+             IDBCursorDirection::Nextunique | IDBCursorDirection::Prevunique
+         ),
+-    })
++    }
+ }
+ 
+ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
+diff --git a/components/shared/storage/indexeddb.rs b/components/shared/storage/indexeddb.rs
+index 1749b53603a99f70e6b7926ad4a132e954925176..06f4eccfa8682d947ae53352f0f7644a9f0b65e5 100644
+--- a/components/shared/storage/indexeddb.rs
++++ b/components/shared/storage/indexeddb.rs
+@@ -264,6 +264,24 @@ pub struct IndexedDBGetAllOptions {
+     pub unique: bool,
+ }
+ 
++/// <https://w3c.github.io/IndexedDB/#iterate-a-cursor>
++/// Continue from a strict position, or seek inclusively for continue(key)
++/// and continuePrimaryKey(key, primaryKey).
++#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct IndexedDBCursorPosition {
++    pub key: IndexedDBKeyType,
++    pub primary_key: Option<IndexedDBKeyType>,
++    pub inclusive: bool,
++}
++
++#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct IndexedDBCursorRequest {
++    pub query: IndexedDBGetAllOptions,
++    pub position: Option<IndexedDBCursorPosition>,
++    pub skip: u32,
++    pub key_only: bool,
++}
++
+ /// <https://w3c.github.io/IndexedDB/#record-snapshot>
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub struct IndexedDBRecord {
+@@ -333,8 +351,8 @@ pub enum AsyncReadOnlyOperation {
+         key_range: IndexedDBKeyRange,
+     },
+     Iterate {
+-        callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+-        key_range: IndexedDBKeyRange,
++        callback: GenericCallback<BackendResult<Option<IndexedDBRecord>>>,
++        cursor: IndexedDBCursorRequest,
+     },
+ }
+ 
+@@ -346,9 +364,8 @@ impl AsyncReadOnlyOperation {
+             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
+             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
+             Self::Count { callback, .. } => callback.send(Err(error)),
+-            Self::GetAllRecords { callback, .. } | Self::Iterate { callback, .. } => {
+-                callback.send(Err(error))
+-            },
++            Self::GetAllRecords { callback, .. } => callback.send(Err(error)),
++            Self::Iterate { callback, .. } => callback.send(Err(error)),
+         };
+     }
+ }
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index cb5c5bf9bc499cbfdba9d7d5f4b8bcb11e016b3a..226d9fb99ab378c4b1b23a3225ba09bcd9cded3f 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -7,14 +7,16 @@ use std::sync::Arc;
+ use log::{info, warn};
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use rusqlite::{Connection, Error, OptionalExtension, Row, params};
+-use sea_query::{Condition, Expr, ExprTrait, IntoCondition, Order, SqliteQueryBuilder};
++use sea_query::{
++    Condition, Expr, ExprTrait, IntoCondition, Order, SelectStatement, SqliteQueryBuilder,
++};
+ use sea_query_rusqlite::RusqliteBinder;
+ use servo_base::threadpool::ThreadPool;
+ use storage_traits::indexeddb::{
+     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
+-    BackendError, BackendResult, CreateObjectResult, IndexedDBGetAllOptions, IndexedDBIndex,
+-    IndexedDBIndexKeys, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode,
+-    KeyPath, PutItemResult,
++    BackendError, BackendResult, CreateObjectResult, IndexedDBCursorPosition,
++    IndexedDBCursorRequest, IndexedDBGetAllOptions, IndexedDBIndex, IndexedDBIndexKeys,
++    IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
+ };
+ 
+ use crate::indexeddb::IndexedDBDescription;
+@@ -66,6 +68,39 @@ fn range_on_column(range: IndexedDBKeyRange, column: Expr) -> Condition {
+     condition
+ }
+ 
++/// <https://w3c.github.io/IndexedDB/#iterate-a-cursor>
++/// Seek using the store or index primary key, then skip the remaining records
++/// requested by advance(). Only the selected row crosses the process boundary.
++fn seek_cursor(
++    query: &mut SelectStatement,
++    position: Option<IndexedDBCursorPosition>,
++    skip: u32,
++    reverse: bool,
++    key_column: Expr,
++    primary_column: Option<Expr>,
++) {
++    if let Some(position) = position {
++        let key = Expr::val(encoding::serialize(&position.key));
++        let (columns, bound) = match (primary_column, position.primary_key) {
++            (Some(primary), Some(value)) => (
++                Expr::tuple([key_column, primary]),
++                Expr::tuple([key, Expr::val(encoding::serialize(&value))]),
++            ),
++            _ => (key_column, key),
++        };
++        query.and_where(match (reverse, position.inclusive) {
++            (false, false) => columns.gt(bound),
++            (false, true) => columns.gte(bound),
++            (true, false) => columns.lt(bound),
++            (true, true) => columns.lte(bound),
++        });
++    }
++    query.limit(1);
++    if skip != 0 {
++        query.offset(u64::from(skip));
++    }
++}
++
+ pub struct SqliteEngine {
+     db_path: PathBuf,
+     connection: Connection,
+@@ -185,19 +220,12 @@ impl SqliteEngine {
+         Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.data))
+     }
+ 
+-    fn get_all<T>(
+-        connection: &Connection,
+-        store: object_store_model::Model,
+-        options: IndexedDBGetAllOptions,
+-        columns: impl IntoIterator<Item = object_data_model::Column>,
+-        read_row: impl FnMut(&Row) -> Result<T, Error>,
+-    ) -> Result<Vec<T>, Error> {
++    fn store_query(store_id: i32, options: IndexedDBGetAllOptions) -> SelectStatement {
+         let query = range_to_query(options.key_range);
+         let mut sql_query = sea_query::Query::select();
+         sql_query
+             .from(object_data_model::Column::Table)
+-            .columns(columns)
+-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
++            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store_id)))
+             .order_by(
+                 object_data_model::Column::Key,
+                 if options.reverse {
+@@ -210,6 +238,57 @@ impl SqliteEngine {
+         if let Some(count) = options.count.filter(|&count| count != 0) {
+             sql_query.limit(u64::from(count));
+         }
++        sql_query
++    }
++
++    fn iterate(
++        connection: &Connection,
++        store: object_store_model::Model,
++        cursor: IndexedDBCursorRequest,
++    ) -> Result<Option<IndexedDBRecord>, Error> {
++        use object_data_model::Column;
++
++        let reverse = cursor.query.reverse;
++        let mut query = Self::store_query(store.id, cursor.query);
++        query.column(Column::Key);
++        if !cursor.key_only {
++            query.column(Column::Data);
++        }
++        seek_cursor(
++            &mut query,
++            cursor.position,
++            cursor.skip,
++            reverse,
++            Expr::col(Column::Key),
++            None,
++        );
++        let (sql, values) = query.build_rusqlite(SqliteQueryBuilder);
++        connection
++            .prepare_cached(&sql)?
++            .query_row(&*values.as_params(), |row| {
++                let key = Self::read_key(row, 0)?;
++                Ok(IndexedDBRecord {
++                    primary_key: key.clone(),
++                    key,
++                    value: if cursor.key_only {
++                        Vec::new()
++                    } else {
++                        row.get(1)?
++                    },
++                })
++            })
++            .optional()
++    }
++
++    fn get_all<T>(
++        connection: &Connection,
++        store: object_store_model::Model,
++        options: IndexedDBGetAllOptions,
++        columns: impl IntoIterator<Item = object_data_model::Column>,
++        read_row: impl FnMut(&Row) -> Result<T, Error>,
++    ) -> Result<Vec<T>, Error> {
++        let mut sql_query = Self::store_query(store.id, options);
++        sql_query.columns(columns);
+         let (sql, values) = sql_query.build_rusqlite(SqliteQueryBuilder);
+         connection
+             .prepare(&sql)?
+@@ -737,15 +816,11 @@ impl KvsEngine for SqliteEngine {
+                     },
+                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+                         callback,
+-                        key_range,
++                        cursor,
+                     }) => {
+-                        let options = IndexedDBGetAllOptions {
+-                            key_range,
+-                            ..Default::default()
+-                        };
+                         let _ = callback.send(
+-                            Self::get_all_records(&connection, object_store, options)
+-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
++                            Self::iterate(&connection, object_store, cursor)
++                                .map_err(crate::indexeddb::backend_error_from_sqlite_error),
+                         );
+                     },
+                     AsyncOperation::ReadWrite(AsyncReadWriteOperation::Clear(sender)) => {
+diff --git a/components/storage/indexeddb/engines/sqlite/index_data.rs b/components/storage/indexeddb/engines/sqlite/index_data.rs
+index 5ead1fc69bd0fd2903bba8af6604723fc45be554..e59ef2acef7fa0018ae4fcd769dc30b5582c4fbf 100644
+--- a/components/storage/indexeddb/engines/sqlite/index_data.rs
++++ b/components/storage/indexeddb/engines/sqlite/index_data.rs
+@@ -8,12 +8,12 @@ use sea_query::{
+ };
+ use sea_query_rusqlite::RusqliteBinder;
+ use storage_traits::indexeddb::{
+-    AsyncOperation, AsyncReadOnlyOperation, BackendResult, IndexedDBGetAllOptions,
+-    IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
++    AsyncOperation, AsyncReadOnlyOperation, BackendResult, IndexedDBCursorRequest,
++    IndexedDBGetAllOptions, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
+ };
+ 
+ use super::object_data_model::Column as Data;
+-use super::{SqliteEngine, encoding, range_on_column};
++use super::{SqliteEngine, encoding, range_on_column, seek_cursor};
+ use crate::indexeddb::backend_error_from_sqlite_error;
+ 
+ #[derive(Iden)]
+@@ -33,6 +33,7 @@ enum Projection {
+     Key,
+     Value,
+     Record,
++    KeyRecord,
+     Count,
+ }
+ 
+@@ -111,10 +112,13 @@ impl<'a> IndexData<'a> {
+             query.expr(Expr::col((Column::Entries, Column::Value)).count());
+             return query;
+         }
+-        if matches!(projection, Projection::Record) {
++        if matches!(projection, Projection::Record | Projection::KeyRecord) {
+             query.column((Column::Entries, Column::Value));
+         }
+-        if matches!(projection, Projection::Key | Projection::Record) {
++        if matches!(
++            projection,
++            Projection::Key | Projection::Record | Projection::KeyRecord
++        ) {
+             query.column((Column::Entries, Column::ObjectDataKey));
+         }
+         if matches!(projection, Projection::Value | Projection::Record) {
+@@ -198,16 +202,42 @@ impl<'a> IndexData<'a> {
+             .map_err(backend_error_from_sqlite_error)
+     }
+ 
+-    fn records(&self, options: IndexedDBGetAllOptions) -> BackendResult<Vec<IndexedDBRecord>> {
+-        self.all(options, Projection::Record, |row| {
+-            Ok(IndexedDBRecord {
+-                key: SqliteEngine::read_key(row, 0)?,
+-                primary_key: SqliteEngine::read_key(row, 1)?,
+-                value: row.get(2)?,
+-            })
++    fn record(row: &Row, key_only: bool) -> Result<IndexedDBRecord, Error> {
++        Ok(IndexedDBRecord {
++            key: SqliteEngine::read_key(row, 0)?,
++            primary_key: SqliteEngine::read_key(row, 1)?,
++            value: if key_only { Vec::new() } else { row.get(2)? },
+         })
+     }
+ 
++    fn iterate(&self, cursor: IndexedDBCursorRequest) -> BackendResult<Option<IndexedDBRecord>> {
++        let projection = if cursor.key_only {
++            Projection::KeyRecord
++        } else {
++            Projection::Record
++        };
++        let reverse = cursor.query.reverse;
++        let mut query = self.query(cursor.query, projection);
++        seek_cursor(
++            &mut query,
++            cursor.position,
++            cursor.skip,
++            reverse,
++            Expr::col((Column::Entries, Column::Value)),
++            Some(Expr::col((Column::Entries, Column::ObjectDataKey))),
++        );
++        let (sql, values) = query.build_rusqlite(SqliteQueryBuilder);
++        self.connection
++            .prepare_cached(&sql)
++            .and_then(|mut stmt| {
++                stmt.query_row(&*values.as_params(), |row| {
++                    Self::record(row, cursor.key_only)
++                })
++                .optional()
++            })
++            .map_err(backend_error_from_sqlite_error)
++    }
++
+     pub(super) fn read(
+         connection: &'a Connection,
+         store_id: i32,
+@@ -241,16 +271,11 @@ impl<'a> IndexData<'a> {
+             AsyncReadOnlyOperation::GetAllItems { callback, options } => {
+                 callback.send(index.all(options, Projection::Value, |row| row.get(0)))
+             },
+-            AsyncReadOnlyOperation::GetAllRecords { callback, options } => {
+-                callback.send(index.records(options))
++            AsyncReadOnlyOperation::GetAllRecords { callback, options } => callback
++                .send(index.all(options, Projection::Record, |row| Self::record(row, false))),
++            AsyncReadOnlyOperation::Iterate { callback, cursor } => {
++                callback.send(index.iterate(cursor))
+             },
+-            AsyncReadOnlyOperation::Iterate {
+-                callback,
+-                key_range,
+-            } => callback.send(index.records(IndexedDBGetAllOptions {
+-                key_range,
+-                ..Default::default()
+-            })),
+             AsyncReadOnlyOperation::Count {
+                 callback,
+                 key_range,
+@@ -262,3 +287,87 @@ impl<'a> IndexData<'a> {
+         };
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use rusqlite::Connection;
++    use storage_traits::indexeddb::{
++        IndexedDBCursorPosition, IndexedDBCursorRequest, IndexedDBGetAllOptions,
++        IndexedDBIndexKeys, IndexedDBKeyType, KeyPath,
++    };
++
++    use super::super::{SqliteEngine, create};
++    use super::IndexData;
++
++    #[test]
++    fn test_cursor_seeks_in_record_order() {
++        let connection = Connection::open_in_memory().unwrap();
++        create::create_tables(&connection).unwrap();
++        SqliteEngine::create_store(&connection, "store", None, false).unwrap();
++        SqliteEngine::create_index(
++            &connection,
++            "store",
++            "group".into(),
++            KeyPath::String("group".into()),
++            false,
++            false,
++        )
++        .unwrap();
++        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
++        let number = |n: u8| IndexedDBKeyType::Number(f64::from(n));
++        for (id, group) in [(1, 10), (2, 10), (3, 20), (4, 30), (5, 30)] {
++            SqliteEngine::put_item(
++                &connection,
++                store.clone(),
++                number(id),
++                vec![id],
++                vec![IndexedDBIndexKeys {
++                    name: "group".into(),
++                    keys: vec![number(group)],
++                }],
++                false,
++                None,
++            )
++            .unwrap();
++        }
++
++        let index = IndexData::open(&connection, store.id, "group").unwrap();
++        let cursor = |key, primary: Option<u8>| IndexedDBCursorRequest {
++            query: IndexedDBGetAllOptions::default(),
++            position: Some(IndexedDBCursorPosition {
++                key: number(key),
++                primary_key: primary.map(number),
++                inclusive: false,
++            }),
++            skip: 0,
++            key_only: false,
++        };
++        let next = index.iterate(cursor(10, Some(1))).unwrap().unwrap();
++        assert_eq!(next.primary_key, number(2));
++        assert_eq!(next.value, [2]);
++
++        let mut previous = cursor(30, Some(4));
++        previous.position.as_mut().unwrap().inclusive = true;
++        previous.query.reverse = true;
++        previous.key_only = true;
++        let previous = index.iterate(previous).unwrap().unwrap();
++        assert_eq!(previous.primary_key, number(4));
++        assert!(previous.value.is_empty());
++
++        let mut unique = cursor(30, None);
++        unique.query.reverse = true;
++        unique.query.unique = true;
++        unique.skip = 1;
++        let unique = index.iterate(unique).unwrap().unwrap();
++        assert_eq!(unique.primary_key, number(1));
++        assert!(index.iterate(cursor(30, Some(5))).unwrap().is_none());
++
++        let mut store_cursor = cursor(1, None);
++        store_cursor.skip = 2;
++        let record = SqliteEngine::iterate(&connection, store, store_cursor)
++            .unwrap()
++            .unwrap();
++        assert_eq!(record.key, number(4));
++        assert_eq!(record.value, [4]);
++    }
++}
