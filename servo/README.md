@@ -663,6 +663,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 597. **Reuse live collections for document names.** Preserve collection identity across repeated lookups with multiple matches while handling single matches separately.
 598. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
 599. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
+600. **Place the WebDriver caret in editable content.** Start at the end of a newly focused editing host and preserve an existing selection when focus is unchanged.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1178,3 +1179,11 @@ The [standalone case](bench/stream-pipe-reads.html) covers public reads, tee bra
 [WebDriver](https://w3c.github.io/webdriver/#interface) exposes a read-only `navigator.webdriver` flag on windows. Update running script event loops when the session starts or ends. Initialize new loops with the current flag. Teardown and failed setup share the cleanup path. Servo currently supports one HTTP session.
 
 Open the [standalone page](bench/webdriver-active.html) at startup with the WebDriver listener enabled. Create and delete a session while keeping the page open. The same Navigator should report false, true, then false. Without a listener the value stays false. All 11 lifecycle checks passed with both normal and experimental features. The [Linux comparison](results/focused/wdactive.json.gz) rose from 6/9 to 8/9. The interface and IDL checks gained three assertions. Workers still omit the property.
+
+### WebDriver caret placement in an editing host
+
+[Element Send Keys](https://w3c.github.io/webdriver/#element-send-keys) puts the insertion point after the child content of a newly focused editable element. Collapse the selection at the child count once focus succeeds. Leave an existing selection intact when the element already has focus.
+
+Use the [standalone test](bench/webdriver-caret.html) with experimental editing enabled. Sending `z` to the first editor appends after its children. In the second, typing replaces the selected letters. The direct checks improved from 7/14 to 14/14 with experimental editing. Default settings still pass 2/14 while content editing is disabled.
+
+The [Linux comparison](results/focused/wdcaret.json.gz) improved from 4 to 5 passes out of 7 pages. Two previously failing contenteditable assertions now pass. The 11 session checks remained green in both profiles.
