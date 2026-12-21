@@ -335,6 +335,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 274. **Sibling restyle precision** preserves the sibling and shadow-tree fixes while avoiding descendant matching for direct forward and edge rules.
 275. **Forced flex breaks** propagates forced breaks from flex lines and honors interior column boundaries during balancing and placement.
 276. **Retained column styles** shares the current computed values with continuations across repaint-only changes.
+277. **Sliced column decorations** paints repeated backgrounds and shadows using the joined geometry of the original box.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -640,6 +641,14 @@ A [36-check probe](bench/flex-breaks.html) covers ordering, balancing, propagati
 [CSS Fragmentation](https://drafts.csswg.org/css-break-3/#transforms) applies effects to each piece of a broken box. The [scrollable overflow region](https://drafts.csswg.org/css-overflow-3/#scrollable-overflow-region) includes the child contributions. A continuation with a copy of the style kept painting and hit testing with the old values after a repaint-only change. Share the style cell with the retained source and refresh overflow for the affected pieces. Retire the workaround when fragment construction and retained updates use the same style and overflow storage upstream.
 
 The [repaint control](bench/column-repaint.html) improves from 18 to 21 checks and from 11,200 to 32,000 matching pixels out of 32,000. All 20,800 pixels in the three continuation rectangles turn green, with the white area unchanged. The [dynamic background reftest](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-break/change-block-background.html) is the only change in the 1,335-URL CSS Break selection. It passes in Chrome, Firefox and Safari.
+
+### Sliced column decorations
+
+[CSS Fragmentation](https://drafts.csswg.org/css-break-3/#break-decoration) treats a sliced box as a single decorated box cut at the breaks. Use [the column container's block axis](https://drafts.csswg.org/css-break-3/#joining-boxes) and the existing ordered pieces to derive the joined border, padding and content boxes. Position scroll-attached images and gradients against the appropriate joined rectangle. Clip each [box shadow](https://drafts.csswg.org/css-backgrounds-3/#shadow-shape) at the cuts and keep blur and spread at the exterior edges.
+
+The change covers tagged multicolumn box fragments. Fixed images, explicitly overridden positioning, cloned and unsplit decorations keep their own geometry. It leaves border images, masks, anonymous boxes and line fragmentation for separate work. Remove the extra painting geometry when upstream exposes joined decoration rectangles to the painter.
+
+Seven of 1,335 CSS Break URLs gained a full pass, all shared by Chrome and Firefox and six by Safari. The [standalone comparison](bench/column-slice.html) retains all 30 geometry checks and improves the sampled pixels from 1,101 to 1,746 of 1,746. Comparing the entire 800 × 600 frame with Chromium's unbroken clipped reference gives 480,000 matching pixels. Chromium's own fragmented rendering differs on some controls, including inset shadows.
 
 ## Replay a patch
 
