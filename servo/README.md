@@ -656,6 +656,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 590. **Break single flex items between lines.** Use the paragraph’s line boundaries in auto-sized flex containers and preserve wrapper offsets across columns.
 591. **Expose SVG filter properties in the cascade.** Support flood color and opacity, lighting color and filter color interpolation in CSS and presentation attributes.
 592. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
+593. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1127,3 +1128,9 @@ The [style check](bench/filter-properties.html) passed 55/55 in both profiles. T
 Open the [enabled check](bench/class-restore.html#enabled) with experimental features or the [disabled check](bench/class-restore.html#disabled) with the default settings. A paused CSS animation switches class lists at [50% progress](https://drafts.csswg.org/web-animations-1/#discrete). Removing the animation restores the inline declaration, then clearing the declaration restores the stylesheet value. All 13 checks passed in both profiles and with each explicit preference override.
 
 The [Linux comparison](results/focused/classcss.json.gz) rose from 9 to 11 passing pages out of 14. All 17 newly passing assertions were in the valid and computed value tests. The 12 other pages were unchanged.
+
+### Natural size of an SVG document in an object
+
+[SVG 2 sizing](https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS) and [CSS Images](https://drafts.csswg.org/css-images-3/#natural-dimensions) distinguish natural dimensions from the viewport the embedding page assigns. Use the active SVG document’s absolute width and height attributes and, where applicable, its viewBox ratio. Recompute when attributes change, when the root is replaced and when the resource changes. Keep the current document identity with the size so a late notification from an old document cannot affect layout. A parent receives dimensions independently of access to the child DOM.
+
+The [standalone test](bench/object-natural-size.html) passed 20/20 live updates, up from 5/20. The [Linux comparison](results/focused/objectsize.json.gz) rose from 36 to 37 of 49 pages. The 19 new passing assertions include 13 on live size changes and six on zero dimensions. An SVG with zero width, a nonzero height and a viewBox can still collapse to zero height. The pinned test expects the specified height to survive. Stylesheet and animation changes to the child’s geometry are outside this patch.
