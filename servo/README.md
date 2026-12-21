@@ -241,3 +241,11 @@ The first full comparison went from 92,640 to 94,003 passing URLs. There were 1,
 The [paired rerun](results/batches/base-builtin.json.gz) covers all 79 URLs that lost a pass at either level or changed to an error, timeout or crash. Of the original losses, 27 URL losses and 34 assertion losses reproduced. The rerun also lost 14 other assertions. The two new crashes on formerly passing iframe and DOM tests did not reproduce as pass-to-crash changes. All full results stand, including the inconsistent ones.
 
 Follow up on orthogonal grid and block sizing, vertical text alignment, shapes, ellipsis and negative calculated counter weights. Later patches already address some of these in focused runs. The next full comparison measures their overall effect. The rerun’s uncompressed SHA-256 is `076772189a80ec966df7040472838e54dd050df557d85de272ad1d4c7021a2ef`.
+
+### First 53 patches
+
+The second full comparison, through flow alignment, gained 1,325 URLs and lost 49. Of these, 395 gains and 30 losses are in the Chrome and Safari priority set. The result is 95,279 passes out of 128,648 (74.06%). Individual assertions gained 3,992 passes and lost 178. The largest URL gains came from grid (884), counter styles (217) and conditional rules (124).
+
+The [paired rerun](results/batches/builtin-flowedges.json.gz) covers all 73 URLs with a lost pass or a new error, timeout or crash. It reproduced 29 of 49 URL losses and 58 of 178 assertion losses. Another 16 assertions lost a pass on the rerun. The uncompressed SHA-256 is `726463ceb86225da1713e09f453e35cdf2eafe459f4e68fb2f1a2bfbf6d88d20`.
+
+Of the 29 reproduced URL losses, 26 were in grid lanes, two in gap decorations and one in the form picker test, which reported an unexpected open alert. A separate repeat of the 34 CSS cases with the later layout changes recovered 17 of the 29. The full table keeps the original results. Neither of the two new crashes on previously passing URLs reproduced. The revoked media blob URL test changed from timeout to crash again on the rerun.
