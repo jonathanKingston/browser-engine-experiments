@@ -1,0 +1,353 @@
+Subject: [PATCH] servo: Sample animated SVG opacity properties
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 4cf07d82798eebeb6bd466298e23d9f6259feebe..a32206bcb957a5863a0f2a715b0e7a1525a6d88c 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -16,11 +16,13 @@ mod conditions;
+ mod events;
+ mod keyframes;
+ mod length;
++mod presentation;
+ mod syncbase;
+ 
+ use self::conditions::EventConditions;
+ use self::events::{AnimationState, PendingEvents};
+ use self::length::LengthAnimation;
++use self::presentation::{PresentationAnimation, TargetStyle};
+ use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::Dom;
+@@ -228,6 +230,12 @@ impl IntervalRules {
+     }
+ }
+ 
++#[derive(MallocSizeOf)]
++enum Effect {
++    Length(LengthAnimation),
++    Presentation(PresentationAnimation),
++}
++
+ /// Store resolved offset intervals in time order. A seek can be answered
+ /// directly, without advancing through all preceding repeat iterations.
+ #[derive(MallocSizeOf)]
+@@ -235,7 +243,7 @@ pub(super) struct Timing {
+     duration: f64,
+     intervals: Vec<Interval>,
+     freeze: bool,
+-    effect: Option<LengthAnimation>,
++    effect: Option<Effect>,
+ }
+ 
+ impl Timing {
+@@ -250,7 +258,9 @@ impl Timing {
+             duration,
+             intervals,
+             freeze: attribute(element, "fill", |value| value == "freeze").unwrap_or(false),
+-            effect: LengthAnimation::parse(element),
++            effect: LengthAnimation::parse(element)
++                .map(Effect::Length)
++                .or_else(|| PresentationAnimation::parse(element).map(Effect::Presentation)),
+         }
+     }
+ 
+@@ -340,6 +350,7 @@ struct AnimatedLength {
+ pub(super) struct AnimationSet {
+     animations: IndexMap<Dom<SVGAnimationElement>, AnimationState>,
+     lengths: FxHashMap<Dom<SVGElement>, Vec<AnimatedLength>>,
++    styles: FxHashMap<Dom<SVGElement>, TargetStyle>,
+     #[no_trace]
+     event_conditions: Option<EventConditions>,
+     sampled_at: Option<f64>,
+@@ -394,14 +405,14 @@ impl AnimationSet {
+         no_gc: &NoGC,
+         time: f64,
+         mut events: Option<&mut PendingEvents>,
+-    ) {
++    ) -> bool {
+         let resample = self.sampled_at != Some(time);
+         if resample {
+             self.clear_samples();
+             self.sampled_at = Some(time);
+             self.needs_tick = false;
+         } else if events.is_none() {
+-            return;
++            return false;
+         }
+         self.update_tree(root, no_gc, time);
+         let mut active = Vec::new();
+@@ -437,8 +448,18 @@ impl AnimationSet {
+                 continue;
+             };
+             animation.with_timing(|timing| {
+-                let Some(effect) = timing.effect.as_ref() else {
+-                    return;
++                let effect = match &timing.effect {
++                    Some(Effect::Length(length)) => length,
++                    Some(Effect::Presentation(effect)) => {
++                        if let Some(value) = effect.sample(&progress) {
++                            self.styles
++                                .entry(Dom::from_ref(&target))
++                                .or_default()
++                                .push(value);
++                        }
++                        return;
++                    },
++                    None => return,
+                 };
+                 let values = self.lengths.entry(Dom::from_ref(&target)).or_default();
+                 let current = values.iter_mut().find(|value| value.name == effect.name);
+@@ -459,6 +480,7 @@ impl AnimationSet {
+                 }
+             });
+         }
++        resample && self.commit_styles(no_gc)
+     }
+ }
+ 
+@@ -504,12 +526,13 @@ impl SVGSVGElement {
+         }
+     }
+ 
+-    pub(super) fn unregister_animation(&self, animation: &SVGAnimationElement) {
++    pub(super) fn unregister_animation(&self, no_gc: &NoGC, animation: &SVGAnimationElement) {
+         let mut slot = self.animations().borrow_mut();
+         if let Some(set) = slot.as_mut() {
+             set.animations.swap_remove(&Dom::from_ref(animation));
+             set.tree_changed = true;
+             if set.animations.is_empty() {
++                set.commit_styles(no_gc);
+                 *slot = None;
+                 drop(slot);
+                 self.update_animation_schedule();
+@@ -530,9 +553,9 @@ impl SVGSVGElement {
+                 return false;
+             };
+             let previous = (set.sampled_at != Some(time)).then(|| std::mem::take(&mut set.lengths));
+-            set.sample(self, no_gc, time, Some(&mut events));
++            let style_changed = set.sample(self, no_gc, time, Some(&mut events));
+             (
+-                previous.is_some_and(|values| values != set.lengths),
++                style_changed || previous.is_some_and(|values| values != set.lengths),
+                 set.needs_tick,
+             )
+         };
+diff --git a/components/script/dom/svg/animation/presentation.rs b/components/script/dom/svg/animation/presentation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7680b2e7169c8dae936eba0fa85b3deba9e5e324
+--- /dev/null
++++ b/components/script/dom/svg/animation/presentation.rs
+@@ -0,0 +1,173 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! CSS properties animated by SVG use the fragment clock and the SMIL
++//! cascade level, leaving the target's attributes and inline style intact.
++//! <https://svgwg.org/specs/animations/#AnimationSandwichModel>
++
++use cssparser::Parser;
++use html5ever::{LocalName, local_name};
++use js::context::NoGC;
++use servo_arc::Arc;
++use style::invalidation::element::restyle_hints::RestyleHint;
++use style::properties::PropertyDeclarationBlock;
++use style::properties::animated_properties::{AnimationValue, AnimationValueMap};
++use style::shared_lock::Locked;
++use style::values::animated::{Animate, Procedure};
++use style::values::distance::ComputeSquaredDistance;
++use style::values::generics::svg::SVGOpacity;
++
++use super::keyframes::{Keyframes, list, paced_key_times};
++use super::{AnimationSet, Progress, attribute};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::element::Element;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::svg::svgelement::SVGElement;
++
++fn opacity(input: &str) -> Option<f32> {
++    let mut parser = Parser::new(input);
++    let value = parser
++        .try_parse(|input| input.expect_number())
++        .or_else(|_| parser.expect_percentage())
++        .ok()?;
++    parser.expect_exhausted().ok()?;
++    value.is_finite().then_some(value)
++}
++
++/// Only typed values for supported properties can become an override.
++/// In particular, do not submit arbitrary attribute text as a style rule.
++fn parse_value(name: &LocalName, input: &str) -> Option<AnimationValue> {
++    Some(match &**name {
++        "opacity" => AnimationValue::Opacity(opacity(input)?),
++        "stop-opacity" => AnimationValue::StopOpacity(opacity(input)?),
++        "flood-opacity" => AnimationValue::FloodOpacity(opacity(input)?),
++        "fill-opacity" => AnimationValue::FillOpacity(SVGOpacity::Opacity(opacity(input)?)),
++        "stroke-opacity" => AnimationValue::StrokeOpacity(SVGOpacity::Opacity(opacity(input)?)),
++        _ => return None,
++    })
++}
++
++#[derive(MallocSizeOf)]
++pub(super) struct PresentationAnimation {
++    #[ignore_malloc_size_of = "Stylo"]
++    values: Vec<AnimationValue>,
++    keyframes: Keyframes,
++}
++
++impl PresentationAnimation {
++    pub(super) fn parse(element: &Element) -> Option<Self> {
++        let name = attribute(element, "attributeName", |name| LocalName::from(name))?;
++        let parse = |input: &str| parse_value(&name, input);
++        if element.local_name() == &local_name!("set") {
++            return Some(Self {
++                values: vec![attribute(element, "to", parse)??],
++                keyframes: Keyframes::constant(),
++            });
++        }
++
++        // Effects requiring an underlying author style are handled separately.
++        if attribute(element, "additive", |value| value == "sum").unwrap_or(false) ||
++            attribute(element, "accumulate", |value| value == "sum").unwrap_or(false)
++        {
++            return None;
++        }
++        let values = if let Some(values) = attribute(element, "values", |input| list(input, parse))
++        {
++            values?
++        } else {
++            vec![
++                attribute(element, "from", parse)??,
++                attribute(element, "to", parse)??,
++            ]
++        };
++        let keyframes = Keyframes::parse(element, values.len(), || {
++            paced_key_times(&values, |a, b| {
++                Some(a.compute_squared_distance(b).ok()?.sqrt())
++            })
++        })?;
++        Some(Self { values, keyframes })
++    }
++
++    pub(super) fn sample(&self, progress: &Progress) -> Option<AnimationValue> {
++        let (index, fraction) =
++            self.keyframes
++                .segment(self.values.len(), progress.fraction, || Some(vec![]))?;
++        let from = self.values.get(index)?;
++        if self.keyframes.discrete || fraction == 0. {
++            return Some(from.clone());
++        }
++        let to = self.values.get(index + 1)?;
++        from.animate(to, Procedure::Interpolate { progress: fraction })
++            .ok()
++    }
++}
++
++/// Reuse the two value maps while an effect is running. Identical samples
++/// do not create declarations, invalidate style, or discard the image.
++#[derive(Default, JSTraceable, MallocSizeOf)]
++pub(super) struct TargetStyle {
++    #[no_trace]
++    #[ignore_malloc_size_of = "Stylo"]
++    pending: AnimationValueMap,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Stylo"]
++    applied: AnimationValueMap,
++    #[conditional_malloc_size_of]
++    #[no_trace]
++    block: Option<Arc<Locked<PropertyDeclarationBlock>>>,
++}
++
++impl TargetStyle {
++    pub(super) fn push(&mut self, value: AnimationValue) {
++        self.pending.insert(value.id().to_owned(), value);
++    }
++
++    fn apply(&mut self, no_gc: &NoGC, target: &SVGElement) -> bool {
++        if self.applied == self.pending {
++            self.pending.clear();
++            return false;
++        }
++        std::mem::swap(&mut self.pending, &mut self.applied);
++        self.pending.clear();
++        let element = target.upcast::<Element>();
++        let node = target.upcast::<Node>();
++        let document = node.owner_document_unrooted(no_gc);
++        let mut data = element.ensure_rare_data(no_gc);
++        // A target moved to another SVG can already have a new override.
++        if self.applied.is_empty() &&
++            !data
++                .smil_override
++                .as_ref()
++                .zip(self.block.as_ref())
++                .is_some_and(|(current, old)| Arc::ptr_eq(current, old))
++        {
++            return false;
++        }
++        self.block = (!self.applied.is_empty()).then(|| {
++            let declarations = PropertyDeclarationBlock::from_animation_value_map(&self.applied);
++            Arc::new(document.shared_style_locks().author.wrap(declarations))
++        });
++        data.smil_override = self.block.clone();
++        drop(data);
++        if node.is_connected() {
++            node.rev_version(no_gc);
++            document
++                .ensure_pending_restyle(element)
++                .hint
++                .insert(RestyleHint::RESTYLE_SMIL);
++        }
++        true
++    }
++}
++
++impl AnimationSet {
++    pub(super) fn commit_styles(&mut self, no_gc: &NoGC) -> bool {
++        let mut changed = false;
++        self.styles.retain(|target, style| {
++            changed |= style.apply(no_gc, target);
++            !style.applied.is_empty()
++        });
++        changed
++    }
++}
+diff --git a/components/script/dom/svg/svganimationelement.rs b/components/script/dom/svg/svganimationelement.rs
+index 3ef9c8cdf5fbac35e1af041414bc453f21fc8e70..e38b2fda1c047e41e26dd1611c9dd0da50bf1d56 100644
+--- a/components/script/dom/svg/svganimationelement.rs
++++ b/components/script/dom/svg/svganimationelement.rs
+@@ -89,9 +89,9 @@ impl SVGAnimationElement {
+         true
+     }
+ 
+-    fn update_timeline(&self, connected: bool) {
++    fn update_timeline(&self, no_gc: &NoGC, connected: bool) {
+         if let Some(root) = self.timeline.get() {
+-            root.unregister_animation(self);
++            root.unregister_animation(no_gc, self);
+         }
+         let root = if connected {
+             self.svgelement.outermost_svg()
+@@ -196,20 +196,20 @@ impl VirtualMethods for SVGAnimationElement {
+     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+         self.super_type().unwrap().bind_to_tree(cx, context);
+         if context.tree_connected {
+-            self.update_timeline(true);
++            self.update_timeline(cx.no_gc(), true);
+         }
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+         self.super_type().unwrap().unbind_from_tree(cx, context);
+         if context.tree_connected {
+-            self.update_timeline(false);
++            self.update_timeline(cx.no_gc(), false);
+         }
+     }
+ 
+     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+         self.super_type().unwrap().moving_steps(cx, context);
+-        self.update_timeline(self.upcast::<Node>().is_connected());
++        self.update_timeline(cx.no_gc(), self.upcast::<Node>().is_connected());
+     }
+ 
+     fn attribute_mutated(
