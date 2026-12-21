@@ -40,6 +40,12 @@ Run the same tests before and after each patch. Check for lost assertions even i
 
 The scripts, documentation and results in this repository use the [MIT License](LICENSE). Each patch keeps the license of the files it changes. A notice inside a patch takes precedence.
 
-* Patches to Servo and [Stylo](stylo/patches), including the `*-stylo.patch` files in the [Servo series](servo/patches), change files under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/).
+* Patches to Servo and [Stylo](stylo/patches), including the `*-stylo.patch` files in the [Servo series](servo/patches), change files under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). The [ready-made counter styles](servo/patches/0023-international.patch) keep their W3C license.
 * Patches to [Taffy](taffy/patches), including the `*-taffy.patch` files in the Servo series, use Taffy’s MIT License.
-* [Blitz patches](blitz/patches) use MIT OR Apache-2.0, like Blitz itself. The table patches `0001-servo-columns`, `0002-collapsed-borders`, `0003-servo-rows` and `0004-anonymous-tables` add files derived from Servo. Those files keep their MPL 2.0 notices.
+* The `*-csp.patch`, `*-keyboard-types.patch`, `*-usvg.patch` and `*-xml5ever.patch` files in the Servo series use MIT OR Apache-2.0, like the crates they change.
+* [Blitz patches](blitz/patches) use MIT OR Apache-2.0, like most of Blitz, with these exceptions under MPL 2.0:
+  * Changes to Blitz’s `default.css`, which is an MPL 2.0 file.
+  * The table files `servo_columns.rs`, `collapsed.rs`, `servo_rows.rs` and `anonymous.rs`. They are derived from Servo and keep their MPL 2.0 notices. Later patches to them are also under MPL 2.0.
+  * Changes elsewhere that cite Servo’s source in a comment. Treat these as MPL 2.0 too, even though the files around them use Blitz’s license.
+
+Blitz takes contributions under MIT and Apache-2.0, so [its maintainers can’t accept code adapted from Servo](https://github.com/DioxusLabs/blitz/pull/2036). Keep the Servo-derived changes out of patches sent to Blitz.
