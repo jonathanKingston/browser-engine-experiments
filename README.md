@@ -6,6 +6,8 @@ Small patches, the tests they change, and enough evidence to decide when to drop
 
 [Blitz WPT support](blitz/results/parity/progress.md) tracks the URLs that Chrome and Safari both pass, the broader Chrome, Safari and Firefox sample, and full results against Ladybird. [Scores by area](blitz/results/parity/areas.csv) show wins unique to each engine. [Losses](blitz/results/parity/losses.csv) include individual assertions.
 
+[Table wrappers, track visibility and sizing](blitz/results/parity/tableboxes/README.md) brought Blitz to **688 of 732 table URLs (93.99%)**, compared with 663 (90.57%) for Ladybird. Blitz also leads on the 597 table URLs shared by Chrome and Safari. The full build gained 57 URLs and lost none.
+
 [Inline frame loading](blitz/results/parity/inlineframes/README.md) reduced timeouts by 418. One more URL passed, bringing Blitz to **24,804 passes** with no lost passes or crashes.
 
 [Combining the coverage, crash and table changes](blitz/results/parity/controls/README.md) reached **24,803 passing URLs** with no reported crashes. The full run gained 383 URLs and lost two compared with the six coverage follow-ups.

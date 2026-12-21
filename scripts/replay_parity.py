@@ -8,7 +8,7 @@ from pathlib import Path
 from parity import RESULTS
 from replay_coverage import RESULTS as COVERAGE, runner, stages as coverage
 from replay_interop import PATCHES, apply, prepare, status_digest
-from setup import ROOT, git
+from setup import ROOT, copy_crate, git
 
 # Only the listed files collide with earlier work on first-letter, replaced
 # elements, captions and rowspans. Their replacements follow in the same step.
@@ -23,13 +23,24 @@ EXCLUDE = {
 
 
 def apply_step(engine, step):
-    stylo = engine.parent / "stylo"
+    out = engine.parent
+    crates = {"stylo": out / "stylo"}
+    taffy = out / "taffy"
+    if step.get("taffy") or taffy.exists():
+        if not taffy.exists():
+            copy_crate(engine, "taffy", "0.17.0", taffy)
+            git(taffy, "init", "-q")
+            paths = [str(crates["stylo"] / "style"), str(taffy)]
+            (out / "stylo.toml").write_text("paths = " + json.dumps(paths) + "\n")
+        crates["taffy"] = taffy
     for item in step["patches"].split():
-        if item.startswith("stylo/"):
-            path = ROOT / "stylo/patches" / item[len("stylo/"):]
-            paths = git(stylo, "apply", "--numstat", path).splitlines()
-            git(stylo, "add", "--", *(line.split("\t", 2)[2] for line in paths))
-            apply(stylo, path)
+        crate, _, patch = item.partition("/")
+        if crate in crates:
+            repo = crates[crate]
+            path = ROOT / crate / "patches" / patch
+            files = git(repo, "apply", "--numstat", path).splitlines()
+            git(repo, "add", "--", *(line.split("\t", 2)[2] for line in files))
+            apply(repo, path)
             continue
         name = item.lstrip("-")
         options = ["-R"] if item.startswith("-") else []
@@ -39,8 +50,8 @@ def apply_step(engine, step):
             git(engine, "diff", "--cached", "--check")
         else:
             apply(engine, PATCHES / name)
-    for repo, key in [(engine, "tree"), (stylo, "stylo")]:
-        if git(repo, "write-tree") != step[key]:
+    for key, repo in [("tree", engine), *crates.items()]:
+        if git(repo, "write-tree") != step.get(key):
             raise ValueError(f'Unexpected {key} at {step["stage"]}')
 
 

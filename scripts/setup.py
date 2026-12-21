@@ -32,15 +32,19 @@ def git(cwd, *args):
     return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
 
-def copy_stylo(engine, out):
+def copy_crate(engine, name, version, dest):
     """Copy the locked registry source for a local Cargo path override."""
     host = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True)
     meta = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1",
                                     "--filter-platform", host.strip()], cwd=engine)
-    [stylo] = [p for p in json.loads(meta)["packages"]
-               if p["name"] == "stylo" and p["version"] == "0.26.0"]
+    [package] = [p for p in json.loads(meta)["packages"]
+                 if p["name"] == name and p["version"] == version]
+    shutil.copytree(Path(package["manifest_path"]).parent, dest)
+
+
+def copy_stylo(engine, out):
     repo = out / "stylo"
-    shutil.copytree(Path(stylo["manifest_path"]).parent, repo / "style")
+    copy_crate(engine, "stylo", "0.26.0", repo / "style")
     git(repo, "init", "-q")
     return repo
 
