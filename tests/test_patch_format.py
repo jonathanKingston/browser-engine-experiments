@@ -1,10 +1,10 @@
 import contextlib
 import io
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from check_patch_format import PINS, ROOT, check_series, edits, introduced, parity_patches
@@ -30,8 +30,10 @@ class PatchFormatTests(unittest.TestCase):
         self.assertEqual(list(introduced({(1, 2): issue}, {(5, 6): issue}, diff)), [(5, issue)])
         self.assertEqual(list(introduced({(1, 2): issue}, {(1, 2): issue}, diff)), [(1, issue)])
 
-    @unittest.skipUnless(shutil.which("rustfmt"), "needs rustfmt")
-    def test_intermediate_regression_and_private_index(self):
+    @patch("check_patch_format.format_source")
+    def test_intermediate_regression_and_private_index(self, formatter):
+        # The Python suite runs before rustfmt is installed in the Blitz job.
+        formatter.side_effect = lambda code, *_: code.replace("fn  f()", "fn f()")
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             git(repo, "init", "-q")

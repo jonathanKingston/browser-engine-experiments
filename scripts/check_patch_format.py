@@ -49,12 +49,16 @@ def introduced(before, after, patch):
             yield start, change
 
 
-def check_series(repo, revision, patches, servo=False):
-    """Use a private Git index. Check the post-image before applying the next patch."""
+def format_source(code, directory, servo):
     args = ["rustfmt", "--edition", "2024", "--config", "skip_children=true", "--emit", "stdout"]
     if servo:
         for value in SERVO_CONFIG:
             args.extend(["--config", value])
+    return subprocess.check_output(args, input=code, cwd=directory, text=True)
+
+
+def check_series(repo, revision, patches, servo=False):
+    """Use a private Git index. Check the post-image before applying the next patch."""
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
 
@@ -65,8 +69,7 @@ def check_series(repo, revision, patches, servo=False):
             if not blob.strip("0"):
                 return {}
             code = git("cat-file", "blob", blob)
-            formatted = subprocess.check_output(args, input=code, cwd=tmp, text=True)
-            return edits(code, formatted)
+            return edits(code, format_source(code, tmp, servo))
 
         (Path(tmp) / "rustfmt.toml").write_text(git("show", revision + ":rustfmt.toml"))
         git("read-tree", revision)
