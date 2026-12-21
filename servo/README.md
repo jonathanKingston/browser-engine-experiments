@@ -330,6 +330,8 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 269. **Sibling-dependent styles** recheck descendant subjects after a sibling mutation and track structural dependencies for direct children of a shadow root.
 270. **Implicit anchors on pseudo-elements** use the originating element’s box for automatic anchor queries and for normal queries with a position area.
 271. **Clipping of filtered groups** preserves source pixels outside an inherited clip until the filter has computed the group’s output.
+272. **Breaks on outer grid rows** propagate to the grid’s column boundaries before balancing.
+273. **Parallel fragmentation flows** continue visible descendants past a fixed block while letting later siblings start at its border end.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -597,6 +599,16 @@ Combining a centered position area with an explicit anchor inset still fails in 
 The [495-URL Linux comparison](results/focused/filteroutsets.json.gz) went from 269 to 275 complete passes with no losses. Five visual references now match, including two with passes in all three comparison browsers and three with passes in Chrome and Firefox. An additional fixed-position inline hit test gained one assertion and completed its page in this pair. It had already passed on the earlier Linux baseline, so it contributes no new coverage to the historical gap count.
 
 Open the [clipping fixture](bench/filter-clipping.html) at 640 × 640 CSS pixels and device scale 1. Each tile’s small marker should be lime. The larger samples check horizontal and vertical shadows, blur, nested opacity, clip paths, rounded clips and dynamic changes. Rendering improved from 3 to 16 passing tiles, with all 16 hit tests passing in both builds. Transformed shadow scaling is a separate issue. Drop this patch when upstream preserves filter source pixels and applies the inherited clip to the output with the same hit-test behavior.
+
+### Parallel fragmentation flows
+
+[CSS Fragmentation](https://drafts.csswg.org/css-break-3/#parallel-flows) allows overflowing descendants to continue independently of the following content. Use the parent’s border end for sibling placement and the extent of visible descendants for column balancing. Give overflow-only pieces an empty parent box, keep block-end decoration on the final ordinary piece, and respect block-axis clipping.
+
+The new extent changes where columns balance. During initial testing this exposed an ignored [forced break after a subgrid](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-break/grid/subgrid/subgrid-container-fragmentation-005.html). Apply [CSS Grid’s break propagation](https://drafts.csswg.org/css-grid-2/#pagination) first. Resolved first and last row lines determine which item breaks pass to the grid’s boundaries, including placements out of source order.
+
+The [paired Linux comparison](results/focused/parallelflow.json.gz) covers all 1,330 CSS Break URLs and five multicolumn controls. The starting build passed 470, the grid prerequisite passed 473, and the complete change passed 506. The 36 gains were visual references. No URL or assertion lost a pass. Stable Chrome, Firefox and Safari pass 24 of the gains. Leave one of these, `abspos-in-offset-relpos.html`, to the existing relative positioning work, giving 23 new three-browser cases. The other 12 observed gains include four Chrome and Safari cases, five Safari-only and three Chrome-only controls.
+
+The [grid boundary check](bench/grid-outer-breaks.html) went from 9 to 26 passing checks. The [parallel flow check](bench/parallel-flow.html) went from 10 to 29. Both now match Chromium on these cases. The splitter retains its 16-level nesting bound and 1,000-fragment budget. Internal grid breaks, floats, scroll containers and varying capacities from repeated decorations remain separate. Retire the two patches when upstream handles row boundary propagation and the [overflowing sibling cases](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-break/overflowed-block-with-room-after-001.html) together.
 
 ## Replay a patch
 

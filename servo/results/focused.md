@@ -200,3 +200,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [siblingsubtree](focused/siblingsubtree.json.gz) | 787 / 882 (89.23%) | 793 / 882 (89.91%) | 6 | 0 | 6 | 0 | 4 | 0 | 0 | 0 |
 | [pseudoorigin](focused/pseudoorigin.json.gz) | 37 / 61 (60.66%) | 46 / 61 (75.41%) | 9 | 0 | 9 | 0 | 2 | 0 | 0 | 0 |
 | [filteroutsets](focused/filteroutsets.json.gz) | 269 / 495 (54.34%) | 275 / 495 (55.56%) | 6 | 0 | 2 | 0 | 1 | 0 | 0 | 0 |
+| [gridbreaks – parallelflow](focused/parallelflow.json.gz) | 470 / 1,335 (35.21%) | 506 / 1,335 (37.90%) | 36 | 0 | 28 | 0 | 0 | 0 | 0 | 0 |
