@@ -48,3 +48,40 @@ class ParityTests(unittest.TestCase):
         for row in areas:
             self.assertEqual(int(row["blitz"]) - int(row["ladybird"]), int(row["gap"]))
             self.assertEqual(int(row["blitz_only"]) - int(row["ladybird_only"]), int(row["gap"]))
+
+    def test_focused_stages_match_their_evidence(self):
+        import gzip
+        from replay_interop import PATCHES
+        from setup import ROOT
+
+        with (RESULTS / "runs.csv").open() as stream:
+            batches = list(csv.DictReader(stream))
+        self.assertEqual(batches[0]["stage"], "fixes")
+        for batch in batches[1:]:
+            folder = RESULTS / batch["stage"]
+            with (folder / "stages.csv").open() as stream:
+                steps = list(csv.DictReader(stream))
+            self.assertEqual(steps[-1]["tree"], batch["tree"])
+            with (folder / "changes.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertLessEqual({row["stage"] for row in rows}, {s["stage"] for s in steps})
+            for step in steps:
+                with self.subTest(batch=batch["stage"], stage=step["stage"]):
+                    for item in step["patches"].split():
+                        if item.startswith("stylo/"):
+                            path = ROOT / "stylo/patches" / item[len("stylo/"):]
+                        else:
+                            path = PATCHES / item.lstrip("-")
+                        self.assertTrue(path.is_file(), path)
+                    with gzip.open(RESULTS / "focus" / (step["focus"] + ".txt.gz"), "rt") as f:
+                        paths = set(f.read().splitlines())
+                    self.assertEqual(len(paths), int(step["urls"]))
+                    delta = [r for r in rows if r["stage"] == step["stage"]]
+                    self.assertLessEqual({r["test"] for r in delta}, paths)
+                    self.assertEqual(len({(r["test"], r["subtest"], r["instance"]) for r in delta}),
+                                     len(delta))
+                    for outcome, side in [("lost", "before"), ("gained", "after")]:
+                        items = [r for r in delta if r[side] == "PASS"]
+                        urls = sum(r["instance"] == "0" for r in items)
+                        self.assertEqual(urls, int(step[outcome]))
+                        self.assertEqual(len(items) - urls, int(step["checks_" + outcome]))

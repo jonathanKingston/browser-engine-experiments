@@ -6,6 +6,8 @@ Each row compares the same URL variants at WPT `c154e12b61df783fb65da501f1b414c4
 
 The first three builds use the historical table series from the [coverage experiment](../coverage/README.md). They predate the separate table and crash stacks. The `fixes` run includes **all six** coverage follow-ups through [counter descriptors](../coverage/fixes.csv). It recovers the five original losses, but introduces **14 other URL losses** and **two lost assertions**. Ten URL losses concern table layout, three involve counters or calculated integers, and one concerns forced colors. The two assertions are from the same table baseline test.
 
+The [combined replay](controls/README.md) starts from that build and records each patch against its own control group. The full runs retain the same inventory.
+
 ## Which failures to work on
 
 The [pinned reports](browsers.json) for [Chrome Stable, Safari Stable, Firefox Stable and Ladybird](https://wpt.fyi/results/?run_id=5161845493858304&run_id=5139477975269376&run_id=4837850072481792&run_id=6220889671335936) cover every selected URL. The priority queue starts with URLs all three stable browsers pass, then the rest of Chrome and Safari’s shared passes. Next come pairs including Firefox, then passes in just one stable browser. A result in Ladybird alone never places a URL in the queue.
@@ -26,6 +28,7 @@ From the repository root, check the tables offline and generate a working list. 
 ```sh
 python3 scripts/parity.py --check --queue /tmp/blitz-wpt.txt
 python3 scripts/replay_coverage.py --out .runs/coverage-fixes --full-fixes
+python3 scripts/replay_parity.py --out .runs/combined --focused --full
 ```
 
 To rebuild any pass list, fetch the corresponding `raw_results_url` from [browsers.json](browsers.json). Run `python3 scripts/parity.py --import-browser safari /tmp/safari.json` with the product and download path. Imports accept JSON and gzip. The report hash covers uncompressed bytes.

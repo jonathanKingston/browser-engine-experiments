@@ -1,0 +1,241 @@
+Subject: Keep caption layout and replaced-element checks when sizing table rows
+
+diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/layout/table.rs
+index a0d1375..fd04dad 100644
+--- a/packages/blitz-dom/src/layout/table.rs
++++ b/packages/blitz-dom/src/layout/table.rs
+@@ -23,12 +23,14 @@ use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+ use super::resolve_calc_value;
+ 
+ mod collapsed;
++mod rows;
+ mod servo_columns;
++mod servo_rows;
+ 
+ pub struct TableTreeWrapper<'a, 'doc> {
+     pub(crate) doc: &'a mut LayoutPassState<'doc>,
+     pub(crate) ctx: Arc<TableContext>,
+-    // Column tracks depend on the available inline size for this layout pass.
++    // Both sets of tracks depend on the available size for this layout pass.
+     pub(crate) style: taffy::Style<Atom>,
+ }
+ 
+@@ -42,6 +44,7 @@ pub struct TableContext {
+     /// table itself). They take no part in the table grid.
+     pub oof_children: Vec<(NodeId, taffy::Position)>,
+     pub rows: Vec<TableRow>,
++    sections: Vec<Section>,
+     pub columns: Vec<TableColumn>,
+     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
+     pub collapsed_borders: Option<collapsed::CollapsedBorders>,
+@@ -68,6 +71,7 @@ pub struct TableCell {
+     colspan: u16,
+     // The original width is consumed by the column solver before Grid stretches the cell.
+     width: taffy::Dimension,
++    height: taffy::Dimension,
+     rowspan: u16,
+     style: taffy::Style<Atom>,
+ }
+@@ -142,6 +146,13 @@ pub struct TableColumn {
+     pub group: Option<NodeId>,
+ }
+ 
++#[derive(Debug)]
++struct Section {
++    rows: std::ops::Range<usize>,
++    height: taffy::Dimension,
++    body: bool,
++}
++
+ #[derive(Debug, Clone)]
+ pub struct TableRow {
+     // kind: TableItemKind,
+@@ -150,6 +161,8 @@ pub struct TableRow {
+     pub group: Option<NodeId>,
+     /// The row's specified `height`, if it is a length
+     pub height: Option<f32>,
++    percent: f32,
++    collapsed: bool,
+     /// Whether the row or any cell originating in it (and spanning only this row) has a
+     /// specified length `height`. Such rows do not receive excess table height when there
+     /// are unconstrained rows to receive it instead.
+@@ -252,6 +265,7 @@ pub(crate) fn build_table_context(
+     };
+     let header = first_group(DisplayInside::TableHeaderGroup);
+     let footer = first_group(DisplayInside::TableFooterGroup);
++    let first_body = first_group(DisplayInside::TableRowGroup);
+     let body = children
+         .iter()
+         .copied()
+@@ -277,6 +291,37 @@ pub(crate) fn build_table_context(
+         );
+     }
+     cursor.finish_growing_cells(&mut cells, &mut rows, row);
++    // A table containing just an empty group can still give it a height.
++    // Give that group one empty Grid track, without introducing a DOM node.
++    if rows.is_empty()
++        && cells.is_empty()
++        && let Some(id) = first_body.or(header).or(footer)
++    {
++        rows.push(TableRow {
++            node_id: id,
++            group: Some(id),
++            height: None,
++            percent: 0.,
++            collapsed: doc.nodes[id].primary_styles().is_some_and(|s| {
++                s.clone_visibility() == style::computed_values::visibility::T::Collapse
++            }),
++            is_constrained: false,
++        });
++    }
++    let sections = rows::section_ranges(&rows)
++        .map(|(group, rows)| {
++            let height = group
++                .and_then(|id| doc.nodes[id].primary_styles())
++                .map_or_else(style_helpers::auto, |s| {
++                    table_taffy_style(&s, wm).size.height
++                });
++            Section {
++                rows,
++                height,
++                body: group.is_none() || (group != header && group != footer),
++            }
++        })
++        .collect();
+     // In auto layout, trailing empty auto columns do not add border spacing.
+     while !is_fixed
+         && columns.len() > cursor.num_columns as usize
+@@ -288,33 +333,22 @@ pub(crate) fn build_table_context(
+     }
+     let column_count = columns.len().max(cursor.num_columns as usize);
+     style.grid_template_columns.clear();
+-    // A row's `height` is a minimum: the row grows to fit the content of its cells.
+-    // Excess table height is distributed to unconstrained rows (via the stretching of
+-    // `auto` tracks) if there are any, and to all rows otherwise. So constrained rows
+-    // use a `max-content` (rather than `auto`) maximum when there are unconstrained rows.
+-    let has_unconstrained_rows = rows.iter().any(|row| !row.is_constrained);
+-    style.grid_template_rows = rows
+-        .iter()
+-        .map(|row| {
+-            let min = match row.height {
+-                Some(height) => style_helpers::length(height),
+-                None => style_helpers::auto(),
+-            };
+-            let max = if row.is_constrained && has_unconstrained_rows {
+-                style_helpers::max_content()
+-            } else {
+-                style_helpers::auto()
+-            };
+-            style_helpers::minmax(min, max)
+-        })
+-        .collect();
++    style.grid_template_rows.clear();
+ 
+     style.gap = match border_collapse {
+         BorderCollapse::Separate => {
+             // In the separated borders model, `border-spacing` also applies between
+             // the table border and the outermost cells, in addition to between cells.
+-            let spacing_x = border_spacing.width.px();
+-            let spacing_y = border_spacing.height.px();
++            let spacing_x = if column_count == 0 {
++                0.
++            } else {
++                border_spacing.width.px()
++            };
++            let spacing_y = if column_count == 0 && style.size.height.is_auto() {
++                0.
++            } else {
++                border_spacing.height.px()
++            };
+             let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
+             style.padding = taffy::Rect {
+                 left: style_helpers::length(padding.left + spacing_x),
+@@ -348,6 +382,7 @@ pub(crate) fn build_table_context(
+         cells,
+         oof_children,
+         rows,
++        sections,
+         columns,
+         computed_grid_info: AtomicRefCell::new(None),
+         border_collapse,
+@@ -633,7 +668,11 @@ fn collect_table_cells(
+                     cell.style.grid_row.end = style_helpers::span(cell.rowspan);
+                 }
+                 cursor.rowspans.clear();
++                let collapsed = doc.nodes[node_id].primary_styles().is_some_and(|s| {
++                    s.clone_visibility() == style::computed_values::visibility::T::Collapse
++                });
+                 for row in &mut rows[first_row..] {
++                    row.collapsed |= collapsed;
+                     row.group.get_or_insert(node_id);
+                 }
+             }
+@@ -643,16 +682,19 @@ fn collect_table_cells(
+             *row += 1;
+             cursor.start_row();
+ 
+-            let height = node.primary_styles().and_then(|style| {
+-                let height = stylo_taffy::convert::dimension(style.get_height());
+-                (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
+-            });
++            let computed = node.primary_styles().unwrap();
++            let size = table_taffy_style(&computed, wm).size.height;
++            let height = (size.tag() == taffy::CompactLength::LENGTH_TAG).then(|| size.value());
+             rows.push(TableRow {
+                 node_id,
+                 group: None,
+                 height,
+                 is_constrained: height.is_some(),
++                percent: servo_rows::percentage(size),
++                collapsed: computed.clone_visibility()
++                    == style::computed_values::visibility::T::Collapse,
+             });
++            drop(computed);
+ 
+             let children = std::mem::take(&mut doc.nodes[node_id].children);
+             for child_id in children.iter().copied() {
+@@ -715,25 +757,19 @@ fn collect_table_cells(
+                 }
+             }
+ 
+-            // A cell height is a minimum. Let Grid stretch spanning cells to
+-            // the full height of the rows they cover, including border spacing.
+-            if rowspan != 1 && style.size.height.tag() == taffy::CompactLength::LENGTH_TAG {
+-                if style.min_size.height.is_auto()
+-                    || (style.min_size.height.into_raw().tag() == taffy::CompactLength::LENGTH_TAG
+-                        && style.min_size.height.into_raw().value() < style.size.height.value())
+-                {
+-                    style.min_size.height = style_helpers::length(style.size.height.value());
+-                }
+-                style.size.height = style_helpers::auto();
+-            }
+-
+             let width = style.size.width;
++            let height = style.size.height;
+             style.size.width = style_helpers::auto();
++            // The row takes the specified height as a minimum, then the cell stretches.
++            if !rows.is_empty() {
++                style.size.height = style_helpers::auto();
++            }
+             cells.push(TableCell {
+                 node_id,
+                 row: row.saturating_sub(1),
+                 column: col,
+                 width,
++                height,
+                 rowspan,
+                 colspan,
+                 style,
+diff --git a/packages/blitz-dom/src/layout/table/rows.rs b/packages/blitz-dom/src/layout/table/rows.rs
+index f103a92..24fe01c 100644
+--- a/packages/blitz-dom/src/layout/table/rows.rs
++++ b/packages/blitz-dom/src/layout/table/rows.rs
+@@ -55,7 +55,7 @@ impl LayoutPassState<'_> {
+             let node = &self.nodes[id];
+             // Replaced boxes never generate internal table tracks.
+             if node.element_data().is_some_and(|el| {
+-                super::super::replaced::is_replaced_element(&el.name.local)
++                super::super::replaced::is_replaced_element(el)
+                     || el.name.local == markup5ever::local_name!("input")
+             }) {
+                 return;
