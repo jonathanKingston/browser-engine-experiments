@@ -1015,7 +1015,7 @@ Timeouts fell from 1,939 to 1,898. Of the 14 reported crashes, two also occurred
 
 ### First 531 patches
 
-The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135. Servo needs 6,565 more net passes to exceed the pinned Ladybird score.
+The [full canvasmath run](results/full/canvasmath.json.xz) passed 99,441 of 128,648 URLs (77.30%). Compared with stage 394, 894 pages gained a pass and 28 lost one. The Chrome and Safari intersection gained 661 and lost 22, reaching 85,307 of 95,184 (89.62%). Individual assertions gained 2,282 passes and lost 135.
 
 All six macOS shards used the same Servo and WPT revisions as stage 394. The measured trees for Servo and Taffy were `725fe491f0e4119b338119f08c0916f95aeb6f02` and `a000579c29ca28ccadbe2f78d00ab089814124b0`. The replay series includes formatting changes checked by formatting both versions of the affected Rust files and comparing the results.
 
