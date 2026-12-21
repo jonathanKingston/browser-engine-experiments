@@ -47,13 +47,36 @@ class BlitzOverlapTests(unittest.TestCase):
             with patch.object(overlap, "FULL", path), patch.object(overlap, "PINS", {"patches": patches}), \
                     patch.object(overlap, "local_runs", return_value=runs), \
                     patch.object(overlap, "load_pair", return_value=({}, {"a": ["OK", []]})) as pair:
-                latest = overlap.latest(old, old)
+                latest, history = overlap.progress(old, old)
         pair.assert_called_once_with("full", patches[-1], old)
         self.assertEqual(latest, {"a": "OK", "b": "PASS", "c": "FAIL"})
         self.assertEqual(old["a"], "PASS")
+        self.assertEqual(history, [
+            ("full", 3, 1, 0, "2 / 3 (66.67%)"),
+            ("last", 1, 0, 1, "1 / 3 (33.33%)"),
+        ])
+
+    def test_focused_history_counts_retests_once_and_stops_at_published_build(self):
+        patches = [{"name": name} for name in (overlap.STAGE, "text", "grid", "future")]
+        old = {"a?x": "FAIL", "a?y": "PASS", "b": "TIMEOUT"}
+        pairs = [
+            ({}, {"a?x": ["PASS", []], "b": ["FAIL", []], "extra": ["PASS", []]}),
+            ({}, {"a?x": ["PASS", []], "a?y": ["TIMEOUT", []]}),
+        ]
+        with patch.object(overlap, "PINS", {"patches": patches}), \
+                patch.object(overlap, "load_pair", side_effect=pairs) as pair:
+            latest, history = overlap.progress(old, old, "grid")
+        self.assertEqual(pair.call_count, 2)
+        self.assertEqual(history, [
+            ("text", 2, 1, 0, "2 / 3 (66.67%)"),
+            ("grid", 2, 0, 1, "1 / 3 (33.33%)"),
+        ])
+        self.assertEqual(latest, {"a?x": "PASS", "a?y": "TIMEOUT", "b": "FAIL"})
 
     def test_saved_table(self):
-        count, before, after, browsers, _ = overlap.snapshot()
+        count, before, after, browsers, nightly = overlap.snapshot()
         self.assertEqual((count, len(before), len(after)), (4105, 2267, 2267))
         self.assertEqual(sum("?" in url for url in after), 17)
-        self.assertEqual(overlap.REPORT.read_text(), overlap.render(count, before, after, browsers))
+        report = overlap.render(count, before, after, browsers, nightly)
+        self.assertIn("| `gridaxes` | 366 | 0 | 0 | 1,130 / 2,267 (49.85%) |", report)
+        self.assertEqual(overlap.REPORT.read_text(), report)
