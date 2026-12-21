@@ -1,4 +1,4 @@
-"""Compare full Blitz runs on the same URLs with one pinned Ladybird run."""
+"""Track Blitz on a fixed WPT inventory and rank gaps by stable browser support."""
 import argparse
 from collections import Counter, defaultdict, deque
 import csv
@@ -15,12 +15,10 @@ from replay_interop import status_digest
 from setup import PINS
 
 RESULTS = SAVED / "parity"
-VERSION = "1.0-37be42b5a8c"
-DOWNLOAD = "7eb83ae9fc71f2ff5c587b1ed3b9f8da3f11d6d411c4dc317cf5c9c6cbf8e004"
+BROWSERS = json.loads((RESULTS / "browsers.json").read_text())
 BASE = SAVED / "full/0020.json.gz"
 COVERAGE = SAVED / "coverage/full.json.gz"
 OMITTED = SAVED / "full/omitted.txt"
-REFERENCE = RESULTS / "ladybird.txt.gz"
 
 
 def blitz(path):
@@ -33,33 +31,58 @@ def same_urls(before, after):
                          f"added {len(after.keys() - before.keys())}")
 
 
-def ladybird_pass(row):
+def browser_pass(row):
     subs = row.get("subtests", [])
     if row["status"] == "PASS":
         return not subs
     return row["status"] == "OK" and bool(subs) and all(s["status"] == "PASS" for s in subs)
 
 
-def import_reference(path, inventory):
-    if hashlib.sha256(path.read_bytes()).hexdigest() != DOWNLOAD:
-        raise ValueError("Unexpected Ladybird report hash")
-    with gzip.open(path, "rb") as stream:
-        report = json.load(stream)
+def import_reference(product, path, inventory):
+    run = BROWSERS[product]
+    raw = path.read_bytes()
+    # Cloud Storage may have already decompressed the response.
+    if raw.startswith(b"\x1f\x8b"):
+        raw = gzip.decompress(raw)
+    if hashlib.sha256(raw).hexdigest() != run["report_sha256"]:
+        raise ValueError(f"Unexpected {product} report hash")
+    report = json.loads(raw)
     info = report["run_info"]
     if (info["product"], info["browser_version"], info["revision"]) != (
-            "ladybird", VERSION, PINS["wpt"]):
+            product, run["browser_version"], PINS["wpt"]):
         raise ValueError("Wrong engine or WPT revision")
     results = {}
     for row in report["results"]:
         test = row["test"].removeprefix("/")
         if test in inventory:
             if test in results:
-                raise ValueError(f"Duplicate Ladybird result for {test}")
-            results[test] = ladybird_pass(row)
+                raise ValueError(f"Duplicate {product} result for {test}")
+            results[test] = browser_pass(row)
     if results.keys() != inventory:
-        raise ValueError(f"Missing {len(inventory - results.keys())} Ladybird URLs")
+        raise ValueError(f"Missing {len(inventory - results.keys())} {product} URLs")
     passed = "".join(p + "\n" for p in sorted(results) if results[p])
-    REFERENCE.write_bytes(gzip.compress(passed.encode(), mtime=0))
+    if hashlib.sha256(passed.encode()).hexdigest() != run["passes_sha256"]:
+        raise ValueError(f"Unexpected {product} results")
+    (RESULTS / f"{product}.txt.gz").write_bytes(gzip.compress(passed.encode(), mtime=0))
+
+
+def load_reference(product):
+    raw = gzip.decompress((RESULTS / f"{product}.txt.gz").read_bytes())
+    if hashlib.sha256(raw).hexdigest() != BROWSERS[product]["passes_sha256"]:
+        raise ValueError(f"Unexpected {product} pass list")
+    return set(raw.decode().splitlines())
+
+
+def work_queue(tests, passed, browsers):
+    """Prefer Chrome and Safari together, then pairs with Firefox, then one engine."""
+    chrome = browsers["chrome"]
+    safari = browsers["safari"]
+    firefox = browsers["firefox"]
+    missing = set(tests) - passed
+    for group in (chrome & safari & firefox, chrome & safari, (chrome | safari) & firefox,
+                  chrome | safari | firefox):
+        yield from sorted(missing & group)
+        missing -= group
 
 
 def save_run(name, tree, path, previous):
@@ -123,17 +146,34 @@ def counts(tests, passes, reference):
             f"{len(right)/len(tests):.2%}", len(left) - len(right), len(left - right), len(right - left))
 
 
-def table(current, passed, reference):
+def table(current, passed, reference, common, eligible):
     groups = defaultdict(set)
     for test in current:
         groups[area(test)].add(test)
     for name, tests in sorted(groups.items()):
-        yield [name, *counts(tests, passed, reference)]
+        shared = tests & common
+        targets = tests & eligible
+        hits = len(shared & passed)
+        yield [name, *counts(tests, passed, reference), len(shared), hits,
+               f"{hits/len(shared):.2%}" if shared else "", len(shared) - hits,
+               len(targets), len(targets & passed), len(targets & reference)]
 
 
-def render(reference, omitted):
-    history = ["# Blitz and Ladybird on the same WPT URLs", "",
-               "| Full run | Pass | Blitz | Ladybird | Gap | Gained | Lost | Timeouts | Crashes | Skips |",
+def score(subset, engine):
+    hits = len(subset & engine)
+    return f"{hits:,} / {len(subset):,} ({hits/len(subset):.2%})"
+
+
+def render(browsers, omitted, queue=None):
+    reference = browsers["ladybird"]
+    common = browsers["chrome"] & browsers["safari"]
+    eligible = browsers["chrome"] | browsers["safari"] | browsers["firefox"]
+    history = ["# Blitz WPT support", "",
+               "The priority column counts URLs both Chrome Stable and Safari Stable pass. "
+               "The broader target includes every URL that at least one of Chrome, Safari or Firefox passes. "
+               "Each percentage is the fraction of that set Blitz passes.", "",
+               "| Full run | Priority | Broader target | All reported | Ladybird overall | Gained | Lost | "
+               "Timeouts | Crashes | Skips |",
                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     previous = None
     regressions = io.StringIO()
@@ -152,22 +192,27 @@ def render(reference, omitted):
         previous = current
         tests = current.keys()
         passes = {p for p, r in current.items() if r[0] == "PASS"}
-        n, b, bp, _, lp, gap, _, _ = counts(tests, passes, reference)
-        history.append(f"| {stage} | {b:,} / {n:,} | {bp} | {lp} | {gap:+,} | {gained:,} | {lost:,} | "
+        history.append(f"| {stage} | {score(tests & common, passes)} | {score(tests & eligible, passes)} | "
+                       f"{score(tests, passes)} | {score(tests, reference)} | {gained:,} | {lost:,} | "
                        f"{status['TIMEOUT']:,} | {status['CRASH']:,} | {status['SKIP']:,} |")
-    if tests & omitted or reference - (tests | omitted):
+    if tests & omitted or any(p - (tests | omitted) for p in browsers.values()):
         raise ValueError("Inconsistent URL inventory")
-    areas = list(table(current, passes, reference))
+    if queue:
+        queue.write_text("".join(t + "\n" for t in work_queue(tests, passes, browsers)))
+    areas = list(table(current, passes, reference, common, eligible))
     ahead = sum(row[6] > 0 for row in areas)
     tied = sum(row[6] == 0 and row[2] > 0 for row in areas)
     zero = sum(row[2] == row[4] == 0 for row in areas)
     history.extend(["", f"## Latest full run ({stage})", "",
-                    f"Blitz leads in {ahead} of [the {len(areas)} areas](areas.csv) and trails in "
+                    f"Across the full inventory Blitz leads Ladybird in {ahead} of [the {len(areas)} areas](areas.csv) and trails in "
                     f"{len(areas) - ahead - tied - zero}. Both engines have the same positive score in "
                     f"{tied} and neither passes a URL in {zero}.", "",
                     "| Sample | URLs | Blitz | Ladybird | Gap | Only Blitz | Only Ladybird |",
                     "|---|---:|---:|---:|---:|---:|---:|"])
     for label, subset in [
+        ("Chrome and Safari", tests & common),
+        ("All three stable browsers", tests & common & browsers["firefox"]),
+        ("Any stable browser", tests & eligible),
         ("All selected", tests | omitted), ("All reported", tests),
         ("CSS and SVG", {t for t in tests if t.startswith(("css/", "svg/"))}),
         ("Tables", {t for t in tests if t.startswith(("css/css-tables/", "css/CSS2/tables/"))}),
@@ -182,7 +227,8 @@ def render(reference, omitted):
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["area", "urls", "blitz", "blitz_pct", "ladybird", "ladybird_pct", "gap",
-                     "blitz_only", "ladybird_only"])
+                     "blitz_only", "ladybird_only", "priority", "priority_blitz", "priority_pct",
+                     "priority_remaining", "eligible", "eligible_blitz", "eligible_ladybird"])
     writer.writerows(areas)
     return {"progress.md": "\n".join(history), "areas.csv": output.getvalue(),
             "losses.csv": regressions.getvalue()}
@@ -191,21 +237,22 @@ def render(reference, omitted):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
-    options.add_argument("--import-ladybird", type=Path, help="compressed wpt.fyi report")
+    options.add_argument("--import-browser", nargs=2, metavar=("PRODUCT", "REPORT"))
+    parser.add_argument("--queue", type=Path, help="write eligible failing URLs in priority order")
     options.add_argument("--add", nargs=3, metavar=("STAGE", "TREE", "REPORT"))
     options.add_argument("--check", action="store_true", help="compare with the saved tables")
     args = parser.parse_args()
     omitted = set(OMITTED.read_text().splitlines())
-    if args.import_ladybird:
-        import_reference(args.import_ladybird, blitz(BASE).keys() | omitted)
+    if args.import_browser:
+        product, path = args.import_browser
+        if product not in BROWSERS:
+            parser.error(f"Unknown product {product}")
+        import_reference(product, Path(path), blitz(BASE).keys() | omitted)
     if args.add:
         _, previous = deque(runs(), maxlen=1).pop()
         save_run(*args.add, previous)
-    raw = gzip.decompress(REFERENCE.read_bytes())
-    if hashlib.sha256(raw).hexdigest() != "d8eefc6380b2e0cfdd9e218322cc7f7658b77bf3d4c0dca21c04c12154487e7b":
-        raise ValueError("Unexpected Ladybird pass list")
-    reference = set(raw.decode().splitlines())
-    for name, output in render(reference, omitted).items():
+    browsers = {name: load_reference(name) for name in BROWSERS}
+    for name, output in render(browsers, omitted, args.queue).items():
         path = RESULTS / name
         if args.check:
             if path.read_text() != output:
