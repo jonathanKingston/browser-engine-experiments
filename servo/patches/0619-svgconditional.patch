@@ -1,0 +1,188 @@
+Subject: [PATCH] servo: Honor conditional SVG animation targets
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 552a02d783de2d665d5596e65bda90117caf10c5..dbf4ce1e2b0b30f11c0e7819929dd8bc256a1792 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -7,7 +7,7 @@
+ use std::cmp::Ordering;
+ 
+ use html5ever::{LocalName, ns};
+-use indexmap::IndexSet;
++use indexmap::IndexMap;
+ use js::context::{JSContext, NoGC};
+ use rustc_hash::FxHashMap;
+ 
+@@ -270,16 +270,17 @@ struct AnimatedLength {
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(super) struct AnimationSet {
+-    animations: IndexSet<Dom<SVGAnimationElement>>,
++    /// The value caches the ancestor conditional processing result.
++    animations: IndexMap<Dom<SVGAnimationElement>, bool>,
+     lengths: FxHashMap<Dom<SVGElement>, Vec<AnimatedLength>>,
+     sampled_at: Option<f64>,
+-    order_changed: bool,
++    tree_changed: bool,
+     needs_tick: bool,
+ }
+ 
+ impl AnimationSet {
+     pub(super) fn rewind(&self, previous: f64, time: f64) {
+-        for animation in &self.animations {
++        for animation in self.animations.keys() {
+             animation.rewind(previous, time);
+         }
+     }
+@@ -298,8 +299,8 @@ impl AnimationSet {
+         self.needs_tick = false;
+         // The most recent interval wins, with later elements in tree
+         // order breaking ties. Resolve tree order only after a change.
+-        if self.order_changed {
+-            self.animations.sort_by(|a, b| {
++        if self.tree_changed {
++            self.animations.sort_by(|a, _, b, _| {
+                 if a == b {
+                     Ordering::Equal
+                 } else if a.upcast::<Node>().is_before(no_gc, b.upcast()) {
+@@ -308,10 +309,16 @@ impl AnimationSet {
+                     Ordering::Greater
+                 }
+             });
+-            self.order_changed = false;
++            for (animation, enabled) in &mut self.animations {
++                *enabled = animation.passes_conditions(no_gc);
++            }
++            self.tree_changed = false;
+         }
+         let mut active = Vec::new();
+-        for animation in &self.animations {
++        for (animation, enabled) in &self.animations {
++            if !enabled {
++                continue;
++            }
+             if let Some(progress) = animation.with_timing(|timing| {
+                 timing.effect.as_ref()?;
+                 if let Some(last) = timing.intervals.last() {
+@@ -358,12 +365,24 @@ impl AnimationSet {
+ }
+ 
+ impl SVGSVGElement {
++    pub(super) fn animation_conditions_changed(&self) {
++        {
++            let mut slot = self.animations().borrow_mut();
++            let Some(set) = slot.as_mut() else {
++                return;
++            };
++            set.tree_changed = true;
++            set.clear_samples();
++        }
++        self.update_animation_schedule();
++    }
++
+     pub(super) fn register_animation(&self, animation: &SVGAnimationElement) {
+         let first = {
+             let mut slot = self.animations().borrow_mut();
+             let set = slot.get_or_insert_with(Default::default);
+-            set.animations.insert(Dom::from_ref(animation));
+-            set.order_changed = true;
++            set.animations.insert(Dom::from_ref(animation), false);
++            set.tree_changed = true;
+             set.clear_samples();
+             set.animations.len() == 1
+         };
+@@ -382,7 +401,7 @@ impl SVGSVGElement {
+         let mut slot = self.animations().borrow_mut();
+         if let Some(set) = slot.as_mut() {
+             set.animations.swap_remove(&Dom::from_ref(animation));
+-            set.order_changed = true;
++            set.tree_changed = true;
+             if set.animations.is_empty() {
+                 *slot = None;
+                 drop(slot);
+diff --git a/components/script/dom/svg/svganimationelement.rs b/components/script/dom/svg/svganimationelement.rs
+index 76c97a45891be84947f782dc2ca9a934f1be5afe..7bb97d80aa4227b4962cda1ed12b6bf388498237 100644
+--- a/components/script/dom/svg/svganimationelement.rs
++++ b/components/script/dom/svg/svganimationelement.rs
+@@ -3,9 +3,10 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use dom_struct::dom_struct;
+-use html5ever::{LocalName, Prefix};
++use html5ever::{LocalName, Prefix, local_name, ns};
+ use js::context::{JSContext, NoGC};
+ use script_bindings::cell::DomRefCell;
++use style::str::HTML_SPACE_CHARACTERS;
+ 
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
+@@ -17,6 +18,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element};
++use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{BindContext, MoveContext, Node, UnbindContext};
+ use crate::dom::svg::animation::{InstanceKind, InstanceTimes, Timing};
+@@ -50,6 +52,41 @@ impl SVGAnimationElement {
+         }
+     }
+ 
++    /// <https://svgwg.org/svg2-draft/struct.html#ConditionalProcessing>
++    pub(super) fn passes_conditions(&self, no_gc: &NoGC) -> bool {
++        for node in self
++            .upcast::<Node>()
++            .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
++        {
++            let Some(svg) = node.downcast::<SVGElement>() else {
++                break;
++            };
++            let element = svg.upcast::<Element>();
++            if element.local_name() == &local_name!("foreignObject") {
++                break;
++            }
++            if element.has_attribute(&local_name!("requiredExtensions")) {
++                return false;
++            }
++            if let Some(languages) =
++                element.attribute_str_ref(&ns!(), &local_name!("systemLanguage"))
++            {
++                // Use the language exposed by navigator.language as the range.
++                // <https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1>
++                let language = net_traits::get_current_locale().0.as_bytes();
++                if !languages.value().split(',').any(|tag| {
++                    let tag = tag.trim_matches(HTML_SPACE_CHARACTERS).as_bytes();
++                    tag.get(..language.len())
++                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(language)) &&
++                        matches!(tag.get(language.len()), None | Some(b'-'))
++                }) {
++                    return false;
++                }
++            }
++        }
++        true
++    }
++
+     fn update_timeline(&self, connected: bool) {
+         if let Some(root) = self.timeline.get() {
+             root.unregister_animation(self);
+diff --git a/components/script/dom/svg/svgelement.rs b/components/script/dom/svg/svgelement.rs
+index 6c379f71a973b60174165ee67339b75d1cb2bcaa..66975737c065fc15358912b0be95d8a146da8dcc 100644
+--- a/components/script/dom/svg/svgelement.rs
++++ b/components/script/dom/svg/svgelement.rs
+@@ -139,6 +139,15 @@ impl VirtualMethods for SVGElement {
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+         let element = self.as_element();
++        if matches!(
++            attr.local_name(),
++            &local_name!("systemLanguage") | &local_name!("requiredExtensions")
++        ) && attr.namespace() == &ns!() &&
++            self.upcast::<Node>().is_connected() &&
++            let Some(root) = self.outermost_svg()
++        {
++            root.animation_conditions_changed();
++        }
+         if let (&local_name!("nonce"), mutation) = (attr.local_name(), mutation) {
+             match mutation {
+                 AttributeMutation::Set(_) => {
