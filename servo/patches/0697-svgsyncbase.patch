@@ -1,0 +1,446 @@
+Subject: [PATCH] servo: Resolve dependent SVG animation intervals
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index af6de2a529e31a627082d1368aca10af76872dcb..c6e0684f9fc0ed2589c9a68e4e901f390e6f3794 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -15,6 +15,7 @@ use smallvec::SmallVec;
+ mod conditions;
+ mod events;
+ mod length;
++mod syncbase;
+ 
+ use self::conditions::EventConditions;
+ use self::events::{AnimationState, PendingEvents};
+@@ -141,7 +142,8 @@ pub(super) struct Interval {
+ 
+ /// Declarative offsets and dynamic instance times. A dependency on another
+ /// animation adds times before the same restart rules are applied.
+-struct IntervalRules {
++#[derive(Clone)]
++pub(super) struct IntervalRules {
+     begins: Vec<f64>,
+     ends: Vec<f64>,
+     active_duration: f64,
+@@ -150,7 +152,11 @@ struct IntervalRules {
+ }
+ 
+ impl IntervalRules {
+-    fn parse(element: &Element, instances: Option<&InstanceTimes>, duration: f64) -> Self {
++    pub(super) fn parse(
++        element: &Element,
++        instances: Option<&InstanceTimes>,
++        duration: f64,
++    ) -> Self {
+         let begin_times = instances.map_or(&[][..], |times| times.begins.as_slice());
+         let end_times = instances.map_or(&[][..], |times| times.ends.as_slice());
+         let begins = attribute(element, "begin", |s| offsets(s, begin_times))
+@@ -247,6 +253,15 @@ impl Timing {
+         }
+     }
+ 
++    pub(super) fn update_intervals(&mut self, rules: IntervalRules) -> bool {
++        let intervals = rules.intervals();
++        if intervals == self.intervals {
++            return false;
++        }
++        self.intervals = intervals;
++        true
++    }
++
+     pub(super) fn duration(&self) -> f64 {
+         self.duration
+     }
+@@ -328,6 +343,8 @@ pub(super) struct AnimationSet {
+     event_conditions: Option<EventConditions>,
+     sampled_at: Option<f64>,
+     tree_changed: bool,
++    syncbases_dirty: bool,
++    next_syncbase: Option<f64>,
+     needs_tick: bool,
+ }
+ 
+@@ -343,7 +360,7 @@ impl AnimationSet {
+         self.sampled_at = None;
+     }
+ 
+-    fn update_tree(&mut self, no_gc: &NoGC) {
++    fn update_tree(&mut self, root: &SVGSVGElement, no_gc: &NoGC, time: f64) {
+         // The most recent interval wins, with later elements in tree
+         // order breaking ties. Resolve tree order only after a change.
+         if self.tree_changed {
+@@ -361,10 +378,21 @@ impl AnimationSet {
+                 state.enabled = animation.passes_conditions(no_gc);
+             }
+             self.tree_changed = false;
++            self.syncbases_dirty = true;
++        }
++        if self.syncbases_dirty || self.next_syncbase.is_some_and(|next| next <= time) {
++            self.next_syncbase = self.resolve_syncbases(root, no_gc, time);
++            self.syncbases_dirty = false;
+         }
+     }
+ 
+-    fn sample(&mut self, no_gc: &NoGC, time: f64, mut events: Option<&mut PendingEvents>) {
++    fn sample(
++        &mut self,
++        root: &SVGSVGElement,
++        no_gc: &NoGC,
++        time: f64,
++        mut events: Option<&mut PendingEvents>,
++    ) {
+         let resample = self.sampled_at != Some(time);
+         if resample {
+             self.clear_samples();
+@@ -373,7 +401,7 @@ impl AnimationSet {
+         } else if events.is_none() {
+             return;
+         }
+-        self.update_tree(no_gc);
++        self.update_tree(root, no_gc, time);
+         let mut active = Vec::new();
+         for (animation, state) in &mut self.animations {
+             if !state.enabled {
+@@ -494,7 +522,7 @@ impl SVGSVGElement {
+                 return false;
+             };
+             let previous = (set.sampled_at != Some(time)).then(|| std::mem::take(&mut set.lengths));
+-            set.sample(no_gc, time, Some(&mut events));
++            set.sample(self, no_gc, time, Some(&mut events));
+             (
+                 previous.is_some_and(|values| values != set.lengths),
+                 set.needs_tick,
+@@ -520,7 +548,7 @@ impl SVGSVGElement {
+             let mut slot = self.animations().borrow_mut();
+             let Some(set) = slot.as_mut() else { return };
+             if set.sampled_at.is_none() {
+-                set.sample(cx.no_gc(), self.animation_time(), None);
++                set.sample(self, cx.no_gc(), self.animation_time(), None);
+             }
+             let Some(values) = set.lengths.get(&Dom::from_ref(target)) else {
+                 return;
+@@ -548,7 +576,7 @@ impl SVGSVGElement {
+         let Some(set) = slot.as_mut() else {
+             return SmallVec::new();
+         };
+-        set.sample(no_gc, self.animation_time(), None);
++        set.sample(self, no_gc, self.animation_time(), None);
+         let Some(values) = set.lengths.get(&Dom::from_ref(target)) else {
+             return SmallVec::new();
+         };
+@@ -569,7 +597,7 @@ impl SVGSVGElement {
+     ) -> Option<Length> {
+         let mut slot = self.animations().borrow_mut();
+         let set = slot.as_mut()?;
+-        set.sample(no_gc, self.animation_time(), None);
++        set.sample(self, no_gc, self.animation_time(), None);
+         set.lengths
+             .get(&Dom::from_ref(target))?
+             .iter()
+diff --git a/components/script/dom/svg/animation/conditions.rs b/components/script/dom/svg/animation/conditions.rs
+index 4ec5638c5a3786e2b11a663d6c17ed8d7de390be..ef268271c6e4babfbbc214a170dfa70135f2a974 100644
+--- a/components/script/dom/svg/animation/conditions.rs
++++ b/components/script/dom/svg/animation/conditions.rs
+@@ -19,14 +19,14 @@ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ /// Preserve escaped dots in ID references and distinguish decimal offsets
+ /// from event separators. Syncbase references follow the same grammar.
+ /// <https://www.w3.org/TR/SMIL3/smil-timing.html#Timing-ParsingTimingSpecifiers>
+-struct TimingReference<'a> {
++pub(super) struct TimingReference<'a> {
+     id: &'a str,
+-    symbol: &'a str,
+-    offset: f64,
++    pub(super) symbol: &'a str,
++    pub(super) offset: f64,
+ }
+ 
+ impl<'a> TimingReference<'a> {
+-    fn parse(item: &'a str) -> Option<Self> {
++    pub(super) fn parse(item: &'a str) -> Option<Self> {
+         let item = item.trim();
+         let separator = item
+             .match_indices('.')
+@@ -48,7 +48,7 @@ impl<'a> TimingReference<'a> {
+         Some(Self { id, symbol, offset })
+     }
+ 
+-    fn source_id(&self) -> Atom {
++    pub(super) fn source_id(&self) -> Atom {
+         if self.id.contains('\\') {
+             Atom::from(self.id.replace('\\', ""))
+         } else {
+@@ -137,7 +137,8 @@ impl SVGSVGElement {
+         };
+         let mut slot = self.animations().borrow_mut();
+         let Some(set) = slot.as_mut() else { return };
+-        set.update_tree(no_gc);
++        let now = self.animation_time();
++        set.update_tree(self, no_gc, now);
+         if set.event_conditions.is_none() {
+             set.event_conditions = Some(EventConditions::collect(set));
+         }
+@@ -148,7 +149,6 @@ impl SVGSVGElement {
+             return;
+         }
+         let name = Atom::from(event_name);
+-        let now = self.animation_time();
+         let mut events = PendingEvents::default();
+         let mut changed = false;
+         for condition in conditions {
+diff --git a/components/script/dom/svg/animation/events.rs b/components/script/dom/svg/animation/events.rs
+index 466153c7317e59e796d5b43c543ef33ce7cae84c..919602308c3d684f5328a59421c0bde4865408fe 100644
+--- a/components/script/dom/svg/animation/events.rs
++++ b/components/script/dom/svg/animation/events.rs
+@@ -23,6 +23,7 @@ use crate::dom::timeevent::TimeEvent;
+ pub(super) struct AnimationState {
+     /// Cached ancestor conditional processing result.
+     pub(super) enabled: bool,
++    pub(super) synchronized: bool,
+     active_begin: Option<f64>,
+     previous: f64,
+ }
+@@ -92,6 +93,7 @@ impl AnimationState {
+     pub(super) fn new(time: f64) -> Self {
+         Self {
+             enabled: false,
++            synchronized: false,
+             active_begin: None,
+             previous: time,
+         }
+@@ -172,7 +174,7 @@ impl SVGSVGElement {
+         {
+             let mut slot = self.animations().borrow_mut();
+             let Some(set) = slot.as_mut() else { return };
+-            set.update_tree(no_gc);
++            set.update_tree(self, no_gc, time);
+             let Some(state) = set.animations.get_mut(&Dom::from_ref(animation)) else {
+                 return;
+             };
+@@ -195,7 +197,7 @@ impl SVGSVGElement {
+             if time < previous {
+                 set.rewind(previous, time);
+             }
+-            set.update_tree(no_gc);
++            set.update_tree(self, no_gc, time);
+             for (animation, state) in &mut set.animations {
+                 if !state.enabled {
+                     continue;
+diff --git a/components/script/dom/svg/animation/syncbase.rs b/components/script/dom/svg/animation/syncbase.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5d8142a9f69404293b4d1d74712857e651bc6ba
+--- /dev/null
++++ b/components/script/dom/svg/animation/syncbase.rs
+@@ -0,0 +1,163 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Resolve begin and end dependencies within the containing SVG fragment.
++//! <https://www.w3.org/TR/SMIL3/smil-timing.html#Timing-SyncbaseValueSyntax>
++
++use std::collections::VecDeque;
++
++use js::context::NoGC;
++use rustc_hash::FxHashMap;
++
++use super::conditions::TimingReference;
++use super::{AnimationSet, InstanceKind, IntervalRules, attribute};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::svg::svganimationelement::SVGAnimationElement;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
++
++struct Syncbase {
++    source: usize,
++    edge: InstanceKind,
++    kind: InstanceKind,
++    offset: f64,
++}
++
++struct Target {
++    rules: IntervalRules,
++    sources: Vec<Syncbase>,
++    queued: bool,
++}
++
++impl AnimationSet {
++    /// Propagate changed intervals, never recursively entering the source.
++    /// The next future boundary is enough to continue a repeating cycle.
++    /// A zero-time cycle reaches a fixed point through deduplication.
++    pub(super) fn resolve_syncbases(
++        &mut self,
++        root: &SVGSVGElement,
++        no_gc: &NoGC,
++        now: f64,
++    ) -> Option<f64> {
++        let mut pending = VecDeque::new();
++        let mut targets = FxHashMap::default();
++        let mut dependents: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
++        // Bound generated work for cyclic or exponentially branching graphs.
++        // Charge every copied offset and every traversed interval.
++        let mut budget = 16_384usize;
++        for (index, (animation, state)) in self.animations.iter().enumerate() {
++            if self.syncbases_dirty && state.synchronized {
++                animation.reset_syncbases();
++            }
++            if !state.enabled {
++                continue;
++            }
++            let mut sources = vec![];
++            for (name, kind) in [("begin", InstanceKind::Begin), ("end", InstanceKind::End)] {
++                let _ = attribute(animation.upcast(), name, |text| {
++                    if !text.contains(".begin") && !text.contains(".end") {
++                        return;
++                    }
++                    for item in text.split(';').filter_map(TimingReference::parse) {
++                        let edge = match item.symbol {
++                            "begin" => InstanceKind::Begin,
++                            "end" => InstanceKind::End,
++                            _ => continue,
++                        };
++                        let Some(base) = root
++                            .fragment_element_by_id(no_gc, &item.source_id())
++                            .and_then(DomRoot::downcast::<SVGAnimationElement>)
++                        else {
++                            continue;
++                        };
++                        let Some(source) = self.animations.get_index_of(&Dom::from_ref(&*base))
++                        else {
++                            continue;
++                        };
++                        if !self.animations[source].enabled {
++                            continue;
++                        }
++                        sources.push(Syncbase {
++                            source,
++                            edge,
++                            kind,
++                            offset: item.offset,
++                        });
++                        dependents.entry(source).or_default().push(index);
++                    }
++                });
++            }
++            if !sources.is_empty() {
++                let rules = animation.syncbase_rules();
++                budget =
++                    budget.saturating_add(rules.begins.len() + rules.ends.len() + sources.len());
++                targets.insert(
++                    index,
++                    Target {
++                        rules,
++                        sources,
++                        queued: true,
++                    },
++                );
++                pending.push_back(index);
++            }
++        }
++        for (index, state) in self.animations.values_mut().enumerate() {
++            state.synchronized = targets.contains_key(&index);
++        }
++
++        let mut next = f64::INFINITY;
++        while let Some(index) = pending.pop_front() {
++            let target = targets.get_mut(&index)?;
++            target.queued = false;
++            budget = budget.checked_sub(
++                target.rules.begins.len() + target.rules.ends.len() + target.sources.len(),
++            )?;
++            let mut rules = target.rules.clone();
++            for reference in &target.sources {
++                let source = self.animations.get_index(reference.source)?.0;
++                let times = match reference.kind {
++                    InstanceKind::Begin => &mut rules.begins,
++                    InstanceKind::End => &mut rules.ends,
++                };
++                source.with_timing(|timing| {
++                    for interval in &timing.intervals {
++                        budget = budget.checked_sub(1)?;
++                        let time = match reference.edge {
++                            InstanceKind::Begin => interval.begin,
++                            InstanceKind::End => interval.end,
++                        } + reference.offset;
++                        if !time.is_finite() {
++                            break;
++                        }
++                        times.push(time);
++                        if time > now {
++                            next = next.min(time);
++                            break;
++                        }
++                    }
++                    Some(())
++                })?;
++            }
++            for times in [&mut rules.begins, &mut rules.ends] {
++                times.sort_unstable_by(f64::total_cmp);
++                times.dedup();
++            }
++            let animation = self.animations.get_index(index)?.0;
++            if !animation.set_syncbase_intervals(rules) {
++                continue;
++            }
++            if let Some(indices) = dependents.get(&index) {
++                for other in indices {
++                    let dependent = targets.get_mut(other)?;
++                    if !dependent.queued {
++                        pending.push_back(*other);
++                        dependent.queued = true;
++                    }
++                }
++            }
++        }
++        next.is_finite().then_some(next)
++    }
++}
+diff --git a/components/script/dom/svg/svganimationelement.rs b/components/script/dom/svg/svganimationelement.rs
+index 5b77a63f827de66c8f6e704dae3e8946e32fae87..4eb164991eb9da5fa707e89bbd8b94776948c05c 100644
+--- a/components/script/dom/svg/svganimationelement.rs
++++ b/components/script/dom/svg/svganimationelement.rs
+@@ -23,7 +23,7 @@ use crate::dom::element::{AttributeMutation, Element};
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{BindContext, MoveContext, Node, UnbindContext};
+-use crate::dom::svg::animation::{InstanceKind, InstanceTimes, Timing};
++use crate::dom::svg::animation::{InstanceKind, InstanceTimes, IntervalRules, Timing};
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svgstringlist::{SVGStringList, svg_tests_getters};
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+@@ -107,11 +107,32 @@ impl SVGAnimationElement {
+         }
+     }
+ 
++    fn parse_timing(&self) -> Timing {
++        Timing::parse(self.upcast(), self.instances.borrow().as_deref())
++    }
++
+     pub(super) fn with_timing<T>(&self, callback: impl FnOnce(&Timing) -> T) -> T {
+-        let mut timing = self.timing.borrow_mut();
+-        callback(timing.get_or_insert_with(|| {
+-            Timing::parse(self.upcast(), self.instances.borrow().as_deref())
+-        }))
++        callback(
++            self.timing
++                .borrow_mut()
++                .get_or_insert_with(|| self.parse_timing()),
++        )
++    }
++
++    pub(super) fn syncbase_rules(&self) -> IntervalRules {
++        let duration = self.with_timing(Timing::duration);
++        IntervalRules::parse(self.upcast(), self.instances.borrow().as_deref(), duration)
++    }
++
++    pub(super) fn set_syncbase_intervals(&self, rules: IntervalRules) -> bool {
++        self.timing
++            .borrow_mut()
++            .get_or_insert_with(|| self.parse_timing())
++            .update_intervals(rules)
++    }
++
++    pub(super) fn reset_syncbases(&self) {
++        self.timing.borrow_mut().take();
+     }
+ 
+     fn clear_instances(&self) {
