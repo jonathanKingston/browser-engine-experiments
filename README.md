@@ -6,6 +6,8 @@ Small patches, the tests they change, and enough evidence to decide when to drop
 
 [Blitz WPT support](blitz/results/parity/progress.md) tracks the URLs that Chrome and Safari both pass, the broader Chrome, Safari and Firefox sample, and full results against Ladybird. [Scores by area](blitz/results/parity/areas.csv) show wins unique to each engine. [Losses](blitz/results/parity/losses.csv) include individual assertions.
 
+The [shared results by area](blitz/results/servo.md) track Servo on 2,267 URLs that Blitz, Chrome and Safari passed and Servo nightly missed.
+
 [Scripted activation and the top layer](blitz/results/parity/activation/README.md) brought Blitz to **26,914 of 68,026 URLs (39.56%)** and **52.18%** on the Chrome and Safari overlap. Blitz now leads Ladybird on anchor positioning by seven passes overall and one on the overlap. The full run gained 97 URLs and lost two, with 133 more timeouts.
 
 [CSS anchor positioning](blitz/results/parity/positioning/README.md) brought Blitz to **26,819 of 68,026 URLs (39.42%)** and **51.98%** on the Chrome and Safari overlap. The 306 gains include 297 anchor tests. No URL stopped passing.
