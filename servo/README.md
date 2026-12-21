@@ -333,6 +333,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 272. **Breaks on outer grid rows** propagate to the grid’s column boundaries before balancing.
 273. **Parallel fragmentation flows** continue visible descendants past a fixed block while letting later siblings start at its border end.
 274. **Sibling restyle precision** preserves the sibling and shadow-tree fixes while avoiding descendant matching for direct forward and edge rules.
+275. **Forced flex breaks** propagates forced breaks from flex lines and honors interior column boundaries during balancing and placement.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -624,6 +625,14 @@ The [paired sibling benchmark](bench/sibling-restyle.md) checks every computed c
 A separate 48-pair run found reductions of 53.85% and 22.71% on the same cases. The reverse-index change was +2.14% (95% interval −5.89% to +7.70%). CPU throttling increased during 31 of 96 launches in the repeat, compared with 3 of 108 initially. These Linux timings do not establish a general speedup.
 
 The [mutation](bench/selector-subjects.html), [constant](bench/selector-constants.html), [arithmetic](bench/selector-arithmetic.html) and [slot](bench/selector-slots.html) probes supplement 882 matched WPT URLs. All page and assertion statuses stayed the same. The guard for scope conditions has no dynamic coverage while Servo disables the feature.
+
+### Forced flex breaks
+
+[Flexbox fragmentation](https://drafts.csswg.org/css-flexbox-1/#pagination) propagates an item's outer breaks through its row line or the first and last items of a column. Use order-modified line membership and the positions before relative shifts. [Adjoining forces](https://drafts.csswg.org/css-break-3/#forced-breaks) count once. Balancing and placement advance the same groups at each distinct interior boundary. A force at the start of the first group does not create an empty leading column.
+
+Interior cuts require forward flow, one sequence of row lines or a single column line, automatic block size, no block-axis gap, border or padding, no out-of-flow placeholders and strictly increasing cuts. Reversed or parallel flows, splitting within a group and progress under a constrained block size still need separate layout work. Replace this path when upstream fragments flex lines during layout.
+
+A [36-check probe](bench/flex-breaks.html) covers ordering, balancing, propagation, dynamic updates and hit testing. Both Chromium and the patched Servo build passed it. In 1,335 matched CSS break tests, 16 URLs and six named checks began passing with no losses. Ten of the URLs pass in Chrome and Firefox, including two that pass in Safari.
 
 ## Replay a patch
 
