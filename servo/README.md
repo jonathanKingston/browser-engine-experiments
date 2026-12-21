@@ -658,6 +658,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 592. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
 593. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
 594. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
+595. **Reflect the embed name.** Connect `HTMLEmbedElement.name` to the element’s name attribute.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1141,3 +1142,9 @@ The [standalone test](bench/object-natural-size.html) passed 20/20 live updates,
 [SVG 2](https://svgwg.org/svg2-draft/coords.html#ViewportSpace) lets the embedding layout establish the initial viewport. [CSS Images](https://drafts.csswg.org/css-images-3/#the-object-fit) resolves the concrete size. Use those dimensions for the root SVG’s layout box while keeping its presentation attributes and CSS values available for [inheritance](https://drafts.csswg.org/css-cascade-5/#inherit). The parent continues to measure the resource’s natural size independently.
 
 The [standalone test](bench/svg-object-size.html) places a 120 × 60 SVG in a 175 × 90 object, checks inherited lengths, changes the host and checks the child again. It improved from 6/10 to 10/10. The [Linux comparison](results/focused/svgobjectbox.json.gz) improved from 28 to 29 passing pages out of 42. The initial size in `outer-svg-resize-001o.html` now passes. All other assertions kept their previous outcomes. Absolute positioning, hidden SVG roots, border-box serialization and descendant geometry still have differences from Chromium in additional probes.
+
+### Name reflection on embed elements
+
+[HTML’s legacy interfaces](https://html.spec.whatwg.org/multipage/obsolete.html#dom-embed-name) require `HTMLEmbedElement.name` to reflect the name attribute. Use the normal DOMString reflection helpers with custom element reactions. An absent attribute reads as the empty string. Assigning the empty string creates the attribute.
+
+The [standalone test](bench/embed-name.html) improved from 1/11 to 11/11. It covers mutations, live name collections, value conversion and detached elements. The [five-page Linux comparison](results/focused/embedname.json.gz) gained 38 assertions on `html/dom/reflection-embedded.html`. One of the five pages passed in full on each build. Named properties on the document are handled separately.
