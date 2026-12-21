@@ -1,0 +1,252 @@
+Subject: Feed Stylo physical content box sizes and restyle resized query containers
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 12bffae..354f4e0 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -321,6 +321,9 @@ pub struct BaseDocument {
+     pub(crate) animations: DocumentAnimationSet,
+     /// Stylo shared lock
+     pub(crate) guard: SharedRwLock,
++    /// Last physical content box seen by size queries on each query container.
++    pub(crate) query_containers: HashMap<NodeId, euclid::default::Size2D<Option<app_units::Au>>>,
++
+     /// Stylo invalidation map. We insert into this map prior to mutating nodes.
+     pub(crate) snapshots: SnapshotMap,
+     /// Earliest child whose index may have changed inside a relative selector.
+@@ -638,6 +641,7 @@ impl BaseDocument {
+             top_layer: Vec::new(),
+             stylist,
+             animations: DocumentAnimationSet::default(),
++            query_containers: HashMap::new(),
+             snapshots,
+             relative_sibling_changes: HashMap::new(),
+             nodes_to_id,
+diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
+index 636dcbd..d322c8c 100644
+--- a/packages/blitz-dom/src/layout/damage.rs
++++ b/packages/blitz-dom/src/layout/damage.rs
+@@ -71,6 +71,14 @@ impl BaseDocument {
+         };
+         if !own_damage.is_empty() {
+             self.update_anchor_names(node_id);
++            if self.nodes[node_id]
++                .primary_styles()
++                .is_some_and(|s| s.get_box().container_type.is_size_container_type())
++            {
++                self.query_containers.entry(node_id).or_default();
++            } else if !self.query_containers.is_empty() {
++                self.query_containers.remove(&node_id);
++            }
+             if (self.nodes[node_id].is_position_hidden() || !self.position_try_styles.is_empty())
+                 && !self.nodes[node_id].is_out_of_flow()
+             {
+@@ -408,6 +416,7 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues)
+             || old_box.float != new_box.float
+             || old_box.position != new_box.position
+             || old_box.contain != new_box.contain
++            || old_box.container_type != new_box.container_type
+             || old.clone_visibility() != new.clone_visibility()
+         {
+             return true;
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index b95c520..ae270e5 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -147,43 +147,53 @@ impl BaseDocument {
+         // accumulated since the last resolve as a single device rebuild.
+         self.flush_pending_device_changes();
+ 
+-        // we need to resolve stylist first since it will need to drive our layout bits
+-        self.resolve_stylist(current_time_for_animations);
+-        timer.record_time("style");
+-
+-        self.resolve_counters();
+-        timer.record_time("counters");
+-
+-        // Non-incremental mode is "every node is damaged every frame": mark the
+-        // whole tree and let the same damage pipeline reconstruct and relayout
+-        // everything.
+-        if !self.incremental_layout {
+-            self.mark_all_damaged();
+-            timer.record_time("mark_all");
+-        }
+-
+-        // Propagate damage flags (from mutation and restyles) up and down the tree
+-        self.propagate_damage_flags(root_node_id);
+-        timer.record_time("damage");
+-
+-        // Flush style images (background/mask/list-style-image) queued by the
+-        // style traversal before box construction so cached marker images are
+-        // available to list-item and inline layout construction.
+-        self.flush_pending_style_images();
+-
+-        // Fix up tree for layout (insert anonymous blocks as necessary, etc)
+-        self.resolve_layout_children();
+-        #[cfg(debug_assertions)]
+-        self.assert_layout_parents_consistent();
+-        timer.record_time("construct");
+-
+-        self.resolve_deferred_tasks();
+-        // Flush any style images queued by pseudo-element box construction.
+-        self.flush_pending_style_images();
+-        timer.record_time("pconstruct");
++        // A size query can change styles inside its container, including
++        // the size of a nested container. Bound work even for unstable layout.
++        const MAX_QUERY_PASSES: usize = 8;
++        for pass in 0..MAX_QUERY_PASSES {
++            self.resolve_stylist(current_time_for_animations);
++            timer.record_time("style");
++
++            self.resolve_counters();
++            timer.record_time("counters");
++
++            // Non-incremental mode is "every node is damaged every frame": mark the
++            // whole tree and let the same damage pipeline reconstruct and relayout
++            // everything.
++            if !self.incremental_layout {
++                self.mark_all_damaged();
++                timer.record_time("mark_all");
++            }
+ 
+-        // Next we resolve layout with the data resolved by stlist
+-        self.resolve_layout();
++            // Propagate damage flags (from mutation and restyles) up and down the tree
++            self.propagate_damage_flags(root_node_id);
++            timer.record_time("damage");
++
++            // Flush style images (background/mask/list-style-image) queued by the
++            // style traversal before box construction so cached marker images are
++            // available to list-item and inline layout construction.
++            self.flush_pending_style_images();
++
++            // Fix up tree for layout (insert anonymous blocks as necessary, etc)
++            self.resolve_layout_children();
++            #[cfg(debug_assertions)]
++            self.assert_layout_parents_consistent();
++            timer.record_time("construct");
++
++            self.resolve_deferred_tasks();
++            // Flush any style images queued by pseudo-element box construction.
++            self.flush_pending_style_images();
++            timer.record_time("pconstruct");
++
++            // Next we resolve layout with the data resolved by stlist
++            self.resolve_layout();
++            if pass + 1 == MAX_QUERY_PASSES
++                || self.query_containers.is_empty()
++                || !self.restyle_resized_containers()
++            {
++                break;
++            }
++        }
+         self.clamp_viewport_scroll();
+         self.clamp_scroll_animation();
+         self.queue_scrollend_events();
+@@ -279,6 +289,44 @@ impl BaseDocument {
+         timer.print_times(&format!("Resolve({}): ", self.id()));
+     }
+ 
++    fn restyle_resized_containers(&mut self) -> bool {
++        use crate::stylo::BlitzNode;
++        use style::dom::TElement;
++        use style::invalidation::element::restyle_hints::RestyleHint;
++        use style::values::specified::box_::ContainerType;
++
++        let mut changed = false;
++        self.query_containers.retain(|&id, last| {
++            let Some(node) = self
++                .nodes
++                .get_mut(id)
++                .filter(|node| node.flags.is_in_document())
++            else {
++                return false;
++            };
++            let Some(style) = node.primary_styles() else {
++                return false;
++            };
++            let box_style = style.get_box();
++            let mut size = BlitzNode(node).query_container_size(&box_style.display);
++            if !box_style.container_type.contains(ContainerType::SIZE) {
++                if style.writing_mode.is_vertical() {
++                    size.width = None;
++                } else {
++                    size.height = None;
++                }
++            }
++            drop(style);
++            if size != *last {
++                *last = size;
++                node.set_restyle_hint(RestyleHint::restyle_subtree());
++                changed = true;
++            }
++            true
++        });
++        changed
++    }
++
+     fn resolve_transforms(&mut self, node_id: NodeId, resolve_all: bool) -> Rect {
+         if !self.nodes.contains_key(node_id) {
+             return Rect::ZERO;
+diff --git a/packages/blitz-dom/src/stylo/dom.rs b/packages/blitz-dom/src/stylo/dom.rs
+index 41cda38..8d1e941 100644
+--- a/packages/blitz-dom/src/stylo/dom.rs
++++ b/packages/blitz-dom/src/stylo/dom.rs
+@@ -714,10 +714,42 @@ impl<'a> TElement for BlitzNode<'a> {
+ 
+     fn query_container_size(
+         &self,
+-        _display: &style::values::specified::Display,
++        display: &style::values::specified::Display,
+     ) -> euclid::default::Size2D<Option<app_units::Au>> {
+-        // FIXME: Implement container queries. For now this effectively disables them without panicking.
+-        Default::default()
++        use app_units::Au;
++        use euclid::default::Size2D;
++        use style::values::specified::box_::{DisplayInside, DisplayOutside};
++
++        if display.is_none()
++            || display.is_contents()
++            || display.is_inline_flow()
++            || display.inside() == DisplayInside::Table
++            || display.outside() == DisplayOutside::InternalTable
++        {
++            return Size2D::default();
++        }
++        let Some(data) = self.0.try_layout_data() else {
++            return Size2D::default();
++        };
++        let layout = &data.unrounded_layout;
++        let size = layout.content_box_size() - layout.scrollbar_size;
++        // Unrounded sizes are in the axes of the box that placed this node.
++        #[cfg(feature = "writing-mode")]
++        let size = if self
++            .0
++            .layout_parent
++            .get()
++            .and_then(|id| self.0.tree().get(id))
++            .is_some_and(|parent| parent.writing_mode().is_vertical())
++        {
++            size.transpose()
++        } else {
++            size
++        };
++        Size2D::new(
++            Some(Au::from_f32_px(size.width.max(0.0))),
++            Some(Au::from_f32_px(size.height.max(0.0))),
++        )
+     }
+ 
+     fn each_custom_state<F>(&self, _callback: F)
+diff --git a/packages/blitz-dom/src/stylo/prefs.rs b/packages/blitz-dom/src/stylo/prefs.rs
+index f6d5d7d..90e8a5a 100644
+--- a/packages/blitz-dom/src/stylo/prefs.rs
++++ b/packages/blitz-dom/src/stylo/prefs.rs
+@@ -6,6 +6,7 @@ pub(crate) fn init_stylo_prefs() {
+     static INIT: Once = Once::new();
+     INIT.call_once(|| {
+         style_config::set_pref!("layout.css.anchor-positioning.enabled", true);
++        style_config::set_pref!("layout.css.container-queries.enabled", true);
+         style_config::set_pref!("layout.css.display-grid-lanes.enabled", true);
+         style_config::set_pref!("layout.css.flexbox-balance.enabled", true);
+         style_config::set_pref!("layout.css.background-clip.text.enabled", true);
