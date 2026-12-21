@@ -33,6 +33,9 @@ have the same count. Any wrong color excludes that build's comparisons for
 the case.
 
 - `all-desc` prepends before `div:nth-child(n) i`. Every target stays green.
+  From stage 491 `siblingmatch`, that selector matches without recording a
+  dependency, so its time shows the cost of skipping it. Use `quarter-desc`
+  for the subtree restyle.
 - `quarter-direct` and `quarter-desc` prepend before `div:nth-child(4n+1)`
   and read the affected divs or their i descendants.
 - Controls cover bare children, a plain selector, appending, text insertion,

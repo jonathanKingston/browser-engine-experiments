@@ -460,7 +460,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 399. **Add inter-script spacing to inline text.** Use Stylo’s experimental text-autospace property and Unicode character properties to determine eligible character boundaries across inline boxes.
 400. **Resolve transform lengths and origins against the selected box.** Account for the content box offset when positioning a transform relative to the border box.
 401. **Set the SVG transform origin in the user agent sheet.** Use the SVG origin for graphics and nested viewports. Retain the CSS initial value on outer roots and roots inside foreignObject.
-402. **Resolve SVG transforms using the geometry of the selected box.** Compute shape and group reference boxes in usvg before applying the origin and transform.
+402. **Resolve SVG transforms using the geometry of the selected box.** Compute reference boxes for basic shapes in usvg before applying the origin and transform. Groups, text, images and `use` still resolve against the view box.
 403. **Transfer computed transform properties when serializing SVG.** Preserve styles from the containing document when rendering a detached SVG image.
 404. **Pass CSS transforms to the SVG renderer as matrices.** Keep the SVG attribute syntax intact when there is no overriding CSS transform.
 405. **Resolve replaced item block constraints during grid measurement.** Apply the existing minimum and maximum size resolver before transferring the size through the item’s ratio.
@@ -484,7 +484,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 423. **Reflect SVG class names through a live animated string.** Route base value changes through the regular attribute setter and retain object identity.
 424. **Expose animated href strings on SVG elements.** Preserve the namespace when changing an existing legacy XLink reference.
 425. **Expose SVG anchor link properties.** Use the shared animated string implementation on SVG links.
-426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence across SVG reference consumers.
+426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence for links and the reflected `href`. `use` still resolves only the unprefixed attribute.
 427. **Provide DOM interfaces for descriptive SVG elements.** Construct the dedicated title, description and metadata element types.
 428. **Expose the SVG switch element interface.** Use the SVG graphics element inheritance chain for switch.
 429. **Reflect the dimensions of SVG foreignObject.** Expose x, y, width and height through the existing animated length machinery.
@@ -542,11 +542,11 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 481. **Preserve automatic history handling for links.** Let navigation decide whether an existing target should replace its entry.
 482. **Distinguish declarative reloads from redirects.** Keep a timer with no redirect target tied to its original page when the active URL changes.
 483. **Expose the source and destination of navigation activation.** Keep the activation’s original entry available even if script replaces it before first reading navigation.
-484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary.
+484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary. They appear in `entries()`, but `back()` and `traverseTo()` cannot reach them yet.
 485. **Resolve flex cross sizes in the item’s writing mode.** Use the corresponding logical axis for each child when resolving cross constraints.
 486. **Synthesize a central baseline for vertical flex lines.** Use the middle of the box when the child has no matching central baseline.
 487. **Use the originating box as a pseudo-element’s implicit anchor.** Resolve the default anchor for a pseudo-element against its [originating box](bench/pseudo-anchor.html).
-488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result.
+488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result. The stage is named `filteroutsets`, but it changes only where the clip applies.
 489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
 490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
 491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing.
@@ -560,7 +560,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 499. **Use replacement semantics for JavaScript URL loads.** Keep the active entry in place when a JavaScript navigation replaces its document.
 500. **Retain the document URL for deferred navigation errors.** Fall back to the active URL for asynchronous aborts without a scripted caller.
 501. **Partition embedded image lookups by request destination.** Keep pending, successful and failed object loads distinct from ordinary image requests to the same URL.
-502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure.
+502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure. Every `data` URL is now fetched, so an object that is not a raster image makes a request and fires `error`.
 503. **Load raster image resources for embed elements.** Reuse the embedded image request state and ignore stale callbacks after a source change.
 504. **Update rendered embed elements after reflow.** Track connected elements and respond to visibility changes without forcing a style flush during setup.
 505. **Honor named views in external SVG images.** Carry the fragment through image decoding and select a matching view in the parsed SVG.
@@ -571,7 +571,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 510. **Connect line clamping to Servo’s experimental preferences.** Enable Stylo’s line clamp values for the experimental configuration.
 511. **Wait for navigation precommit handlers before updating history.** Resume the pending history operation only after the handler promises settle.
 512. **Abort interrupted navigation on a JavaScript URL load.** Use the existing cancellation path even though the new URL does not dispatch a navigate event.
-513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto.
+513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto. Servo accepts `animation-duration: auto` in every build, with no preference.
 514. **Restrict animation duration declarations to style rules.** Apply Stylo’s rule type check when parsing keyframe declarations.
 515. **Relate constructed timelines to the document clock.** Offset the document time sample by each timeline’s origin.
 516. **Update animation timeline time with each rendering sample.** Share the frame’s timestamp across time queries during an update.
@@ -599,7 +599,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 538. **Expose playback event timing to script.** Construct playback events with current and timeline times using the existing event bindings.
 539. **Queue finish and cancel events for playback updates.** Use the sampled timeline time when collecting events for delivery.
 540. **Collect current animations for documents and elements.** Maintain target registrations and sort query results in composite order.
-541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names.
+541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names. Cancel animations left unmatched, including those whose `@keyframes` rule is gone, and keep the rest in declaration order. This applies to all content.
 542. **Preserve script identity across CSS animation updates.** Keep a lazily assigned identifier and expose the easing used for sampling.
 543. **Expose live CSS animations and transitions to script.** Create DOM objects when queried and keep the existing style-driven effects synchronized with them.
 544. **Parse string offsets with CSS numeric syntax.** Use the numeric parser for offsets and reject invalid strings before replacing keyframes.
@@ -611,14 +611,14 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 550. **Notify affected frames when forward entries are discarded.** Queue disposal events after updating each frame’s exposed entries.
 551. **Respect script scrolls made during history traversal.** Check the viewport scroll generation before applying a pending restoration.
 552. **Synchronize script playback changes with style effects.** Propagate seeks and pause changes while retaining the original style effect.
-553. **Return computed values for CSS-generated keyframes.** Expose computed declarations for style effects without changing the authored keyframes of script effects.
+553. **Return computed values for CSS-generated keyframes.** This stage stores the parsed easing and serializes it on read. Stages 555 and 556 expose the computed declarations for style effects. Script effects keep their authored keyframes.
 554. **Sample script effects into the existing animation cascade.** Apply interpolated properties to the registered target and remove prior samples when the effect stops applying.
 555. **Expose the computed endpoints of CSS transitions.** Retain both endpoint values for keyframe queries.
 556. **Refresh CSS keyframes after pending style changes.** Synchronize style before reading keyframe rules from script.
 557. **Maintain composite order when script replaces a style effect.** Use the effect’s source for its declarations while retaining the original animation class for sorting.
 558. **Expose starting style rules in the CSS object model.** Connect nested rule lists, serialization and mutation to the existing grouping rule machinery.
 559. **Compute starting styles when a box first renders.** Use the previous rendering state to decide when starting declarations participate in style calculation.
-560. **Resolve starting styles for generated pseudo-elements.** Use the originating element’s starting style when resolving the inherited values of a new pseudo-element.
+560. **Resolve starting styles for generated pseudo-elements.** Inherit from the originating element’s new primary style when resolving the starting style of a new pseudo-element.
 561. **Enable starting styles in the experimental configuration.** Use the existing preference so ordinary builds keep their current default.
 562. **Resolve the root line strut after shaping ordinary text.** Look up the root font early only when text autospace needs its advance during segmentation.
 563. **Schedule animation work on otherwise idle frames.** Check tracked effects and pending events in the existing frame scheduling path without changing its cadence.
