@@ -18,6 +18,7 @@ class Crate(NamedTuple):
     package: str
     version: str
     checksum: str
+    directory: str = "."
 
     def source(self):
         return ('source = "registry+https://github.com/rust-lang/crates.io-index"\n'
@@ -36,6 +37,12 @@ CRATES = {
     "keyboard-types": Crate("https://github.com/rust-windowing/keyboard-types.git",
                             "keyboard-types", "0.8.3",
                             "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"),
+    "xml5ever": Crate("https://github.com/servo/html5ever.git", "xml5ever", "0.40.0",
+                      "73290529dc9bc6c6155bf77fdd70ce0061f98ad387586aa3104cddab29206961",
+                      "xml5ever"),
+    "usvg": Crate("https://github.com/linebender/resvg.git", "usvg", "0.50.0",
+                  "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802",
+                  "crates/usvg"),
 }
 STYLO = {
     "selectors": "selectors",
@@ -122,7 +129,7 @@ def build(out, name, jobs):
     if crates:
         lines.append("[patch.crates-io]")
         for key in crates:
-            path = json.dumps(str(out / key))
+            path = json.dumps(str(out / key / CRATES[key].directory))
             lines.append(f"{CRATES[key].package} = {{ path = {path} }}")
     config.write_text("\n".join(lines) + "\n")
     lock = engine / "Cargo.lock"
