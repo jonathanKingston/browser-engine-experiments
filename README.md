@@ -4,18 +4,47 @@ Small patches, the tests they change, and enough evidence to decide when to drop
 
 ## Blitz tables
 
-| Passing | Upstream | + [Column sizing](blitz/patches/0001-servo-columns.patch) | + [Collapsed borders](blitz/patches/0002-collapsed-borders.patch) | + [Row sizing](blitz/patches/0003-servo-rows.patch) |
-|---|---:|---:|---:|---:|
-| Table files | 347 / 732 | 367 | 439 | 465 |
-| Visual comparisons | 248 / 545 | 252 | 322 | 327 |
-| Table checks | 883 / 1,640 | 1,024 | 1,097 | 1,205 |
-| Related CSS files | 954 / 1,768 | 983 | 1,094 | 1,110 |
+| Passing | Upstream | + [Column sizing](blitz/patches/0001-servo-columns.patch) | + [Collapsed borders](blitz/patches/0002-collapsed-borders.patch) | + [Row sizing](blitz/patches/0003-servo-rows.patch) | + [Anonymous tables](blitz/patches/0004-anonymous-tables.patch) |
+|---|---:|---:|---:|---:|---:|
+| Table files | 347 / 732 | 367 | 439 | 465 | 610 |
+| Visual comparisons | 248 / 545 | 252 | 322 | 327 | 470 |
+| Table checks | 883 / 1,640 | 1,024 | 1,097 | 1,205 | 1,371 |
+| Related CSS files | 954 / 1,768 | 983 | 1,094 | 1,110 | 1,199 |
 
-The three patches adapt [Servo’s table algorithms](https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs) to [Blitz](https://github.com/DioxusLabs/blitz/tree/f2062883f201ee434245fd75564cfbe7f25a4a79). Taffy Grid still places the cells. Apply the patches in [this order](blitz/pins.json).
+The four patches adapt [Servo’s table algorithms](https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/layout.rs) to [Blitz](https://github.com/DioxusLabs/blitz/tree/f2062883f201ee434245fd75564cfbe7f25a4a79). Taffy Grid still places the cells. Apply the patches in [this order](blitz/pins.json).
 
-No previously passing file failed. Column sizing lost one assertion in [calc-size-table.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-values/calc-size/calc-size-table.html), which already failed other checks. The comparison prints that known loss. Seven skips and one timeout in the related sample stayed unchanged.
+No previously passing table file failed. The fourth patch loses three files in the related CSS sample. Column sizing lost one assertion in [calc-size-table.html](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-values/calc-size/calc-size-table.html), which already failed other checks. The comparison prints that known loss. Seven skips and one timeout in the related sample stayed unchanged.
 
 [Changed files](blitz/results/changes.csv) · [Table reports](blitz/results/tables) · [Related reports](blitz/results/related) · [Screenshots](blitz/results/screenshots)
+
+### What changed with anonymous tables
+
+The fourth patch adds **145 passing table files** (63.5% to 83.3%) and **166 passing checks**. Every previously passing table check still passes. The CSS2 `table-anonymous-objects-*` cases went from 43 to **162 of 162**. The two table model fixup files went from 27 to 49 of 51 assertions. File inputs and images with `display: table` still fail two assertions. Caption sizing remains incomplete.
+
+Blitz now groups adjacent [orphan table parts](https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/flow/construct.rs#L326) and generates [missing rows and cells](https://github.com/servo/servo/blob/eeea6a92549526fd70a8550caf68e0695ec1256f/components/layout/table/construct.rs#L715) before grid sizing. These boxes inherit styles through Stylo and never become DOM children. For example, [removing an intervening span](blitz/results/screenshots/css/css-tables/fixup-dynamic-anonymous-inline-table-001.html) now joins two row groups into one inline table.
+
+#### How much depends on width rounding?
+
+| Build after row sizing | Passing table files | Passing visual comparisons | Passing table checks |
+|---|---:|---:|---:|
+| Row sizing alone | 465 | 327 | 1,205 |
+| Width fix alone | 465 | 327 | 1,205 |
+| Fourth patch without the width fix | 520 | 380 | 1,281 |
+| Full fourth patch | 610 | 470 | 1,371 |
+
+[All 143 new visual passes](blitz/results/anonymous-images.csv) have byte-identical test and reference PNGs. In 53 cases the reference stayed unchanged. The other 90 use two shared monospace references. Rounding an exact shrink-to-fit width twice wrapped the last digit in [the reference table](blitz/results/screenshots/css/CSS2/tables/table-anonymous-objects-059.xht). Preserving the natural width fixed those references. The width fix alone changed no test PNG and gained no files. With the width fix held constant, all 143 wins have unchanged references.
+
+To reproduce the controls, start at the rows tree and apply patch four with `git apply --index` using either `--include='*/servo_columns.rs'` (width fix only, tree `794a173c8d153d69ef8d910f852ccc16fcb29e80`) or `--exclude='*/servo_columns.rs'` (everything else, tree `1d8415a9deb194cbeab719de4c448b5cca277a68`). Run the two table suites after each build.
+
+#### Related CSS regressions
+
+The related sample gained 92 files and lost three, for a net gain of 89 files and 127 checks. The comparison still reports these three losses and exits with status 1, including on an exact replay. The multicolumn assertion also appears as a separate subtest loss.
+
+| Test | Observed result |
+|---|---|
+| [Break before second row](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-break/table/break-before-second-row.html) | The table overflows the second column and exposes red below the green square. |
+| [Balance a fractional row](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-multicol/table/balance-table-with-fractional-height-row.html) | The column is 105px tall. The test expects 100px with a break between the two rows. |
+| [Wrap inside an inline table](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-text/wrap-inside/wrap-inside-avoid-inline-table-child.html) | Both images used to be blank. Text now renders, but the line breaks after XX instead of keeping XX and YY together. |
 
 ### What changed with row sizing
 
@@ -42,16 +71,16 @@ python3 scripts/setup.py
 python3 scripts/run.py
 ```
 
-Setup caches a shallow Blitz checkout and a sparse WPT checkout. The runner can do setup itself. It works in a fresh copy, reuses Cargo builds and writes logs, reports and a CSV under `.runs/`. The default runs 292 files whose results changed and six controls. This selection is deliberately biased. Use the full suites for pass rates.
+Setup caches a shallow Blitz checkout and a sparse WPT checkout. The runner can do setup itself. It works in a fresh copy, reuses Cargo builds and writes logs, reports and a CSV under `.runs/`. The default runs 535 files whose results changed and six controls. This selection is deliberately biased. Use the full suites for pass rates.
 
 | When | Command |
 |---|---|
 | Inspect saved results offline | `python3 scripts/compare.py` |
 | Edit a patch | `python3 scripts/run.py --lint` |
 | Change layout or painting | `python3 scripts/run.py --suite tables --images` |
-| Reproduce all eight reports | `python3 scripts/run.py --suite all --exact` |
+| Reproduce all ten reports | `python3 scripts/run.py --suite all --exact` |
 | Check for patch conflicts on current Blitz | `python3 scripts/run.py --track --apply-only` |
-| Reassess all three patches on current Blitz | `python3 scripts/run.py --track --suite all --lint` |
+| Reassess all four patches on current Blitz | `python3 scripts/run.py --track --suite all --lint` |
 
 The saved runs used macOS on Apple silicon, Rust 1.99.1 and Vello CPU. Exact mode compares every status and subtest name, ignoring timing. Fonts and platform differences can affect rendering. For other machines, omit `--exact` to compare builds on the same host.
 

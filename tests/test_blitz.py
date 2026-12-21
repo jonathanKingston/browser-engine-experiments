@@ -1,4 +1,5 @@
 import contextlib
+import csv
 import io
 from pathlib import Path
 import sys
@@ -13,8 +14,8 @@ class BlitzTests(unittest.TestCase):
     def test_saved_results_and_focused_selection(self):
         changed = set()
         for suite, total, expected, passed_checks in [
-            ("tables", 732, [347, 367, 439, 465], [883, 1024, 1097, 1205]),
-            ("related", 1768, [954, 983, 1094, 1110], [1577, 1605, 1718, 1738]),
+            ("tables", 732, [347, 367, 439, 465, 610], [883, 1024, 1097, 1205, 1371]),
+            ("related", 1768, [954, 983, 1094, 1110, 1199], [1577, 1605, 1718, 1738, 1865]),
         ]:
             runs = load_suite(SAVED, suite, PINS)
             self.assertEqual(len(runs[0]), total)
@@ -24,10 +25,37 @@ class BlitzTests(unittest.TestCase):
             self.assertEqual([sum(checks(r).count("PASS") for r in run.values()) for run in runs],
                              passed_checks)
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(compare(suite, runs, runs), [])
+                issues = compare(suite, runs, runs)
+            # The live comparison must keep reporting the three related regressions.
+            multicol = "anonymous: css/css-multicol/table/balance-table-with-fractional-height-row.html"
+            self.assertEqual(issues, [] if suite == "tables" else [
+                "anonymous: css/css-break/table/break-before-second-row.html PASS -> FAIL",
+                multicol + " PASS -> FAIL",
+                multicol + " [If we have room for the line, we have room for all we need #1] PASS -> FAIL",
+                "anonymous: css/css-text/wrap-inside/wrap-inside-avoid-inline-table-child.html PASS -> FAIL",
+            ])
             changed.update(p for p in runs[0] if any(run[p] != runs[0][p] for run in runs[1:]))
         controls = (DATA / "controls.txt").read_text().splitlines()
         self.assertEqual(set(affected()), changed.union(controls))
+
+    def test_anonymous_table_controls(self):
+        before, after = load_suite(SAVED, "tables", PINS)[-2:]
+        cases = [p for p in before if p.startswith("css/CSS2/tables/table-anonymous-objects-")]
+        self.assertEqual(len(cases), 162)
+        self.assertEqual(sum(before[p][0] == "PASS" for p in cases), 43)
+        self.assertTrue(all(after[p][0] == "PASS" for p in cases))
+        with (SAVED / "anonymous-images.csv").open() as stream:
+            images = list(csv.DictReader(stream))
+        self.assertEqual(len({r["Path"] for r in images}), 545)
+        for r in images:
+            self.assertEqual(before[r["Path"]][0], r["Rows"])
+            self.assertEqual(after[r["Path"]][0], r["Full patch"])
+            self.assertEqual(r["Width fix only"], r["Rows"])
+        wins = [r for r in images if r["Rows"] == "FAIL" and r["Full patch"] == "PASS"]
+        self.assertEqual(len(wins), 143)
+        self.assertTrue(all(r["Bit-identical after"] == "True" for r in wins))
+        self.assertEqual(sum(r["Without width fix"] == "PASS" for r in wins), 53)
+        self.assertEqual(sum(r["Reference PNG changed"] == "True" for r in wins), 90)
 
     def test_subtest_loss_in_failing_file_with_duplicate_names(self):
         before = ("FAIL", [("a", "FAIL"), ("a", "PASS")])
