@@ -802,6 +802,82 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 741. **Use a zero automatic minimum in legacy boxes.** Allow legacy box items to shrink below the automatic minimum used by modern flex layout.
 742. **Use the legacy box factor for both growth and shrinkage.** Apply the resolved factor consistently when distributing space and freezing items.
 743. **Preserve inline absolute positions when clamping lines.** Collect positioned descendants of clamped content and forward their static positions.
+744. **Keep the issuing document with a history traversal.** Recheck the source document when a queued history traversal starts, since an earlier traversal may have replaced it.
+745. **Validate the document before history reloads.** Apply the active document check to a zero delta before delegating to reload.
+746. **Restyle animation rules on ordinary ticks.** Request rule replacement for a clean primary style and preserve full restyles for pending changes and pseudo-elements.
+747. **Refresh implicit animation endpoints.** Take missing endpoints from the underlying style again when it changes.
+748. **Sample non-additive SVG attributes discretely.** Share discrete value sampling for attributes whose values cannot be added.
+749. **Reflect marker orientations.** Keep the marker orientation keyword and angle views in sync with the attribute and convert the supported angle units.
+750. **Animate marker orientations.** Interpolate angles and use discrete sampling when a keyword is involved.
+751. **Share SVG enumeration keyword lookup.** Use the same mapping to parse attributes and reflect their enumeration values.
+752. **Sample animated SVG enumerations.** Apply case-sensitive attribute keywords to the animated enumeration view.
+753. **Resolve filter keywords for the target primitive.** Use the appropriate SVG enumeration when the same attribute name appears on several filter elements.
+754. **Handle slots nested in moved subtrees.** Include descendant slots when moving a node without disconnecting it.
+755. **Reindex slots after a move.** Register the moved slots in their new tree order even when the move bypasses normal binding.
+756. **Queue hash changes at the navigation step.** Schedule the event with the old and new URLs for the fragment navigation.
+757. **Select the first active SVG interval.** Skip intervals that ended before the fragment began when calculating frozen values.
+758. **Route viewport scroll completion through the event queue.** Share scroll completion scheduling for document and visual viewport events.
+759. **Animate CSSOM scrolling in the native frame loop.** Track progress and cancellation per scrolling box with the existing animation tick.
+760. **Apply the computed scroll behavior.** Resolve automatic CSSOM scrolls from the element style while keeping user scrolling independent.
+761. **Cancel pending movement during restoration.** Let traversal restore an offset even before the first frame of a pending scroll.
+762. **Constrain script scroll destinations.** Use the scroll tree to calculate reachable offsets before starting an animation.
+763. **Create standalone SVG numbers.** Provide the SVG number factory and mutable scalar value.
+764. **Reflect SVG number lists.** Keep live base and animated lists tied to their attribute and detach displaced entries on mutation.
+765. **Share reflected SVG list storage.** Use common slot management for live items and their owner lists.
+766. **Reflect text positioning length lists.** Preserve units and item identity when accessing and updating SVG text coordinates.
+767. **Reflect numeric filter attributes as lists.** Connect filter primitive list mutations to the shared SVG number list implementation.
+768. **Keep converted dictionary members rooted.** Retain parent and converted values across later property reads that can invoke script.
+769. **Validate animation range offsets.** Parse and serialize the supported offsets and reject invalid names, units and lengths.
+770. **Choose the animation color space before substitution.** Use the original color types when deciding whether interpolation uses sRGB.
+771. **Keep SVG user coordinates independent of raster scale.** Carry CSS viewport dimensions separately from the device dimensions of an image tile.
+772. **Resolve intrinsic SVG lengths in the image viewport.** Preserve fixed user units and the percentage basis when the root has no explicit viewBox.
+773. **Flush pending style before finishing a transition.** Observe retargeting and changes to the transition before finishing it synchronously.
+774. **Handle guaranteed-invalid transition endpoints.** Retain missing custom values when sampling the endpoints of a transition.
+775. **Support owned values in SVG animation sampling.** Permit list values in the shared sampler and obtain the underlying value only when needed.
+776. **Sample SVG number list frames.** Interpolate matching lists and handle additive list values using the scalar animation rules.
+777. **Update live SVG list views from sampled values.** Refresh animated items without changing the underlying attribute or its base list.
+778. **Animate SVG text position lists.** Resolve length values in the relevant axis and sample the lists through the common animation code.
+779. **Keep the first unit at equal interpolation weights.** Use the same unit choice as SVG angle interpolation for the midpoint of a length animation.
+780. **Expose WebSocket extensions.** Report the empty negotiated extension list for the current loader.
+781. **Preserve keepalive on derived requests.** Carry the flag into both the request copy and the network builder.
+782. **Apply the outer SVG transform once.** Leave the root transform to the CSS box when preparing the rasterized SVG, including transforms supplied by inline style.
+783. **Map WebKit handler names to event types.** Connect legacy lowercase handler attributes to the corresponding case-sensitive animation and transition events.
+784. **Select the legacy listener list on fallback.** Look up legacy listeners separately when dispatching a trusted event without a matching modern listener.
+785. **Check wheel listener options before dispatch.** Consult the existing listener bucket without invoking script.
+786. **Route trusted wheel events to legacy handlers.** Use the trusted event fallback for mousewheel listeners.
+787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch.
+788. **Associate click activation with its pointer.** Carry the initiating device information through activation and context menu handling.
+789. **Preserve the pointer source for mouse compatibility events.** Keep the pointer identifier and type on clicks produced by the mouse compatibility path.
+790. **Dispatch auxiliary clicks for the secondary button.** Include the secondary button among the non-primary click sources.
+791. **Respect pointer capture when targeting clicks.** Remember capture at pointer release before implicit capture release runs.
+792. **Resolve a common target for a click.** Recheck connected press and release targets after mouseup listeners can move them.
+793. **Respect canceled mouse pointerdown.** Suppress compatibility mouse events for the affected sequence and reset suppression on release.
+794. **Keep tap activation independent of compatibility events.** Allow a tap to activate the target even when pointerdown suppressed compatibility mouse events.
+795. **Connect the animation range properties.** Expose Stylo’s animation attachment offsets through a layout preference.
+796. **Enable animation ranges for experimental testing.** Include the attachment range preference in the experimental feature set.
+797. **Complete transitions on a synchronous seek.** Notice a seek to the end before the next native tick.
+798. **Borrow keyframes while interpolating.** Sample the selected interval with its timing function without copying the two keyframes.
+799. **Preserve exact paused animation progress.** Avoid rounding an explicit paused time before computing its sample.
+800. **Resolve transitions for queried pseudo-elements.** Keep computed style for eagerly resolved pseudos even when their box is absent.
+801. **Keep widows and orphans positive during interpolation.** Use Stylo’s positive integer type for both properties, including typed values.
+802. **Interpolate matching background size keywords.** Keep identical contain and cover endpoints valid in layer interpolation.
+803. **Resolve transform origins against the reference box.** Use the same box for transform and perspective origins as for transform coordinates.
+804. **Serialize a two-dimensional transform as a matrix.** Check the resulting matrix even when the function list contains a 3D function.
+805. **Track animated custom properties through substitution.** Propagate animation taint to prevent cycles and compare it alongside the existing value while preserving CSS-wide inheritance handling.
+806. **Apply UTF-8 to form parameters in XHR.** Handle URLSearchParams alongside the other UTF-8 request bodies when updating the content type.
+807. **Combine repeated request header values in XHR.** Validate field values and append repeated headers with the HTTP comma separator while preserving their bytes.
+808. **Preserve empty and nonstandard blob types.** Retain the Blob type independently of MIME parsing.
+809. **Resolve ranges for blob URLs.** Check range endpoints against the blob size before streaming the selected data.
+810. **Carry Fetch priority through request construction.** Propagate the requested priority hint without changing the network scheduler.
+811. **Restrict coalesced pointer samples to secure contexts.** Apply the secure context requirement to the coalesced event interface.
+812. **Expose coalesced pointer samples on demand.** Create individual event objects from the recorded sample coordinates, times and modifiers when requested.
+813. **Keep motion history when combining pointer input.** Store the earlier samples with the input queue entry that replaces them.
+814. **Convert between pointer orientation representations.** Derive missing tilt or altitude and azimuth while preserving author-supplied values.
+815. **Expose pointer contact geometry.** Read contact width and height from the pointer event data.
+816. **Expose the pointer device identifier fallback.** Return the unavailable value while the embedder has no stable device identity.
+817. **Use pending destinations for nested scrolling.** Account for scrolls already scheduled on a child when calculating a parent destination.
+818. **Round offsets in scrolling box coordinates.** Apply rounding to the content offset before transforming it to viewport coordinates.
+819. **Queue scroll completion after the final change.** Track actual scrolling so a canceled or unchanged request cannot generate a spurious completion.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1205,3 +1281,22 @@ Later focused checks recovered the file input and popover inside clamped lines, 
 Stage 432 lets the history traversal test reach a state containing ImageData. Reading that state without its object table could stop Servo. Stages 565 and 566 handle missing data as a clone read failure and retain the tables with the live document. State after a full document eviction remains outside this change.
 
 The [77-page comparison](results/focused/historyobjects.json.gz) kept all 70 URL passes and gained 28 passing assertions. The history test now reaches 28 of 29 assertions before timing out on traversal order. It receives no URL pass credit. In a separate same-origin iframe check, the guard alone restored the original pixel values on 0 of 8 traversals. Retaining the table restored them on all 8, including after an earlier result was mutated.
+
+### First 638 patches
+
+The [full svgsubpixels run](results/full/svgsubpixels.json.xz) passed **99,618 of 128,648 URLs (77.43%)**. Against stage 531, 200 pages gained a pass and 23 lost one. Among pages Chrome Stable and Safari Stable both pass, 143 gained and 13 lost a pass, bringing Servo to 85,437 of 95,184 (89.76%). Individual assertions gained 911 passes and lost 103. The six shards had 1,875 timeouts and eight crash reports.
+
+The [matched repeat](results/batches/canvasmath-svgsubpixels.json.gz) covers 51 URLs selected for pass losses and new severe outcomes. Nine of the original URL losses and nine assertion losses repeated. One other URL loss and 18 other assertion losses appeared. Only the anchor download case repeated among the seven new crash reports. It hit the runner watchdog. Rapid ordinary clicks again commit the last requested URL by stage 682. The download case still times out. These repeats do not change the full score.
+
+Two balanced text cases ignored clamping when a prefixed declaration was also present. Both recovered by stage 665. Two skew cases with invalid units recovered after the change to SVG transform parsing. A table caption check still depends on whether different boxes see the same font while Ahem loads. Its widths agree once fonts settle. Initial MathML spacing checks are also sensitive to font delivery on both sides of this comparison.
+
+All shards used the same pinned Servo, WPT, dummy media backend and experimental settings as stage 531. The measured Servo tree was `3ed2d8bcc416609fb84231294a2f9ac6ec43e140`. Replay includes Rust formatting changes verified by comparing the formatted sources.
+
+### Focused checks through stage 819
+
+The [batch table](results/focused.md) identifies the exact endpoints of each matched pair. Page and assertion changes belong to the pair as a whole. The selections overlap.
+
+* With `--pref=dom_web_animations_enabled=true` on both sides, 210 URLs gained 29 page passes and 199 assertions but lost six assertions from [stage 566 to 596](results/controls/historyobjects-cssdetachgroups-pref.json.gz). Relative to the same baseline, [638](results/controls/historyobjects-svgsubpixels-pref.json.gz) gained 32 pages and 209 assertions, and [690](results/controls/historyobjects-svgeventoffsets-pref.json.gz) gained 37 pages and 234 assertions. Neither later comparison lost a page or assertion.
+* The [1,278-page animation check](results/batches/svgeventoffsets-scrollsettle.json.gz) used the regular experimental settings at stages 690 and 819. It gained 618 pages and 18,430 assertions with no lost passes at either level. After enabling Web Animations, slot reindexing, invalid range handling and cycle detection needed follow-up corrections. The custom property check retains animation provenance without skipping CSS-wide keyword handling.
+* The [47-page review](results/batches/historyobjects-scrollsettle.json.gz) repeats every page with a lost pass at either level or a new error, timeout or crash in a focused pair from 567 through 819. Compared with stage 566, 22 pages gained a pass and two lost one. Assertions gained 111 and lost none. Both losses are outer SVG transform comparisons. Applying equivalent CSS matrices to the old build reproduces the raster differences. The zoom case also needs CSS zoom. Five previously failing pages now time out, covering transition completion, iframe scroll completion, seeking past an SVG repeat and two cross-document history traversals.
+* The history traversal check now passes all 38 assertions, including ImageData after a round trip. Dynamic MathML operator spacing and an SVG background with unspecified dimensions again match their references. The corrected SVG paints all 10,000 pixels of the 100 by 100 tile, up from 2,178.

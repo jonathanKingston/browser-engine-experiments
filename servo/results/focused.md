@@ -317,3 +317,30 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [svgsharedvalues – svgopacitynumber](focused/svgopacitynumber.json.gz) | 172 / 244 (70.49%) | 180 / 244 (73.77%) | 8 | 0 | 8 | 0 | 8 | 0 | 0 | 0 |
 | [operatorreuse](focused/operatorreuse.json.gz) | 1,371 / 1,517 (90.38%) | 1,372 / 1,517 (90.44%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [fieldsetflow – clampabsolutes](focused/clampabsolutes.json.gz) | 1,113 / 1,725 (64.52%) | 1,125 / 1,725 (65.22%) | 13 | 1 | 7 | 1 | 26 | 1 | 0 | 0 |
+| [navgoowner – navgozero](focused/navgozero.json.gz) | 140 / 166 (84.34%) | 145 / 166 (87.35%) | 5 | 0 | 1 | 0 | 5 | 0 | 0 | 0 |
+| [animationnativehint – animationimplicit](focused/animationimplicit.json.gz) | 193 / 247 (78.14%) | 194 / 247 (78.54%) | 1 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
+| [svgnonadditive – svgfilteranimation](focused/svgfilteranimation.json.gz) | 41 / 73 (56.16%) | 65 / 73 (89.04%) | 24 | 0 | 22 | 0 | 24 | 0 | 0 | 0 |
+| [animationslotmove – animationslotindex](focused/animationslotindex.json.gz) | 119 / 146 (81.51%) | 121 / 146 (82.88%) | 2 | 0 | 0 | 0 | 6 | 0 | 1 | 0 |
+| [navhashphase](focused/navhashphase.json.gz) | 100 / 116 (86.21%) | 100 / 116 (86.21%) | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 0 |
+| [svgfirstinterval](focused/svgfirstinterval.json.gz) | 49 / 71 (69.01%) | 50 / 71 (70.42%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [scrollendviewport – scrollbounds](focused/scrollbounds.json.gz) | 100 / 153 (65.36%) | 130 / 153 (84.97%) | 32 | 2 | 27 | 1 | 120 | 5 | 0 | 0 |
+| [svgnumberfactory – svgfilterlists](focused/svgfilterlists.json.gz) | 81 / 126 (64.29%) | 98 / 126 (77.78%) | 17 | 0 | 16 | 0 | 181 | 0 | 0 | 0 |
+| [dictionaryroots](focused/dictionaryroots.json.gz) | 12 / 18 (66.67%) | 12 / 18 (66.67%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [animationrange](focused/animationrange.json.gz) | 13 / 45 (28.89%) | 14 / 45 (31.11%) | 1 | 0 | 0 | 0 | 11 | 0 | 0 | 0 |
+| [animationcolors](focused/animationcolors.json.gz) | 25 / 41 (60.98%) | 28 / 41 (68.29%) | 3 | 0 | 2 | 0 | 150 | 0 | 0 | 0 |
+| [vectorcsspixels – svguserunits](focused/svguserunits.json.gz) | 811 / 1,090 (74.40%) | 812 / 1,090 (74.50%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [transitionfinishsync – transitioncustomempty](focused/transitioncustomempty.json.gz) | 37 / 44 (84.09%) | 38 / 44 (86.36%) | 1 | 0 | 1 | 0 | 2 | 0 | 0 | 0 |
+| [svglistvalues – svgpositionunits](focused/svgpositionunits.json.gz) | 136 / 180 (75.56%) | 145 / 180 (80.56%) | 9 | 0 | 7 | 0 | 9 | 0 | 0 | 0 |
+| [wsextensions – fetchkeepalive](focused/fetchkeepalive.json.gz) | 31 / 49 (63.27%) | 42 / 49 (85.71%) | 11 | 0 | 11 | 0 | 13 | 0 | 0 | 0 |
+| [svgouterstyle](focused/svgouterstyle.json.gz) | 566 / 868 (65.21%) | 567 / 868 (65.32%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [webkithandlers – eventactive](focused/eventactive.json.gz) | 144 / 206 (69.90%) | 164 / 206 (79.61%) | 20 | 0 | 17 | 0 | 62 | 0 | 0 | 0 |
+| [pointeractivation – pointertapcancel](focused/pointertapcancel.json.gz) | 135 / 246 (54.88%) | 145 / 246 (58.94%) | 10 | 0 | 9 | 0 | 32 | 3 | 0 | 0 |
+| [cssrangeproperties – cssrangeexperimental](focused/cssrangeexperimental.json.gz) | 16 / 35 (45.71%) | 22 / 35 (62.86%) | 6 | 0 | 5 | 0 | 231 | 0 | 0 | 0 |
+| [transitioncomplete – transitionhiddenpseudo](focused/transitionhiddenpseudo.json.gz) | 61 / 78 (78.21%) | 63 / 78 (80.77%) | 2 | 0 | 2 | 0 | 3 | 0 | 0 | 0 |
+| [animationbreaklimits – animationmatrixcss](focused/animationmatrixcss.json.gz) | 56 / 92 (60.87%) | 74 / 92 (80.43%) | 18 | 0 | 17 | 0 | 402 | 0 | 0 | 0 |
+| [animatedvariables](focused/animatedvariables.json.gz) | 533 / 609 (87.52%) | 535 / 609 (87.85%) | 2 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [xhrparams – xhrfield](focused/xhrfield.json.gz) | 26 / 45 (57.78%) | 27 / 45 (60.00%) | 1 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
+| [blobtype – blobrange](focused/blobrange.json.gz) | 21 / 30 (70.00%) | 23 / 30 (76.67%) | 2 | 0 | 2 | 0 | 94 | 0 | 0 | 0 |
+| [fetchpriority](focused/fetchpriority.json.gz) | 25 / 28 (89.29%) | 28 / 28 (100.00%) | 3 | 0 | 3 | 0 | 5 | 0 | 0 | 0 |
+| [pointersecure – pointerdevice](focused/pointerdevice.json.gz) | 118 / 227 (51.98%) | 126 / 227 (55.51%) | 8 | 0 | 6 | 0 | 31 | 0 | 0 | 0 |
+| [scrollnested – scrollsettle](focused/scrollsettle.json.gz) | 139 / 170 (81.76%) | 143 / 170 (84.12%) | 4 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
