@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_regressions import compare, record, selection
+from servo_regressions import PANIC, compare, record, selection
 from servo_score import PINS
 
 
@@ -50,6 +50,10 @@ class RegressionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 record(directory, "1", "owner", "pr", baseline, candidate, {"a"})
             self.assertFalse(directory.exists())
+
+    def test_servo_panic_hook_includes_location(self):
+        self.assertTrue(PANIC.search("pid:123 missing entry (thread Script#4, at path/file.rs:191)"))
+        self.assertFalse(PANIC.search("pid:123 1: servoshell::panic_hook::panic_hook"))
 
     def test_panic_is_recorded_even_with_identical_statuses(self):
         row = {"test": "/a", "status": "FAIL"}

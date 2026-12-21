@@ -11,6 +11,8 @@ from servo_results import read
 from servo_score import PINS, reference
 
 SEVERE = {"CRASH", "TIMEOUT", "EXTERNAL-TIMEOUT", "ERROR", "INTERNAL-ERROR", "PRECONDITION_FAILED"}
+PANIC = re.compile(r"panicked at|thread .* panicked|\bpanic:|fatal runtime error|"
+                   r"\(thread [^,]+, at .+?:[0-9]+\)", re.I)
 FIELDS = ("platform", "shard", "url", "assertion", "occurrence", "before", "after", "owner",
           "status", "suspect", "evidence", "repeats", "verification")
 
@@ -70,7 +72,7 @@ def record(directory, label, owner, suspect, baseline, candidate, expected):
             digests[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
         with log.open(errors="replace") as stream:
             for line, text in enumerate(stream, 1):
-                if re.search(r"panicked at|thread .* panicked|\bpanic:|fatal runtime error", text, re.I):
+                if PANIC.search(text):
                     panic.append([stage, str(log), line, text.strip()])
     directory.mkdir(parents=True, exist_ok=False)
     summary = dict(totals, platform=platform, wpt=PINS["wpt"], shard=label,
