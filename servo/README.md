@@ -67,6 +67,12 @@ python3 scripts/servo_score.py --check
 29. **Cycles** stops a circular `extends` chain at the first participating rule. Only that rule’s own descriptors and those before it can contribute. Retain the bound on reference chains when rebasing.
 30. **Disclosure markers** use inline-end for closed markers and block-end for open ones. Check both axes and directions before retiring the physical-side conversion.
 31. **Tree scope** uses Stylo’s tree-scoped cascade levels for named styles in lists and generated content. Resolve each fallback or extension in the declaring rule’s tree. The layout API keeps the shadow root opaque. Keep the tests for outer `::part()` rules, shadow overrides and cross-tree fallbacks together.
+32. **Container types** apply size containment on the requested axes and establish a formatting context. Recheck floats, stacking, changes to the type and which boxes are eligible when Servo handles these directly.
+33. **Container rules** reuse Stylo’s parser and condition matching and expose CSSContainerRule. Size dependencies mark flat-tree paths. After layout, Servo publishes the eligible content-box dimensions to a sparse map on the document. This lets lazy pseudo-elements match against completed sizes without borrowing a box being rebuilt. Check nested queries, display changes and both marker crash cases before replacing this feedback loop.
+34. **Style queries** use the container’s computed custom properties, including substitution and registered values. The existing experimental preference controls this feature. Retire this stage as Stylo provides it to Servo.
+35. **Container units** find the closest eligible container separately on each axis and fall back to the small viewport. Lookup is iterative. Keep the tests for vertical writing modes, nested names and contexts that require computationally independent lengths.
+36. **Depth** limits feedback according to the number of enclosing containers with an overall limit of 64 passes. That allows the 50-level dependency chain to settle without giving shallow cycles the same budget. Retire this guard once layout can resolve the queries in dependency order.
+37. **Cyclic padding** uses the orthogonal intrinsic measurement before resolving percentage padding. It holds the resulting contribution across the final size-query restyle for this reflow. Recheck both the initial layout and a subsequent resize when replacing this measurement path.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -89,6 +95,12 @@ The symbols patch temporarily lost `descriptor-calc.html`. The calculated descri
 The [international styles report](results/batches/builtin-treescope.json.gz) repeats all focused cases in stages 23 through 31 with the earlier list controls. It went from 737 to 954 passes out of 1,046 URLs (70.46% to 91.20%). Of the 217 URL gains, 61 are in the Chrome and Safari priority group. There were 37 assertion gains and no lost URL or assertion. The stylesheet concatenation timeout persisted. The uncompressed SHA-256 is `8b157383e9f02556b6ad263e42480d3a7755a6f23529a727015c484d709435c2`.
 
 The optional styles contribute to the full inventory even where Chrome or Safari lacks them. Gaps include numbers outside Servo’s signed 32-bit range, the Hebrew nested-counter range and spacing around disclosure markers. The tests for some extended systems use values beyond the engine’s counter range. Keep the existing range checks until the underlying representation changes.
+
+### Container query regression checks
+
+The [combined report](results/batches/treescope-cyclicpadding.json.gz) covers all focused URLs from stages 32 through 37. It went from 604 to 731 passes out of 971 URLs (62.20% to 75.28%). Both Chrome and Safari pass 109 of the 127 gains. The report includes 711 assertion gains and no lost passes. The uncompressed SHA-256 is `583453662f0e2496e4b51efe1b260c0543cf42d09bf2d9c8ff4929abcdd94a96`.
+
+The rules stage lost one assertion in `query-container-name-dynamic.html` and two in `percentage-padding-orthogonal.html`. The style and cyclic padding stages recover those assertions. Seven crashes and nine timeouts were unchanged. The bounded loop can still stop before very deep or cyclic dependencies settle. Remaining gaps include hidden subtrees, scroll-state and animation cases. Avoid extrapolating the focused percentage to the full inventory.
 
 ## Replay a patch
 

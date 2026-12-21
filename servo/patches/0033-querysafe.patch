@@ -1,0 +1,745 @@
+Subject: [PATCH] servo: Match container rules against completed layout sizes and expose CSSContainerRule
+
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index bd3467f5f8ca34f5301d86dcc7363d2e8303ecc5..9e2933164a125a43f0cdb05b7812f500c73d4233 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -6,7 +6,9 @@ use std::cell::OnceCell;
+ use std::marker::PhantomData;
+ use std::sync::atomic::Ordering;
+ 
++use app_units::Au;
+ use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
++use euclid::default::Size2D;
+ use layout_api::{
+     GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
+     LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
+@@ -19,7 +21,10 @@ use smallvec::SmallVec;
+ use style::context::SharedStyleContext;
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
+-use style::values::specified::box_::DisplayOutside as StyloDisplayOutside;
++use style::values::computed::ContainerType;
++use style::values::specified::box_::{
++    DisplayInside as StyloDisplayInside, DisplayOutside as StyloDisplayOutside,
++};
+ use web_atoms::{local_name, ns};
+ 
+ use crate::BoxTree;
+@@ -163,6 +168,35 @@ impl LayoutBox {
+         }
+     }
+ 
++    /// <https://drafts.csswg.org/css-conditional-5/#size-container>
++    pub(crate) fn query_container_size(&self) -> Size2D<Option<Au>> {
++        self.with_base(|base| {
++            let style = &base.style;
++            let box_style = style.get_box();
++            if !box_style.container_type.is_size_container_type() ||
++                !style.supports_layout_and_paint_containment(base.base_fragment_info.flags) ||
++                matches!(
++                    box_style.display.inside(),
++                    StyloDisplayInside::Table | StyloDisplayInside::TableCell
++                )
++            {
++                return None;
++            }
++            let size = base.fragments().iter().find_map(|fragment| {
++                fragment
++                    .retrieve_box_fragment()
++                    .map(|fragment| fragment.content_rect().size)
++            })?;
++            let both = box_style.container_type.contains(ContainerType::SIZE);
++            Some(Size2D::new(
++                (both || style.writing_mode.is_horizontal()).then_some(size.width),
++                (both || style.writing_mode.is_vertical()).then_some(size.height),
++            ))
++        })
++        .flatten()
++        .unwrap_or_default()
++    }
++
+     pub(crate) fn with_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T> {
+         Some(match self {
+             LayoutBox::DisplayContents(..) | LayoutBox::Text(..) => return None,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 29295c07d18628281b9a1f88b9f65169f0811451..684cb4fa819ac982b6191f72b075508b58bc2165 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -47,6 +47,7 @@ use script::layout_dom::{
+     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
+ };
+ use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
++use selectors::matching::ElementSelectorFlags;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::Epoch;
+ use servo_base::id::{PipelineId, WebViewId};
+@@ -137,6 +138,63 @@ static QUIRKS_MODE_CSS: &[u8] = include_bytes!("./stylesheets/quirks-mode.css");
+ /// A CSS file to style documents that use the ISO-8859-8 encoding.
+ static ISO_8859_8_CSS: &[u8] = include_bytes!("./stylesheets/iso-8859-8.css");
+ 
++/// <https://drafts.csswg.org/css-conditional-5/#animated-containers>
++/// Follow only marked paths. No reference into the DOM or the box tree
++/// survives the pass, and pages without size queries need a single flag test.
++fn update_query_containers(root: ServoDangerousStyleElement) -> bool {
++    let flag = ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE;
++    if !root.has_selector_flags(flag) {
++        return false;
++    }
++    let mut pending = vec![root];
++    let mut changed = false;
++    while let Some(element) = pending.pop() {
++        let Some(mut data) = element.mutate_data() else {
++            continue;
++        };
++        let Some(style) = data.styles.get_primary() else {
++            continue;
++        };
++        if style.get_box().container_type.is_size_container_type() {
++            let size = element
++                .as_node()
++                .layout_node()
++                .inner_layout_data()
++                .and_then(|data| {
++                    data.self_box
++                        .borrow()
++                        .as_ref()
++                        .map(|layout_box| layout_box.query_container_size())
++                })
++                .unwrap_or_default();
++            if element.update_query_container_size(size) && !data.styles.is_display_none() {
++                // Include pseudo-elements of the container itself.
++                data.hint.insert(RestyleHint::restyle_subtree());
++                changed = true;
++                let mut ancestor = element.traversal_parent();
++                while let Some(parent) = ancestor {
++                    if parent.has_dirty_descendants() {
++                        break;
++                    }
++                    // SAFETY: the parallel style and layout traversals
++                    // have both finished. Script cannot mutate the DOM here.
++                    unsafe {
++                        parent.set_dirty_descendants();
++                    }
++                    ancestor = parent.traversal_parent();
++                }
++            }
++        }
++        if !data.styles.is_display_none() {
++            pending.extend(element.traversal_children().filter_map(|node| {
++                node.as_element()
++                    .filter(|child| child.has_selector_flags(flag))
++            }));
++        }
++    }
++    changed
++}
++
+ /// Information needed by layout.
+ pub struct LayoutThread {
+     /// The ID of the pipeline that we belong to.
+@@ -1411,7 +1469,7 @@ impl LayoutThread {
+         }
+ 
+         let mut counter_values = self.counter_values.borrow_mut();
+-        let layout_context = LayoutContext {
++        let mut layout_context = LayoutContext {
+             counter_values: &mut counter_values,
+             remembered_sizes: &self.remembered_sizes,
+             style_context: self.build_shared_style_context(
+@@ -1439,42 +1497,71 @@ impl LayoutThread {
+             .as_ref()
+             .expect("Should not get here if there is not restyle.");
+ 
+-        let recalc_style_traversal;
+-        let dirty_root;
+-        {
+-            let _span = profile_traits::trace_span!("Styling").entered();
+-
+-            let original_dirty_root = unsafe {
+-                ServoLayoutNode::new(&restyle.dirty_root.unwrap())
+-                    .as_element()
+-                    .unwrap()
+-                    .dangerous_style_element()
+-            };
+-
+-            recalc_style_traversal = RecalcStyle::new(&layout_context, device_has_changed);
+-            let token = {
+-                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+-                    &recalc_style_traversal,
+-                );
+-                RecalcStyle::pre_traverse(original_dirty_root, shared)
+-            };
++        let mut dirty_root = unsafe {
++            ServoLayoutNode::new(&restyle.dirty_root.unwrap())
++                .as_element()
++                .unwrap()
++                .dangerous_style_element()
++        };
+ 
+-            if !token.should_traverse() {
+-                let root = layout_context.style_context.stylist.rule_tree().root();
+-                unsafe {
+-                    root.maybe_gc();
++        // Each round can reveal another nested query container. Bound work
++        // even for a cycle involving layout outside the contained axis.
++        const MAX_QUERY_PASSES: usize = 16;
++        let mut phases = ReflowPhasesRun::empty();
++        for pass in 0..MAX_QUERY_PASSES {
++            let device_changed = device_has_changed && pass == 0;
++            let traversal = RecalcStyle::new(&layout_context, device_changed);
++            let styled_root = {
++                let _span = profile_traits::trace_span!("Styling").entered();
++                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(&traversal);
++                let token = RecalcStyle::pre_traverse(dirty_root, shared);
++                if !token.should_traverse() {
++                    let root = layout_context.style_context.stylist.rule_tree().root();
++                    unsafe {
++                        root.maybe_gc();
++                    }
++                    break;
+                 }
+-                return Default::default();
++                driver::traverse_dom(&traversal, token, rayon_pool)
++                    .as_node()
++                    .layout_node()
++            };
++            let counters_changed = traversal.counters_dirty() ||
++                (pass == 0 &&
++                    !layout_context.counter_values.is_empty() &&
++                    reflow_request.stylesheets_changed());
++            let result = self.layout_styled_tree(
++                &mut layout_context,
++                dangerous_root_element,
++                styled_root,
++                counters_changed,
++                device_changed,
++                rayon_pool,
++                accessibility_damage.as_deref_mut(),
++            );
++            phases.insert(result);
++            if pass + 1 == MAX_QUERY_PASSES || !update_query_containers(dangerous_root_element) {
++                break;
+             }
+-
+-            dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
++            dirty_root = dangerous_root_element;
+         }
+ 
+-        let root_node = root_element.as_node();
+-        let dirty_root = dirty_root.layout_node();
+-        let dirty_root = if recalc_style_traversal.counters_dirty() ||
+-            (!layout_context.counter_values.is_empty() && reflow_request.stylesheets_changed())
+-        {
++        let iframe_sizes = std::mem::take(&mut *layout_context.iframe_sizes.lock());
++        (phases, iframe_sizes, stylist_update.changed_web_fonts)
++    }
++
++    fn layout_styled_tree<'dom>(
++        &self,
++        layout_context: &mut LayoutContext,
++        root_element: ServoDangerousStyleElement<'dom>,
++        dirty_root: ServoLayoutNode<'dom>,
++        counters_changed: bool,
++        device_has_changed: bool,
++        rayon_pool: Option<&rayon::ThreadPool>,
++        mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
++    ) -> ReflowPhasesRun {
++        let root_node = root_element.as_node().layout_node();
++        let dirty_root = if counters_changed {
+             layout_context.counter_values.update(
+                 root_node,
+                 dirty_root.opaque(),
+@@ -1498,7 +1585,7 @@ impl LayoutThread {
+             let mut compute_damage_and_build_box_tree = || {
+                 compute_damage_and_rebuild_box_tree(
+                     box_tree,
+-                    &layout_context,
++                    layout_context,
+                     dirty_root,
+                     root_node,
+                     damage_from_environment,
+@@ -1545,11 +1632,7 @@ impl LayoutThread {
+                 unsafe {
+                     root.maybe_gc();
+                 }
+-                return (
+-                    ReflowPhasesRun::empty(),
+-                    IFrameSizes::default(),
+-                    stylist_update.changed_web_fonts,
+-                );
++                return ReflowPhasesRun::empty();
+             }
+ 
+             debug_assert!(!layout_roots.is_empty());
+@@ -1560,13 +1643,9 @@ impl LayoutThread {
+ 
+             if layout_roots
+                 .iter()
+-                .all(|layout_root| layout_root.try_layout(&layout_context))
++                .all(|layout_root| layout_root.try_layout(layout_context))
+             {
+-                return (
+-                    ReflowPhasesRun::RanLayout,
+-                    std::mem::take(&mut *layout_context.iframe_sizes.lock()),
+-                    stylist_update.changed_web_fonts,
+-                );
++                return ReflowPhasesRun::RanLayout;
+             }
+ 
+             // LayoutRoot layout has failed and now the layout root and descendants may have
+@@ -1586,7 +1665,7 @@ impl LayoutThread {
+             box_tree
+                 .as_ref()
+                 .unwrap()
+-                .layout(&layout_context, viewport_size)
++                .layout(layout_context, viewport_size)
+         };
+         let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
+             pool.install(run_layout)
+@@ -1599,7 +1678,7 @@ impl LayoutThread {
+         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
+             println!(
+                 "{:?}",
+-                ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
++                ShowSubtreeDataAndPrimaryValues(root_element.as_node())
+             );
+         }
+         if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
+@@ -1616,12 +1695,7 @@ impl LayoutThread {
+             root.maybe_gc();
+         }
+ 
+-        let mut iframe_sizes = layout_context.iframe_sizes.lock();
+-        (
+-            ReflowPhasesRun::RanLayout,
+-            std::mem::take(&mut *iframe_sizes),
+-            stylist_update.changed_web_fonts,
+-        )
++        ReflowPhasesRun::RanLayout
+     }
+ 
+     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
+diff --git a/components/script/dom/css/cssconditionrule.rs b/components/script/dom/css/cssconditionrule.rs
+index d91bbe18c72789b289e436cd58394f09cc60d881..044f74d0dd8eb239cc54b17896e27ebf2a72ffd8 100644
+--- a/components/script/dom/css/cssconditionrule.rs
++++ b/components/script/dom/css/cssconditionrule.rs
+@@ -9,6 +9,7 @@ use servo_arc::Arc;
+ use style::shared_lock::{Locked, SharedRwLock, SharedRwLockReadGuard};
+ use style::stylesheets::CssRules as StyleCssRules;
+ 
++use super::csscontainerrule::CSSContainerRule;
+ use super::cssgroupingrule::CSSGroupingRule;
+ use super::cssmediarule::CSSMediaRule;
+ use super::cssstylesheet::CSSStyleSheet;
+@@ -66,6 +67,8 @@ impl CSSConditionRuleMethods<crate::DomTypeHolder> for CSSConditionRule {
+             rule.get_condition_text()
+         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+             rule.get_condition_text()
++        } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
++            rule.get_condition_text()
+         } else {
+             unreachable!()
+         }
+diff --git a/components/script/dom/css/csscontainerrule.rs b/components/script/dom/css/csscontainerrule.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..83a5b5b7316b9dc3369526c2ce39f12276b1643d
+--- /dev/null
++++ b/components/script/dom/css/csscontainerrule.rs
+@@ -0,0 +1,150 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::RefCell;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::MutableHandleValue;
++use script_bindings::reflector::reflect_dom_object;
++use servo_arc::Arc;
++use style::shared_lock::{SharedRwLockReadGuard, ToCssWithGuard};
++use style::stylesheets::container_rule::ContainerCondition;
++use style::stylesheets::{ContainerRule, CssRuleType};
++use style_traits::ToCss;
++
++use super::cssconditionrule::CSSConditionRule;
++use super::cssrule::SpecificCSSRule;
++use super::cssstylesheet::CSSStyleSheet;
++use crate::dom::bindings::codegen::Bindings::CSSContainerRuleBinding::{
++    CSSContainerCondition, CSSContainerRuleMethods,
++};
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::utils::to_frozen_array;
++use crate::dom::css::cssgroupingrule::CSSGroupingRule;
++use crate::dom::window::Window;
++
++#[dom_struct]
++pub(crate) struct CSSContainerRule {
++    css_condition_rule: CSSConditionRule,
++    #[ignore_malloc_size_of = "Stylo"]
++    #[no_trace]
++    container_rule: RefCell<Arc<ContainerRule>>,
++}
++
++impl CSSContainerRule {
++    fn new_inherited(
++        parent_rule: Option<&CSSGroupingRule>,
++        parent_stylesheet: &CSSStyleSheet,
++        container_rule: Arc<ContainerRule>,
++    ) -> CSSContainerRule {
++        let list = container_rule.rules.clone();
++        CSSContainerRule {
++            css_condition_rule: CSSConditionRule::new_inherited(
++                parent_rule,
++                parent_stylesheet,
++                list,
++            ),
++            container_rule: RefCell::new(container_rule),
++        }
++    }
++
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        parent_rule: Option<&CSSGroupingRule>,
++        parent_stylesheet: &CSSStyleSheet,
++        container_rule: Arc<ContainerRule>,
++    ) -> DomRoot<CSSContainerRule> {
++        reflect_dom_object(
++            cx,
++            Box::new(CSSContainerRule::new_inherited(
++                parent_rule,
++                parent_stylesheet,
++                container_rule,
++            )),
++            window,
++        )
++    }
++
++    /// <https://drafts.csswg.org/css-conditional-5/#the-csscontainerrule-interface>
++    pub(crate) fn get_condition_text(&self) -> DOMString {
++        self.container_rule
++            .borrow()
++            .conditions
++            .to_css_string()
++            .into()
++    }
++
++    pub(crate) fn update_rule(
++        &self,
++        container_rule: Arc<ContainerRule>,
++        guard: &SharedRwLockReadGuard,
++    ) {
++        self.css_condition_rule
++            .update_rules(container_rule.rules.clone(), guard);
++        *self.container_rule.borrow_mut() = container_rule;
++    }
++}
++
++impl SpecificCSSRule for CSSContainerRule {
++    fn ty(&self) -> CssRuleType {
++        CssRuleType::Container
++    }
++
++    fn get_css(&self) -> DOMString {
++        let guard = self.css_condition_rule.shared_lock().read();
++        self.container_rule.borrow().to_css_string(&guard).into()
++    }
++}
++
++fn condition_name(condition: &ContainerCondition) -> DOMString {
++    if condition.name().is_none() {
++        DOMString::new()
++    } else {
++        condition.name().to_css_string().into()
++    }
++}
++
++fn condition_query(condition: &ContainerCondition) -> DOMString {
++    condition
++        .query()
++        .map(|query| query.to_css_string().into())
++        .unwrap_or_default()
++}
++
++impl CSSContainerRuleMethods<crate::DomTypeHolder> for CSSContainerRule {
++    /// <https://drafts.csswg.org/css-conditional-5/#dom-csscontainerrule-containername>
++    fn ContainerName(&self) -> DOMString {
++        match &*self.container_rule.borrow().conditions.0 {
++            [condition] => condition_name(condition),
++            _ => DOMString::new(),
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-conditional-5/#dom-csscontainerrule-containerquery>
++    fn ContainerQuery(&self) -> DOMString {
++        match &*self.container_rule.borrow().conditions.0 {
++            [condition] => condition_query(condition),
++            _ => DOMString::new(),
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-conditional-5/#dom-csscontainerrule-conditions>
++    fn Conditions(&self, cx: &mut JSContext, retval: MutableHandleValue) {
++        let conditions: Vec<_> = self
++            .container_rule
++            .borrow()
++            .conditions
++            .0
++            .iter()
++            .map(|condition| CSSContainerCondition {
++                name: condition_name(condition),
++                query: condition_query(condition),
++            })
++            .collect();
++        to_frozen_array(cx, &conditions, retval)
++    }
++}
+diff --git a/components/script/dom/css/cssrule.rs b/components/script/dom/css/cssrule.rs
+index 1db9bba49b4a4f36da7f41cb095ee60540ce829b..6add5cc63e1e8d14730f2002565c3de4dc35682a 100644
+--- a/components/script/dom/css/cssrule.rs
++++ b/components/script/dom/css/cssrule.rs
+@@ -10,6 +10,7 @@ use script_bindings::reflector::Reflector;
+ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
+ use style::stylesheets::{CssRule as StyleCssRule, CssRuleType};
+ 
++use super::csscontainerrule::CSSContainerRule;
+ use super::csscounterstylerule::CSSCounterStyleRule;
+ use super::cssfontfacerule::CSSFontFaceRule;
+ use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
+@@ -75,6 +76,8 @@ impl CSSRule {
+             rule as &dyn SpecificCSSRule
+         } else if let Some(rule) = self.downcast::<CSSImportRule>() {
+             rule as &dyn SpecificCSSRule
++        } else if let Some(rule) = self.downcast::<CSSContainerRule>() {
++            rule as &dyn SpecificCSSRule
+         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+             rule as &dyn SpecificCSSRule
+         } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
+@@ -165,8 +168,14 @@ impl CSSRule {
+                 s,
+             )),
+             StyleCssRule::Page(_) => unreachable!(),
+-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+-            StyleCssRule::Document(_) => unimplemented!(),  // TODO
++            StyleCssRule::Container(s) => DomRoot::upcast(CSSContainerRule::new(
++                cx,
++                window,
++                parent_rule,
++                parent_stylesheet,
++                s,
++            )),
++            StyleCssRule::Document(_) => unimplemented!(), // TODO
+             StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
+                 cx,
+                 window,
+@@ -287,8 +296,12 @@ impl CSSRule {
+                 }
+             },
+             StyleCssRule::Page(_) => unreachable!(),
+-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+-            StyleCssRule::Document(_) => unimplemented!(),  // TODO
++            StyleCssRule::Container(s) => {
++                if let Some(rule) = self.downcast::<CSSContainerRule>() {
++                    rule.update_rule(s.clone(), guard);
++                }
++            },
++            StyleCssRule::Document(_) => unimplemented!(), // TODO
+             StyleCssRule::LayerBlock(s) => {
+                 if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
+                     rule.update_rule(s.clone(), guard);
+diff --git a/components/script/dom/css/mod.rs b/components/script/dom/css/mod.rs
+index a27283170f02d1f3f84dcb726e11e6141add57b4..7d5fc7f5609d20a101e6e9e5bab80b1e47bb9eb9 100644
+--- a/components/script/dom/css/mod.rs
++++ b/components/script/dom/css/mod.rs
+@@ -5,6 +5,7 @@
+ #[expect(clippy::module_inception, reason = "The interface name is CSS")]
+ pub(crate) mod css;
+ pub(crate) mod cssconditionrule;
++pub(crate) mod csscontainerrule;
+ pub(crate) mod csscounterstylerule;
+ pub(crate) mod cssfontfacedescriptors;
+ pub(crate) mod cssfontfacerule;
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 6913d65ff1f5c26bfa1de8356a174632f681ebda..68fc2a74c92ed5d6ceadb22005ed90c7d360a6a1 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -16,6 +16,7 @@ use std::str::FromStr;
+ use std::sync::{Arc as StdArc, LazyLock};
+ use std::time::Duration;
+ 
++use app_units::Au;
+ use atomic_refcell::{AtomicRef, AtomicRefCell};
+ use bitflags::bitflags;
+ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+@@ -30,6 +31,7 @@ use embedder_traits::{
+     Theme,
+ };
+ use encoding_rs::{Encoding, UTF_8};
++use euclid::default::Size2D;
+ use html5ever::{LocalName, QualName, local_name, ns};
+ use hyper_serde::Serde;
+ use indexmap::IndexSet;
+@@ -701,6 +703,11 @@ pub(crate) struct Document {
+     /// Container Timing updates awaiting a paint time, keyed by their [ContainerTimingID].
+     container_timing_records:
+         DomRefCell<HashMapTracedValues<ContainerTimingID, ContainerTimingRecordAndElements>>,
++    /// Queryable content-box axes from the last completed layout. Style
++    /// matching, including lazy pseudo-elements, must not borrow live boxes
++    /// while a formatting context is being rebuilt.
++    #[no_trace]
++    query_container_sizes: AtomicRefCell<FxHashMap<OpaqueNode, Size2D<Option<Au>>>>,
+     /// The first time each container was painted, keyed by
+     /// [`ContainerTimingRecord::root_element`]. Layout has no notion of when compositing
+     /// happens, so this is remembered here, from the paint time of the first entry
+@@ -4329,6 +4336,12 @@ impl<'dom> LayoutDom<'dom, Document> {
+         (*self.unsafe_get()).flush_shadow_root_stylesheets_if_necessary_for_layout(stylist, guard)
+     }
+ 
++    pub(crate) fn query_container_sizes(
++        self,
++    ) -> &'dom AtomicRefCell<FxHashMap<OpaqueNode, Size2D<Option<Au>>>> {
++        &self.unsafe_get().query_container_sizes
++    }
++
+     pub(crate) fn elements_with_id(self, id: &Atom) -> &[LayoutDom<'dom, Element>] {
+         self.unsafe_get().id_map.get_all_for_layout(id)
+     }
+@@ -4586,6 +4599,7 @@ impl Document {
+             lcp_candidates: DomRefCell::new(Default::default()),
+             paint_timing_info: Cell::new(PaintTimingInfo::now()),
+             container_timing_records: DomRefCell::new(Default::default()),
++            query_container_sizes: Default::default(),
+             container_first_render_times: DomRefCell::new(Default::default()),
+             adopted_stylesheets: Default::default(),
+             pending_scroll_events: Default::default(),
+@@ -5501,6 +5515,11 @@ impl Document {
+                 .detach_intrinsic_size_observer(node.to_opaque());
+         }
+         if let Some(element) = node.downcast::<Element>() {
++            if !self.query_container_sizes.borrow().is_empty() {
++                self.query_container_sizes
++                    .borrow_mut()
++                    .remove(&node.to_opaque());
++            }
+             element.clean_up_style_data();
+ 
+             // If this element no longer has any layout or style data, nothing underneath it
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index c499c9a9e5d2305b852093f8642243c566134d1c..7ecc193ea364c8b87c6525cc60b2da0f87f68d22 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -409,6 +409,12 @@ impl Element {
+     }
+ 
+     pub(crate) fn clean_up_style_data(&self) {
++        // A moved query container must mark its new path on the next match.
++        let flag = ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE;
++        if self.get_selector_flags().contains(flag) {
++            self.selector_flags
++                .fetch_and(!flag.bits(), Ordering::Relaxed);
++        }
+         self.style_data.borrow_mut().take();
+     }
+ 
+diff --git a/components/script/layout_dom/servo_dangerous_style_element.rs b/components/script/layout_dom/servo_dangerous_style_element.rs
+index db40ef7a630e8ab04784bda6ddfff7aa9271f58e..762fef35c30891a4cb69269f92d4d84dd1268ea7 100644
+--- a/components/script/layout_dom/servo_dangerous_style_element.rs
++++ b/components/script/layout_dom/servo_dangerous_style_element.rs
+@@ -67,6 +67,23 @@ unsafe impl Send for ServoDangerousStyleElement<'_> {}
+ unsafe impl Sync for ServoDangerousStyleElement<'_> {}
+ 
+ impl<'dom> ServoDangerousStyleElement<'dom> {
++    /// Publish a completed layout's queryable axes. Called serially after
++    /// the layout workers have joined and before any new traversal starts.
++    pub fn update_query_container_size(self, size: Size2D<Option<app_units::Au>>) -> bool {
++        let node = self.as_node();
++        let mut sizes = node
++            .node
++            .owner_doc_for_layout()
++            .query_container_sizes()
++            .borrow_mut();
++        let old = if size == Size2D::default() {
++            sizes.remove(&node.opaque())
++        } else {
++            sizes.insert(node.opaque(), size)
++        };
++        old.unwrap_or_default() != size
++    }
++
+     pub(crate) fn rooted(self) -> DomRoot<Element> {
+         DomRoot::from_ref(unsafe { self.element.as_ref() })
+     }
+@@ -460,8 +477,31 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
+         self.element.namespace()
+     }
+ 
+-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
+-        todo!();
++    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
++        // Record a sparse traversal path for the post-layout size check.
++        // Parallel matches only add bits, just like other selector flags.
++        let flag = ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE;
++        let mut current = Some(*self);
++        while let Some(element) = current {
++            if element.has_selector_flags(flag) {
++                break;
++            }
++            element.element.insert_selector_flags(flag);
++            current = element.traversal_parent();
++        }
++
++        // The old layout box can survive until after this style traversal.
++        if display.is_contents() || display.is_none() {
++            return Size2D::default();
++        }
++        let node = self.as_node();
++        node.node
++            .owner_doc_for_layout()
++            .query_container_sizes()
++            .borrow()
++            .get(&node.opaque())
++            .copied()
++            .unwrap_or_default()
+     }
+ 
+     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 1562218e8b3abe35d49c7bd668a834d4f602f416..7367091c3faf1163b7375eb7ad54e539561c86b6 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -184,6 +184,10 @@ DOMInterfaces = {
+     'cx': ['PaintWorklet'],
+ },
+ 
++'CSSContainerRule': {
++    'cx': ['Conditions'],
++},
++
+ 'CSSCounterStyleRule': {
+     'no_gc': [
+         'SetName', 'SetSystem', 'SetSymbols', 'SetAdditiveSymbols', 'SetNegative',
+diff --git a/components/script_bindings/webidls/CSSContainerRule.webidl b/components/script_bindings/webidls/CSSContainerRule.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..0826a3845cd9af3e1620b664c3530d3a012dd56b
+--- /dev/null
++++ b/components/script_bindings/webidls/CSSContainerRule.webidl
+@@ -0,0 +1,16 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/css-conditional-5/#the-csscontainerrule-interface
++dictionary CSSContainerCondition {
++  required CSSOMString name;
++  required CSSOMString query;
++};
++
++[Exposed=Window, Pref="layout_css_container_queries_enabled"]
++interface CSSContainerRule : CSSConditionRule {
++  readonly attribute CSSOMString containerName;
++  readonly attribute CSSOMString containerQuery;
++  readonly attribute /* FrozenArray<CSSContainerCondition> */ any conditions;
++};
