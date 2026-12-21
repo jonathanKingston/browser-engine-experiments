@@ -257,3 +257,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [navactivationbase – navpastentries](focused/navpastentries.json.gz) | 27 / 68 (39.71%) | 52 / 68 (76.47%) | 25 | 0 | 22 | 0 | 26 | 0 | 0 | 0 |
 | [flexsizeaxis – flexcentral](focused/flexcentral.json.gz) | 621 / 813 (76.38%) | 628 / 813 (77.24%) | 8 | 1 | 8 | 1 | 13 | 2 | 0 | 0 |
 | [pseudoorigin](focused/pseudoorigin.json.gz) | 37 / 61 (60.66%) | 46 / 61 (75.41%) | 9 | 0 | 9 | 0 | 2 | 0 | 0 | 0 |
+| [filteroutsets](focused/filteroutsets.json.gz) | 277 / 495 (55.96%) | 282 / 495 (56.97%) | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
