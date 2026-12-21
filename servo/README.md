@@ -322,6 +322,8 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 261. **Direct sums** reduce compatible units in source order.
 262. **Clamp** uses the same bound ordering as CSS calculations when the minimum exceeds the maximum.
 263. **Transform roots** are released in reverse order if component construction fails.
+264. **Grid padding** chooses once between normal and orthogonal percentage resolution for all four sides.
+265. **Grid axes** borrow the original size constraints in the item’s writing mode. Only measurement inputs and the padding and border sums need to be transposed.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -534,6 +536,14 @@ Two previously passing assertions in `css/css-typed-om/idlharness.html` now fail
 The [seven-page bisection](results/batches/typedperspective-typedtransformparse.json.gz) retains the original assertion names. The two subsequent batches used the same 494 URLs. The [end-to-end pair](results/batches/inlinebreaks-typedtransformroots.json.gz) compares stage 227 with stage 263 on all of them, including the first two batches’ tests. Whole-page passes increased from 70 to 333 (14.17% to 67.41%), gaining 263 and losing none. There were 12,274 newly passing assertions and no lost assertions against stage 227. Of those gains, 11,242 had no earlier result. Both builds had one timeout. These are focused scores.
 
 The [value checks](bench/typed-values.html) cover relative units, clamp bounds, large operand lists, transform method lookup and token boundaries. All eight groups pass on stage 263.
+
+### Grid measurement cost
+
+The [paired measurements](results/grid-cost.csv) use [nested-8](bench/grid-resize.html#nested-8) with 41 iterations instead of nine, dropping the first sample. They compare the two changes on stage 144 with both dependencies built from local paths, using 20 interleaved pairs in a quiet window. Time is in milliseconds per eight forced resizes. Instructions cover the entire process. The controls are separate builds of the unmodified stage 144 sources.
+
+Against the rebuilt stage 144, the pair reduced instructions by 0.54%. The median time change was −0.42% with an interval of −1.06% to +1.70%. The interval includes zero and the timings are sensitive to rebuilds. The pair was still 3.58% slower than the local unpatched base. Skipping measurements with known dimensions was slower and is excluded.
+
+The WPT pair compares stages 263 and 265 on 5,257 grid, alignment and flex URLs. No pass or assertion was lost. The single apparent gain in `flexbox-align-self-baseline-horiz-001a.xhtml` passed on both builds in a nine-page reverse repeat. There is no confirmed support gain from this change.
 
 ## Replay a patch
 
