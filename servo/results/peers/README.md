@@ -1,0 +1,66 @@
+# Which WPTs does Servo miss that other engines pass?
+
+On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `siblingsubtree` misses **14,155** of them. All three browsers pass **9,017** of those misses.
+
+The [complete local runs](../full) use macOS arm64, experimental features and dummy media. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
+
+| Product or build | All shared URLs | At least two peers pass | All three pass |
+|---|---:|---:|---:|
+| Chrome | 115,904 / 128,648 (90.09%) | 108,356 / 109,684 (98.79%) | 92,701 / 92,701 (100.00%) |
+| Firefox | 109,281 / 128,648 (84.95%) | 107,201 / 109,684 (97.74%) | 92,701 / 92,701 (100.00%) |
+| Safari | 97,642 / 128,648 (75.90%) | 96,512 / 109,684 (87.99%) | 92,701 / 92,701 (100.00%) |
+| Servo nightly | 92,788 / 128,648 (72.13%) | 91,098 / 109,684 (83.05%) | 79,908 / 92,701 (86.20%) |
+| Local [base](../full/base.json.xz) | 92,640 / 128,648 (72.01%) | 90,971 / 109,684 (82.94%) | 79,810 / 92,701 (86.09%) |
+| Local [builtin](../full/builtin.json.xz) | 94,003 / 128,648 (73.07%) | 92,255 / 109,684 (84.11%) | 80,957 / 92,701 (87.33%) |
+| Local [flowedges](../full/flowedges.json.xz) | 95,279 / 128,648 (74.06%) | 92,649 / 109,684 (84.47%) | 81,310 / 92,701 (87.71%) |
+| Local [tryorder](../full/tryorder.json.xz) | 95,884 / 128,648 (74.53%) | 93,146 / 109,684 (84.92%) | 81,760 / 92,701 (88.20%) |
+| Local [svgroot](../full/svgroot.json.xz) | 96,836 / 128,648 (75.27%) | 93,988 / 109,684 (85.69%) | 82,449 / 92,701 (88.94%) |
+| Local [gridaxes](../full/gridaxes.json.xz) | 97,522 / 128,648 (75.81%) | 94,608 / 109,684 (86.26%) | 82,965 / 92,701 (89.50%) |
+| Local [siblingsubtree](../full/siblingsubtree.json.xz) | 98,575 / 128,648 (76.62%) | 95,529 / 109,684 (87.09%) | 83,684 / 92,701 (90.27%) |
+
+## Peer combinations
+
+Each row is disjoint. For example, the Chrome and Firefox row excludes Safari passes.
+
+| Only these peers pass | URLs | Local Servo passes | Local Servo misses |
+|---|---:|---:|---:|
+| Chrome, Firefox, Safari | 92,701 | 83,684 | 9,017 |
+| Chrome, Firefox | 13,172 | 10,021 | 3,151 |
+| Chrome, Safari | 2,483 | 984 | 1,499 |
+| Firefox, Safari | 1,328 | 840 | 488 |
+
+## Largest gaps by test directory
+
+| Area | At least two pass | Servo misses | Of those, all three pass |
+|---|---:|---:|---:|
+| `css/css-break` | 897 | 513 | 229 |
+| `html/semantics` | 2,466 | 457 | 285 |
+| `css/css-view-transitions` | 430 | 406 | 371 |
+| `webdriver/tests` | 469 | 344 | 5 |
+| `css/css-masking` | 560 | 318 | 230 |
+| `svg/animations` | 308 | 294 | 229 |
+| `third_party/test262` | 52,542 | 292 | 119 |
+| `css/css-transforms` | 926 | 253 | 233 |
+| `css/CSS2` | 6,263 | 252 | 188 |
+| `html/browsers` | 680 | 246 | 123 |
+| `html/canvas` | 3,277 | 246 | 113 |
+| `webcodecs` | 232 | 227 | 116 |
+| `css/css-anchor-position` | 502 | 225 | 175 |
+| `service-workers/service-worker` | 224 | 220 | 165 |
+| `IndexedDB` | 814 | 196 | 187 |
+| `css/css-grid` | 1,665 | 185 | 129 |
+| `css/css-text` | 1,629 | 167 | 102 |
+| `css/filter-effects` | 411 | 165 | 107 |
+| `fetch/api` | 474 | 152 | 125 |
+| `css/css-multicol` | 643 | 150 | 70 |
+
+See [all areas](areas.csv) and [the URL list](gaps.csv). Each URL variant counts once. A full pass needs a standalone PASS or an OK harness with at least one subtest and all subtests passing. OK in the gap list indicates incomplete subtest success. Skips, errors, timeouts and crashes count against support.
+
+## Reference runs
+
+- [Chrome 159.0.8154.59](https://wpt.fyi/results/?run_id=5161845493858304) on linux 22.04
+- [Firefox 162.0](https://wpt.fyi/results/?run_id=4837850072481792) on linux 22.04
+- [Safari 27.2 (22625.2.8.11.9)](https://wpt.fyi/results/?run_id=5139477975269376) on mac 27.20
+- [Servo 0.9.0-4f6d8c08f](https://wpt.fyi/results/?run_id=6250295030710272) on linux 22.04
+
+Run `python3 scripts/servo_peers.py` from the repository root to regenerate these files using the repository's hash and inventory checks.
