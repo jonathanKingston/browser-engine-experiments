@@ -6,12 +6,17 @@ Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Ladybird | 89,992 / 95,184 (94.55%) | 104,854 / 120,442 (87.06%) | 106,005 / 128,648 (82.40%) | — | — | — | — |
 | Servo nightly | 80,728 / 95,184 (84.81%) | 92,411 / 120,442 (76.73%) | 92,788 / 128,648 (72.13%) | -13,217 | 1,612 | 53 | 319 |
+| Local [base](full/base.json.xz) | 80,623 / 95,184 (84.70%) | 92,265 / 120,442 (76.61%) | 92,640 / 128,648 (72.01%) | -13,365 | 1,908 | 276 | 319 |
 
-## Servo nightly
+## Local [base](full/base.json.xz)
 
-Servo passes 2,370 URLs that Ladybird misses. Ladybird passes 15,587 that Servo misses. Servo needs **13,218** more net passes to lead.
+Servo passes 2,361 URLs that Ladybird misses. Ladybird passes 15,726 that Servo misses. Servo needs **13,366** more net passes to lead.
 
-Of the 14,456 priority gaps, 10,505 also pass in Ladybird. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
+Of the 14,561 priority gaps, 10,609 also pass in Ladybird. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
+
+## Local runs
+
+Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. Base is the unpatched local build. Compare local stages to that build. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
 
 ## Public runs
 
