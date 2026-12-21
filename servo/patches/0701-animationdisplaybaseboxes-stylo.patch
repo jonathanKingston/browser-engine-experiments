@@ -1,0 +1,186 @@
+Subject: [PATCH] stylo: Keep effects that temporarily hide their own box
+
+diff --git a/style/matching.rs b/style/matching.rs
+index 851e35640bec090a54ff4d3a94c36c6a7e68d0fd..edca6357fb2122b5ca381bae66117a767a42adc4 100644
+--- a/style/matching.rs
++++ b/style/matching.rs
+@@ -712,7 +712,10 @@ trait PrivateMatchMethods: TElement {
+         // Starting animations is expensive, because we have to recalculate the style
+         // for all the keyframes. We only want to do this if we think that there's a
+         // chance that the animations really changed.
+-        if needs_animations_update || animation_set.has_script_animations() {
++        if needs_animations_update
++            || animation_set.has_script_animations()
++            || animation_set.tracks_animated_display()
++        {
+             let mut resolver = StyleResolverForElement::new(
+                 *self,
+                 context,
+@@ -730,7 +733,7 @@ trait PrivateMatchMethods: TElement {
+             }
+             // Animation-only restyles are handled by replace_rules. A full
+             // restyle may have changed the base style or inherited values.
+-            animation_set.resolve_script_animations(
++            animation_set.resolve_animation_context(
+                 *self,
+                 shared_context,
+                 new_values,
+diff --git a/style/servo/animation.rs b/style/servo/animation.rs
+index f0b08f61712875c216ff30019dd49d20f86f5cfb..c7bfad2abdaf6e91325fe0f73cdb84caeb95543c 100644
+--- a/style/servo/animation.rs
++++ b/style/servo/animation.rs
+@@ -29,7 +29,7 @@ use crate::style_resolver::StyleResolverForElement;
+ use crate::stylesheets::keyframes_rule::{KeyframesAnimation, KeyframesStep, KeyframesStepValue};
+ use crate::stylesheets::layer_rule::LayerOrder;
+ use crate::values::animated::{Animate, Procedure};
+-use crate::values::computed::TimingFunction;
++use crate::values::computed::{Inert, TimingFunction};
+ use crate::values::generics::easing::BeforeFlag;
+ use crate::values::specified::TransitionBehavior;
+ use debug_unreachable::debug_unreachable;
+@@ -235,11 +235,13 @@ impl IntermediateComputedKeyframe {
+     }
+ 
+     fn add_declarations(&mut self, block: &PropertyDeclarationBlock, base_style: &ComputedValues) {
+-        // Filter out !important, non-animatable properties, and the
+-        // 'display' property (which is only animatable from SMIL).
++        // Keep this in sync with the CSS keyframe property filter.
++        // The same declarations are also used by script-created effects.
+         for declaration in block.normal_declaration_iter() {
+             if let PropertyDeclarationId::Longhand(id) = declaration.id() {
+-                if id == LonghandId::Display {
++                if id == LonghandId::Display
++                    && !crate::pref!("layout.css.display-animations.enabled")
++                {
+                     continue;
+                 }
+ 
+@@ -1523,6 +1525,10 @@ pub struct ElementAnimationSet {
+     /// Script effects are allocated only on elements with active Web Animations.
+     script_animations: Option<Box<ScriptAnimationSet>>,
+ 
++    /// The underlying display for effects which can hide or reveal the
++    /// target. None when no animation can affect display.
++    unanimated_display_is_none: Option<bool>,
++
+     /// Whether or not this ElementAnimationSet has had animations or transitions
+     /// which have been added, removed, or had their state changed.
+     pub dirty: bool,
+@@ -1539,6 +1545,28 @@ impl ElementAnimationSet {
+         self.cancel_active_transitions();
+     }
+ 
++    /// An animation can hide a normally rendered target without canceling
++    /// itself. If the underlying display is none and an effect keeping the
++    /// target visible has ended, let it finish before dropping other effects.
++    /// <https://drafts.csswg.org/css-animations-2/#owning-element>
++    pub fn hide_animated_display(&mut self, now: f64) {
++        if self.unanimated_display_is_none == Some(true) {
++            for animation in &mut self.animations {
++                if !animation.has_ended(now) {
++                    animation.cancel();
++                    self.dirty = true;
++                }
++            }
++        }
++        self.cancel_active_transitions();
++    }
++
++    /// Whether the display value below the animation cascade needs updating.
++    pub fn tracks_animated_display(&self) -> bool {
++        self.unanimated_display_is_none.is_some()
++    }
++
++    /// Cancel running transitions when their target is no longer rendered.
+     fn cancel_active_transitions(&mut self) {
+         for transition in self.transitions.iter_mut() {
+             if transition.state != AnimationState::Finished {
+@@ -2002,6 +2030,14 @@ impl ElementAnimationSet {
+             }
+         }
+ 
++        // <https://drafts.csswg.org/css-display-4/#display-animation>
++        // A normally undisplayed target that an effect makes visible stays
++        // inert, including its descendants. Use the same inherited property
++        // as the HTML inert subtree and focus/hit-testing implementations.
++        if self.unanimated_display_is_none == Some(true) && !map.is_empty() {
++            let inert = AnimationValue::MozInert(Inert::Inert);
++            map.insert(inert.id().to_owned(), inert);
++        }
+         Some(map)
+     }
+ }
+diff --git a/style/servo/animation/script.rs b/style/servo/animation/script.rs
+index 367acd82b3164679e2b3be0cedd73a357677fe53..1ed7961181b1f80bfd984e6067d0c4ca7d281ff5 100644
+--- a/style/servo/animation/script.rs
++++ b/style/servo/animation/script.rs
+@@ -19,7 +19,7 @@ use crate::derives::*;
+ use crate::dom::{TElement, TNode};
+ use crate::logical_geometry::WritingMode;
+ use crate::properties::{
+-    ComputedValues, LonghandIdSet, OwnedPropertyDeclarationId, PropertyDeclaration,
++    ComputedValues, LonghandId, LonghandIdSet, OwnedPropertyDeclarationId, PropertyDeclaration,
+     PropertyDeclarationBlock, PropertyDeclarationId, PropertyDeclarationIdSet,
+ };
+ use crate::selector_parser::PseudoElement;
+@@ -262,7 +262,8 @@ impl ElementAnimationSet {
+         false
+     }
+ 
+-    pub(crate) fn resolve_script_animations<E: TElement>(
++    /// Resolve script effects and the underlying display only on full restyles.
++    pub(crate) fn resolve_animation_context<E: TElement>(
+         &mut self,
+         element: E,
+         context: &SharedStyleContext,
+@@ -270,17 +271,44 @@ impl ElementAnimationSet {
+         resolver: &mut StyleResolverForElement<E>,
+         pseudo: Option<(&PseudoElement, &PrimaryStyle)>,
+     ) {
+-        let Some(script) = self.script_animations.as_mut() else {
++        // A custom property can affect display via var() too. Reuse the
++        // underlying style already needed by script effects.
++        let display_enabled = crate::pref!("layout.css.display-animations.enabled");
++        let mut affects_display = display_enabled
++            && self.animations.iter().any(|animation| {
++                animation.properties_changed.iter().any(|property| {
++                    matches!(
++                        property,
++                        PropertyDeclarationId::Longhand(LonghandId::Display)
++                            | PropertyDeclarationId::Custom(_)
++                    )
++                })
++            });
++        if self.script_animations.is_none() && !affects_display {
++            self.dirty |= self.unanimated_display_is_none.take().is_some();
+             return;
+-        };
++        }
+ 
+         let base = underlying_style(context, style, resolver, pseudo);
+         let base = base.as_ref().unwrap_or(style);
+-        script.writing_mode = Some(base.writing_mode);
+-        for effect in &mut script.effects {
+-            effect.resolve(element, context, base, resolver, pseudo);
++        if let Some(script) = self.script_animations.as_mut() {
++            script.writing_mode = Some(base.writing_mode);
++            for effect in &mut script.effects {
++                effect.resolve(element, context, base, resolver, pseudo);
++                if display_enabled && !affects_display {
++                    affects_display = effect.tracks.iter().any(|track| {
++                        matches!(
++                            track.base,
++                            AnimationValue::Display(_) | AnimationValue::Custom(_)
++                        )
++                    });
++                }
++            }
++            self.dirty = true;
+         }
+-        self.dirty = true;
++        let display = affects_display.then(|| base.get_box().get_display().is_none());
++        self.dirty |= self.unanimated_display_is_none != display;
++        self.unanimated_display_is_none = display;
+     }
+ }
+ 
