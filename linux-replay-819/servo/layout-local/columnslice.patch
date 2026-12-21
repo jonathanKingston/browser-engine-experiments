@@ -1,0 +1,371 @@
+Subject: [PATCH] servo: Slice backgrounds and shadows across column fragments
+
+diff --git a/components/layout/display_list/background.rs b/components/layout/display_list/background.rs
+index 0aa0035fd86b98f77b8e51b61560d3f84745bd06..afb37d6f032acffb6395a3afcc2b97b3b4871a8c 100644
+--- a/components/layout/display_list/background.rs
++++ b/components/layout/display_list/background.rs
+@@ -157,13 +157,22 @@ impl<'a> BackgroundPainter<'a> {
+             &self.style.get_background().background_attachment.0,
+             layer_index,
+         ) {
+-            BackgroundAttachment::Scroll => match get_cyclic(
+-                &self.style.get_background().background_origin.0,
+-                layer_index,
+-            ) {
+-                Origin::ContentBox => *fragment_builder.content_rect(),
+-                Origin::PaddingBox => *fragment_builder.padding_rect(),
+-                Origin::BorderBox => fragment_builder.border_rect,
++            BackgroundAttachment::Scroll => {
++                let origin = get_cyclic(
++                    &self.style.get_background().background_origin.0,
++                    layer_index,
++                );
++                let area = match origin {
++                    Origin::ContentBox => *fragment_builder.content_rect(),
++                    Origin::PaddingBox => *fragment_builder.padding_rect(),
++                    Origin::BorderBox => fragment_builder.border_rect,
++                };
++                // Position the image on the joined box. The painting area
++                // and background-clip still belong to this fragment.
++                builder
++                    .column_slices
++                    .get(fragment_builder.fragment.box_fragment)
++                    .map_or(area, |slice| slice.positioning_area(area, origin))
+             },
+             BackgroundAttachment::Fixed => builder.paint_info.viewport_details.layout_size().into(),
+         }
+diff --git a/components/layout/display_list/column_slice.rs b/components/layout/display_list/column_slice.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..67aaf2c0c1603400559edda54e7e0e2b755f026e
+--- /dev/null
++++ b/components/layout/display_list/column_slice.rs
+@@ -0,0 +1,144 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::Arc;
++
++use app_units::Au;
++use rustc_hash::FxHashMap;
++use style::Zero;
++use style::computed_values::background_origin::single_value::T as Origin;
++use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
++use style::values::computed::image::Image;
++use webrender_api::units::LayoutRect;
++
++use super::{ColumnFragments, ToWebRender};
++use crate::fragment_tree::{BoxFragment, Fragment, Tag};
++use crate::geom::{LogicalSides, LogicalVec2, PhysicalSides};
++
++/// <https://drafts.csswg.org/css-break-3/#joining-boxes>
++/// The extents of the other pieces on either side of a column break.
++pub(super) struct ColumnSlice {
++    content: PhysicalSides<Au>,
++    pub padding: PhysicalSides<Au>,
++    pub border: PhysicalSides<Au>,
++    pub paint_shadow: bool,
++}
++
++/// Only used during display list construction. The stacking context tree
++/// owns all the fragments, so their addresses identify individual pieces
++/// even when several share a DOM tag or paint out of flow order.
++pub(super) struct ColumnSlices(FxHashMap<*const BoxFragment, ColumnSlice>);
++
++impl ColumnSlices {
++    pub(super) fn new(columns: &FxHashMap<Tag, ColumnFragments>) -> Self {
++        let mut slices = FxHashMap::default();
++        for group in columns.values() {
++            let [Fragment::Box(first), _, ..] = group.fragments.as_slice() else {
++                continue;
++            };
++            let style = first.style();
++            if style.get_border().box_decoration_break == BoxDecorationBreak::Clone ||
++                (style.get_effects().box_shadow.0.is_empty() &&
++                    style
++                        .get_background()
++                        .background_image
++                        .0
++                        .iter()
++                        .all(|image| matches!(image, Image::None)))
++            {
++                continue;
++            }
++
++            // Join the three rectangles independently. A sliced block's
++            // start and end padding and border occur only once.
++            let mode = group.writing_mode;
++            let pieces = group
++                .fragments
++                .iter()
++                .filter_map(|fragment| match fragment {
++                    Fragment::Box(piece) => Some(piece),
++                    _ => None,
++                });
++            let sizes = |piece: &BoxFragment| {
++                let content =
++                    LogicalVec2::from_physical_size(&piece.content_rect().size, mode).block;
++                let padding =
++                    content + LogicalSides::from_physical(&piece.padding(), mode).block_sum();
++                let border =
++                    padding + LogicalSides::from_physical(&piece.border(), mode).block_sum();
++                [content, padding, border]
++            };
++            let mut total = [Au::zero(); 3];
++            for piece in pieces.clone() {
++                let size = sizes(piece);
++                total = std::array::from_fn(|i| total[i] + size[i]);
++            }
++            let mut before = [Au::zero(); 3];
++            for (index, piece) in pieces.enumerate() {
++                let size = sizes(piece);
++                let [content, padding, border] = std::array::from_fn(|i| {
++                    let start = before[i];
++                    before[i] += size[i];
++                    LogicalSides {
++                        block_start: start,
++                        block_end: total[i] - before[i],
++                        ..Default::default()
++                    }
++                    .to_physical(mode)
++                });
++                // A trailing zero-height wrapper for overflowing descendants
++                // has no decoration of its own. A genuinely empty original
++                // can still cast an outset shadow with positive spread.
++                let paint_shadow = !size[2].is_zero() || (index == 0 && total[2].is_zero());
++                slices.insert(
++                    Arc::as_ptr(piece),
++                    ColumnSlice {
++                        content,
++                        padding,
++                        border,
++                        paint_shadow,
++                    },
++                );
++            }
++        }
++        Self(slices)
++    }
++
++    pub(super) fn get(&self, fragment: &Arc<BoxFragment>) -> Option<&ColumnSlice> {
++        self.0.get(&Arc::as_ptr(fragment))
++    }
++}
++
++impl ColumnSlice {
++    pub(super) fn positioning_area(&self, area: LayoutRect, origin: &Origin) -> LayoutRect {
++        let extra = match origin {
++            Origin::ContentBox => self.content,
++            Origin::PaddingBox => self.padding,
++            Origin::BorderBox => self.border,
++        };
++        area.to_rect().outer_rect(extra.to_webrender()).to_box2d()
++    }
++
++    pub(super) fn shadow_rect(&self, piece: LayoutRect, inset: bool) -> LayoutRect {
++        let extra = if inset { self.padding } else { self.border };
++        piece.to_rect().outer_rect(extra.to_webrender()).to_box2d()
++    }
++
++    /// <https://drafts.csswg.org/css-break-3/#valdef-box-decoration-break-slice>
++    /// Trim the shadow at cuts, leaving its spread and blur on unbroken edges.
++    pub(super) fn clip_shadow(&self, clip: &mut LayoutRect, piece: LayoutRect) {
++        if self.border.top > Au::zero() {
++            clip.min.y = clip.min.y.max(piece.min.y);
++        }
++        if self.border.right > Au::zero() {
++            clip.max.x = clip.max.x.min(piece.max.x);
++        }
++        if self.border.bottom > Au::zero() {
++            clip.max.y = clip.max.y.min(piece.max.y);
++        }
++        if self.border.left > Au::zero() {
++            clip.min.x = clip.min.x.max(piece.min.x);
++        }
++    }
++}
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index ff7217aaa2ca5cb5b8f53ea97771a555357a3b65..b8e6e72f9904118ed0798569d61d8fd5fb1cab70 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -76,6 +76,7 @@ use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
+ 
+ mod background;
+ mod clip;
++mod column_slice;
+ mod conversions;
+ pub(crate) mod gradient;
+ mod hit_test;
+@@ -209,6 +210,9 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// Glyphs of the text fragment being built, reused across fragments to avoid
+     /// an allocation per fragment.
+     glyph_buffer: Vec<GlyphInstance>,
++
++    /// Geometry for backgrounds and shadows sliced at column breaks.
++    column_slices: column_slice::ColumnSlices,
+ }
+ 
+ struct InspectorHighlight {
+@@ -308,6 +312,7 @@ impl DisplayListBuilder<'_> {
+             shell_background_color,
+             frame_focused,
+             glyph_buffer: Vec::new(),
++            column_slices: column_slice::ColumnSlices::new(&stacking_context_tree.column_fragments),
+         };
+ 
+         // Clear any caret color from previous display list constructions.
+@@ -2543,21 +2548,23 @@ impl<'a> BuilderForBoxFragment<'a> {
+ 
+         // Note: According to CSS-BACKGROUNDS, box shadows render in *reverse* order (front to back).
+         for box_shadow in box_shadows.iter().rev() {
+-            let (rect, clip_mode) = if box_shadow.inset {
++            let (piece, clip_mode) = if box_shadow.inset {
+                 (*self.padding_rect(), BoxShadowClipMode::Inset)
+             } else {
+                 (self.border_rect, BoxShadowClipMode::Outset)
+             };
+ 
++            let slice = builder.column_slices.get(self.fragment.box_fragment);
++            let rect = slice.map_or(piece, |slice| slice.shadow_rect(piece, box_shadow.inset));
+             let offset = LayoutVector2D::new(
+                 box_shadow.base.horizontal.px(),
+                 box_shadow.base.vertical.px(),
+             );
+             let spread = box_shadow.spread.px();
+             let blur = box_shadow.base.blur.px();
+-            let clip_rect = match clip_mode {
+-                // Inset shadows are always inside the rect.
+-                BoxShadowClipMode::Inset => rect,
++            let mut clip_rect = match clip_mode {
++                // Inset shadows are always inside the piece's padding box.
++                BoxShadowClipMode::Inset => piece,
+                 // Match webrender's box_shadow.rs Gaussian blur inflation.
+                 // (BLUR_SAMPLE_SCALE * blur).ceil(). BLUR_SAMPLE_SCALE is 3.0.
+                 BoxShadowClipMode::Outset => {
+@@ -2567,14 +2574,22 @@ impl<'a> BuilderForBoxFragment<'a> {
+                         .inflate(extra_size_from_blur, extra_size_from_blur)
+                 },
+             };
++            let (radius, border) = if let Some(slice) = slice {
++                slice.clip_shadow(&mut clip_rect, piece);
++                if !slice.paint_shadow || clip_rect.is_empty() {
++                    continue;
++                }
++                (
++                    self.fragment.border_radius_with_extension(slice.border),
++                    self.fragment.border() + slice.border - slice.padding,
++                )
++            } else {
++                (self.border_radius(), self.fragment.border())
++            };
+             let border_radius = match clip_mode {
+-                BoxShadowClipMode::Inset => {
+-                    // The `border-radius` value applies to the border box, but inset shadows
+-                    // use the padding box instead. So we need to shrink the `border-radius`
+-                    // by the border widths.
+-                    offset_radii(self.border_radius(), -self.fragment.border().to_webrender())
+-                },
+-                BoxShadowClipMode::Outset => self.border_radius(),
++                // Inset shadows use the radius of the padding box.
++                BoxShadowClipMode::Inset => offset_radii(radius, -border.to_webrender()),
++                BoxShadowClipMode::Outset => radius,
+             };
+             let shadow_radius = offset_radii(
+                 border_radius,
+@@ -2844,6 +2859,10 @@ pub(super) fn compute_margin_box_radius(
+ 
+ impl BoxFragment {
+     pub(crate) fn border_radius(&self) -> BorderRadius {
++        self.border_radius_with_extension(PhysicalSides::zero())
++    }
++
++    fn border_radius_with_extension(&self, extra: PhysicalSides<Au>) -> BorderRadius {
+         let style = self.style();
+         let border = style.get_border();
+         if border.border_top_left_radius.0.is_zero() &&
+@@ -2854,7 +2873,7 @@ impl BoxFragment {
+             return BorderRadius::zero();
+         }
+ 
+-        let border_rect = self.border_rect();
++        let border_rect = self.border_rect().outer_rect(extra);
+         let resolve =
+             |radius: &LengthPercentage, box_size: Au| radius.to_used_value(box_size).to_f32_px();
+         let corner = |corner: &style::values::computed::BorderCornerRadius| {
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 7b74fead080a84f77877a5b622d33ff5fc37066a..c0742847271832746df1bc41e55d6002a9c4bb1c 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -27,6 +27,7 @@ use style::computed_values::position::T as ComputedPosition;
+ use style::computed_values::text_decoration_style::T as TextDecorationStyle;
+ use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
+ use style::dom::OpaqueNode;
++use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
+ use style::values::computed::angle::Angle;
+@@ -118,6 +119,8 @@ pub(crate) type ContainingBlockInfo<'a> = ContainingBlockManager<'a, ContainingB
+ /// that does not apply per-containing block, but per-box.
+ #[derive(Clone, Default)]
+ pub(crate) struct StackingContextParentInfo {
++    /// The writing mode of the enclosing multicolumn container, if any.
++    column_writing_mode: Option<WritingMode>,
+     /// The inherited [`FragmentTextDecoration`]s passed down by the parent.
+     text_decorations: Rc<Vec<FragmentTextDecoration>>,
+     /// Whether or not the parent participates in a 3D rendering context. This is used
+@@ -197,6 +200,11 @@ impl StackingContextParentInfo {
+         });
+ 
+         Self {
++            column_writing_mode: if style.get_column().is_multicol() {
++                Some(style.writing_mode)
++            } else {
++                self.column_writing_mode
++            },
+             text_decorations,
+             participates_in_a_3d_rendering_context,
+             perspective_node,
+@@ -226,7 +234,14 @@ pub(crate) struct StackingContextTree {
+ 
+     /// Column layout splits cached boxes into pieces. Record the pieces in content
+     /// order as we assign their spatial nodes. The original cached box has none.
+-    pub column_fragments: FxHashMap<Tag, SmallVec<[Fragment; 1]>>,
++    pub column_fragments: FxHashMap<Tag, ColumnFragments>,
++}
++
++#[derive(MallocSizeOf)]
++pub(crate) struct ColumnFragments {
++    /// Column progression follows the container's block axis, even for orthogonal children.
++    pub writing_mode: WritingMode,
++    pub fragments: SmallVec<[Fragment; 1]>,
+ }
+ 
+ impl StackingContextTree {
+@@ -636,7 +651,13 @@ impl Fragment {
+                     stacking_context_tree
+                         .column_fragments
+                         .entry(tag)
+-                        .or_default()
++                        .or_insert_with(|| ColumnFragments {
++                            writing_mode: parent_info
++                                .column_writing_mode
++                                .unwrap_or_else(|| fragment.style().writing_mode),
++                            fragments: SmallVec::new(),
++                        })
++                        .fragments
+                         .push(self.clone());
+                 }
+ 
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 3829cb849197593dadf2eb8a63c9e38f072f5518..972c27e1ef40083bf58bae1d6fe3e5abc22049e5 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -103,7 +103,7 @@ impl StackingContextTree {
+         if !self.column_fragments.is_empty() &&
+             let Some(pieces) = self.column_fragments.get(&Tag::from(node))
+         {
+-            return callback(pieces);
++            return callback(&pieces.fragments);
+         }
+         node.with_fragments(callback)
+     }

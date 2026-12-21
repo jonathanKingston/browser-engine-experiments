@@ -1,0 +1,391 @@
+Subject: [PATCH] servo: Update NodeIterator positions on removal and moves
+
+diff --git a/components/script/dom/bindings/weakref.rs b/components/script/dom/bindings/weakref.rs
+index a9f8d3ff6070642f664b7d5eab3ed097da497d92..d910943a94185734f6853e17b94f212ead55ff64 100644
+--- a/components/script/dom/bindings/weakref.rs
++++ b/components/script/dom/bindings/weakref.rs
+@@ -6,6 +6,7 @@ use std::cell::UnsafeCell;
+ use std::mem;
+ use std::ops::{Deref, DerefMut, Drop};
+ 
++use js::context::NoGC;
+ use js::jsapi::JSTracer;
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use script_bindings::cell::DomRefCell;
+@@ -149,6 +150,13 @@ impl<T: WeakReferenceable> DOMTracker<T> {
+         self.dom_objects.borrow_mut().push(WeakRef::new(dom_object));
+     }
+ 
++    /// Keep the live objects matching a predicate, discarding dead references.
++    pub(crate) fn retain(&self, no_gc: &NoGC, mut keep: impl FnMut(&T) -> bool) {
++        self.dom_objects
++            .safe_borrow_mut(no_gc)
++            .retain(|entry| entry.unrooted(no_gc).is_some_and(|object| keep(&object)));
++    }
++
+     pub(crate) fn for_each<F: FnMut(DomRoot<T>)>(&self, mut f: F) {
+         self.dom_objects.borrow_mut().update(|weak_ref| {
+             let root = weak_ref.root().unwrap();
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index a3191ee804fc75469b96dbe329da0afdec47901a..16fe4ded72888ec26f6a4b7cbc669edd2b63df70 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -903,6 +903,9 @@ pub(crate) struct Document {
+     /// this document.
+     live_ranges: WeakRangeVec,
+ 
++    /// Weak references to iterators whose root belongs to this document.
++    node_iterators: DOMTracker<NodeIterator>,
++
+     /// module map is used when importing JavaScript modules
+     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
+     #[ignore_malloc_size_of = "mozjs"]
+@@ -4599,6 +4602,10 @@ impl Document {
+         &self.live_ranges
+     }
+ 
++    pub(crate) fn node_iterators(&self) -> &DOMTracker<NodeIterator> {
++        &self.node_iterators
++    }
++
+     pub(crate) fn gained_or_lost_system_focus(&self, cx: &mut JSContext, gained_focus: bool) {
+         let focus_handler = self.focus_handler();
+         if !self.is_fully_active() || !focus_handler.has_focus() {
+@@ -4959,6 +4966,7 @@ impl Document {
+             default_language: Default::default(),
+             window_detached: Default::default(),
+             live_ranges: Default::default(),
++            node_iterators: DOMTracker::new(),
+             module_map: Default::default(),
+         }
+     }
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 3d440a2d5e3129c700542cd46ed5771d37b7b3a5..663b120d9f09a129800021aac2c463fbd3f8f8f8 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -1544,8 +1544,8 @@ impl Node {
+         }
+         document.live_range_pre_remove_steps(cx.no_gc(), node, &old_parent, &mut lazy_index);
+ 
+-        // TODO Step 10. For each NodeIterator object iterator whose root’s node document is node’s
+-        // node document: run the NodeIterator pre-remove steps given node and iterator.
++        // Step 10. Run the NodeIterator pre-remove steps before unlinking node.
++        document.node_iterator_pre_remove_steps(cx.no_gc(), node);
+ 
+         // Step 11. Let oldPreviousSibling be node’s previous sibling.
+         let old_previous_sibling = node.prev_sibling.get();
+@@ -2743,6 +2743,7 @@ impl Node {
+             for range in old_doc.live_ranges().as_vec() {
+                 range.maybe_update_document();
+             }
++            document.adopt_node_iterators_from(cx.no_gc(), &old_doc);
+         }
+ 
+         old_doc.remove_script_and_layout_blocker(cx);
+@@ -3335,9 +3336,10 @@ impl Node {
+                 selection.pre_remove_steps(node, parent, &mut lazy_index);
+             }
+             document.live_range_pre_remove_steps(cx.no_gc(), node, parent, &mut lazy_index);
+-        }
+ 
+-        // TODO: Step 4. Pre-removing steps for node iterators
++            // Step 4. Run the NodeIterator pre-remove steps.
++            document.node_iterator_pre_remove_steps(cx.no_gc(), node);
++        }
+ 
+         // Step 5.
+         let old_previous_sibling = node.GetPreviousSibling();
+diff --git a/components/script/dom/node/nodeiterator.rs b/components/script/dom/node/nodeiterator.rs
+index ade1279d31effe1deb1b79d124e778e04d5b19ae..f24df87e16044d639be559484d5fb6a160b1116e 100644
+--- a/components/script/dom/node/nodeiterator.rs
++++ b/components/script/dom/node/nodeiterator.rs
+@@ -3,18 +3,19 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use script_bindings::callback::{OwnerWindow, RootedCallback, TracedCallback};
+-use script_bindings::reflector::{Reflector, reflect_dom_object};
++use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object};
+ 
+ use crate::dom::bindings::callback::ExceptionHandling::Rethrow;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::{NodeFilter, NodeFilterConstants};
+ use crate::dom::bindings::codegen::Bindings::NodeIteratorBinding::NodeIteratorMethods;
+ use crate::dom::bindings::error::{Error, Fallible};
+-use crate::dom::bindings::root::{Dom, DomRoot, MutDom};
++use crate::dom::bindings::root::{Dom, DomRoot, MutDom, MutNullableDom};
+ use crate::dom::document::Document;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::Node;
+@@ -26,6 +27,9 @@ pub(crate) struct NodeIterator {
+     #[ignore_malloc_size_of = "Defined in rust-mozjs"]
+     reference_node: MutDom<Node>,
+     pointer_before_reference_node: Cell<bool>,
++    /// A filter callback can remove the candidate or one of its ancestors.
++    candidate_node: MutNullableDom<Node>,
++    pointer_before_candidate_node: Cell<bool>,
+     what_to_show: u32,
+     filter: Filter,
+     active: Cell<bool>,
+@@ -42,6 +46,8 @@ impl NodeIterator {
+             root_node: Dom::from_ref(root_node),
+             reference_node: MutDom::new(root_node),
+             pointer_before_reference_node: Cell::new(true),
++            candidate_node: MutNullableDom::new(None),
++            pointer_before_candidate_node: Cell::new(false),
+             what_to_show,
+             filter: match node_filter {
+                 None => Filter::None,
+@@ -58,15 +64,21 @@ impl NodeIterator {
+         what_to_show: u32,
+         node_filter: Option<RootedCallback<NodeFilter>>,
+     ) -> DomRoot<NodeIterator> {
+-        reflect_dom_object(
++        let iterator = reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(NodeIterator::new_inherited(
++            Rc::new(NodeIterator::new_inherited(
+                 root_node,
+                 what_to_show,
+                 node_filter,
+             )),
+             document.window(),
+-        )
++        );
++        // The creator's document can differ from the root's node document.
++        root_node
++            .owner_doc_unrooted(cx.no_gc())
++            .node_iterators()
++            .track(&iterator);
++        iterator
+     }
+ 
+     pub(crate) fn new(
+@@ -111,107 +123,127 @@ impl NodeIteratorMethods<crate::DomTypeHolder> for NodeIterator {
+ 
+     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-nextnode>
+     fn NextNode(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<Node>>> {
+-        // https://dom.spec.whatwg.org/#concept-NodeIterator-traverse
+-        // Step 1.
+-        let node = self.reference_node.get();
+-
+-        // Step 2.
+-        let mut before_node = self.pointer_before_reference_node.get();
+-
+-        // Step 3-1.
+-        if before_node {
+-            before_node = false;
+-
+-            // Step 3-2.
+-            let result = self.accept_node(cx, &node)?;
+-
+-            // Step 3-3.
+-            if result == NodeFilterConstants::FILTER_ACCEPT {
+-                // Step 4.
+-                self.reference_node.set(&node);
+-                self.pointer_before_reference_node.set(before_node);
+-
+-                return Ok(Some(node));
+-            }
+-        }
+-
+-        // Step 3-1.
+-        for following_node in node.following_nodes(&self.root_node, ShadowIncluding::No) {
+-            // Step 3-2.
+-            let result = self.accept_node(cx, &following_node)?;
+-
+-            // Step 3-3.
+-            if result == NodeFilterConstants::FILTER_ACCEPT {
+-                // Step 4.
+-                self.reference_node.set(&following_node);
+-                self.pointer_before_reference_node.set(before_node);
+-
+-                return Ok(Some(following_node));
+-            }
+-        }
+-
+-        Ok(None)
++        self.traverse(cx, Direction::Next)
+     }
+ 
+     /// <https://dom.spec.whatwg.org/#dom-nodeiterator-previousnode>
+     fn PreviousNode(&self, cx: &mut JSContext) -> Fallible<Option<DomRoot<Node>>> {
+-        // https://dom.spec.whatwg.org/#concept-NodeIterator-traverse
+-        // Step 1.
+-        let node = self.reference_node.get();
+-
+-        // Step 2.
+-        let mut before_node = self.pointer_before_reference_node.get();
++        self.traverse(cx, Direction::Previous)
++    }
+ 
+-        // Step 3-1.
+-        if !before_node {
+-            before_node = true;
++    /// <https://dom.spec.whatwg.org/#dom-nodeiterator-detach>
++    fn Detach(&self) {
++        // This method intentionally left blank.
++    }
++}
+ 
+-            // Step 3-2.
+-            let result = self.accept_node(cx, &node)?;
++#[derive(Clone, Copy)]
++enum Direction {
++    Next,
++    Previous,
++}
+ 
+-            // Step 3-3.
+-            if result == NodeFilterConstants::FILTER_ACCEPT {
+-                // Step 4.
+-                self.reference_node.set(&node);
+-                self.pointer_before_reference_node.set(before_node);
++impl Document {
++    /// <https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps>
++    pub(crate) fn node_iterator_pre_remove_steps(&self, no_gc: &NoGC, node: &Node) {
++        self.node_iterators()
++            .for_each(|iterator| iterator.pre_remove(no_gc, node));
++    }
+ 
+-                return Ok(Some(node));
++    /// Continue tracking adopted roots in their new document, including roots
++    /// inside an adopted subtree or its shadow trees.
++    pub(crate) fn adopt_node_iterators_from(&self, no_gc: &NoGC, old_document: &Document) {
++        old_document.node_iterators().retain(no_gc, |iterator| {
++            if iterator.root_node.owner_doc_unrooted(no_gc) != *self {
++                return true;
+             }
+-        }
+-
+-        // Step 3-1.
+-        for preceding_node in node.preceding_nodes(&self.root_node) {
+-            // Step 3-2.
+-            let result = self.accept_node(cx, &preceding_node)?;
+-
+-            // Step 3-3.
+-            if result == NodeFilterConstants::FILTER_ACCEPT {
+-                // Step 4.
+-                self.reference_node.set(&preceding_node);
+-                self.pointer_before_reference_node.set(before_node);
++            self.node_iterators().track(iterator);
++            false
++        });
++    }
++}
+ 
+-                return Ok(Some(preceding_node));
+-            }
++impl NodeIterator {
++    /// <https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps>
++    fn pre_remove(&self, no_gc: &NoGC, removed: &Node) {
++        if removed.is_inclusive_ancestor_of(no_gc, &self.root_node) {
++            return;
+         }
++        if removed.is_inclusive_ancestor_of(no_gc, &self.reference_node.get_unrooted(no_gc)) {
++            let (node, before) =
++                self.adjusted_pointer(removed, self.pointer_before_reference_node.get());
++            self.reference_node.set(&node);
++            self.pointer_before_reference_node.set(before);
++        }
++        if let Some(candidate) = self.candidate_node.get_unrooted(no_gc) &&
++            removed.is_inclusive_ancestor_of(no_gc, &candidate)
++        {
++            let (node, before) =
++                self.adjusted_pointer(removed, self.pointer_before_candidate_node.get());
++            self.candidate_node.set(Some(&node));
++            self.pointer_before_candidate_node.set(before);
++        }
++    }
+ 
+-        Ok(None)
++    /// <https://dom.spec.whatwg.org/#nodeiterator-adjust-a-node-pointer>
++    fn adjusted_pointer(&self, removed: &Node, before: bool) -> (DomRoot<Node>, bool) {
++        if before &&
++            let Some(next) = removed
++                .following_nodes(&self.root_node, ShadowIncluding::No)
++                .next_skipping_children()
++        {
++            return (next, true);
++        }
++        // The removed subtree is strictly below the root, so a preceding
++        // node always exists, at least its parent.
++        let previous = removed.preceding_nodes(&self.root_node).next().unwrap();
++        (previous, false)
+     }
+ 
+-    /// <https://dom.spec.whatwg.org/#dom-nodeiterator-detach>
+-    fn Detach(&self) {
+-        // This method intentionally left blank.
++    /// <https://dom.spec.whatwg.org/#concept-nodeiterator-traverse>
++    fn traverse(
++        &self,
++        cx: &mut JSContext,
++        direction: Direction,
++    ) -> Fallible<Option<DomRoot<Node>>> {
++        let mut reference = self.reference_node.get();
++        let mut before = self.pointer_before_reference_node.get();
++        loop {
++            let candidate = match (direction, before) {
++                (Direction::Next, false) => reference
++                    .following_nodes(&self.root_node, ShadowIncluding::No)
++                    .next(),
++                (Direction::Previous, true) => reference.preceding_nodes(&self.root_node).next(),
++                _ => Some(reference),
++            };
++            let Some(node) = candidate else {
++                return Ok(None);
++            };
++            // Check the active flag before a nested traversal can overwrite
++            // the outer filter's candidate.
++            if self.active.get() {
++                return Err(Error::InvalidState(Some(
++                    "Node iterator cannot be active".into(),
++                )));
++            }
++            self.candidate_node.set(Some(&node));
++            self.pointer_before_candidate_node
++                .set(matches!(direction, Direction::Previous));
++            let result = self.accept_node(cx, &node);
++            // Clear the temporary reference on both success and exception.
++            reference = self.candidate_node.take().unwrap();
++            before = self.pointer_before_candidate_node.get();
++            if result? == NodeFilterConstants::FILTER_ACCEPT {
++                // Commit the adjusted pointer but return the original filtered node.
++                self.reference_node.set(&reference);
++                self.pointer_before_reference_node.set(before);
++                return Ok(Some(node));
++            }
++        }
+     }
+-}
+ 
+-impl NodeIterator {
+     /// <https://dom.spec.whatwg.org/#concept-node-filter>
+     fn accept_node(&self, cx: &mut JSContext, node: &Node) -> Fallible<u16> {
+-        // Step 1.
+-        if self.active.get() {
+-            return Err(Error::InvalidState(Some(
+-                "Node iterator cannot be active".into(),
+-            )));
+-        }
+         // Step 2.
+         let n = node.NodeType() - 1;
+         // Step 3.
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index fca3b9bcf491182084233ef9e2b726b1126ff379..217dd08af0b60f01e1f1e8f0246576c9381fa203 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1750,6 +1750,7 @@ DOMInterfaces = {
+ },
+ 
+ 'NodeIterator': {
++    'weakReferenceable': True,
+     'cx': ['NextNode', 'PreviousNode'],
+     'cx_no_gc': ['GetFilter'],
+ },
