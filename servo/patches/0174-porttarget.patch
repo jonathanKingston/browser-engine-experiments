@@ -1,0 +1,184 @@
+Subject: [PATCH] servo: Snapshot the MessagePort target before serializing the message
+
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 1f15a2ef7212417e10551bfa0349bb134f0fd3fa..425c1ba17c408ed45002c1ff1b9182a462b90857 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -712,6 +712,7 @@ impl GlobalScope {
+                     .as_mut()
+                     .expect("managed-port has no port-impl.");
+                 port_impl.disentangle();
++                managed_port.dom_port.disentangle();
+                 managed_port.dom_port.as_rooted()
+             } else {
+                 // Note: this, and the other return below,
+@@ -956,36 +957,23 @@ impl GlobalScope {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#message-port-post-message-steps>
+-    // Steps 6 and 7
+-    pub(crate) fn post_messageport_msg(&self, port_id: MessagePortId, task: PortMessageTask) {
+-        if let MessagePortState::Managed(_id, message_ports) =
+-            &mut *self.message_port_state.borrow_mut()
+-        {
+-            let entangled_port = match message_ports.get_mut(&port_id) {
+-                None => panic!("post_messageport_msg called on an unknown port."),
+-                Some(managed_port) => {
+-                    if let Some(port_impl) = managed_port.port_impl.as_mut() {
+-                        port_impl.entangled_port_id()
+-                    } else {
+-                        panic!("managed-port has no port-impl.");
+-                    }
+-                },
+-            };
+-            if let Some(entangled_id) = entangled_port {
+-                // Step 7
+-                let this = Trusted::new(self);
+-                self.task_manager()
+-                    .port_message_queue()
+-                    .queue(task!(post_message: move |cx| {
+-                        let global = this.root();
+-                        // Note: we do this in a task, as this will ensure the global and constellation
+-                        // are aware of any transfer that might still take place in the current task.
+-                        global.route_task_to_port(cx, entangled_id, task);
+-                    }));
+-            }
+-        } else {
+-            warn!("post_messageport_msg called on a global not managing any ports.");
++    // Step 7
++    pub(crate) fn post_messageport_msg(&self, target_port: MessagePortId, task: PortMessageTask) {
++        if matches!(
++            *self.message_port_state.borrow(),
++            MessagePortState::UnManaged
++        ) {
++            // The sending global may have been discarded during serialization.
++            return;
+         }
++
++        // Route in a task so transfers in the current task have taken effect.
++        let this = Trusted::new(self);
++        self.task_manager()
++            .port_message_queue()
++            .queue(task!(post_message: move |cx| {
++                this.root().route_task_to_port(cx, target_port, task);
++            }));
+     }
+ 
+     /// If we don't know about the port,
+diff --git a/components/script/dom/globalscope/messageport.rs b/components/script/dom/globalscope/messageport.rs
+index 4ef5f7a80ad5b32ed31cfc48d21ccce4f43456ed..6279ddc3209565f09e3235dd836fe80105339643 100644
+--- a/components/script/dom/globalscope/messageport.rs
++++ b/components/script/dom/globalscope/messageport.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::{Cell, RefCell};
++use std::cell::Cell;
+ use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+@@ -41,7 +41,7 @@ pub(crate) struct MessagePort {
+     #[no_trace]
+     message_port_id: MessagePortId,
+     #[no_trace]
+-    entangled_port: RefCell<Option<MessagePortId>>,
++    entangled_port: Cell<Option<MessagePortId>>,
+     detached: Cell<bool>,
+ }
+ 
+@@ -49,7 +49,7 @@ impl MessagePort {
+     fn new_inherited(message_port_id: MessagePortId) -> MessagePort {
+         MessagePort {
+             eventtarget: EventTarget::new_inherited(),
+-            entangled_port: RefCell::new(None),
++            entangled_port: Cell::new(None),
+             detached: Cell::new(false),
+             message_port_id,
+         }
+@@ -78,7 +78,7 @@ impl MessagePort {
+                 message_port_id: transferred_port,
+                 eventtarget: EventTarget::new_inherited(),
+                 detached: Cell::new(false),
+-                entangled_port: RefCell::new(entangled_port),
++                entangled_port: Cell::new(entangled_port),
+             }),
+             owner,
+         )
+@@ -86,21 +86,21 @@ impl MessagePort {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#entangle>
+     pub(crate) fn entangle(&self, other_id: MessagePortId) {
+-        *self.entangled_port.borrow_mut() = Some(other_id);
++        self.entangled_port.set(Some(other_id));
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#disentangle>
+     pub(crate) fn disentangle(&self) -> Option<MessagePortId> {
+         // Disentangle initiatorPort and otherPort, so that they are no longer entangled or associated with each other.
+         // Note: called from `disentangle_port` in the global, where the rest happens.
+-        self.entangled_port.borrow_mut().take()
++        self.entangled_port.take()
+     }
+ 
+     /// Has the port been disentangled?
+     /// Used when starting the port to fire the `close` event,
+     /// to cover the case of a disentanglement while in transfer.
+     pub(crate) fn disentangled(&self) -> bool {
+-        self.entangled_port.borrow().is_none()
++        self.entangled_port.get().is_none()
+     }
+ 
+     pub(crate) fn message_port_id(&self) -> &MessagePortId {
+@@ -129,9 +129,11 @@ impl MessagePort {
+             return Ok(());
+         }
+ 
+-        // Step 1 is the transfer argument.
++        // Serialization can run getters that transfer or close the sending port.
++        // Capture its target before running any script.
++        let target_port = self.entangled_port.get();
+ 
+-        let target_port = self.entangled_port.borrow();
++        // Step 1 is the transfer argument.
+ 
+         // Step 3
+         let mut doomed = false;
+@@ -156,13 +158,15 @@ impl MessagePort {
+         // Step 5
+         let data = structuredclone::write(cx, message, Some(transfer))?;
+ 
++        // Step 6. Even a disconnected port must serialize and transfer the message.
++        let Some(target_port) = target_port else {
++            return Ok(());
++        };
+         if doomed {
+             // TODO: The spec says to optionally report such a case to a dev console.
+             return Ok(());
+         }
+ 
+-        // Step 6, done in MessagePortImpl.
+-
+         let incumbent = match GlobalScope::incumbent() {
+             None => unreachable!("postMessage called with no incumbent global"),
+             Some(incumbent) => incumbent,
+@@ -174,9 +178,7 @@ impl MessagePort {
+             data,
+         };
+ 
+-        // Have the global proxy this call to the corresponding MessagePortImpl.
+-        self.global()
+-            .post_messageport_msg(*self.message_port_id(), task);
++        self.global().post_messageport_msg(target_port, task);
+         Ok(())
+     }
+ 
+@@ -231,7 +233,7 @@ impl MessagePort {
+             .expect("Setting the message value should not fail.");
+ 
+         // Let targetPort be the port with which port is entangled, if any; otherwise let it be null.
+-        // Done in `global.post_messageport_msg`.
++        // Done in `post_message_impl`.
+ 
+         // Let options be «[ "transfer" → « » ]».
+         auto_root!(&in(cx) let transfer = Vec::<*mut JSObject>::new());
