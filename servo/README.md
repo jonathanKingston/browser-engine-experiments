@@ -339,6 +339,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 278. **Root filter groups** paint the authored canvas background and the root foreground in one isolated group.
 279. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
 280. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
+281. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -674,6 +675,14 @@ The [standalone probe](bench/anchor-inset.html) improved from 9 to 26 of 26 chec
 Build the geometry used by CSSOM before dropping a hidden stacking context and its [positioned descendants](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/css-anchor-position/position-visibility-no-overflow-stacked-child.html) from painting. A fitting parent stays visible when only a descendant overflows. Rechecking after live scrolling and the other visibility conditions remain separate. Retire this patch when upstream handles conditional hiding across size changes, fallbacks and dynamic toggles.
 
 The [standalone probe](bench/anchor-overflow.html) improved from 15 to 32 of 33 checks. After restoring visibility the target is visible and receives hits, but its vertical origin still overflows the original containing block. The same placement failure existed on the baseline. Five of 103 matched WPT URLs gained a full pass, all shared by Chrome, Firefox and Safari. No URL or named assertion regressed.
+
+### Screen color media queries
+
+Servo exposes 24-bit RGB through `Screen.colorDepth`. [Media Queries Level 4](https://drafts.csswg.org/mediaqueries-4/#color) counts bits in the least precise color component. Each channel has eight bits. Direct RGB has no palette, so [color-index](https://drafts.csswg.org/mediaqueries-4/#color-index) and [monochrome](https://drafts.csswg.org/mediaqueries-4/#monochrome) both report zero. Use Stylo’s integer range evaluator for all three features. The values describe Servo’s current fixed output model. Variable output modes would need device-specific values.
+
+On Linux, [the standalone checks](bench/color-features.html) improve from 102 to 184 of 184 across stylesheet rules, `matchMedia` and screen depth. The 43 paired WPT URLs go from 24 to 30 full passes. Test 46 brings the numbered Acid3 page from 90 to 91 of 100. Its separate visual comparison still fails.
+
+The [media-query harness](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/mediaqueries/test_media_queries.html#L390-L431) chooses its checks using the detected color mode. Switching to its color branch replaces twelve assertions, six previously passing and six failing. All twelve replacements pass. The other 24 assertion gains have matching names. No retained assertion or previously passing URL regressed.
 
 ## Replay a patch
 
