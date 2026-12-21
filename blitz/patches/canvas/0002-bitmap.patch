@@ -1,0 +1,600 @@
+Subject: Paint 2D rectangles into a bounded canvas bitmap shared with the renderer
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2bb4e88..ae73fa9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1200,7 +1200,9 @@ dependencies = [
+  "keyboard-types",
+  "log",
+  "markup5ever",
++ "peniko",
+  "stylo",
++ "tiny-skia",
+  "tracing",
+  "url",
+  "web-time",
+diff --git a/Cargo.toml b/Cargo.toml
+index f1e7a96..999dfe0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -134,6 +134,7 @@ anyrender_tiny_skia = "0.2.0"
+ color = "0.3"
+ linebender_resource_handle = "0.1"
+ peniko = "0.6.0"
++tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+ kurbo = "0.13.1"
+ wgpu = "30"
+ usvg = { version = "0.51.0", default-features = false, features = ["text", "svgz"] }
+diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layout/mod.rs
+index a9430b1..3791e44 100644
+--- a/packages/blitz-dom/src/layout/mod.rs
++++ b/packages/blitz-dom/src/layout/mod.rs
+@@ -551,6 +551,7 @@ impl LayoutPassState<'_> {
+                         (
+                             None,
+                             SpecialElementData::Canvas(_)
++                            | SpecialElementData::CanvasBitmap(_)
+                             | SpecialElementData::SubDocument(_)
+                             | SpecialElementData::None,
+                         ) => tag_intrinsic_sizes(&element_data.name.local, attr_size),
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 17e5d8b..4d0f3e3 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -358,6 +358,12 @@ impl DocumentMutator<'_> {
+         }
+ 
+         element.attrs.set(name.clone(), value);
++        if matches!(name.expanded(), nsname!("width") | nsname!("height"))
++            && matches!(element.special_data, SpecialElementData::CanvasBitmap(_))
++        {
++            // Even setting an unchanged dimension resets a canvas.
++            element.special_data = SpecialElementData::None;
++        }
+         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
+             element.flush_required_state();
+         }
+@@ -543,6 +549,12 @@ impl DocumentMutator<'_> {
+         if !had_attr {
+             return;
+         }
++        if matches!(name.expanded(), nsname!("width") | nsname!("height"))
++            && matches!(element.special_data, SpecialElementData::CanvasBitmap(_))
++        {
++            // Even setting an unchanged dimension resets a canvas.
++            element.special_data = SpecialElementData::None;
++        }
+         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
+             element.flush_required_state();
+         }
+@@ -1435,7 +1447,7 @@ impl<'doc> DocumentMutator<'doc> {
+                 SpecialElementData::Stylesheet(_) => self
+                     .eager_op_queue
+                     .push(SpecialOp::UnloadStylesheet(node_id)),
+-                SpecialElementData::Image(_) => {}
++                SpecialElementData::Image(_) | SpecialElementData::CanvasBitmap(_) => {}
+                 SpecialElementData::Canvas(_) => {
+                     self.recompute_is_animating = true;
+                 }
+diff --git a/packages/blitz-dom/src/node/element.rs b/packages/blitz-dom/src/node/element.rs
+index f1866c8..ddde5dd 100644
+--- a/packages/blitz-dom/src/node/element.rs
++++ b/packages/blitz-dom/src/node/element.rs
+@@ -398,6 +398,8 @@ pub enum SpecialElementData {
+     Image(Box<ImageData>),
+     /// A \<canvas\> element's custom paint source
+     Canvas(CanvasData),
++    /// The 2D drawing buffer, separate from embedder-provided canvas sources.
++    CanvasBitmap(Box<CanvasBitmap>),
+     /// Pre-computed table layout data
+     TableRoot(Arc<TableContext>),
+     /// Parley text editor (text inputs)
+@@ -423,6 +425,8 @@ impl Clone for SpecialElementData {
+             Self::Stylesheet(_) => Self::None,
+             Self::Image(data) => Self::Image(data.clone()),
+             Self::Canvas(data) => Self::Canvas(data.clone()),
++            // Cloning a canvas copies its dimensions, never its pixels.
++            Self::CanvasBitmap(_) => Self::None,
+             Self::TableRoot(data) => Self::TableRoot(data.clone()),
+             Self::TextInput(data) => Self::TextInput(data.clone()),
+             Self::CheckboxInput(data) => Self::CheckboxInput(*data),
+@@ -746,6 +750,11 @@ impl ElementData {
+     }
+ 
+     pub fn raster_image_data(&self) -> Option<&RasterImageData> {
++        if let SpecialElementData::CanvasBitmap(bitmap) = &self.special_data
++            && self.replacement_image().is_none()
++        {
++            return bitmap.snapshot();
++        }
+         match self.rendered_image()? {
+             ImageData::Raster(data) => Some(data),
+             _ => None,
+@@ -1116,6 +1125,69 @@ impl ImageResourceData {
+     }
+ }
+ 
++/// Premultiplied sRGBA pixels. A submitted scene can keep its snapshot alive
++/// while the next draw writes to a fresh buffer. No copy is needed between
++/// successive drawing commands or between paints of unchanged content.
++pub struct CanvasBitmap {
++    width: u32,
++    height: u32,
++    pixels: Arc<Vec<u8>>,
++    snapshot: OnceLock<RasterImageData>,
++}
++
++impl CanvasBitmap {
++    /// Bound dimensions before allocating or constructing renderer surfaces.
++    pub fn byte_len(width: u32, height: u32) -> Option<usize> {
++        if width > 32_767 || height > 32_767 {
++            return None;
++        }
++        let bytes = (width as usize)
++            .checked_mul(height as usize)?
++            .checked_mul(4)?;
++        (bytes <= 64 * 1024 * 1024).then_some(bytes)
++    }
++
++    pub fn new(width: u32, height: u32, alpha: bool) -> Option<Self> {
++        let len = Self::byte_len(width, height)?;
++        let mut pixels = Vec::new();
++        pixels.try_reserve_exact(len).ok()?;
++        pixels.resize(len, 0);
++        if !alpha {
++            for pixel in pixels.chunks_exact_mut(4) {
++                pixel[3] = 255;
++            }
++        }
++        Some(Self {
++            width,
++            height,
++            pixels: Arc::new(pixels),
++            snapshot: OnceLock::new(),
++        })
++    }
++
++    pub fn dimensions(&self) -> (u32, u32) {
++        (self.width, self.height)
++    }
++
++    pub fn pixels(&self) -> &[u8] {
++        self.pixels.as_slice()
++    }
++
++    pub fn pixels_mut(&mut self) -> &mut [u8] {
++        self.snapshot.take();
++        Arc::make_mut(&mut self.pixels).as_mut_slice()
++    }
++
++    fn snapshot(&self) -> Option<&RasterImageData> {
++        if self.pixels.is_empty() {
++            return None;
++        }
++        Some(self.snapshot.get_or_init(|| {
++            RasterImageData::new(self.width, self.height, Arc::clone(&self.pixels))
++        }))
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct CanvasData {
+     pub custom_paint_source_id: u64,
+@@ -1134,7 +1206,9 @@ impl std::fmt::Debug for SpecialElementData {
+                 ImageData::Svg(_) => f.write_str("NodeSpecificData::Image(Svg)"),
+                 ImageData::None => f.write_str("NodeSpecificData::Image(None)"),
+             },
+-            SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
++            SpecialElementData::Canvas(_) | SpecialElementData::CanvasBitmap(_) => {
++                f.write_str("NodeSpecificData::Canvas")
++            }
+             SpecialElementData::TableRoot(_) => f.write_str("NodeSpecificData::TableRoot"),
+             SpecialElementData::TextInput(_) => f.write_str("NodeSpecificData::TextInput"),
+             SpecialElementData::CheckboxInput(_) => f.write_str("NodeSpecificData::CheckboxInput"),
+diff --git a/packages/blitz-dom/src/node/mod.rs b/packages/blitz-dom/src/node/mod.rs
+index e97afd6..30c1adf 100644
+--- a/packages/blitz-dom/src/node/mod.rs
++++ b/packages/blitz-dom/src/node/mod.rs
+@@ -21,7 +21,7 @@ pub use custom_widget::{
+ };
+ pub(crate) use element::parse_classes;
+ pub use element::{
+-    CanvasData, DocumentData, ElementData, ImageData, ImageResourceData, LayoutData,
++    CanvasBitmap, CanvasData, DocumentData, ElementData, ImageData, ImageResourceData, LayoutData,
+     ListItemLayout, ListItemLayoutPosition, Marker, RasterImageData, SpecialElementData,
+     SpecialElementType, Status,
+ };
+diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/render.rs
+index 5994b72..daf723d 100644
+--- a/packages/blitz-paint/src/render.rs
++++ b/packages/blitz-paint/src/render.rs
+@@ -1548,7 +1548,15 @@ impl ElementCx<'_, '_> {
+                 x_offset.px(),
+                 y_offset.px(),
+                 |scene| {
+-                    scene.draw_image(to_peniko_image(image, quality).as_ref(), transform);
++                    let mut brush = to_peniko_image(image, quality);
++                    if matches!(
++                        self.element.special_data,
++                        SpecialElementData::CanvasBitmap(_)
++                    ) && self.element.rendered_image().is_none()
++                    {
++                        brush.image.alpha_type = peniko::ImageAlphaType::AlphaPremultiplied;
++                    }
++                    scene.draw_image(brush.as_ref(), transform);
+                 },
+             );
+         }
+diff --git a/packages/blitz-vibey-script/Cargo.toml b/packages/blitz-vibey-script/Cargo.toml
+index 87f3d1e..b53d379 100644
+--- a/packages/blitz-vibey-script/Cargo.toml
++++ b/packages/blitz-vibey-script/Cargo.toml
+@@ -34,6 +34,8 @@ style = { workspace = true }
+ 
+ # Other dependencies
+ keyboard-types = { workspace = true }
++peniko = { workspace = true }
++tiny-skia = { workspace = true }
+ log = "0.4"
+ url = { workspace = true }
+ data-url = { workspace = true }
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+new file mode 100644
+index 0000000..d02a0f7
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -0,0 +1,224 @@
++//! Resolve the drawing target after Web IDL conversions. Conversion can run
++//! arbitrary JavaScript, so never hold a DOM or drawing-state borrow across it.
++use super::{Context2d, Offscreen, type_error};
++use crate::dom::{
++    define_accessor, define_method, dom_ctx, element::parse_unsigned_long_attr, js_str,
++    node_id_of_value, to_rust_string,
++};
++use blitz_dom::{
++    local_name,
++    node::{CanvasBitmap, SpecialElementData},
++};
++use boa_engine::{Context, JsArgs, JsNativeError, JsObject, JsResult, JsValue};
++use peniko::color::{Rgba8, Srgb, parse_color};
++use tiny_skia::{BlendMode, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
++
++pub(super) struct Drawing {
++    fill: Rgba8,
++    stroke: Rgba8,
++}
++
++impl Default for Drawing {
++    fn default() -> Self {
++        let black = Rgba8 {
++            r: 0,
++            g: 0,
++            b: 0,
++            a: 255,
++        };
++        Self {
++            fill: black,
++            stroke: black,
++        }
++    }
++}
++
++pub(super) fn init(proto: &JsObject, context: &mut Context) {
++    define_accessor(
++        proto,
++        "fillStyle",
++        Some(fill_style),
++        Some(set_fill_style),
++        context,
++    );
++    define_accessor(
++        proto,
++        "strokeStyle",
++        Some(stroke_style),
++        Some(set_stroke_style),
++        context,
++    );
++    define_method(proto, "fillRect", 4, fill_rect, context);
++    define_method(proto, "clearRect", 4, clear_rect, context);
++    define_method(proto, "strokeRect", 4, stroke_rect, context);
++}
++
++pub(super) fn with_surface<T>(
++    this: &JsValue,
++    context: &mut Context,
++    f: impl FnOnce(&mut Drawing, &mut CanvasBitmap, bool) -> T,
++) -> JsResult<T> {
++    let obj = this
++        .as_object()
++        .ok_or_else(|| type_error("Expected a 2D context"))?;
++    let mut cx = obj
++        .downcast_mut::<Context2d>()
++        .ok_or_else(|| type_error("Expected a 2D context"))?;
++    let alpha = cx.alpha;
++    let canvas = cx.canvas.clone();
++    let create = |width, height| {
++        CanvasBitmap::new(width, height, alpha).ok_or_else(|| {
++            JsNativeError::range().with_message("Canvas size exceeds the drawing limit")
++        })
++    };
++    if let Some(mut data) = canvas.downcast_mut::<Offscreen>() {
++        if data.bitmap.is_none() {
++            data.bitmap = Some(create(data.width, data.height)?);
++            cx.drawing = Drawing::default();
++        }
++        return Ok(f(&mut cx.drawing, data.bitmap.as_mut().unwrap(), alpha));
++    }
++
++    let ctx = dom_ctx(context)?;
++    let mut doc = ctx.doc.borrow_mut();
++    let el = node_id_of_value(&canvas.into())
++        .and_then(|id| doc.get_node_mut(id))
++        .and_then(|node| node.element_data_mut())
++        .ok_or_else(|| type_error("Missing canvas element"))?;
++    if matches!(el.special_data, SpecialElementData::None) {
++        let width = parse_unsigned_long_attr(el.attr(local_name!("width")), 300);
++        let height = parse_unsigned_long_attr(el.attr(local_name!("height")), 150);
++        el.special_data = SpecialElementData::CanvasBitmap(Box::new(create(width, height)?));
++        cx.drawing = Drawing::default();
++    }
++    let SpecialElementData::CanvasBitmap(bitmap) = &mut el.special_data else {
++        return Err(type_error("Canvas already has a paint source"));
++    };
++    Ok(f(&mut cx.drawing, bitmap, alpha))
++}
++
++fn serialize(color: Rgba8) -> JsValue {
++    let Rgba8 { r, g, b, a } = color;
++    if a == 255 {
++        js_str(&format!("#{r:02x}{g:02x}{b:02x}"))
++    } else {
++        let alpha = (f64::from(a) * 1000.0 / 255.0).round() / 1000.0;
++        js_str(&format!("rgba({r}, {g}, {b}, {alpha})"))
++    }
++}
++
++fn fill_style(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |state, _, _| serialize(state.fill))
++}
++
++fn stroke_style(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |state, _, _| serialize(state.stroke))
++}
++
++fn set_color(
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++    stroke: bool,
++) -> JsResult<JsValue> {
++    let value = to_rust_string(args.get_or_undefined(0), context)?;
++    if let Ok(color) = parse_color(value.trim()) {
++        let color = color.to_alpha_color::<Srgb>().to_rgba8();
++        with_surface(this, context, |state, _, _| {
++            if stroke {
++                state.stroke = color;
++            } else {
++                state.fill = color;
++            }
++        })?;
++    }
++    Ok(JsValue::undefined())
++}
++
++fn set_fill_style(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    set_color(this, args, context, false)
++}
++
++fn set_stroke_style(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    set_color(this, args, context, true)
++}
++
++pub(super) fn numbers<const N: usize>(
++    args: &[JsValue],
++    context: &mut Context,
++) -> JsResult<Option<[f32; N]>> {
++    if args.len() < N {
++        return Err(type_error("Missing canvas arguments"));
++    }
++    let mut values = [0.; N];
++    for (value, arg) in values.iter_mut().zip(args) {
++        *value = arg.to_number(context)? as f32;
++    }
++    Ok(values.iter().all(|n| n.is_finite()).then_some(values))
++}
++
++#[derive(PartialEq)]
++enum Operation {
++    Fill,
++    Stroke,
++    Clear,
++}
++
++fn draw_rect(
++    this: &JsValue,
++    args: &[JsValue],
++    context: &mut Context,
++    op: Operation,
++) -> JsResult<JsValue> {
++    let Some([x, y, w, h]) = numbers(args, context)? else {
++        return Ok(JsValue::undefined());
++    };
++    let Some(rect) = Rect::from_xywh(x.min(x + w), y.min(y + h), w.abs(), h.abs()) else {
++        return Ok(JsValue::undefined());
++    };
++    with_surface(this, context, |state, bitmap, alpha| {
++        let (width, height) = bitmap.dimensions();
++        let Some(mut pixmap) = PixmapMut::from_bytes(bitmap.pixels_mut(), width, height) else {
++            return;
++        };
++        let mut paint = Paint::default();
++        match op {
++            Operation::Clear => {
++                paint.blend_mode = BlendMode::Source;
++                paint.set_color_rgba8(0, 0, 0, if alpha { 0 } else { 255 });
++            }
++            Operation::Fill | Operation::Stroke => {
++                let color = if op == Operation::Fill {
++                    state.fill
++                } else {
++                    state.stroke
++                };
++                paint.set_color_rgba8(color.r, color.g, color.b, color.a);
++            }
++        }
++        if op == Operation::Stroke {
++            pixmap.stroke_path(
++                &PathBuilder::from_rect(rect),
++                &paint,
++                &Stroke::default(),
++                Transform::identity(),
++                None,
++            );
++        } else {
++            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
++        }
++    })?;
++    Ok(JsValue::undefined())
++}
++
++fn fill_rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    draw_rect(this, args, context, Operation::Fill)
++}
++
++fn stroke_rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    draw_rect(this, args, context, Operation::Stroke)
++}
++
++fn clear_rect(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    draw_rect(this, args, context, Operation::Clear)
++}
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/mod.rs b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+index 0c8e66b..522501b 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/mod.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+@@ -1,10 +1,13 @@
+ //! Canvas hosts share the 2D API, but each canvas owns its own context.
++mod drawing;
++use blitz_dom::node::CanvasBitmap;
+ use boa_engine::object::{FunctionObjectBuilder, JsObject};
+ use boa_engine::property::Attribute;
+ use boa_engine::{
+     Context, Finalize, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue, NativeFunction,
+     Trace, js_string,
+ };
++use drawing::Drawing;
+ 
+ use super::{
+     NativeFnPtr, define_accessor, define_method, define_value, dom_ctx, js_str, node_id_of_value,
+@@ -23,6 +26,8 @@ struct Offscreen {
+     width: u32,
+     height: u32,
+     context: Option<JsObject>,
++    #[unsafe_ignore_trace]
++    bitmap: Option<CanvasBitmap>,
+ }
+ 
+ #[derive(Trace, Finalize, JsData)]
+@@ -30,6 +35,8 @@ struct Context2d {
+     canvas: JsObject,
+     alpha: bool,
+     will_read_frequently: bool,
++    #[unsafe_ignore_trace]
++    drawing: Drawing,
+ }
+ 
+ fn type_error(message: &'static str) -> boa_engine::JsError {
+@@ -112,6 +119,7 @@ pub(crate) fn init(element: &JsObject, context: &mut Context) -> Prototypes {
+         interface(name, proto, 0, illegal_constructor, context);
+         define_accessor(proto, "canvas", Some(canvas), None, context);
+         define_method(proto, "getContextAttributes", 0, attributes, context);
++        drawing::init(proto, context);
+     }
+     protos
+ }
+@@ -143,6 +151,7 @@ fn offscreen(new_target: &JsValue, args: &[JsValue], context: &mut Context) -> J
+             width,
+             height,
+             context: None,
++            bitmap: None,
+         },
+     )
+     .into())
+@@ -168,13 +177,19 @@ fn height(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+ 
+ fn set_width(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let value = dimension(args.get_or_undefined(0), context)?;
+-    with_offscreen(this, |data| data.width = value)?;
++    with_offscreen(this, |data| {
++        data.width = value;
++        data.bitmap = None;
++    })?;
+     Ok(JsValue::undefined())
+ }
+ 
+ fn set_height(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let value = dimension(args.get_or_undefined(0), context)?;
+-    with_offscreen(this, |data| data.height = value)?;
++    with_offscreen(this, |data| {
++        data.height = value;
++        data.bitmap = None;
++    })?;
+     Ok(JsValue::undefined())
+ }
+ 
+@@ -229,6 +244,7 @@ fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+         canvas,
+         alpha,
+         will_read_frequently,
++        drawing: Drawing::default(),
+     };
+     let object = JsObject::from_proto_and_data(proto, data);
+     // Reading options can invoke user code which requests the same context.
+@@ -242,6 +258,10 @@ fn get_context(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+     } else {
+         with_offscreen(this, |data| data.context.get_or_insert(object).clone())?
+     };
++    if !alpha {
++        // An opaque canvas starts black even before the first drawing command.
++        drawing::with_surface(&object.clone().into(), context, |_, _, _| ())?;
++    }
+     Ok(object.into())
+ }
+ 
+diff --git a/packages/blitz-vibey-script/src/dom/element.rs b/packages/blitz-vibey-script/src/dom/element.rs
+index e148c63..940b189 100644
+--- a/packages/blitz-vibey-script/src/dom/element.rs
++++ b/packages/blitz-vibey-script/src/dom/element.rs
+@@ -13,6 +13,7 @@ mod markup;
+ mod scrolling;
+ mod selectors;
+ 
++pub(super) use attributes::parse_unsigned_long_attr;
+ pub(crate) use attributes::{attr_name, read_attr, write_attr};
+ pub(crate) use scrolling::parse_scroll_to_args;
+ 
+diff --git a/packages/blitz-vibey-script/src/dom/element/attributes.rs b/packages/blitz-vibey-script/src/dom/element/attributes.rs
+index b4f9ed7..5a64b2c 100644
+--- a/packages/blitz-vibey-script/src/dom/element/attributes.rs
++++ b/packages/blitz-vibey-script/src/dom/element/attributes.rs
+@@ -398,9 +398,8 @@ fn dimension_attr_default(tag: &LocalName, attr: &str) -> Option<u32> {
+ 
+ /// Parse a reflected `unsigned long` content attribute (HTML "rules for parsing
+ /// non-negative integers"), falling back to `default` on a missing/invalid value
+-fn parse_unsigned_long_attr(value: Option<String>, default: u32) -> u32 {
++pub(in crate::dom) fn parse_unsigned_long_attr(value: Option<&str>, default: u32) -> u32 {
+     value
+-        .as_deref()
+         .map(str::trim)
+         .and_then(|value| {
+             let value = value.strip_prefix('+').unwrap_or(value);
+@@ -423,7 +422,7 @@ fn dimension_getter(attr: &str, this: &JsValue, context: &mut Context) -> JsResu
+     let Some(default) = dimension_attr_default(&tag, attr) else {
+         return Ok(JsValue::undefined());
+     };
+-    let value = parse_unsigned_long_attr(read_attr(&ctx, node_id, attr), default);
++    let value = parse_unsigned_long_attr(read_attr(&ctx, node_id, attr).as_deref(), default);
+     Ok(JsValue::from(value))
+ }
+ 

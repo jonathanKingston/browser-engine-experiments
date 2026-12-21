@@ -1,0 +1,458 @@
+Subject: Paint live canvas gradients with the existing rasterizer
+
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+index c845d9b..b9267ea 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing.rs
+@@ -1,5 +1,6 @@
+ //! Resolve the drawing target after Web IDL conversions. Conversion can run
+ //! arbitrary JavaScript, so never hold a DOM or drawing-state borrow across it.
++pub(super) mod gradient;
+ mod image;
+ mod line;
+ pub(super) mod path;
+@@ -9,47 +10,54 @@ use crate::dom::{
+     define_accessor, define_method, dom_ctx, js_str, node_id_of_value, to_rust_string,
+ };
+ use blitz_dom::node::{CanvasBitmap, SpecialElementData};
+-use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue};
++use boa_engine::{Context, Finalize, JsArgs, JsObject, JsResult, JsValue, Trace};
+ use peniko::color::{Rgba8, Srgb, parse_color};
+ use peniko::kurbo::Affine;
+ use std::rc::Rc;
+ use tiny_skia::{BlendMode, Mask, Paint, PathBuilder, PixmapMut, Rect, Transform};
+ 
+-#[derive(Default)]
++#[derive(Default, Trace, Finalize)]
+ pub(super) struct Drawing {
+     // save() and restore() deliberately exclude the current path.
++    #[unsafe_ignore_trace]
+     path: path::CanvasPath,
+     current: State,
+     saved: Vec<State>,
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, Trace, Finalize)]
+ struct State {
++    #[unsafe_ignore_trace]
+     transform: Affine,
+     global_alpha: f64,
++    #[unsafe_ignore_trace]
+     composite: (&'static str, BlendMode),
+-    fill: Rgba8,
+-    stroke: Rgba8,
++    fill: Brush,
++    stroke: Brush,
++    #[unsafe_ignore_trace]
+     line: line::LineStyle,
++    #[unsafe_ignore_trace]
+     clip: Option<Rc<Mask>>,
+     smoothing: bool,
++    #[unsafe_ignore_trace]
+     quality: &'static str,
+ }
+ 
++const BLACK: Rgba8 = Rgba8 {
++    r: 0,
++    g: 0,
++    b: 0,
++    a: 255,
++};
++
+ impl Default for State {
+     fn default() -> Self {
+-        let black = Rgba8 {
+-            r: 0,
+-            g: 0,
+-            b: 0,
+-            a: 255,
+-        };
+         Self {
+             transform: Affine::IDENTITY,
+             global_alpha: 1.0,
+             composite: OPERATIONS[0],
+-            fill: black,
+-            stroke: black,
++            fill: Brush::Color(BLACK),
++            stroke: Brush::Color(BLACK),
+             line: line::LineStyle::default(),
+             clip: None,
+             smoothing: true,
+@@ -97,6 +105,7 @@ pub(super) fn init(proto: &JsObject, context: &mut Context) {
+         Some(set_stroke_style),
+         context,
+     );
++    gradient::init(proto, context);
+     image::init(proto, context);
+     line::init(proto, context);
+     path::init(proto, context);
+@@ -309,40 +318,92 @@ fn serialize(color: Rgba8) -> JsValue {
+     }
+ }
+ 
++#[derive(Clone, Trace, Finalize)]
++enum Brush {
++    Color(#[unsafe_ignore_trace] Rgba8),
++    Gradient(JsObject),
++}
++
++impl Brush {
++    fn value(&self) -> JsValue {
++        match self {
++            Self::Color(color) => serialize(*color),
++            Self::Gradient(object) => object.clone().into(),
++        }
++    }
++
++    fn apply(&self, state: &State, op: Operation, paint: &mut Paint<'_>) {
++        match self {
++            Self::Color(color) => {
++                let a = (f64::from(color.a) * state.global_alpha).round() as u8;
++                paint.set_color_rgba8(color.r, color.g, color.b, a);
++            }
++            Self::Gradient(object) => {
++                if let Some(mut shader) = gradient::shader(object) {
++                    // Path fills are already in bitmap coordinates. Other
++                    // shapes carry their matrix into the rasterizer.
++                    if op == Operation::FillPath
++                        && let Some(matrix) = raster_transform(state.transform)
++                    {
++                        shader.transform(matrix);
++                    }
++                    shader.apply_opacity(state.global_alpha as f32);
++                    paint.shader = shader;
++                } else {
++                    paint.set_color(tiny_skia::Color::TRANSPARENT);
++                }
++            }
++        }
++    }
++}
++
++fn color(value: &str) -> Option<Rgba8> {
++    Some(
++        parse_color(value.trim())
++            .ok()?
++            .to_alpha_color::<Srgb>()
++            .to_rgba8(),
++    )
++}
++
+ fn fill_style(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-    with_surface(this, context, |state, _, _| serialize(state.current.fill))
++    with_surface(this, context, |d, _, _| d.current.fill.value())
+ }
+ 
+ fn stroke_style(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-    with_surface(this, context, |state, _, _| serialize(state.current.stroke))
++    with_surface(this, context, |d, _, _| d.current.stroke.value())
+ }
+ 
+-fn set_color(
++fn set_style(
+     this: &JsValue,
+     args: &[JsValue],
+     context: &mut Context,
+     stroke: bool,
+ ) -> JsResult<JsValue> {
+-    let value = to_rust_string(args.get_or_undefined(0), context)?;
+-    if let Ok(color) = parse_color(value.trim()) {
+-        let color = color.to_alpha_color::<Srgb>().to_rgba8();
+-        with_surface(this, context, |state, _, _| {
+-            if stroke {
+-                state.current.stroke = color;
+-            } else {
+-                state.current.fill = color;
+-            }
+-        })?;
+-    }
++    let arg = args.get_or_undefined(0);
++    let brush = if let Some(object) = arg.as_object().filter(|o| o.is::<gradient::Gradient>()) {
++        Brush::Gradient(object)
++    } else if let Some(value) = color(&to_rust_string(arg, context)?) {
++        Brush::Color(value)
++    } else {
++        return Ok(JsValue::undefined());
++    };
++    with_surface(this, context, |d, _, _| {
++        if stroke {
++            d.current.stroke = brush;
++        } else {
++            d.current.fill = brush;
++        }
++    })?;
+     Ok(JsValue::undefined())
+ }
+ 
+ fn set_fill_style(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-    set_color(this, args, context, false)
++    set_style(this, args, context, false)
+ }
+ 
+ fn set_stroke_style(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+-    set_color(this, args, context, true)
++    set_style(this, args, context, true)
+ }
+ 
+ pub(super) fn numbers<const N: usize>(
+@@ -362,6 +423,7 @@ pub(super) fn numbers<const N: usize>(
+ #[derive(Clone, Copy, PartialEq)]
+ enum Operation {
+     Fill,
++    FillPath,
+     Stroke,
+     Clear,
+ }
+@@ -450,13 +512,12 @@ fn paint_shape(
+         draw(&mut pixmap, &paint, state.clip.as_deref());
+         return;
+     }
+-    let color = if op == Operation::Fill {
+-        state.fill
++    let style = if op == Operation::Stroke {
++        &state.stroke
+     } else {
+-        state.stroke
++        &state.fill
+     };
+-    let a = (f64::from(color.a) * state.global_alpha).round() as u8;
+-    paint.set_color_rgba8(color.r, color.g, color.b, a);
++    style.apply(state, op, &mut paint);
+     composite(&mut pixmap, state, alpha, |target, mode, clip| {
+         paint.blend_mode = mode;
+         draw(target, &paint, clip);
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/gradient.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/gradient.rs
+new file mode 100644
+index 0000000..b8bb5d1
+--- /dev/null
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/gradient.rs
+@@ -0,0 +1,183 @@
++//! Gradients retain their color stops. The drawing state holds the original
++//! JavaScript object so mutations after assignment or save() stay visible.
++use super::{
++    Rgba8, color, define_method, dom_ctx, numbers, to_rust_string, type_error, with_surface,
++};
++use crate::dom::dom_exception;
++use boa_engine::{Context, Finalize, JsData, JsObject, JsResult, JsValue, Trace};
++use tiny_skia::{
++    Color, GradientStop, LinearGradient, Point, RadialGradient, Shader, SpreadMode, SweepGradient,
++    Transform,
++};
++
++enum Geometry {
++    Linear([f64; 4]),
++    Radial([f64; 6]),
++    Conic([f64; 3]),
++}
++
++#[derive(Finalize, JsData, Trace)]
++pub(super) struct Gradient {
++    #[unsafe_ignore_trace]
++    geometry: Geometry,
++    #[unsafe_ignore_trace]
++    stops: Vec<(f64, Rgba8)>,
++    sorted: bool,
++}
++
++pub(in crate::dom::canvas) fn init_gradient(proto: &JsObject, context: &mut Context) {
++    super::super::interface(
++        "CanvasGradient",
++        proto,
++        0,
++        super::super::illegal_constructor,
++        context,
++    );
++    define_method(proto, "addColorStop", 2, add_color_stop, context);
++}
++
++pub(super) fn init(proto: &JsObject, context: &mut Context) {
++    define_method(proto, "createLinearGradient", 4, linear, context);
++    define_method(proto, "createRadialGradient", 6, radial, context);
++    define_method(proto, "createConicGradient", 3, conic, context);
++}
++
++fn create(this: &JsValue, geometry: Geometry, context: &mut Context) -> JsResult<JsValue> {
++    with_surface(this, context, |_, _, _| ())?;
++    let proto = dom_ctx(context)?
++        .state
++        .borrow()
++        .protos()
++        .canvas
++        .gradient
++        .clone();
++    Ok(JsObject::from_proto_and_data(
++        proto,
++        Gradient {
++            geometry,
++            stops: Vec::new(),
++            sorted: true,
++        },
++    )
++    .into())
++}
++
++fn coords<const N: usize>(args: &[JsValue], context: &mut Context) -> JsResult<[f64; N]> {
++    numbers(args, context)?.ok_or_else(|| type_error("Non-finite gradient coordinates"))
++}
++
++fn linear(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    create(this, Geometry::Linear(coords(args, context)?), context)
++}
++
++fn radial(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let values = coords::<6>(args, context)?;
++    if values[2] < 0.0 || values[5] < 0.0 {
++        return Err(dom_exception(
++            context,
++            "IndexSizeError",
++            "Negative gradient radius",
++        ));
++    }
++    create(this, Geometry::Radial(values), context)
++}
++
++fn conic(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    create(this, Geometry::Conic(coords(args, context)?), context)
++}
++
++fn add_color_stop(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let [offset, value, ..] = args else {
++        return Err(type_error("Expected a color stop offset and color"));
++    };
++    let offset = offset.to_number(context)?;
++    if !offset.is_finite() {
++        return Err(type_error("Non-finite color stop"));
++    }
++    let value = to_rust_string(value, context)?;
++    if !(0.0..=1.0).contains(&offset) {
++        return Err(dom_exception(
++            context,
++            "IndexSizeError",
++            "Color stop out of range",
++        ));
++    }
++    // A gradient has no associated element to resolve currentColor against.
++    let color = if value.trim().eq_ignore_ascii_case("currentcolor") {
++        super::BLACK
++    } else {
++        color(&value).ok_or_else(|| dom_exception(context, "SyntaxError", "Invalid color"))?
++    };
++    let obj = this
++        .as_object()
++        .ok_or_else(|| type_error("Expected a gradient"))?;
++    let mut gradient = obj
++        .downcast_mut::<Gradient>()
++        .ok_or_else(|| type_error("Expected a gradient"))?;
++    if gradient
++        .stops
++        .last()
++        .is_some_and(|(previous, _)| offset < *previous)
++    {
++        gradient.sorted = false;
++    }
++    gradient.stops.push((offset.abs(), color));
++    Ok(JsValue::undefined())
++}
++
++pub(super) fn shader(object: &JsObject) -> Option<Shader<'static>> {
++    let mut gradient = object.downcast_mut::<Gradient>()?;
++    let coordinates: &[f64] = match &gradient.geometry {
++        Geometry::Linear(points) => points,
++        Geometry::Radial(circles) => circles,
++        Geometry::Conic(center) => &center[1..],
++    };
++    if coordinates.iter().any(|&value| !(value as f32).is_finite()) {
++        return None;
++    }
++    if !gradient.sorted {
++        // Stable order is significant for two stops at the same offset.
++        gradient.stops.sort_by(|a, b| a.0.total_cmp(&b.0));
++        gradient.sorted = true;
++    }
++    let stops = gradient
++        .stops
++        .iter()
++        .map(|&(offset, color)| {
++            GradientStop::new(
++                offset as f32,
++                Color::from_rgba8(color.r, color.g, color.b, color.a),
++            )
++        })
++        .collect();
++    let pad = SpreadMode::Pad;
++    let matrix = Transform::identity();
++    let p = |x: f64, y: f64| Point::from_xy(x as f32, y as f32);
++    match gradient.geometry {
++        Geometry::Linear([x0, y0, x1, y1]) => {
++            if x0 == x1 && y0 == y1 {
++                return None;
++            }
++            LinearGradient::new(p(x0, y0), p(x1, y1), stops, pad, matrix)
++        }
++        Geometry::Radial([x0, y0, r0, x1, y1, r1]) => {
++            if x0 == x1 && y0 == y1 && r0 == r1 {
++                return None;
++            }
++            RadialGradient::new(
++                p(x0, y0),
++                r0 as f32,
++                p(x1, y1),
++                r1 as f32,
++                stops,
++                pad,
++                matrix,
++            )
++        }
++        Geometry::Conic([angle, x, y]) => {
++            let rotation = (angle % std::f64::consts::TAU).to_degrees() as f32;
++            let matrix = Transform::from_rotate_at(rotation, x as f32, y as f32);
++            SweepGradient::new(p(x, y), 0.0, 360.0, stops, pad, matrix)
++        }
++    }
++}
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+index 4ca884d..d7ea45e 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/drawing/path.rs
+@@ -241,7 +241,7 @@ fn fill(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
+                 bitmap,
+                 &d.current,
+                 alpha,
+-                Operation::Fill,
++                Operation::FillPath,
+                 |target, paint, clip| {
+                     target.fill_path(&path, paint, rule, Transform::identity(), clip);
+                 },
+diff --git a/packages/blitz-vibey-script/src/dom/canvas/mod.rs b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+index 4486fc6..12e619b 100644
+--- a/packages/blitz-vibey-script/src/dom/canvas/mod.rs
++++ b/packages/blitz-vibey-script/src/dom/canvas/mod.rs
+@@ -22,6 +22,7 @@ pub(crate) struct Prototypes {
+     offscreen_context: JsObject,
+     image_data: JsObject,
+     path: JsObject,
++    gradient: JsObject,
+ }
+ 
+ #[derive(Trace, Finalize, JsData)]
+@@ -38,7 +39,6 @@ struct Context2d {
+     canvas: JsObject,
+     alpha: bool,
+     will_read_frequently: bool,
+-    #[unsafe_ignore_trace]
+     drawing: Drawing,
+ }
+ 
+@@ -87,9 +87,11 @@ pub(crate) fn init(element: &JsObject, context: &mut Context) -> Prototypes {
+         offscreen_context: JsObject::with_object_proto(context.intrinsics()),
+         image_data: JsObject::with_object_proto(context.intrinsics()),
+         path: JsObject::with_object_proto(context.intrinsics()),
++        gradient: JsObject::with_object_proto(context.intrinsics()),
+     };
+     image_data::init(&protos.image_data, context);
+     drawing::path::init_path(&protos.path, context);
++    drawing::gradient::init_gradient(&protos.gradient, context);
+     protos.element.set_prototype(Some(element.clone()));
+     interface(
+         "HTMLCanvasElement",
