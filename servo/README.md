@@ -1076,3 +1076,11 @@ Direct multicolumn children, inline floats and floats that need their own break 
 The [clearance reduction](bench/clearcolumns.html) checks both clear sides, removing clearance, crossing two boundaries and a forced break. With CSS columns enabled, it passed 7/7. The full direct controls passed 24/24, including vertical writing modes and negative margins. All ten colored panels matched their 102,400 reference pixels. The matched WPT run rose from 16 to 18 passing pages out of 28. Both new passes have Chrome, Firefox and Safari agreement. No page regressed.
 
 This step uses positive clearance calculated by layout. Changes to exclusion geometry within an individual column still require a separate layout pass.
+
+### Break single flex items at line boundaries in columns
+
+[Flex fragmentation](https://drafts.csswg.org/css-flexbox-1/#pagination) allows a break inside a flex item and leaves the exact pagination algorithm partly open. For auto-sized chains of single items that share a block extent, keep the paragraph’s own line positions. Honor [orphans and widows](https://drafts.csswg.org/css-break-3/#unforced-breaks) first. If they leave no break and the item is too tall even for a fresh column, allow a split between lines. Reject cuts that cannot make progress. [Fill to the cut](https://drafts.csswg.org/css-break-3/#box-splitting) and preserve each wrapper’s inline offset.
+
+The [flex item reduction](bench/flexlines.html) checks nested containers, row and column directions, resizing and a zero-height first line. All seven checks pass with CSS columns enabled. The wider controls passed 96/96 including vertical writing modes, hit testing and changed widow counts. All 64,800 pixels in six panels matched, with no stray pixels. The paired WPT run rose from 61 to 67 out of 85 pages. All six gains have Chrome, Firefox and Safari agreement. No page or assertion regressed.
+
+This change leaves multiple parallel items, constrained block sizes, line-level floats and positioned placeholders on the existing layout path. It reuses laid-out lines and assumes the available inline size stays constant across the break.
