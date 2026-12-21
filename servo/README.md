@@ -326,6 +326,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 265. **Grid axes** borrow the original size constraints in the item’s writing mode. Only measurement inputs and the padding and border sums need to be transposed.
 266. **Canvas shadows** paint a colored, offset copy of the source alpha before the source. Limit Gaussian blur to the renderer’s available coordinates and preserve existing pixels and clips across flushes.
 267. **Canvas pattern sources** apply the tile boundary and global alpha to the source before compositing it over the canvas clip.
+268. **Filtered child indices** expose Stylo’s `:nth-child(An+B of S)` and `:nth-last-child()` matching in experimental builds and recheck sibling groups whose membership can change.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -563,6 +564,14 @@ Vello CPU 0.4 requires single-threaded filtering. The first positive blur switch
 The [171-page comparison](results/focused/patternsource.json.gz) went from 135 to 153 passes. The 15 [uncovered pixel cases](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/html/canvas/element/compositing/2d.composite.uncovered.pattern.source-in.html) pass in all three peers. The three shadow pattern grids pass in Chrome and Firefox. No page or assertion lost a pass. All 18 remaining failures use CSS filters. The [pattern boundary probe](bench/canvas-pattern.html) rose from 24 to 70 of 70 checks. The [sampler comparison](bench/canvas-pattern-alpha.html) rose from five to 52 of 52 over 26 operators with and without shadows.
 
 Keep separate the existing limits on the extent of a repeating axis, pattern transforms and isolated user clips. Remove the patch when upstream composites transparent tile exteriors and applies alpha with image sampling precision.
+
+### Filtered child indices
+
+[Selectors Level 4](https://drafts.csswg.org/selectors-4/#child-index) counts an element among its inclusive DOM siblings matching the filter, including elements assigned to different slots. Servo forwards the experimental preference to Stylo’s parser and reuses the existing match cache and specificity calculation. A class, state or descendant change can renumber other siblings or change a `:has()` result. Visit each parent with a filtered-index dependency once per restyle and recheck its descendants. A shadow host carries the dependency for direct shadow-root children. Unrelated attribute changes may still rematch a marked group. Drop this patch once upstream handles the preference and the dynamic cases together.
+
+The [882-page comparison](results/focused/nthof.json.gz) rose from 714 passes to 787 with 28 additional passing assertions and no lost passes. All 73 newly passing URLs test filtered indices. Chrome, Firefox and Safari pass 65, Chrome and Firefox pass six more, Chrome and Safari pass one more, and Firefox alone passes one. One timeout and three page errors remained on each side. The [membership checks](bench/nth-of.html) improved from zero to eight groups and the [batched mutation checks](bench/nth-of-mutations.html) from 1,255 to 1,534 of 1,534. Both syntax forms remain disabled by default.
+
+The [checkbox width test](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/selectors/invalidation/nth-child-of-checked.html) still reports 8px for both declared widths. The direct state probe uses color to check matching independently of sizing. A form validation control varied between earlier runs when a second click selected previously typed text. It failed on both sides of this pair.
 
 ## Replay a patch
 
