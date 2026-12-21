@@ -15,7 +15,11 @@ Stage 457 already implements #76. The second candidate adds #83 with its
 adapted loader from `d45b3d43`, the #84 getter, #86 XML
 matching, the kit’s provisional SVG text count candidate and #87 zero-size
 font metrics. This run stops at PR #87. The kit’s XML edits match #86. The
-object, XML and SVG files match the kit’s reviewed before and after hashes. The loader keeps
+object, XML and original SVG edits matched the kit’s before and after hashes.
+The first Linux build of that kit failed at the SVG whitespace getter. Commit
+`11b76409a7b684064456a94c22ce340c6057dc02` dereferences the pinned
+Stylo return value. All added and removed lines now match the separately
+published text-count patch at `73cdb49954d44d77fbdcbaf8b990d2a69e854784`. The loader keeps
 the image code from stages 502 and 530. The Linux stack that lacked it timed
 out in all three #84 invalid PNG runs. Keep this regression open until matched
 repeats verify both event order and fallback. No integration test authorizes a
@@ -44,22 +48,29 @@ Use the same four workers for both sides. Run each of the [nine lists](urls)
 serially on the pinned product. The lists include the exact selections for the
 ten Linux PRs, the history comparison, the 67 earlier full-run flags, crash
 and font repeats, and nearby controls. They are disjoint. The original five lists cover 2,241
-URLs. The objects, raster and parsing lists add 768. The remaining XML and font controls add 70. Compare the first five
-against `iframesvg` and the combined selection against `zerometrics`. Keep the
+URLs. The objects, raster and parsing lists add 768. The remaining XML and font controls add 70. Compare
+`dom`, `paint`, `columns1` through `columns3` and `objects` against
+`iframesvg`. Compare all nine against `zerometrics`. Keep the
 earlier reports available to isolate changes introduced by the second group. For each list, pass
 the same path to both invocations of `servo_wpt.py --urls`. Keep each raw JSON
 and its log with the same stem. Set `GIT_DIR` and `GIT_WORK_TREE` to the WPT
 checkout for the runner process so it records the correct revision.
 
+A tenth [follow-up list](followup.txt) adds 88 Linux controls on all three
+binaries. Its [sources](followup.json) are the two URLs still missing from the
+SVG text selection and 86 still missing from #89’s 97 flagged pages.
+Only the URL selection carries over from the earlier full run. Keep this
+comparison separate from the original nine batches.
+
 Run the [regression workflow](../../.agents/skills/servo-wpt-regressions/SKILL.md)
-as each pair finishes. For example, with the reports in `.runs/evidence`:
+as each pair finishes. This example uses the reports in `.runs/evidence`.
 
 ```sh
 python3 scripts/servo_regressions.py \
   --baseline clampbutton .runs/evidence/clampbutton/dom.json \
   --candidate iframesvg .runs/evidence/iframesvg/dom.json \
   --urls servo/integration/urls/dom.txt --owner integration \
-  --suspect "$(git rev-parse HEAD)" --out .runs/evidence/ledger/dom
+  --suspect 66798e7318759e3b91185c198592756d8a595859 --out .runs/evidence/ledger/dom
 ```
 
 Any missing report or inventory mismatch blocks the batch. Keep repeats in
