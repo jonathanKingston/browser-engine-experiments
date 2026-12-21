@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
-from setup import DATA, PINS, affected
+from setup import DATA, PINS, WPT_STAGES, affected
 
 STAGES = ["upstream"] + [p["stage"] for p in PINS["patches"]]
 SAVED = DATA / "results"
@@ -39,7 +39,7 @@ def read_report(file, base, wpt):
 def load_suite(folder, suite, meta):
     suffix = ".json.gz" if suite == "wpt" and folder == SAVED else ".json"
     return [read_report(folder / suite / (name + suffix), meta["blitz"], meta["wpt"])
-            for name in STAGES]
+            for name in (WPT_STAGES if suite == "wpt" else STAGES)]
 
 
 def affected_reference():
@@ -49,13 +49,16 @@ def affected_reference():
     related = load_suite(SAVED, "related", PINS)
     reports = []
     for stage, table, other in zip(STAGES, tables, related):
-        controls = read_report(SAVED / "coverage/default" / (stage + ".json"),
+        # Keep the last measured result as the expectation for controls outside
+        # the two table samples. The runner still executes them at every stage.
+        baseline = stage if stage in WPT_STAGES else WPT_STAGES[-1]
+        controls = read_report(SAVED / "coverage/default" / (baseline + ".json"),
                                PINS["blitz"], PINS["wpt"])
         sample = {**controls, **other, **table}
         report = {p: sample[p] for p in paths & sample.keys()}
         missing = paths - report.keys()
         if missing:
-            wpt = read_report(SAVED / "wpt" / (stage + ".json.gz"), PINS["blitz"], PINS["wpt"])
+            wpt = read_report(SAVED / "wpt" / (baseline + ".json.gz"), PINS["blitz"], PINS["wpt"])
             report.update((p, wpt[p]) for p in missing)
         reports.append(report)
     return reports
@@ -122,6 +125,8 @@ def write_areas(file, reports):
 
 
 def compare(suite, reports, reference, exact=False):
+    if len(reports) != len(reference):
+        raise ValueError(f"{suite} stage count changed")
     paths = set(reports[0])
     if any(set(r) != paths for r in reports):
         raise ValueError(f"{suite} test inventory changed between stages")
@@ -137,7 +142,7 @@ def compare(suite, reports, reference, exact=False):
 
     upstream = passing(reports[0])
     previous = passing(reference[0])
-    for i, stage in enumerate(STAGES[1:], 1):
+    for i, stage in enumerate(STAGES[1:len(reports)], 1):
         before, after = reports[i-1:i+1]
         gained = lost = 0
         for path in sorted(paths):
@@ -190,13 +195,14 @@ def main():
         errors.extend(compare(suite, reports, saved, args.exact))
         for path in sorted(reports[0]):
             rows = [r[path] for r in reports]
-            if rows[0] != rows[1] or rows[1] != rows[2]:
+            if any(row != rows[0] for row in rows[1:]):
                 changes.append([suite, path, *[r[0] for r in rows],
                                 *[checks(r).count("PASS") for r in rows], len(checks(rows[0]))])
     if args.run:
+        stages = WPT_STAGES if suites == ["wpt"] else STAGES
         with (args.run / "changes.csv").open("w", newline="") as stream:
             writer = csv.writer(stream, lineterminator="\n")
-            writer.writerow(["suite", "test", *STAGES, *[s + "_passes" for s in STAGES], "checks"])
+            writer.writerow(["suite", "test", *stages, *[s + "_passes" for s in stages], "checks"])
             writer.writerows(changes)
     for error in errors:
         print("REVIEW:", error, file=sys.stderr)

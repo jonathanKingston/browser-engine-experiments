@@ -14,6 +14,8 @@ WPT = "https://github.com/web-platform-tests/wpt.git"
 TABLES = ["css/CSS2/tables", "css/css-tables"]
 # Match Blitz's .github/workflows/wpt.yml. Its runner's "full" selects more.
 WPT_PATHS = ["css", "svg"]
+# The saved CSS and SVG run ends at borders. Later stages have table samples only.
+WPT_STAGES = ["upstream", "columns", "borders"]
 RESOURCES = ["fonts", "images", "resources", "common"]
 CONTROL_DIR = "forced-colors-mode"
 

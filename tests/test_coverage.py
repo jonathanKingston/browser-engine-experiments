@@ -5,10 +5,10 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from compare import SAVED, STAGES, affected_reference, outcomes, read_report
+from compare import SAVED, affected_reference, outcomes, read_report
 from replay_coverage import RESULTS, regressions
 from replay_interop import PATCHES, status_digest
-from setup import PINS, ROOT, affected
+from setup import PINS, ROOT, WPT_STAGES, affected
 
 
 def rows(name):
@@ -26,9 +26,10 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(len(lost), 5)
         self.assertTrue(lost.issubset((ROOT / "blitz/controls.txt").read_text().splitlines()))
         expected = {path: ("PASS", []) for path in lost}
-        for name, run in zip(STAGES, affected_reference()):
+        for name in WPT_STAGES:
             saved = read_report(RESULTS / "default" / (name + ".json"), PINS["blitz"], PINS["wpt"])
             self.assertEqual(saved, expected)
+        for run in affected_reference():
             self.assertEqual({p: run[p] for p in lost}, expected)
 
         fixes = rows("fixes.csv")
@@ -60,7 +61,12 @@ class CoverageTests(unittest.TestCase):
 
         paths = (RESULTS / "paths.txt").read_text().splitlines()
         self.assertEqual(paths, sorted(set(paths)))
-        self.assertTrue(set(affected()).issubset(set(paths) | set(regressions())))
+        # The survey predates the extra table stages. Its original controls
+        # and gains must remain covered in both the survey and the live run.
+        baseline = set((RESULTS / "default/paths.txt").read_text().splitlines())
+        self.assertEqual(len(baseline), 325)
+        self.assertTrue(baseline.issubset(affected()))
+        self.assertTrue(baseline.issubset(set(paths) | set(regressions())))
         survey = rows("survey.csv")
         self.assertEqual(len({item["test"] for item in survey}), 674)
         controls = {item["test"] for item in survey if item["role"] == "control"}

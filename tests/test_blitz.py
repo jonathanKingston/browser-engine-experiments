@@ -8,9 +8,10 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from compare import KNOWN, SAVED, affected_reference, compare, load_suite, losses, write_areas
+from compare import (KNOWN, SAVED, STAGES, affected_reference, checks, compare, load_suite,
+                     losses, write_areas)
 from run import suites_for
-from setup import DATA, PINS, affected
+from setup import DATA, PINS, WPT_STAGES, affected
 
 
 class BlitzTests(unittest.TestCase):
@@ -25,7 +26,9 @@ class BlitzTests(unittest.TestCase):
         self.assertEqual(meta["suites"], suites_for("wpt"))
         self.assertEqual(meta["blitz"], PINS["blitz"])
         self.assertEqual(meta["wpt"], PINS["wpt"])
-        for patch in PINS["patches"]:
+        self.assertEqual(list(meta["trees"]), WPT_STAGES)
+        self.assertEqual(STAGES[:len(WPT_STAGES)], WPT_STAGES)
+        for patch in PINS["patches"][:len(WPT_STAGES) - 1]:
             self.assertEqual(meta["trees"][patch["stage"]], patch["tree"])
         runs = load_suite(SAVED, "wpt", PINS)
         self.assertEqual(len(runs[0]), 38113)
@@ -64,17 +67,21 @@ class BlitzTests(unittest.TestCase):
     def test_saved_results_and_focused_selection(self):
         changed = set()
         upstream = {}
-        for suite, total, expected in [("tables", 732, [347, 367, 439]),
-                                       ("related", 1768, [954, 983, 1094])]:
+        for suite, total, expected, passed_checks in [
+            ("tables", 732, [347, 367, 439, 465], [883, 1024, 1097, 1205]),
+            ("related", 1768, [954, 983, 1094, 1110], [1577, 1605, 1718, 1738]),
+        ]:
             runs = load_suite(SAVED, suite, PINS)
             upstream.update(runs[0])
             self.assertEqual(len(runs[0]), total)
             if suite == "related":
                 self.assertEqual(set(runs[0]), set((DATA / "related.txt").read_text().splitlines()))
             self.assertEqual([sum(r[0] == "PASS" for r in run.values()) for run in runs], expected)
+            self.assertEqual([sum(checks(r).count("PASS") for r in run.values()) for run in runs],
+                             passed_checks)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(compare(suite, runs, runs), [])
-            changed.update(p for p in runs[0] if not runs[0][p] == runs[1][p] == runs[2][p])
+            changed.update(p for p in runs[0] if any(run[p] != runs[0][p] for run in runs[1:]))
         controls = (DATA / "controls.txt").read_text().splitlines()
         self.assertEqual(len(controls), 82)
         self.assertEqual(len(set(controls)), len(controls))
@@ -84,9 +91,9 @@ class BlitzTests(unittest.TestCase):
         for run in affected_reference():
             self.assertEqual(set(run), set(affected()))
             self.assertTrue(all(run[p][0] == "PASS" for p in extra))
-        self.assertEqual(sum(upstream[p][0] == "PASS" for p in controls if p in upstream), 66)
+        self.assertEqual(sum(upstream[p][0] == "PASS" for p in controls if p in upstream), 67)
         self.assertEqual(set(affected()), changed.union(controls))
-        self.assertEqual(len(affected()), 325)
+        self.assertEqual(len(affected()), 374)
 
     def test_subtest_loss_in_failing_file_with_duplicate_names(self):
         before = ("FAIL", [("a", "FAIL"), ("a", "PASS")])
@@ -141,5 +148,5 @@ class BlitzTests(unittest.TestCase):
     def test_redundant_patches_are_flagged(self):
         fixed = {"test": ("PASS", [])}
         with contextlib.redirect_stdout(io.StringIO()):
-            errors = compare("tables", [fixed] * 3, [fixed] * 3)
-        self.assertEqual(len(errors), 2)
+            errors = compare("tables", [fixed] * len(STAGES), [fixed] * len(STAGES))
+        self.assertEqual(len(errors), len(STAGES) - 1)

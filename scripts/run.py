@@ -11,16 +11,18 @@ import sys
 import tempfile
 import textwrap
 
-from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_PATHS,
+from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_PATHS, WPT_STAGES,
                    affected, cached, check_wpt, checkout, git)
 
 # This URL never returned in the full run. Keep it visible as SKIP at every stage.
 FULL_QUARANTINE = "webidl/ecmascript-binding/es-exceptions/exceptions.html"
 
 
-def stages(engine, tracked):
+def stages(engine, tracked, suite="affected"):
     yield "upstream"
     for patch in PINS["patches"]:
+        if suite == "wpt" and patch["stage"] not in WPT_STAGES:
+            break
         file = DATA / "patches" / patch["file"]
         print(f"Applying {file.name}", flush=True)
         git(engine, "apply", "--index", "--whitespace=error-all", str(file))
@@ -72,7 +74,7 @@ def replay(args, out, work):
     revision = PINS["wpt"] if args.fixed_wpt else pin
     print(f"Blitz {base}  WPT {revision}", flush=True)
     if args.apply_only:
-        for name in stages(engine, args.track):
+        for name in stages(engine, args.track, args.suite):
             print(name, git(engine, "write-tree"))
         return
 
@@ -91,7 +93,7 @@ def replay(args, out, work):
             "trees": {}, "suites": suites, "renderer": "vello-cpu"}
     runner = [str(CACHE / "target/release/wpt"), "--renderer", meta["renderer"]]
 
-    for stage in stages(engine, args.track):
+    for stage in stages(engine, args.track, args.suite):
         meta["trees"][stage] = git(engine, "write-tree")
         (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
         if stage != "upstream":
