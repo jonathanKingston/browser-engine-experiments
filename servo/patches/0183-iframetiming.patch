@@ -1,0 +1,220 @@
+Subject: [PATCH] servo: Record resource timing for container-initiated iframe navigations
+
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+index 2688689b2135bdbd12544a0a10c5372bb4cc7c05..95c57b58262480f7e56d34a2bc6061f4417b3331 100644
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -13,12 +13,13 @@ use embedder_traits::ViewportDetails;
+ use html5ever::{LocalName, Prefix, local_name, ns};
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+-use net_traits::ReferrerPolicy;
+ use net_traits::request::Destination;
++use net_traits::{ReferrerPolicy, ResourceFetchTiming, ResourceTimingType};
+ use profile_traits::generic_channel::channel;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::domstring::TracedDOMString;
+ use script_traits::UpdatePipelineIdReason;
++use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+ use servo_constellation_traits::{
+     IFrameLoadInfo, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
+@@ -54,7 +55,7 @@ use crate::dom::windowproxy::WindowProxy;
+ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+ use crate::event_loop::script_thread::ScriptThread;
+ use crate::event_loop::script_window_proxies::ScriptWindowProxies;
+-use crate::fetch::network_listener::ResourceTimingListener;
++use crate::fetch::network_listener::{self, ResourceTimingListener};
+ use crate::navigation::{
+     CreatorSandboxProvider, determine_creation_sandboxing_flags,
+     determine_iframe_element_referrer_policy,
+@@ -100,6 +101,9 @@ pub(crate) struct HTMLIFrameElement {
+     #[no_trace]
+     sandboxing_flag_set: Cell<Option<SandboxingFlagSet>>,
+     load_blocker: DomRefCell<Option<LoadBlocker>>,
++    /// <https://html.spec.whatwg.org/multipage/#pending-resource-timing-start-time>
++    #[no_trace]
++    pending_resource_timing: DomRefCell<Option<IframeContext>>,
+     #[conditional_malloc_size_of]
+     script_window_proxies: Rc<ScriptWindowProxies>,
+     /// <https://html.spec.whatwg.org/multipage/#current-navigation-was-lazy-loaded>
+@@ -315,6 +319,17 @@ impl HTMLIFrameElement {
+         let new_pipeline_id = PipelineId::new();
+         self.pending_pipeline_id.set(Some(new_pipeline_id));
+ 
++        // Step 3 of https://html.spec.whatwg.org/multipage/#navigate-an-iframe-or-frame
++        // Only report container-initiated requests. Capture the requested URL now:
++        // src and the document base URL can both change before the fetch completes.
++        let is_container_fetch = load_data.destination == Destination::IFrame &&
++            matches!(load_data.url.scheme(), "http" | "https");
++        *self.pending_resource_timing.safe_borrow_mut(cx.no_gc()) =
++            is_container_fetch.then(|| IframeContext {
++                url: load_data.url.clone(),
++                start_time: CrossProcessInstant::now(),
++            });
++
+         let load_info = IFrameLoadInfo {
+             parent_pipeline_id: window.pipeline_id(),
+             browsing_context_id,
+@@ -376,9 +391,7 @@ impl HTMLIFrameElement {
+             // Step 1. Let historyHandling be "auto".
+             NavigationHistoryBehavior::Auto
+         };
+-        // Step 3. If element is an iframe, then set element's pending resource-timing start time
+-        // to the current high resolution time given element's node document's relevant global object.
+-        // TODO
++        // Step 3 is handled in continue_navigation when the pipeline id is assigned.
+ 
+         // Step 4. Navigate element's content navigable to url using element's node document,
+         // with historyHandling set to historyHandling, referrerPolicy set to referrerPolicy,
+@@ -732,6 +745,7 @@ impl HTMLIFrameElement {
+     fn destroy_nested_browsing_context(&self, no_gc: &NoGC) {
+         self.pipeline_id.set(None);
+         self.pending_pipeline_id.set(None);
++        self.pending_resource_timing.take();
+         self.about_blank_pipeline_id.set(None);
+         self.webview_id.set(None);
+         if let Some(browsing_context_id) = self.browsing_context_id.take() {
+@@ -790,6 +804,7 @@ impl HTMLIFrameElement {
+             sandbox: Default::default(),
+             sandboxing_flag_set: Cell::new(None),
+             load_blocker: DomRefCell::new(None),
++            pending_resource_timing: DomRefCell::new(None),
+             script_window_proxies: ScriptThread::window_proxies(),
+             current_navigation_was_lazy_loaded: Default::default(),
+             lazy_load_resumption_steps: Default::default(),
+@@ -861,9 +876,10 @@ impl HTMLIFrameElement {
+             return;
+         }
+ 
+-        // We never execute the loading steps when a load is aborted, but we still must
+-        // stop blocking the load on this `<iframe>`.
++        // A response without a document can finish the resource fetch without
++        // firing a load event (e.g. a 204 response).
+         if aborted {
++            self.report_fallback_timing(cx);
+             let blocker = &self.load_blocker;
+             LoadBlocker::terminate(cx, blocker);
+             return;
+@@ -902,7 +918,7 @@ impl HTMLIFrameElement {
+         }
+ 
+         // Step 4. If element's pending resource-timing start time is not null, then:
+-        // TODO
++        self.report_fallback_timing(cx);
+ 
+         // Step 6. Fire an event named load at element.
+         self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+@@ -916,6 +932,42 @@ impl HTMLIFrameElement {
+         }
+     }
+ 
++    /// A successful same-thread fetch can report timing before the load event.
++    /// An old response must not consume a subsequent navigation's timing.
++    pub(crate) fn take_pending_resource_timing(
++        &self,
++        pipeline_id: PipelineId,
++    ) -> Option<IframeContext> {
++        if self.pending_pipeline_id.get() != Some(pipeline_id) {
++            return None;
++        }
++        self.pending_resource_timing.take()
++    }
++
++    /// Step 4 of <https://html.spec.whatwg.org/multipage/#iframe-load-event-steps>
++    fn report_fallback_timing(&self, cx: &mut JSContext) {
++        let Some(context) = self.pending_resource_timing.take() else {
++            return;
++        };
++
++        // Only use times available to the container, never the response URL,
++        // redirects, or connection details of an inaccessible child.
++        let mut timing = ResourceFetchTiming::new(ResourceTimingType::Resource);
++        timing.mark_timing_check_failed();
++        timing.start_time = Some(context.start_time);
++        timing.fetch_start = Some(context.start_time);
++        timing.response_end = Some(CrossProcessInstant::now());
++
++        let (initiator_type, url) = context.resource_timing_information();
++        network_listener::submit_timing_data(
++            cx,
++            &self.owner_global(),
++            url,
++            initiator_type,
++            &timing,
++        );
++    }
++
+     /// Parse the `sandbox` attribute value given the [`Attr`]. This sets the `sandboxing_flag_set`
+     /// property or clears it is the value isn't specified. Notably, an unspecified sandboxing
+     /// attribute (no sandboxing) is different from an empty one (full sandboxing).
+@@ -1337,24 +1389,11 @@ impl VirtualMethods for HTMLIFrameElement {
+     }
+ }
+ 
+-/// IframeContext is a wrapper around [`HTMLIFrameElement`] that implements the
+-/// [`ResourceTimingListener`] trait.
++/// Resource timing of a container-initiated navigation awaiting a response.
++#[derive(MallocSizeOf)]
+ pub(crate) struct IframeContext {
+-    // The URL of the iframe document.
+     url: ServoUrl,
+-}
+-
+-impl IframeContext {
+-    /// Creates a new IframeContext from a reference to an HTMLIFrameElement.
+-    pub fn new(element: &HTMLIFrameElement) -> Self {
+-        Self {
+-            url: element
+-                .shared_attribute_processing_steps_for_iframe_and_frame_elements(
+-                    ProcessingMode::NotFirstTime,
+-                )
+-                .expect("Must always have a URL when navigating"),
+-        }
+-    }
++    start_time: CrossProcessInstant,
+ }
+ 
+ impl ResourceTimingListener for IframeContext {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index ed4c9741cdf473b26c137b4835a0fb35b84356cf..231d7bc309e526a650d36b3833f10ddd9159a621 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -142,7 +142,7 @@ use crate::dom::document::focus::FocusableArea;
+ use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument};
+ use crate::dom::element::Element;
+ use crate::dom::globalscope::GlobalScope;
+-use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
++use crate::dom::html::htmliframeelement::{HTMLIFrameElement, ProcessingMode};
+ use crate::dom::node::focus::FocusTrigger;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::servoparser::{ParserContext, ServoParser};
+@@ -4324,18 +4324,17 @@ impl ScriptThread {
+         if let Some(idx) = idx {
+             let (_, context) = self.incomplete_parser_contexts.0.borrow_mut().remove(idx);
+ 
+-            // we need to register an iframe entry to the performance timeline if present
+-            if let Some(window_proxy) = context
+-                .get_document()
+-                .and_then(|document| document.browsing_context()) &&
+-                let Some(frame_element) = window_proxy.frame_element()
++            // Timing-disallowed or failed navigations use the container's fallback
++            // timing when the iframe finishes loading.
++            if eof.is_ok() &&
++                timing.timing_check_passed &&
++                let Some(window_proxy) = context
++                    .get_document()
++                    .and_then(|document| document.browsing_context()) &&
++                let Some(frame_element) = window_proxy.frame_element() &&
++                let Some(iframe) = frame_element.downcast::<HTMLIFrameElement>() &&
++                let Some(iframe_ctx) = iframe.take_pending_resource_timing(id)
+             {
+-                let iframe_ctx = IframeContext::new(
+-                    frame_element
+-                        .downcast::<HTMLIFrameElement>()
+-                        .expect("WindowProxy::frame_element should be an HTMLIFrameElement"),
+-                );
+-
+                 // submit_timing will only accept timing that is of type ResourceTimingType::Resource
+                 let mut resource_timing = timing.clone();
+                 resource_timing.timing_type = ResourceTimingType::Resource;
