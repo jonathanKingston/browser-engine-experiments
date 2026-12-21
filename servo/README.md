@@ -664,6 +664,7 @@ Numbers from 567 onward show the replay order for this Linux build. Use the stag
 598. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
 599. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
 600. **Place the WebDriver caret in editable content.** Start at the end of a newly focused editing host and preserve an existing selection when focus is unchanged.
+601. **Keep a weak reference to the last indexed collection element.** Preserve live collection identity while allowing detached nodes to be collected.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1187,3 +1188,11 @@ Open the [standalone page](bench/webdriver-active.html) at startup with the WebD
 Use the [standalone test](bench/webdriver-caret.html) with experimental editing enabled. Sending `z` to the first editor appends after its children. In the second, typing replaces the selected letters. The direct checks improved from 7/14 to 14/14 with experimental editing. Default settings still pass 2/14 while content editing is disabled.
 
 The [Linux comparison](results/focused/wdcaret.json.gz) improved from 4 to 5 passes out of 7 pages. Two previously failing contenteditable assertions now pass. The 11 session checks remained green in both profiles.
+
+### HTMLCollection cursor lifetime
+
+The DOM [collection rules](https://dom.spec.whatwg.org/#concept-collection) require each live collection to reflect its current contents in tree order. Let the cached element expire when an indexed node leaves the tree. Root it during traversal and use the existing search from the start if the cursor has expired.
+
+Use [the traversal test](bench/collection-traversal.html) to check indexed access across mutations and [the lifetime diagnostic](bench/collection-cursor.html) with the GC test hook to inspect detached elements. Collection timing is implementation dependent. Across three runs the number of removed, previously indexed elements still reachable through held collections fell from 48/48 to 0/48. All 56 traversal checks passed in each run.
+
+The [focused Linux comparison](results/focused/weakcursor.json.gz) stayed at 16/17 pages. The wider 86-page run retained 76 passing pages and 8,970 passing assertions, with no changes in individual outcomes.
