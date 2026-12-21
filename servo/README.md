@@ -628,6 +628,32 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 565. **Report missing structured clone objects as read failures.** Reject missing object tables, absent entries and invalid indices through the existing clone error path.
 566. **Keep serialized platform objects with classic history entries.** Retain the object tables on the document and read a fresh copy on each traversal. Plain JavaScript state continues to use the resource thread.
 
+Numbers from 567 onward show the replay order for this Linux build. Use the stage names in [the source pins](pins.json) when comparing branches.
+
+567. **Report screen color capabilities.** Use the RGB screen depth to answer color, indexed color and monochrome media queries.
+568. **Update node iterators during removal.** Adjust the reference node and pointer before removing or moving a subtree.
+569. **Stop XML decoding at malformed input.** Keep the valid prefix and report the first decoding error to the document parser.
+570. **Expose SVG documents in iframes.** Return the accessible child document from `getSVGDocument()` when its type is SVG.
+571. **Notify the HTML tree sink on end tags.** Report elements removed from the open element stack when processing a matching end tag.
+572. **Load documents in object elements.** Create a child navigable for supported documents and keep the fallback path for unsupported resources.
+573. **Expose object document accessors.** Return the child window and apply document access checks to `contentDocument` and `getSVGDocument()`.
+574. **Check XML closing tags.** Stop tree construction when an end tag does not match its open element.
+575. **Count addressable SVG text characters.** Account for white-space processing and skip non-rendered content in `getNumberOfChars()`.
+576. **Keep zero-size font metrics at zero.** Use empty horizontal and vertical metrics when the platform would substitute a minimum font size.
+577. **Honor forced flex breaks in columns.** Group flex content at forced boundaries and retain each item’s position within its group.
+578. **Refresh column fragments after style changes.** Update styles and overflow for each continuation when repainting.
+579. **Slice decorations across columns.** Paint each fragment’s part of the continuous background and box shadow.
+580. **Group the canvas background with root effects.** Apply root effects to the propagated background and document contents together.
+581. **Align a positioned box toward its specified inset.** Use the specified side when only one inset on a `position-area` axis is set.
+582. **Hide overflowing positioned boxes conditionally.** Check the final margin box for `no-overflow` and retain its layout geometry when hidden.
+583. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
+584. **Select the clicked option with WebDriver.** Recheck the control after the input event and toggle the option only for multiple selection.
+585. **Reflect the object name.** Connect `HTMLObjectElement.name` to the content attribute and preserve custom element reactions.
+586. **Hide boxes with invisible default anchors.** Exclude the positioned subtree from painting and hit testing when `anchor-visible` requires it.
+587. **Check default anchor references.** Apply `anchor-valid` when a box refers to a missing default anchor, including references with fallback lengths.
+588. **Continue nested floats across columns.** Preserve the containing block’s height and the float’s paint order at column boundaries.
+589. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
+
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
 ### Layout regression checks
