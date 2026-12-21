@@ -348,6 +348,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 287. **Object child documents** load supported HTML, XML, SVG and text resources in real child browsing contexts.
 288. **Object document getters** expose the current child window and the accessible document of an object element.
 289. **XML end tag matching** stops tree construction at the first mismatched closing tag.
+290. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -781,6 +782,18 @@ An [internal DTD subset](https://www.w3.org/TR/xml/#sec-prolog-dtd) can contain 
 The tokenizer still lacks the internal entity expansion required by [XML 1.0 §5.1](https://www.w3.org/TR/xml/#proc-types). This limits the existing entity assertions. Retire the guard when the tokenizer processes internal declarations correctly and retire the matching check when the XML parser stops normal processing at unmatched closing tags.
 
 Both the default and experimental Linux runs improved from 35/66 to 66/66 direct checks. Of 117 matched WPT URLs, 90 passed on both builds. The only changed assertion was Acid3 test 80, which passed. The valid XHTML entity case completed on both builds with the same existing assertion failure. A speculative fetch may still start before the mismatch is reported, but no later script executed or contributed DOM nodes in these checks.
+
+### Zero-size font metrics
+
+[CSS Fonts](https://drafts.csswg.org/css-fonts-4/#font-size-prop) scales the em of a scalable font by its requested size. [CSS Inline](https://drafts.csswg.org/css-inline-3/#inline-height) distributes half the leading on each side of the font’s ascent and descent. With both font size and line height set to zero, the root inline box contributes no descent. An empty 82px inline block raised by 80px therefore needs a 162px line. A 20px line height adds 10px below the baseline, even at zero font size.
+
+On Linux, FreeType supplied 1px metrics for a zero-size request. This reduced the 162px line to 161.6167px. In Acid3 the resulting 23/60px displacement moved the score, the first line of instructions and a link underline up one raster row. Use empty horizontal and vertical metrics for an exact zero request. Positive app-unit sizes keep their existing lazy metric initialization.
+
+The [direct checks](bench/zero-font-metrics.html) cover raised and lowered inline blocks, explicit and normal line heights, font-relative lengths, changing font size and both vertical writing modes when enabled. Chromium 156 passed all 90 checks. The numbered Acid3 results are independent of this visual comparison.
+
+With experimental features, Servo went from 42 to 90 passing direct checks out of 90. Defaults went from 18 to 42 out of 42. All 12 positive-size controls were unchanged. Seven assertions improved across 43 matched WPT URLs, with no lost passes. Under WPT settings, the visual Acid3 difference fell from 12,880 to 10,533 pixels. The score suffix and instructions match the reference pixel for pixel, and the numbered result remains 98/100.
+
+Retire the workaround when the platform font paths consistently return zero metrics at zero font size.
 
 ## Replay a patch
 
