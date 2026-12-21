@@ -1,0 +1,779 @@
+Subject: [PATCH] servo: Move or extend the selection using the existing layout snapshot
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 65a8e3b5ed6b6776f3ca200fb4e5d1d2f5a4adc2..963ce8363bf38e75004890ab36970142b674c8b5 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -27,7 +27,7 @@ use layout_api::{
+     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
+     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
++    ScrollContainerQueryFlags, ScrollContainerResponse, TextSegmentQuery, TrustedNodeAddress,
+     with_layout_state,
+ };
+ use log::{debug, warn};
+@@ -746,7 +746,7 @@ impl Layout for LayoutThread {
+         &self,
+         node: TrustedNodeAddress,
+         offset: Utf32CodeUnitsOrNodeOffset,
+-        granularity: SegmentGranularity,
++        query: TextSegmentQuery,
+     ) -> Option<(
+         (OpaqueNode, Utf32CodeUnitsOrNodeOffset),
+         (OpaqueNode, Utf32CodeUnitsOrNodeOffset),
+@@ -754,7 +754,7 @@ impl Layout for LayoutThread {
+         with_layout_state(|| {
+             let node = unsafe { ServoLayoutNode::new(&node) };
+             PositionInInlineFormattingContext::from_dom_position_in_text_node(&node, offset)?
+-                .segment(granularity)
++                .segment(query)
+         })
+     }
+ 
+diff --git a/components/layout/selection.rs b/components/layout/selection.rs
+index 4ab6083c1b4431efda14d5ffd4858e726a0419a4..68ca6a437f0990473ab76198b9a436836664ddbe 100644
+--- a/components/layout/selection.rs
++++ b/components/layout/selection.rs
+@@ -3,18 +3,21 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::ops::Range;
++use std::sync::Arc;
+ 
+-use icu_segmenter::WordSegmenter;
++use icu_segmenter::{GraphemeClusterSegmenter, SentenceSegmenter, WordSegmenter};
+ use itertools::Either;
+-use layout_api::SegmentGranularity;
++use layout_api::{SegmentGranularity, TextSegmentQuery};
+ use script::layout_dom::ServoLayoutNode;
+ use servo_base::text::{AssumeUnder4GB, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
++use smallvec::SmallVec;
+ use style::dom::OpaqueNode;
+ 
+ use crate::ArcRefCell;
+ use crate::dom::{LayoutBox, NodeExt};
+ use crate::flow::inline::InlineFormattingContext;
+ use crate::flow::inline::text_run::TextRun;
++use crate::fragment_tree::Fragment;
+ 
+ /// An iterator that turns boundaries in UTF-8 code unit offsets into UTF-32 code unit ranges.
+ /// Empty ranges are skipped.
+@@ -123,16 +126,133 @@ impl PositionInInlineFormattingContext {
+             .unwrap_or_else(|| run_data.character_range_in_ifc_text.clone())
+     }
+ 
+-    /// Find the segment boundaries of the segment with the given [`SegmentGranularity`]
+-    /// at this position.
++    /// Find the text bounds of the line box containing this position. Only
++    /// visit fragments from the current inline formatting context. Nested
++    /// atomic inlines have their own lines and unrelated text offsets.
++    fn visual_line(&self) -> Option<Range<Utf32CodeUnits>> {
++        let run = self.text_run.borrow();
++        self.container.with_base(|base| {
++            for container in base.fragments().iter() {
++                let Some(children) = container.children() else {
++                    continue;
++                };
++                let mut pending = SmallVec::<[&Fragment; 16]>::new();
++                for child in children.iter() {
++                    let Fragment::Positioning(line) = child else {
++                        continue;
++                    };
++                    if !line.is_line_box() {
++                        continue;
++                    }
++                    let mut start = Utf32CodeUnits(u32::MAX);
++                    let mut end = Utf32CodeUnits(0);
++                    pending.extend(line.children.iter());
++                    while let Some(fragment) = pending.pop() {
++                        match fragment {
++                            Fragment::Text(text)
++                                if Arc::ptr_eq(
++                                    &text.run_data.text_content,
++                                    &run.run_data.text_content,
++                                ) =>
++                            {
++                                let offset = text.run_data.character_range_in_ifc_text.start;
++                                let range = &text.character_range_in_dom_node;
++                                start = start.min(offset + range.start);
++                                end = end.max(offset + range.end);
++                            },
++                            Fragment::Box(inline) => pending.extend(inline.children.iter()),
++                            _ => {},
++                        }
++                    }
++                    if start <= self.offset && self.offset <= end {
++                        return Some(start..end);
++                    }
++                }
++            }
++            None
++        })?
++    }
++
++    /// Find the adjacent unit in transformed text. Use a single forward
++    /// pass also when moving backwards, retaining only the latest candidate.
++    fn adjacent_segment(
++        &self,
++        text: &str,
++        forward: bool,
++        boundaries: impl Iterator<Item = (usize, bool)>,
++    ) -> Option<Range<Utf32CodeUnits>> {
++        let mut previous_byte = 0;
++        let mut previous = Utf32CodeUnits(0);
++        let mut candidate = None;
++        for (byte, selectable) in boundaries {
++            let end =
++                previous + Utf32CodeUnits::length_of(AssumeUnder4GB, &text[previous_byte..byte]);
++            if !forward && previous >= self.offset {
++                break;
++            }
++            if selectable && end > previous {
++                if forward && end > self.offset {
++                    return Some(previous..end);
++                }
++                if !forward {
++                    candidate = Some(previous..end);
++                }
++            }
++            previous_byte = byte;
++            previous = end;
++        }
++        candidate
++    }
++
++    /// Return the two DOM endpoints, accounting for collapsed whitespace,
++    /// text transforms and boundaries between adjacent inline elements.
+     pub(crate) fn segment(
+         &self,
+-        granularity: SegmentGranularity,
++        query: TextSegmentQuery,
+     ) -> Option<(
+         (OpaqueNode, Utf32CodeUnitsOrNodeOffset),
+         (OpaqueNode, Utf32CodeUnitsOrNodeOffset),
+     )> {
+-        let range = self.offsets(granularity);
++        let run = self.text_run.borrow();
++        let text = run.run_data.text_content.get()?;
++        let range = match query {
++            TextSegmentQuery::Containing(granularity) => self.offsets(granularity),
++            TextSegmentQuery::VisualLine => self
++                .visual_line()
++                .unwrap_or_else(|| self.offsets(SegmentGranularity::HardLineBreak)),
++            TextSegmentQuery::TextRun => {
++                let range = &run.run_data.character_range_in_ifc_text;
++                if range.is_empty() {
++                    return None;
++                }
++                let node = run.base_fragment_info.tag?.node;
++                let at = |offset| {
++                    let offset = run
++                        .run_data
++                        .map_transformed_ifc_offset_to_dom_offset(offset);
++                    (node, Utf32CodeUnitsOrNodeOffset(offset.0))
++                };
++                return Some((at(range.start), at(range.end)));
++            },
++            TextSegmentQuery::Grapheme { forward } => {
++                let boundaries = GraphemeClusterSegmenter::new().segment_str(text);
++                self.adjacent_segment(text, forward, boundaries.map(|offset| (offset, true)))?
++            },
++            TextSegmentQuery::Word { forward } => {
++                let boundaries = WordSegmenter::new_auto(Default::default())
++                    .segment_str(text)
++                    .iter_with_word_type();
++                self.adjacent_segment(
++                    text,
++                    forward,
++                    boundaries.map(|(offset, kind)| (offset, kind.is_word_like())),
++                )?
++            },
++            TextSegmentQuery::Sentence { forward } => {
++                let boundaries = SentenceSegmenter::new(Default::default()).segment_str(text);
++                self.adjacent_segment(text, forward, boundaries.map(|offset| (offset, true)))?
++            },
++        };
+         self.container
+             .with_inline_formatting_context(|inline_formatting_context| {
+                 let start = inline_formatting_context
+diff --git a/components/script/dom/selection.rs b/components/script/dom/selection.rs
+index 639a7a6021ddabc89c340bb557c75b21f0cf7d23..e4e2b76dc43893fdc0dd4408fea12b556ab85711 100644
+--- a/components/script/dom/selection.rs
++++ b/components/script/dom/selection.rs
+@@ -2,6 +2,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod modify;
++
+ use std::cell::{Cell, LazyCell};
+ use std::cmp::Ordering;
+ 
+@@ -1452,6 +1454,19 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
+         )
+     }
+ 
++    /// <https://w3c.github.io/selection-api/#dom-selection-modify>
++    fn Modify(
++        &self,
++        cx: &mut JSContext,
++        alter: Option<DOMString>,
++        direction: Option<DOMString>,
++        granularity: Option<DOMString>,
++    ) {
++        if let (Some(alter), Some(direction), Some(granularity)) = (alter, direction, granularity) {
++            self.modify(cx, &alter.str(), &direction.str(), &granularity.str());
++        }
++    }
++
+     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
+     fn Stringifier(&self, cx: &mut JSContext) -> DOMString {
+         // Flush all layout before stringifying so that rendered text is up-to-date.
+diff --git a/components/script/dom/selection/modify.rs b/components/script/dom/selection/modify.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..43f716bf2870328a4ab9c53f06499f239af7bc51
+--- /dev/null
++++ b/components/script/dom/selection/modify.rs
+@@ -0,0 +1,429 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use cssparser::match_ignore_ascii_case;
++use itertools::Either;
++use js::context::{JSContext, NoGC};
++use layout_api::{QueryMsg, SegmentGranularity, TextSegmentQuery};
++use rustc_hash::FxHashMap;
++use script_bindings::dom::UnrootedDom;
++use script_bindings::inheritance::Castable;
++use servo_base::text::Utf32CodeUnitsOrNodeOffset;
++use style::computed_values::unicode_bidi::T as UnicodeBidi;
++use style::computed_values::visibility::T as Visibility;
++use unicode_bidi::{BidiClass, bidi_class};
++
++use super::{Direction, Selection, UsedUserSelect};
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::selection_range::RootedSelectionBoundary as Boundary;
++use crate::dom::types::{CharacterData, Element, HTMLBRElement, Node, Text, Window};
++
++#[derive(Clone, Copy, PartialEq)]
++enum Granularity {
++    Character,
++    Word,
++    Sentence,
++    Line,
++    Paragraph,
++    LineBoundary,
++    SentenceBoundary,
++    ParagraphBoundary,
++    DocumentBoundary,
++}
++
++impl Selection {
++    /// <https://w3c.github.io/selection-api/#dom-selection-modify>
++    pub(super) fn modify(
++        &self,
++        cx: &mut JSContext,
++        alter: &str,
++        direction: &str,
++        granularity: &str,
++    ) {
++        let extend = match_ignore_ascii_case! { alter,
++            "extend" => true,
++            "move" => false,
++            _ => return,
++        };
++        let (physical, mut forward) = match_ignore_ascii_case! { direction,
++            "forward" => (false, true),
++            "backward" => (false, false),
++            "left" => (true, false),
++            "right" => (true, true),
++            _ => return,
++        };
++        let unit = match_ignore_ascii_case! { granularity,
++            "character" => Granularity::Character,
++            "word" => Granularity::Word,
++            "sentence" => Granularity::Sentence,
++            "line" => Granularity::Line,
++            "paragraph" => Granularity::Paragraph,
++            "lineboundary" => Granularity::LineBoundary,
++            "sentenceboundary" => Granularity::SentenceBoundary,
++            "paragraphboundary" => Granularity::ParagraphBoundary,
++            "documentboundary" => Granularity::DocumentBoundary,
++            _ => return,
++        };
++        if self.range.borrow().is_none() || !self.document.is_active() {
++            return;
++        }
++
++        // The entire search uses one layout snapshot. In particular, crossing
++        // blocks must not cause another reflow for each adjacent text node.
++        let window = self.document.window();
++        window.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
++        let focus = {
++            let range = self.range.borrow();
++            let Some(range) = range.as_ref() else { return };
++            match self.direction.get() {
++                Direction::Forwards => range.end.rooted(),
++                _ => range.start.rooted(),
++            }
++        };
++        let no_gc = cx.no_gc();
++        if physical && focus.is_rtl(no_gc, unit) {
++            forward = !forward;
++        }
++        // A character move first collapses a nonempty selection at the
++        // requested edge. An extension always starts at the focus.
++        if !extend && unit == Granularity::Character && !self.collapsed() {
++            let edge = self.range.borrow().as_ref().map(|range| {
++                if forward {
++                    range.end.rooted()
++                } else {
++                    range.start.rooted()
++                }
++            });
++            if let Some(edge) = edge {
++                self.collapse_to_dom_position(cx, &edge);
++            }
++            return;
++        }
++
++        let host = focus.container.editing_host_of();
++        let root = focus.container.root_node_unrooted(no_gc);
++        let mut navigation = Navigation {
++            window,
++            no_gc,
++            root: host.as_deref().unwrap_or(&root),
++            editing: host.is_some(),
++            user_select: FxHashMap::default(),
++        };
++        let Some(target) = navigation.target(&focus, forward, unit) else {
++            return;
++        };
++        if target == focus ||
++            !navigation
++                .root
++                .is_inclusive_ancestor_of(no_gc, &target.container)
++        {
++            return;
++        }
++        if extend {
++            self.collapse_or_extend_to_dom_position(cx, &target);
++        } else {
++            self.collapse_to_dom_position(cx, &target);
++        }
++    }
++}
++
++impl Boundary {
++    fn is_rtl(&self, no_gc: &NoGC, unit: Granularity) -> bool {
++        // Left/right by character and word follow the text run. Whole-line
++        // operations use the paragraph direction even in mixed bidi text.
++        if matches!(unit, Granularity::Character | Granularity::Word) &&
++            let Some(text) = self.container.downcast::<Text>()
++        {
++            let data = text.upcast::<CharacterData>().data();
++            if let Some(ch) = data.chars().nth(self.utf32_offset().0 as usize) {
++                match bidi_class(ch) {
++                    BidiClass::R | BidiClass::AL => return true,
++                    BidiClass::L => return false,
++                    _ => {},
++                }
++            }
++        }
++        let style = self
++            .container
++            .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No)
++            .filter_map(UnrootedDom::downcast::<Element>)
++            .find_map(|element| element.style_without_reflow());
++        if style
++            .as_ref()
++            .is_some_and(|style| style.get_text().unicode_bidi == UnicodeBidi::Plaintext) &&
++            let Some(text) = self.container.downcast::<Text>()
++        {
++            let data = text.upcast::<CharacterData>().data();
++            let index = self.utf32_offset().0 as usize;
++            let start = data
++                .chars()
++                .take(index)
++                .enumerate()
++                .filter_map(|(i, ch)| (ch == '\n').then_some(i + 1))
++                .last()
++                .unwrap_or(0);
++            return data
++                .chars()
++                .skip(start)
++                .take_while(|ch| *ch != '\n')
++                .find_map(|ch| match bidi_class(ch) {
++                    BidiClass::R | BidiClass::AL => Some(true),
++                    BidiClass::L => Some(false),
++                    _ => None,
++                })
++                .unwrap_or(false);
++        }
++        style.is_some_and(|style| !style.writing_mode.is_bidi_ltr())
++    }
++}
++
++struct Navigation<'a> {
++    window: &'a Window,
++    no_gc: &'a NoGC,
++    root: &'a Node,
++    editing: bool,
++    user_select: FxHashMap<UnrootedDom<'a, Node>, UsedUserSelect>,
++}
++
++impl<'a> Navigation<'a> {
++    fn selectable(&mut self, node: &Node) -> bool {
++        let Some(parent) = node.get_parent_node_unrooted(self.no_gc) else {
++            return false;
++        };
++        if parent.is_inert_without_reflow() ||
++            parent
++                .downcast::<Element>()
++                .and_then(Element::style_without_reflow)
++                .is_some_and(|style| style.get_inherited_box().visibility != Visibility::Visible)
++        {
++            return false;
++        }
++        if self.editing {
++            node.editing_host_of().as_deref() == Some(self.root)
++        } else {
++            node.used_user_select(self.no_gc, &mut self.user_select) != UsedUserSelect::None
++        }
++    }
++
++    fn segment(
++        &self,
++        position: &Boundary,
++        query: TextSegmentQuery,
++    ) -> Option<(Boundary, Boundary)> {
++        self.window.query_text_segment_without_reflow(
++            &position.container,
++            position.utf32_offset(),
++            query,
++        )
++    }
++
++    /// Find a rendered text run across a block boundary or from a child
++    /// offset. Stay inside the original tree and, if editing, the host.
++    /// A forced break or noneditable child itself consumes a caret step.
++    fn adjacent(&mut self, from: &Boundary, forward: bool) -> Option<(Boundary, bool)> {
++        let no_gc = self.no_gc;
++        let container = UnrootedDom::from_ref(&*from.container, no_gc);
++        let last = |node: UnrootedDom<'a, Node>| {
++            node.descending_last_children_unrooted(no_gc)
++                .last()
++                .unwrap_or(node)
++        };
++        let nodes = if forward {
++            let first = container.children_unrooted(no_gc).nth(from.offset as usize);
++            let start = first.clone().unwrap_or_else(|| last(container));
++            Either::Left(first.into_iter().chain(start.following_nodes_unrooted(
++                no_gc,
++                self.root,
++                ShadowIncluding::No,
++            )))
++        } else {
++            let first = from
++                .offset
++                .checked_sub(1)
++                .and_then(|index| container.children_unrooted(no_gc).nth(index as usize))
++                .map(last);
++            let start = first.clone().unwrap_or(container);
++            Either::Right(
++                first
++                    .into_iter()
++                    .chain(start.preceding_nodes_unrooted(no_gc, self.root)),
++            )
++        };
++        let mut crossed_break = false;
++        let mut outside_editable = None;
++        for node in nodes {
++            if node.is::<HTMLBRElement>() {
++                crossed_break = true;
++            }
++            if !node.is::<Text>() {
++                continue;
++            }
++            let Some((start, end)) = self.window.query_text_segment_without_reflow(
++                &node,
++                Utf32CodeUnitsOrNodeOffset(0),
++                TextSegmentQuery::TextRun,
++            ) else {
++                continue;
++            };
++            if self.selectable(&node) {
++                return Some((if forward { start } else { end }, crossed_break));
++            }
++            if self.editing && outside_editable.is_none() {
++                for ancestor in node.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
++                    let Some(parent) = ancestor.get_parent_node_unrooted(no_gc) else {
++                        break;
++                    };
++                    if parent.editing_host_of().as_deref() == Some(self.root) {
++                        outside_editable = Some(Boundary::new_with_utf16_offset(
++                            parent.as_rooted(),
++                            ancestor.index() + u32::from(forward),
++                        ));
++                        crossed_break = true;
++                        break;
++                    }
++                }
++            }
++        }
++        outside_editable.map(|edge| (edge, true))
++    }
++
++    fn root_boundary(&mut self, end: bool) -> Option<Boundary> {
++        let edge = if end {
++            Boundary::end_of(self.root)
++        } else {
++            Boundary::start_of(self.root)
++        };
++        self.adjacent(&edge, !end).map(|(target, _)| target)
++    }
++
++    fn target(&mut self, focus: &Boundary, forward: bool, unit: Granularity) -> Option<Boundary> {
++        if unit == Granularity::DocumentBoundary {
++            return self.root_boundary(forward);
++        }
++        let is_line = matches!(
++            unit,
++            Granularity::Line |
++                Granularity::LineBoundary |
++                Granularity::Paragraph |
++                Granularity::ParagraphBoundary
++        );
++        let mut position = focus.clone();
++        if !focus.container.is::<Text>() {
++            let start = if is_line {
++                focus.offset < focus.container.len()
++            } else {
++                forward
++            };
++            let (nearby, crossed_break) = self.adjacent(focus, start)?;
++            if crossed_break && unit == Granularity::Character {
++                return Some(nearby);
++            }
++            position = nearby;
++        }
++
++        let query = match unit {
++            Granularity::Character => TextSegmentQuery::Grapheme { forward },
++            Granularity::Word => TextSegmentQuery::Word { forward },
++            Granularity::Sentence | Granularity::SentenceBoundary => {
++                TextSegmentQuery::Sentence { forward }
++            },
++            Granularity::Line | Granularity::LineBoundary => TextSegmentQuery::VisualLine,
++            Granularity::Paragraph | Granularity::ParagraphBoundary => {
++                TextSegmentQuery::Containing(SegmentGranularity::HardLineBreak)
++            },
++            Granularity::DocumentBoundary => unreachable!(),
++        };
++        if let Some((start, end)) = self.segment(&position, query) {
++            if matches!(unit, Granularity::Line | Granularity::Paragraph) {
++                return self.adjacent_line(&position, forward, query, start, end);
++            }
++            let target = if forward { end } else { start };
++            if is_line &&
++                !self
++                    .root
++                    .is_inclusive_ancestor_of(self.no_gc, &target.container)
++            {
++                return self.root_boundary(forward);
++            }
++            if (is_line || target != position) && self.selectable(&target.container) {
++                return Some(target);
++            }
++        }
++        let (edge, _) = self.adjacent(&position, forward)?;
++        if matches!(unit, Granularity::Word | Granularity::Sentence) &&
++            let Some((start, end)) = self.segment(&edge, query)
++        {
++            let target = if forward { end } else { start };
++            if self.selectable(&target.container) {
++                return Some(target);
++            }
++        }
++        Some(edge)
++    }
++
++    fn adjacent_line(
++        &mut self,
++        position: &Boundary,
++        forward: bool,
++        query: TextSegmentQuery,
++        start: Boundary,
++        end: Boundary,
++    ) -> Option<Boundary> {
++        let column = if start.container == position.container {
++            position
++                .utf32_offset()
++                .0
++                .saturating_sub(start.utf32_offset().0)
++        } else {
++            0
++        };
++        let edge = if forward { &end } else { &start };
++        if !self
++            .root
++            .is_inclusive_ancestor_of(self.no_gc, &edge.container)
++        {
++            return self.root_boundary(forward);
++        }
++        // First look for another line within this text node. If there is
++        // none, continue from the nearest rendered run in the next block.
++        let offset = edge.utf32_offset().0;
++        let probe = if forward && edge.offset < edge.container.len() {
++            Some(offset + 1)
++        } else if !forward {
++            offset.checked_sub(1)
++        } else {
++            None
++        };
++        let next_line = probe
++            .and_then(|offset| {
++                self.window.query_text_segment_without_reflow(
++                    &edge.container,
++                    Utf32CodeUnitsOrNodeOffset(offset),
++                    query,
++                )
++            })
++            .filter(|(next, _)| *next != start);
++        let (next_start, next_end) = if let Some(line) = next_line {
++            line
++        } else {
++            let (next, _) = self.adjacent(edge, forward)?;
++            self.segment(&next, query)?
++        };
++        if !self.selectable(&next_start.container) {
++            return None;
++        }
++        if next_start.container != next_end.container || column == 0 {
++            return Some(next_start);
++        }
++        let offset = next_start
++            .utf32_offset()
++            .0
++            .saturating_add(column)
++            .min(next_end.utf32_offset().0);
++        Some(Boundary::new_with_utf32_offset(
++            next_start.container,
++            Utf32CodeUnitsOrNodeOffset(offset),
++        ))
++    }
++}
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 6b0b29b9de97170cba5b931bf2fe47bbb9df88c0..68575ed80ac8ba0687fc7d03c143705d48779bd7 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -50,8 +50,8 @@ use layout_api::{
+     LayoutImageDestination, PendingImage, PendingImageState, PendingRasterizationImage,
+     PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
+-    combine_id_with_fragment_type,
++    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TextSegmentQuery,
++    TrustedNodeAddress, combine_id_with_fragment_type,
+ };
+ use malloc_size_of::MallocSizeOf;
+ use media::WindowGLContext;
+@@ -3473,7 +3473,6 @@ impl Window {
+     /// the text segment with the given granularity within its containing inline
+     /// formatting context. This returns `None` when the node isn't a `CharacterData`
+     /// or the segment otherwise cannot be found.
+-    #[expect(unsafe_code)]
+     pub(crate) fn query_text_segment(
+         &self,
+         cx: &mut JSContext,
+@@ -3482,9 +3481,24 @@ impl Window {
+         granularity: SegmentGranularity,
+     ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
+         self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
++        self.query_text_segment_without_reflow(
++            node,
++            offset,
++            TextSegmentQuery::Containing(granularity),
++        )
++    }
++
++    /// Callers must have flushed layout before looking up these text boundaries.
++    #[expect(unsafe_code)]
++    pub(crate) fn query_text_segment_without_reflow(
++        &self,
++        node: &Node,
++        offset: Utf32CodeUnitsOrNodeOffset,
++        query: TextSegmentQuery,
++    ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
+         let ((start_node, start_offset), (end_node, end_offset)) = self
+             .layout()
+-            .query_text_segment(node.to_trusted_node_address(), offset, granularity)?;
++            .query_text_segment(node.to_trusted_node_address(), offset, query)?;
+         let start = RootedSelectionBoundary::new_with_utf32_offset(
+             unsafe { from_untrusted_node_address(start_node.into()) },
+             start_offset,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 16dcad8c28552067e7fc2cc443fecaf8bb0e4328..191751b2848cbabd1b248b0322a0203e458355ca 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1553,6 +1553,7 @@ DOMInterfaces = {
+         'GetFocusNode',
+         'GetRangeAt',
+         'IsCollapsed',
++        'Modify',
+         'SelectAllChildren',
+         'SetBaseAndExtent',
+         'SetPosition',
+diff --git a/components/script_bindings/webidls/Selection.webidl b/components/script_bindings/webidls/Selection.webidl
+index 22a2e2027a2cfec62ff7a5b2a184089cf5b64332..ac2663666e21671f139921b7a4e3940a2df4ed77 100644
+--- a/components/script_bindings/webidls/Selection.webidl
++++ b/components/script_bindings/webidls/Selection.webidl
+@@ -30,6 +30,7 @@ readonly attribute Node? anchorNode;
+   [CEReactions, Throws]
+   undefined deleteFromDocument();
+   boolean containsNode(Node node, optional boolean allowPartialContainment = false);
++  undefined modify(optional DOMString alter, optional DOMString direction, optional DOMString granularity);
+   stringifier;
+ };
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index c1365d4b3c605921d5ccfd1647ceb631b0e137af..0fd699e80344a0c676c7524d4052ae5ae1ba20b7 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -432,13 +432,13 @@ pub trait Layout {
+         node: TrustedNodeAddress,
+         point_in_viewport: Point2D<Au, CSSPixel>,
+     ) -> Option<(OpaqueNode, Utf32CodeUnits)>;
+-    /// Find the text segment of the given [`SegmentGranularity`] at the given `offset` in the
++    /// Find the requested text segment at the given `offset` in the
+     /// given node. Returns `None` when `node` is not a text node or due to any other failure.
+     fn query_text_segment(
+         &self,
+         node: TrustedNodeAddress,
+         offset: Utf32CodeUnitsOrNodeOffset,
+-        granularity: SegmentGranularity,
++        query: TextSegmentQuery,
+     ) -> Option<(
+         (OpaqueNode, Utf32CodeUnitsOrNodeOffset),
+         (OpaqueNode, Utf32CodeUnitsOrNodeOffset),
+@@ -485,6 +485,18 @@ pub trait Layout {
+     fn font_context(&self) -> &Arc<FontContext>;
+ }
+ 
++/// A segment containing the given position, or the next selectable unit on
++/// the requested side. A grapheme or word may span several inline elements.
++#[derive(Clone, Copy)]
++pub enum TextSegmentQuery {
++    Containing(SegmentGranularity),
++    Grapheme { forward: bool },
++    Word { forward: bool },
++    Sentence { forward: bool },
++    VisualLine,
++    TextRun,
++}
++
+ /// The granularity of the text boundaries to find.
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+ pub enum SegmentGranularity {
