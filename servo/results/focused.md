@@ -187,3 +187,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [sanitizerreactions – sanitizerdeclarative](focused/sanitizerdeclarative.json.gz) | 444 / 643 (69.05%) | 446 / 643 (69.36%) | 2 | 0 | 0 | 0 | 17 | 2 | 0 | 0 |
 | [registryorder – constructorresult](focused/constructorresult.json.gz) | 497 / 704 (70.60%) | 504 / 704 (71.59%) | 7 | 0 | 2 | 0 | 87 | 0 | 0 | 0 |
 | [registrylazy](focused/registrylazy.json.gz) | 504 / 704 (71.59%) | 504 / 704 (71.59%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [lookuptiming – inputinitiator](focused/inputinitiator.json.gz) | 25 / 53 (47.17%) | 27 / 53 (50.94%) | 2 | 0 | 2 | 0 | 3 | 0 | 0 | 0 |
+| [singlebalance – inlinebreaks](focused/inlinebreaks.json.gz) | 2,166 / 3,335 (64.95%) | 2,251 / 3,335 (67.50%) | 86 | 1 | 78 | 1 | 20 | 0 | 0 | 0 |
