@@ -1,0 +1,351 @@
+Subject: [PATCH] servo: Clip to polygon() clip paths with an SVG image mask
+
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+index 4cde98907e3c710b8109b7b1821b744d8257bf86..4169a6e8e16b539e263c7a41180bc36f76b76e78 100644
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -2,13 +2,17 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::Arc;
++
+ use app_units::Au;
++use kurbo::{Affine, BezPath, Point, Shape};
+ use malloc_size_of_derive::MallocSizeOf;
+ use servo_base::id::ScrollTreeNodeId;
++use style::dom::OpaqueNode;
+ use style::values::computed::basic_shape::{BasicShape, ClipPath};
+-use style::values::generics::basic_shape::{ShapeBox, ShapeGeometryBox};
++use style::values::generics::basic_shape::{FillRule, ShapeBox, ShapeGeometryBox};
+ use webrender_api::BorderRadius;
+-use webrender_api::units::{LayoutRect, LayoutVector2D};
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutVector2D};
+ 
+ use super::{BuilderForBoxFragment, ToWebRender, compute_margin_box_radius, offset_radii};
+ use crate::fragment_tree::BoxFragmentWithStyle;
+@@ -40,6 +44,63 @@ pub(crate) struct Clip {
+     pub rect: LayoutRect,
+     pub parent_scroll_node_id: ScrollTreeNodeId,
+     pub parent_clip_id: ClipId,
++    /// A shape that WebRender can only apply as an image mask over `rect`.
++    #[conditional_malloc_size_of]
++    pub mask: Option<Arc<ClipMask>>,
++}
++
++/// A `polygon()` clip path in layout coordinates. Display list construction
++/// rasterizes it through the image cache as an SVG image.
++#[derive(MallocSizeOf)]
++pub(crate) struct ClipMask {
++    /// The element whose reflow loads and rasterizes the mask image.
++    pub node: OpaqueNode,
++    /// The origin of the reference box. The mask moves with it when WebRender
++    /// snaps the box to device pixels.
++    pub origin: LayoutPoint,
++    #[ignore_malloc_size_of = "BezPath does not implement MallocSizeOf"]
++    pub path: BezPath,
++    pub even_odd: bool,
++}
++
++impl ClipMask {
++    /// An `image/svg+xml` data URL that fills the path, offset by `offset`, over
++    /// `rect`. Coordinates are relative to `rect`, so a box that moves by whole
++    /// pixels reuses the image.
++    pub(crate) fn url(&self, offset: LayoutVector2D, rect: LayoutRect) -> String {
++        let mut path = self.path.clone();
++        let offset = offset - rect.min.to_vector();
++        path.apply_affine(Affine::translate((offset.x.into(), offset.y.into())));
++        let svg = format!(
++            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {} {}' \
++             preserveAspectRatio='none'><path fill='white' fill-rule='{}' d='{}'/></svg>",
++            rect.width(),
++            rect.height(),
++            if self.even_odd { "evenodd" } else { "nonzero" },
++            path.to_svg(),
++        );
++        let mut url = String::from("data:image/svg+xml,");
++        for character in svg.chars() {
++            match character {
++                '%' | '#' | '<' | '>' | '"' | ' ' => {
++                    url.push_str(&format!("%{:02X}", character as u8))
++                },
++                _ => url.push(character),
++            }
++        }
++        url
++    }
++
++    pub(crate) fn contains(&self, point: LayoutPoint) -> bool {
++        let winding = self
++            .path
++            .winding(Point::new(point.x.into(), point.y.into()));
++        if self.even_odd {
++            winding % 2 != 0
++        } else {
++            winding != 0
++        }
++    }
+ }
+ 
+ /// A simple vector of [`Clip`] that is built during `StackingContextTree` construction.
+@@ -67,10 +128,50 @@ impl StackingContextTreeClipStore {
+             rect,
+             parent_scroll_node_id,
+             parent_clip_id,
++            mask: None,
+         });
+         id
+     }
+ 
++    /// Clip to the given path, filled with `fill`, through an image mask over its
++    /// bounds.
++    fn add_mask(
++        &mut self,
++        node: OpaqueNode,
++        origin: LayoutPoint,
++        path: BezPath,
++        fill: FillRule,
++        parent_scroll_node_id: ScrollTreeNodeId,
++        parent_clip_id: ClipId,
++    ) -> ClipId {
++        let bounds = path.bounding_box();
++        let rect = LayoutRect::new(
++            LayoutPoint::new(bounds.x0 as f32, bounds.y0 as f32),
++            LayoutPoint::new(bounds.x1 as f32, bounds.y1 as f32),
++        );
++        if rect.is_empty() {
++            return self.add(
++                BorderRadius::zero(),
++                LayoutRect::zero(),
++                parent_scroll_node_id,
++                parent_clip_id,
++            );
++        }
++        let id = self.add(
++            BorderRadius::zero(),
++            rect,
++            parent_scroll_node_id,
++            parent_clip_id,
++        );
++        self.0[id.0].mask = Some(Arc::new(ClipMask {
++            node,
++            origin,
++            path,
++            even_odd: fill == FillRule::Evenodd,
++        }));
++        id
++    }
++
+     pub(super) fn add_for_clip_path(
+         &mut self,
+         clip_path: &ClipPath,
+@@ -113,7 +214,24 @@ impl StackingContextTreeClipStore {
+                         parent_scroll_node_id,
+                         parent_clip_chain_id,
+                     ),
+-                BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => None,
++                BasicShape::Polygon(ref polygon) => {
++                    let node = box_fragment.base.tag?.node;
++                    let mut path = crate::shape::polygon_path(polygon, layout_rect.size());
++                    path.close_path();
++                    path.apply_affine(Affine::translate((
++                        layout_rect.min.x.into(),
++                        layout_rect.min.y.into(),
++                    )));
++                    Some(self.add_mask(
++                        node,
++                        layout_rect.min,
++                        path,
++                        polygon.fill,
++                        parent_scroll_node_id,
++                        parent_clip_chain_id,
++                    ))
++                },
++                BasicShape::PathOrShape(_) => None,
+             }
+         } else {
+             Some(self.add(
+diff --git a/components/layout/display_list/hit_test.rs b/components/layout/display_list/hit_test.rs
+index 6a6de2924e9a61f2f8b36a0c12d14ac0c72a3fe2..37da4859b215b6f7b0f0ebaf731092ac55e4a06d 100644
+--- a/components/layout/display_list/hit_test.rs
++++ b/components/layout/display_list/hit_test.rs
+@@ -216,6 +216,7 @@ impl PaintTraversalHandler for HitTest<'_> {
+ impl Clip {
+     fn contains(&self, point: LayoutPoint) -> bool {
+         rounded_rect_contains_point(self.rect, &self.radii, point)
++            && self.mask.as_ref().is_none_or(|mask| mask.contains(point))
+     }
+ }
+ 
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index a13fc557b1fabdc5846bde0ee69856fe0e7c1d11..a9f37620dc0dbd55a7a59ab58b5563eb1debc6b2 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -14,8 +14,9 @@ pub(crate) use clip::ClipId;
+ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
+ use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
+ use gradient::WebRenderGradient;
+-use layout_api::ReflowStatistics;
++use layout_api::{LayoutImageDestination, ReflowStatistics};
+ use net_traits::image_cache::Image as CachedImage;
++use net_traits::request::InternalRequest;
+ use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+@@ -58,7 +59,7 @@ use webrender_api::{
+ use wr::LineOrientation;
+ use wr::units::LayoutVector2D;
+ 
+-use crate::context::{ImageResolver, ResolvedImage};
++use crate::context::{ImageResolver, ResolveImageError, ResolvedImage};
+ use crate::display_list::background::BackgroundPainter;
+ use crate::display_list::conversions::FilterToWebRender;
+ pub(crate) use crate::display_list::conversions::ToWebRender;
+@@ -444,7 +445,20 @@ impl DisplayListBuilder<'_> {
+         );
+ 
+         let spatial_id = self.spatial_id(clip.parent_scroll_node_id);
+-        let new_clip_id = if clip.radii.is_zero() {
++        let new_clip_id = if let Some(mask) = &clip.mask {
++            match self.clip_mask_image(mask) {
++                Ok((image, rect)) => self.wr().define_clip_image_mask(
++                    spatial_id,
++                    wr::ImageMask { image, rect },
++                    &[],
++                    wr::FillRule::Nonzero,
++                ),
++                // Hide the content until the mask is ready, so that it never
++                // paints unclipped.
++                Err(true) => self.wr().define_clip_rect(spatial_id, LayoutRect::zero()),
++                Err(false) => self.wr().define_clip_rect(spatial_id, clip.rect),
++            }
++        } else if clip.radii.is_zero() {
+             self.wr().define_clip_rect(spatial_id, clip.rect)
+         } else {
+             self.wr().define_clip_rounded_rect(
+@@ -472,6 +486,50 @@ impl DisplayListBuilder<'_> {
+         clip_chain_id
+     }
+ 
++    /// Rasterize a clip path's SVG mask at device resolution, returning the image
++    /// and the rect it covers. WebRender snaps the clipped box to device pixels,
++    /// so move the path with the box and cover whole device pixels. The error is
++    /// true while the image is still loading or rasterizing.
++    fn clip_mask_image(&self, mask: &clip::ClipMask) -> Result<(wr::ImageKey, LayoutRect), bool> {
++        let scale = self.device_pixel_ratio.get();
++        let snap = |value: f32| (value * scale).round() / scale;
++        let offset = LayoutVector2D::new(
++            snap(mask.origin.x) - mask.origin.x,
++            snap(mask.origin.y) - mask.origin.y,
++        );
++        let bounds = kurbo::Shape::bounding_box(&mask.path);
++        let rect = LayoutRect::new(
++            units::LayoutPoint::new(
++                ((bounds.x0 as f32 + offset.x) * scale).floor() / scale,
++                ((bounds.y0 as f32 + offset.y) * scale).floor() / scale,
++            ),
++            units::LayoutPoint::new(
++                ((bounds.x1 as f32 + offset.x) * scale).ceil() / scale,
++                ((bounds.y1 as f32 + offset.y) * scale).ceil() / scale,
++            ),
++        );
++        let url = ServoUrl::parse(&mask.url(offset, rect)).map_err(|_| false)?;
++        let image = self
++            .image_resolver
++            .get_cached_image_for_url(
++                mask.node,
++                url,
++                LayoutImageDestination::DisplayListBuilding,
++                InternalRequest::Yes,
++            )
++            .map_err(|error| matches!(error, ResolveImageError::ImagePending))?;
++        // Bound the mask texture. WebRender scales it over the rect.
++        let size = DeviceIntSize::new(
++            (rect.width() * scale).round().clamp(1., 4096.) as i32,
++            (rect.height() * scale).round().clamp(1., 4096.) as i32,
++        );
++        let image = self
++            .image_resolver
++            .image_key_from_cached_image(&image, size, Some(mask.node))
++            .ok_or(true)?;
++        Ok((image, rect))
++    }
++
+     /// Add a new clip to the WebRender display list being built. This only happens during
+     /// WebRender display list building and these clips should be added after all clips
+     /// from the `StackingContextTree` have already been processed.
+@@ -492,6 +550,7 @@ impl DisplayListBuilder<'_> {
+             rect,
+             parent_scroll_node_id: state.spatial_id,
+             parent_clip_id: state.clip_id,
++            mask: None,
+         }))
+     }
+ 
+diff --git a/components/layout/motion.rs b/components/layout/motion.rs
+index fb06e79f1d837f58f0d10288ac1def210e318d4f..4c39fd74515bdb1cbca88274b082e25939dab069 100644
+--- a/components/layout/motion.rs
++++ b/components/layout/motion.rs
+@@ -147,16 +147,7 @@ fn shape_path(
+             return crate::shape::path::resolve_path(function, size, zoom);
+         },
+         BasicShape::Polygon(polygon) => {
+-            for (index, point) in polygon.coordinates.iter().enumerate() {
+-                let x = point.0.resolve(Length::new(size.width)).px();
+-                let y = point.1.resolve(Length::new(size.height)).px();
+-                let vertex = (f64::from(x), f64::from(y));
+-                if index == 0 {
+-                    path.move_to(vertex);
+-                } else {
+-                    path.line_to(vertex);
+-                }
+-            }
++            path = crate::shape::polygon_path(polygon, size);
+             if path.is_empty() {
+                 return None;
+             }
+diff --git a/components/layout/shape.rs b/components/layout/shape.rs
+index 7238029f84a89726ae58937cb490ab16baf22836..d7d41c7cad05c60d2ecf8d68afd78d09b3e7aee7 100644
+--- a/components/layout/shape.rs
++++ b/components/layout/shape.rs
+@@ -7,10 +7,11 @@
+ use std::cell::LazyCell;
+ 
+ use app_units::Au;
++use kurbo::BezPath;
+ use style::values::computed::basic_shape::BasicShape;
+ use style::values::computed::position::Position;
+ use style::values::computed::{Length, LengthPercentage};
+-use style::values::generics::basic_shape::GenericShapeRadius;
++use style::values::generics::basic_shape::{GenericPolygon, GenericShapeRadius};
+ use style::values::generics::position::GenericPositionOrAuto;
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
+ 
+@@ -18,6 +19,27 @@ use crate::geom::PhysicalSides;
+ 
+ pub(crate) mod path;
+ 
++/// Join the vertices of a polygon resolved in a reference box of the given
++/// size. The path is left open.
++/// <https://drafts.csswg.org/css-shapes-1/#funcdef-basic-shape-polygon>
++pub(crate) fn polygon_path(
++    polygon: &GenericPolygon<LengthPercentage>,
++    size: LayoutSize,
++) -> BezPath {
++    let mut path = BezPath::new();
++    for (index, point) in polygon.coordinates.iter().enumerate() {
++        let x = point.0.resolve(Length::new(size.width)).px();
++        let y = point.1.resolve(Length::new(size.height)).px();
++        let vertex = (f64::from(x), f64::from(y));
++        if index == 0 {
++            path.move_to(vertex);
++        } else {
++            path.line_to(vertex);
++        }
++    }
++    path
++}
++
+ /// Resolve the center and both radii in the physical reference box.
+ /// <https://drafts.csswg.org/css-shapes-1/#basic-shape-functions>
+ pub(crate) fn ellipse_geometry(

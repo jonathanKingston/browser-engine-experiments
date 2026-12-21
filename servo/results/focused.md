@@ -286,3 +286,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [clampbutton](focused/clampbutton.json.gz) | 738 / 1,206 (61.19%) | 741 / 1,206 (61.44%) | 3 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
 | [historycloneguard – historyobjects](focused/historyobjects.json.gz) | 70 / 77 (90.91%) | 70 / 77 (90.91%) | 0 | 0 | 0 | 0 | 28 | 0 | 1 | 0 |
 | [stylenonce](focused/stylenonce.json.gz) | 133 / 233 (57.08%) | 134 / 233 (57.51%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [clippolygon](focused/clippolygon.json.gz) | 262 / 606 (43.23%) | 282 / 606 (46.53%) | 20 | 0 | 20 | 0 | 1 | 0 | 0 | 0 |
