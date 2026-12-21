@@ -1,0 +1,140 @@
+Subject: [PATCH] servo: Share the upgrade writer with index population
+
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index c6e57330b837907b0fe3645a97574ba390879cc6..f284a920b1d4d906bd68ac33671ccb07e1c1ad94 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -967,6 +967,7 @@ impl SqliteEngine {
+                             Ok(CreateObjectResult::Created) => {
+                                 index_population::IndexPopulation {
+                                     connection,
++                                    writer,
+                                     pool,
+                                     store_id: object_store.id,
+                                     index_name,
+@@ -1017,6 +1018,7 @@ impl SqliteEngine {
+             // Return the connection before notifying the manager, which
+             // can immediately start another batch, commit or abort.
+             Self::return_connection(connection, writer.as_ref());
++            drop(writer);
+             on_complete(Ok(()));
+         });
+     }
+@@ -1748,7 +1750,7 @@ mod tests {
+         }
+         transaction.commit().unwrap();
+ 
+-        let populate = |name: &str, map_key: Option<fn(u8) -> u8>| {
++        let populate = |name: &str, map_key: Option<fn(u8) -> u8>, writer| {
+             let callback = GenericCallback::new(move |batch: Result<IndexRecordBatch, _>| {
+                 let batch = batch.unwrap();
+                 if let Some(map_key) = map_key {
+@@ -1779,7 +1781,7 @@ mod tests {
+                         operation: AsyncOperation::Schema(operation),
+                     }]),
+                 },
+-                None,
++                writer,
+                 Box::new(move |result| {
+                     let _ = sender.send(result);
+                 }),
+@@ -1791,12 +1793,21 @@ mod tests {
+ 
+         // Dropping the reply or violating uniqueness in the second batch must
+         // leave neither the index definition nor any first-batch entries.
+-        assert_eq!(populate("dropped", None), Err(BackendError::Abort));
++        assert_eq!(populate("dropped", None, None), Err(BackendError::Abort));
+         assert_eq!(
+-            populate("duplicate", Some(|key| key % 128)),
++            populate("duplicate", Some(|key| key % 128), None),
+             Err(BackendError::Constraint)
+         );
+-        assert_eq!(populate("all", Some(|key| key)), Ok(()));
++        let writer = super::SqliteWriteTransaction::default();
++        assert_eq!(
++            populate("pending", Some(|key| key), Some(writer.clone())),
++            Ok(())
++        );
++        assert!(db.indexes("store").unwrap().is_empty());
++        drop(writer);
++        assert!(db.indexes("store").unwrap().is_empty());
++
++        assert_eq!(populate("all", Some(|key| key), None), Ok(()));
+         assert_eq!(db.indexes("store").unwrap().len(), 1);
+         let count: i64 = db
+             .connection
+diff --git a/components/storage/indexeddb/engines/sqlite/index_population.rs b/components/storage/indexeddb/engines/sqlite/index_population.rs
+index 89c0126b1ec81aaf6edc5f4e79b8a31e66419581..947b05dfb7d03a39a5c5c52f4d0dada2f6c555b3 100644
+--- a/components/storage/indexeddb/engines/sqlite/index_population.rs
++++ b/components/storage/indexeddb/engines/sqlite/index_population.rs
+@@ -11,14 +11,15 @@ use servo_base::threadpool::ThreadPool;
+ use storage_traits::indexeddb::{BackendError, BackendResult, IndexRecordBatch, IndexedDBKeyType};
+ 
+ use super::index_data::IndexData;
+-use super::script_reply;
++use super::{SqliteEngine, SqliteWriteTransaction, script_reply};
+ use crate::indexeddb::backend_error_from_sqlite_error;
+ 
+ /// <https://w3c.github.io/IndexedDB/#index-construct>
+ /// An upgrade transaction is exclusive. Keep its batch pending while script
+-/// extracts keys, without holding a SQLite lock or occupying a worker thread.
++/// extracts keys, without occupying a worker thread.
+ pub(super) struct IndexPopulation {
+     pub(super) connection: Connection,
++    pub(super) writer: Option<SqliteWriteTransaction>,
+     pub(super) pool: Arc<ThreadPool>,
+     pub(super) store_id: i32,
+     pub(super) index_name: String,
+@@ -103,11 +104,12 @@ impl IndexPopulation {
+         if keys.len() != primary_keys.len() {
+             return Err(BackendError::Abort);
+         }
+-        let transaction = self
++        // During an upgrade all batches belong to the same outer write.
++        let savepoint = self
+             .connection
+-            .transaction()
++            .savepoint()
+             .map_err(backend_error_from_sqlite_error)?;
+-        let index = IndexData::open(&transaction, self.store_id, &self.index_name)
++        let index = IndexData::open(&savepoint, self.store_id, &self.index_name)
+             .map_err(backend_error_from_sqlite_error)?;
+         for (primary_key, keys) in primary_keys.iter().zip(keys) {
+             if !index
+@@ -117,23 +119,27 @@ impl IndexPopulation {
+                 return Err(BackendError::Constraint);
+             }
+         }
+-        transaction
+-            .commit()
+-            .map_err(backend_error_from_sqlite_error)
++        savepoint.commit().map_err(backend_error_from_sqlite_error)
+     }
+ 
+     fn finish(self, result: BackendResult<()>) {
+         if let Err(error) = &result {
+-            // Also removes entries added by earlier batches.
+-            if let Err(error) = self.connection.execute(
+-                "DELETE FROM object_store_index WHERE object_store_id = ? AND name = ?",
+-                params![self.store_id, self.index_name],
+-            ) {
++            // A failed upgrade rolls back the whole write. A standalone
++            // population must also remove entries from earlier batches.
++            if self.writer.is_none() &&
++                let Err(error) = self.connection.execute(
++                    "DELETE FROM object_store_index WHERE object_store_id = ? AND name = ?",
++                    params![self.store_id, self.index_name],
++                )
++            {
+                 warn!("Failed to remove incomplete index: {error:?}");
+             }
++            drop(self.connection);
+             let _ = self.callback.send(error.clone());
++        } else {
++            SqliteEngine::return_connection(self.connection, self.writer.as_ref());
+         }
+-        drop(self.connection);
++        drop(self.writer);
+         (self.on_complete)(result);
+     }
+ }
