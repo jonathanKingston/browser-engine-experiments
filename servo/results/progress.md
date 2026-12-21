@@ -2,22 +2,26 @@
 
 Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb). Priority covers URLs that Chrome Stable and Safari Stable both pass. The broader target includes every URL passed by Chrome, Safari or Firefox Stable.
 
-| Full run | Priority | Broader target | All URLs | Gap to Ladybird | Timeouts | Crashes | Skips |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Ladybird | 89,992 / 95,184 (94.55%) | 104,854 / 120,442 (87.06%) | 106,005 / 128,648 (82.40%) | — | — | — | — |
-| Servo nightly | 80,728 / 95,184 (84.81%) | 92,411 / 120,442 (76.73%) | 92,788 / 128,648 (72.13%) | -13,217 | 1,612 | 53 | 319 |
-| Local [base](full/base.json.xz) | 80,623 / 95,184 (84.70%) | 92,265 / 120,442 (76.61%) | 92,640 / 128,648 (72.01%) | -13,365 | 1,908 | 276 | 319 |
-| Local [builtin](full/builtin.json.xz) | 81,793 / 95,184 (85.93%) | 93,632 / 120,442 (77.74%) | 94,003 / 128,648 (73.07%) | -12,002 | 1,894 | 275 | 319 |
-| Local [flowedges](full/flowedges.json.xz) | 82,158 / 95,184 (86.31%) | 94,373 / 120,442 (78.36%) | 95,279 / 128,648 (74.06%) | -10,726 | 1,892 | 280 | 319 |
-| Local [tryorder](full/tryorder.json.xz) | 82,620 / 95,184 (86.80%) | 94,949 / 120,442 (78.83%) | 95,884 / 128,648 (74.53%) | -10,121 | 1,919 | 273 | 319 |
-| Local [svgroot](full/svgroot.json.xz) | 83,369 / 95,184 (87.59%) | 95,872 / 120,442 (79.60%) | 96,836 / 128,648 (75.27%) | -9,169 | 1,942 | 40 | 319 |
-| Local [gridaxes](full/gridaxes.json.xz) | 83,904 / 95,184 (88.15%) | 96,535 / 120,442 (80.15%) | 97,522 / 128,648 (75.81%) | -8,483 | 1,939 | 6 | 319 |
+| Full run | Priority | Broader target | All URLs | Timeouts | Crashes | Skips |
+|---|---:|---:|---:|---:|---:|---:|
+| Servo nightly | 80,728 / 95,184 (84.81%) | 92,411 / 120,442 (76.73%) | 92,788 / 128,648 (72.13%) | 1,612 | 53 | 319 |
+| Local [base](full/base.json.xz) | 80,623 / 95,184 (84.70%) | 92,265 / 120,442 (76.61%) | 92,640 / 128,648 (72.01%) | 1,908 | 276 | 319 |
+| Local [builtin](full/builtin.json.xz) | 81,793 / 95,184 (85.93%) | 93,632 / 120,442 (77.74%) | 94,003 / 128,648 (73.07%) | 1,894 | 275 | 319 |
+| Local [flowedges](full/flowedges.json.xz) | 82,158 / 95,184 (86.31%) | 94,373 / 120,442 (78.36%) | 95,279 / 128,648 (74.06%) | 1,892 | 280 | 319 |
+| Local [tryorder](full/tryorder.json.xz) | 82,620 / 95,184 (86.80%) | 94,949 / 120,442 (78.83%) | 95,884 / 128,648 (74.53%) | 1,919 | 273 | 319 |
+| Local [svgroot](full/svgroot.json.xz) | 83,369 / 95,184 (87.59%) | 95,872 / 120,442 (79.60%) | 96,836 / 128,648 (75.27%) | 1,942 | 40 | 319 |
+| Local [gridaxes](full/gridaxes.json.xz) | 83,904 / 95,184 (88.15%) | 96,535 / 120,442 (80.15%) | 97,522 / 128,648 (75.81%) | 1,939 | 6 | 319 |
 
 ## Local [gridaxes](full/gridaxes.json.xz)
 
-Servo passes 3,275 URLs that Ladybird misses. Ladybird passes 11,758 that Servo misses. Servo needs **8,484** more net passes to lead.
+Each column counts that engine’s passes on the same URLs. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
 
-Of the 11,280 priority gaps, 7,746 also pass in Ladybird. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
+| Sample | URLs | Servo | Chrome | Safari | Firefox | Ladybird |
+|---|---:|---:|---:|---:|---:|---:|
+| Chrome and Safari | 95,184 | 83,904 (88.15%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
+| All three stable browsers | 92,701 | 82,965 (89.50%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
+| Any stable browser | 120,442 | 96,535 (80.15%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
+| All URLs | 128,648 | 97,522 (75.81%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
 
 ## Focused rebase comparison
 
@@ -38,7 +42,7 @@ Local runs use macOS arm64 with Servo’s experimental WPT options and dummy med
 
 ## Public runs
 
-The public Servo result and Ladybird comparison come from wpt.fyi. The [report pins](browsers.json) include the OS, download URL and uncompressed SHA-256 for each browser.
+The public Servo result and the browser comparisons come from wpt.fyi. The [report pins](browsers.json) include the OS, download URL and uncompressed SHA-256 for each browser.
 
 - [servo Servo 0.9.0-4f6d8c08f](https://wpt.fyi/results/?run_id=6250295030710272) on linux 22.04
 - [chrome 159.0.8154.59](https://wpt.fyi/results/?run_id=5161845493858304) on linux 22.04

@@ -13,7 +13,7 @@ The rows overlap and include both element and offscreen tests under `html/canvas
 | Chrome, Safari and Firefox | 2,093 | 1,519 (72.58%) | 1,833 (87.58%) | 2,072 (99.00%) |
 | Any of the three | 2,669 | 1,629 (61.03%) | 1,962 (73.51%) | 2,283 (85.54%) |
 
-Ladybird still passes 363 canvas URLs that Blitz misses, including 268 in the Chrome and Safari overlap. No previously passing canvas URL failed in the final build.
+Blitz still fails 293 of the 2,145 canvas URLs that Chrome and Safari both pass. No previously passing canvas URL failed in the final build.
 
 ## Why keep these patches
 

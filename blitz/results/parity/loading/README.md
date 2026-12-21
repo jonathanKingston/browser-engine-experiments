@@ -17,7 +17,7 @@ Each area includes all the reported URL variants in that WPT directory. The stab
 | All three stable browsers | 354 | 212 (59.89%) | 239 (67.51%) | 280 (79.10%) |
 | Any stable browser | 523 | 332 (63.48%) | 355 (67.88%) | 324 (61.95%) |
 
-Blitz leads Ladybird by 31 in CSS Images overall, but still trails by 44 on the Chrome and Safari overlap there. Ladybird passes 72 CSS Images tests that Blitz misses, including 66 on that overlap.
+Of the URLs Chrome and Safari both pass, Blitz still fails 67 of 111 in `the-img-element` and 120 of 362 in CSS Images.
 
 ## Why keep these patches
 
