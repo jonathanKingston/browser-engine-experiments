@@ -1,0 +1,203 @@
+Subject: Preserve instance paint on referenced SVG definitions
+
+diff --git a/packages/blitz-dom/src/layout/construct.rs b/packages/blitz-dom/src/layout/construct.rs
+index e61e405..c590d9d 100644
+--- a/packages/blitz-dom/src/layout/construct.rs
++++ b/packages/blitz-dom/src/layout/construct.rs
+@@ -506,12 +506,22 @@ fn collect_layout_children_with_wrap(
+ 
+         #[cfg(feature = "svg")]
+         if matches!(tag_name, "svg") {
+-            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
+-
+-            // Remove contruction damage from subtree
++            // Collect instance roots while clearing construction damage.
++            // A <use> may precede or follow the definition it references.
++            let mut targets = std::collections::HashSet::new();
+             doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+-                doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
++                let node = &mut doc.nodes[id];
++                node.remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
++                if let Some(data) = node.element_data()
++                    && data.name.ns == ns!(svg)
++                    && data.name.local == local_name!("use")
++                    && let Some(id) = data.svg_href().and_then(|s| s.strip_prefix('#'))
++                    && !id.is_empty()
++                {
++                    targets.insert(id.to_owned());
++                }
+             });
++            let outer_html = doc.nodes[container_node_id].svg_source_with_targets(&targets);
+ 
+             match crate::util::parse_svg(
+                 outer_html.as_bytes(),
+diff --git a/packages/blitz-dom/src/node/serialize.rs b/packages/blitz-dom/src/node/serialize.rs
+index 0b7f17c..fa5b1d6 100644
+--- a/packages/blitz-dom/src/node/serialize.rs
++++ b/packages/blitz-dom/src/node/serialize.rs
+@@ -1,5 +1,7 @@
+ //! Serialization of nodes to HTML, and of inline `<svg>` subtrees to SVG source for usvg.
+ 
++use std::collections::HashSet;
++
+ use crate::nsname;
+ use html_escape::{encode_quoted_attribute_to_string, encode_text_to_string};
+ use markup5ever::{Namespace, QualName, local_name, ns};
+@@ -15,10 +17,10 @@ enum OutputStyle {
+ }
+ 
+ #[derive(Clone, Copy)]
+-struct SerializeOpts {
++struct SerializeOpts<'a> {
+     style: OutputStyle,
+-    /// Carry computed color into the SVG snapshot for inherited currentColor paint
+-    resolve_current_color: bool,
++    /// Inline SVG snapshots track the fragment identifiers referenced by <use>.
++    svg_targets: Option<&'a HashSet<String>>,
+     /// Write the `xmlns` declarations that XML needs and HTML serialization leaves out, so that
+     /// the element and attribute namespaces in the output match the DOM
+     xml_namespaces: bool,
+@@ -28,18 +30,22 @@ struct SerializeOpts {
+     skip_root_background: bool,
+     #[cfg(feature = "svg")]
+     svg_viewport: Option<euclid::default::Size2D<f32>>,
++    #[cfg(feature = "svg")]
++    in_svg_definition: bool,
+ }
+ 
+-impl SerializeOpts {
++impl SerializeOpts<'_> {
+     const fn html(style: OutputStyle) -> Self {
+         Self {
+             style,
+-            resolve_current_color: false,
++            svg_targets: None,
+             xml_namespaces: false,
+             skip_root_transform: false,
+             skip_root_background: false,
+             #[cfg(feature = "svg")]
+             svg_viewport: None,
++            #[cfg(feature = "svg")]
++            in_svg_definition: false,
+         }
+     }
+ }
+@@ -177,27 +183,46 @@ impl Node {
+     /// `currentColor` resolved against each element's computed `color`.
+     #[cfg(feature = "svg")]
+     pub fn svg_source(&self) -> String {
++        self.svg_source_with_targets(&HashSet::new())
++    }
++
++    #[cfg(feature = "svg")]
++    pub(crate) fn svg_source_with_targets(&self, targets: &HashSet<String>) -> String {
+         let mut output = String::new();
+         let opts = SerializeOpts {
+             style: OutputStyle::Normal,
+-            resolve_current_color: true,
++            svg_targets: Some(targets),
+             xml_namespaces: true,
+             skip_root_transform: true,
+             skip_root_background: true,
+             svg_viewport: Some(euclid::default::Size2D::zero()),
++            in_svg_definition: false,
+         };
+         self.write_outer_html_in_style(&mut output, opts, 0);
+         output
+     }
+ 
+     #[cfg(feature = "svg")]
+-    fn write_svg_style(&self, writer: &mut String, matrix: Option<kurbo::Affine>, root: bool) {
++    fn write_svg_style(
++        &self,
++        writer: &mut String,
++        matrix: Option<kurbo::Affine>,
++        root: bool,
++        instance_root: bool,
++    ) {
+         use style::values::computed::{Color, svg::SVGPaintKind};
+ 
+         if let Some(matrix) = matrix {
+             write_svg_transform(writer, matrix);
+         }
+ 
++        // The original ancestors of a definition do not participate
++        // in selector matching inside the instance tree of a <use>.
++        // Let usvg style that tree from its original rules and attributes.
++        if instance_root {
++            return;
++        }
++
+         let Some(style) = self.primary_styles() else {
+             return;
+         };
+@@ -240,7 +265,12 @@ impl Node {
+         }
+     }
+ 
+-    fn write_outer_html_in_style(&self, writer: &mut String, opts: SerializeOpts, nesting: usize) {
++    fn write_outer_html_in_style(
++        &self,
++        writer: &mut String,
++        opts: SerializeOpts<'_>,
++        nesting: usize,
++    ) {
+         const INDENT: &str = "  ";
+         let style = opts.style;
+         let has_children = !self.children.is_empty();
+@@ -312,6 +342,7 @@ impl Node {
+                     && data.name.ns == ns!(svg)
+                 {
+                     let mut opts = opts;
++                    opts.in_svg_definition |= matches!(data.name.local.as_ref(), "defs" | "symbol");
+                     let matrix = if nesting == 0 {
+                         None
+                     } else {
+@@ -339,7 +370,7 @@ impl Node {
+                 // that uses the paint. An outer stylesheet can change
+                 // color at the snapshot root and on any descendant.
+                 let color = |node: &Node| node.primary_styles().map(|style| style.clone_color());
+-                let current_color = (opts.resolve_current_color && data.name.ns == ns!(svg))
++                let current_color = (opts.svg_targets.is_some() && data.name.ns == ns!(svg))
+                     .then(|| color(self))
+                     .flatten()
+                     .filter(|computed| {
+@@ -356,6 +387,15 @@ impl Node {
+                     writer.push('"');
+                 }
+ 
++                #[cfg(feature = "svg")]
++                let instance_root = opts.in_svg_definition
++                    && opts.svg_targets.is_some_and(|targets| {
++                        !targets.is_empty()
++                            && data
++                                .attr(local_name!("id"))
++                                .is_some_and(|id| targets.contains(id))
++                    });
++
+                 let mut declared_prefixes = Vec::new();
+                 for attr in data.attrs() {
+                     if opts.skip_root_transform
+@@ -382,11 +422,11 @@ impl Node {
+                         && data.name.ns == ns!(svg)
+                         && attr.name.expanded() == nsname!("style")
+                     {
+-                        self.write_svg_style(writer, matrix, nesting == 0);
++                        self.write_svg_style(writer, matrix, nesting == 0, instance_root);
+                     }
+                     // usvg expects this spelling. Leave unrelated XML
+                     // values, including IDs and fragment URLs, untouched.
+-                    if opts.resolve_current_color
++                    if opts.svg_targets.is_some()
+                         && attr.name.ns == ns!()
+                         && matches!(
+                             attr.name.local.as_ref(),
+@@ -417,7 +457,7 @@ impl Node {
+                     let start = writer.len();
+                     writer.push_str(" style=\"");
+                     let content_start = writer.len();
+-                    self.write_svg_style(writer, matrix, nesting == 0);
++                    self.write_svg_style(writer, matrix, nesting == 0, instance_root);
+                     if opts.skip_root_background && nesting == 0 {
+                         writer.push_str("background-color:initial!important");
+                     }
