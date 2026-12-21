@@ -35,3 +35,11 @@ To build and test a change, follow the [Servo replay](servo/README.md#replay-a-p
 By default, `python3 scripts/run.py` tests the [Blitz table series](blitz/results/tables/README.md) on affected files and regression controls.
 
 Run the same tests before and after each patch. Check for lost assertions even in files that still fail. Shrink or drop a patch when upstream covers its behavior.
+
+## License
+
+The scripts, documentation and results in this repository use the [MIT License](LICENSE). Each patch keeps the license of the files it changes. A notice inside a patch takes precedence.
+
+* Patches to Servo and [Stylo](stylo/patches), including the `*-stylo.patch` files in the [Servo series](servo/patches), change files under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/).
+* Patches to [Taffy](taffy/patches), including the `*-taffy.patch` files in the Servo series, use Taffy’s MIT License.
+* [Blitz patches](blitz/patches) use MIT OR Apache-2.0, like Blitz itself. The table patches `0001-servo-columns`, `0002-collapsed-borders`, `0003-servo-rows` and `0004-anonymous-tables` add files derived from Servo. Those files keep their MPL 2.0 notices.
