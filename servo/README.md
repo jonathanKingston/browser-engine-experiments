@@ -625,6 +625,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 564. **Apply line limits to button content.** Reuse the distinction between compressible controls and buttons when checking the line limit.
 565. **Report missing structured clone objects as read failures.** Reject missing object tables, absent entries and invalid indices through the existing clone error path.
 566. **Keep serialized platform objects with classic history entries.** Retain the object tables on the document and read a fresh copy on each traversal. Plain JavaScript state continues to use the resource thread.
+567. **Apply the focusVisible option when focus moves.** Set the focus indication with the focused area so focus listeners observe it. Ignore the option when focus stays in place, including on a shadow host’s delegate. Drop when upstream reads the option.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -904,6 +905,16 @@ The [font timing repeat](results/batches/startingstyleexperimentalautospace-stru
 The precommit traversal test involving window.stop lost an assertion in the first frame removal run. Three isolated pairs passed on both builds. A nowrap assertion varied during the button run and kept its prior result in all three repeats.
 
 The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
+
+### Focus indication
+
+Upstream leaves the `focusVisible` option of `focus()` unimplemented. Stage 567 adds it with the rule that [Ladybird adopted](https://github.com/LadybirdBrowser/ladybird/commit/0ccd70cf1e4ab7147e218e085041fa2a3752d573) from the current [HTML specification](https://html.spec.whatwg.org/multipage/interaction.html#dom-focus). The option applies only when the call moves focus. This is an independent implementation. Later script focus without the option still follows the last keyboard or pointer interaction.
+
+The [focused comparison](results/focused/focusvisible.json.gz) covers 587 URLs across focus, `:focus-visible`, `:focus-within`, shadow DOM focus, inert, dialog, popover and navigation focus tests on Linux x86_64. `focusVisible.html` and `focusVisible-already-focused.html` now pass, with five new passing assertions. Chrome, Safari and Firefox pass both.
+
+The pair also records one lost page. `focus-event-after-switching-iframes.sub.html` ended in a WebDriver “No such window” error. It ended the same way in 3 of 6 repeats on the earlier build and 4 of 6 on the new one. `activeelement-after-nested-loses-focus.html` passed in the pair but is also intermittent. It failed 2 of 246 repeats on the earlier build and 7 of 246 on the new one. Neither page uses the option.
+
+The [extra page](bench/focus-visible.html) checks delegates that already have focus, focus listeners, text inputs and iframes. It went from 5 to 10 of 10 checks. On this host wptrunner reads its revision from the Servo checkout, so both reports had that field replaced with the WPT pin the runner had verified.
 
 ### Source formatting and measured revisions
 
