@@ -400,3 +400,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [audiocompressor](focused/audiocompressor.json.gz) | 224 / 423 (52.96%) | 229 / 423 (54.14%) | 5 | 0 | 4 | 0 | 115 | 0 | 0 | 0 |
 | [backdroproot](focused/backdroproot.json.gz) | 445 / 667 (66.72%) | 452 / 667 (67.77%) | 8 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
 | [csszoom](focused/csszoom.json.gz) | 742 / 1,118 (66.37%) | 794 / 1,118 (71.02%) | 74 | 22 | 62 | 12 | 213 | 138 | 0 | 0 |
+| [attrborrow – supersedeload](focused/supersedeload.json.gz) | 1,296 / 1,856 (69.83%) | 1,306 / 1,856 (70.37%) | 11 | 1 | 6 | 1 | 6 | 2 | 1 | 0 |

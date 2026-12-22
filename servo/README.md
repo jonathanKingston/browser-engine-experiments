@@ -482,7 +482,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 399. **Add inter-script spacing to inline text.** Use Stylo’s experimental text-autospace property and Unicode character properties to determine eligible character boundaries across inline boxes.
 400. **Resolve transform lengths and origins against the selected box.** Account for the content box offset when positioning a transform relative to the border box.
 401. **Set the SVG transform origin in the user agent sheet.** Use the SVG origin for graphics and nested viewports. Retain the CSS initial value on outer roots and roots inside foreignObject.
-402. **Resolve SVG transforms using the geometry of the selected box.** Compute shape and group reference boxes in usvg before applying the origin and transform.
+402. **Resolve SVG transforms using the geometry of the selected box.** Compute reference boxes for basic shapes in usvg before applying the origin and transform. Groups, text, images and `use` still resolve against the view box.
 403. **Transfer computed transform properties when serializing SVG.** Preserve styles from the containing document when rendering a detached SVG image.
 404. **Pass CSS transforms to the SVG renderer as matrices.** Keep the SVG attribute syntax intact when there is no overriding CSS transform.
 405. **Resolve replaced item block constraints during grid measurement.** Apply the existing minimum and maximum size resolver before transferring the size through the item’s ratio.
@@ -506,7 +506,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 423. **Reflect SVG class names through a live animated string.** Route base value changes through the regular attribute setter and retain object identity.
 424. **Expose animated href strings on SVG elements.** Preserve the namespace when changing an existing legacy XLink reference.
 425. **Expose SVG anchor link properties.** Use the shared animated string implementation on SVG links.
-426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence across SVG reference consumers.
+426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence for links and the reflected `href`. `use` still resolves only the unprefixed attribute.
 427. **Provide DOM interfaces for descriptive SVG elements.** Construct the dedicated title, description and metadata element types.
 428. **Expose the SVG switch element interface.** Use the SVG graphics element inheritance chain for switch.
 429. **Reflect the dimensions of SVG foreignObject.** Expose x, y, width and height through the existing animated length machinery.
@@ -564,11 +564,11 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 481. **Preserve automatic history handling for links.** Let navigation decide whether an existing target should replace its entry.
 482. **Distinguish declarative reloads from redirects.** Keep a timer with no redirect target tied to its original page when the active URL changes.
 483. **Expose the source and destination of navigation activation.** Keep the activation’s original entry available even if script replaces it before first reading navigation.
-484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary.
+484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary. This stage lists them in `entries()`. Navigating to them needs the joint history lookup added in stage 642.
 485. **Resolve flex cross sizes in the item’s writing mode.** Use the corresponding logical axis for each child when resolving cross constraints.
 486. **Synthesize a central baseline for vertical flex lines.** Use the middle of the box when the child has no matching central baseline.
 487. **Use the originating box as a pseudo-element’s implicit anchor.** Resolve the default anchor for a pseudo-element against its [originating box](bench/pseudo-anchor.html).
-488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result.
+488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result. The stage is named `filteroutsets`, but it changes only where the clip applies.
 489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
 490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
 491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing.
@@ -582,7 +582,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 499. **Use replacement semantics for JavaScript URL loads.** Keep the active entry in place when a JavaScript navigation replaces its document.
 500. **Retain the document URL for deferred navigation errors.** Fall back to the active URL for asynchronous aborts without a scripted caller.
 501. **Partition embedded image lookups by request destination.** Keep pending, successful and failed object loads distinct from ordinary image requests to the same URL.
-502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure.
+502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure. Every `data` URL is now fetched, so an object that is not a raster image makes a request and fires `error`.
 503. **Load raster image resources for embed elements.** Reuse the embedded image request state and ignore stale callbacks after a source change.
 504. **Update rendered embed elements after reflow.** Track connected elements and respond to visibility changes without forcing a style flush during setup.
 505. **Honor named views in external SVG images.** Carry the fragment through image decoding and select a matching view in the parsed SVG.
@@ -593,7 +593,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 510. **Connect line clamping to Servo’s experimental preferences.** Enable Stylo’s line clamp values for the experimental configuration.
 511. **Wait for navigation precommit handlers before updating history.** Resume the pending history operation only after the handler promises settle.
 512. **Abort interrupted navigation on a JavaScript URL load.** Use the existing cancellation path even though the new URL does not dispatch a navigate event.
-513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto.
+513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto. Servo accepts `animation-duration: auto` in every build, with no preference.
 514. **Restrict animation duration declarations to style rules.** Apply Stylo’s rule type check when parsing keyframe declarations.
 515. **Relate constructed timelines to the document clock.** Offset the document time sample by each timeline’s origin.
 516. **Update animation timeline time with each rendering sample.** Share the frame’s timestamp across time queries during an update.
@@ -621,7 +621,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 538. **Expose playback event timing to script.** Construct playback events with current and timeline times using the existing event bindings.
 539. **Queue finish and cancel events for playback updates.** Use the sampled timeline time when collecting events for delivery.
 540. **Collect current animations for documents and elements.** Maintain target registrations and sort query results in composite order.
-541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names.
+541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names. Cancel animations left unmatched, including those whose `@keyframes` rule is gone, and keep the rest in declaration order. This applies to all content.
 542. **Preserve script identity across CSS animation updates.** Keep a lazily assigned identifier and expose the easing used for sampling.
 543. **Expose live CSS animations and transitions to script.** Create DOM objects when queried and keep the existing style-driven effects synchronized with them.
 544. **Parse string offsets with CSS numeric syntax.** Use the numeric parser for offsets and reject invalid strings before replacing keyframes.
@@ -633,14 +633,14 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 550. **Notify affected frames when forward entries are discarded.** Queue disposal events after updating each frame’s exposed entries.
 551. **Respect script scrolls made during history traversal.** Check the viewport scroll generation before applying a pending restoration.
 552. **Synchronize script playback changes with style effects.** Propagate seeks and pause changes while retaining the original style effect.
-553. **Return computed values for CSS-generated keyframes.** Expose computed declarations for style effects without changing the authored keyframes of script effects.
+553. **Return computed values for CSS-generated keyframes.** This stage stores the parsed easing and serializes it on read. Stages 555 and 556 expose the computed declarations for style effects. Script effects keep their authored keyframes.
 554. **Sample script effects into the existing animation cascade.** Apply interpolated properties to the registered target and remove prior samples when the effect stops applying.
 555. **Expose the computed endpoints of CSS transitions.** Retain both endpoint values for keyframe queries.
 556. **Refresh CSS keyframes after pending style changes.** Synchronize style before reading keyframe rules from script.
 557. **Maintain composite order when script replaces a style effect.** Use the effect’s source for its declarations while retaining the original animation class for sorting.
 558. **Expose starting style rules in the CSS object model.** Connect nested rule lists, serialization and mutation to the existing grouping rule machinery.
 559. **Compute starting styles when a box first renders.** Use the previous rendering state to decide when starting declarations participate in style calculation.
-560. **Resolve starting styles for generated pseudo-elements.** Use the originating element’s starting style when resolving the inherited values of a new pseudo-element.
+560. **Resolve starting styles for generated pseudo-elements.** Inherit from the originating element’s new primary style when resolving the starting style of a new pseudo-element.
 561. **Enable starting styles in the experimental configuration.** Use the existing preference so ordinary builds keep their current default.
 562. **Resolve the root line strut after shaping ordinary text.** Look up the root font early only when text autospace needs its advance during segmentation.
 563. **Schedule animation work on otherwise idle frames.** Check tracked effects and pending events in the existing frame scheduling path without changing its cadence.
@@ -984,6 +984,22 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 829. **Add `DynamicsCompressorNode`.** Compress audio during rendering and reject the automation rates its parameters do not allow. Adapted from [servo/servo#50921](https://github.com/servo/servo/pull/50921) by Kevin Lu.
 830. **Stop backdrop filters at the backdrop root.** Filter only the content painted inside the nearest ancestor that forms a backdrop root. Adapted from [servo/servo#49419](https://github.com/servo/servo/pull/49419) by Shubham Gupta.
 824. **CSS zoom.** Add `zoom` to the experimental configuration and scale layout by it. Adapted from [servo/servo#50504](https://github.com/servo/servo/pull/50504) by Shubham Gupta. Script still sees many scaled values, so recheck the lost pages below when zoom gains CSSOM support upstream. Drop this stage once the pin includes the upstream preference in the experimental set.
+849. **Release attribute values before running change steps.** Clone the value when an attribute is appended, replaced or removed, as changing it already does. A `navigate` handler that writes the same `srcdoc` node no longer stops the script thread.
+850. **Attribute window.open navigations to the source document.** Use the entry document’s origin for the load instead of the target’s. A frame no longer sees the URL its cross-origin embedder opens in it.
+851. **Measure the document timeline from the performance time origin.** Keep animation frame timestamps in step with `performance.now()` after `document.open()` resets the navigation start.
+852. **Renumber counters after removing an element.** Note an outgoing element whose styles reset, set or increment a counter. Text changes and other removals avoid the document-wide counter pass.
+853. **Stop at the clamped line after a second break.** Ignore any break after the last permitted line, including one already pending from preserved newlines or an emergency break.
+854. **Set the block ellipsis in the direction of its container.** Give the ellipsis the container’s bidi level and vertical orientation. A string with a strong character uses its own direction. Custom strings still lack font fallback.
+855. **Return to parallel canvas drawing after a blurred shadow.** Restore the worker threads once the scene holding the blur has been rendered.
+856. **Limit canvas shadow work to the shape.** Clip the color of a shadow without blur to the source. Estimate the size of a blurred layer from the source, which avoids flushing large canvases early. Text still uses the whole canvas.
+857. **Traverse to history entries unknown to the Navigation API.** Entries from before a reload have no navigation entry. Ask the constellation to traverse to them without a `navigate` event.
+858. **Keep redirect targets out of embedded image URLs.** Report the requested URL for an `object` or `embed` image, as `img` does.
+859. **Resolve use elements inside referenced content.** Search each copied subtree for further references as well as the original SVG. Copy each element once, which also ends reference cycles, and keep the copies in a `defs` element so that they are not drawn themselves.
+860. **Restyle pseudo-elements after sibling changes.** A structural selector on the originating element also affects placeholders, markers and other pseudo-elements with their own styles. Request a subtree restyle for these.
+861. **Keep the transform of an SVG shape without a path.** Resolve the transform with the geometry only when `transform-box` needs it. An empty shape can still draw a filter.
+862. **Stop waiting for a window that has closed itself.** WebDriver waited up to five minutes for the browsing context of a listed window. Return `no such window` once the embedder has removed it.
+863. **Reject a traversal repeated by its own navigate event.** That traversal has already collected its promises. A second call for the same entry now fails with `InvalidStateError`, as in Chromium. A call made before the event still shares its result.
+864. **Replace a pending page load with a newer navigation.** Follow the existing iframe behavior. Script may already have abandoned the older response, which left the page with neither. A navigation during a history traversal still fails.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1377,6 +1393,8 @@ The [optional Servo runner cleanup](harness/README.md) has a separate manifest a
 python3 scripts/servo_full.py --save "$stage" "$out"/full-"$stage"-?.json
 python3 scripts/servo_score.py
 python3 scripts/servo_score.py --check
+python3 scripts/servo_peers.py
+python3 scripts/servo_peers.py --check
 python3 scripts/servo_full.py --summary
 ```
 
@@ -1489,6 +1507,35 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
+
+### Fixes from the series review
+
+Stages 849 to 861 fix bugs found while reviewing stages 19 to 554. Stages 862 to 864 fix three causes of WPT timeouts. They were built and measured together on Linux x86_64, unlike the macOS runs. The [1,856-page comparison](results/focused/supersedeload.json.gz) of stages 848 and 864 went from 1,296 to 1,306 passing URLs, with 11 gains and one loss. Nine gains belong to these stages: two pages that remove pseudo-elements with counters, five clamping pages for ellipsis direction, vertical writing and empty lines, a cross-origin `window.open()` page and a page that calls `navigation.back()` from its own `navigate` event. The other two, `same-document-refresh.html` and `the-history-interface/001.html`, pass on some runs of stage 848. So does the lost page, `mo-lspace-rspace-with-positive-scriptlevel.html`, which also fails on some.
+
+A [wider comparison](results/batches/mapcontext-supersedeload.json.gz) covered 4,720 pages before stages 847 and 848 were added below these. It went from 3,464 to 3,472 passing URLs, with ten gains and two losses. The same nine pages gained. The tenth, `navigate-form-onformdata-navigate-crash.html`, also passes at stage 848. The losses are the MathML page above and `window-open-multi-global.html`, which timed out in two of 30 runs of stage 825.
+
+Most of these bugs have no WPT that fails without the fix. The [review checks](bench/review-fixes.html) cover the counter, line clamp, timeline and `srcdoc` changes. Stage 848 fails the first four checks, then the script thread stops on the fifth. Stage 864 passes all five. Chromium 159 passes the first four and does not send the `navigate` event used by the fifth. Separate local pages reproduced the cross-origin `window.open()` event, the dropped traversal after a reload, the redirect target in a paint entry, nested `use` elements, pseudo-element restyles and the empty SVG shape on stage 848. Each gave the expected result on stage 864.
+
+The timeouts had these causes:
+
+* WebDriver switched to a window that was closing itself, then waited up to five minutes for it. A loop that opens and closes windows hung stage 848 after eight switches. Stage 864 finished all 60 rounds.
+* A second click on a link before its page arrived cancelled the first load and then lost its own. The page stayed where it was if it had used the Navigation API. Stage 864 loads the target.
+* The promises from `navigation.back()` were left pending when the page called it again while handling that traversal.
+
+One cause remains. WebDriver can click in a new window before the window accepts input, and the click is lost. `cross-origin-top-navigation-with-user-activation-in-parent.window.html` timed out in 19 of 150 runs without stages 862 to 864 and 11 of 150 with them, on an earlier Servo pin.
+
+The [shadow cost page](bench/canvas-shadow-cost.html) gives these medians of three runs, in milliseconds on four cores.
+
+| Operation | Canvas | Stage 848 | Stage 864 |
+|---|---|---:|---:|
+| 2,000 images after one blurred shadow | 800×600 | 52.4 | 29.2 |
+| 2,000 images after one blurred shadow | 1600×1200 | 55.4 | 44.2 |
+| 100 blurred shadows | 800×600 | 15.2 | 15.7 |
+| 100 blurred shadows | 1600×1200 | 69.8 | 25.9 |
+| 30 shadows with an offset and no blur | 800×600 | 21.7 | 2.4 |
+| 30 shadows with an offset and no blur | 1600×1200 | 89.8 | 12.4 |
+
+Pixel hashes for seven shadow cases were identical on both builds.
 
 ## Full run through stage 819
 

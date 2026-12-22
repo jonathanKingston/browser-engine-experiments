@@ -12,9 +12,10 @@ from pathlib import Path
 import re
 import subprocess
 
-from parity import area, changes
+from blitz_overlap import STAGE
+from parity import area
 from servo_peers import firefox_safari
-from servo_results import comparisons, load_pair
+from servo_results import comparisons, load_pair, transitions
 from servo_score import (
     BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
     reference, targets,
@@ -107,15 +108,7 @@ def focused(index, priority, inventory):
     rows = []
     for previous, measured in comparisons(focused_stages()):
         before, after = load_pair(previous, measured[-1], inventory)
-        delta = Counter()
-        for test, _, occurrence, left, right in changes(before, after):
-            for status, sign in ((left, "-"), (right, "+")):
-                if not occurrence and status == "CRASH":
-                    delta["crash" + sign] += 1
-                if status == "PASS":
-                    delta[("sub" if occurrence else "url") + sign] += 1
-                    if not occurrence and test in priority:
-                        delta["priority" + sign] += 1
+        delta = transitions(before, after, priority)
         rows.append({
             "first": measured[0]["name"], "last": measured[-1]["name"],
             "from": index[measured[0]["name"]], "to": index[measured[-1]["name"]],
@@ -218,8 +211,8 @@ def build():
     # The overlap list also keeps one focused stage that no full run covers.
     blitz = {"urls": len(overlap), "nightly": len(overlap.keys() & nightly_passed),
              "runs": [[name, index[name], len(overlap.keys() & passed)] for name, passed in passes.items()],
-             "focused": ["sanitizerdeclarative", index["sanitizerdeclarative"],
-                         sum(row["sanitizerdeclarative"] == "PASS" for row in overlap.values())]}
+             "focused": [STAGE, index[STAGE],
+                         sum(row[STAGE] == "PASS" for row in overlap.values())]}
 
     # Split the URLs at least two browsers pass by exactly which ones pass.
     combinations = defaultdict(Counter)
