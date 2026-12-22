@@ -884,6 +884,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 821. **Share the editing color override between backColor and hiliteColor.** Keep the selection’s background color available through either command after inserting HTML at the caret.
 822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
+824. **CSS zoom.** Add `zoom` to the experimental configuration and scale layout by it. Adapted from [servo/servo#50504](https://github.com/servo/servo/pull/50504) by Shubham Gupta. Script still sees many scaled values, so recheck the lost pages below when zoom gains CSSOM support upstream. Drop this stage once the pin includes the upstream preference in the experimental set.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1086,7 +1087,7 @@ The [geometry check](bench/column-geometry.html) exercises column placement, the
 
 On the same 3,335 URLs, the final layout batch gained 86 passes and lost one, with 20 additional passing assertions and no assertion losses. The one loss was `shape-outside-ellipse-031.html`. Both versions passed it on four paired repeats of 32 pages and ten further pairs on four pages. Its neighbor `shape-outside-ellipse-030.html` failed once in the larger repeats with the same pair of image hashes. The [repeat results](results/column-repetitions.csv) are separate from the original score. The cause of the intermittent image difference remains open.
 
-A separate zoom change was left out after regressions in the preliminary batch. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
+A separate zoom change was left out after regressions in the preliminary batch. Stage 824 now enables zoom on its own. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
 
 ### CSS Typed OM
 
@@ -1163,6 +1164,14 @@ The [font timing repeat](results/batches/startingstyleexperimentalautospace-stru
 The precommit traversal test involving window.stop lost an assertion in the first frame removal run. Three isolated pairs passed on both builds. A nowrap assertion varied during the button run and kept its prior result in all three repeats.
 
 The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
+
+### CSS zoom
+
+Stage 824 enables the zoom support already in the pinned Servo and Stylo. The upstream pull request adds the preference, and this stage also lists it with Servo's experimental settings. The [focused pair](results/focused/csszoom.json.gz) covers 1,118 URLs chosen before measuring. They hold every page that mentions zoom, all of `css-viewport` and `css-shapes`, pages which enumerate CSS properties and 200 controls. It gained 74 pages and lost 22. Of those, 62 and 12 pass in both Chrome and Safari.
+
+All 22 lost pages use zoom. They repeated the same results twice on each build. Most compare values which should not change with zoom, such as `offsetWidth`, `clientWidth`, resize observer sizes and computed border, outline and column rule widths. They passed while Servo ignored the property and now read the scaled value. Four check the viewport inside a zoomed iframe. Upstream expects 14 of the 22 to fail. Its CI enables zoom only for `css-viewport/zoom`, so its expectations don't cover seven of the other eight. The `path-zoom.html` and `scrollTo-zoom.html` reference mismatches have not been traced.
+
+Three more pages lost assertions. `all-length-properties.html` skips a property when its setup checks fail. With zoom enabled it runs 55 of its 118 assertions. Those 55 pass, but the 63 it skips count as lost, and the failing setup check has not been traced. This pair ran on Linux x86_64, not macOS.
 
 ### Source formatting and measured revisions
 
