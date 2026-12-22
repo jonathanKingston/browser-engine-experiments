@@ -375,3 +375,18 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [validanchor](focused/validanchor.json.gz) | 19 / 22 (86.36%) | 21 / 22 (95.45%) | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [floatcolumns](focused/floatcolumns.json.gz) | 38 / 65 (58.46%) | 47 / 65 (72.31%) | 9 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | [clearcolumns](focused/clearcolumns.json.gz) | 16 / 28 (57.14%) | 18 / 28 (64.29%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [flexlines](focused/flexlines.json.gz) | 61 / 85 (71.76%) | 67 / 85 (78.82%) | 6 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [filtercss](focused/filtercss.json.gz) | 9 / 24 (37.50%) | 19 / 24 (79.17%) | 10 | 0 | 10 | 0 | 107 | 0 | 0 | 0 |
+| [classcss](focused/classcss.json.gz) | 9 / 14 (64.29%) | 11 / 14 (78.57%) | 2 | 0 | 2 | 0 | 17 | 0 | 0 | 0 |
+| [objectsize](focused/objectsize.json.gz) | 36 / 49 (73.47%) | 37 / 49 (75.51%) | 1 | 0 | 1 | 0 | 19 | 0 | 0 | 0 |
+| [svgobjectbox](focused/svgobjectbox.json.gz) | 28 / 42 (66.67%) | 29 / 42 (69.05%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [embedname](focused/embedname.json.gz) | 1 / 5 (20.00%) | 1 / 5 (20.00%) | 0 | 0 | 0 | 0 | 38 | 0 | 0 | 0 |
+| [nameditem](focused/nameditem.json.gz) | 14 / 25 (56.00%) | 21 / 25 (84.00%) | 7 | 0 | 4 | 0 | 38 | 0 | 0 | 0 |
+| [weakcursor](focused/weakcursor.json.gz) | 14 / 17 (82.35%) | 14 / 17 (82.35%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [namedidentity](focused/namedidentity.json.gz) | 7 / 9 (77.78%) | 9 / 9 (100.00%) | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
+| [pipechunks](focused/pipechunks.json.gz) | 10 / 17 (58.82%) | 16 / 17 (94.12%) | 6 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
+| [wdactive](focused/wdactive.json.gz) | 6 / 9 (66.67%) | 8 / 9 (88.89%) | 2 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
+| [wdcaret](focused/wdcaret.json.gz) | 571 / 785 (72.74%) | 572 / 785 (72.87%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,070 / 1,706 (62.72%) | 58 | 0 | 23 | 0 | 1,813 | 19 | 0 | 0 |
+| [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 20 | 53 | 0 | 0 |
+| [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,107 / 1,706 (64.89%) | 39 | 2 | 23 | 2 | 306 | 2 | 0 | 0 |
