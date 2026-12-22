@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_dashboard import build, estimate, run_summary, write
+from servo_dashboard import build, estimate, priority_changes, run_summary, write
 from servo_score import DATA, PINS, PRODUCTS, RESULTS
 
 
@@ -41,6 +41,12 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(estimate(results, 1, 3, measured, statuses),
                          {"a": "PASS", "b": "PASS", "c": "PASS", "d": "FAIL"})
         self.assertEqual(results["a"], "FAIL")
+
+    def test_equal_gains_and_losses_keep_their_own_urls(self):
+        priority = {"fixed", "lost", "stable"}
+        latest = {"lost", "stable", "outside"}
+        ahead = {"fixed", "stable", "extra"}
+        self.assertEqual(priority_changes(priority, latest, ahead), ({"fixed"}, {"lost"}))
 
     def test_saved_results_add_up(self):
         data = build()
@@ -104,6 +110,11 @@ class DashboardTests(unittest.TestCase):
         for rows in (data["areas"], data["tops"]):
             left = {key: sum(row[key] for row in rows) for key in rows[0] if key != "name"}
             self.assertEqual(left["expected"], waiting["passed"])
+            for row in rows:
+                misses = row["priority"] - row["priority_pass"]
+                self.assertLessEqual(row["priority_fixed"], misses)
+                self.assertLessEqual(row["priority_lost"], row["priority_pass"])
+                self.assertEqual(row["priority_left"], misses - row["priority_fixed"] + row["priority_lost"])
             self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
             self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
                              [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
