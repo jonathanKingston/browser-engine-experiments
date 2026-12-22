@@ -4,7 +4,7 @@
 
 The last 2,500 pages also compared the final layout with one rebuilt from nothing. A box that moves was left stale by incremental layout. This needs no reference browser, but it cannot tell which of the two layouts is right.
 
-The first run used stage 393, `nthof`, on Servo `d7997db411`. Stages 849 to 856 fix what was still failing at stage 848. All 13 original pages, and two smaller ones written while finding the causes, now finish with the same layout as a fresh one.
+The first run used stage 393, `nthof`, on Servo `d7997db411`. The eight stages from `motionscale` to `iframeinsert` fix what was still failing at `webcodecsaudiodecoder`. All 13 original pages, and two smaller ones written while finding the causes, now finish with the same layout as a fresh one. The [measurement notes](../../notes/fuzzing.md) have the WPT comparison.
 
 ## Causes and fixes
 
