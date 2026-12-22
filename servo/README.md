@@ -1407,3 +1407,18 @@ Stages 820–823 were tested after this cutoff. They recover stalled script navi
 The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
 
 All six shards used the existing d7997db4 Servo pin, c154e12b61 WPT pin, macOS build, dummy media backend and experimental settings. Upstream rebase checks are recorded separately.
+
+## Full run through stage 825
+
+The [containershorthand report](results/full/containershorthand.json.xz) covers all 128,648 URLs on WPT `c154e12b61`. Servo passed 100,859 (78.40%). Compared with stage 819, 29 pages gained a pass and 17 lost one. Passing assertions gained 248 and lost 71. The Chrome and Safari priority group gained 14 and lost 11, reaching 86,392 of 95,184.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| Both Firefox and Safari | 94,029 | 86,236 | 12 | 12 | 7,793 |
+| Either Firefox or Safari | 112,894 | 98,867 | 24 | 16 | 14,027 |
+
+All six shards used macOS arm64, experimental features and dummy media. Stage 819 used Servo `d7997db411` and stage 825 used `875075355c`. The comparison includes the upstream revision change. It does not isolate the effect of the six added stages.
+
+WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
+
+The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
