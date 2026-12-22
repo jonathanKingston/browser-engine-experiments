@@ -1,0 +1,1708 @@
+Subject: [PATCH] servo: Encode video in the GStreamer backend
+
+diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
+index 684434902244b64cfdee4e5997690fc687adb372..8a8eb1b3b13ce1c35abdc5ff8c3e3064fbceec94 100644
+--- a/components/media/backends/gstreamer/lib.rs
++++ b/components/media/backends/gstreamer/lib.rs
+@@ -14,7 +14,9 @@ pub mod player;
+ mod registry_scanner;
+ mod render;
+ mod source;
++mod video_codec;
+ mod video_decoder;
++mod video_encoder;
+ pub mod webrtc;
+ 
+ use std::collections::HashMap;
+@@ -32,7 +34,10 @@ use log::warn;
+ use media_stream::GStreamerMediaStream;
+ use registry_scanner::GSTREAMER_REGISTRY_SCANNER;
+ use servo_base::generic_channel::GenericCallback;
+-use servo_media::video_codec::{VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback};
++use servo_media::video_codec::{
++    VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback, VideoEncoder, VideoEncoderConfig,
++    VideoEncoderOutputCallback,
++};
+ use servo_media::{Backend, BackendDeInit, BackendInit, MediaInstanceError, SupportsMediaType};
+ use servo_media_audio::context::{AudioContext, AudioContextOptions};
+ use servo_media_audio::decoder::AudioDecoder;
+@@ -320,6 +325,20 @@ impl Backend for GStreamerBackend {
+         )?))
+     }
+ 
++    fn is_video_encoder_supported(&self, config: &VideoEncoderConfig) -> bool {
++        video_encoder::find_encoder(config).is_some()
++    }
++
++    fn create_video_encoder(
++        &self,
++        config: &VideoEncoderConfig,
++        output: VideoEncoderOutputCallback,
++    ) -> Option<Box<dyn VideoEncoder>> {
++        Some(Box::new(video_encoder::GStreamerVideoEncoder::new(
++            config, output,
++        )?))
++    }
++
+     fn set_capture_mocking(&self, mock: bool) {
+         self.capture_mocking.store(mock, Ordering::Release)
+     }
+diff --git a/components/media/backends/gstreamer/video_codec.rs b/components/media/backends/gstreamer/video_codec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..099ec2e181d8a3970169eff5ae122464243db9e1
+--- /dev/null
++++ b/components/media/backends/gstreamer/video_codec.rs
+@@ -0,0 +1,318 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! What the video decoder and the video encoder share.
++
++use std::sync::mpsc::{self, Sender};
++use std::thread;
++
++use euclid::default::Rect;
++use gstreamer::prelude::*;
++use gstreamer_video::{VideoColorimetry, VideoFormat};
++use log::warn;
++use pixels::{
++    CombinedBufferLayout, VideoColorPrimaries, VideoColorSpace, VideoMatrixCoefficients,
++    VideoPixelFormat, VideoPlaneLayout, VideoTransferCharacteristics,
++};
++use servo_media::video_codec::{VideoCodecDoneCallback, VideoCodecError};
++
++/// The formats that codecs can use, and what they are in WebCodecs. GBR has the matrix
++/// coefficients that make it the same as 4:4:4 Y'CbCr.
++pub(crate) const FORMATS: [(VideoFormat, VideoPixelFormat); 13] = [
++    (VideoFormat::I420, VideoPixelFormat::I420),
++    (VideoFormat::Nv12, VideoPixelFormat::NV12),
++    (VideoFormat::Y42b, VideoPixelFormat::I422),
++    (VideoFormat::Y444, VideoPixelFormat::I444),
++    (VideoFormat::Gbr, VideoPixelFormat::I444),
++    (VideoFormat::I42010le, VideoPixelFormat::I420P10),
++    (VideoFormat::I42210le, VideoPixelFormat::I422P10),
++    (VideoFormat::Y44410le, VideoPixelFormat::I444P10),
++    (VideoFormat::Gbr10le, VideoPixelFormat::I444P10),
++    (VideoFormat::I42012le, VideoPixelFormat::I420P12),
++    (VideoFormat::I42212le, VideoPixelFormat::I422P12),
++    (VideoFormat::Y44412le, VideoPixelFormat::I444P12),
++    (VideoFormat::Gbr12le, VideoPixelFormat::I444P12),
++];
++
++pub(crate) const H264_CAPS: &str = "video/x-h264";
++pub(crate) const H264_PARSER: &str = "h264parse";
++
++/// The name of the caps that carry the timestamp and duration of the input of a codec to its output.
++pub(crate) const TIMESTAMP_CAPS: &str = "timestamp/x-webcodecs";
++
++/// Runs requests in a [`CodecThread`].
++pub(crate) trait Codec {
++    type Input;
++
++    fn process(&mut self, input: Self::Input) -> Result<(), VideoCodecError>;
++    fn flush(&mut self) -> Result<(), VideoCodecError>;
++}
++
++enum Request<Input> {
++    Process(Input, VideoCodecDoneCallback),
++    Flush(VideoCodecDoneCallback),
++}
++
++/// Sends requests to a thread that owns the pipeline, because creating, using and destroying it
++/// all take a while.
++pub(crate) struct CodecThread<Input> {
++    requests: Sender<Request<Input>>,
++}
++
++impl<Input: Send + 'static> CodecThread<Input> {
++    /// Starts a thread that runs requests until this is dropped or there is an error.
++    pub(crate) fn new<C: Codec<Input = Input>>(
++        name: &'static str,
++        create: impl FnOnce() -> Result<C, VideoCodecError> + Send + 'static,
++        on_error: impl Fn(VideoCodecError) + Send + 'static,
++    ) -> Option<Self> {
++        let (requests, receiver) = mpsc::channel();
++        let run = move || {
++            let mut codec = create();
++            for request in receiver {
++                let (result, done) = match (&mut codec, request) {
++                    (Ok(codec), Request::Process(input, done)) => (codec.process(input), done),
++                    (Ok(codec), Request::Flush(done)) => (codec.flush(), done),
++                    (Err(error), Request::Process(_, done) | Request::Flush(done)) => {
++                        (Err(error.clone()), done)
++                    },
++                };
++                let failed = result.is_err();
++                if let Err(error) = result {
++                    warn!("{name} failed: {}", error.0);
++                    on_error(error);
++                }
++                done();
++                if failed {
++                    return;
++                }
++            }
++        };
++        thread::Builder::new()
++            .name(name.to_owned())
++            .spawn(run)
++            .inspect_err(|error| warn!("Failed to start a {name} thread: {error}"))
++            .ok()?;
++        Some(Self { requests })
++    }
++
++    // The thread only stops receiving after it reported an error.
++
++    pub(crate) fn process(&self, input: Input, done: VideoCodecDoneCallback) {
++        let _ = self.requests.send(Request::Process(input, done));
++    }
++
++    pub(crate) fn flush(&self, done: VideoCodecDoneCallback) {
++        let _ = self.requests.send(Request::Flush(done));
++    }
++}
++
++/// A running pipeline without an `appsrc`: data is pushed into the first element by the thread that
++/// owns this. When that returns, the pipeline is done with the data, and any error is known.
++pub(crate) struct CodecPipeline {
++    pipeline: gstreamer::Pipeline,
++    bus: gstreamer::Bus,
++    /// The pad that is linked to the first element.
++    source: gstreamer::Pad,
++}
++
++impl CodecPipeline {
++    pub(crate) fn new(
++        pipeline: gstreamer::Pipeline,
++        first: &gstreamer::Element,
++        caps: &gstreamer::Caps,
++    ) -> Result<Self, VideoCodecError> {
++        let source = gstreamer::Pad::new(gstreamer::PadDirection::Src);
++        source.set_active(true).map_err(to_error)?;
++        let first_sink = first
++            .static_pad("sink")
++            .ok_or_else(|| VideoCodecError("The codec has no sink pad".to_owned()))?;
++        source.link(&first_sink).map_err(to_error)?;
++
++        let bus = pipeline.bus().expect("Pipelines always have a bus");
++        let this = Self {
++            pipeline,
++            bus,
++            source,
++        };
++        this.pipeline
++            .set_state(gstreamer::State::Playing)
++            .map_err(to_error)?;
++        this.push_event(gstreamer::event::StreamStart::new("webcodecs"))?;
++        this.push_event(gstreamer::event::Caps::new(caps))?;
++        this.push_segment()?;
++        Ok(this)
++    }
++
++    pub(crate) fn push_buffer(&self, buffer: gstreamer::Buffer) -> Result<(), VideoCodecError> {
++        let result = self.source.push(buffer);
++        self.check_bus()?;
++        result.map(|_| ()).map_err(to_error)
++    }
++
++    pub(crate) fn push_segment(&self) -> Result<(), VideoCodecError> {
++        self.push_event(gstreamer::event::Segment::new(
++            &gstreamer::FormattedSegment::<gstreamer::ClockTime>::new(),
++        ))
++    }
++
++    pub(crate) fn push_event(&self, event: gstreamer::Event) -> Result<(), VideoCodecError> {
++        let event_type = event.type_();
++        let handled = self.source.push_event(event);
++        self.check_bus()?;
++        if !handled {
++            return Err(VideoCodecError(format!(
++                "The codec did not handle {event_type:?}"
++            )));
++        }
++        Ok(())
++    }
++
++    /// Empties the bus, and returns the first error in it.
++    fn check_bus(&self) -> Result<(), VideoCodecError> {
++        let mut result = Ok(());
++        while let Some(message) = self.bus.pop() {
++            if let gstreamer::MessageView::Error(error) = message.view() &&
++                result.is_ok()
++            {
++                result = Err(to_error(error.error()));
++            }
++        }
++        result
++    }
++}
++
++impl Drop for CodecPipeline {
++    fn drop(&mut self) {
++        if let Err(error) = self.pipeline.set_state(gstreamer::State::Null) {
++            warn!("Failed to stop a video codec: {error}");
++        }
++    }
++}
++
++pub(crate) fn to_error(error: impl ToString) -> VideoCodecError {
++    VideoCodecError(error.to_string())
++}
++
++/// Attaches `timestamp`, which has [`TIMESTAMP_CAPS`], to `buffer`. Codecs copy it to their output.
++pub(crate) fn add_timestamp(buffer: &mut gstreamer::BufferRef, timestamp: &gstreamer::Caps) {
++    gstreamer::ReferenceTimestampMeta::add(
++        buffer,
++        timestamp,
++        gstreamer::ClockTime::ZERO,
++        gstreamer::ClockTime::NONE,
++    );
++}
++
++/// Returns what [`add_timestamp`] attached to the input that `buffer` was made from.
++pub(crate) fn timestamp_structure(buffer: &gstreamer::BufferRef) -> Option<gstreamer::Structure> {
++    buffer
++        .iter_meta::<gstreamer::ReferenceTimestampMeta>()
++        .filter_map(|meta| meta.reference_owned().structure(0).map(|s| s.to_owned()))
++        .find(|structure| structure.name() == TIMESTAMP_CAPS)
++}
++
++/// The layout of a buffer with `rect` of a picture.
++pub(crate) fn buffer_layout(
++    format: VideoPixelFormat,
++    rect: Rect<u32>,
++    offsets: &[usize],
++    strides: &[i32],
++) -> Option<CombinedBufferLayout> {
++    let planes = offsets
++        .iter()
++        .zip(strides)
++        .map(|(offset, stride)| {
++            Some(VideoPlaneLayout {
++                offset: (*offset).try_into().ok()?,
++                stride: (*stride).try_into().ok()?,
++            })
++        })
++        .collect::<Option<Vec<_>>>()?;
++    CombinedBufferLayout::new(format, rect, Some(&planes))
++}
++
++/// If the encoded data does not describe its colors, then this is a guess that GStreamer makes from
++/// the size of the picture.
++pub(crate) fn color_space(colorimetry: &VideoColorimetry) -> VideoColorSpace {
++    use gstreamer_video::{
++        VideoColorMatrix as Matrix, VideoColorPrimaries as Primaries, VideoColorRange as Range,
++        VideoTransferFunction as Transfer,
++    };
++    VideoColorSpace {
++        primaries: match colorimetry.primaries() {
++            Primaries::Bt709 => Some(VideoColorPrimaries::Bt709),
++            Primaries::Bt470bg => Some(VideoColorPrimaries::Bt470bg),
++            Primaries::Smpte170m => Some(VideoColorPrimaries::Smpte170m),
++            Primaries::Bt2020 => Some(VideoColorPrimaries::Bt2020),
++            Primaries::Smpteeg432 => Some(VideoColorPrimaries::Smpte432),
++            _ => None,
++        },
++        transfer: match colorimetry.transfer() {
++            // The transfer functions of BT.2020 are the one of BT.709, with more precision.
++            Transfer::Bt709 | Transfer::Bt202010 | Transfer::Bt202012 => {
++                Some(VideoTransferCharacteristics::Bt709)
++            },
++            Transfer::Bt601 => Some(VideoTransferCharacteristics::Smpte170m),
++            Transfer::Srgb => Some(VideoTransferCharacteristics::Iec6196621),
++            Transfer::Gamma10 => Some(VideoTransferCharacteristics::Linear),
++            Transfer::Smpte2084 => Some(VideoTransferCharacteristics::Pq),
++            Transfer::AribStdB67 => Some(VideoTransferCharacteristics::Hlg),
++            _ => None,
++        },
++        matrix: match colorimetry.matrix() {
++            Matrix::Rgb => Some(VideoMatrixCoefficients::Rgb),
++            Matrix::Bt709 => Some(VideoMatrixCoefficients::Bt709),
++            Matrix::Bt601 => Some(VideoMatrixCoefficients::Smpte170m),
++            Matrix::Bt2020 => Some(VideoMatrixCoefficients::Bt2020Ncl),
++            _ => None,
++        },
++        full_range: match colorimetry.range() {
++            Range::Range0_255 => Some(true),
++            Range::Range16_235 => Some(false),
++            _ => None,
++        },
++    }
++}
++
++/// The opposite of [`color_space`].
++pub(crate) fn colorimetry(color_space: &VideoColorSpace) -> VideoColorimetry {
++    use gstreamer_video::{
++        VideoColorMatrix as Matrix, VideoColorPrimaries as Primaries, VideoColorRange as Range,
++        VideoTransferFunction as Transfer,
++    };
++    VideoColorimetry::new(
++        match color_space.full_range {
++            Some(true) => Range::Range0_255,
++            Some(false) => Range::Range16_235,
++            None => Range::Unknown,
++        },
++        match color_space.matrix {
++            Some(VideoMatrixCoefficients::Rgb) => Matrix::Rgb,
++            Some(VideoMatrixCoefficients::Bt709) => Matrix::Bt709,
++            Some(VideoMatrixCoefficients::Bt470bg | VideoMatrixCoefficients::Smpte170m) => {
++                Matrix::Bt601
++            },
++            Some(VideoMatrixCoefficients::Bt2020Ncl) => Matrix::Bt2020,
++            None => Matrix::Unknown,
++        },
++        match color_space.transfer {
++            Some(VideoTransferCharacteristics::Bt709) => Transfer::Bt709,
++            Some(VideoTransferCharacteristics::Smpte170m) => Transfer::Bt601,
++            Some(VideoTransferCharacteristics::Iec6196621) => Transfer::Srgb,
++            Some(VideoTransferCharacteristics::Linear) => Transfer::Gamma10,
++            Some(VideoTransferCharacteristics::Pq) => Transfer::Smpte2084,
++            Some(VideoTransferCharacteristics::Hlg) => Transfer::AribStdB67,
++            None => Transfer::Unknown,
++        },
++        match color_space.primaries {
++            Some(VideoColorPrimaries::Bt709) => Primaries::Bt709,
++            Some(VideoColorPrimaries::Bt470bg) => Primaries::Bt470bg,
++            Some(VideoColorPrimaries::Smpte170m) => Primaries::Smpte170m,
++            Some(VideoColorPrimaries::Bt2020) => Primaries::Bt2020,
++            Some(VideoColorPrimaries::Smpte432) => Primaries::Smpteeg432,
++            None => Primaries::Unknown,
++        },
++    )
++}
+diff --git a/components/media/backends/gstreamer/video_decoder.rs b/components/media/backends/gstreamer/video_decoder.rs
+index cd9e84e314dbc4b57a030b4d2f73fa2ade002f78..33b4e9027f168ff22dd300eec01e8fd72ef8cd2d 100644
+--- a/components/media/backends/gstreamer/video_decoder.rs
++++ b/components/media/backends/gstreamer/video_decoder.rs
+@@ -2,47 +2,22 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::sync::mpsc::{self, Receiver, Sender};
+ use std::sync::{Arc, Mutex};
+-use std::thread;
+ 
+ use euclid::default::{Rect, Size2D};
+ use gstreamer::prelude::*;
+ use gstreamer_app::{AppSink, AppSinkCallbacks};
+-use gstreamer_video::{VideoColorimetry, VideoFormat, VideoInfo, VideoMeta};
+-use log::warn;
+-use pixels::{
+-    CombinedBufferLayout, VideoColorPrimaries, VideoColorSpace, VideoFrameData,
+-    VideoMatrixCoefficients, VideoPixelFormat, VideoPlaneLayout, VideoTransferCharacteristics,
+-};
++use gstreamer_video::{VideoInfo, VideoMeta};
++use pixels::{VideoFrameData, VideoPixelFormat};
+ use servo_media::video_codec::{
+     DecodedVideoFrame, EncodedVideoChunk, HardwareAcceleration, VideoCodec, VideoCodecDoneCallback,
+     VideoCodecError, VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback,
+ };
+ 
+-/// The formats that decoders can output, and what they are in WebCodecs. GBR has the matrix
+-/// coefficients that make it the same as 4:4:4 Y'CbCr.
+-const FORMATS: [(VideoFormat, VideoPixelFormat); 13] = [
+-    (VideoFormat::I420, VideoPixelFormat::I420),
+-    (VideoFormat::Nv12, VideoPixelFormat::NV12),
+-    (VideoFormat::Y42b, VideoPixelFormat::I422),
+-    (VideoFormat::Y444, VideoPixelFormat::I444),
+-    (VideoFormat::Gbr, VideoPixelFormat::I444),
+-    (VideoFormat::I42010le, VideoPixelFormat::I420P10),
+-    (VideoFormat::I42210le, VideoPixelFormat::I422P10),
+-    (VideoFormat::Y44410le, VideoPixelFormat::I444P10),
+-    (VideoFormat::Gbr10le, VideoPixelFormat::I444P10),
+-    (VideoFormat::I42012le, VideoPixelFormat::I420P12),
+-    (VideoFormat::I42212le, VideoPixelFormat::I422P12),
+-    (VideoFormat::Y44412le, VideoPixelFormat::I444P12),
+-    (VideoFormat::Gbr12le, VideoPixelFormat::I444P12),
+-];
+-
+-const H264_CAPS: &str = "video/x-h264";
+-const H264_PARSER: &str = "h264parse";
+-
+-/// The name of the caps that carry the timestamp and duration of a chunk to its frame.
+-const TIMESTAMP_CAPS: &str = "timestamp/x-webcodecs";
++use crate::video_codec::{
++    Codec, CodecPipeline, CodecThread, FORMATS, H264_CAPS, H264_PARSER, TIMESTAMP_CAPS,
++    add_timestamp, buffer_layout, color_space, timestamp_structure, to_error,
++};
+ 
+ /// The caps of the raw video whose format satisfies `filter`.
+ fn raw_caps(filter: impl Fn(VideoPixelFormat) -> bool) -> gstreamer::Caps {
+@@ -115,15 +90,8 @@ pub(crate) fn find_decoder(config: &VideoDecoderConfig) -> Option<gstreamer::Ele
+     })
+ }
+ 
+-enum Request {
+-    Decode(EncodedVideoChunk, VideoCodecDoneCallback),
+-    Flush(VideoCodecDoneCallback),
+-}
+-
+-/// Sends requests to a thread that owns the pipeline, because creating, using and destroying it
+-/// all take a while.
+ pub(crate) struct GStreamerVideoDecoder {
+-    requests: Sender<Request>,
++    thread: CodecThread<EncodedVideoChunk>,
+ }
+ 
+ impl GStreamerVideoDecoder {
+@@ -133,66 +101,30 @@ impl GStreamerVideoDecoder {
+     ) -> Option<Self> {
+         let factory = find_decoder(config)?;
+         let config = config.clone();
+-        let (requests, receiver) = mpsc::channel();
+-        thread::Builder::new()
+-            .name("VideoDecoder".to_owned())
+-            .spawn(move || run(factory, config, output, receiver))
+-            .inspect_err(|error| warn!("Failed to start a video decoder thread: {error}"))
+-            .ok()?;
+-        Some(Self { requests })
++        let output = Arc::new(Mutex::new(output));
++        let error_output = output.clone();
++        let thread = CodecThread::new(
++            "VideoDecoder",
++            move || DecoderPipeline::new(&factory, &config, output),
++            move |error| error_output.lock().unwrap()(Err(error)),
++        )?;
++        Some(Self { thread })
+     }
+ }
+ 
+ impl VideoDecoder for GStreamerVideoDecoder {
+-    // The thread only stops receiving after it reported an error.
+-
+     fn decode(&self, chunk: EncodedVideoChunk, done: VideoCodecDoneCallback) {
+-        let _ = self.requests.send(Request::Decode(chunk, done));
++        self.thread.process(chunk, done);
+     }
+ 
+     fn flush(&self, done: VideoCodecDoneCallback) {
+-        let _ = self.requests.send(Request::Flush(done));
+-    }
+-}
+-
+-/// Runs requests until the [`GStreamerVideoDecoder`] is dropped or there is an error.
+-fn run(
+-    factory: gstreamer::ElementFactory,
+-    config: VideoDecoderConfig,
+-    output: VideoDecoderOutputCallback,
+-    requests: Receiver<Request>,
+-) {
+-    let output = Arc::new(Mutex::new(output));
+-    let mut pipeline = DecoderPipeline::new(&factory, &config, output.clone());
+-    for request in requests {
+-        let (result, done) = match (&mut pipeline, request) {
+-            (Ok(pipeline), Request::Decode(chunk, done)) => (pipeline.decode(chunk), done),
+-            (Ok(pipeline), Request::Flush(done)) => (pipeline.flush(), done),
+-            (Err(error), Request::Decode(_, done) | Request::Flush(done)) => {
+-                (Err(error.clone()), done)
+-            },
+-        };
+-        let failed = result.is_err();
+-        if let Err(error) = result {
+-            warn!("Video decoder failed: {}", error.0);
+-            output.lock().unwrap()(Err(error));
+-        }
+-        done();
+-        if failed {
+-            return;
+-        }
++        self.thread.flush(done);
+     }
+ }
+ 
+ /// A decoder element, and the `appsink` that receives its output.
+-///
+-/// There is no `appsrc`: chunks are pushed into the decoder by the thread that owns this. When that
+-/// returns, the decoder is done with the chunk, and any error is known.
+ struct DecoderPipeline {
+-    pipeline: gstreamer::Pipeline,
+-    bus: gstreamer::Bus,
+-    /// The pad that is linked to the decoder, or to the parser before it.
+-    source: gstreamer::Pad,
++    pipeline: CodecPipeline,
+     /// Whether every chunk must start with a start code.
+     is_annex_b: bool,
+     /// How many chunks were decoded so far.
+@@ -270,31 +202,18 @@ impl DecoderPipeline {
+             parser
+         };
+ 
+-        let source = gstreamer::Pad::new(gstreamer::PadDirection::Src);
+-        source.set_active(true).map_err(to_error)?;
+-        let first_sink = first
+-            .static_pad("sink")
+-            .ok_or_else(|| VideoCodecError("The decoder has no sink pad".to_owned()))?;
+-        source.link(&first_sink).map_err(to_error)?;
+-
+-        let bus = pipeline.bus().expect("Pipelines always have a bus");
+-        let this = Self {
+-            pipeline,
+-            bus,
+-            source,
++        Ok(Self {
++            pipeline: CodecPipeline::new(pipeline, &first, &caps)?,
+             is_annex_b: config.codec == VideoCodec::H264 && config.description.is_none(),
+             chunk_count: 0,
+-        };
+-        this.pipeline
+-            .set_state(gstreamer::State::Playing)
+-            .map_err(to_error)?;
+-        this.push_event(gstreamer::event::StreamStart::new("webcodecs"))?;
+-        this.push_event(gstreamer::event::Caps::new(&caps))?;
+-        this.push_segment()?;
+-        Ok(this)
++        })
+     }
++}
++
++impl Codec for DecoderPipeline {
++    type Input = EncodedVideoChunk;
+ 
+-    fn decode(&mut self, chunk: EncodedVideoChunk) -> Result<(), VideoCodecError> {
++    fn process(&mut self, chunk: EncodedVideoChunk) -> Result<(), VideoCodecError> {
+         // Decoders ignore these.
+         if chunk.data.is_empty() {
+             return Err(VideoCodecError("The chunk is empty".to_owned()));
+@@ -317,70 +236,26 @@ impl DecoderPipeline {
+         {
+             let buffer = buffer.get_mut().expect("This is the only reference");
+             buffer.set_pts(gstreamer::ClockTime::from_mseconds(self.chunk_count));
+-            gstreamer::ReferenceTimestampMeta::add(
+-                buffer,
+-                &timestamp,
+-                gstreamer::ClockTime::ZERO,
+-                gstreamer::ClockTime::NONE,
+-            );
++            add_timestamp(buffer, &timestamp);
+             if !chunk.is_key {
+                 buffer.set_flags(gstreamer::BufferFlags::DELTA_UNIT);
+             }
+         }
+         self.chunk_count += 1;
+ 
+-        let result = self.source.push(buffer);
+-        self.check_bus()?;
+-        result.map(|_| ()).map_err(to_error)
++        self.pipeline.push_buffer(buffer)
+     }
+ 
+     fn flush(&mut self) -> Result<(), VideoCodecError> {
+         // Decoders output everything before they let this event through.
+-        self.push_event(gstreamer::event::Eos::new())?;
++        self.pipeline.push_event(gstreamer::event::Eos::new())?;
+ 
+         // Make the pipeline accept data again.
+-        self.push_event(gstreamer::event::FlushStart::new())?;
+-        self.push_event(gstreamer::event::FlushStop::new(true))?;
+-        self.push_segment()
+-    }
+-
+-    fn push_segment(&self) -> Result<(), VideoCodecError> {
+-        self.push_event(gstreamer::event::Segment::new(
+-            &gstreamer::FormattedSegment::<gstreamer::ClockTime>::new(),
+-        ))
+-    }
+-
+-    fn push_event(&self, event: gstreamer::Event) -> Result<(), VideoCodecError> {
+-        let event_type = event.type_();
+-        let handled = self.source.push_event(event);
+-        self.check_bus()?;
+-        if !handled {
+-            return Err(VideoCodecError(format!(
+-                "The decoder did not handle {event_type:?}"
+-            )));
+-        }
+-        Ok(())
+-    }
+-
+-    /// Empties the bus, and returns the first error in it.
+-    fn check_bus(&self) -> Result<(), VideoCodecError> {
+-        let mut result = Ok(());
+-        while let Some(message) = self.bus.pop() {
+-            if let gstreamer::MessageView::Error(error) = message.view() &&
+-                result.is_ok()
+-            {
+-                result = Err(to_error(error.error()));
+-            }
+-        }
+-        result
+-    }
+-}
+-
+-impl Drop for DecoderPipeline {
+-    fn drop(&mut self) {
+-        if let Err(error) = self.pipeline.set_state(gstreamer::State::Null) {
+-            warn!("Failed to stop a video decoder: {error}");
+-        }
++        self.pipeline
++            .push_event(gstreamer::event::FlushStart::new())?;
++        self.pipeline
++            .push_event(gstreamer::event::FlushStop::new(true))?;
++        self.pipeline.push_segment()
+     }
+ }
+ 
+@@ -390,10 +265,6 @@ fn starts_with_start_code(data: &[u8]) -> bool {
+     zeros >= 2 && data.get(zeros) == Some(&1)
+ }
+ 
+-fn to_error(error: impl ToString) -> VideoCodecError {
+-    VideoCodecError(error.to_string())
+-}
+-
+ /// Copies the picture of `sample`. Returns `None` if it is not what the caps say.
+ fn frame_from_sample(sample: &gstreamer::Sample) -> Option<DecodedVideoFrame> {
+     let info = VideoInfo::from_caps(sample.caps()?).ok()?;
+@@ -408,27 +279,14 @@ fn frame_from_sample(sample: &gstreamer::Sample) -> Option<DecodedVideoFrame> {
+         Some(meta) => (meta.offset(), meta.stride()),
+         None => (info.offset(), info.stride()),
+     };
+-    let planes = offsets
+-        .iter()
+-        .zip(strides)
+-        .map(|(offset, stride)| {
+-            Some(VideoPlaneLayout {
+-                offset: (*offset).try_into().ok()?,
+-                stride: (*stride).try_into().ok()?,
+-            })
+-        })
+-        .collect::<Option<Vec<_>>>()?;
+     let rect = Rect::from_size(Size2D::new(info.width(), info.height()));
+-    let layout = CombinedBufferLayout::new(format, rect, Some(&planes))?;
++    let layout = buffer_layout(format, rect, offsets, strides)?;
+     let pixels = buffer.map_readable().ok()?;
+     if pixels.len() < layout.allocation_size() as usize {
+         return None;
+     }
+ 
+-    let timestamp = buffer
+-        .iter_meta::<gstreamer::ReferenceTimestampMeta>()
+-        .filter_map(|meta| meta.reference_owned().structure(0).map(|s| s.to_owned()))
+-        .find(|structure| structure.name() == TIMESTAMP_CAPS)?;
++    let timestamp = timestamp_structure(buffer)?;
+     Some(DecodedVideoFrame {
+         data: VideoFrameData::from_buffer(
+             &pixels,
+@@ -441,46 +299,3 @@ fn frame_from_sample(sample: &gstreamer::Sample) -> Option<DecodedVideoFrame> {
+         duration: timestamp.get_optional("duration").ok()?,
+     })
+ }
+-
+-/// If the encoded data does not describe its colors, then this is a guess that GStreamer makes from
+-/// the size of the picture.
+-fn color_space(colorimetry: &VideoColorimetry) -> VideoColorSpace {
+-    use gstreamer_video::{
+-        VideoColorMatrix as Matrix, VideoColorPrimaries as Primaries, VideoColorRange as Range,
+-        VideoTransferFunction as Transfer,
+-    };
+-    VideoColorSpace {
+-        primaries: match colorimetry.primaries() {
+-            Primaries::Bt709 => Some(VideoColorPrimaries::Bt709),
+-            Primaries::Bt470bg => Some(VideoColorPrimaries::Bt470bg),
+-            Primaries::Smpte170m => Some(VideoColorPrimaries::Smpte170m),
+-            Primaries::Bt2020 => Some(VideoColorPrimaries::Bt2020),
+-            Primaries::Smpteeg432 => Some(VideoColorPrimaries::Smpte432),
+-            _ => None,
+-        },
+-        transfer: match colorimetry.transfer() {
+-            // The transfer functions of BT.2020 are the one of BT.709, with more precision.
+-            Transfer::Bt709 | Transfer::Bt202010 | Transfer::Bt202012 => {
+-                Some(VideoTransferCharacteristics::Bt709)
+-            },
+-            Transfer::Bt601 => Some(VideoTransferCharacteristics::Smpte170m),
+-            Transfer::Srgb => Some(VideoTransferCharacteristics::Iec6196621),
+-            Transfer::Gamma10 => Some(VideoTransferCharacteristics::Linear),
+-            Transfer::Smpte2084 => Some(VideoTransferCharacteristics::Pq),
+-            Transfer::AribStdB67 => Some(VideoTransferCharacteristics::Hlg),
+-            _ => None,
+-        },
+-        matrix: match colorimetry.matrix() {
+-            Matrix::Rgb => Some(VideoMatrixCoefficients::Rgb),
+-            Matrix::Bt709 => Some(VideoMatrixCoefficients::Bt709),
+-            Matrix::Bt601 => Some(VideoMatrixCoefficients::Smpte170m),
+-            Matrix::Bt2020 => Some(VideoMatrixCoefficients::Bt2020Ncl),
+-            _ => None,
+-        },
+-        full_range: match colorimetry.range() {
+-            Range::Range0_255 => Some(true),
+-            Range::Range16_235 => Some(false),
+-            _ => None,
+-        },
+-    }
+-}
+diff --git a/components/media/backends/gstreamer/video_encoder.rs b/components/media/backends/gstreamer/video_encoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..992036fb8ff6da7c52956ff0b99059c134caaf43
+--- /dev/null
++++ b/components/media/backends/gstreamer/video_encoder.rs
+@@ -0,0 +1,825 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::{Arc, Mutex};
++
++use glib::ValueArray;
++use gstreamer::prelude::*;
++use gstreamer_app::{AppSink, AppSinkCallbacks};
++use gstreamer_video::{DownstreamForceKeyUnitEvent, VideoFormat, VideoInfo};
++use pixels::{
++    VideoColorPrimaries, VideoColorSpace, VideoFrameData, VideoMatrixCoefficients,
++    VideoPixelFormat, VideoTransferCharacteristics,
++};
++use servo_media::video_codec::{
++    EncodedVideoChunk, EncodedVideoFrame, RawVideoFrame, VideoCodec, VideoCodecDoneCallback,
++    VideoCodecError, VideoEncoder, VideoEncoderBitrateMode, VideoEncoderConfig,
++    VideoEncoderOutputCallback,
++};
++
++use crate::video_codec::{
++    Codec, CodecPipeline, CodecThread, FORMATS, H264_CAPS, H264_PARSER, TIMESTAMP_CAPS,
++    add_timestamp, buffer_layout, colorimetry, timestamp_structure, to_error,
++};
++
++const VP8_ENCODER: &str = "vp8enc";
++const VP9_ENCODER: &str = "vp9enc";
++const AV1_ENCODER: &str = "av1enc";
++const OPENH264_ENCODER: &str = "openh264enc";
++const X264_ENCODER: &str = "x264enc";
++
++/// Key frames are only wanted where the page asks for them, so this is out of reach. Not every
++/// encoder accepts larger numbers.
++const MAX_KEY_FRAME_DISTANCE: &str = "1000000";
++
++/// The range of the quantizers of [`VP9_ENCODER`] and [`AV1_ENCODER`]. Each stands for an index in
++/// the encoded data, see [`quantizer_from_index`].
++const MAX_QUANTIZER: u8 = 63;
++
++/// The encoders for `codec`, with the preferred ones first.
++///
++/// These are not looked up by their rank and caps, like decoders, because each needs its own
++/// settings, and the caps do not say what else it can do.
++fn encoder_names(codec: VideoCodec) -> &'static [&'static str] {
++    match codec {
++        VideoCodec::H264 => &[OPENH264_ENCODER, X264_ENCODER],
++        VideoCodec::Vp8 => &[VP8_ENCODER],
++        VideoCodec::Vp9 => &[VP9_ENCODER],
++        VideoCodec::Av1 => &[AV1_ENCODER],
++    }
++}
++
++/// Whether the encoder can do the parts of `config` that its caps do not describe.
++fn supports_config(name: &str, config: &VideoEncoderConfig) -> bool {
++    let has_layers = config.temporal_layers > 1;
++    let has_quantizer = config.bitrate_mode == VideoEncoderBitrateMode::Quantizer;
++    match name {
++        // The quantizers of VP8 cannot be set with WebCodecs.
++        VP8_ENCODER => !has_quantizer,
++        VP9_ENCODER => !(has_quantizer && has_layers),
++        AV1_ENCODER => !has_layers && config.width >= 4 && config.height >= 4,
++        OPENH264_ENCODER => {
++            !has_layers &&
++                !has_quantizer &&
++                config.width >= 16 &&
++                config.height >= 16 &&
++                config.width as u64 * config.height as u64 <= 4096 * 2304
++        },
++        X264_ENCODER => !has_layers && !has_quantizer,
++        _ => false,
++    }
++}
++
++/// Returns the best installed encoder for `config`, if there is one.
++pub(crate) fn find_encoder(config: &VideoEncoderConfig) -> Option<gstreamer::ElementFactory> {
++    framerate(config)?;
++    for name in ["videoconvert", "videoscale"] {
++        gstreamer::ElementFactory::find(name)?;
++    }
++    if config.codec == VideoCodec::H264 {
++        gstreamer::ElementFactory::find(H264_PARSER)?;
++    }
++    let input = gstreamer::Caps::builder("video/x-raw")
++        .field("format", encoder_format(config)?.to_str())
++        .build();
++    let output = encoded_caps(config)?;
++    encoder_names(config.codec)
++        .iter()
++        .filter(|name| supports_config(name, config))
++        .filter_map(|name| gstreamer::ElementFactory::find(name))
++        .find(|factory| factory.can_sink_any_caps(&input) && factory.can_src_any_caps(&output))
++}
++
++fn is_gbr(format: VideoFormat) -> bool {
++    matches!(
++        format,
++        VideoFormat::Gbr | VideoFormat::Gbr10le | VideoFormat::Gbr12le
++    )
++}
++
++/// The format of the input of the encoder.
++fn encoder_format(config: &VideoEncoderConfig) -> Option<VideoFormat> {
++    FORMATS
++        .iter()
++        .find(|(format, pixel_format)| *pixel_format == config.format && !is_gbr(*format))
++        .map(|(format, _)| *format)
++}
++
++/// The format of `frame`, without its alpha.
++fn frame_format(frame: &VideoFrameData) -> Option<VideoFormat> {
++    let frame_format = frame.format.opaque();
++    match frame_format {
++        VideoPixelFormat::RGBX => Some(VideoFormat::Rgbx),
++        VideoPixelFormat::BGRX => Some(VideoFormat::Bgrx),
++        _ => FORMATS
++            .iter()
++            .find(|(format, pixel_format)| {
++                *pixel_format == frame_format && is_gbr(*format) == is_rgb(frame)
++            })
++            .map(|(format, _)| *format),
++    }
++}
++
++/// Whether the pixels are RGB, which 4:4:4 formats can contain too.
++fn is_rgb(frame: &VideoFrameData) -> bool {
++    let is_444 = matches!(
++        frame.format.opaque(),
++        VideoPixelFormat::I444 | VideoPixelFormat::I444P10 | VideoPixelFormat::I444P12
++    );
++    frame.format.is_rgb() ||
++        is_444 && frame.color_space.matrix == Some(VideoMatrixCoefficients::Rgb)
++}
++
++/// The color space of `frame`, with the same defaults as when it is displayed.
++fn frame_color_space(frame: &VideoFrameData) -> VideoColorSpace {
++    let is_rgb = is_rgb(frame);
++    let default = if is_rgb {
++        VideoColorSpace::SRGB
++    } else {
++        VideoColorSpace::REC709
++    };
++    let color_space = frame.color_space;
++    VideoColorSpace {
++        primaries: color_space.primaries.or(default.primaries),
++        transfer: color_space.transfer.or(default.transfer),
++        matrix: if is_rgb {
++            default.matrix
++        } else {
++            // Subsampled planes cannot contain RGB.
++            color_space
++                .matrix
++                .filter(|matrix| *matrix != VideoMatrixCoefficients::Rgb)
++                .or(default.matrix)
++        },
++        full_range: if frame.format.is_rgb() {
++            default.full_range
++        } else {
++            Some(color_space.full_range == Some(true))
++        },
++    }
++}
++
++/// The color space to encode a frame with `color_space` in.
++///
++/// Y'CbCr keeps its color space. RGB gets the matrix coefficients and range that decoders assume if
++/// the encoded data does not say, because not every codec or encoder writes that. VP9 can say that
++/// everything is BT.709.
++fn encoder_color_space(
++    color_space: VideoColorSpace,
++    config: &VideoEncoderConfig,
++) -> VideoColorSpace {
++    if color_space.matrix != Some(VideoMatrixCoefficients::Rgb) {
++        return color_space;
++    }
++    let is_vp9_bt709 = config.codec == VideoCodec::Vp9 &&
++        color_space.primaries == Some(VideoColorPrimaries::Bt709) &&
++        vp9_transfer(color_space.transfer) == Some(VideoTransferCharacteristics::Bt709);
++    VideoColorSpace {
++        matrix: Some(if is_vp9_bt709 || config.height > 576 {
++            VideoMatrixCoefficients::Bt709
++        } else {
++            VideoMatrixCoefficients::Smpte170m
++        }),
++        full_range: Some(false),
++        ..color_space
++    }
++}
++
++/// VP9 does not have the transfer function of sRGB, and uses the one of BT.709 for it.
++fn vp9_transfer(
++    transfer: Option<VideoTransferCharacteristics>,
++) -> Option<VideoTransferCharacteristics> {
++    match transfer {
++        Some(VideoTransferCharacteristics::Iec6196621) => Some(VideoTransferCharacteristics::Bt709),
++        transfer => transfer,
++    }
++}
++
++fn framerate(config: &VideoEncoderConfig) -> Option<gstreamer::Fraction> {
++    // The timestamps of AV1 are multiples of the inverse of this. It only uses the framerate for
++    // that.
++    if config.codec == VideoCodec::Av1 {
++        return Some(gstreamer::Fraction::new(1000, 1));
++    }
++    gstreamer::Fraction::approximate_f64(config.framerate)
++        .filter(|framerate| framerate.numer() > 0 && framerate.denom() > 0)
++}
++
++fn raw_caps(
++    format: VideoFormat,
++    width: u32,
++    height: u32,
++    color_space: &VideoColorSpace,
++    framerate: gstreamer::Fraction,
++) -> Result<gstreamer::Caps, VideoCodecError> {
++    Ok(gstreamer::Caps::builder("video/x-raw")
++        .field("format", format.to_str())
++        .field("width", i32::try_from(width).map_err(to_error)?)
++        .field("height", i32::try_from(height).map_err(to_error)?)
++        .field("framerate", framerate)
++        .field("pixel-aspect-ratio", gstreamer::Fraction::new(1, 1))
++        .field("colorimetry", colorimetry(color_space).to_string())
++        .build())
++}
++
++/// The caps that make the encoder use the wanted profile and level.
++fn encoded_caps(config: &VideoEncoderConfig) -> Option<gstreamer::Caps> {
++    Some(match config.codec {
++        VideoCodec::H264 => {
++            let profile = match config.profile {
++                66 => "constrained-baseline",
++                77 => "main",
++                100 => "high",
++                110 => "high-10",
++                122 => "high-4:2:2",
++                244 => "high-4:4:4",
++                _ => return None,
++            };
++            let level = match (config.level / 10, config.level % 10) {
++                (major, 0) => major.to_string(),
++                (major, minor) => format!("{major}.{minor}"),
++            };
++            gstreamer::Caps::builder(H264_CAPS)
++                .field("profile", profile)
++                .field("level", level)
++                .build()
++        },
++        VideoCodec::Vp8 => gstreamer::Caps::new_empty_simple("video/x-vp8"),
++        VideoCodec::Vp9 => gstreamer::Caps::builder("video/x-vp9")
++            .field("profile", config.profile.to_string())
++            .build(),
++        // The profile only depends on the format.
++        VideoCodec::Av1 => gstreamer::Caps::builder("video/x-av1")
++            .field("stream-format", "obu-stream")
++            .field("alignment", "tu")
++            .build(),
++    })
++}
++
++/// The closest of the quantizers from 0 to [`MAX_QUANTIZER`] to an index in the encoded data. VP9
++/// and AV1 use the same ones.
++fn quantizer_from_index(index: u8) -> u8 {
++    match index {
++        // These are the multiples of 4 up to 244, then 249 and 255.
++        0..=246 => ((index + 2) / 4).min(61),
++        247..=251 => 62,
++        252..=255 => MAX_QUANTIZER,
++    }
++}
++
++/// A value of the flags type of [`VP8_ENCODER`] and [`VP9_ENCODER`]. Unlike a [`glib::Value`] of
++/// it, this can be used to create a [`gstreamer::Array`].
++struct LayerFlags(&'static str);
++
++impl From<LayerFlags> for glib::Value {
++    fn from(flags: LayerFlags) -> Self {
++        glib::Type::from_name("GstVPXEncTsLayerFlags")
++            .and_then(|type_| glib::Value::deserialize(flags.0, type_).ok())
++            .expect("The encoder has this property, so this is a valid value of its type")
++    }
++}
++
++/// The temporal layer of each frame, which is repeated for the frames after it.
++///
++/// <https://www.w3.org/TR/webrtc-svc/#dependencydiagrams*>
++fn layer_pattern(temporal_layers: u8) -> &'static [u8] {
++    match temporal_layers {
++        3 => &[0, 2, 1, 2],
++        2 => &[0, 1],
++        _ => &[0],
++    }
++}
++
++/// Makes [`VP8_ENCODER`] or [`VP9_ENCODER`] use temporal layers.
++fn set_temporal_layers(encoder: &gstreamer::Element, config: &VideoEncoderConfig) {
++    // Without this, VP9 frames can depend on the entropy coding of the layers above them.
++    encoder.set_property_from_str("error-resilient", "default");
++
++    let pattern = layer_pattern(config.temporal_layers);
++    let layers = config.temporal_layers as i32;
++    let top = config.temporal_layers - 1;
++
++    let set = |name: &str, values: Vec<i32>| {
++        encoder.set_property(
++            &format!("temporal-scalability-{name}"),
++            ValueArray::new(values),
++        );
++    };
++    encoder.set_property("temporal-scalability-number-layers", layers);
++    encoder.set_property("temporal-scalability-periodicity", pattern.len() as i32);
++    set(
++        "layer-id",
++        pattern.iter().map(|layer| *layer as i32).collect(),
++    );
++    set(
++        "rate-decimator",
++        (0..layers).map(|layer| 1 << (layers - 1 - layer)).collect(),
++    );
++    // Each of these includes the layers below it.
++    set(
++        "target-bitrate",
++        (0..layers)
++            .map(|layer| {
++                let bitrate = config.bitrate as i64 * (layer + 2) as i64 / (layers + 1) as i64;
++                bitrate as i32
++            })
++            .collect(),
++    );
++
++    // The base layer uses the last frame, and the middle one of three the golden frame. The top
++    // layer does not update anything. Without a list for both of these properties, the encoder
++    // divides by zero.
++    let flags = pattern.iter().map(|layer| {
++        LayerFlags(match *layer {
++            0 => "no-ref-golden+no-ref-alt+no-upd-golden+no-upd-alt",
++            layer if layer == top => {
++                "no-ref-alt+no-upd-last+no-upd-golden+no-upd-alt+no-upd-entropy"
++            },
++            _ => "no-ref-golden+no-ref-alt+no-upd-last+no-upd-alt+no-upd-entropy",
++        })
++    });
++    encoder.set_property(
++        "temporal-scalability-layer-flags",
++        gstreamer::Array::new(flags),
++    );
++    // The first frame of a layer above the base only depends on the base.
++    let sync_flags = pattern.iter().enumerate().map(|(index, layer)| {
++        *layer != 0 && pattern[..index].iter().all(|previous| previous < layer)
++    });
++    encoder.set_property(
++        "temporal-scalability-layer-sync-flags",
++        gstreamer::Array::new(sync_flags),
++    );
++}
++
++fn create_encoder(
++    factory: &gstreamer::ElementFactory,
++    config: &VideoEncoderConfig,
++) -> Result<gstreamer::Element, VideoCodecError> {
++    let encoder = factory.create().build().map_err(to_error)?;
++    let is_constant = config.bitrate_mode == VideoEncoderBitrateMode::Constant;
++    let bitrate = config.bitrate.to_string();
++    let bitrate_in_kilobits = (config.bitrate / 1000).to_string();
++    let choose = |condition: bool, a: &'static str, b: &'static str| if condition { a } else { b };
++
++    // None of these make the encoder wait for later frames, not even to improve the quality. That
++    // would only delay the output of pages that do not flush.
++    let name = factory.name();
++    let properties = match name.as_str() {
++        VP8_ENCODER | VP9_ENCODER => vec![
++            ("target-bitrate", bitrate.as_str()),
++            ("end-usage", choose(is_constant, "cbr", "vbr")),
++            ("deadline", choose(config.is_realtime, "1", "1000000")),
++            ("cpu-used", choose(config.is_realtime, "8", "4")),
++            ("keyframe-max-dist", MAX_KEY_FRAME_DISTANCE),
++            ("lag-in-frames", "0"),
++        ],
++        AV1_ENCODER => vec![
++            ("target-bitrate", bitrate_in_kilobits.as_str()),
++            ("end-usage", choose(is_constant, "cbr", "vbr")),
++            (
++                "usage-profile",
++                choose(config.is_realtime, "realtime", "good-quality"),
++            ),
++            ("cpu-used", choose(config.is_realtime, "8", "6")),
++            ("keyframe-max-dist", MAX_KEY_FRAME_DISTANCE),
++            // The default is 0 in some versions, which makes it ignore the bitrate.
++            ("max-quantizer", "63"),
++        ],
++        OPENH264_ENCODER => vec![
++            ("bitrate", bitrate.as_str()),
++            ("rate-control", choose(is_constant, "bitrate", "quality")),
++            ("complexity", choose(config.is_realtime, "low", "medium")),
++            ("gop-size", MAX_KEY_FRAME_DISTANCE),
++        ],
++        X264_ENCODER => {
++            let mut properties = vec![
++                ("bitrate", bitrate_in_kilobits.as_str()),
++                ("tune", "zerolatency"),
++                (
++                    "speed-preset",
++                    choose(config.is_realtime, "veryfast", "medium"),
++                ),
++                ("key-int-max", MAX_KEY_FRAME_DISTANCE),
++                ("option-string", "scenecut=0"),
++            ];
++            if !is_constant {
++                properties.push(("vbv-buf-capacity", "0"));
++            }
++            properties
++        },
++        _ => vec![],
++    };
++    for (name, value) in properties {
++        if encoder.has_property(name) {
++            encoder.set_property_from_str(name, value);
++        }
++    }
++    if config.temporal_layers > 1 {
++        set_temporal_layers(&encoder, config);
++    }
++    Ok(encoder)
++}
++
++/// Sends requests to a thread that owns the pipeline, because creating, using and destroying it
++/// all take a while.
++pub(crate) struct GStreamerVideoEncoder {
++    thread: CodecThread<RawVideoFrame>,
++}
++
++impl GStreamerVideoEncoder {
++    pub(crate) fn new(
++        config: &VideoEncoderConfig,
++        output: VideoEncoderOutputCallback,
++    ) -> Option<Self> {
++        let factory = find_encoder(config)?;
++        let config = config.clone();
++        let output = Arc::new(Mutex::new(output));
++        let error_output = output.clone();
++        let thread = CodecThread::new(
++            "VideoEncoder",
++            move || {
++                Ok(EncoderState {
++                    factory,
++                    config,
++                    output,
++                    pipeline: None,
++                    quantizer_index: u8::MAX / 2,
++                })
++            },
++            move |error| error_output.lock().unwrap()(Err(error)),
++        )?;
++        Some(Self { thread })
++    }
++}
++
++impl VideoEncoder for GStreamerVideoEncoder {
++    fn encode(&self, frame: RawVideoFrame, done: VideoCodecDoneCallback) {
++        self.thread.process(frame, done);
++    }
++
++    fn flush(&self, done: VideoCodecDoneCallback) {
++        self.thread.flush(done);
++    }
++}
++
++struct EncoderState {
++    factory: gstreamer::ElementFactory,
++    config: VideoEncoderConfig,
++    output: Arc<Mutex<VideoEncoderOutputCallback>>,
++    /// This is `None` before the first frame, and after a flush.
++    pipeline: Option<EncoderPipeline>,
++    /// The last quantizer that a frame had.
++    quantizer_index: u8,
++}
++
++impl Codec for EncoderState {
++    type Input = RawVideoFrame;
++
++    fn process(&mut self, frame: RawVideoFrame) -> Result<(), VideoCodecError> {
++        let color_space = encoder_color_space(frame_color_space(&frame.data), &self.config);
++        // The first frame is always a key frame. This encoder ignores requests for others.
++        let needs_new_pipeline = self.pipeline.as_ref().is_some_and(|pipeline| {
++            pipeline.color_space != color_space ||
++                frame.is_key && self.factory.name() == AV1_ENCODER
++        });
++        if needs_new_pipeline {
++            self.flush()?;
++        }
++        let pipeline = match &mut self.pipeline {
++            Some(pipeline) => pipeline,
++            None => self.pipeline.insert(EncoderPipeline::new(
++                &self.factory,
++                &self.config,
++                color_space,
++                self.output.clone(),
++                &frame.data,
++            )?),
++        };
++        if let Some(quantizer) = frame.quantizer {
++            self.quantizer_index = quantizer;
++        }
++        pipeline.encode(frame, &self.config, self.quantizer_index)
++    }
++
++    fn flush(&mut self) -> Result<(), VideoCodecError> {
++        match self.pipeline.take() {
++            // Encoders output everything before they let this event through. Not all of them can be
++            // used after it.
++            Some(pipeline) => pipeline.pipeline.push_event(gstreamer::event::Eos::new()),
++            None => Ok(()),
++        }
++    }
++}
++
++/// Elements that convert and scale frames, an encoder, and the `appsink` that receives its output.
++struct EncoderPipeline {
++    pipeline: CodecPipeline,
++    encoder: gstreamer::Element,
++    framerate: gstreamer::Fraction,
++    /// The caps of the last frame.
++    frame_caps: gstreamer::Caps,
++    /// The color space of the encoded data.
++    color_space: VideoColorSpace,
++    /// How many frames were encoded so far.
++    frame_count: usize,
++    /// The timestamp of the last frame, in microseconds.
++    last_timestamp: i64,
++    /// What the encoder got as the timestamp of the last frame.
++    last_pts: gstreamer::ClockTime,
++    /// The value of the `max-quantizer` property, if the quantizer is set for each frame.
++    max_quantizer: u8,
++}
++
++impl EncoderPipeline {
++    fn new(
++        factory: &gstreamer::ElementFactory,
++        config: &VideoEncoderConfig,
++        color_space: VideoColorSpace,
++        output: Arc<Mutex<VideoEncoderOutputCallback>>,
++        first_frame: &VideoFrameData,
++    ) -> Result<Self, VideoCodecError> {
++        let unsupported = || VideoCodecError("The configuration is not supported".to_owned());
++        let framerate = framerate(config).ok_or_else(unsupported)?;
++        // This does not convert the pixels. `vp9enc` does not write any color space if it is not
++        // exactly one that VP9 has.
++        let written_color_space = VideoColorSpace {
++            transfer: if config.codec == VideoCodec::Vp9 {
++                vp9_transfer(color_space.transfer)
++            } else {
++                color_space.transfer
++            },
++            ..color_space
++        };
++        let encoder_caps = raw_caps(
++            encoder_format(config).ok_or_else(unsupported)?,
++            config.width,
++            config.height,
++            &written_color_space,
++            framerate,
++        )?;
++        let encoded_caps = encoded_caps(config).ok_or_else(unsupported)?;
++
++        let convert = gstreamer::ElementFactory::make("videoconvert")
++            .build()
++            .map_err(to_error)?;
++        let scale = gstreamer::ElementFactory::make("videoscale")
++            .property("add-borders", false)
++            .build()
++            .map_err(to_error)?;
++        let encoder = create_encoder(factory, config)?;
++
++        let has_description = config.codec == VideoCodec::H264 && !config.is_annex_b;
++        let sink = AppSink::builder()
++            .async_(false)
++            .sync(false)
++            .qos(false)
++            .callbacks(
++                AppSinkCallbacks::builder()
++                    .new_sample(move |sink| {
++                        let sample = sink
++                            .pull_sample()
++                            .map_err(|_| gstreamer::FlowError::Flushing)?;
++                        let Some(frame) =
++                            encoded_frame_from_sample(&sample, has_description, color_space)
++                        else {
++                            gstreamer::element_error!(
++                                sink,
++                                gstreamer::StreamError::Format,
++                                ["Unexpected output: {:?}", sample]
++                            );
++                            return Err(gstreamer::FlowError::Error);
++                        };
++                        output.lock().unwrap()(Ok(frame));
++                        Ok(gstreamer::FlowSuccess::Ok)
++                    })
++                    .build(),
++            )
++            .build();
++
++        let pipeline = gstreamer::Pipeline::new();
++        pipeline
++            .add_many([&convert, &scale, &encoder, sink.upcast_ref()])
++            .map_err(to_error)?;
++        convert.link(&scale).map_err(to_error)?;
++        scale
++            .link_filtered(&encoder, &encoder_caps)
++            .map_err(to_error)?;
++        if config.codec == VideoCodec::H264 {
++            // Not every encoder can output both formats.
++            let (stream_format, config_interval) = if config.is_annex_b {
++                // Repeat the parameter sets before every key frame.
++                ("byte-stream", -1)
++            } else {
++                ("avc", 0)
++            };
++            let parser = gstreamer::ElementFactory::make(H264_PARSER)
++                .property("config-interval", config_interval)
++                .build()
++                .map_err(to_error)?;
++            let parsed_caps = gstreamer::Caps::builder(H264_CAPS)
++                .field("stream-format", stream_format)
++                .field("alignment", "au")
++                .build();
++            pipeline.add(&parser).map_err(to_error)?;
++            encoder
++                .link_filtered(&parser, &encoded_caps)
++                .map_err(to_error)?;
++            parser
++                .link_filtered(&sink, &parsed_caps)
++                .map_err(to_error)?;
++        } else {
++            encoder
++                .link_filtered(&sink, &encoded_caps)
++                .map_err(to_error)?;
++        }
++
++        let frame_caps = frame_caps(first_frame, framerate)?;
++        Ok(Self {
++            pipeline: CodecPipeline::new(pipeline, &convert, &frame_caps)?,
++            encoder,
++            framerate,
++            frame_caps,
++            color_space,
++            frame_count: 0,
++            last_timestamp: 0,
++            last_pts: gstreamer::ClockTime::ZERO,
++            max_quantizer: MAX_QUANTIZER,
++        })
++    }
++
++    fn encode(
++        &mut self,
++        frame: RawVideoFrame,
++        config: &VideoEncoderConfig,
++        quantizer_index: u8,
++    ) -> Result<(), VideoCodecError> {
++        let caps = frame_caps(&frame.data, self.framerate)?;
++        if caps != self.frame_caps {
++            self.pipeline
++                .push_event(gstreamer::event::Caps::new(&caps))?;
++            self.frame_caps = caps;
++        }
++
++        if config.bitrate_mode == VideoEncoderBitrateMode::Quantizer {
++            self.set_quantizer(quantizer_from_index(quantizer_index));
++        }
++
++        let (pts, duration) = self.next_pts(frame.timestamp, config.framerate);
++        if frame.is_key && self.frame_count > 0 {
++            self.pipeline.push_event(
++                DownstreamForceKeyUnitEvent::builder()
++                    .timestamp(pts)
++                    .stream_time(pts)
++                    .running_time(pts)
++                    .all_headers(true)
++                    .build(),
++            )?;
++        }
++
++        // Attach the real timestamp like the decoder does.
++        let pattern = layer_pattern(config.temporal_layers);
++        let layer = pattern[self.frame_count % pattern.len()];
++        let timestamp = gstreamer::Caps::builder(TIMESTAMP_CAPS)
++            .field("timestamp", frame.timestamp)
++            .field_if_some("duration", frame.duration)
++            .field("temporal-layer", layer)
++            .build();
++        let mut buffer = copy_frame(&frame.data, &self.frame_caps)?;
++        {
++            let buffer = buffer.get_mut().expect("This is the only reference");
++            buffer.set_pts(pts);
++            buffer.set_duration(duration);
++            add_timestamp(buffer, &timestamp);
++        }
++        self.frame_count += 1;
++
++        self.pipeline.push_buffer(buffer)
++    }
++
++    /// Returns a timestamp that the encoder can use, and the time since the last one.
++    ///
++    /// Encoders need timestamps that increase, and use them to decide how many bits each frame can
++    /// have. The timestamps of frames can be anything, so limit how far they are apart.
++    fn next_pts(
++        &mut self,
++        timestamp: i64,
++        framerate: f64,
++    ) -> (gstreamer::ClockTime, gstreamer::ClockTime) {
++        const MIN: f64 = 1_000.;
++        const MAX: f64 = 1_000_000.;
++        let expected = (1_000_000. / framerate).clamp(MIN, MAX);
++        let duration = if self.frame_count == 0 {
++            expected as u64
++        } else {
++            // The framerate is only an estimate, so allow for twice as many frames.
++            let shortest = (expected / 2.).max(MIN) as i64;
++            timestamp
++                .saturating_sub(self.last_timestamp)
++                .clamp(shortest, MAX as i64) as u64
++        };
++        let duration = gstreamer::ClockTime::from_useconds(duration);
++        if self.frame_count > 0 {
++            self.last_pts += duration;
++        }
++        self.last_timestamp = timestamp;
++        (self.last_pts, duration)
++    }
++
++    /// Makes the encoder use `quantizer` for the next frame.
++    fn set_quantizer(&mut self, quantizer: u8) {
++        // The minimum must never be greater than the maximum.
++        let names = if quantizer > self.max_quantizer {
++            ["max-quantizer", "min-quantizer"]
++        } else {
++            ["min-quantizer", "max-quantizer"]
++        };
++        for name in names {
++            self.encoder
++                .set_property_from_str(name, &quantizer.to_string());
++        }
++        self.max_quantizer = quantizer;
++    }
++}
++
++fn frame_caps(
++    frame: &VideoFrameData,
++    framerate: gstreamer::Fraction,
++) -> Result<gstreamer::Caps, VideoCodecError> {
++    let format = frame_format(frame)
++        .ok_or_else(|| VideoCodecError("The format of the frame is not supported".to_owned()))?;
++    let size = frame.visible_rect.size;
++    raw_caps(
++        format,
++        size.width,
++        size.height,
++        &frame_color_space(frame),
++        framerate,
++    )
++}
++
++/// Copies the visible part of `frame` to a buffer with the layout that `caps` have.
++fn copy_frame(
++    frame: &VideoFrameData,
++    caps: &gstreamer::Caps,
++) -> Result<gstreamer::Buffer, VideoCodecError> {
++    let info = VideoInfo::from_caps(caps).map_err(to_error)?;
++    let layout = buffer_layout(
++        frame.format.opaque(),
++        frame.visible_rect,
++        info.offset(),
++        info.stride(),
++    )
++    .filter(|layout| layout.allocation_size() as usize <= info.size())
++    .ok_or_else(|| VideoCodecError("The layout of the frame is not supported".to_owned()))?;
++    let mut pixels = vec![0; info.size()];
++    frame.copy_to(&layout, &mut pixels);
++
++    // Nothing makes sure that samples fit the bit depth, but encoders rely on it.
++    let bit_depth = info.format_info().depth()[0];
++    if bit_depth > 8 {
++        let max = (1 << bit_depth) - 1;
++        for sample in pixels.as_chunks_mut::<2>().0 {
++            *sample = u16::from_le_bytes(*sample).min(max).to_le_bytes();
++        }
++    }
++    Ok(gstreamer::Buffer::from_slice(pixels))
++}
++
++/// Copies the chunk in `sample`. Returns `None` if something is missing.
++fn encoded_frame_from_sample(
++    sample: &gstreamer::Sample,
++    has_description: bool,
++    color_space: VideoColorSpace,
++) -> Option<EncodedVideoFrame> {
++    let copy = |buffer: &gstreamer::BufferRef| {
++        let data = buffer.map_readable().ok()?;
++        Some(data.to_vec().into())
++    };
++    let description = if has_description {
++        let caps = sample.caps()?.structure(0)?;
++        Some(copy(&*caps.get::<gstreamer::Buffer>("codec_data").ok()?)?)
++    } else {
++        None
++    };
++    let buffer = sample.buffer()?;
++    let is_key = !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT);
++    let timestamp = timestamp_structure(buffer)?;
++    Some(EncodedVideoFrame {
++        chunk: EncodedVideoChunk {
++            is_key,
++            timestamp: timestamp.get("timestamp").ok()?,
++            duration: timestamp.get_optional("duration").ok()?,
++            data: copy(buffer)?,
++        },
++        description,
++        color_space,
++        // Nothing before a key frame is needed after it, so it belongs to the lowest layer.
++        temporal_layer: if is_key {
++            0
++        } else {
++            timestamp.get("temporal-layer").ok()?
++        },
++    })
++}
+diff --git a/components/media/servo-media/lib.rs b/components/media/servo-media/lib.rs
+index 534071ca1bd99e87c5331f5fc898c76283e3db33..e8928ae1815396fad323cb688fc5b2cc1e05cda2 100644
+--- a/components/media/servo-media/lib.rs
++++ b/components/media/servo-media/lib.rs
+@@ -27,7 +27,10 @@ use streams::device_monitor::MediaDeviceMonitor;
+ use streams::registry::MediaStreamId;
+ use streams::{MediaOutput, MediaSocket, MediaStreamType};
+ pub use traits::*;
+-use video_codec::{VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback};
++use video_codec::{
++    VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback, VideoEncoder, VideoEncoderConfig,
++    VideoEncoderOutputCallback,
++};
+ use webrtc::{WebRtcController, WebRtcSignaller};
+ 
+ pub struct ServoMedia(Box<dyn Backend>);
+@@ -85,6 +88,19 @@ pub trait Backend: Send + Sync {
+     ) -> Option<Box<dyn VideoDecoder>> {
+         None
+     }
++    /// Whether [`Backend::create_video_encoder`] can return an encoder for the given configuration.
++    fn is_video_encoder_supported(&self, _config: &VideoEncoderConfig) -> bool {
++        false
++    }
++    /// Create an encoder that outputs chunks of video, without a container.
++    /// Returns `None` if the configuration is not supported.
++    fn create_video_encoder(
++        &self,
++        _config: &VideoEncoderConfig,
++        _output: VideoEncoderOutputCallback,
++    ) -> Option<Box<dyn VideoEncoder>> {
++        None
++    }
+     fn set_capture_mocking(&self, _mock: bool) {}
+     /// Allow muting/unmuting the media instances associated with the given client context identifier.
+     /// Backend implementations are responsible for keeping a match between client contexts
+diff --git a/components/media/servo-media/video_codec.rs b/components/media/servo-media/video_codec.rs
+index 5c03ac9badee61dd148dc5b142f4f6c773bd6e9d..1f51b554d3a3d9431b0f4e9c7852a40c87c262b2 100644
+--- a/components/media/servo-media/video_codec.rs
++++ b/components/media/servo-media/video_codec.rs
+@@ -6,7 +6,7 @@
+ //! They work in the background: nothing here waits for a codec.
+ 
+ use bytes::Bytes;
+-use pixels::{VideoFrameData, VideoPixelFormat};
++use pixels::{VideoColorSpace, VideoFrameData, VideoPixelFormat};
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum VideoCodec {
+@@ -40,6 +40,66 @@ pub struct VideoDecoderConfig {
+     pub optimize_for_latency: bool,
+ }
+ 
++/// <https://www.w3.org/TR/webcodecs/#enumdef-videoencoderbitratemode>
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum VideoEncoderBitrateMode {
++    Constant,
++    Variable,
++    /// Every frame says how much it is quantized. The bitrate is not used.
++    Quantizer,
++}
++
++#[derive(Clone, Debug)]
++pub struct VideoEncoderConfig {
++    pub codec: VideoCodec,
++    /// The number of the profile in the encoded data. VP8 does not have profiles.
++    pub profile: u8,
++    /// For H.264, the highest level that the encoded data can have, multiplied by ten. The other
++    /// encoders choose the level themselves.
++    pub level: u8,
++    /// The chroma subsampling and bit depth of the encoded data. Frames are converted to this.
++    pub format: VideoPixelFormat,
++    /// The size of the encoded data. Frames are scaled to this.
++    pub width: u32,
++    pub height: u32,
++    /// In bits per second.
++    pub bitrate: u32,
++    pub bitrate_mode: VideoEncoderBitrateMode,
++    /// The expected number of frames per second.
++    pub framerate: f64,
++    /// How many temporal layers the encoded data has, from 1 to 3. The frames of each layer depend
++    /// only on those of the same or lower layers.
++    pub temporal_layers: u8,
++    /// Whether to encode as fast as possible, even if it makes the quality worse.
++    pub is_realtime: bool,
++    /// Whether to output H.264 in the Annex B format, and without a description.
++    pub is_annex_b: bool,
++}
++
++/// A frame to encode.
++#[derive(Clone, Debug)]
++pub struct RawVideoFrame {
++    pub data: VideoFrameData,
++    pub timestamp: i64,
++    pub duration: Option<u64>,
++    /// Whether this must become a key frame. The encoder can choose others itself.
++    pub is_key: bool,
++    /// The quantizer index in the encoded data, for [`VideoEncoderBitrateMode::Quantizer`]. The
++    /// default is the one of the previous frame.
++    pub quantizer: Option<u8>,
++}
++
++#[derive(Clone, Debug)]
++pub struct EncodedVideoFrame {
++    /// This has the timestamp and duration of the [`RawVideoFrame`].
++    pub chunk: EncodedVideoChunk,
++    /// See [`VideoDecoderConfig::description`].
++    pub description: Option<Bytes>,
++    /// The color space of the encoded data. Its members are never `None`.
++    pub color_space: VideoColorSpace,
++    pub temporal_layer: u8,
++}
++
+ #[derive(Clone, Debug)]
+ pub struct EncodedVideoChunk {
+     pub is_key: bool,
+@@ -67,6 +127,12 @@ pub struct VideoCodecError(pub String);
+ pub type VideoDecoderOutputCallback =
+     Box<dyn Fn(Result<DecodedVideoFrame, VideoCodecError>) + Send>;
+ 
++/// Receives the chunks in the order of the frames. An error is always the last call.
++///
++/// This is called from the threads of the codec, so it should return quickly.
++pub type VideoEncoderOutputCallback =
++    Box<dyn Fn(Result<EncodedVideoFrame, VideoCodecError>) + Send>;
++
+ /// Called when the codec is done with a request, after the callback for any output or error that the
+ /// request caused. After an error, this is dropped for the remaining requests, without calling it.
+ pub type VideoCodecDoneCallback = Box<dyn FnOnce() + Send>;
+@@ -81,3 +147,14 @@ pub trait VideoDecoder: Send {
+     /// Output all of the remaining frames. The next chunk must be a key chunk.
+     fn flush(&self, done: VideoCodecDoneCallback);
+ }
++
++/// Requests are run in order. Dropping this releases the encoder, once it is done with the requests
++/// that it already has.
++pub trait VideoEncoder: Send {
++    /// Start encoding `frame`. The chunk can be output after `done` is called, if the encoder needs
++    /// more frames before it can output it.
++    fn encode(&self, frame: RawVideoFrame, done: VideoCodecDoneCallback);
++
++    /// Output all of the remaining chunks. The next frame will be a key frame.
++    fn flush(&self, done: VideoCodecDoneCallback);
++}

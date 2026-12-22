@@ -1288,7 +1288,7 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### WebCodecs
 
-Stages 882–889 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+Stages 882–889 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported. [Pending stages](notes/webcodecs-video.md) add `VideoDecoder` and `VideoEncoder`.
 
 Stage 881 changed how WebDriver sends keys after these pairs were measured. They are being repeated. The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no WebCodecs URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
 
@@ -1338,11 +1338,11 @@ python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
 
-Omit `--build` for a clean application check. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
-Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
+Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices. `svgscriptend` and `parserregistry` do the same for [html5ever 0.40.1](https://github.com/servo/html5ever/tree/d7232d746d3112f08926d169591576bd12fe2fdf) and [markup5ever 0.40.0](https://github.com/servo/html5ever/tree/a193ea7f2492d1e51eb32955a09c241345348dba).
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Patch files are named after their stage, as in `selectors.patch` and `selectors-stylo.patch`. Earlier files start with the stage's position too. Rename those if a rebase moves the stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`. Park the stage before opening a pull request.
 
@@ -1352,6 +1352,25 @@ For a full run, replace `--urls` and its argument with `--shard N` for each N fr
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
+## Check rooting
+
+Servo's `crown` lint finds JavaScript-managed values that are held without a root. Run it on the last stage when a patch touches `components/script`, and before recording a new pair.
+
+```sh
+rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
+python3 scripts/replay_servo.py --out "$out" --lint
+```
+
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
+
+Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
+
+| Where | Why it is safe |
+|---|---|
+| `Document::append_constructed_stylesheet` | The caller already roots the stylesheet's owner. The neighboring upstream function has the same exception. |
+| `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
+| `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
+| `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
 ### Park and land stages
 
 Pull requests that append to `pins.json`, this list and `focused.md` conflict with each other. Build and measure a stage as above, then park it:
@@ -1360,9 +1379,11 @@ Pull requests that append to `pins.json`, this list and `focused.md` conflict wi
 python3 scripts/land_servo.py --park STAGE
 ```
 
-This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note, its comparison if it has one and the source trees that were built. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet. A stage that adds a source, such as another crate, still needs appending by hand.
+This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note and the source trees that were built. For a measured entry, parking also checks the saved comparison and keeps its `focused_sha256` in `stage.json`. Older entries without that field still use the checks inside their saved comparison and gain a digest on landing. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet.
 
-Pending entries can merge in any order, before they are measured. The Servo workflow checks that the ones a pull request changes apply to the end of the series and are formatted. To run the same check:
+A stage can add a source, such as another crate. List the crate in `CRATES` in `scripts/replay_servo.py`. Parking moves its revision from `pins.json` to the entry, and landing puts it back. If the series has gained the same source in the meantime, both must use the same revision.
+
+Pending entries can merge in any order, before they are measured. The Servo workflow checks that the entries a pull request changes apply to the end of the series and are formatted. Checking one member includes its pending dependencies and the rest of its batch. To run the same check:
 
 ```sh
 python3 scripts/land_servo.py --check --out .runs/servo STAGE
@@ -1383,9 +1404,11 @@ To land entries, name them on an up-to-date `main` and commit the result:
 python3 scripts/land_servo.py --out .runs/servo STAGE...
 ```
 
-Each entry needs a comparison, or a batch that ends in one. It goes to the end of the series after the stages it was built on, takes the next number and is replayed. Nothing changes if any of them fails to apply. Rebase that entry alone.
+Each entry needs a comparison or a batch that ends in one. Landing checks the destination filenames, appends the stages in dependency order and replays them. If a move, table update or replay fails, the script restores the original files.
 
-An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds, and the focused table names the base. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
+An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds. The focused table and dashboard identify the saved base. `python3 scripts/servo_results.py --measured-pair STAGE` prints the saved stage names. The build workflow uses `--pair STAGE` for the current replay instead. Both commands warn when the sources differ, even if the names agree. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
+
+Checking and landing report lost passes, missing assertions and new error outcomes for review. If a patch produces different trees on the same input trees, remeasure the affected pair. Keep runs with extra browser preferences in separate controls.
 
 To convert a branch that already appended stages, borrow the current scripts, park its first new stage, put the branch's own scripts back, commit, then merge:
 
@@ -1571,3 +1594,28 @@ Two URLs retained `CRASH` and six left it. The three new entries were `nav-cance
 We repeated the 29 URLs with a lost page, a lost assertion or a new severe result. The [first pair](results/batches/containershorthand-mapcontext.json.gz) passed four pages at stage 825 and five at stage 846. The [second pair](results/batches/containershorthand-mapcontext-repeat2.json.gz) ran in reverse order and passed four and three respectively. Neither pair recorded a crash. Only `textpath-shape-001.svg` lost a page pass in the first pair and only `space-like-002.html` in the second. Both builds have passed and failed each of these tests in isolated runs. The picture-in-picture navigation test changed from `ERROR` to `TIMEOUT` in both pairs. Its first subtest timed out on both builds and the other five did not run.
 
 Nine of the original 101 assertion losses repeated in the first pair and 13 in the second. Only the non-modal dialog assertion in `css/selectors/user-action-pseudo-top-layer.html` repeated in both. At stage 825 the preceding modal test stops at a failed focus check. At 846 it passes and clicks a button before the non-modal dialog replaces it at the same point. A separate test that clicked the first button on both builds reproduced missing hover on both. Moving one pixel away from the origin during cleanup or reusing the pointer source restored hover. All losses remain in the score.
+
+## Full run through stage 894
+
+The [hoverretarget report](results/full/hoverretarget.json.xz) records 101,339 passes out of 128,648 URLs (78.77%), a net gain of 340 over stage 846. On the pages that both Firefox and Safari passed, the gap fell from 7,710 to 7,515. Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 101,339 | 352 | 12 | 27,309 |
+| Both Firefox and Safari | 94,029 | 86,514 | 200 | 5 | 7,515 |
+| Either Firefox or Safari | 112,894 | 99,300 | 306 | 10 | 13,594 |
+| Firefox | 109,281 | 97,593 | 298 | 10 | 11,688 |
+| Safari | 97,642 | 88,221 | 208 | 5 | 9,421 |
+| Both Chrome and Safari | 95,184 | 86,684 | 202 | 5 | 8,500 |
+
+The comparison spans 48 stages, including WebCodecs. Of the 200 gains on pages that both Firefox and Safari passed, 26 came from `css/css-break` and 24 from `css/css-writing-modes`. Across all URLs, 3,587 assertions gained a pass and 76 lost one. The full run includes 1,575 timeouts, 2,476 errors, 319 skips and ten `CRASH` results.
+
+Two URLs retained `CRASH`, three left it and eight acquired it. The eight new results came after about 22 or 72 seconds. A WPT status alone does not establish why a process stopped. The original report keeps every result, including those that changed on repeat.
+
+The 16 new WebCodecs errors and 16 new WebCodecs timeouts also occurred on the earlier stage 889 build. The dummy-media run lacks encoder support. None of those 32 pages passed at stage 846.
+
+We reran all 61 URLs with a lost page, a lost assertion or a new severe status. In the [first pair](results/batches/mapcontext-hoverretarget.json.gz) stage 846 passed nine pages and stage 894 passed eleven. In the [second pair](results/batches/mapcontext-hoverretarget-repeat2.json.gz) we ran stage 894 first. Stage 846 passed ten pages and stage 894 passed eleven. Neither pair lost a page or recorded a crash. All eight new crash cases completed on both builds in both repeats. Several still failed assertions.
+
+Ten of the 76 original assertion losses repeated in the first pair and eleven in the second. Six repeated in both. All six were names that the media query test stopped emitting after it detected a color display. Its 1,349 checks went from 1,306 to 1,330 passes in each repeat. Four additional runs of the canvas and single-byte decoding pages on stages 846, 889 and 894 found no single lost assertion that persisted across all four runs.
+
+The pen variant of `pointerevent_pointercapture_in_frame.html` timed out on stage 894 in the full run and the second repeat. Its first two assertions failed in both 61-page repeats. They passed in three smaller repeats at stage 894 and in both comparisons against stage 889. Stage 889 timed out in both of those comparisons. The page remains unreliable. The full score uses the original outcomes throughout.

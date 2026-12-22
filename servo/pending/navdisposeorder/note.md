@@ -1,0 +1,1 @@
+**Fire dispose before running intercept handlers.** HTML disposes of replaced entries before it commits the navigate event. Chromium 158 still runs the handlers first and WPT does not cover the order. Recheck which event is still ongoing after the listeners run.

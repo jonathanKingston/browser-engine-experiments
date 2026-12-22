@@ -1,0 +1,374 @@
+Subject: [PATCH] stylo: Apply request modifiers to CSS image URLs
+
+diff --git a/style/url/servo.rs b/style/url/servo.rs
+index e7c7890ea95314339c35666479e014b0f64649c0..364b9e09f0b8f81303fa3a972713ead4d85dea9f 100644
+--- a/style/url/servo.rs
++++ b/style/url/servo.rs
+@@ -9,13 +9,134 @@ use crate::parser::ParserContext;
+ use crate::stylesheets::CorsMode;
+ use crate::url::UrlInitiator;
+ use crate::values::computed::{Context, ToComputedValue};
++use cssparser::{Parser, Token, match_ignore_ascii_case};
+ use servo_arc::Arc;
+ use std::fmt::{self, Write};
+ use std::ops::Deref;
+-use style_traits::{CssWriter, ToCss};
++use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
+ use to_shmem::{SharedMemoryBuilder, ToShmem};
+ use url::Url;
+ 
++/// The value of the `cross-origin()` request URL modifier.
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Deserialize,
++    Eq,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    Serialize,
++    SpecifiedValueInfo,
++    ToCss,
++)]
++#[allow(missing_docs)]
++pub enum UrlCrossOrigin {
++    Anonymous,
++    UseCredentials,
++}
++
++/// The value of the `referrer-policy()` request URL modifier.
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Deserialize,
++    Eq,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    Serialize,
++    SpecifiedValueInfo,
++    ToCss,
++)]
++#[allow(missing_docs)]
++pub enum UrlReferrerPolicy {
++    NoReferrer,
++    NoReferrerWhenDowngrade,
++    SameOrigin,
++    Origin,
++    StrictOrigin,
++    OriginWhenCrossOrigin,
++    StrictOriginWhenCrossOrigin,
++    UnsafeUrl,
++}
++
++/// The modifiers after the string of a `url()`, which change how it is requested.
++/// <https://drafts.csswg.org/css-values-5/#request-url-modifiers>
++#[derive(
++    Clone, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize, SpecifiedValueInfo,
++)]
++pub struct RequestUrlModifiers {
++    /// `cross-origin()`
++    pub cross_origin: Option<UrlCrossOrigin>,
++    /// `integrity()`
++    pub integrity: Option<String>,
++    /// `referrer-policy()`
++    pub referrer_policy: Option<UrlReferrerPolicy>,
++}
++
++impl RequestUrlModifiers {
++    /// Parse the rest of a `url()` function. Each modifier is allowed once, in any order.
++    fn parse(input: &mut Parser) -> Result<Option<Arc<Self>>, ParseError> {
++        if input.is_exhausted() {
++            return Ok(None);
++        }
++        let mut modifiers = Self::default();
++        while !input.is_exhausted() {
++            let function = input.expect_function()?.clone();
++            input.parse_nested_block(|input| {
++                match_ignore_ascii_case! { &function,
++                    "cross-origin" if modifiers.cross_origin.is_none() => {
++                        modifiers.cross_origin = Some(UrlCrossOrigin::parse(input)?);
++                    },
++                    "integrity" if modifiers.integrity.is_none() => {
++                        modifiers.integrity = Some(input.expect_string()?.as_ref().to_owned());
++                    },
++                    "referrer-policy" if modifiers.referrer_policy.is_none() => {
++                        modifiers.referrer_policy = Some(UrlReferrerPolicy::parse(input)?);
++                    },
++                    _ => return Err(ParseError::custom(StyleParseErrorKind::UnexpectedFunction)),
++                }
++                Ok(())
++            })?;
++        }
++        Ok(Some(Arc::new(modifiers)))
++    }
++}
++
++/// Serialize a `url()`, with its modifiers in the order of their grammar.
++fn url_to_css<W>(
++    url: &str,
++    modifiers: Option<&Arc<RequestUrlModifiers>>,
++    dest: &mut CssWriter<W>,
++) -> fmt::Result
++where
++    W: Write,
++{
++    dest.write_str("url(")?;
++    url.to_css(dest)?;
++    if let Some(modifiers) = modifiers {
++        if let Some(cross_origin) = modifiers.cross_origin {
++            dest.write_str(" cross-origin(")?;
++            cross_origin.to_css(dest)?;
++            dest.write_char(')')?;
++        }
++        if let Some(ref integrity) = modifiers.integrity {
++            dest.write_str(" integrity(")?;
++            integrity.to_css(dest)?;
++            dest.write_char(')')?;
++        }
++        if let Some(referrer_policy) = modifiers.referrer_policy {
++            dest.write_str(" referrer-policy(")?;
++            referrer_policy.to_css(dest)?;
++            dest.write_char(')')?;
++        }
++    }
++    dest.write_char(')')
++}
++
+ /// A CSS url() value for servo.
+ ///
+ /// Servo eagerly resolves SpecifiedUrls, which it can then take advantage of
+@@ -46,6 +167,10 @@ pub struct CssUrlData {
+     /// The resolved value for the url, if valid.
+     #[ignore_malloc_size_of = "Arc"]
+     resolved: Option<Arc<Url>>,
++
++    /// How to request the url, if that was specified.
++    #[ignore_malloc_size_of = "Arc"]
++    modifiers: Option<Arc<RequestUrlModifiers>>,
+ }
+ 
+ impl ToShmem for CssUrl {
+@@ -64,6 +189,37 @@ impl Deref for CssUrl {
+ }
+ 
+ impl CssUrl {
++    /// Parse a URL that can have request modifiers. Only use this for values that apply
++    /// `Self::modifiers` when requesting the URL.
++    pub fn parse_with_modifiers(
++        context: &ParserContext,
++        input: &mut Parser,
++        cors_mode: CorsMode,
++    ) -> Result<Self, ParseError> {
++        let start = input.position().byte_index();
++        let mut modifiers = None;
++        let url = match *input.next()? {
++            Token::UnquotedUrl(ref url) => url.clone(),
++            Token::Function(ref name) if name.eq_ignore_ascii_case("url") => input
++                .parse_nested_block(|input| {
++                    let url = input.expect_string()?.clone();
++                    modifiers = RequestUrlModifiers::parse(input)?;
++                    Ok(url)
++                })?,
++            _ => return Err(ParseError::unexpected_token()),
++        };
++        let end = input.position().byte_index();
++        let url = Self::parse_from_string(url.as_ref().to_owned(), start, end, context, cors_mode)?;
++        if modifiers.is_none() {
++            return Ok(url);
++        }
++        Ok(CssUrl(Arc::new(CssUrlData {
++            original: url.original.clone(),
++            resolved: url.resolved.clone(),
++            modifiers,
++        })))
++    }
++
+     /// Try to parse a URL from a string value that is a valid CSS token for a
+     /// URL.
+     ///
+@@ -84,6 +240,7 @@ impl CssUrl {
+         CssUrl(Arc::new(CssUrlData {
+             original: Some(serialization),
+             resolved: resolved,
++            modifiers: None,
+         }))
+     }
+ 
+@@ -109,6 +266,11 @@ impl CssUrl {
+         self.resolved.as_ref()
+     }
+ 
++    /// Returns the request modifiers, if there are any.
++    pub fn modifiers(&self) -> Option<&Arc<RequestUrlModifiers>> {
++        self.modifiers.as_ref()
++    }
++
+     /// Return the resolved url as string, or the empty string if it's invalid.
+     ///
+     /// TODO(emilio): Should we return the original one if needed?
+@@ -125,6 +287,7 @@ impl CssUrl {
+         CssUrl(Arc::new(CssUrlData {
+             original: None,
+             resolved: Some(url),
++            modifiers: None,
+         }))
+     }
+ 
+@@ -136,6 +299,7 @@ impl CssUrl {
+                 .then(|| ::url::Url::parse(url))
+                 .and_then(Result::ok)
+                 .map(Arc::new),
++            modifiers: None,
+         }))
+     }
+ }
+@@ -144,7 +308,7 @@ impl PartialEq for CssUrl {
+     fn eq(&self, other: &Self) -> bool {
+         // TODO(emilio): maybe we care about equality of the specified values if
+         // present? Seems not.
+-        self.resolved == other.resolved
++        self.resolved == other.resolved && self.modifiers == other.modifiers
+     }
+ }
+ 
+@@ -166,9 +330,7 @@ impl ToCss for CssUrl {
+             },
+         };
+ 
+-        dest.write_str("url(")?;
+-        string.to_css(dest)?;
+-        dest.write_char(')')
++        url_to_css(string, self.modifiers(), dest)
+     }
+ }
+ 
+@@ -181,7 +343,7 @@ impl ToComputedValue for SpecifiedUrl {
+     // If we can't resolve the URL from the specified one, we fall back to the original
+     // but still return it as a ComputedUrl::Invalid
+     fn to_computed_value(&self, _: &Context) -> Self::ComputedValue {
+-        match self.resolved {
++        let computed = match self.resolved {
+             Some(ref url) => ComputedUrl::Valid(url.clone()),
+             None => match self.original {
+                 Some(ref url) => ComputedUrl::Invalid(url.clone()),
+@@ -189,7 +351,8 @@ impl ToComputedValue for SpecifiedUrl {
+                     unreachable!("Found specified url with neither resolved or original URI!");
+                 },
+             },
+-        }
++        };
++        computed.with_modifiers(self.modifiers.clone())
+     }
+ 
+     fn from_computed_value(computed: &ComputedUrl) -> Self {
+@@ -197,10 +360,20 @@ impl ToComputedValue for SpecifiedUrl {
+             ComputedUrl::Valid(ref url) => CssUrlData {
+                 original: None,
+                 resolved: Some(url.clone()),
++                modifiers: None,
+             },
+             ComputedUrl::Invalid(ref url) => CssUrlData {
+                 original: Some(url.clone()),
+                 resolved: None,
++                modifiers: None,
++            },
++            ComputedUrl::Modified(ref modified) => {
++                let url = Self::from_computed_value(&modified.url);
++                CssUrlData {
++                    original: url.original.clone(),
++                    resolved: url.resolved.clone(),
++                    modifiers: Some(modified.modifiers.clone()),
++                }
+             },
+         };
+         CssUrl(Arc::new(data))
+@@ -214,13 +387,45 @@ pub enum ComputedUrl {
+     Invalid(#[ignore_malloc_size_of = "Arc"] Arc<String>),
+     /// The resolved `url()` relative to the stylesheet URL.
+     Valid(#[ignore_malloc_size_of = "Arc"] Arc<Url>),
++    /// Either of the above with request modifiers. These are rare, so they do not increase the
++    /// size of other values.
++    Modified(#[ignore_malloc_size_of = "Arc"] Arc<ModifiedUrl>),
++}
++
++/// The computed value of a `url()` with request modifiers.
++#[derive(Debug, Deserialize, PartialEq, Serialize)]
++pub struct ModifiedUrl {
++    /// The value without the modifiers.
++    url: ComputedUrl,
++    modifiers: Arc<RequestUrlModifiers>,
+ }
+ 
+ impl ComputedUrl {
++    /// Add request modifiers to a value that has none.
++    pub fn with_modifiers(self, modifiers: Option<Arc<RequestUrlModifiers>>) -> Self {
++        debug_assert!(self.modifiers().is_none());
++        match modifiers {
++            Some(modifiers) => ComputedUrl::Modified(Arc::new(ModifiedUrl {
++                url: self,
++                modifiers,
++            })),
++            None => self,
++        }
++    }
++
+     /// Returns the resolved url if it was valid.
+     pub fn url(&self) -> Option<&Arc<Url>> {
+         match *self {
+             ComputedUrl::Valid(ref url) => Some(url),
++            ComputedUrl::Invalid(..) => None,
++            ComputedUrl::Modified(ref modified) => modified.url.url(),
++        }
++    }
++
++    /// Returns the request modifiers, if there are any.
++    pub fn modifiers(&self) -> Option<&Arc<RequestUrlModifiers>> {
++        match *self {
++            ComputedUrl::Modified(ref modified) => Some(&modified.modifiers),
+             _ => None,
+         }
+     }
+@@ -231,13 +436,15 @@ impl ToCss for ComputedUrl {
+     where
+         W: Write,
+     {
+-        let string = match *self {
++        let url = match *self {
++            ComputedUrl::Modified(ref modified) => &modified.url,
++            _ => self,
++        };
++        let string = match *url {
+             ComputedUrl::Valid(ref url) => url.as_str(),
+             ComputedUrl::Invalid(ref invalid_string) => invalid_string,
++            ComputedUrl::Modified(..) => unreachable!("Modifiers are not nested"),
+         };
+-
+-        dest.write_str("url(")?;
+-        string.to_css(dest)?;
+-        dest.write_char(')')
++        url_to_css(string, self.modifiers(), dest)
+     }
+ }
+diff --git a/style/values/specified/image.rs b/style/values/specified/image.rs
+index 0c4445c1e38a1c247916c715802ff41f03dfc2be..e290496703de6c4a5e1de65f1c37aadeebdcb199 100644
+--- a/style/values/specified/image.rs
++++ b/style/values/specified/image.rs
+@@ -224,9 +224,12 @@ impl Image {
+             return Ok(generic::Image::None);
+         }
+ 
+-        if let Ok(url) =
+-            input.try_parse(|input| SpecifiedUrl::parse_with_cors_mode(context, input, cors_mode))
+-        {
++        if let Ok(url) = input.try_parse(|input| {
++            #[cfg(feature = "servo")]
++            return SpecifiedUrl::parse_with_modifiers(context, input, cors_mode);
++            #[cfg(feature = "gecko")]
++            return SpecifiedUrl::parse_with_cors_mode(context, input, cors_mode);
++        }) {
+             return Ok(generic::Image::Url(url));
+         }
+ 
