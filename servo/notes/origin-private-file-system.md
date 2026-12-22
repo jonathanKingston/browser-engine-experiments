@@ -24,12 +24,27 @@ Pages were compared before and after on Linux x86_64, with all ten stages in one
 The client storage thread keeps one file system for each storage key, next to its IndexedDB data. SQLite holds the tree of names. The contents of each file are in a file on disk whose name is a random UUID.
 
 * Script can only name an entry through a value in a SQL query. No name becomes part of a path. Empty names, `.`, `..` and names with a separator get a `TypeError`.
-* A request has no origin. Its connection does, and the constellation checks that when the connection opens. An open file also belongs to the connection that opened it.
+* A request has no origin. Its connection does, and the constellation checks that when the connection opens. The next section says what that check misses. An open file also belongs to the connection that opened it.
 * The content process never opens a file. `getFile()` registers the contents with the file manager inside the main process, and script gets an id that only works for its origin. There is no message that lets a content process register a path.
 * Opaque origins get a `SecurityError`. Private browsing and `--temporary-storage` use the temporary directories that storage already deletes on exit.
 * Contents that a crash leaves without an entry are deleted when the file system is next opened.
 
 `inheritedstorage` changes a security check. The constellation compared the origin that script claims with the origin of the pipeline’s URL, so it refused every `about:srcdoc` and `about:blank` document. It now looks up the parent or creator itself, and accepts its origin only if both documents share an event loop. That process already has the origin. It does not trust the origin in `LoadData`, which a content process can choose.
+
+## What the origin check does not stop
+
+The check holds for pages, because script cannot change what Servo sends. It does not hold for a content process that an attacker has taken over. A build whose content process lied was run with `--multiprocess` against a second origin. When accepted, it could list the names and sizes of the other origin’s files. Reading their contents failed, because the file manager also checks the origin.
+
+| What the content process lies about | With `inheritedstorage` | With `opaqueorigins` |
+|---|---|---|
+| The pipeline that sends the message | Accepted | Accepted |
+| The URL of a new iframe | Accepted | Accepted |
+| The creator of an `about:blank` iframe | Refused | Accepted |
+| The final URL of its own document | Refused | Accepted |
+
+The first two also satisfy the check in the pin, by reading it. All script threads share one channel to the constellation, and each message names its own pipeline. The constellation needs to know which event loop sent a message. This affects all storage. The comment on the check points to [servo/servo#11722](https://github.com/servo/servo/issues/11722).
+
+`inheritedstorage` does nearly the same job as the pending `opaqueorigins`. It will be dropped, and the other stages rebased onto `opaqueorigins`, once that batch has been measured.
 
 ## Checks outside WPT
 
