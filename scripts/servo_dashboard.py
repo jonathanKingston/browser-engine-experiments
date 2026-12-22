@@ -153,7 +153,7 @@ def estimate(results, start, end, measured, statuses):
 
 
 def combined_run(found, browsers, groups):
-    """Summarize the matched full pair that applied every pending entry together."""
+    """Summarize the matched full pair that applied the pending entries together."""
     index, data, before, after = found
     statuses = [{test: row[0] for test, row in rows.items()} for rows in (before, after)]
     left, passed = run_summary(data["stages"][0], statuses[0], browsers, groups)
@@ -210,13 +210,23 @@ def build():
     batches = Counter(measured_with().values())
     found = servo_combined.load(runs=full)
     together = None
-    covered = servo_combined.coverage(found[0]) if found else None
-    if covered:
-        # One run of everything replaces the separate results of the entries it covers.
+    separate = waiting
+    if covered := servo_combined.coverage(found[0]) if found else None:
+        # One run of everything replaces the separate results of the patches it covers,
+        # both pending and landed since. Other stages keep their own pairs.
         together, gained, lost = combined_run(found, browsers, groups)
-        together["covered"] = len(covered[0])
+        done, still, extra = covered
+        start = index[together["before"]["name"]]
+        together.update(stage=start, landed=len(done), waiting=len(still))
+        names = [stage["name"] for stage in PINS["patches"]]
+        others = [(row, rows) for row, rows in zip(measured, changed)
+                  if not done.issuperset(names[row["from"] - 1:row["to"]])]
+        others = list(zip(*others)) or [(), ()]
+        landed = estimate(latest_rows, last_full["stage"], start, *others)
         landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
-    gained, lost = combine(entry for entry in waiting if not covered or entry[0] in covered[1])
+        landed = estimate(landed, start, len(names), *others)
+        separate = [entry for entry in waiting if entry[0] in extra]
+    gained, lost = combine(separate)
     landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
     claimed, ahead = run_summary("pending", landed, browsers, groups, landed_passed)
 

@@ -1746,3 +1746,7 @@ We reran all 61 URLs with a lost page, a lost assertion or a new severe status. 
 Ten of the 76 original assertion losses repeated in the first pair and eleven in the second. Six repeated in both. All six were names that the media query test stopped emitting after it detected a color display. Its 1,349 checks went from 1,306 to 1,330 passes in each repeat. Four additional runs of the canvas and single-byte decoding pages on stages 846, 889 and 894 found no single lost assertion that persisted across all four runs.
 
 The pen variant of `pointerevent_pointercapture_in_frame.html` timed out on stage 894 in the full run and the second repeat. Its first two assertions failed in both 61-page repeats. They passed in three smaller repeats at stage 894 and in both comparisons against stage 889. Stage 889 timed out in both of those comparisons. The page remains unreliable. The full score uses the original outcomes throughout.
+
+## Pending patches together
+
+A [Linux run of 115 patches](notes/pending-together.md) compared the series through `serviceworkers` with the same series plus every patch then pending. It passed 103,411 of 128,648 URLs, up from 102,894. Two repeats reproduced 581 gains and 67 losses. Of those losses, 31 came from SVG text that had matched a blank page. The totals are not comparable with the macOS runs above. The dashboard applies the repeated changes to its estimate with pending patches.

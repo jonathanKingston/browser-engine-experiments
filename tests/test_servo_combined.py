@@ -44,7 +44,7 @@ class CombinedTests(unittest.TestCase):
 
     def save(self, repeats=(), **options):
         build = self.data / "build.json"
-        build.write_text(json.dumps({"main": "f" * 40, "trees": {"servo": "e" * 40},
+        build.write_text(json.dumps({"main": "f" * 40, "base": LAST["name"], "trees": {"servo": "e" * 40},
                                      "applied": [{"name": path.name}
                                                  for path in (self.data / "pending").iterdir()]}))
         before = {"a": "FAIL", "b": "PASS", "c": "TIMEOUT", "d": "PASS"}
@@ -87,13 +87,13 @@ class CombinedTests(unittest.TestCase):
             self.entry(name)
         self.save()
         index = servo_combined.load(self.out)[0]
-        self.assertEqual(servo_combined.coverage(index), ({"one", "two"}, set()))
+        self.assertEqual(servo_combined.coverage(index), (set(), {"one", "two"}, set()))
         self.entry("two", "edited")
         self.entry("three")
-        self.assertEqual(servo_combined.coverage(index), ({"one"}, {"two", "three"}))
+        self.assertEqual(servo_combined.coverage(index), (set(), {"one"}, {"two", "three"}))
         # A landed entry still counts as measured, but a dropped one leaves the run out of date.
         landed = {**index, "entries": {**index["entries"], LAST["name"]: "0"}}
-        self.assertEqual(servo_combined.coverage(landed)[0], {"one"})
+        self.assertEqual(servo_combined.coverage(landed)[:2], ({LAST["name"]}, {"one"}))
         dropped = {**index, "entries": {**index["entries"], "dropped": "0"}}
         self.assertIsNone(servo_combined.coverage(dropped))
 

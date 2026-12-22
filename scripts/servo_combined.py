@@ -44,7 +44,10 @@ def pair(paths, stages):
 
 def save(before, after, build, repeats, directory=COMBINED):
     """Store both runs against the last full run, which already holds most of the rows."""
-    stages = [PINS["patches"][-1]["name"], STAGE]
+    source = json.loads(build.read_text())
+    # The series can grow while the run is going, so the baseline need not be its last stage.
+    trees = {stage["name"]: stage["trees"] for stage in PINS["patches"]}[source["base"]]
+    stages = [source["base"], STAGE]
     left, right, platform = pair((before, after), stages)
     check_inventory(left)
     entry, rows = [(entry, rows) for entry, _, rows in local_runs()][-1]
@@ -54,10 +57,9 @@ def save(before, after, build, repeats, directory=COMBINED):
         if host != platform or first.keys() - left.keys():
             raise ValueError("Repeat with another platform or inventory")
         again.append({"before": first, "changed": delta(first, second)})
-    source = json.loads(build.read_text())
     raw = encode({
         "wpt": PINS["wpt"], "platform": platform, "stages": stages, "parent": entry,
-        "trees": {"before": PINS["patches"][-1]["trees"], "after": source["trees"]},
+        "trees": {"before": trees, "after": source["trees"]},
         "before": delta(rows, left), "changed": delta(left, right),
         "sha256": [status_digest(left), status_digest(right)], "repeats": again,
     })
@@ -105,23 +107,24 @@ def repeated(data, before, after):
 
 
 def coverage(index):
-    """Split pending entries into those this run measured and those it did not.
+    """List the landed stages and pending entries this run measured, and the entries it did not.
 
     A recorded entry that is neither pending nor landed was dropped, so its
     effect cannot be separated from the rest and the run no longer applies.
+    Landing moves a patch onto new context, so landed stages match by name.
     """
-    landed = {stage["name"] for stage in PINS["patches"]}
     waiting = {path.name: path for path in (DATA / PENDING).glob("*/")}
+    landed = {stage["name"] for stage in PINS["patches"]} & index["entries"].keys()
     if index["entries"].keys() - waiting.keys() - landed:
         return None
     measured = {name for name, path in waiting.items() if index["entries"].get(name) == digest(path)}
-    return measured, waiting.keys() - measured
+    return landed, measured, waiting.keys() - measured
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--save", type=Path, metavar="BUILD", help="JSON with the main commit, trees and entries")
+    group.add_argument("--save", type=Path, metavar="BUILD", help="JSON with the main commit, base stage, trees and entries")
     group.add_argument("--check", action="store_true")
     group.add_argument("--summary", action="store_true")
     group.add_argument("--changes", action="store_true")
@@ -143,7 +146,7 @@ def main():
         priority, _ = targets(reference()[1])
         gained, lost = repeated(data, before, after)
         print(*HEADER, sep="\n")
-        print(summary(f"{len(index['entries'])} pending patches", before, after, priority))
+        print(summary(f"{len(index['entries'])} patches", before, after, priority))
         print(f"\nEvery repeat reproduced {len(gained):,} gained and {len(lost):,} lost URLs.")
     elif args.changes:
         for change in changes(before, after):
