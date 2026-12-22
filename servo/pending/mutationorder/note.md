@@ -1,1 +1,0 @@
-**Order mutation observer callbacks and transient observers.** Notify observers in creation order, and keep observing a removed subtree until its observers have been notified. Adapted from [servo/servo#50365](https://github.com/servo/servo/pull/50365) by Sage Liem.

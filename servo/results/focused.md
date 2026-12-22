@@ -405,3 +405,43 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [pickerhide – wdparentframe](focused/wdparentframe.json.gz) | 581 / 1,152 (50.43%) | 620 / 1,152 (53.82%) | 41 | 2 | 11 | 1 | 321 | 1 | 0 | 0 |
 | [serviceworkers](focused/serviceworkers.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 312 / 1,587 (19.66%) | 824 / 1,587 (51.92%) | 513 | 1 | 436 | 1 | 8,253 | 3 | 0 | 1 |
 | [workerstopped – workerimports](focused/workerimports.json.gz) | 825 / 1,587 (51.98%) | 903 / 1,587 (56.90%) | 78 | 0 | 60 | 0 | 530 | 10 | 0 | 0 |
+| [streamfrom – areafocus](focused/areafocus.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 1,008 / 1,648 (61.17%) | 1,097 / 1,648 (66.57%) | 89 | 0 | 63 | 0 | 491 | 1 | 0 | 0 |
+| [animationdependencies – nestedslots](focused/nestedslots.json.gz) on `areafocus` (recorded trees) | 2,670 / 3,874 (68.92%) | 2,718 / 3,874 (70.16%) | 48 | 0 | 30 | 0 | 75 | 1 | 1 | 0 |
+| [omitselected](focused/omitselected.json.gz) on `nestedslots` (recorded trees) | 41 / 77 (53.25%) | 45 / 77 (58.44%) | 4 | 0 | 0 | 0 | 7 | 0 | 0 | 0 |
+| [offlinechunks](focused/offlinechunks.json.gz) on `areafocus` (recorded trees) | 60 / 77 (77.92%) | 61 / 77 (79.22%) | 1 | 0 | 1 | 0 | 4 | 0 | 0 | 0 |
+| [attrborrow – supersedeload](focused/supersedeload.json.gz) on `iteratorremoval` (recorded trees) | 1,296 / 1,856 (69.83%) | 1,306 / 1,856 (70.37%) | 11 | 1 | 6 | 1 | 6 | 2 | 1 | 0 |
+| [objectimageurl](focused/objectimageurl.json.gz) on `supersedeload` (recorded trees) | 210 / 461 (45.55%) | 210 / 461 (45.55%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [cancelledconnections – readerorder](focused/readerorder.json.gz) on `visibleanchor` (recorded trees) | 3,314 / 5,006 (66.20%) | 3,311 / 5,006 (66.14%) | 3 | 6 | 2 | 3 | 14 | 11 | 1 | 2 |
+| [crowniterators – unrootedlocals](focused/unrootedlocals.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 570 / 795 (71.70%) | 570 / 795 (71.70%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [csszoom](focused/csszoom.json.gz) on `argumentobjectroot` (recorded trees) | 742 / 1,118 (66.37%) | 794 / 1,118 (71.02%) | 74 | 22 | 62 | 12 | 213 | 138 | 0 | 0 |
+| [expectlink](focused/expectlink.json.gz) on `visibleanchor` (recorded trees) | 554 / 773 (71.67%) | 588 / 773 (76.07%) | 34 | 0 | 25 | 0 | 36 | 0 | 0 | 0 |
+| [flexmincontent](focused/flexmincontent.json.gz) on `iteratorremoval` (recorded trees) | 1,944 / 2,339 (83.11%) | 1,946 / 2,339 (83.20%) | 3 | 1 | 3 | 0 | 11 | 12 | 0 | 0 |
+| [focusvisible](focused/focusvisible.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 263 / 587 (44.80%) | 264 / 587 (44.97%) | 2 | 1 | 2 | 0 | 5 | 4 | 0 | 0 |
+| [fontconfigaliases](focused/fontconfigaliases.json.gz) on `iteratorremoval` (recorded trees) | 491 / 707 (69.45%) | 491 / 707 (69.45%) | 4 | 4 | 1 | 3 | 2 | 1 | 0 | 0 |
+| [alternatefamilies](focused/alternatefamilies.json.gz) on `fontconfigaliases` (recorded trees) | 491 / 707 (69.45%) | 491 / 707 (69.45%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [frametraversal](focused/frametraversal.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 933 / 1,350 (69.11%) | 973 / 1,350 (72.07%) | 41 | 1 | 33 | 1 | 69 | 1 | 0 | 0 |
+| [gridlastbase](focused/gridlastbase.json.gz) on `formorder` (recorded trees) | 2,595 / 3,052 (85.03%) | 2,599 / 3,052 (85.16%) | 5 | 1 | 2 | 1 | 11 | 0 | 0 | 0 |
+| [gridlastalign](focused/gridlastalign.json.gz) on `gridlastbase` (recorded trees) | 2,599 / 3,052 (85.16%) | 2,614 / 3,052 (85.65%) | 17 | 2 | 9 | 2 | 82 | 7 | 0 | 0 |
+| [keepaliveorder](focused/keepaliveorder.json.gz) on `hoverretarget` (recorded trees) | 20 / 30 (66.67%) | 21 / 30 (70.00%) | 1 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
+| [markercss](focused/markercss.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 502 / 780 (64.36%) | 513 / 780 (65.77%) | 11 | 0 | 10 | 0 | 106 | 0 | 0 | 0 |
+| [motionscale – iframeinsert](focused/iframeinsert.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 3,409 / 4,173 (81.69%) | 3,409 / 4,173 (81.69%) | 1 | 1 | 1 | 0 | 2 | 9 | 0 | 0 |
+| [hiddenchildren – removeformathost](focused/removeformathost.json.gz) on `iframeinsert` (recorded trees) | 1,392 / 2,026 (68.71%) | 1,392 / 2,026 (68.71%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [navigationabort](focused/navigationabort.json.gz) on `wdcaret` (recorded trees) | 213 / 386 (55.18%) | 214 / 386 (55.44%) | 2 | 1 | 1 | 1 | 2 | 1 | 2 | 0 |
+| [downloadrequest](focused/downloadrequest.json.gz) on `navigationabort` (recorded trees) | 173 / 247 (70.04%) | 175 / 247 (70.85%) | 2 | 0 | 2 | 0 | 85 | 1 | 0 | 0 |
+| [refreshload – framesandbox](focused/framesandbox.json.gz) on `wdcaret` (recorded trees) | 1,008 / 1,352 (74.56%) | 1,011 / 1,352 (74.78%) | 4 | 1 | 2 | 1 | 26 | 1 | 0 | 0 |
+| [smallcaps](focused/smallcaps.json.gz) on `containershorthand` (recorded trees) | 314 / 428 (73.36%) | 323 / 428 (75.47%) | 9 | 0 | 7 | 0 | 2 | 0 | 0 | 0 |
+| [mutationorder](focused/mutationorder.json.gz) on `smallcaps` (recorded trees) | 485 / 748 (64.84%) | 488 / 748 (65.24%) | 3 | 0 | 2 | 0 | 14 | 0 | 0 | 0 |
+| [locationvalueof](focused/locationvalueof.json.gz) on `mutationorder` (recorded trees) | 201 / 297 (67.68%) | 204 / 297 (68.69%) | 3 | 0 | 3 | 0 | 3 | 0 | 0 | 0 |
+| [stylenonce](focused/stylenonce.json.gz) on `iteratorremoval` (recorded trees) | 132 / 233 (56.65%) | 134 / 233 (57.51%) | 2 | 0 | 2 | 0 | 1 | 0 | 0 | 0 |
+| [clippolygon](focused/clippolygon.json.gz) on `stylenonce` (recorded trees) | 330 / 606 (54.46%) | 350 / 606 (57.76%) | 20 | 0 | 20 | 0 | 1 | 0 | 0 | 0 |
+| [clippathshape](focused/clippathshape.json.gz) on `clippolygon` (recorded trees) | 350 / 606 (57.76%) | 342 / 606 (56.44%) | 4 | 12 | 2 | 12 | 0 | 0 | 0 | 0 |
+| [maskimage](focused/maskimage.json.gz) on `clippathshape` (recorded trees) | 502 / 845 (59.41%) | 579 / 845 (68.52%) | 82 | 5 | 78 | 1 | 1,037 | 0 | 0 | 0 |
+| [svgclip](focused/svgclip.json.gz) on `clippathshape` (recorded trees) | 367 / 661 (55.52%) | 385 / 661 (58.25%) | 18 | 0 | 18 | 0 | 0 | 0 | 0 | 0 |
+| [svgfontcache – fontloadevent](focused/fontloadevent.json.gz) on `wdcaret` (recorded trees) | 1,129 / 1,760 (64.15%) | 1,132 / 1,760 (64.32%) | 3 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
+| [webcodecsvideobackend – webcodecsvideodecoder](focused/webcodecsvideodecoder.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 1,111 / 1,706 (65.12%) | 1,128 / 1,706 (66.12%) | 18 | 1 | 0 | 1 | 294 | 23 | 0 | 0 |
+| [webcodecsh264decoder](focused/webcodecsh264decoder.json.gz) on `webcodecsvideodecoder` (recorded trees) | 1,128 / 1,706 (66.12%) | 1,146 / 1,706 (67.17%) | 18 | 0 | 2 | 0 | 146 | 0 | 0 | 0 |
+| [webcodecsvideoencoderbackend – webcodecsvideoencoder](focused/webcodecsvideoencoder.json.gz) on `webcodecsh264decoder` (recorded trees) | 1,146 / 1,706 (67.17%) | 1,270 / 1,706 (74.44%) | 124 | 0 | 45 | 0 | 789 | 0 | 0 | 0 |
+| [webcodecsvideocolors](focused/webcodecsvideocolors.json.gz) on `webcodecsvideoencoder` (recorded trees) | 1,270 / 1,706 (74.44%) | 1,276 / 1,706 (74.79%) | 8 | 2 | 2 | 2 | 8 | 2 | 0 | 0 |
+| [webrtcbackend](focused/webrtcbackend.json.gz) on `iteratorremoval` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcnegotiation](focused/rtcnegotiation.json.gz) on `webrtcbackend` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcdatachannels](focused/rtcdatachannels.json.gz) on `rtcnegotiation` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |

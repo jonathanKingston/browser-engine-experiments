@@ -1,1 +1,0 @@
-**Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
