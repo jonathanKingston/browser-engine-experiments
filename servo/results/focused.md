@@ -390,4 +390,3 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,070 / 1,706 (62.72%) | 58 | 0 | 23 | 0 | 1,813 | 19 | 0 | 0 |
 | [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 20 | 53 | 0 | 0 |
 | [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,107 / 1,706 (64.89%) | 39 | 2 | 23 | 2 | 306 | 2 | 0 | 0 |
-| [crowniterators – unrootedlocals](focused/unrootedlocals.json.gz) | 570 / 795 (71.70%) | 570 / 795 (71.70%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |

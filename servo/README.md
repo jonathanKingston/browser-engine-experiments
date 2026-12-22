@@ -970,13 +970,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 887. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
 888. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
 889. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
-890. **Let the rooting lint accept the remaining borrowed map iterators.** Servo's lint already trusts most iterators that borrow a traced collection. Add `IterMut` and `Keys` for the standard maps and the matching indexmap iterators. Drop this when Servo's list includes them.
-891. **Root the return value of an asynchronous stream iterator.** `return(value)` allocated a promise while the value sat in an untraced heap cell, so a moving collection could leave a stale pointer behind.
-892. **Keep an object's load blocker rooted while canceling its request.** Canceling can run a collection. The document's own root already kept the blocker valid.
-893. **Root the object store state restored by an aborted upgrade.** Mark the saved indexes as traced and keep them rooted until the store owns them again. Nothing allocates while they are held today.
-894. **Keep new navigation history entries rooted until they are stored.** Mark the history as traced and build each item inside the list. An unrooted item was briefly the only holder of its new entry. Nothing allocates in that window today.
-895. **Mark the remaining types that hold traced pointers.** These marks let the lint follow style blocks, coalesced events and SVG lists. The embedded image context holds only a `Trusted` element, so it is marked as safe to hold.
-896. **Avoid unrooted temporaries reported by the rooting lint.** Nothing could run a collection while these values were held. Three functions keep a local exception with its reason beside it.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1353,9 +1346,9 @@ rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
 python3 scripts/replay_servo.py --out "$out" --lint
 ```
 
-`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. Stage 889 had 65 errors that no build had shown.
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
 
-Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. Stages 890–896 add these exceptions:
+Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
 
 | Where | Why it is safe |
 |---|---|
