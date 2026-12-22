@@ -387,3 +387,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [pipechunks](focused/pipechunks.json.gz) | 10 / 17 (58.82%) | 16 / 17 (94.12%) | 6 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
 | [wdactive](focused/wdactive.json.gz) | 6 / 9 (66.67%) | 8 / 9 (88.89%) | 2 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
 | [wdcaret](focused/wdcaret.json.gz) | 4 / 7 (57.14%) | 5 / 7 (71.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [motionscale – iframeinsert](focused/iframeinsert.json.gz) | 3,371 / 4,130 (81.62%) | 3,372 / 4,130 (81.65%) | 1 | 0 | 1 | 0 | 2 | 0 | 0 | 0 |
+| [hiddenchildren – removeformathost](focused/removeformathost.json.gz) | 1,375 / 2,026 (67.87%) | 1,375 / 2,026 (67.87%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
