@@ -1,0 +1,1 @@
+**Add up min-content contributions in single-line flex rows.** An item that cannot flex towards its contribution and has a definite flex basis keeps its hypothetical main size, as in Blink. Drop this when the specification's single-line algorithm becomes web compatible or Servo's upstream sizing matches the other engines.
