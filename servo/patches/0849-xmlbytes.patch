@@ -1,0 +1,201 @@
+Subject: [PATCH] servo: Stop decoding XML input at the first malformed byte sequence
+
+diff --git a/components/script/dom/servoparser/encoding.rs b/components/script/dom/servoparser/encoding.rs
+index 8f15982a23b0e99a8ff4441bd54081ee6c27eb68..ad95343d491d4de84ae9a8d0731b08abbc521d7d 100644
+--- a/components/script/dom/servoparser/encoding.rs
++++ b/components/script/dom/servoparser/encoding.rs
+@@ -46,6 +46,8 @@ pub(super) enum NetworkDecoderState {
+     /// In this stage the decoder is buffering bytes until it has enough to determine the encoding.
+     Detecting(DetectingState),
+     Decoding(DecodingState),
++    /// XML cannot resume normal processing after a decoding error.
++    XmlError,
+ }
+ 
+ impl DetectingState {
+@@ -220,7 +222,7 @@ impl NetworkDecoderState {
+                     *self = Self::Decoding(DecodingState {
+                         decoder: Some(LossyDecoder::new_from_encoding_rs_decoder(
+                             encoding.new_decoder_without_bom_handling(),
+-                            NetworkSink::default(),
++                            NetworkSink::for_document(document),
+                         )),
+                         encoding,
+                     });
+@@ -235,20 +237,26 @@ impl NetworkDecoderState {
+                     .as_mut()
+                     .expect("Can't push after call to finish()");
+                 decoder.process(ByteTendril::from(chunk));
+-                Some(std::mem::take(&mut decoder.inner_sink_mut().output))
++                let sink = decoder.inner_sink_mut();
++                let output = mem::take(&mut sink.output);
++                if sink.mode == ErrorMode::Failed {
++                    *self = Self::XmlError;
++                }
++                Some(output)
+             },
++            Self::XmlError => None,
+         }
+     }
+ 
+     pub(super) fn finish(&mut self, document: &Document) -> StrTendril {
+-        match self {
++        let sink = match self {
+             Self::Detecting(encoding_detector) => {
+                 let encoding = encoding_detector.finish(document);
+                 document.set_encoding(encoding);
+                 let buffered_bytes = mem::take(&mut encoding_detector.buffered_bytes);
+                 let mut decoder = LossyDecoder::new_from_encoding_rs_decoder(
+                     encoding.new_decoder_without_bom_handling(),
+-                    NetworkSink::default(),
++                    NetworkSink::for_document(document),
+                 );
+                 decoder.process(ByteTendril::from(&*buffered_bytes));
+                 *self = Self::Decoding(DecodingState {
+@@ -256,38 +264,70 @@ impl NetworkDecoderState {
+                     decoder: None,
+                     encoding,
+                 });
+-                let mut chunk = std::mem::take(&mut decoder.inner_sink_mut().output);
+-                chunk.push_tendril(&decoder.finish());
+-                chunk
++                decoder.finish()
+             },
+             Self::Decoding(network_decoder) => network_decoder
+                 .decoder
+                 .take()
+                 .map(|decoder| decoder.finish())
+                 .unwrap_or_default(),
++            Self::XmlError => return StrTendril::new(),
++        };
++        if sink.mode == ErrorMode::Failed {
++            *self = Self::XmlError;
+         }
++        sink.output
+     }
+ 
+     pub(super) fn is_finished(&self) -> bool {
+         match self {
+             Self::Detecting(_) => false,
+             Self::Decoding(network_decoder) => network_decoder.decoder.is_none(),
++            Self::XmlError => true,
+         }
+     }
+ }
+ 
++#[derive(Default, JSTraceable, PartialEq)]
++enum ErrorMode {
++    #[default]
++    Replace,
++    Fatal,
++    Failed,
++}
++
+ /// An implementor of `TendrilSink` with the sole purpose of buffering decoded data
+ /// so we can take it later.
+ #[derive(Default, JSTraceable)]
+ pub(crate) struct NetworkSink {
+     #[no_trace]
+     pub(crate) output: StrTendril,
++    mode: ErrorMode,
++}
++
++impl NetworkSink {
++    fn for_document(document: &Document) -> Self {
++        Self {
++            mode: if document.is_html_document() {
++                ErrorMode::Replace
++            } else {
++                ErrorMode::Fatal
++            },
++            ..Self::default()
++        }
++    }
+ }
+ 
+ impl TendrilSink<UTF8> for NetworkSink {
+-    type Output = StrTendril;
++    type Output = Self;
+ 
+     fn process(&mut self, tendril: StrTendril) {
++        // The decoder reports an error after emitting the valid prefix and
++        // before emitting a replacement character or any subsequent input.
++        if self.mode == ErrorMode::Failed {
++            return;
++        }
++
+         if self.output.is_empty() {
+             self.output = tendril;
+         } else {
+@@ -295,10 +335,17 @@ impl TendrilSink<UTF8> for NetworkSink {
+         }
+     }
+ 
+-    fn error(&mut self, _desc: Cow<'static, str>) {}
++    /// <https://www.w3.org/TR/xml/#charencoding>
++    /// <https://encoding.spec.whatwg.org/#error-mode>
++    fn error(&mut self, desc: Cow<'static, str>) {
++        if self.mode == ErrorMode::Fatal {
++            log::warn!("XML decoding error: {desc}");
++            self.mode = ErrorMode::Failed;
++        }
++    }
+ 
+     fn finish(self) -> Self::Output {
+-        self.output
++        self
+     }
+ }
+ 
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index b6efa7c82cd33b4d6c56bda97c60fb2112f004e6..058f2bf86ac70c43ccbbd0f9ca43471c389bc329 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -803,6 +803,33 @@ impl ServoParser {
+         self.stopped.get()
+     }
+ 
++    /// Report a fatal error before the first element of an XML navigation.
++    /// Preserve any partial tree and use the parsererror namespace from DOMParser.
++    /// <https://html.spec.whatwg.org/multipage/#read-xml>
++    fn report_xml_error(&self, cx: &mut JSContext) {
++        let error = Element::create(
++            cx,
++            QualName::new(
++                None,
++                "http://www.mozilla.org/newlayout/xml/parsererror.xml".into(),
++                "parsererror".into(),
++            ),
++            None,
++            &self.document,
++            ElementCreator::ParserCreated(1),
++            CustomElementCreationMode::Asynchronous,
++            None,
++        );
++        let error = error.upcast::<Node>();
++        error
++            .SetTextContent(cx, Some("Invalid XML character encoding".into()))
++            .expect("Setting error text on a new element cannot fail");
++        self.document
++            .upcast::<Node>()
++            .AppendChild(cx, error)
++            .expect("Appending the first element cannot fail");
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#the-end>
+     fn finish(&self, cx: &mut JSContext) {
+         assert!(!self.suspended.get());
+@@ -818,6 +845,13 @@ impl ServoParser {
+         // TODO
+         // Step 2. Set the insertion point to undefined.
+         self.tokenizer.end(cx);
++        let decoding_failed = matches!(
++            *self.network_decoder.borrow(),
++            NetworkDecoderState::XmlError
++        );
++        if decoding_failed && self.document.GetDocumentElement().is_none() {
++            self.report_xml_error(cx);
++        }
+         // Step 3. Update the current document readiness to "interactive".
+         self.document
+             .update_the_current_document_readiness(cx, DocumentReadyState::Interactive);

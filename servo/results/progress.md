@@ -15,17 +15,19 @@ Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com
 | Local [canvasmath](full/canvasmath.json.xz) | 85,307 / 95,184 (89.62%) | 98,305 / 120,442 (81.62%) | 99,441 / 128,648 (77.30%) | 1,890 | 9 | 319 |
 | Local [svgsubpixels](full/svgsubpixels.json.xz) | 85,437 / 95,184 (89.76%) | 98,480 / 120,442 (81.77%) | 99,618 / 128,648 (77.43%) | 1,875 | 8 | 319 |
 | Local [scrollsettle](full/scrollsettle.json.xz) | 86,389 / 95,184 (90.76%) | 99,654 / 120,442 (82.74%) | 100,847 / 128,648 (78.39%) | 1,616 | 10 | 319 |
+| Local [containershorthand](full/containershorthand.json.xz) | 86,392 / 95,184 (90.76%) | 99,664 / 120,442 (82.75%) | 100,859 / 128,648 (78.40%) | 1,604 | 8 | 319 |
+| Local [mapcontext](full/mapcontext.json.xz) | 86,487 / 95,184 (90.86%) | 99,803 / 120,442 (82.86%) | 100,999 / 128,648 (78.51%) | 1,605 | 5 | 319 |
 
-## Local [scrollsettle](full/scrollsettle.json.xz)
+## Local [mapcontext](full/mapcontext.json.xz)
 
 Each column counts that engine’s passes on the same URLs. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
 
 | Sample | URLs | Servo | Chrome | Safari | Firefox | Ladybird |
 |---|---:|---:|---:|---:|---:|---:|
-| Chrome and Safari | 95,184 | 86,389 (90.76%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
-| All three stable browsers | 92,701 | 85,302 (92.02%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
-| Any stable browser | 120,442 | 99,654 (82.74%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
-| All URLs | 128,648 | 100,847 (78.39%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
+| Chrome and Safari | 95,184 | 86,487 (90.86%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
+| All three stable browsers | 92,701 | 85,362 (92.08%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
+| Any stable browser | 120,442 | 99,803 (82.86%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
+| All URLs | 128,648 | 100,999 (78.51%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
 
 ## Focused rebase comparison
 
@@ -39,6 +41,19 @@ Both patched builds stop at `columnlegend`. [Old Servo](https://github.com/servo
 | Khronos WebGL | 10 / 15 (66.67%) | 10 / 15 (66.67%) | 10 / 15 (66.67%) | 10 / 15 (66.67%) | +0/−0, +1/−0 | +0/−0, +0/−0 | +0/−0, +0/−0 | +0/−0, +1/−0 |
 
 The first two rows use benchmark settings. WebRTC uses an extra preference. The Khronos suite is outside the shared inventory. Selections overlap.
+
+## Focused rebase comparison: d7997db411 → 875075355c
+
+Both patched builds stop at `argumentobjectroot`. [Old Servo](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) and [new Servo](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) use the same WPT pin. Each change cell shows URL gains/losses, then assertion gains/losses. These [focused results](rebase-875075355.json.gz) do not update the full score.
+
+| Selection | Old base | Old patched | New base | New patched | Upstream alone | Local on old | Local on new | Patched change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Changed upstream areas | 51 / 104 (49.04%) | 53 / 104 (50.96%) | 53 / 104 (50.96%) | 55 / 104 (52.88%) | +2/−0, +33/−0 | +2/−0, +13/−9 | +2/−0, +13/−9 | +2/−0, +33/−0 |
+| Parser controls | 42 / 132 (31.82%) | 88 / 132 (66.67%) | 43 / 132 (32.58%) | 89 / 132 (67.42%) | +1/−0, +31/−0 | +46/−0, +466/−0 | +46/−0, +466/−0 | +1/−0, +31/−0 |
+
+All four builds use macOS arm64, the same release settings, dummy media and experimental WPT options. Selections overlap and are not a full-suite score.
+
+In the changed-area selection, both local comparisons include nine passing CORS assertions whose names change from server port 18000 to 38000. The raw +13/−9 assertion counts retain these nine name changes and four additional passes. The upstream and patched-change comparisons use matching names.
 
 ## Local runs
 
