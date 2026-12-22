@@ -1,0 +1,377 @@
+Subject: [PATCH] servo: Interpolate between SVG keyframes
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 40c213ca13b1c1fd7a50940557d2e75bea31cbd5..e71b0d50f725584939895020d5fe1a8b30c97349 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -6,11 +6,14 @@
+ 
+ use std::cmp::Ordering;
+ 
+-use html5ever::{LocalName, local_name, ns};
++use html5ever::{LocalName, ns};
+ use indexmap::IndexSet;
+ use js::context::NoGC;
+ use rustc_hash::FxHashMap;
+ 
++mod length;
++
++use self::length::LengthAnimation;
+ use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::Dom;
+@@ -212,99 +215,6 @@ struct Progress {
+     iterations: f64,
+ }
+ 
+-#[derive(MallocSizeOf)]
+-struct LengthAnimation {
+-    name: LocalName,
+-    values: Vec<Length>,
+-    from_underlying: bool,
+-    additive: bool,
+-    accumulate: bool,
+-}
+-
+-impl LengthAnimation {
+-    fn parse(element: &Element) -> Option<Self> {
+-        let name = attribute(element, "attributeName", |name| match name {
+-            "x" | "y" | "width" | "height" | "cx" | "cy" | "rx" | "ry" | "r" | "x1" | "x2" |
+-            "y1" | "y2" | "fx" | "fy" | "fr" => Some(LocalName::from(name)),
+-            _ => None,
+-        })??;
+-        let mut from_underlying = false;
+-        let mut by_only = false;
+-        let values = if element.local_name() == &local_name!("set") {
+-            vec![attribute(element, "to", Length::parse)??]
+-        } else if let Some(values) = attribute(element, "values", |input| {
+-            input
+-                .strip_suffix(';')
+-                .unwrap_or(input)
+-                .split(';')
+-                .map(Length::parse)
+-                .collect::<Option<Vec<_>>>()
+-        }) {
+-            values?
+-        } else {
+-            let from = attribute(element, "from", Length::parse);
+-            if let Some(to) = attribute(element, "to", Length::parse) {
+-                from_underlying = from.is_none();
+-                vec![from.unwrap_or_else(|| Some(Length::default()))?, to?]
+-            } else {
+-                let by = attribute(element, "by", Length::parse)??;
+-                if let Some(from) = from {
+-                    let from = from?;
+-                    vec![from, from.weighted_sum(by, 1., 1.)?]
+-                } else {
+-                    by_only = true;
+-                    vec![by.weighted_sum(by, 0., 0.)?, by]
+-                }
+-            }
+-        };
+-        // A by-animation is always additive. A to-animation instead
+-        // interpolates from the current lower-priority result.
+-        let supports_addition = !from_underlying && element.local_name() != &local_name!("set");
+-        let additive = by_only ||
+-            (supports_addition &&
+-                attribute(element, "additive", |s| s == "sum").unwrap_or(false));
+-        let accumulate =
+-            supports_addition && attribute(element, "accumulate", |s| s == "sum").unwrap_or(false);
+-        Some(Self {
+-            name,
+-            values,
+-            from_underlying,
+-            additive,
+-            accumulate,
+-        })
+-    }
+-
+-    /// <https://svgwg.org/specs/animations/#AdditionAttributes>
+-    fn sample(&self, underlying: Length, progress: &Progress) -> Option<Length> {
+-        let mut result = self.interpolate(underlying, progress.fraction)?;
+-        if self.accumulate && progress.iterations > 0. {
+-            result = result.weighted_sum(*self.values.last()?, 1., progress.iterations)?;
+-        }
+-        if self.additive {
+-            result = result.weighted_sum(underlying, 1., 1.)?;
+-        }
+-        Some(result)
+-    }
+-
+-    fn interpolate(&self, underlying: Length, progress: f64) -> Option<Length> {
+-        if self.values.len() == 1 || progress >= 1. {
+-            return self.values.last().copied();
+-        }
+-        let position = progress * (self.values.len() - 1) as f64;
+-        let index = position.floor() as usize;
+-        let first = if self.from_underlying {
+-            underlying
+-        } else {
+-            *self.values.get(index)?
+-        };
+-        first.weighted_sum(
+-            *self.values.get(index + 1)?,
+-            1. - position.fract(),
+-            position.fract(),
+-        )
+-    }
+-}
+-
+ #[derive(JSTraceable, MallocSizeOf)]
+ struct AnimatedLength {
+     #[no_trace]
+diff --git a/components/script/dom/svg/animation/length.rs b/components/script/dom/svg/animation/length.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1916b944220859535acebd5da2d5b9012be1d462
+--- /dev/null
++++ b/components/script/dom/svg/animation/length.rs
+@@ -0,0 +1,221 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://svgwg.org/specs/animations/#ValueAttributes>
++
++use cssparser::Parser;
++use html5ever::{LocalName, local_name};
++use style::values::computed::easing::TimingFunction;
++use style::values::generics::easing::BeforeFlag;
++
++use super::{Progress, attribute};
++use crate::dom::element::Element;
++use crate::dom::svg::svglength::Length;
++
++#[derive(PartialEq)]
++enum Mode {
++    Linear,
++    Discrete,
++    Paced,
++    Spline,
++}
++
++fn list<T>(input: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
++    input
++        .strip_suffix(';')
++        .unwrap_or(input)
++        .split(';')
++        .map(|part| parse(part.trim()))
++        .collect()
++}
++
++type Spline = (f32, f32, f32, f32);
++
++fn spline(input: &str) -> Option<Spline> {
++    let mut parser = Parser::new(input);
++    let mut values = [0.; 4];
++    for (index, value) in values.iter_mut().enumerate() {
++        if index > 0 {
++            let _ = parser.try_parse(|input| input.expect_comma());
++        }
++        *value = parser.expect_number().ok()?;
++        if !(0. ..=1.).contains(value) {
++            return None;
++        }
++    }
++    parser.expect_exhausted().ok()?;
++    let [x1, y1, x2, y2] = values;
++    Some((x1, y1, x2, y2))
++}
++
++/// Paced animation ignores keyTimes. Compute a distance-based sequence
++/// when all adjacent lengths can be compared without layout queries.
++fn paced_times(values: &[Length]) -> Option<Vec<f64>> {
++    let mut times = Vec::with_capacity(values.len());
++    times.push(0.);
++    let mut total = 0.;
++    for pair in values.windows(2) {
++        total += pair[0].distance_to(pair[1])?;
++        times.push(total);
++    }
++    if total <= 0. || !total.is_finite() {
++        return None;
++    }
++    for time in &mut times {
++        *time /= total;
++    }
++    Some(times)
++}
++
++#[derive(MallocSizeOf)]
++pub(super) struct LengthAnimation {
++    pub(super) name: LocalName,
++    values: Vec<Length>,
++    from_underlying: bool,
++    additive: bool,
++    accumulate: bool,
++    discrete: bool,
++    times: Vec<f64>,
++    splines: Vec<Spline>,
++}
++
++impl LengthAnimation {
++    pub(super) fn parse(element: &Element) -> Option<Self> {
++        let name = attribute(element, "attributeName", |name| match name {
++            "x" | "y" | "width" | "height" | "cx" | "cy" | "rx" | "ry" | "r" | "x1" | "x2" |
++            "y1" | "y2" | "fx" | "fy" | "fr" => Some(LocalName::from(name)),
++            _ => None,
++        })??;
++        let mut from_underlying = false;
++        let mut by_only = false;
++        let values = if element.local_name() == &local_name!("set") {
++            vec![attribute(element, "to", Length::parse)??]
++        } else if let Some(values) =
++            attribute(element, "values", |input| list(input, Length::parse))
++        {
++            values?
++        } else {
++            let from = attribute(element, "from", Length::parse);
++            if let Some(to) = attribute(element, "to", Length::parse) {
++                from_underlying = from.is_none();
++                vec![from.unwrap_or_else(|| Some(Length::default()))?, to?]
++            } else {
++                let by = attribute(element, "by", Length::parse)??;
++                if let Some(from) = from {
++                    let from = from?;
++                    vec![from, from.weighted_sum(by, 1., 1.)?]
++                } else {
++                    by_only = true;
++                    vec![by.weighted_sum(by, 0., 0.)?, by]
++                }
++            }
++        };
++        // A by-animation is always additive. A to-animation instead
++        // interpolates from the current lower-priority result.
++        let supports_addition = !from_underlying && element.local_name() != &local_name!("set");
++        let additive = by_only ||
++            (supports_addition &&
++                attribute(element, "additive", |s| s == "sum").unwrap_or(false));
++        let accumulate =
++            supports_addition && attribute(element, "accumulate", |s| s == "sum").unwrap_or(false);
++        let mode = attribute(element, "calcMode", |s| match s {
++            "discrete" => Some(Mode::Discrete),
++            "linear" => Some(Mode::Linear),
++            "paced" => Some(Mode::Paced),
++            "spline" => Some(Mode::Spline),
++            _ => None,
++        })
++        .unwrap_or(Some(Mode::Linear))?;
++        let times = match mode {
++            Mode::Paced => paced_times(&values).unwrap_or_default(),
++            _ => attribute(element, "keyTimes", |s| {
++                let times = list(s, |part| part.parse::<f64>().ok())?;
++                if times.len() != values.len() ||
++                    times.first() != Some(&0.) ||
++                    times.iter().any(|n| !(0. ..=1.).contains(n)) ||
++                    times.windows(2).any(|pair| pair[0] > pair[1]) ||
++                    (mode != Mode::Discrete && times.len() > 1 && times.last() != Some(&1.))
++                {
++                    return None;
++                }
++                Some(times)
++            })
++            .unwrap_or_else(|| Some(Vec::new()))?,
++        };
++        let splines = if mode == Mode::Spline {
++            let splines = attribute(element, "keySplines", |s| list(s, spline))??;
++            if splines.len() + 1 != values.len() {
++                return None;
++            }
++            splines
++        } else {
++            Vec::new()
++        };
++        Some(Self {
++            discrete: mode == Mode::Discrete,
++            times,
++            splines,
++            name,
++            values,
++            from_underlying,
++            additive,
++            accumulate,
++        })
++    }
++
++    /// <https://svgwg.org/specs/animations/#AdditionAttributes>
++    pub(super) fn sample(&self, underlying: Length, progress: &Progress) -> Option<Length> {
++        let mut result = self.interpolate(underlying, progress.fraction)?;
++        if self.accumulate && progress.iterations > 0. {
++            result = result.weighted_sum(*self.values.last()?, 1., progress.iterations)?;
++        }
++        if self.additive {
++            result = result.weighted_sum(underlying, 1., 1.)?;
++        }
++        Some(result)
++    }
++
++    fn interpolate(&self, underlying: Length, progress: f64) -> Option<Length> {
++        if self.values.len() == 1 || progress >= 1. {
++            return self.values.last().copied();
++        }
++        let (index, mut fraction) = if self.times.is_empty() {
++            let intervals = if self.discrete {
++                self.values.len()
++            } else {
++                self.values.len() - 1
++            };
++            let position = progress * intervals as f64;
++            (position.floor() as usize, position.fract())
++        } else {
++            let index = self
++                .times
++                .partition_point(|value| *value <= progress)
++                .checked_sub(1)?;
++            let fraction = if self.discrete {
++                0.
++            } else {
++                let begin = self.times[index];
++                (progress - begin) / (self.times.get(index + 1)? - begin)
++            };
++            (index, fraction)
++        };
++        let first = if self.from_underlying {
++            underlying
++        } else {
++            *self.values.get(index)?
++        };
++        if self.discrete {
++            return Some(first);
++        }
++        if let Some(&(x1, y1, x2, y2)) = self.splines.get(index) {
++            fraction = TimingFunction::CubicBezier { x1, y1, x2, y2 }.calculate_output(
++                fraction,
++                BeforeFlag::Unset,
++                1e-7,
++            );
++        }
++        first.weighted_sum(*self.values.get(index + 1)?, 1. - fraction, fraction)
++    }
++}
+diff --git a/components/script/dom/svg/svglength.rs b/components/script/dom/svg/svglength.rs
+index 7d6752659437a2127b49368fa143140fe6267062..95cfc6763bf488b9e292e7983fe13f30977a8afc 100644
+--- a/components/script/dom/svg/svglength.rs
++++ b/components/script/dom/svg/svglength.rs
+@@ -157,6 +157,23 @@ impl Length {
+         }
+     }
+ 
++    pub(super) fn distance_to(self, other: Self) -> Option<f64> {
++        let pixels = |length: Self| match length.unit {
++            Unit::Number => Some(f64::from(length.value)),
++            Unit::Dimension(unit) => NoCalcLength::new(unit, length.value)
++                .to_px_if_absolute()
++                .map(f64::from),
++            Unit::Percentage => None,
++        };
++        if let (Some(a), Some(b)) = (pixels(self), pixels(other)) {
++            Some((b - a).abs())
++        } else if self.unit == other.unit {
++            Some((f64::from(other.value) - f64::from(self.value)).abs())
++        } else {
++            None
++        }
++    }
++
+     /// Keep a shared unit for interpolation, even when it is a percentage.
+     /// When units differ, interpolate in user space and convert the result
+     /// back to the specified unit of the nearer endpoint.

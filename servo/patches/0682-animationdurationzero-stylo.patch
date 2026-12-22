@@ -1,0 +1,287 @@
+Subject: [PATCH] stylo: Resolve zero-duration animation boundaries
+
+diff --git a/style/servo/animation.rs b/style/servo/animation.rs
+index 44d2be357875f2377b1aed71bc428eb944d21df9..f0b08f61712875c216ff30019dd49d20f86f5cfb 100644
+--- a/style/servo/animation.rs
++++ b/style/servo/animation.rs
+@@ -77,7 +77,11 @@ impl PropertyAnimation {
+ 
+     /// The output of the timing function given the progress ration of this animation.
+     fn timing_function_output(&self, progress: f64) -> f64 {
+-        let epsilon = 1. / (200. * self.duration);
++        let epsilon = if self.duration == 0. {
++            f64::from(f32::EPSILON)
++        } else {
++            1. / (200. * self.duration)
++        };
+         // FIXME: Need to set the before flag correctly.
+         // In order to get the before flag, we have to know the current animation phase
+         // and whether the iteration is reversed. For now, we skip this calculation
+@@ -115,8 +119,9 @@ pub enum AnimationState {
+     Pending,
+     /// This animation is currently running.
+     Running,
+-    /// This animation is paused. The inner field is the percentage of progress
+-    /// when it was paused, from 0 to 1.
++    /// A paused effect's iteration progress. For CSS animations with zero
++    /// duration the ratio is undefined, so retain the signed elapsed time
++    /// in seconds instead, including any remaining delay.
+     Paused(f64),
+     /// This animation has finished.
+     Finished,
+@@ -700,17 +705,67 @@ pub struct Animation {
+ }
+ 
+ impl Animation {
+-    fn initial_direction(direction: AnimationDirection) -> AnimationDirection {
++    fn direction_for_iteration(
++        direction: AnimationDirection,
++        iteration: f64,
++    ) -> AnimationDirection {
+         match direction {
+-            AnimationDirection::Normal | AnimationDirection::Alternate => {
+-                AnimationDirection::Normal
+-            },
+-            AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
++            AnimationDirection::Reverse => AnimationDirection::Reverse,
++            AnimationDirection::Alternate if iteration % 2. == 1. => AnimationDirection::Reverse,
++            AnimationDirection::AlternateReverse if iteration % 2. == 0. => {
+                 AnimationDirection::Reverse
+             },
++            _ => AnimationDirection::Normal,
++        }
++    }
++
++    fn iteration_position(elapsed: f64, duration: f64) -> f64 {
++        if duration == 0. {
++            elapsed
++        } else {
++            elapsed / duration
++        }
++    }
++
++    /// The local time of a paused CSS animation, including its delay.
++    pub fn paused_time(&self) -> Option<f64> {
++        let AnimationState::Paused(progress) = self.state else {
++            return None;
++        };
++        let elapsed = if self.duration == 0. {
++            progress
++        } else {
++            (self.elapsed_iterations() + progress) * self.duration
++        };
++        Some(self.delay + elapsed)
++    }
++
++    /// Number of whole iterations reflected in the iteration start time.
++    pub fn elapsed_iterations(&self) -> f64 {
++        match self.iteration_state {
++            KeyframesIterationState::Finite(current, _)
++            | KeyframesIterationState::Infinite(current) => current,
+         }
+     }
+ 
++    /// A zero-duration animation jumps straight to its final iteration.
++    /// Compute the endpoint without stepping through the iterations or
++    /// multiplying an infinite iteration count by zero.
++    /// <https://drafts.csswg.org/web-animations-1/#calculating-the-simple-iteration-progress>
++    fn instantaneous_endpoint(&self) -> (AnimationDirection, f64) {
++        let (iteration, progress) = match self.iteration_state {
++            KeyframesIterationState::Infinite(_) => (f64::INFINITY, 1.),
++            KeyframesIterationState::Finite(_, count) if count > 0. && count.fract() == 0. => {
++                (count - 1., 1.)
++            },
++            KeyframesIterationState::Finite(_, count) => (count.floor(), count.fract()),
++        };
++        (
++            Self::direction_for_iteration(self.direction, iteration),
++            progress,
++        )
++    }
++
+     fn cancel(&mut self) {
+         if self.state.needs_to_be_ticked()
+             || (matches!(self.state, AnimationState::Paused(_)) && !self.paused_at_end())
+@@ -732,8 +787,13 @@ impl Animation {
+     /// A paused animation can already have reached the end of its last
+     /// iteration, without entering the running state.
+     pub fn paused_at_end(&self) -> bool {
+-        matches!(self.state, AnimationState::Paused(progress)
+-            if self.on_last_iteration() && progress >= self.current_iteration_end_progress())
++        let AnimationState::Paused(progress) = self.state else {
++            return false;
++        };
++        if self.duration == 0. {
++            return progress >= 0.;
++        }
++        self.on_last_iteration() && progress >= self.current_iteration_end_progress()
+     }
+ 
+     /// Retain the CSS association when script cancels playback. Removing
+@@ -753,12 +813,12 @@ impl Animation {
+     /// the iteration state from the start so a backwards seek can cross any
+     /// number of alternating iterations without walking them one by one.
+     pub fn seek(&mut self, now: f64, time: f64, paused: bool) {
+-        let progress = (time - self.delay) / self.duration;
++        let progress = Self::iteration_position(time - self.delay, self.duration);
+         if !progress.is_finite() || self.state == AnimationState::Canceled {
+             return;
+         }
+         self.started_at = now - (time - self.delay);
+-        self.current_direction = Self::initial_direction(self.direction);
++        self.current_direction = Self::direction_for_iteration(self.direction, 0.);
+         match &mut self.iteration_state {
+             KeyframesIterationState::Finite(current, _)
+             | KeyframesIterationState::Infinite(current) => *current = 0.0,
+@@ -795,6 +855,9 @@ impl Animation {
+     /// the last iteration, and doesn't perform fractional iterations.
+     /// Returns the actual number of iterations that happened.
+     fn iterate_by(&mut self, n: f64) -> f64 {
++        if self.duration == 0. {
++            return 0.;
++        }
+         let n = n.trunc().min(self.remaining_iterations().ceil() - 1.0);
+         if n < 1. {
+             return 0.;
+@@ -870,6 +933,14 @@ impl Animation {
+     /// not take into account canceling i.e. when an animation or transition is
+     /// canceled due to changes in the style.
+     pub fn has_ended(&self, time: f64) -> bool {
++        if self.duration == 0. {
++            return match self.state {
++                AnimationState::Pending | AnimationState::Running => time >= self.started_at,
++                AnimationState::Paused(elapsed) => elapsed >= 0.,
++                AnimationState::Finished => true,
++                AnimationState::Idle | AnimationState::Canceled => false,
++            };
++        }
+         if !self.on_last_iteration() {
+             return false;
+         }
+@@ -919,6 +990,13 @@ impl Animation {
+         let old_direction = self.current_direction;
+         let old_state = self.state.clone();
+         let old_iteration_state = self.iteration_state.clone();
++        // Crossing the zero-duration boundary changes the representation
++        // of paused progress. Preserve the local time, including the delay.
++        let local_time = (old_duration == 0. || other.duration == 0.).then(|| {
++            self.paused_time().unwrap_or_else(|| {
++                now - old_started_at + old_delay + self.elapsed_iterations() * old_duration
++            })
++        });
+ 
+         *self = other;
+         self.script_id = script_id;
+@@ -941,6 +1019,17 @@ impl Animation {
+             };
+         }
+ 
++        if let Some(time) = local_time {
++            self.seek(now, time, matches!(self.state, Paused(_)));
++            if self.state == Pending && self.started_at <= now && self.has_started {
++                self.state = Running;
++            }
++            if old_state == Finished && self.has_ended(now) {
++                self.state = Finished;
++            }
++            return;
++        }
++
+         if self.delay != old_delay {
+             // `started_at` incorporates the delay, so changing the delay necessarily changes `started_at`.
+             // Note: `started_at` may actually be in the future.
+@@ -1040,11 +1129,11 @@ impl Animation {
+             return;
+         }
+ 
+-        // Raw progress ratio of the animation: can be negative (before start) or
+-        // >1.0 (after end or during multiple iterations).
++        // For instantaneous effects this is a signed time until we select
++        // the start or end of the effect below.
+         let progress = match self.state {
+             AnimationState::Running | AnimationState::Pending | AnimationState::Finished => {
+-                (now - self.started_at) / self.duration
++                Self::iteration_position(now - self.started_at, self.duration)
+             },
+             AnimationState::Paused(progress) => progress,
+             AnimationState::Idle | AnimationState::Canceled => return,
+@@ -1074,9 +1163,16 @@ impl Animation {
+             }
+         };
+ 
+-        // Handle negative progress (before animation start) with backwards/both fill mode
+-        if progress < 0.0 {
+-            if let Some(keyframe) = match self.current_direction {
++        let (direction, progress) = if self.duration == 0. && progress >= 0. {
++            self.instantaneous_endpoint()
++        } else {
++            (self.current_direction, progress)
++        };
++
++        // Before the delay, or at the end of zero iterations, use the
++        // initial keyframe in the appropriate direction.
++        if progress < 0. || (self.duration == 0. && progress == 0.) {
++            if let Some(keyframe) = match direction {
+                 AnimationDirection::Normal => self.computed_steps.first(),
+                 AnimationDirection::Reverse => self.computed_steps.last(),
+                 _ => unreachable!("Current animation direction can only be `normal` or `reverse`."),
+@@ -1091,7 +1187,7 @@ impl Animation {
+ 
+         // At 1.0 there is nothing left to interpolate. Return end keyframe.
+         if total_progress == 1.0 {
+-            let keyframe = match self.current_direction {
++            let keyframe = match direction {
+                 AnimationDirection::Normal => self.computed_steps.last().unwrap(),
+                 AnimationDirection::Reverse => self.computed_steps.first().unwrap(),
+                 _ => unreachable!("Current animation direction can only be `normal` or `reverse`."),
+@@ -1104,7 +1200,7 @@ impl Animation {
+         let next_keyframe_index;
+         let prev_keyframe_index;
+         let num_steps = self.computed_steps.len();
+-        match self.current_direction {
++        match direction {
+             AnimationDirection::Normal => {
+                 next_keyframe_index = self
+                     .computed_steps
+@@ -1159,7 +1255,7 @@ impl Animation {
+         }
+ 
+         // Interpolate a new value for each animating property
+-        let reversed = self.current_direction != AnimationDirection::Normal;
++        let reversed = direction != AnimationDirection::Normal;
+         for property_index in 0..self.number_of_animating_properties {
+             let Some(previous_keyframe) = self.next_relevant_keyframe_for_property_in_direction(
+                 property_index,
+@@ -1186,7 +1282,7 @@ impl Animation {
+             let percentage_between_keyframes =
+                 (next_keyframe.start_percentage - previous_keyframe.start_percentage).abs();
+             let duration_between_keyframes = percentage_between_keyframes * self.duration;
+-            let direction_aware_prev_keyframe_start_percentage = match self.current_direction {
++            let direction_aware_prev_keyframe_start_percentage = match direction {
+                 AnimationDirection::Normal => previous_keyframe.start_percentage,
+                 AnimationDirection::Reverse => 1. - previous_keyframe.start_percentage,
+                 _ => unreachable!(),
+@@ -2153,9 +2249,6 @@ pub fn maybe_start_animations<E>(
+ 
+         debug!("maybe_start_animations: name={}", name);
+         let duration = style.animation_duration_mod(i).seconds() as f64;
+-        if duration == 0. {
+-            continue;
+-        }
+ 
+         let Some(keyframe_animation) = context.stylist.lookup_keyframes(name, element) else {
+             continue;
+@@ -2177,11 +2270,11 @@ pub fn maybe_start_animations<E>(
+ 
+         let animation_direction = style.animation_direction_mod(i);
+ 
+-        let initial_direction = Animation::initial_direction(animation_direction);
++        let initial_direction = Animation::direction_for_iteration(animation_direction, 0.);
+ 
+         let now = context.current_time_for_animations;
+         let started_at = now + delay;
+-        let starting_progress = (now - started_at) / duration;
++        let starting_progress = Animation::iteration_position(now - started_at, duration);
+         let state = match style.animation_play_state_mod(i) {
+             AnimationPlayState::Paused => AnimationState::Paused(starting_progress),
+             AnimationPlayState::Running => AnimationState::Pending,
