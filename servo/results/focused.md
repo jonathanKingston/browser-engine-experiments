@@ -387,3 +387,6 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [pipechunks](focused/pipechunks.json.gz) | 10 / 17 (58.82%) | 16 / 17 (94.12%) | 6 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
 | [wdactive](focused/wdactive.json.gz) | 6 / 9 (66.67%) | 8 / 9 (88.89%) | 2 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
 | [wdcaret](focused/wdcaret.json.gz) | 4 / 7 (57.14%) | 5 / 7 (71.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,070 / 1,706 (62.72%) | 58 | 0 | 23 | 0 | 1,813 | 19 | 0 | 0 |
+| [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 20 | 53 | 0 | 0 |
+| [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,107 / 1,706 (64.89%) | 39 | 2 | 23 | 2 | 306 | 2 | 0 | 0 |
