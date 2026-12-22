@@ -1,0 +1,1174 @@
+Subject: [PATCH] script: Add WebTransport datagrams
+
+diff --git a/components/net/webtransport/http3.rs b/components/net/webtransport/http3.rs
+index caa3757d6c54617904bcbc5d0a20f4427f2b8a93..924fcbc41a7bd44301f51590ade93c743770a47a 100644
+--- a/components/net/webtransport/http3.rs
++++ b/components/net/webtransport/http3.rs
+@@ -6,6 +6,7 @@
+ 
+ use std::fmt;
+ 
++use bytes::Bytes;
+ use h3::proto::varint::VarInt;
+ use h3::qpack::{HeaderField, decode_stateless, encode_stateless};
+ use http::header::{self, HeaderName, HeaderValue};
+@@ -119,6 +120,17 @@ pub(super) fn write_varint(buffer: &mut Vec<u8>, value: u64) {
+         .encode(buffer);
+ }
+ 
++pub(super) fn encode_varint(value: u64) -> Vec<u8> {
++    let mut buffer = Vec::new();
++    write_varint(&mut buffer, value);
++    buffer
++}
++
++/// Take a variable-length integer from the start of a buffer.
++pub(super) fn take_varint(buffer: &mut Bytes) -> Option<u64> {
++    VarInt::decode(buffer).ok().map(VarInt::into_inner)
++}
++
+ /// Read a variable-length integer, or `None` if the stream is finished.
+ pub(super) async fn read_varint(stream: &mut RecvStream) -> Result<Option<u64>, Http3Error> {
+     let mut bytes = [0; 8];
+diff --git a/components/net/webtransport/mod.rs b/components/net/webtransport/mod.rs
+index a6ac26327624b0905f030b3fd43e8e97eae7afb9..e795b7bc942c1802ca4ae3e27ac9d38c17b0b756 100644
+--- a/components/net/webtransport/mod.rs
++++ b/components/net/webtransport/mod.rs
+@@ -6,15 +6,16 @@
+ //!
+ //! Every session has a QUIC connection of its own. Once the session is established, a task
+ //! passes on the actions of the DOM until either side terminates the session. The script has to
+-//! ask for incoming streams and for data, so that a server cannot make it buffer
++//! ask for incoming streams, for data and for datagrams, so that a server cannot make it buffer
+ //! more than it wants. What the script does not ask for is subject to the flow control of QUIC.
+ 
+ use std::collections::{HashMap, VecDeque};
+ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
++use bytes::Bytes;
+ use futures::FutureExt;
+ use futures::stream::{FuturesUnordered, StreamExt};
+ use http::{HeaderMap, HeaderName, HeaderValue, Response, Uri};
+@@ -68,6 +69,8 @@ const STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
+ const CONNECTION_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+ /// How much data is accepted from the script before the server acknowledges it.
+ const SEND_WINDOW: u64 = 8 * 1024 * 1024;
++const DATAGRAM_RECEIVE_BUFFER_SIZE: usize = 1024 * 1024;
++const DATAGRAM_SEND_BUFFER_SIZE: usize = 64 * 1024;
+ 
+ /// How many streams of each kind the server can have open unless the page expects more.
+ const DEFAULT_CONCURRENT_STREAMS: u32 = 100;
+@@ -76,6 +79,8 @@ const HTTP3_UNIDIRECTIONAL_STREAMS: u32 = 3;
+ 
+ /// There is one session for each connection, so its CONNECT request is on the first stream.
+ const SESSION_ID: u64 = 0;
++/// <https://www.rfc-editor.org/rfc/rfc9297.html#name-http-3-datagrams>
++const QUARTER_SESSION_ID: u64 = SESSION_ID / 4;
+ 
+ /// <https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3#name-buffering-incoming-streams->
+ const BUFFERED_STREAM_REJECTED: VarInt = VarInt::from_u32(0x3994bd84);
+@@ -278,6 +283,8 @@ fn transport_config(options: &WebTransportConnectOptions) -> TransportConfig {
+         .stream_receive_window(STREAM_RECEIVE_WINDOW.into())
+         .receive_window(CONNECTION_RECEIVE_WINDOW.into())
+         .send_window(SEND_WINDOW)
++        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_SIZE))
++        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_SIZE)
+         .max_concurrent_bidi_streams(
+             concurrent_streams(options.anticipated_bidirectional_streams).into(),
+         )
+@@ -598,6 +605,12 @@ struct IncomingStreams {
+     demand: usize,
+ }
+ 
++struct OutgoingDatagram {
++    data: Vec<u8>,
++    max_age: Option<Duration>,
++    queued: Instant,
++}
++
+ /// A session that is established.
+ struct Session {
+     connection: SessionConnection,
+@@ -611,6 +624,10 @@ struct Session {
+     streams: HashMap<WebTransportStreamId, SessionStream>,
+     unidirectional_streams: IncomingStreams,
+     bidirectional_streams: IncomingStreams,
++    datagram_sender: UnboundedSender<OutgoingDatagram>,
++    /// How many datagrams the script is ready to receive. Others are kept
++    /// by the transport, which drops the oldest ones.
++    allowed_datagrams: usize,
+     is_draining: bool,
+ }
+ 
+@@ -628,6 +645,12 @@ impl Session {
+         handshake: Handshake,
+         event_sender: ProfileGenericCallback<WebTransportNetworkEvent>,
+     ) -> Self {
++        let (datagram_sender, datagram_receiver) = unbounded_channel();
++        spawn_task(send_datagrams(
++            connection.connection.clone(),
++            datagram_receiver,
++            event_sender.clone(),
++        ));
+         let mut session = Self {
+             connection,
+             connect_stream: handshake.connect_stream,
+@@ -639,6 +662,8 @@ impl Session {
+             streams: HashMap::new(),
+             unidirectional_streams: IncomingStreams::default(),
+             bidirectional_streams: IncomingStreams::default(),
++            datagram_sender,
++            allowed_datagrams: 0,
+             is_draining: false,
+         };
+         for (send_stream, receive_stream) in handshake.incoming_streams {
+@@ -657,6 +682,7 @@ impl Session {
+         self.event_sender
+             .send(WebTransportNetworkEvent::ConnectionEstablished {
+                 protocol: self.protocol.clone(),
++                max_datagram_size: max_datagram_size(&self.connection.connection),
+             })
+             .map_err(|_| ())
+     }
+@@ -682,6 +708,8 @@ impl Session {
+                     },
+                     Some(action) => self.handle_dom_action(action),
+                 },
++                Ok(datagram) = self.connection.connection.read_datagram(),
++                    if self.allowed_datagrams > 0 => self.handle_datagram(datagram),
+             }
+         };
+         self.end(end).await;
+@@ -757,6 +785,14 @@ impl Session {
+             WebTransportDomAction::ResetStream(stream_id, code) => {
+                 self.send_command(stream_id, SendCommand::Reset(code));
+             },
++            WebTransportDomAction::SendDatagram(data, max_age) => {
++                let _ = self.datagram_sender.send(OutgoingDatagram {
++                    data,
++                    max_age,
++                    queued: Instant::now(),
++                });
++            },
++            WebTransportDomAction::AllowDatagrams(count) => self.allowed_datagrams += count,
+         }
+     }
+ 
+@@ -875,4 +911,55 @@ impl Session {
+     fn remove_finished_streams(&mut self) {
+         self.streams.retain(|_, stream| !stream.is_finished());
+     }
++
++    fn handle_datagram(&mut self, mut datagram: Bytes) {
++        // Datagrams of other sessions are dropped.
++        if http3::take_varint(&mut datagram) != Some(QUARTER_SESSION_ID) {
++            return;
++        }
++        self.allowed_datagrams -= 1;
++        self.send_event(WebTransportNetworkEvent::Datagram(datagram.to_vec()));
++    }
++}
++
++/// The size of the largest datagram without its session identifier.
++fn max_datagram_size(connection: &Connection) -> usize {
++    let prefix_length = http3::encode_varint(QUARTER_SESSION_ID).len();
++    connection
++        .max_datagram_size()
++        .unwrap_or_default()
++        .saturating_sub(prefix_length)
++}
++
++/// Send the datagrams of the script one after the other, at the pace of the transport.
++async fn send_datagrams(
++    connection: Connection,
++    mut datagrams: UnboundedReceiver<OutgoingDatagram>,
++    event_sender: ProfileGenericCallback<WebTransportNetworkEvent>,
++) {
++    while let Some(OutgoingDatagram {
++        data,
++        max_age,
++        queued,
++    }) = datagrams.recv().await
++    {
++        // <https://www.rfc-editor.org/rfc/rfc9297.html#name-http-3-datagrams>
++        let mut datagram = http3::encode_varint(QUARTER_SESSION_ID);
++        datagram.extend(data);
++        let sent = connection.send_datagram_wait(datagram.into());
++        // A datagram that expires, or that is too large in the meantime, is dropped.
++        match max_age {
++            Some(max_age) => {
++                if let Some(remaining) = max_age.checked_sub(queued.elapsed()) {
++                    let _ = timeout(remaining, sent).await;
++                }
++            },
++            None => {
++                let _ = sent.await;
++            },
++        }
++        let _ = event_sender.send(WebTransportNetworkEvent::DatagramSent {
++            max_datagram_size: max_datagram_size(&connection),
++        });
++    }
+ }
+diff --git a/components/script/dom/stream/underlyingsourcecontainer.rs b/components/script/dom/stream/underlyingsourcecontainer.rs
+index c2e3f3db0af54fd5419b63f1a2d32d78efcacc03..70689114d2dd4d42839d8b7ac7ea37799fd509b2 100644
+--- a/components/script/dom/stream/underlyingsourcecontainer.rs
++++ b/components/script/dom/stream/underlyingsourcecontainer.rs
+@@ -37,6 +37,7 @@ enum UnderlyingSource {
+     Transfer(Dom<MessagePort>),
+     Transform(Dom<TransformStream>, TracedPromise),
+     TeeByte(Dom<ByteTeeUnderlyingSource>),
++    WebTransportDatagrams(Dom<WebTransport>),
+     WebTransportIncomingStreams(Dom<WebTransport>, bool),
+     WebTransportReceiveStream(Dom<WebTransportReceiveStream>),
+ }
+@@ -65,6 +66,9 @@ impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
+             UnderlyingSourceType::TeeByte(source) => {
+                 UnderlyingSource::TeeByte(Dom::from_ref(source))
+             },
++            UnderlyingSourceType::WebTransportDatagrams(transport) => {
++                UnderlyingSource::WebTransportDatagrams(Dom::from_ref(transport))
++            },
+             UnderlyingSourceType::WebTransportIncomingStreams(transport, bidirectional) => {
+                 UnderlyingSource::WebTransportIncomingStreams(
+                     Dom::from_ref(transport),
+@@ -103,6 +107,8 @@ pub(crate) enum UnderlyingSourceType<'a> {
+     Transform(&'a TransformStream, &'a RootedPromise),
+     /// Tee Byte
+     TeeByte(&'a ByteTeeUnderlyingSource),
++    /// The datagrams received by a WebTransport session.
++    WebTransportDatagrams(&'a WebTransport),
+     /// The streams opened by the server of a WebTransport session,
+     /// and whether these are the bidirectional ones.
+     WebTransportIncomingStreams(&'a WebTransport, bool),
+@@ -119,6 +125,7 @@ impl UnderlyingSourceType<'_> {
+                 UnderlyingSourceType::Blob(_) |
+                 UnderlyingSourceType::FetchResponse |
+                 UnderlyingSourceType::Transfer(_) |
++                UnderlyingSourceType::WebTransportDatagrams(_) |
+                 UnderlyingSourceType::WebTransportIncomingStreams(..) |
+                 UnderlyingSourceType::WebTransportReceiveStream(_)
+         )
+@@ -266,6 +273,9 @@ impl UnderlyingSourceContainer {
+                 // Call the pull algorithm for the appropriate branch.
+                 Some(Ok(tee_underlyin_source.pull_algorithm(cx, None)))
+             },
++            UnderlyingSource::WebTransportDatagrams(transport) => {
++                Some(Ok(transport.datagrams().pull_algorithm(cx)))
++            },
+             UnderlyingSource::WebTransportIncomingStreams(transport, bidirectional) => {
+                 Some(Ok(transport.pull_incoming_stream(cx, *bidirectional)))
+             },
+diff --git a/components/script/dom/stream/writablestreamdefaultcontroller.rs b/components/script/dom/stream/writablestreamdefaultcontroller.rs
+index 46d4f2588d8dbfaa1eaf2567658a97751202bbbc..6629437a880006e3508d54c3b95e6ab6174a9d8a 100644
+--- a/components/script/dom/stream/writablestreamdefaultcontroller.rs
++++ b/components/script/dom/stream/writablestreamdefaultcontroller.rs
+@@ -31,7 +31,10 @@ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::readablestreamdefaultcontroller::{EnqueuedValue, QueueWithSizes, ValueWithSize};
+ use crate::dom::stream::writablestream::WritableStream;
+-use crate::dom::types::{AbortController, AbortSignal, TransformStream, WebTransportSendStream};
++use crate::dom::types::{
++    AbortController, AbortSignal, TransformStream, WebTransportDatagramsWritable,
++    WebTransportSendStream,
++};
+ use crate::realms::enter_auto_realm;
+ 
+ impl js::gc::Rootable for CloseAlgorithmFulfillmentHandler {}
+@@ -292,6 +295,8 @@ pub enum UnderlyingSinkType {
+     },
+     /// Algorithms supporting transform streams are implemented in Rust.
+     Transform(Dom<TransformStream>, TracedPromise),
++    /// The datagrams sent by a WebTransport session.
++    WebTransportDatagrams(Dom<WebTransportDatagramsWritable>),
+     /// The data sent on a stream of a WebTransport session.
+     WebTransportSendStream(Dom<WebTransportSendStream>),
+ }
+@@ -319,6 +324,8 @@ pub(crate) enum UnderlyingSinkTypeRef<'a> {
+     },
+     /// Algorithms supporting transform streams are implemented in Rust.
+     Transform(&'a TransformStream, &'a RootedPromise),
++    /// The datagrams sent by a WebTransport session.
++    WebTransportDatagrams(&'a WebTransportDatagramsWritable),
+     /// The data sent on a stream of a WebTransport session.
+     WebTransportSendStream(&'a WebTransportSendStream),
+ }
+@@ -363,6 +370,9 @@ impl From<UnderlyingSinkTypeRef<'_>> for UnderlyingSinkType {
+             UnderlyingSinkTypeRef::Transform(stream, promise) => {
+                 UnderlyingSinkType::Transform(Dom::from_ref(stream), promise.to_traced())
+             },
++            UnderlyingSinkTypeRef::WebTransportDatagrams(stream) => {
++                UnderlyingSinkType::WebTransportDatagrams(Dom::from_ref(stream))
++            },
+             UnderlyingSinkTypeRef::WebTransportSendStream(stream) => {
+                 UnderlyingSinkType::WebTransportSendStream(Dom::from_ref(stream))
+             },
+@@ -486,6 +496,7 @@ impl WritableStreamDefaultController {
+             UnderlyingSinkType::Transform(_, _) => {
+                 return;
+             },
++            UnderlyingSinkType::WebTransportDatagrams(_) |
+             UnderlyingSinkType::WebTransportSendStream(_) => {},
+         }
+ 
+@@ -602,7 +613,9 @@ impl WritableStreamDefaultController {
+ 
+                 Ok(start_promise)
+             },
+-            UnderlyingSinkType::Transfer { .. } | UnderlyingSinkType::WebTransportSendStream(_) => {
++            UnderlyingSinkType::Transfer { .. } |
++            UnderlyingSinkType::WebTransportDatagrams(_) |
++            UnderlyingSinkType::WebTransportSendStream(_) => {
+                 // Let startAlgorithm be an algorithm that returns undefined.
+                 Ok(Promise::new_resolved(cx, global, ()))
+             },
+@@ -673,6 +686,7 @@ impl WritableStreamDefaultController {
+                     .transform_stream_default_sink_abort_algorithm(cx, global, reason)
+                     .expect("Transform stream default sink abort algorithm should not fail.")
+             },
++            UnderlyingSinkType::WebTransportDatagrams(_) => Promise::new_resolved(cx, global, ()),
+             UnderlyingSinkType::WebTransportSendStream(stream) => {
+                 stream.abort_algorithm(cx, reason)
+             },
+@@ -760,6 +774,7 @@ impl WritableStreamDefaultController {
+                     .transform_stream_default_sink_write_algorithm(cx, global, chunk)
+                     .expect("Transform stream default sink write algorithm should not fail.")
+             },
++            UnderlyingSinkType::WebTransportDatagrams(stream) => stream.write_algorithm(cx, chunk),
+             UnderlyingSinkType::WebTransportSendStream(stream) => stream.write_algorithm(cx, chunk),
+         }
+     }
+@@ -808,6 +823,7 @@ impl WritableStreamDefaultController {
+                     .transform_stream_default_sink_close_algorithm(cx, global)
+                     .expect("Transform stream default sink close algorithm should not fail.")
+             },
++            UnderlyingSinkType::WebTransportDatagrams(_) => Promise::new_resolved(cx, global, ()),
+             UnderlyingSinkType::WebTransportSendStream(stream) => stream.close_algorithm(cx),
+         }
+     }
+diff --git a/components/script/dom/webtransport/mod.rs b/components/script/dom/webtransport/mod.rs
+index 814b243c8876dc5d9613fb5465ab60154d608278..7f3b0bac0cc307a7230b6dbee54057b864eaf8fb 100644
+--- a/components/script/dom/webtransport/mod.rs
++++ b/components/script/dom/webtransport/mod.rs
+@@ -9,6 +9,8 @@ pub(crate) use self::webtransport::*;
+ )]
+ pub(crate) mod webtransport;
+ pub(crate) mod webtransportbidirectionalstream;
++pub(crate) mod webtransportdatagramduplexstream;
++pub(crate) mod webtransportdatagramswritable;
+ pub(crate) mod webtransporterror;
+ pub(crate) mod webtransportreceivestream;
+ pub(crate) mod webtransportsendstream;
+diff --git a/components/script/dom/webtransport/webtransport.rs b/components/script/dom/webtransport/webtransport.rs
+index 321172d430ee7ab03a175a5d75652e57e2cc94ea..d0a3194695e70b9b64eac6448d893092c1c85bd2 100644
+--- a/components/script/dom/webtransport/webtransport.rs
++++ b/components/script/dom/webtransport/webtransport.rs
+@@ -42,6 +42,7 @@ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::readablestream::{ReadableStream, create_readable_stream};
+ use crate::dom::underlyingsourcecontainer::UnderlyingSourceType;
+ use crate::dom::webtransportbidirectionalstream::WebTransportBidirectionalStream;
++use crate::dom::webtransportdatagramduplexstream::WebTransportDatagramDuplexStream;
+ use crate::dom::webtransporterror::WebTransportError;
+ use crate::dom::webtransportreceivestream::WebTransportReceiveStream;
+ use crate::dom::webtransportsendstream::WebTransportSendStream;
+@@ -106,6 +107,9 @@ pub(crate) struct WebTransport {
+     anticipated_bidirectional_streams: Cell<Option<u16>>,
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-protocol-slot>
+     protocol: DomRefCell<String>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransport-datagrams-slot>
++    /// This is set only once, right after the creation of the transport.
++    datagrams: MutNullableDom<WebTransportDatagramDuplexStream>,
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-incomingbidirectionalstreams-slot>
+     incoming_bidirectional_streams: IncomingStreams,
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-incomingunidirectionalstreams-slot>
+@@ -150,6 +154,7 @@ impl WebTransport {
+                     options.anticipatedConcurrentIncomingBidirectionalStreams,
+                 ),
+                 protocol: Default::default(),
++                datagrams: Default::default(),
+                 incoming_bidirectional_streams: Default::default(),
+                 incoming_unidirectional_streams: Default::default(),
+                 send_streams: Default::default(),
+@@ -161,6 +166,13 @@ impl WebTransport {
+             proto,
+         );
+ 
++        let datagrams = WebTransportDatagramDuplexStream::new(
++            cx,
++            global,
++            &transport,
++            options.datagramsReadableType.is_some(),
++        );
++        transport.datagrams.set(Some(&datagrams));
+         for bidirectional in [true, false] {
+             let readable = create_readable_stream(
+                 cx,
+@@ -185,7 +197,7 @@ impl WebTransport {
+         }
+     }
+ 
+-    fn is_connecting(&self) -> bool {
++    pub(crate) fn is_connecting(&self) -> bool {
+         self.state.get() == WebTransportState::Connecting
+     }
+ 
+@@ -196,13 +208,19 @@ impl WebTransport {
+         )
+     }
+ 
+-    fn check_not_closed(&self) -> ErrorResult {
++    pub(crate) fn check_not_closed(&self) -> ErrorResult {
+         if self.is_over() {
+             return Err(Error::InvalidState(Some("The session is closed".into())));
+         }
+         Ok(())
+     }
+ 
++    pub(crate) fn datagrams(&self) -> DomRoot<WebTransportDatagramDuplexStream> {
++        self.datagrams
++            .get()
++            .expect("The datagrams are set by the constructor")
++    }
++
+     fn incoming_streams(&self, bidirectional: bool) -> &IncomingStreams {
+         if bidirectional {
+             &self.incoming_bidirectional_streams
+@@ -355,9 +373,10 @@ impl WebTransport {
+ 
+         match event {
+             WebTransportNetworkEvent::ReportCSPViolations(_) => unreachable!("Handled above"),
+-            WebTransportNetworkEvent::ConnectionEstablished { protocol } => {
+-                self.handle_established(cx, protocol)
+-            },
++            WebTransportNetworkEvent::ConnectionEstablished {
++                protocol,
++                max_datagram_size,
++            } => self.handle_established(cx, protocol, max_datagram_size),
+             WebTransportNetworkEvent::Fail => {
+                 self.fail(cx, "The session could not be established");
+             },
+@@ -411,11 +430,20 @@ impl WebTransport {
+                     stream.handle_stop(cx, code);
+                 }
+             },
++            WebTransportNetworkEvent::Datagram(data) => self.datagrams().receive(cx, data),
++            WebTransportNetworkEvent::DatagramSent { max_datagram_size } => {
++                self.datagrams().handle_sent(cx, max_datagram_size);
++            },
+         }
+     }
+ 
+     /// The end of <https://w3c.github.io/webtransport/#webtransport-constructor>
+-    fn handle_established(&self, cx: &mut JSContext, protocol: Option<String>) {
++    fn handle_established(
++        &self,
++        cx: &mut JSContext,
++        protocol: Option<String>,
++        max_datagram_size: usize,
++    ) {
+         if !self.is_connecting() {
+             return;
+         }
+@@ -437,6 +465,7 @@ impl WebTransport {
+                 self.send(WebTransportDomAction::AcceptStream { bidirectional });
+             }
+         }
++        self.datagrams().handle_established(max_datagram_size);
+         self.ready_promise.root(cx).resolve_native(cx, &());
+     }
+ 
+@@ -524,7 +553,7 @@ impl WebTransport {
+         let error = WebTransportError::new_session_error(cx, &self.global(), message);
+         rooted!(&in(cx) let mut error_value = UndefinedValue());
+         error.to_jsval(cx, error_value.handle_mut());
+-        self.clean_up(cx, error_value.handle());
++        self.clean_up(cx, error_value.handle(), true);
+ 
+         for promise in [&self.ready_promise, &self.closed_promise] {
+             let promise = promise.root(cx);
+@@ -547,7 +576,7 @@ impl WebTransport {
+             WebTransportError::new_session_error(cx, &self.global(), "The session is closed");
+         rooted!(&in(cx) let mut error_value = UndefinedValue());
+         error.to_jsval(cx, error_value.handle_mut());
+-        self.clean_up(cx, error_value.handle());
++        self.clean_up(cx, error_value.handle(), false);
+ 
+         self.closed_promise.root(cx).resolve_native(cx, close_info);
+         for bidirectional in [true, false] {
+@@ -557,7 +586,7 @@ impl WebTransport {
+     }
+ 
+     /// The common part of <https://w3c.github.io/webtransport/#webtransport-cleanup>
+-    fn clean_up(&self, cx: &mut JSContext, error: HandleValue) {
++    fn clean_up(&self, cx: &mut JSContext, error: HandleValue, failed: bool) {
+         let send_streams: Vec<_> = self
+             .send_streams
+             .safe_borrow_mut(cx.no_gc())
+@@ -576,6 +605,7 @@ impl WebTransport {
+         for stream in receive_streams {
+             stream.error(cx, error);
+         }
++        self.datagrams().clean_up(cx, error, failed);
+ 
+         let pending_streams: Vec<_> = self
+             .pending_streams
+@@ -787,6 +817,11 @@ impl WebTransportMethods<crate::DomTypeHolder> for WebTransport {
+         self.clean_up_closed(cx, close_info);
+     }
+ 
++    /// <https://w3c.github.io/webtransport/#dom-webtransport-datagrams>
++    fn Datagrams(&self) -> DomRoot<WebTransportDatagramDuplexStream> {
++        self.datagrams()
++    }
++
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-createbidirectionalstream>
+     fn CreateBidirectionalStream(
+         &self,
+diff --git a/components/script/dom/webtransport/webtransportdatagramduplexstream.rs b/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..80b7e590aad176a7d4b18b91f76215f058763430
+--- /dev/null
++++ b/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
+@@ -0,0 +1,431 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::collections::VecDeque;
++use std::ptr;
++use std::time::{Duration, Instant};
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsapi::JSObject;
++use js::jsval::ObjectValue;
++use js::rust::HandleValue;
++use js::typedarray::Uint8;
++use net_traits::webtransport::WebTransportDomAction;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::buffer_source::create_buffer_source;
++use crate::dom::bindings::codegen::Bindings::WebTransportDatagramDuplexStreamBinding::WebTransportDatagramDuplexStreamMethods;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::readablestream::{ReadableStream, create_readable_stream};
++use crate::dom::underlyingsourcecontainer::UnderlyingSourceType;
++use crate::dom::webtransport::WebTransport;
++use crate::dom::webtransportdatagramswritable::WebTransportDatagramsWritable;
++use crate::dom::webtransportsendstream::bytes_from_chunk;
++
++const DEFAULT_MAX_BUFFERED_DATAGRAMS: u32 = 64;
++
++/// How many datagrams can be on their way between the network and the script in each
++/// direction, regardless of how many the script is willing to buffer.
++const MAX_DATAGRAMS_IN_FLIGHT: usize = 256;
++
++/// The assumed size limit until the session is established. Every QUIC connection
++/// has room for this much.
++/// <https://www.rfc-editor.org/rfc/rfc9000.html#section-14>
++const INITIAL_MAX_DATAGRAM_SIZE: u32 = 1024;
++
++#[derive(MallocSizeOf)]
++struct Datagram {
++    data: Vec<u8>,
++    queued: Instant,
++}
++
++impl Datagram {
++    fn new(data: Vec<u8>) -> Self {
++        Self {
++            data,
++            queued: Instant::now(),
++        }
++    }
++}
++
++/// <https://w3c.github.io/webtransport/#webtransportdatagramduplexstream>
++#[dom_struct]
++pub(crate) struct WebTransportDatagramDuplexStream {
++    reflector_: Reflector,
++    transport: Dom<WebTransport>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-readable-slot>
++    readable: Dom<ReadableStream>,
++    /// Whether `readable` is a byte stream.
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-readabletype-slot>
++    is_byte_stream: bool,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingdatagramspullpromise-slot>
++    pull_promise: DomRefCell<Option<TracedPromise>>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingdatagramsqueue-slot>
++    #[no_trace]
++    incoming: DomRefCell<VecDeque<Datagram>>,
++    /// Datagrams that are sent as soon as the session is established.
++    #[no_trace]
++    unsent: DomRefCell<VecDeque<Datagram>>,
++    /// There is an entry for each datagram that the network did not confirm yet. It is the
++    /// promise returned by the write algorithm, unless that was already resolved.
++    /// Together with `unsent` this is the
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingdatagramsqueue-slot>
++    outgoing: DomRefCell<VecDeque<Option<TracedPromise>>>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-writables-slot>
++    writables: DomRefCell<Vec<Dom<WebTransportDatagramsWritable>>>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-maxdatagramsize-slot>
++    max_datagram_size: Cell<u32>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingmaxage-slot>
++    incoming_max_age: Cell<Option<f64>>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxage-slot>
++    outgoing_max_age: Cell<Option<f64>>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingmaxbuffereddatagrams-slot>
++    incoming_max_buffered_datagrams: Cell<u32>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxbuffereddatagrams-slot>
++    outgoing_max_buffered_datagrams: Cell<u32>,
++}
++
++impl WebTransportDatagramDuplexStream {
++    /// <https://w3c.github.io/webtransport/#webtransportdatagramduplexstream-create>
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        transport: &WebTransport,
++        is_byte_stream: bool,
++    ) -> DomRoot<Self> {
++        let source = UnderlyingSourceType::WebTransportDatagrams(transport);
++        let readable = if is_byte_stream {
++            ReadableStream::new_with_external_underlying_byte_source(cx, global, source)
++                .expect("The start algorithm does not throw")
++        } else {
++            create_readable_stream(cx, global, source, None, Some(0.0))
++        };
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                transport: Dom::from_ref(transport),
++                readable: Dom::from_ref(&readable),
++                is_byte_stream,
++                pull_promise: Default::default(),
++                incoming: Default::default(),
++                unsent: Default::default(),
++                outgoing: Default::default(),
++                writables: Default::default(),
++                max_datagram_size: Cell::new(INITIAL_MAX_DATAGRAM_SIZE),
++                incoming_max_age: Default::default(),
++                outgoing_max_age: Default::default(),
++                incoming_max_buffered_datagrams: Cell::new(DEFAULT_MAX_BUFFERED_DATAGRAMS),
++                outgoing_max_buffered_datagrams: Cell::new(DEFAULT_MAX_BUFFERED_DATAGRAMS),
++            }),
++            global,
++        )
++    }
++
++    /// Handle that the session was established.
++    pub(crate) fn handle_established(&self, max_datagram_size: usize) {
++        self.set_max_datagram_size(max_datagram_size);
++        self.transport.send(WebTransportDomAction::AllowDatagrams(
++            MAX_DATAGRAMS_IN_FLIGHT,
++        ));
++        let unsent = std::mem::take(&mut *self.unsent.borrow_mut());
++        for datagram in unsent {
++            self.send(datagram);
++        }
++    }
++
++    fn set_max_datagram_size(&self, size: usize) {
++        self.max_datagram_size
++            .set(size.try_into().unwrap_or(u32::MAX));
++    }
++
++    /// <https://w3c.github.io/webtransport/#pulldatagrams>
++    pub(crate) fn pull_algorithm(&self, cx: &mut JSContext) -> RootedPromise {
++        let global = self.global();
++        self.remove_expired_datagrams();
++        let datagram = self.incoming.borrow_mut().pop_front();
++        let promise = Promise::new(cx, &global);
++        match datagram {
++            Some(datagram) => match self.deliver(cx, datagram.data) {
++                Ok(()) => promise.resolve_native(cx, &()),
++                Err(error) => promise.reject_error(cx, error),
++            },
++            None => {
++                *self.pull_promise.safe_borrow_mut(cx.no_gc()) = Some(promise.to_traced());
++            },
++        }
++        promise
++    }
++
++    /// Hand over a datagram to the consumer of `readable`.
++    fn deliver(&self, cx: &mut JSContext, data: Vec<u8>) -> Fallible<()> {
++        if self.is_byte_stream {
++            let controller = self.readable.get_byte_controller();
++            // A datagram is never split.
++            if let Some(request) = controller.get_byob_request(cx)? &&
++                request.get_view().byte_length() < data.len()
++            {
++                return Err(Error::Range(
++                    c"The buffer is too small for the datagram".to_owned(),
++                ));
++            }
++            self.readable.enqueue_native(cx, data);
++            return Ok(());
++        }
++
++        rooted!(&in(cx) let mut chunk = ptr::null_mut::<JSObject>());
++        create_buffer_source::<Uint8>(cx, &data, chunk.handle_mut())
++            .map_err(|_| Error::Type(c"Cannot create a Uint8Array".to_owned()))?;
++        rooted!(&in(cx) let chunk_value = ObjectValue(*chunk));
++        self.readable
++            .get_default_controller()
++            .enqueue(cx, chunk_value.handle())
++    }
++
++    /// <https://w3c.github.io/webtransport/#receivedatagrams>
++    pub(crate) fn receive(&self, cx: &mut JSContext, data: Vec<u8>) {
++        // The network can send another one in place of this one.
++        self.transport
++            .send(WebTransportDomAction::AllowDatagrams(1));
++
++        // There is something to pull only if the queue is empty.
++        let pull_promise = self
++            .pull_promise
++            .safe_borrow_mut(cx.no_gc())
++            .take()
++            .map(|promise| promise.root(cx));
++        if let Some(promise) = pull_promise {
++            match self.deliver(cx, data) {
++                Ok(()) => promise.resolve_native(cx, &()),
++                Err(error) => promise.reject_error(cx, error),
++            }
++            return;
++        }
++
++        self.remove_expired_datagrams();
++        self.incoming.borrow_mut().push_back(Datagram::new(data));
++        self.remove_excess_datagrams();
++    }
++
++    fn remove_expired_datagrams(&self) {
++        let Some(max_age) = self.incoming_max_age.get().and_then(duration_from_ms) else {
++            return;
++        };
++        let mut incoming = self.incoming.borrow_mut();
++        while incoming
++            .front()
++            .is_some_and(|datagram| datagram.queued.elapsed() > max_age)
++        {
++            incoming.pop_front();
++        }
++    }
++
++    fn remove_excess_datagrams(&self) {
++        let limit = self.incoming_max_buffered_datagrams.get() as usize;
++        let mut incoming = self.incoming.borrow_mut();
++        while incoming.len() > limit {
++            incoming.pop_front();
++        }
++    }
++
++    /// <https://w3c.github.io/webtransport/#writedatagrams>
++    pub(crate) fn write(&self, cx: &mut JSContext, chunk: HandleValue) -> RootedPromise {
++        let global = self.global();
++        let data = match bytes_from_chunk(cx, chunk) {
++            Ok(data) => data,
++            Err(error) => {
++                let promise = Promise::new(cx, &global);
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
++        // Datagrams that are too large are dropped silently.
++        if data.len() > self.max_datagram_size.get() as usize {
++            return Promise::new_resolved(cx, &global, ());
++        }
++
++        let datagram = Datagram::new(data);
++        if self.transport.is_connecting() {
++            self.unsent.borrow_mut().push_back(datagram);
++        } else {
++            self.send(datagram);
++        }
++
++        let promise = Promise::new(cx, &global);
++        let mut outgoing = self.outgoing.safe_borrow_mut(cx.no_gc());
++        if outgoing.len() + 1 < self.outgoing_limit() {
++            outgoing.push_back(None);
++            drop(outgoing);
++            promise.resolve_native(cx, &());
++        } else {
++            outgoing.push_back(Some(promise.to_traced()));
++        }
++        promise
++    }
++
++    fn outgoing_limit(&self) -> usize {
++        (self.outgoing_max_buffered_datagrams.get() as usize).min(MAX_DATAGRAMS_IN_FLIGHT)
++    }
++
++    fn send(&self, datagram: Datagram) {
++        // Give the network what is left of the time.
++        let max_age = self
++            .outgoing_max_age
++            .get()
++            .and_then(duration_from_ms)
++            .map(|max_age| max_age.saturating_sub(datagram.queued.elapsed()));
++        self.transport
++            .send(WebTransportDomAction::SendDatagram(datagram.data, max_age));
++    }
++
++    /// <https://w3c.github.io/webtransport/#senddatagrams>
++    pub(crate) fn handle_sent(&self, cx: &mut JSContext, max_datagram_size: usize) {
++        self.set_max_datagram_size(max_datagram_size);
++
++        let mut promises = Vec::new();
++        {
++            let limit = self.outgoing_limit();
++            let mut outgoing = self.outgoing.safe_borrow_mut(cx.no_gc());
++            promises.extend(outgoing.pop_front().flatten().map(|entry| entry.root(cx)));
++            if outgoing.len() < limit {
++                promises.extend(
++                    outgoing
++                        .iter_mut()
++                        .filter_map(Option::take)
++                        .map(|entry| entry.root(cx)),
++                );
++            }
++        }
++        for promise in promises {
++            promise.resolve_native(cx, &());
++        }
++    }
++
++    /// The part of <https://w3c.github.io/webtransport/#webtransport-cleanup>
++    /// that concerns datagrams. The error is for `readable` only if the session failed.
++    pub(crate) fn clean_up(&self, cx: &mut JSContext, error: HandleValue, failed: bool) {
++        self.unsent.borrow_mut().clear();
++        self.incoming.borrow_mut().clear();
++        let promises: Vec<_> = std::mem::take(&mut *self.outgoing.safe_borrow_mut(cx.no_gc()))
++            .iter()
++            .flatten()
++            .map(|entry| entry.root(cx))
++            .collect();
++        for promise in promises {
++            promise.reject(cx, error);
++        }
++        let writables: Vec<_> = self
++            .writables
++            .safe_borrow_mut(cx.no_gc())
++            .drain(..)
++            .map(|writable| writable.as_rooted())
++            .collect();
++        for writable in writables {
++            writable.error(cx, error);
++        }
++
++        if !failed {
++            self.readable.controller_close_native(cx);
++        } else if self.is_byte_stream {
++            self.readable.get_byte_controller().error(cx, error);
++        } else {
++            self.readable.get_default_controller().error(cx, error);
++        }
++        self.pull_promise.safe_borrow_mut(cx.no_gc()).take();
++    }
++}
++
++/// The setters make sure that the value is not negative.
++fn duration_from_ms(milliseconds: f64) -> Option<Duration> {
++    Duration::try_from_secs_f64(milliseconds / 1000.0).ok()
++}
++
++/// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingmaxage>
++/// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxage>
++fn validate_max_age(value: Option<f64>) -> Fallible<Option<f64>> {
++    match value {
++        Some(value) if value.is_nan() || value < 0.0 => Err(Error::Range(
++            c"The age must not be negative or NaN".to_owned(),
++        )),
++        Some(0.0) => Ok(None),
++        value => Ok(value),
++    }
++}
++
++impl WebTransportDatagramDuplexStreamMethods<crate::DomTypeHolder>
++    for WebTransportDatagramDuplexStream
++{
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-createwritable>
++    fn CreateWritable(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<DomRoot<WebTransportDatagramsWritable>> {
++        self.transport.check_not_closed()?;
++        let writable = WebTransportDatagramsWritable::new(cx, &self.global(), &self.transport);
++        self.writables
++            .safe_borrow_mut(cx.no_gc())
++            .push(Dom::from_ref(&writable));
++        Ok(writable)
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-readable>
++    fn Readable(&self) -> DomRoot<ReadableStream> {
++        DomRoot::from_ref(&self.readable)
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-maxdatagramsize>
++    fn MaxDatagramSize(&self) -> u32 {
++        self.max_datagram_size.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingmaxage>
++    fn GetIncomingMaxAge(&self) -> Option<f64> {
++        self.incoming_max_age.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingmaxage>
++    fn SetIncomingMaxAge(&self, value: Option<f64>) -> ErrorResult {
++        self.incoming_max_age.set(validate_max_age(value)?);
++        Ok(())
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxage>
++    fn GetOutgoingMaxAge(&self) -> Option<f64> {
++        self.outgoing_max_age.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxage>
++    fn SetOutgoingMaxAge(&self, value: Option<f64>) -> ErrorResult {
++        self.outgoing_max_age.set(validate_max_age(value)?);
++        Ok(())
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingmaxbuffereddatagrams>
++    fn IncomingMaxBufferedDatagrams(&self) -> u32 {
++        self.incoming_max_buffered_datagrams.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-incomingmaxbuffereddatagrams>
++    fn SetIncomingMaxBufferedDatagrams(&self, value: u32) {
++        self.incoming_max_buffered_datagrams.set(value.max(1));
++        self.remove_excess_datagrams();
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxbuffereddatagrams>
++    fn OutgoingMaxBufferedDatagrams(&self) -> u32 {
++        self.outgoing_max_buffered_datagrams.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxbuffereddatagrams>
++    fn SetOutgoingMaxBufferedDatagrams(&self, value: u32) {
++        self.outgoing_max_buffered_datagrams.set(value.max(1));
++    }
++}
+diff --git a/components/script/dom/webtransport/webtransportdatagramswritable.rs b/components/script/dom/webtransport/webtransportdatagramswritable.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b0a8978ee81dff9564f4b1f4da1dc798bb68007
+--- /dev/null
++++ b/components/script/dom/webtransport/webtransportdatagramswritable.rs
+@@ -0,0 +1,69 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleValue;
++use script_bindings::reflector::reflect_dom_object;
++
++use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::countqueuingstrategy::extract_size_algorithm;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::RootedPromise;
++use crate::dom::webtransport::WebTransport;
++use crate::dom::writablestream::WritableStream;
++use crate::dom::writablestreamdefaultcontroller::{
++    UnderlyingSinkTypeRef, WritableStreamDefaultController,
++};
++
++/// <https://w3c.github.io/webtransport/#webtransportdatagramswritable>
++#[dom_struct]
++pub(crate) struct WebTransportDatagramsWritable {
++    writable_stream: WritableStream,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-transport-slot>
++    transport: Dom<WebTransport>,
++}
++
++impl WebTransportDatagramsWritable {
++    /// <https://w3c.github.io/webtransport/#webtransportdatagramswritable-create>
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        transport: &WebTransport,
++    ) -> DomRoot<Self> {
++        let stream = reflect_dom_object(
++            cx,
++            Box::new(Self {
++                writable_stream: WritableStream::new_inherited(),
++                transport: Dom::from_ref(transport),
++            }),
++            global,
++        );
++        let strategy_size = extract_size_algorithm(cx, &QueuingStrategy::empty());
++        let controller = WritableStreamDefaultController::new(
++            cx,
++            global,
++            UnderlyingSinkTypeRef::WebTransportDatagrams(&stream),
++            1.0,
++            strategy_size,
++        );
++        controller
++            .setup(cx, global, stream.upcast())
++            .expect("The start algorithm does not throw");
++        stream
++    }
++
++    pub(crate) fn write_algorithm(&self, cx: &mut JSContext, chunk: HandleValue) -> RootedPromise {
++        self.transport.datagrams().write(cx, chunk)
++    }
++
++    pub(crate) fn error(&self, cx: &mut JSContext, error: HandleValue) {
++        self.upcast::<WritableStream>()
++            .get_default_controller()
++            .error_if_needed(cx, error, &self.global());
++    }
++}
+diff --git a/components/script/dom/webtransport/webtransportsendstream.rs b/components/script/dom/webtransport/webtransportsendstream.rs
+index 475e2ec25026230d9a8524fb69810c5f02751b5b..7bc700705274438d8f5bbf5fea798b3d9069c609 100644
+--- a/components/script/dom/webtransport/webtransportsendstream.rs
++++ b/components/script/dom/webtransport/webtransportsendstream.rs
+@@ -31,8 +31,8 @@ use crate::dom::writablestreamdefaultcontroller::{
+     UnderlyingSinkTypeRef, WritableStreamDefaultController,
+ };
+ 
+-/// Copy the bytes of a chunk that is written to a stream.
+-fn bytes_from_chunk(cx: &mut JSContext, chunk: HandleValue) -> Fallible<Vec<u8>> {
++/// Copy the bytes of a chunk that is written to a stream or sent as a datagram.
++pub(super) fn bytes_from_chunk(cx: &mut JSContext, chunk: HandleValue) -> Fallible<Vec<u8>> {
+     let conversion_result = ArrayBufferViewOrArrayBuffer::from_jsval(cx, chunk, ())
+         .map_err(|_| Error::Type(c"The chunk is not a BufferSource".to_owned()))?;
+     let buffer_source = conversion_result
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index e09f11fd7ae403f69af93b7a59343be55bd9efa6..f1f247c932ed12dd3c29464ca9bbf6352445582f 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2554,6 +2554,10 @@ DOMInterfaces = {
+     'cx_no_gc': ['Closed', 'Draining', 'Ready'],
+ },
+ 
++'WebTransportDatagramDuplexStream': {
++    'cx': ['CreateWritable'],
++},
++
+ 'WritableStream': {
+     'realm': ['Abort', 'Close', 'GetWriter'],
+ },
+diff --git a/components/script_bindings/webidls/WebTransport.webidl b/components/script_bindings/webidls/WebTransport.webidl
+index fa137e12c7be275d0fa3b21bc6603215535c524e..84fbfe8f936a3562128578e6089addca19a9be3e 100644
+--- a/components/script_bindings/webidls/WebTransport.webidl
++++ b/components/script_bindings/webidls/WebTransport.webidl
+@@ -21,6 +21,8 @@ interface WebTransport {
+   readonly attribute Promise<undefined> draining;
+   undefined close(optional WebTransportCloseInfo closeInfo = {});
+ 
++  readonly attribute WebTransportDatagramDuplexStream datagrams;
++
+   Promise<WebTransportBidirectionalStream> createBidirectionalStream(
+       optional WebTransportSendStreamOptions options = {});
+   /* a ReadableStream of WebTransportBidirectionalStream objects */
+@@ -47,6 +49,7 @@ dictionary WebTransportOptions {
+   [EnforceRange] unsigned short? anticipatedConcurrentIncomingUnidirectionalStreams = null;
+   [EnforceRange] unsigned short? anticipatedConcurrentIncomingBidirectionalStreams = null;
+   sequence<DOMString> protocols = [];
++  ReadableStreamType datagramsReadableType;
+ };
+ 
+ enum WebTransportCongestionControl {
+diff --git a/components/script_bindings/webidls/WebTransportDatagramDuplexStream.webidl b/components/script_bindings/webidls/WebTransportDatagramDuplexStream.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ff94006c8d91f3bf05eda09df84827063c38ded
+--- /dev/null
++++ b/components/script_bindings/webidls/WebTransportDatagramDuplexStream.webidl
+@@ -0,0 +1,18 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/webtransport/#webtransportdatagramduplexstream
++
++[Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
++interface WebTransportDatagramDuplexStream {
++  [Throws] WebTransportDatagramsWritable createWritable();
++  readonly attribute ReadableStream readable;
++
++  readonly attribute unsigned long maxDatagramSize;
++  [SetterThrows] attribute unrestricted double? incomingMaxAge;
++  // This is not nullable in the specification's IDL, although its setter turns 0 into null.
++  [SetterThrows] attribute unrestricted double? outgoingMaxAge;
++  attribute unsigned long incomingMaxBufferedDatagrams;
++  attribute unsigned long outgoingMaxBufferedDatagrams;
++};
+diff --git a/components/script_bindings/webidls/WebTransportDatagramsWritable.webidl b/components/script_bindings/webidls/WebTransportDatagramsWritable.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0e6b1fabf70c63c1d3d0776474968b71a7be9bb
+--- /dev/null
++++ b/components/script_bindings/webidls/WebTransportDatagramsWritable.webidl
+@@ -0,0 +1,9 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/webtransport/#webtransportdatagramswritable
++
++[Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
++interface WebTransportDatagramsWritable : WritableStream {
++};
+diff --git a/components/shared/net/webtransport.rs b/components/shared/net/webtransport.rs
+index feee5ba419ca51ae56b0884ad4b0fecbddb34a5c..3772140dbd8b8d84c5263024d67b4586ad0b1c00 100644
+--- a/components/shared/net/webtransport.rs
++++ b/components/shared/net/webtransport.rs
+@@ -5,6 +5,8 @@
+ //! The messages exchanged between a `WebTransport` object and its session in the
+ //! network process.
+ 
++use std::time::Duration;
++
+ use content_security_policy as csp;
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+@@ -52,6 +54,11 @@ pub enum WebTransportDomAction {
+     FinishStream(WebTransportStreamId),
+     /// Abandon a stream, together with any data that was not transmitted yet.
+     ResetStream(WebTransportStreamId, u32),
++    /// Send a datagram, unless that takes longer than the given time. This is answered with
++    /// [`WebTransportNetworkEvent::DatagramSent`].
++    SendDatagram(Vec<u8>, Option<Duration>),
++    /// Allow the network to deliver this many more datagrams.
++    AllowDatagrams(usize),
+ }
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+@@ -60,6 +67,7 @@ pub enum WebTransportNetworkEvent {
+     ConnectionEstablished {
+         /// The application protocol selected by the server.
+         protocol: Option<String>,
++        max_datagram_size: usize,
+     },
+     /// The session could not be established.
+     Fail,
+@@ -88,4 +96,8 @@ pub enum WebTransportNetworkEvent {
+     StreamFinished(WebTransportStreamId),
+     /// The server is not interested in the data of a stream.
+     StreamStopped(WebTransportStreamId, Option<u32>),
++    Datagram(Vec<u8>),
++    DatagramSent {
++        max_datagram_size: usize,
++    },
+ }
