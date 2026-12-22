@@ -1,4 +1,4 @@
-"""Compare Servo and Ladybird on the same WPT URLs, including every skip."""
+"""Score Servo beside the public browser runs on the same WPT URLs, including every skip."""
 import argparse
 from collections import Counter
 import csv
@@ -9,7 +9,7 @@ import json
 import lzma
 from pathlib import Path
 
-from parity import browser_pass, changes, same_urls, score, table, work_queue
+from parity import browser_pass, changes, same_urls, samples, score, table, work_queue
 from setup import ROOT
 
 DATA = ROOT / "servo"
@@ -248,7 +248,6 @@ def rebase_table():
 
 def render(runs, browsers):
     priority, broader = targets(browsers)
-    ladybird = browsers["ladybird"]
     tests = set(runs[0][1])
     lines = [
         "# Servo WPT support", "",
@@ -256,30 +255,26 @@ def render(runs, browsers):
         f"[WPT {PINS['wpt'][:10]}](https://github.com/web-platform-tests/wpt/tree/{PINS['wpt']}). "
         "Priority covers URLs that Chrome Stable and Safari Stable both pass. "
         "The broader target includes every URL passed by Chrome, Safari or Firefox Stable.", "",
-        "| Full run | Priority | Broader target | All URLs | Gap to Ladybird | Timeouts | Crashes | Skips |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
-        f"| Ladybird | {score(priority, ladybird)} | {score(broader, ladybird)} | "
-        f"{score(tests, ladybird)} | — | — | — | — |",
+        "| Full run | Priority | Broader target | All URLs | Timeouts | Crashes | Skips |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for name, results in runs:
         same_urls(runs[0][1], results)
         passed = passing(results)
         counts = Counter(results.values())
         lines.append(f"| {name} | {score(priority, passed)} | {score(broader, passed)} | "
-                     f"{score(tests, passed)} | {len(passed)-len(ladybird):+,} | "
+                     f"{score(tests, passed)} | "
                      f"{counts['TIMEOUT']:,} | {counts['CRASH']:,} | {counts['SKIP']:,} |")
 
-    gap = len(ladybird) - len(passed)
-    lead = (f"Servo needs **{gap + 1:,}** more net passes to lead." if gap >= 0
-            else f"Servo leads by **{-gap:,}** URLs.")
     lines += [
         "", f"## {name}", "",
-        f"Servo passes {len(passed - ladybird):,} URLs that Ladybird misses. "
-        f"Ladybird passes {len(ladybird - passed):,} that Servo misses. "
-        f"{lead}", "",
-        f"Of the {len(priority - passed):,} priority gaps, "
-        f"{len((priority - passed) & ladybird):,} also pass in Ladybird. "
+        "Each column counts that engine’s passes on the same URLs. "
         "See [scores by area](areas.csv) and [reproduction instructions](../README.md).", "",
+        *samples("Servo", [
+            ("Chrome and Safari", priority),
+            ("All three stable browsers", priority & browsers["firefox"]),
+            ("Any stable browser", broader), ("All URLs", tests),
+        ], passed, browsers), "",
         *rebase_table(),
         "## Local runs", "",
         "Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. "
@@ -288,7 +283,7 @@ def render(runs, browsers):
         "different platforms and builds. The [run index](full/runs.json) pins each compressed report "
         "by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.", "",
         "## Public runs", "",
-        "The public Servo result and Ladybird comparison come from wpt.fyi. "
+        "The public Servo result and the browser comparisons come from wpt.fyi. "
         "The [report pins](browsers.json) include the OS, download URL and uncompressed SHA-256 for each browser.", "",
     ]
     for product, run in BROWSERS.items():
@@ -296,10 +291,9 @@ def render(runs, browsers):
                      f"on {run['os_name']} {run['os_version']}")
     areas = io.StringIO()
     writer = csv.writer(areas, lineterminator="\n")
-    writer.writerow(["area", "urls", "servo", "servo_pct", "ladybird", "ladybird_pct", "gap",
-                     "servo_only", "ladybird_only", "priority", "priority_pass", "priority_pct",
-                     "priority_gaps", "broader", "broader_pass", "broader_ladybird"])
-    writer.writerows(table(tests, passed, ladybird, priority, broader))
+    writer.writerow(["area", "urls", "servo", "servo_pct", "priority", "priority_pass", "priority_pct",
+                     "priority_gaps", "broader", "broader_pass", *browsers])
+    writer.writerows(table(tests, passed, browsers, priority, broader))
     return {"progress.md": "\n".join(lines) + "\n", "areas.csv": areas.getvalue()}
 
 

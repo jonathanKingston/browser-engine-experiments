@@ -1,0 +1,543 @@
+Subject: [PATCH] servo: Sample animated SVG lengths
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index fbb3f23ffebf68920f5b19dd63cb8c398206b337..419b74235b61c83266c1278f695583d920c09965 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -4,9 +4,20 @@
+ 
+ //! Declarative SVG animation within one SVG document fragment.
+ 
+-use html5ever::{LocalName, ns};
++use html5ever::{LocalName, local_name, ns};
++use indexmap::IndexSet;
++use js::context::NoGC;
++use rustc_hash::FxHashMap;
+ 
++use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::Dom;
++use crate::dom::bindings::trace::CustomTraceable;
+ use crate::dom::element::Element;
++use crate::dom::svg::svganimationelement::SVGAnimationElement;
++use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svglength::Length;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+ fn attribute<T>(element: &Element, name: &str, parse: impl FnOnce(&str) -> T) -> Option<T> {
+     element.with_attribute(&ns!(), &LocalName::from(name), |attr| {
+@@ -92,6 +103,8 @@ struct Interval {
+ pub(super) struct Timing {
+     duration: f64,
+     intervals: Vec<Interval>,
++    freeze: bool,
++    effect: Option<LengthAnimation>,
+ }
+ 
+ impl Timing {
+@@ -149,6 +162,8 @@ impl Timing {
+         Self {
+             duration,
+             intervals,
++            freeze: attribute(element, "fill", |value| value == "freeze").unwrap_or(false),
++            effect: LengthAnimation::parse(element),
+         }
+     }
+ 
+@@ -163,3 +178,193 @@ impl Timing {
+         self.intervals.get(index).map(|interval| interval.begin)
+     }
+ }
++
++impl Timing {
++    fn progress(&self, time: f64) -> Option<(f64, f64)> {
++        let index = self
++            .intervals
++            .partition_point(|interval| interval.begin <= time);
++        let interval = self.intervals.get(index.checked_sub(1)?)?;
++        let ended = time >= interval.end;
++        if ended && !self.freeze {
++            return None;
++        }
++        let position = (time.min(interval.end) - interval.begin) / self.duration;
++        let progress = if ended && position > 0. && position.fract() == 0. {
++            1.
++        } else {
++            position.fract()
++        };
++        Some((interval.begin, progress))
++    }
++}
++
++#[derive(MallocSizeOf)]
++struct LengthAnimation {
++    name: LocalName,
++    values: Vec<Length>,
++    from_underlying: bool,
++}
++
++impl LengthAnimation {
++    fn parse(element: &Element) -> Option<Self> {
++        let name = attribute(element, "attributeName", |name| match name {
++            "x" | "y" | "width" | "height" | "cx" | "cy" | "rx" | "ry" | "r" | "x1" | "x2" |
++            "y1" | "y2" | "fx" | "fy" | "fr" => Some(LocalName::from(name)),
++            _ => None,
++        })??;
++        let mut from_underlying = false;
++        let values = if element.local_name() == &local_name!("set") {
++            vec![attribute(element, "to", Length::parse)??]
++        } else if let Some(values) = attribute(element, "values", |input| {
++            input
++                .strip_suffix(';')
++                .unwrap_or(input)
++                .split(';')
++                .map(Length::parse)
++                .collect::<Option<Vec<_>>>()
++        }) {
++            values?
++        } else {
++            let last = attribute(element, "to", Length::parse)??;
++            let first = match attribute(element, "from", Length::parse) {
++                Some(from) => from?,
++                None => {
++                    from_underlying = true;
++                    Length::default()
++                },
++            };
++            vec![first, last]
++        };
++        Some(Self {
++            name,
++            values,
++            from_underlying,
++        })
++    }
++
++    fn sample(&self, underlying: Length, progress: f64) -> Option<Length> {
++        if self.values.len() == 1 || progress >= 1. {
++            return self.values.last().copied();
++        }
++        let position = progress * (self.values.len() - 1) as f64;
++        let index = position.floor() as usize;
++        let first = if self.from_underlying {
++            underlying
++        } else {
++            *self.values.get(index)?
++        };
++        first.weighted_sum(
++            *self.values.get(index + 1)?,
++            1. - position.fract(),
++            position.fract(),
++        )
++    }
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++struct AnimatedLength {
++    #[no_trace]
++    name: LocalName,
++    #[no_trace]
++    value: Length,
++}
++
++/// A single lazily allocated set per animated SVG fragment. Keep the
++/// effective values separate from the DOM and share one sample between
++/// all live animVal objects at the same instant.
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(super) struct AnimationSet {
++    animations: IndexSet<Dom<SVGAnimationElement>>,
++    lengths: FxHashMap<Dom<SVGElement>, Vec<AnimatedLength>>,
++    sampled_at: Option<f64>,
++}
++
++impl AnimationSet {
++    pub(super) fn clear_samples(&mut self) {
++        self.lengths.clear();
++        self.sampled_at = None;
++    }
++
++    fn sample(&mut self, no_gc: &NoGC, time: f64) {
++        if self.sampled_at == Some(time) {
++            return;
++        }
++        self.clear_samples();
++        self.sampled_at = Some(time);
++        let mut active = Vec::new();
++        for animation in &self.animations {
++            if let Some((begin, progress)) = animation.with_timing(|timing| {
++                timing.effect.as_ref()?;
++                timing.progress(time)
++            }) {
++                active.push((animation, begin, progress));
++            }
++        }
++        active.sort_by(|a, b| a.1.total_cmp(&b.1));
++        for (animation, _, progress) in active {
++            let Some(target) = animation.GetTargetElement(no_gc) else {
++                continue;
++            };
++            animation.with_timing(|timing| {
++                let Some(effect) = timing.effect.as_ref() else {
++                    return;
++                };
++                let values = self.lengths.entry(Dom::from_ref(&target)).or_default();
++                let current = values.iter_mut().find(|value| value.name == effect.name);
++                let underlying = current.as_ref().map_or_else(
++                    || Length::reflected(target.upcast(), &effect.name),
++                    |value| value.value,
++                );
++                if let Some(value) = effect.sample(underlying, progress) {
++                    if let Some(current) = current {
++                        current.value = value;
++                    } else {
++                        values.push(AnimatedLength {
++                            name: effect.name.clone(),
++                            value,
++                        });
++                    }
++                }
++            });
++        }
++    }
++}
++
++impl SVGSVGElement {
++    pub(super) fn register_animation(&self, animation: &SVGAnimationElement) {
++        let mut set = self.animations().borrow_mut();
++        let set = set.get_or_insert_with(Default::default);
++        set.animations.insert(Dom::from_ref(animation));
++        set.clear_samples();
++    }
++
++    pub(super) fn unregister_animation(&self, animation: &SVGAnimationElement) {
++        let mut slot = self.animations().borrow_mut();
++        if let Some(set) = slot.as_mut() {
++            set.animations.swap_remove(&Dom::from_ref(animation));
++            if set.animations.is_empty() {
++                *slot = None;
++            } else {
++                set.clear_samples();
++            }
++        }
++    }
++
++    pub(super) fn animated_length(
++        &self,
++        no_gc: &NoGC,
++        target: &SVGElement,
++        name: &LocalName,
++    ) -> Option<Length> {
++        let mut slot = self.animations().borrow_mut();
++        let set = slot.as_mut()?;
++        set.sample(no_gc, self.animation_time());
++        set.lengths
++            .get(&Dom::from_ref(target))?
++            .iter()
++            .find(|length| &length.name == name)
++            .map(|length| length.value)
++    }
++}
+diff --git a/components/script/dom/svg/svganimationelement.rs b/components/script/dom/svg/svganimationelement.rs
+index aae03aece29ae45bfa65ffced0a40883f3fc28a9..29235bdb8ce033eb1f38ba5e3a51a6fd303ccf2d 100644
+--- a/components/script/dom/svg/svganimationelement.rs
++++ b/components/script/dom/svg/svganimationelement.rs
+@@ -13,20 +13,22 @@ use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElement
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element};
+-use crate::dom::node::Node;
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{BindContext, MoveContext, Node, UnbindContext};
+ use crate::dom::svg::animation::Timing;
+ use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+ #[dom_struct]
+ pub(crate) struct SVGAnimationElement {
+     svgelement: SVGElement,
+     #[no_trace]
+     timing: DomRefCell<Option<Timing>>,
++    timeline: MutNullableDom<SVGSVGElement>,
+ }
+ 
+ impl SVGAnimationElement {
+@@ -38,15 +40,51 @@ impl SVGAnimationElement {
+         Self {
+             svgelement: SVGElement::new_inherited(local_name, prefix, document),
+             timing: Default::default(),
++            timeline: Default::default(),
+         }
+     }
+-    fn with_timing<T>(&self, callback: impl FnOnce(&Timing) -> T) -> T {
++
++    fn update_timeline(&self, connected: bool) {
++        if let Some(root) = self.timeline.get() {
++            root.unregister_animation(self);
++        }
++        let root = if connected {
++            self.svgelement.outermost_svg()
++        } else {
++            None
++        };
++        self.timeline.set(root.as_deref());
++        if let Some(root) = root {
++            root.register_animation(self);
++        }
++    }
++
++    pub(super) fn with_timing<T>(&self, callback: impl FnOnce(&Timing) -> T) -> T {
+         let mut timing = self.timing.borrow_mut();
+         callback(timing.get_or_insert_with(|| Timing::parse(self.upcast())))
+     }
+ }
+ 
+ impl VirtualMethods for SVGAnimationElement {
++    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++        if context.tree_connected {
++            self.update_timeline(true);
++        }
++    }
++
++    fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
++        self.super_type().unwrap().unbind_from_tree(cx, context);
++        if context.tree_connected {
++            self.update_timeline(false);
++        }
++    }
++
++    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
++        self.super_type().unwrap().moving_steps(cx, context);
++        self.update_timeline(self.upcast::<Node>().is_connected());
++    }
++
+     fn attribute_mutated(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/svg/svglength.rs b/components/script/dom/svg/svglength.rs
+index 53b6b33a9212e46ab6341e26c788740ee0e05d63..7d6752659437a2127b49368fa143140fe6267062 100644
+--- a/components/script/dom/svg/svglength.rs
++++ b/components/script/dom/svg/svglength.rs
+@@ -7,7 +7,7 @@ use std::cell::Cell;
+ use cssparser::{Parser, Token};
+ use dom_struct::dom_struct;
+ use html5ever::LocalName;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use style::context::TreeCountingCaches;
+ use style::dom::DummyElementContext;
+@@ -97,13 +97,13 @@ impl Unit {
+ }
+ 
+ #[derive(Clone, Copy, Default, MallocSizeOf)]
+-struct Length {
++pub(super) struct Length {
+     value: f32,
+     unit: Unit,
+ }
+ 
+ impl Length {
+-    fn parse(input: &str) -> Option<Self> {
++    pub(super) fn parse(input: &str) -> Option<Self> {
+         let mut parser = Parser::new(input);
+         let (value, unit) = match parser.next().ok()? {
+             Token::Number { value, .. } => (*value, Unit::Number),
+@@ -131,10 +131,9 @@ impl Length {
+         Self::parse(&attr.value())
+     }
+ 
+-    fn reflected(owner: &SVGAnimatedLength) -> Self {
+-        let element = owner.element().upcast::<Element>();
+-        let name = &**owner.name();
+-        if let Some(length) = Self::from_attribute(element, owner.name()) &&
++    pub(super) fn reflected(element: &Element, attribute: &LocalName) -> Self {
++        let name = &**attribute;
++        if let Some(length) = Self::from_attribute(element, attribute) &&
+             (length.value >= 0. ||
+                 !matches!(name, "width" | "height" | "r" | "rx" | "ry" | "fr"))
+         {
+@@ -158,6 +157,28 @@ impl Length {
+         }
+     }
+ 
++    /// Keep a shared unit for interpolation, even when it is a percentage.
++    /// When units differ, interpolate in user space and convert the result
++    /// back to the specified unit of the nearer endpoint.
++    pub(super) fn weighted_sum(self, other: Self, left: f64, right: f64) -> Option<Self> {
++        let unit = if right < left { self.unit } else { other.unit };
++        let value = if self.unit == other.unit {
++            f64::from(self.value) * left + f64::from(other.value) * right
++        } else {
++            let scale = |unit| match unit {
++                Unit::Number => Some(1.),
++                Unit::Percentage => None,
++                Unit::Dimension(unit) => NoCalcLength::new(unit, 1.)
++                    .to_px_if_absolute()
++                    .map(f64::from),
++            };
++            (f64::from(self.value) * scale(self.unit)? * left +
++                f64::from(other.value) * scale(other.unit)? * right) /
++                scale(unit)?
++        } as f32;
++        value.is_finite().then_some(Self { value, unit })
++    }
++
+     fn serialize(self) -> DOMString {
+         format!("{}{}", self.value, self.unit.suffix()).into()
+     }
+@@ -221,11 +242,19 @@ impl SVGLength {
+         )
+     }
+ 
+-    fn current(&self) -> Length {
++    fn current(&self, no_gc: &NoGC) -> Length {
+         // Read the content attribute lazily so changes through setAttribute,
+         // removeAttribute and the live SVGLength objects stay in sync.
+         match self.owner.as_deref() {
+-            Some(owner) => Length::reflected(owner),
++            Some(owner) => {
++                if self.read_only &&
++                    let Some(root) = owner.element().outermost_svg() &&
++                    let Some(value) = root.animated_length(no_gc, owner.element(), owner.name())
++                {
++                    return value;
++                }
++                Length::reflected(owner.element().upcast(), owner.name())
++            },
+             None => self.value.get(),
+         }
+     }
+@@ -315,8 +344,8 @@ impl SVGLength {
+ 
+ impl SVGLengthMethods<crate::DomTypeHolder> for SVGLength {
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__unitType>
+-    fn UnitType(&self) -> u16 {
+-        let unit = self.current().unit;
++    fn UnitType(&self, no_gc: &NoGC) -> u16 {
++        let unit = self.current(no_gc).unit;
+         UNITS
+             .iter()
+             .find_map(|&(code, item)| (unit == item).then_some(code))
+@@ -325,7 +354,7 @@ impl SVGLengthMethods<crate::DomTypeHolder> for SVGLength {
+ 
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__value>
+     fn Value(&self, cx: &mut JSContext) -> Finite<f32> {
+-        let length = self.current();
++        let length = self.current(cx.no_gc());
+         Finite::new((f64::from(length.value) * self.scale(cx, length.unit)) as f32)
+             .unwrap_or_default()
+     }
+@@ -333,29 +362,31 @@ impl SVGLengthMethods<crate::DomTypeHolder> for SVGLength {
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__value>
+     fn SetValue(&self, cx: &mut JSContext, value: Finite<f32>) -> ErrorResult {
+         self.check_writable()?;
+-        self.set_in_user_units(cx, *value, self.current().unit)
++        let unit = self.current(cx.no_gc()).unit;
++        self.set_in_user_units(cx, *value, unit)
+     }
+ 
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueInSpecifiedUnits>
+-    fn ValueInSpecifiedUnits(&self) -> Finite<f32> {
+-        Finite::wrap(self.current().value)
++    fn ValueInSpecifiedUnits(&self, no_gc: &NoGC) -> Finite<f32> {
++        Finite::wrap(self.current(no_gc).value)
+     }
+ 
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueInSpecifiedUnits>
+     fn SetValueInSpecifiedUnits(&self, cx: &mut JSContext, value: Finite<f32>) -> ErrorResult {
+         self.check_writable()?;
++        let unit = self.current(cx.no_gc()).unit;
+         self.set(
+             cx,
+             Length {
+                 value: *value,
+-                unit: self.current().unit,
++                unit,
+             },
+         )
+     }
+ 
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueAsString>
+-    fn ValueAsString(&self) -> DOMString {
+-        self.current().serialize()
++    fn ValueAsString(&self, no_gc: &NoGC) -> DOMString {
++        self.current(no_gc).serialize()
+     }
+ 
+     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGLength__valueAsString>
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 41578a555705364d3098dd54a1f1fe3ccc0a5a68..bb103a4e662ac0a14a5f497a34507e52675e1eca 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -13,6 +13,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+ use layout_api::{BoxAreaType, SVGElementData};
++use script_bindings::cell::DomRefCell;
+ use script_bindings::dom::UnrootedDom;
+ use servo_url::ServoUrl;
+ use style::attr::{AttrValue, parse_double};
+@@ -47,6 +48,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{
+     BindContext, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
+ };
++use crate::dom::svg::animation::AnimationSet;
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+@@ -75,6 +77,7 @@ pub(crate) struct SVGSVGElement {
+     uuid: Uuid,
+     #[no_trace]
+     clock: Cell<AnimationClock>,
++    animations: DomRefCell<Option<Box<AnimationSet>>>,
+     view_box_size: Cell<Option<(f32, f32)>>,
+     /// Text is shaped by the image decoder, outside normal text layout.
+     serialized_subtree_has_text: Cell<bool>,
+@@ -98,6 +101,7 @@ impl SVGSVGElement {
+             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
+             uuid: Uuid::new_v4(),
+             clock: Default::default(),
++            animations: Default::default(),
+             view_box_size: Default::default(),
+             serialized_subtree_has_text: Default::default(),
+             serialized_viewport: Default::default(),
+@@ -121,6 +125,10 @@ impl SVGSVGElement {
+         )
+     }
+ 
++    pub(super) fn animations(&self) -> &DomRefCell<Option<Box<AnimationSet>>> {
++        &self.animations
++    }
++
+     pub(super) fn animation_time(&self) -> f64 {
+         if !self.upcast::<Node>().is_connected() {
+             return 0.;
+@@ -336,6 +344,9 @@ impl SVGSVGElement {
+     }
+ 
+     pub(crate) fn invalidate_serialized_subtree(&self, no_gc: &NoGC) {
++        if let Some(animations) = self.animations.borrow_mut().as_mut() {
++            animations.clear_samples();
++        }
+         // Coalesce mutations until the next serialization. This also skips
+         // detached clones, nested viewports and initial tree construction.
+         if self.cached_serialized_data_url.borrow().is_none() {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 325e8f7e5e2bab750223addfe3201edd69944160..03a636c3036386a70e3bb55fe607d8e744c82c75 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1431,6 +1431,7 @@ DOMInterfaces = {
+ },
+ 
+ 'SVGLength': {
++    'no_gc': ['UnitType', 'ValueAsString', 'ValueInSpecifiedUnits'],
+     'cx': ['ConvertToSpecifiedUnits', 'NewValueSpecifiedUnits', 'SetValue',
+            'SetValueAsString', 'SetValueInSpecifiedUnits', 'Value'],
+ },

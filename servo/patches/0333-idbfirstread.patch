@@ -1,0 +1,173 @@
+Subject: [PATCH] servo: Share the first matching key lookup between get and getKey
+
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index 49132dd490fa08d1c62c419265b10746576a6b29..ca0975d1a0634f8d60cb83cf81602d2e280288bb 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -231,27 +231,27 @@ impl SqliteEngine {
+         Ok(connection)
+     }
+ 
+-    fn get(
++    /// <https://w3c.github.io/IndexedDB/#dom-idbobjectstore-get>
++    /// get() and getKey() both use the lowest matching key. Project only
++    /// the requested column so a key lookup never copies the stored value.
++    fn first<T>(
+         connection: &Connection,
+         store: object_store_model::Model,
+         key_range: IndexedDBKeyRange,
+-    ) -> Result<Option<object_data_model::Model>, Error> {
+-        let query = range_to_query(key_range);
+-        let (sql, values) = sea_query::Query::select()
+-            .from(object_data_model::Column::Table)
+-            .columns(vec![
+-                object_data_model::Column::ObjectStoreId,
+-                object_data_model::Column::Key,
+-                object_data_model::Column::Data,
+-            ])
+-            .and_where(query.and(Expr::col(object_data_model::Column::ObjectStoreId).is(store.id)))
+-            .limit(1)
++        column: object_data_model::Column,
++        read_row: impl FnOnce(&Row) -> Result<T, Error>,
++    ) -> Result<Option<T>, Error> {
++        let options = IndexedDBGetAllOptions {
++            key_range,
++            count: Some(1),
++            ..Default::default()
++        };
++        let (sql, values) = Self::store_query(store.id, options)
++            .column(column)
+             .build_rusqlite(SqliteQueryBuilder);
+         connection
+-            .prepare(&sql)?
+-            .query_one(&*values.as_params(), |row| {
+-                object_data_model::Model::try_from(row)
+-            })
++            .prepare_cached(&sql)?
++            .query_row(&*values.as_params(), read_row)
+             .optional()
+     }
+ 
+@@ -259,8 +259,14 @@ impl SqliteEngine {
+         connection: &Connection,
+         store: object_store_model::Model,
+         key_range: IndexedDBKeyRange,
+-    ) -> Result<Option<Vec<u8>>, Error> {
+-        Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.key))
++    ) -> Result<Option<IndexedDBKeyType>, Error> {
++        Self::first(
++            connection,
++            store,
++            key_range,
++            object_data_model::Column::Key,
++            |row| Self::read_key(row, 0),
++        )
+     }
+ 
+     fn get_item(
+@@ -268,7 +274,13 @@ impl SqliteEngine {
+         store: object_store_model::Model,
+         key_range: IndexedDBKeyRange,
+     ) -> Result<Option<Vec<u8>>, Error> {
+-        Self::get(connection, store, key_range).map(|opt| opt.map(|model| model.data))
++        Self::first(
++            connection,
++            store,
++            key_range,
++            object_data_model::Column::Data,
++            |row| row.get(0),
++        )
+     }
+ 
+     fn store_query(store_id: i32, options: IndexedDBGetAllOptions) -> SelectStatement {
+@@ -989,8 +1001,7 @@ impl SqliteEngine {
+                     }) => {
+                         let _ = callback.send(
+                             Self::get_key(&connection, object_store, key_range)
+-                                .map(|key| key.map(|k| encoding::deserialize(&k).unwrap()))
+-                                .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
++                                .map_err(backend_error_from_sqlite_error),
+                         );
+                     },
+                     AsyncOperation::Schema(AsyncSchemaOperation::CreateIndex {
+@@ -1607,6 +1618,45 @@ mod tests {
+         assert_eq!(next(10.0, MAX + 1), None);
+     }
+ 
++    #[test]
++    fn test_first_matching_store_record_has_lowest_key() {
++        let connection = rusqlite::Connection::open_in_memory().unwrap();
++        super::create::create_tables(&connection).unwrap();
++        SqliteEngine::create_store(&connection, "store", None, false).unwrap();
++        let store = SqliteEngine::object_store_by_name(&connection, "store").unwrap();
++        for id in [3u8, 1, 2] {
++            let key = super::encoding::serialize(&IndexedDBKeyType::Number(f64::from(id)));
++            connection
++                .execute(
++                    "INSERT INTO object_data (object_store_id, key, data) VALUES (?, ?, ?)",
++                    rusqlite::params![store.id, key, vec![id]],
++                )
++                .unwrap();
++        }
++        // An unordered LIMIT 1 must not rely on SQLite's default scan direction.
++        connection
++            .execute_batch("PRAGMA reverse_unordered_selects = ON")
++            .unwrap();
++        let range = IndexedDBKeyRange::lower_bound(IndexedDBKeyType::Number(1.0), true);
++        assert_eq!(
++            SqliteEngine::get_key(&connection, store.clone(), range.clone()).unwrap(),
++            Some(IndexedDBKeyType::Number(2.0))
++        );
++        assert_eq!(
++            SqliteEngine::get_item(&connection, store.clone(), range).unwrap(),
++            Some(vec![2])
++        );
++        assert_eq!(
++            SqliteEngine::get_key(
++                &connection,
++                store,
++                IndexedDBKeyRange::only(IndexedDBKeyType::Number(4.0))
++            )
++            .unwrap(),
++            None
++        );
++    }
++
+     #[test]
+     fn test_unique_index_write_is_atomic() {
+         let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+diff --git a/components/storage/indexeddb/engines/sqlite/object_data_model.rs b/components/storage/indexeddb/engines/sqlite/object_data_model.rs
+index 1591663043f0f708fd7700b314d5747ded3a3b1f..dc8b4614c76d2a2e49acfea090edb0e53bd8c2c3 100644
+--- a/components/storage/indexeddb/engines/sqlite/object_data_model.rs
++++ b/components/storage/indexeddb/engines/sqlite/object_data_model.rs
+@@ -1,7 +1,6 @@
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+-use rusqlite::Row;
+ use sea_query::Iden;
+ 
+ #[derive(Iden)]
+@@ -12,22 +11,3 @@ pub enum Column {
+     Key,
+     Data,
+ }
+-
+-#[derive(Clone, Debug, Eq, PartialEq)]
+-pub struct Model {
+-    pub object_store_id: i32,
+-    pub key: Vec<u8>,
+-    pub data: Vec<u8>,
+-}
+-
+-impl TryFrom<&Row<'_>> for Model {
+-    type Error = rusqlite::Error;
+-
+-    fn try_from(value: &Row) -> Result<Self, Self::Error> {
+-        Ok(Self {
+-            object_store_id: value.get(0)?,
+-            key: value.get(1)?,
+-            data: value.get(2)?,
+-        })
+-    }
+-}

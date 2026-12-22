@@ -1,0 +1,216 @@
+Subject: [PATCH] servo: Trim the first and last formatted lines
+
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 381d7ff9afd31b7a85c28cd207b9802f30c57698..1221b14e85540d1b44f42e8137a8d78ba1d99125 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -861,6 +861,25 @@ impl Font {
+         })
+     }
+ 
++    /// Cap-height baseline in the same coordinate system as the font baselines.
++    pub fn cap_height_baseline(&self, mode: TypographicMode) -> Option<Au> {
++        let height = self.skrifa_font.metrics().cap_height?.to_f64();
++        if height <= 0.0 {
++            return None;
++        }
++        let metrics = self.horizontal_metrics();
++        let height = height * metrics.em_size.to_f64_px() / self.skrifa_font.units_per_em() as f64;
++        let height = match mode {
++            TypographicMode::Horizontal => height,
++            TypographicMode::Vertical => synthesize_vertical_metric_from_horizontal(
++                height,
++                metrics,
++                self.vertical_metrics().ascent.to_f64_px(),
++            )?,
++        };
++        Some(Au::from_f64_px(height))
++    }
++
+     /// Return a reference to the [`SkrifaFont`] for this [`Font`].
+     pub(crate) fn skrifa_font(&self) -> &Arc<SkrifaFont> {
+         &self.skrifa_font
+diff --git a/components/layout/flow/inline/line.rs b/components/layout/flow/inline/line.rs
+index 9af3a8022512b3cce29c311c8edf352f7c348297..e92297db511cbe3f91ac6ccda3782257e61e421c 100644
+--- a/components/layout/flow/inline/line.rs
++++ b/components/layout/flow/inline/line.rs
+@@ -15,14 +15,15 @@ use servo_base::text::Utf32CodeUnits;
+ use style::Zero;
+ use style::computed_values::position::T as Position;
+ use style::logical_geometry::WritingMode;
+-use style::values::computed::BaselineShift;
++use style::values::computed::{BaselineShift, TextBoxEdge, TextBoxTrim};
+ use style::values::generics::box_::BaselineShiftKeyword;
+ use style::values::specified::align::AlignFlags;
+ use style::values::specified::box_::DisplayOutside;
++use style::values::specified::text::TextEdgeKeyword;
+ use unicode_bidi::{BidiInfo, Level};
+ 
+ use super::inline_box::{InlineBoxContainerState, InlineBoxIdentifier, InlineBoxTreePathToken};
+-use super::{InlineFormattingContextLayout, LineBlockSizes, line_height};
++use super::{InlineContainerState, InlineFormattingContextLayout, LineBlockSizes, line_height};
+ use crate::cell::ArcRefCell;
+ use crate::containing_block::ContainingBlock;
+ use crate::flow::inline::text_run::{FontAndScriptInfo, SharedTextRunData};
+@@ -95,6 +96,50 @@ impl LineMetrics {
+         }
+     }
+ 
++    /// <https://drafts.csswg.org/css-inline-3/#text-box-trim>
++    /// Resolve the requested edges from the root inline box, after line fitting.
++    /// A tall or shifted child can overflow the trimmed line without moving its baseline.
++    pub(super) fn trim(&mut self, root: &InlineContainerState, trim: TextBoxTrim) {
++        let (over, under) = match root.style.get_text_box_edge() {
++            TextBoxEdge::Auto => (TextEdgeKeyword::Text, TextEdgeKeyword::Text),
++            TextBoxEdge::TextEdge(edge) => (edge.over, edge.under),
++        };
++        let mut ascent = self.baseline_offset_from_line_over.0;
++        let mut descent = self.block_size - ascent;
++        let (trim_over, trim_under) = if self.line_over_is_block_end {
++            (TextBoxTrim::TRIM_END, TextBoxTrim::TRIM_START)
++        } else {
++            (TextBoxTrim::TRIM_START, TextBoxTrim::TRIM_END)
++        };
++        if trim.contains(trim_over) {
++            ascent = match over {
++                TextEdgeKeyword::Cap => root
++                    .default_font
++                    .as_ref()
++                    .and_then(|font| font.cap_height_baseline(root.style.typographic_mode()))
++                    .unwrap_or(root.font_metrics.ascent),
++                TextEdgeKeyword::Ex => root.font_metrics.x_height,
++                TextEdgeKeyword::Ideographic | TextEdgeKeyword::IdeographicInk => {
++                    root.font_baselines.ideographic_over
++                },
++                TextEdgeKeyword::Text | TextEdgeKeyword::Alphabetic => root.font_metrics.ascent,
++            };
++        }
++        if trim.contains(trim_under) {
++            descent = match under {
++                TextEdgeKeyword::Alphabetic => -root.font_baselines.alphabetic,
++                TextEdgeKeyword::Ideographic | TextEdgeKeyword::IdeographicInk => {
++                    -root.font_baselines.ideographic_under
++                },
++                TextEdgeKeyword::Text | TextEdgeKeyword::Cap | TextEdgeKeyword::Ex => {
++                    root.font_metrics.descent
++                },
++            };
++        }
++        self.baseline_offset_from_line_over = LineRelativeBlockOffset(ascent);
++        self.block_size = (ascent + descent).max(Au::zero());
++    }
++
+     /// Given an offset from the line-over position and a block size, calculate the final block
+     /// start in the line. This accounts for lines that have inverted line layout (i.e. where
+     /// line-under is block-start).
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 4fe91ed00f76dc0709602900ca8e70270fbec597..dbd8a090c2208e5fccf94ae3c397e6fff88d2008 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -980,6 +980,13 @@ struct InlineContainerState {
+     font_baselines: Arc<BaselineSet>,
+ }
+ 
++#[derive(Clone, Copy, PartialEq)]
++enum LineEnd {
++    SoftWrap,
++    ForcedBreak,
++    Last,
++}
++
+ struct InlineFormattingContextLayout<'layout_data> {
+     positioning_context: &'layout_data mut PositioningContext,
+     placement_state: PlacementState<'layout_data>,
+@@ -1300,20 +1307,16 @@ impl InlineFormattingContextLayout<'_> {
+ 
+         // Finally we finish the line itself and convert all of the LineItems into
+         // fragments.
+-        self.finish_current_line_and_reset(
+-            true,  /* last_line_or_forced_line_break */
+-            false, /* for_block_level */
+-        );
++        self.finish_current_line_and_reset(LineEnd::Last, false /* for_block_level */);
+     }
+ 
+     /// Finish layout of all inline boxes for the current line. This will gather all
+     /// [`LineItem`]s and turn them into [`Fragment`]s, then reset the
+     /// [`InlineFormattingContextLayout`] preparing it for laying out a new line.
+-    fn finish_current_line_and_reset(
+-        &mut self,
+-        last_line_or_forced_line_break: bool,
+-        for_block_level: bool,
+-    ) {
++    fn finish_current_line_and_reset(&mut self, line_end: LineEnd, for_block_level: bool) {
++        use style::values::computed::TextBoxTrim;
++
++        let last_line_or_forced_line_break = line_end != LineEnd::SoftWrap;
+         let mut hanging_white_space = self
+             .current_line
+             .trim_trailing_white_space_and_calculate_hanging(
+@@ -1361,7 +1364,25 @@ impl InlineFormattingContextLayout<'_> {
+             self.current_line_max_block_size_including_nested_containers()
+         };
+ 
+-        let resolved_block_advance = effective_block_advance.resolve();
++        let mut line_metrics = LineMetrics::new(
++            block_start_position,
++            &effective_block_advance,
++            self.containing_block().style.writing_mode,
++        );
++        let root = &self.root_nesting_level;
++        let mut trim = root.style.get_text().text_box_trim;
++        if !trim.is_empty() && !is_phantom_line && !self.current_line.for_block_level {
++            if self.placement_state.inflow_baselines.first.is_some() {
++                trim.remove(TextBoxTrim::TRIM_START);
++            }
++            if line_end != LineEnd::Last {
++                trim.remove(TextBoxTrim::TRIM_END);
++            }
++            if !trim.is_empty() {
++                line_metrics.trim(root, trim);
++            }
++        }
++        let resolved_block_advance = line_metrics.block_size;
+         let block_end_position = if self.current_line.for_block_level {
+             self.placement_state.current_block_direction_position
+         } else {
+@@ -1425,11 +1446,6 @@ impl InlineFormattingContextLayout<'_> {
+         }
+ 
+         let start_positioning_context_length = self.positioning_context.len();
+-        let line_metrics = LineMetrics::new(
+-            block_start_position,
+-            &effective_block_advance,
+-            self.containing_block().style.writing_mode,
+-        );
+ 
+         let fragments = LineItemLayout::layout_line_items(
+             self,
+@@ -1466,7 +1482,7 @@ impl InlineFormattingContextLayout<'_> {
+         let containing_block_writing_mode = containing_block.style.writing_mode;
+         let line_size = LogicalVec2 {
+             inline: containing_block.inline_size(),
+-            block: effective_block_advance.resolve(),
++            block: line_metrics.block_size,
+         };
+         let logical_line_rect = LogicalRect {
+             start_corner: LogicalVec2 {
+@@ -2041,10 +2057,14 @@ impl InlineFormattingContextLayout<'_> {
+         {
+             *remaining -= 1;
+         }
+-        self.finish_current_line_and_reset(
+-            forced_line_break || self.remaining_lines == Some(0),
+-            for_block_level,
+-        );
++        let line_end = if self.remaining_lines == Some(0) {
++            LineEnd::Last
++        } else if forced_line_break {
++            LineEnd::ForcedBreak
++        } else {
++            LineEnd::SoftWrap
++        };
++        self.finish_current_line_and_reset(line_end, for_block_level);
+     }
+ 
+     fn hypothetical_line_size(&self) -> LogicalVec2<Au> {

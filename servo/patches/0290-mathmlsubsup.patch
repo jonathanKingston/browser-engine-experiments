@@ -1,0 +1,421 @@
+Subject: [PATCH] servo: Position MathML subscripts and superscripts
+
+diff --git a/components/layout/flow/inline/math.rs b/components/layout/flow/inline/math.rs
+index 1ff7e2b54701629eafc49ba6f4865c48e63261a1..f45c58f3486b958a87060e9591a3b2edfcdbaebf 100644
+--- a/components/layout/flow/inline/math.rs
++++ b/components/layout/flow/inline/math.rs
+@@ -6,12 +6,17 @@
+ //! formula has a shared baseline without the minimum font strut of a CSS line.
+ //! <https://w3c.github.io/mathml-core/#layout-of-mrow>
+ 
++mod scripts;
++
+ use std::sync::Arc;
+ 
+ use app_units::Au;
++use malloc_size_of_derive::MallocSizeOf;
++use scripts::Scripts;
+ use smallvec::SmallVec;
+ use style::Zero;
+ use style::computed_values::position::T as Position;
++use style::values::specified::MathShift;
+ use style::values::specified::box_::DisplayOutside;
+ 
+ use super::{InlineFormattingContext, InlineItem};
+@@ -28,8 +33,32 @@ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+ use crate::positioned::{PositioningContext, PositioningContextLength, relative_adjustement};
+ use crate::sizing::{ContentSizes, InlineContentSizesResult};
+ 
++#[derive(Clone, Copy, Debug, MallocSizeOf)]
++pub(in crate::flow) enum MathKind {
++    Row,
++    Sub,
++    Sup,
++    SubSup,
++    Multi,
++    Prescripts,
++}
++
++impl MathKind {
++    pub(in crate::flow) fn for_element(name: &str) -> Self {
++        match name {
++            "msub" => Self::Sub,
++            "msup" => Self::Sup,
++            "msubsup" => Self::SubSup,
++            "mmultiscripts" => Self::Multi,
++            "mprescripts" => Self::Prescripts,
++            _ => Self::Row,
++        }
++    }
++}
++
+ pub(in crate::flow) struct MathRow<'a> {
+     context: &'a InlineFormattingContext,
++    scripts: Option<Scripts>,
+ }
+ 
+ /// Metrics of the margin box and the position of its alphabetic baseline,
+@@ -42,14 +71,25 @@ struct MathItem {
+ }
+ 
+ impl<'a> MathRow<'a> {
+-    pub(in crate::flow) fn new(context: &'a InlineFormattingContext) -> Option<Self> {
++    pub(in crate::flow) fn new(
++        context: &'a InlineFormattingContext,
++        kind: MathKind,
++    ) -> Option<Self> {
+         // Text, out-of-flow children and author display overrides continue
+         // through normal inline formatting.
+-        context
++        if !context
+             .inline_items
+             .iter()
+             .all(|item| matches!(item, InlineItem::Atomic(..)))
+-            .then_some(Self { context })
++        {
++            return None;
++        }
++        let scripts = Scripts::new(
++            kind,
++            context.inline_items.len(),
++            |index| matches!(&context.inline_items[index], InlineItem::Atomic(child, ..) if child.borrow().is_math_prescripts()),
++        );
++        Some(Self { context, scripts })
+     }
+ 
+     fn children(&self) -> impl Iterator<Item = &ArcRefCell<IndependentFormattingContext>> {
+@@ -67,9 +107,8 @@ impl<'a> MathRow<'a> {
+         context: &LayoutContext,
+         constraint_space: &ConstraintSpace,
+     ) -> InlineContentSizesResult {
+-        let mut sizes = ContentSizes::zero();
+         let mut depends_on_block_constraints = false;
+-        for child in self.children() {
++        let mut outer_sizes = |child: &ArcRefCell<IndependentFormattingContext>| {
+             let child = child.borrow();
+             let result = child.outer_inline_content_sizes(
+                 context,
+@@ -78,9 +117,22 @@ impl<'a> MathRow<'a> {
+                 false, /* auto_block_size_stretches_to_containing_block */
+                 skippable_for_block_percentage_quirk(context, &child.base, Some(&child)),
+             );
+-            sizes += result.sizes;
+             depends_on_block_constraints |= result.depends_on_block_constraints;
+-        }
++            result.sizes
++        };
++        let sizes = if let Some(scripts) = &self.scripts {
++            scripts.inline_sizes(
++                self.script_metrics().space_after_script,
++                |index| match &self.context.inline_items[index] {
++                    InlineItem::Atomic(child, ..) => outer_sizes(child),
++                    _ => ContentSizes::zero(),
++                },
++            )
++        } else {
++            self.children()
++                .map(outer_sizes)
++                .fold(ContentSizes::zero(), |total, size| total + size)
++        };
+         InlineContentSizesResult {
+             sizes,
+             depends_on_block_constraints,
+@@ -139,7 +191,15 @@ impl<'a> MathRow<'a> {
+             fragments.push(WithLogicalRect::new(fragment, logical_rect));
+         }
+ 
+-        let width = self.place_items(&mut items);
++        let width = if let Some(scripts) = &self.scripts {
++            scripts.place(
++                &mut items,
++                &self.script_metrics(),
++                *containing_block.style.get_math_shift() == MathShift::Compact,
++            )
++        } else {
++            self.place_items(&mut items)
++        };
+         let mut ascent = Au::zero();
+         let mut descent = Au::zero();
+         for item in &items {
+@@ -179,6 +239,14 @@ impl<'a> MathRow<'a> {
+         }
+     }
+ 
++    fn script_metrics(&self) -> fonts::MathScriptMetrics {
++        self.context
++            .default_font
++            .as_ref()
++            .map(|font| font.math_script_metrics())
++            .unwrap_or_default()
++    }
++
+     fn place_items(&self, items: &mut [MathItem]) -> Au {
+         let mut width = Au::zero();
+         for item in items {
+diff --git a/components/layout/flow/inline/math/scripts.rs b/components/layout/flow/inline/math/scripts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..86988c2fc88559086fc7eae3e7a4d97a8f9fb46f
+--- /dev/null
++++ b/components/layout/flow/inline/math/scripts.rs
+@@ -0,0 +1,187 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://w3c.github.io/mathml-core/#subscripts-and-superscripts-msub-msup-msubsup>
++//! <https://w3c.github.io/mathml-core/#prescripts-and-multiscripts-mmultiscripts>
++
++use app_units::Au;
++use fonts::MathScriptMetrics;
++use style::Zero;
++
++use super::{MathItem, MathKind};
++use crate::geom::LogicalVec2;
++use crate::sizing::ContentSizes;
++
++/// Indices of a pair of scripts in the row. The simple msub and msup
++/// forms only supply one script.
++struct Pair {
++    sub: Option<usize>,
++    sup: Option<usize>,
++}
++
++pub(super) struct Scripts {
++    kind: MathKind,
++    post: usize,
++    pre: usize,
++}
++
++impl Scripts {
++    /// A malformed script element uses ordinary mrow layout.
++    pub(super) fn new(
++        kind: MathKind,
++        length: usize,
++        is_marker: impl Fn(usize) -> bool,
++    ) -> Option<Self> {
++        let (post, pre) = match kind {
++            MathKind::Sub | MathKind::Sup if length == 2 => (1, 0),
++            MathKind::SubSup if length == 3 => (1, 0),
++            MathKind::Multi if length > 0 => {
++                let mut markers = (0..length).filter(|&index| is_marker(index));
++                let split = markers.next().unwrap_or(length);
++                if split.is_multiple_of(2) || markers.next().is_some() {
++                    return None;
++                }
++                let prescripts = length.saturating_sub(split + 1);
++                if !prescripts.is_multiple_of(2) {
++                    return None;
++                }
++                (split / 2, prescripts / 2)
++            },
++            _ => return None,
++        };
++        Some(Self { kind, post, pre })
++    }
++
++    fn pairs(&self) -> impl Iterator<Item = Pair> {
++        (0..self.post + self.pre).map(|i| {
++            let prescript = i >= self.post;
++            let index = 1 + 2 * i + usize::from(prescript);
++            Pair {
++                sub: (!matches!(self.kind, MathKind::Sup)).then_some(index),
++                sup: match self.kind {
++                    MathKind::Sub => None,
++                    MathKind::Sup => Some(index),
++                    _ => Some(index + 1),
++                },
++            }
++        })
++    }
++
++    pub(super) fn inline_sizes(
++        &self,
++        space: Au,
++        mut size: impl FnMut(usize) -> ContentSizes,
++    ) -> ContentSizes {
++        let mut width = size(0);
++        for pair in self.pairs() {
++            let sub = pair.sub.map(&mut size).unwrap_or_else(ContentSizes::zero);
++            let sup = pair.sup.map(&mut size).unwrap_or_else(ContentSizes::zero);
++            width += sub.max(sup) + space.into();
++        }
++        width
++    }
++
++    /// Resolve the vertical constraints per pair, then use one shift
++    /// for all superscripts and one for all subscripts on this base.
++    fn shifts(&self, items: &[MathItem], metrics: &MathScriptMetrics, compact: bool) -> (Au, Au) {
++        let base = &items[0];
++        let mut sub_shift = Au::zero();
++        let mut sup_shift = Au::zero();
++        for pair in self.pairs() {
++            let sub_ascent = pair.sub.map(|i| items[i].ascent);
++            let sup_descent = pair.sup.map(|i| items[i].descent());
++            let mut down = sub_ascent.map_or(Au::zero(), |ascent| {
++                metrics
++                    .subscript_shift_down
++                    .max(ascent - metrics.subscript_top_max)
++                    .max(metrics.subscript_baseline_drop_min + base.descent())
++            });
++            let mut up = sup_descent.map_or(Au::zero(), |descent| {
++                let shift = if compact {
++                    metrics.superscript_shift_up_cramped
++                } else {
++                    metrics.superscript_shift_up
++                };
++                shift
++                    .max(metrics.superscript_bottom_min + descent)
++                    .max(base.ascent - metrics.superscript_baseline_drop_max)
++            });
++            if let (Some(ascent), Some(descent)) = (sub_ascent, sup_descent) {
++                let gap = (down - ascent) + (up - descent);
++                let extra = (metrics.sub_superscript_gap_min - gap).max(Au::zero());
++                let raise = (metrics.superscript_bottom_max_with_subscript - (up - descent))
++                    .max(Au::zero())
++                    .min(extra);
++                up += raise;
++                down += extra - raise;
++            }
++            sub_shift = sub_shift.max(down);
++            sup_shift = sup_shift.max(up);
++        }
++        (sub_shift, sup_shift)
++    }
++
++    pub(super) fn place(
++        &self,
++        items: &mut [MathItem],
++        metrics: &MathScriptMetrics,
++        compact: bool,
++    ) -> Au {
++        let (down, up) = self.shifts(items, metrics, compact);
++        let mut before = Au::zero();
++        let mut after = items[0].size.inline;
++        let space = metrics.space_after_script;
++        // Prescripts abut the base and align to the end of their respective
++        // columns. Postscript columns align to the start.
++        for pair in self.pairs().skip(self.post) {
++            let width = pair.width(items);
++            before += space + width;
++            if let Some(i) = pair.sub {
++                items[i].offset = LogicalVec2 {
++                    inline: before - items[i].size.inline,
++                    block: down,
++                };
++            }
++            if let Some(i) = pair.sup {
++                items[i].offset = LogicalVec2 {
++                    inline: before - items[i].size.inline,
++                    block: -up,
++                };
++            }
++        }
++        items[0].offset.inline = before;
++        after += before;
++        for pair in self.pairs().take(self.post) {
++            if let Some(i) = pair.sub {
++                items[i].offset = LogicalVec2 {
++                    inline: after,
++                    block: down,
++                };
++            }
++            if let Some(i) = pair.sup {
++                items[i].offset = LogicalVec2 {
++                    inline: after,
++                    block: -up,
++                };
++            }
++            after += pair.width(items) + space;
++        }
++        after
++    }
++}
++
++impl Pair {
++    fn width(&self, items: &[MathItem]) -> Au {
++        let width = |i: usize| items[i].size.inline;
++        self.sub
++            .map_or(Au::zero(), width)
++            .max(self.sup.map_or(Au::zero(), width))
++    }
++}
++
++impl MathItem {
++    fn descent(&self) -> Au {
++        self.size.block - self.ascent
++    }
++}
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index e82242888364af65cd9d4e465492c52721149a79..ac3f38bcb2c7e38116a6a5cb96b2c446ff84dc5a 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -9,8 +9,8 @@ use std::sync::Arc;
+ 
+ use app_units::{Au, MAX_AU};
+ use inline::InlineFormattingContext;
+-use inline::math::MathRow;
+-use layout_api::{LayoutNode, TextAreaSize};
++use inline::math::{MathKind, MathRow};
++use layout_api::{LayoutElement, LayoutNode, TextAreaSize};
+ use malloc_size_of_derive::MallocSizeOf;
+ use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+ use script::layout_dom::ServoLayoutNode;
+@@ -82,7 +82,7 @@ enum BlockFormattingContextKindInner {
+     /// Block formatting context without special behavior.
+     Normal,
+     /// A MathML grouping element using the math box model.
+-    Math,
++    Math(MathKind),
+     /// Block formatting context established by a table cell element
+     /// (`display: table-cell`, not necessarily `<td>` or `<th>`).
+     /// Note the used `display` value for widgets like `<textarea>` and `<input>`
+@@ -108,8 +108,10 @@ impl BlockFormattingContextKind {
+             Self(BlockFormattingContextKindInner::SizableInput(input_size))
+         } else if let Some(textarea_size) = info.node.textarea_size() {
+             Self(BlockFormattingContextKindInner::TextArea(textarea_size))
+-        } else if info.math_layout_element().is_some() {
+-            Self(BlockFormattingContextKindInner::Math)
++        } else if let Some(element) = info.math_layout_element() {
++            Self(BlockFormattingContextKindInner::Math(
++                MathKind::for_element(element.local_name().as_ref()),
++            ))
+         } else {
+             Self(BlockFormattingContextKindInner::Normal)
+         }
+@@ -847,12 +849,19 @@ impl BlockFormattingContext {
+ 
+     #[inline]
+     fn math_row(&self) -> Option<MathRow<'_>> {
+-        if matches!(self.kind.0, BlockFormattingContextKindInner::Math) {
+-            return MathRow::new(self.inline_formatting_context()?);
++        if let BlockFormattingContextKindInner::Math(kind) = self.kind.0 {
++            return MathRow::new(self.inline_formatting_context()?, kind);
+         }
+         None
+     }
+ 
++    pub(crate) fn is_math_prescripts(&self) -> bool {
++        matches!(
++            self.kind.0,
++            BlockFormattingContextKindInner::Math(MathKind::Prescripts)
++        )
++    }
++
+     #[inline]
+     pub(crate) fn is_table_cell(&self) -> bool {
+         matches!(self.kind.0, BlockFormattingContextKindInner::TableCell)
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index ff17752d8a1f52ed35a47fd66362248c729e8bf0..d8c82a4a233449400685b4a2a825990dc90a8bd3 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -852,6 +852,10 @@ impl IndependentFormattingContext {
+         }
+     }
+ 
++    pub(crate) fn is_math_prescripts(&self) -> bool {
++        matches!(&self.contents, IndependentFormattingContextContents::Flow(bfc) if bfc.is_math_prescripts())
++    }
++
+     pub(crate) fn content_alignment_for_block_formatting_context(&self) -> ContentAlignment {
+         match &self.contents {
+             IndependentFormattingContextContents::Flow(block_formatting_context) => {

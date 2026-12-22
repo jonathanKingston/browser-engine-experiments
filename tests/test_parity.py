@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from parity import RESULTS, area, changes, counts, browser_pass, same_urls, work_queue
+from parity import RESULTS, area, changes, browser_pass, same_urls, share, work_queue
 
 
 class ParityTests(unittest.TestCase):
@@ -34,20 +34,22 @@ class ParityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             same_urls({"a?x": 1}, {"a?y": 1})
         self.assertEqual(area("a/b/c/d.html?f=/z"), "a/b")
-        self.assertEqual(counts({"a?x", "a?y"}, {"a?x"}, {"a?y"}),
-                         (2, 1, "50.00%", 1, "50.00%", 0, 1, 1))
+        self.assertEqual(share({"a?x", "a?y"}, {"a?x"}), "1 (50.00%)")
 
     def test_every_reported_url_counted_once(self):
+        from parity import BROWSERS, OMITTED, load_reference
+
         with (RESULTS / "areas.csv").open() as stream:
             areas = list(csv.DictReader(stream))
         self.assertEqual(len({row["area"] for row in areas}), 789)
         self.assertEqual(sum(int(row["urls"]) for row in areas), 68026)
-        self.assertEqual(sum(int(row["ladybird"]) for row in areas), 48099)
         self.assertEqual(sum(int(row["priority"]) for row in areas), 45540)
         self.assertEqual(sum(int(row["eligible"]) for row in areas), 61387)
-        for row in areas:
-            self.assertEqual(int(row["blitz"]) - int(row["ladybird"]), int(row["gap"]))
-            self.assertEqual(int(row["blitz_only"]) - int(row["ladybird_only"]), int(row["gap"]))
+        omitted = set(OMITTED.read_text().splitlines())
+        for product in BROWSERS:
+            with self.subTest(product=product):
+                self.assertEqual(sum(int(row[product]) for row in areas),
+                                 len(load_reference(product) - omitted))
 
     def test_focused_stages_match_their_evidence(self):
         import gzip
@@ -149,3 +151,11 @@ class ParityTests(unittest.TestCase):
                 self.assertEqual(row["after_test"], row["after_ref"])
         self.assertEqual([r["test"] for r in images if r["before_ref"] != r["after_ref"]],
                          ["css/css-tables/visibility-collapse-colspan-003.html"])
+
+    def test_saved_tables(self):
+        from parity import BROWSERS, OMITTED, load_reference, render
+
+        browsers = {name: load_reference(name) for name in BROWSERS}
+        tables = render(browsers, set(OMITTED.read_text().splitlines()))
+        for name, data in tables.items():
+            self.assertEqual(data, (RESULTS / name).read_text())

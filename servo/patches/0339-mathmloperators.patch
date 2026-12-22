@@ -1,0 +1,725 @@
+Subject: [PATCH] servo: Resolve MathML operator form and spacing
+
+diff --git a/components/layout/flow/inline/math.rs b/components/layout/flow/inline/math.rs
+index 585ec29381a3bb699045d6c7131bdba0817102fb..71c4f3d246ac834f08002f63670db93024d1c460 100644
+--- a/components/layout/flow/inline/math.rs
++++ b/components/layout/flow/inline/math.rs
+@@ -6,6 +6,7 @@
+ //! formula has a shared baseline without the minimum font strut of a CSS line.
+ //! <https://w3c.github.io/mathml-core/#layout-of-mrow>
+ 
++mod dictionary;
+ mod limits;
+ mod radical;
+ mod scripts;
+@@ -13,7 +14,8 @@ mod scripts;
+ use std::sync::Arc;
+ 
+ use app_units::Au;
+-use layout_api::LayoutElement;
++use dictionary::Form;
++use layout_api::{LayoutElement, LayoutNode};
+ use limits::Limits;
+ use malloc_size_of_derive::MallocSizeOf;
+ use script::layout_dom::ServoLayoutElement;
+@@ -22,6 +24,8 @@ use smallvec::SmallVec;
+ use style::Zero;
+ use style::attr::AttrValue;
+ use style::computed_values::position::T as Position;
++use style::dom::NodeInfo;
++use style::values::computed::LengthPercentage;
+ use style::values::specified::align::AlignFlags;
+ use style::values::specified::box_::{DisplayInside, DisplayOutside};
+ use style::values::specified::{MathShift, TextAlignKeyword};
+@@ -47,12 +51,14 @@ use crate::positioned::{
+ };
+ use crate::sizing::{ContentSizes, InlineContentSizesResult};
+ 
+-/// Data specific to a math formatting context. Only mpadded needs
+-/// the separate inner-box dimensions and offsets.
++/// Data specific to a math formatting context.
+ #[derive(Debug, MallocSizeOf)]
+-pub(in crate::flow) struct MathBox {
++pub(crate) struct MathBox {
+     pub(in crate::flow) kind: MathKind,
+     pub(in crate::flow) padding: Option<Box<MathPadding>>,
++    pub(crate) space_like: bool,
++    #[conditional_malloc_size_of]
++    operator: Option<Arc<Operator>>,
+ }
+ 
+ impl MathBox {
+@@ -61,13 +67,14 @@ impl MathBox {
+         info: &NodeAndStyleInfo<'_>,
+         element: ServoLayoutElement<'_>,
+     ) -> Self {
++        let length = |name| match element.attribute(&ns!(), &name)? {
++            AttrValue::LengthPercentage(_, Some(value)) => {
++                Some(compute_math_length(context, &info.style, value))
++            },
++            _ => None,
++        };
+         let padding = (element.local_name() == &local_name!("mpadded")).then(|| {
+-            let length = |name| match element.attribute(&ns!(), &name)? {
+-                AttrValue::LengthPercentage(_, Some(value)) => {
+-                    Some(compute_math_length(context, &info.style, value).to_used_value(Au::zero()))
+-                },
+-                _ => None,
+-            };
++            let length = |name| length(name).map(|value| value.to_used_value(Au::zero()));
+             Box::new(MathPadding {
+                 height: length(local_name!("height")),
+                 depth: length(local_name!("depth")),
+@@ -77,13 +84,75 @@ impl MathBox {
+                 offset: length(LocalName::from("voffset")).unwrap_or_default(),
+             })
+         });
++        let operator = (element.local_name() == &local_name!("mo")).then(|| {
++            Arc::new(Operator {
++                key: Operator::key(info),
++                form: element
++                    .attribute_as_str(&ns!(), &local_name!("form"))
++                    .and_then(Form::parse),
++                em: info.style.get_font().font_size.computed_size().into(),
++                lspace: length(local_name!("lspace")),
++                rspace: length(local_name!("rspace")),
++            })
++        });
+         Self {
+             kind: MathKind::for_element(element),
+             padding,
++            space_like: element.local_name() == &local_name!("mtext"),
++            operator,
+         }
+     }
+ }
+ 
++/// The form used to look up the operator depends on its position in the row.
++/// Keep the lengths relative to the dictionary value until that point.
++/// <https://w3c.github.io/mathml-core/#dictionary-based-attributes>
++#[derive(Debug, MallocSizeOf)]
++struct Operator {
++    key: Option<u32>,
++    form: Option<Form>,
++    em: Au,
++    lspace: Option<LengthPercentage>,
++    rspace: Option<LengthPercentage>,
++}
++
++impl Operator {
++    /// The dictionary takes at most two UTF-16 code units. Avoid copying
++    /// text and handle adjacent text nodes the same as a single node.
++    fn key(info: &NodeAndStyleInfo<'_>) -> Option<u32> {
++        let mut first = None;
++        let mut second = None;
++        for child in info.node.flat_tree_children() {
++            if child.is_element() {
++                return None;
++            }
++            if child.is_text_node() {
++                for c in child.text_content().chars() {
++                    if first.is_none() {
++                        first = Some(c);
++                    } else if second.is_none() {
++                        second = Some(c);
++                    } else {
++                        return None;
++                    }
++                }
++            }
++        }
++        dictionary::key(first?, second)
++    }
++
++    fn spacing(&self, form: Form) -> (Au, Au) {
++        let (lspace, rspace) = dictionary::category(self.key, self.form, form).spacing();
++        let resolve = |value: &Option<LengthPercentage>, units| {
++            let basis = self.em.scale_by(f32::from(units) / 18.);
++            value
++                .as_ref()
++                .map_or(basis, |value| value.to_used_value(basis))
++        };
++        (resolve(&self.lspace, lspace), resolve(&self.rspace, rspace))
++    }
++}
++
+ /// <https://w3c.github.io/mathml-core/#inner-box-and-requested-parameters>
+ #[derive(Debug, MallocSizeOf)]
+ pub(in crate::flow) struct MathPadding {
+@@ -136,6 +205,7 @@ impl MathPadding {
+ 
+ #[derive(Clone, Copy, Debug, MallocSizeOf)]
+ pub(in crate::flow) enum MathKind {
++    Top,
+     Row,
+     Sub,
+     Sup,
+@@ -154,6 +224,7 @@ impl MathKind {
+                 .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+         };
+         match element.local_name().as_ref() {
++            "math" => Self::Top,
+             "munder" => Self::Limits(Limits {
+                 under: Some(is_accent(local_name!("accentunder"))),
+                 over: None,
+@@ -182,6 +253,9 @@ pub(in crate::flow) struct MathRow<'a> {
+     /// Only allocated for a row containing positioned children.
+     in_flow: Option<Vec<usize>>,
+     layout: MathLayout,
++    /// Indices of the first and last in-flow children that are not space-like.
++    /// Absent when spacing is applied outside this row.
++    operator_range: Option<(usize, usize)>,
+ }
+ 
+ enum MathLayout {
+@@ -233,16 +307,23 @@ impl<'a> MathRow<'a> {
+         // children in document order for positioning and painting.
+         // Token children and rows made entirely of CSS inline-level
+         // boxes retain the ordinary line layout (including soft wrapping).
+-        let mut has_math_content = !matches!(kind, MathKind::Row | MathKind::Prescripts);
++        let mut has_math_content =
++            !matches!(kind, MathKind::Top | MathKind::Row | MathKind::Prescripts);
++        let mut operator_range = None;
+         let mut in_flow: Option<Vec<usize>> = None;
+         for (index, item) in context.inline_items.iter().enumerate() {
+             match item {
+                 InlineItem::Atomic(child, ..) => {
++                    let child = child.borrow();
+                     has_math_content = has_math_content ||
+                         matches!(
+-                            child.borrow().style().get_box().display.inside(),
++                            child.style().get_box().display.inside(),
+                             DisplayInside::Math | DisplayInside::Table
+                         );
++                    if !child.is_math_space_like() {
++                        let position = in_flow.as_ref().map_or(index, Vec::len);
++                        operator_range.get_or_insert((position, position)).1 = position;
++                    }
+                     if let Some(indices) = &mut in_flow {
+                         indices.push(index);
+                     }
+@@ -270,10 +351,15 @@ impl<'a> MathRow<'a> {
+             },
+             _ => MathLayout::Row,
+         };
++        // Only the outermost embellished operator receives spacing.
++        let operator_range = operator_range.filter(|(first, last)| {
++            matches!(layout, MathLayout::Row) && (first != last || matches!(kind, MathKind::Top))
++        });
+         Some(Self {
+             context,
+             in_flow,
+             layout,
++            operator_range,
+         })
+     }
+ 
+@@ -287,27 +373,45 @@ impl<'a> MathRow<'a> {
+             })
+     }
+ 
++    fn operator_spacing(&self, index: usize, child: &IndependentFormattingContext) -> (Au, Au) {
++        let Some((first, last)) = self.operator_range else {
++            return (Au::zero(), Au::zero());
++        };
++        let Some(operator) = child.math_box().and_then(|math| math.operator.as_deref()) else {
++            return (Au::zero(), Au::zero());
++        };
++        let form = if first == last {
++            Form::Infix
++        } else if index == first {
++            Form::Prefix
++        } else if index == last {
++            Form::Postfix
++        } else {
++            Form::Infix
++        };
++        operator.spacing(form)
++    }
++
+     pub(in crate::flow) fn inline_sizes(
+         &self,
+         context: &LayoutContext,
+         constraint_space: &ConstraintSpace,
+     ) -> InlineContentSizesResult {
+         let mut depends_on_block_constraints = false;
+-        let mut outer_sizes = |child: &ArcRefCell<IndependentFormattingContext>| {
+-            let child = child.borrow();
++        let mut outer_sizes = |child: &IndependentFormattingContext| {
+             let result = child.outer_inline_content_sizes(
+                 context,
+                 &constraint_space.into(),
+                 &LogicalVec2::zero(),
+                 false, /* auto_block_size_stretches_to_containing_block */
+-                skippable_for_block_percentage_quirk(context, &child.base, Some(&child)),
++                skippable_for_block_percentage_quirk(context, &child.base, Some(child)),
+             );
+             depends_on_block_constraints |= result.depends_on_block_constraints;
+             result.sizes
+         };
+         let sizes = match &self.layout {
+             MathLayout::Root => {
+-                let mut sizes = self.children().map(outer_sizes);
++                let mut sizes = self.children().map(|child| outer_sizes(&child.borrow()));
+                 let base = sizes.next().unwrap_or_else(ContentSizes::zero);
+                 let degree = sizes.next().unwrap_or_else(ContentSizes::zero);
+                 let metrics = self.radical_metrics();
+@@ -320,18 +424,24 @@ impl<'a> MathRow<'a> {
+                     .as_ref()
+                     .map_or(index, |indices| indices[index])]
+                 {
+-                    InlineItem::Atomic(child, ..) => outer_sizes(child),
++                    InlineItem::Atomic(child, ..) => outer_sizes(&child.borrow()),
+                     _ => ContentSizes::zero(),
+                 },
+             ),
+             MathLayout::Limits(_) => self
+                 .children()
+-                .map(outer_sizes)
++                .map(|child| outer_sizes(&child.borrow()))
+                 .fold(ContentSizes::zero(), |total, size| total.max(size)),
+             MathLayout::Row => self
+                 .children()
+-                .map(outer_sizes)
+-                .fold(ContentSizes::zero(), |total, size| total + size),
++                .enumerate()
++                .map(|(index, child)| {
++                    let child = child.borrow();
++                    let (before, after) = self.operator_spacing(index, &child);
++                    outer_sizes(&child) + ContentSizes::from(before + after)
++                })
++                .fold(ContentSizes::zero(), |total, size| total + size)
++                .max(ContentSizes::zero()),
+         };
+         InlineContentSizesResult {
+             sizes,
+@@ -368,12 +478,15 @@ impl<'a> MathRow<'a> {
+                 FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
+             );
+ 
+-            let size = pbm_sums.sum() + logical_rect.size;
++            // Spacing belongs to the row, outside the operator's own box.
++            let (before, after) = self.operator_spacing(items.len(), &child);
++            let mut size = pbm_sums.sum() + logical_rect.size;
++            size.inline += before + after;
+             let ascent = child
+                 .pick_baseline(&fragment.baselines())
+                 .map_or(size.block, |baseline| pbm_sums.block_start + baseline);
+             logical_rect.start_corner = LogicalVec2 {
+-                inline: pbm_sums.inline_start,
++                inline: pbm_sums.inline_start + before,
+                 block: pbm_sums.block_start,
+             };
+             if child.style().get_box().position == Position::Relative {
+diff --git a/components/layout/flow/inline/math/dictionary.rs b/components/layout/flow/inline/math/dictionary.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8d51526a816c762edafc726278f76bc21b4050d
+--- /dev/null
++++ b/components/layout/flow/inline/math/dictionary.rs
+@@ -0,0 +1,324 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Operator lookup for <https://w3c.github.io/mathml-core/#operator-dictionary>.
++
++/* Numeric properties derived from the MathML Core operator dictionary,
++ * Figures 24–26, W3C Editor's Draft of 17 December 2026.
++ * https://w3c.github.io/mathml-core/#operator-dictionary
++ * Copyright © 2026 World Wide Web Consortium.
++ * https://www.w3.org/copyright/software-license-2023/
++ *
++ * Map Unicode ranges directly to their category for each form, combining
++ * categories with the same properties.
++ *
++ * This work is being provided by the copyright holders under the following license. License By
++ * obtaining and/or copying this work, you (the licensee) agree that you have read, understood, and
++ * will comply with the following terms and conditions. Permission to copy, modify, and distribute
++ * this work, with or without modification, for any purpose and without fee or royalty is hereby
++ * granted, provided that you include the following on ALL copies of the work or portions thereof,
++ * including modifications: The full text of this NOTICE in a location viewable to users of the
++ * redistributed or derivative work. Any pre-existing intellectual property disclaimers, notices,
++ * or terms and conditions. If none exist, the W3C software and document short notice should be
++ * included. Notice of any changes or modifications, through a copyright statement on the new code
++ * or document such as "This software or document includes material copied from or derived from
++ * [title and URI of the W3C document]. Copyright © [$year-of-document] World Wide Web Consortium .
++ * https://www.w3.org/copyright/software-license-2023/ " Disclaimers THIS WORK IS PROVIDED "AS IS,"
++ * AND COPYRIGHT HOLDERS MAKE NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR IMPLIED, INCLUDING BUT
++ * NOT LIMITED TO, WARRANTIES OF MERCHANTABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE
++ * USE OF THE SOFTWARE OR DOCUMENT WILL NOT INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS,
++ * TRADEMARKS OR OTHER RIGHTS. COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * SPECIAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENT. The name
++ * and trademarks of copyright holders may NOT be used in advertising or publicity pertaining to
++ * the work without specific, written prior permission. Title to copyright in this work will at all
++ * times remain with copyright holders.
++ */
++
++use malloc_size_of_derive::MallocSizeOf;
++
++#[derive(Clone, Copy, Debug, MallocSizeOf)]
++pub(super) enum Form {
++    Infix,
++    Prefix,
++    Postfix,
++}
++
++impl Form {
++    pub(super) fn parse(value: &str) -> Option<Self> {
++        if value.eq_ignore_ascii_case("infix") {
++            Some(Self::Infix)
++        } else if value.eq_ignore_ascii_case("prefix") {
++            Some(Self::Prefix)
++        } else if value.eq_ignore_ascii_case("postfix") {
++            Some(Self::Postfix)
++        } else {
++            None
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum Category {
++    Default,
++    Arrow,
++    Binary,
++    Product,
++    Unspaced,
++    Fence,
++    Integral,
++    Accent,
++    Large,
++    Differential,
++    Separator,
++}
++
++impl Category {
++    /// Operator spacing in eighteenth parts of an em.
++    pub(super) fn spacing(self) -> (u8, u8) {
++        match self {
++            Self::Default | Self::Arrow => (5, 5),
++            Self::Binary => (4, 4),
++            Self::Product | Self::Integral | Self::Large => (3, 3),
++            Self::Unspaced | Self::Fence | Self::Accent => (0, 0),
++            Self::Differential => (3, 0),
++            Self::Separator => (0, 3),
++        }
++    }
++}
++
++/// Combine the handful of two-character operators into the reserved
++/// U+0320 range used by the dictionary. A trailing overlay does not
++/// change the properties of the underlying operator.
++pub(super) fn key(first: char, second: Option<char>) -> Option<u32> {
++    let Some(second) = second else {
++        return (!(0x320..=0x3ff).contains(&(first as u32))).then_some(first as u32);
++    };
++    if first.len_utf16() != 1 {
++        return None;
++    }
++    if matches!(second, '\u{0338}' | '\u{20d2}') {
++        return Some(first as u32);
++    }
++    if !first.is_ascii() || !second.is_ascii() {
++        return None;
++    }
++    let pair = [first as u8, second as u8];
++    const PAIRS: [[u8; 2]; 18] = [
++        *b"!!", *b"!=", *b"&&", *b"**", *b"*=", *b"++", *b"+=", *b"--", *b"-=", *b"->", *b"//",
++        *b"/=", *b":=", *b"<=", *b"<>", *b"==", *b">=", *b"||",
++    ];
++    PAIRS
++        .binary_search(&pair)
++        .ok()
++        .map(|index| 0x320 + index as u32)
++}
++
++pub(super) fn category(key: Option<u32>, explicit: Option<Form>, inferred: Form) -> Category {
++    let Some(key) = key else {
++        return Category::Default;
++    };
++    // Fallback across forms is permitted only for an inferred form.
++    if let Some(form) = explicit {
++        return lookup(key, form).unwrap_or(Category::Default);
++    }
++    let order = match inferred {
++        Form::Infix => [Form::Infix, Form::Postfix, Form::Prefix],
++        Form::Prefix => [Form::Prefix, Form::Infix, Form::Postfix],
++        Form::Postfix => [Form::Postfix, Form::Infix, Form::Prefix],
++    };
++    order
++        .into_iter()
++        .find_map(|form| lookup(key, form))
++        .unwrap_or(Category::Default)
++}
++
++fn lookup(key: u32, form: Form) -> Option<Category> {
++    Some(match form {
++        Form::Infix => match key {
++            // The infix forms of | and ∼ force the default spacing.
++            0x7c | 0x223c => Category::Default,
++            0x2190..=0x2195 |
++            0x219a..=0x21ae |
++            0x21b0..=0x21b5 |
++            0x21b9 |
++            0x21bc..=0x21d5 |
++            0x21da..=0x21f0 |
++            0x21f3..=0x21ff |
++            0x2794 |
++            0x2799 |
++            0x279b..=0x27a1 |
++            0x27a5..=0x27a6 |
++            0x27a8..=0x27af |
++            0x27b1 |
++            0x27b3 |
++            0x27b5 |
++            0x27b8 |
++            0x27ba..=0x27be |
++            0x27f0..=0x27f1 |
++            0x27f4..=0x27ff |
++            0x2900..=0x2920 |
++            0x2934..=0x2937 |
++            0x2942..=0x2975 |
++            0x297c..=0x297f |
++            0x2b04..=0x2b07 |
++            0x2b0c..=0x2b11 |
++            0x2b30..=0x2b3e |
++            0x2b40..=0x2b4c |
++            0x2b60..=0x2b65 |
++            0x2b6a..=0x2b6d |
++            0x2b70..=0x2b73 |
++            0x2b7a..=0x2b7d |
++            0x2b80..=0x2b87 |
++            0x2b95 |
++            0x2ba0..=0x2baf |
++            0x2bb8 => Category::Arrow,
++            0x2b |
++            0x2d |
++            0xb1 |
++            0xf7 |
++            0x322 |
++            0x2044 |
++            0x2212..=0x2216 |
++            0x2227..=0x222a |
++            0x2236 |
++            0x2238 |
++            0x228c..=0x228e |
++            0x2293..=0x2296 |
++            0x2298 |
++            0x229d..=0x229f |
++            0x22bb..=0x22bd |
++            0x22ce..=0x22cf |
++            0x22d2..=0x22d3 |
++            0x2795..=0x2797 |
++            0x29b8 |
++            0x29bc |
++            0x29c4..=0x29c5 |
++            0x29f5..=0x29fb |
++            0x2a1f..=0x2a2e |
++            0x2a38..=0x2a3a |
++            0x2a3e |
++            0x2a40..=0x2a4f |
++            0x2a51..=0x2a63 |
++            0x2adb |
++            0x2af6 |
++            0x2afb |
++            0x2afd => Category::Binary,
++            0x25 |
++            0x2a |
++            0x2e |
++            0x3f..=0x40 |
++            0x5e |
++            0xb7 |
++            0xd7 |
++            0x323 |
++            0x32e |
++            0x2022 |
++            0x2043 |
++            0x2217..=0x2219 |
++            0x2240 |
++            0x2297 |
++            0x2299..=0x229b |
++            0x22a0..=0x22a1 |
++            0x22ba |
++            0x22c4..=0x22c7 |
++            0x22c9..=0x22cc |
++            0x2305..=0x2306 |
++            0x27cb |
++            0x27cd |
++            0x29c6..=0x29c8 |
++            0x29d4..=0x29d7 |
++            0x29e2 |
++            0x2a1d..=0x2a1e |
++            0x2a2f..=0x2a37 |
++            0x2a3b..=0x2a3d |
++            0x2a3f |
++            0x2a50 |
++            0x2a64..=0x2a65 |
++            0x2adc..=0x2add |
++            0x2afe => Category::Product,
++            0x2f | 0x5c | 0x5f | 0x2061..=0x2064 | 0x2206 => Category::Unspaced,
++            0x2c | 0x3a | 0x3b => Category::Separator,
++            _ => return None,
++        },
++        Form::Prefix => match key {
++            0x21 |
++            0x2b |
++            0x2d |
++            0xac |
++            0xb1 |
++            0x331 |
++            0x2018 |
++            0x201c |
++            0x2200..=0x2201 |
++            0x2203..=0x2204 |
++            0x2207 |
++            0x2212..=0x2213 |
++            0x221f..=0x2222 |
++            0x2234..=0x2235 |
++            0x223c |
++            0x22be..=0x22bf |
++            0x2310 |
++            0x2319 |
++            0x2795..=0x2796 |
++            0x27c0 |
++            0x299b..=0x29af |
++            0x2aec..=0x2aed => Category::Unspaced,
++            0x28 | 0x5b | 0x7b | 0x7c | 0x2016 | 0x2308 | 0x230a | 0x2329 | 0x2772 | 0x27e6 |
++            0x27e8 | 0x27ea | 0x27ec | 0x27ee | 0x2980 | 0x2983 | 0x2985 | 0x2987 | 0x2989 |
++            0x298b | 0x298d | 0x298f | 0x2991 | 0x2993 | 0x2995 | 0x2997 | 0x2999 | 0x29d8 |
++            0x29da | 0x29fc => Category::Fence,
++            0x222b..=0x2233 | 0x2a0b..=0x2a1c => Category::Integral,
++            0x220f..=0x2211 |
++            0x22c0..=0x22c3 |
++            0x2a00..=0x2a0a |
++            0x2a1d..=0x2a1e |
++            0x2afc |
++            0x2aff => Category::Large,
++            0x2145..=0x2146 | 0x2202 | 0x221a..=0x221c => Category::Differential,
++            _ => return None,
++        },
++        Form::Postfix => match key {
++            0x21..=0x22 |
++            0x25..=0x27 |
++            0x60 |
++            0xa8 |
++            0xb0 |
++            0xb2..=0xb4 |
++            0xb8..=0xb9 |
++            0x2ca..=0x2cb |
++            0x2d8..=0x2da |
++            0x2dd |
++            0x311 |
++            0x320 |
++            0x325 |
++            0x327 |
++            0x331 |
++            0x2019..=0x201b |
++            0x201d..=0x201f |
++            0x2032..=0x2037 |
++            0x2057 |
++            0x20db..=0x20dc |
++            0x23cd => Category::Unspaced,
++            0x29 | 0x5d | 0x7c | 0x7d | 0x2016 | 0x2309 | 0x230b | 0x232a | 0x2773 | 0x27e7 |
++            0x27e9 | 0x27eb | 0x27ed | 0x27ef | 0x2980 | 0x2984 | 0x2986 | 0x2988 | 0x298a |
++            0x298c | 0x298e | 0x2990 | 0x2992 | 0x2994 | 0x2996 | 0x2998 | 0x2999 | 0x29d9 |
++            0x29db | 0x29fd => Category::Fence,
++            0x5e..=0x5f |
++            0x7e |
++            0xaf |
++            0x2c6..=0x2c7 |
++            0x2c9 |
++            0x2cd |
++            0x2dc |
++            0x2f7 |
++            0x302 |
++            0x203e |
++            0x2322..=0x2323 |
++            0x23b4..=0x23b5 |
++            0x23dc..=0x23e1 |
++            0x1eef0..=0x1eef1 => Category::Accent,
++            _ => return None,
++        },
++    })
++}
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index ce9edf693b49fe147992967c89ee8a096daa720e..7c6d81ebc9bddf5134c52256a7390e3380c5e22d 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -9,7 +9,8 @@ use std::sync::Arc;
+ 
+ use app_units::{Au, MAX_AU};
+ use inline::InlineFormattingContext;
+-use inline::math::{MathBox, MathKind, MathRow};
++pub(crate) use inline::math::MathBox;
++use inline::math::{MathKind, MathRow};
+ use layout_api::{LayoutNode, TextAreaSize};
+ use malloc_size_of_derive::MallocSizeOf;
+ use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+@@ -881,6 +882,13 @@ impl BlockFormattingContext {
+         MathRow::new(self.inline_formatting_context()?, kind)
+     }
+ 
++    pub(crate) fn math_box(&self) -> Option<&MathBox> {
++        match &self.kind.0 {
++            BlockFormattingContextKindInner::Math(math) => Some(math),
++            _ => None,
++        }
++    }
++
+     pub(crate) fn is_math_prescripts(&self) -> bool {
+         matches!(
+             self.kind.0,
+diff --git a/components/layout/formatting_contexts.rs b/components/layout/formatting_contexts.rs
+index 6fa1268799ded43ba0c6e00a14ab69dae005e8b9..b15bbe95063dec3bbdc240e9ae33c280a5458b5b 100644
+--- a/components/layout/formatting_contexts.rs
++++ b/components/layout/formatting_contexts.rs
+@@ -22,12 +22,12 @@ use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
+ use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
+ use crate::flexbox::FlexContainer;
+ use crate::flow::inline::InlineFormattingContext;
+-use crate::flow::{BlockFormattingContext, BlockFormattingContextKind, ContentAlignment};
++use crate::flow::{BlockFormattingContext, BlockFormattingContextKind, ContentAlignment, MathBox};
+ use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
+ use crate::geom::LogicalVec2;
+ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+ use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
+-use crate::replaced::ReplacedContents;
++use crate::replaced::{ReplacedContentKind, ReplacedContents};
+ use crate::sizing::{
+     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
+     SizeConstraint,
+@@ -852,6 +852,22 @@ impl IndependentFormattingContext {
+         }
+     }
+ 
++    pub(crate) fn math_box(&self) -> Option<&MathBox> {
++        match &self.contents {
++            IndependentFormattingContextContents::Flow(flow) => flow.math_box(),
++            _ => None,
++        }
++    }
++
++    pub(crate) fn is_math_space_like(&self) -> bool {
++        match &self.contents {
++            IndependentFormattingContextContents::Replaced(replaced, _) => {
++                matches!(replaced.kind, ReplacedContentKind::MathSpace { .. })
++            },
++            _ => self.math_box().is_some_and(|math| math.space_like),
++        }
++    }
++
+     pub(crate) fn is_math_prescripts(&self) -> bool {
+         matches!(&self.contents, IndependentFormattingContextContents::Flow(bfc) if bfc.is_math_prescripts())
+     }
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index 462a7181d4f9cbdb944f8f7783b02479158fd0ce..3da5f11a9f570adcc0c76e25a9380f6d46d03315 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1613,6 +1613,7 @@ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantAlte
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantLigatures);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantNumeric);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantEastAsian);
++malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::LengthPercentage);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::TrackList);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::font::SingleFontFamily);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::align::AlignFlags);

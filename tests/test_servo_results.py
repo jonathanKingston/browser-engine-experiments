@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
-from replay_servo import CRATES, SOURCES, STYLO, local_lock, prepare, verify
+from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, prepare, verify
 from servo_results import comparisons, read, render, save_pair, summary
 from servo_score import DATA, PINS, RESULTS
 from setup import git
@@ -135,6 +135,32 @@ class ServoResultsTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, crate.package):
                         local_lock(prefix + invalid, [key])
 
+    def test_build_uses_nested_crate_paths_and_restores_lock(self):
+        out = self.directory
+        (out / "servo").mkdir()
+        lock = out / "servo/Cargo.lock"
+        rev = PINS["stylo"]
+        stylo = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
+        keys = {"taffy": "taffy", "xml5ever": "xml5ever/xml5ever", "usvg": "usvg/crates/usvg"}
+        headers = b"".join(CRATES[k].header() for k in keys)
+        original = stylo * len(STYLO) + b"".join(CRATES[k].header() + CRATES[k].source() for k in keys)
+        lock.write_bytes(original)
+
+        def check_build(args, **kwargs):
+            self.assertIn("--locked", args)
+            config = (out / "stylo.toml").read_text()
+            for key, directory in keys.items():
+                self.assertIn(f"{key} = {{ path = {json.dumps(str(out / directory))} }}", config)
+            self.assertNotIn("keyboard-types", config)
+            self.assertEqual(lock.read_bytes(), headers)
+            raise RuntimeError("stopped build")
+
+        with patch("replay_servo.source_pins", return_value={"nested": keys}), \
+                patch("replay_servo.subprocess.run", side_effect=check_build):
+            with self.assertRaisesRegex(RuntimeError, "stopped build"):
+                build(out, "nested", 1)
+        self.assertEqual(lock.read_bytes(), original)
+
     def test_resume_with_new_dependency(self):
         repo = self.directory / "sources"
         out = self.directory / "out"
@@ -163,6 +189,14 @@ class ServoResultsTests(unittest.TestCase):
             trees[name] = git(source, "write-tree")
             stages.append(dict(name=name, trees=trees.copy(), files={name: diff}))
         with patch.dict(PINS, patches=stages, **pins):
+            # A bad intermediate pin for an untouched repo must fail even
+            # when the last stage has the right tree again.
+            invalid = self.directory / "invalid"
+            invalid.mkdir()
+            with patch.dict(stages[0]["trees"], servo=trees["stylo"]):
+                with self.assertRaisesRegex(ValueError, "Wrong staged tree after stylo"):
+                    prepare(invalid, repo)
+            self.assertEqual((invalid / "taffy/file").read_text(), "base\n")
             self.assertEqual(prepare(out, repo, "stylo"), "stylo")
             self.assertFalse((out / "taffy").exists())
             self.assertEqual(prepare(out, repo), "taffy")

@@ -1,0 +1,159 @@
+Subject: [PATCH] servo: Track pending requests until dispatch or abort
+
+diff --git a/components/script/dom/indexeddb/idbrequest.rs b/components/script/dom/indexeddb/idbrequest.rs
+index 9e30205087d5ea35da38baedfcfe91dba042a6f4..4191df8f9b77ee918cbc2ecddcf3bcd0e5b216d2 100644
+--- a/components/script/dom/indexeddb/idbrequest.rs
++++ b/components/script/dom/indexeddb/idbrequest.rs
+@@ -189,6 +189,9 @@ impl IdbResult {
+ 
+ impl RequestListener {
+     fn send_request_handled(cx: &mut JSContext, transaction: &IDBTransaction, request_id: u64) {
++        if transaction.is_finished() {
++            return;
++        }
+         let global = transaction.global();
+         // https://w3c.github.io/IndexedDB/#transaction-lifecycle
+         // A transaction is inactive after control returns to the event loop and
+@@ -222,6 +225,9 @@ impl RequestListener {
+             .transaction
+             .get()
+             .expect("Request unexpectedly has no transaction");
++        if !transaction.take_request(self.request_id) {
++            return;
++        }
+         // Substep 1: Set the result of request to result.
+         request.set_ready_state_done();
+ 
+@@ -480,6 +486,27 @@ impl IDBRequest {
+         )
+     }
+ 
++    /// <https://w3c.github.io/IndexedDB/#abort-transaction>
++    pub(super) fn queue_abort_error(&self, request_id: u64) {
++        let request = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .database_access_task_source()
++            .queue(task!(abort_request: move |cx| {
++                let request = request.root();
++                let global = request.global();
++                let mut realm = enter_auto_realm(cx, &*request);
++                request.set_ready_state_done();
++                RequestListener::handle_async_request_error(
++                    &global,
++                    &mut realm,
++                    request,
++                    Error::Abort(None),
++                    request_id,
++                );
++            }));
++    }
++
+     pub fn set_ready_state_done(&self) {
+         self.ready_state.set(IDBRequestReadyState::Done);
+     }
+@@ -670,7 +697,7 @@ impl IDBRequest {
+         });
+ 
+         // Step 4: Add request to the end of transaction’s request list.
+-        transaction.add_request(&request);
++        transaction.add_request(request_id, &request);
+ 
+         // Step 5: Run the operation, and queue a returning task in parallel
+         // the result will be put into `receiver`
+diff --git a/components/script/dom/indexeddb/idbtransaction.rs b/components/script/dom/indexeddb/idbtransaction.rs
+index 66e35e34bf628a8b930375f2b45a0642cec09f4d..977c8918ebfb57a94a66c76d6b31ca692b0e1f03 100644
+--- a/components/script/dom/indexeddb/idbtransaction.rs
++++ b/components/script/dom/indexeddb/idbtransaction.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
+-use std::collections::{HashMap, HashSet};
++use std::collections::{HashMap, HashSet, VecDeque};
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+@@ -56,7 +56,7 @@ pub struct IDBTransaction {
+ 
+     store_handles: DomRefCell<HashMap<String, Dom<IDBObjectStore>>>,
+     // https://www.w3.org/TR/IndexedDB-3/#transaction-request-list
+-    requests: DomRefCell<Vec<Dom<IDBRequest>>>,
++    requests: DomRefCell<VecDeque<(u64, Dom<IDBRequest>)>>,
+     // https://www.w3.org/TR/IndexedDB-3/#transaction-active-flag
+     active: Cell<bool>,
+     // https://www.w3.org/TR/IndexedDB-3/#transaction-finish
+@@ -319,7 +319,7 @@ impl IDBTransaction {
+         let global = self.global();
+         let task_source = global
+             .task_manager()
+-            .dom_manipulation_task_source()
++            .database_access_task_source()
+             .to_sendable();
+ 
+         // TODO: Reuse a shared transaction callback path (similar to IDBFactory
+@@ -461,14 +461,28 @@ impl IDBTransaction {
+         }
+     }
+ 
+-    pub fn add_request(&self, request: &IDBRequest) {
+-        self.requests.borrow_mut().push(Dom::from_ref(request));
++    pub(super) fn add_request(&self, request_id: u64, request: &IDBRequest) {
++        self.requests
++            .borrow_mut()
++            .push_back((request_id, Dom::from_ref(request)));
+         // Increase the number of outstanding requests so that we can detect when
+         // the transaction is allowed to finish.
+         self.pending_request_count
+             .set(self.pending_request_count.get() + 1);
+     }
+ 
++    // Remove the request before dispatch. A cursor can reuse its request
++    // during the success handler, and abort must only affect the new iteration.
++    pub(super) fn take_request(&self, request_id: u64) -> bool {
++        let mut requests = self.requests.borrow_mut();
++        let Some(index) = requests.iter().position(|(id, _)| *id == request_id) else {
++            // Abort already queued an error for this request.
++            return false;
++        };
++        requests.remove(index);
++        true
++    }
++
+     pub fn request_finished(&self) {
+         // https://w3c.github.io/IndexedDB/#transaction-lifecycle
+         // finished
+@@ -518,6 +532,15 @@ impl IDBTransaction {
+         {
+             self.error.set(Some(&exception));
+         }
++
++        // https://w3c.github.io/IndexedDB/#abort-transaction
++        // Step 6. In request order, including operations the backend has
++        // not started and those whose result tasks are still queued.
++        let mut requests = self.requests.borrow_mut();
++        for (id, request) in requests.iter() {
++            request.queue_abort_error(*id);
++        }
++        requests.clear();
+     }
+ 
+     pub(crate) fn request_backend_abort(&self) {
+@@ -529,7 +552,7 @@ impl IDBTransaction {
+         let global = self.global();
+         let task_source = global
+             .task_manager()
+-            .dom_manipulation_task_source()
++            .database_access_task_source()
+             .to_sendable();
+         let callback = GenericCallback::new(move |message: Result<TxnCompleteMsg, SendError>| {
+             let this = this.clone();
+@@ -575,7 +598,7 @@ impl IDBTransaction {
+         let this = Trusted::new(self);
+         self.global()
+             .task_manager()
+-            .dom_manipulation_task_source()
++            .database_access_task_source()
+             .queue(task!(send_abort_notification: move |cx| {
+                 let this = this.root();
+                 this.active.set(false);

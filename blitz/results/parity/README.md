@@ -2,11 +2,30 @@
 
 [Full-run history](progress.md) · [Current results by area](areas.csv) · [Individual losses](losses.csv)
 
-Each row compares the same URL variants at WPT `c154e12b61df783fb65da501f1b414c4a35db3bb`. A passing URL earns one point, regardless of assertion count. The gap is Blitz passes minus Ladybird passes. The two exclusive counts show where equal totals hide different support. A zero on both sides earns no credit for implementing a feature.
+Each row compares the same URL variants at WPT `c154e12b61df783fb65da501f1b414c4a35db3bb`. A passing URL earns one point, regardless of assertion count. The Chrome, Safari, Firefox and Ladybird columns count each browser’s passes on the same URLs.
 
-The first three builds use the historical table series from the [coverage experiment](../coverage/README.md). They predate the separate table and crash stacks. The `fixes` run includes **all six** coverage follow-ups through [counter descriptors](../coverage/fixes.csv). It recovers the five original losses, but introduces **14 other URL losses** and **two lost assertions**. Ten URL losses concern table layout, three involve counters or calculated integers, and one concerns forced colors. The two assertions are from the same table baseline test.
+## Patch batches
 
-The [combined replay](controls/README.md) starts from that build and records each patch against its own control group. The [inline frame replay](inlineframes/README.md) adds completion events and lazy loading. The [table layout replay](tableboxes/README.md) adds a local Taffy override to the existing Stylo override. The [canvas replay](canvaspaths/README.md) compares both sides of every changed visual pass. The [image and filter replay](raster/README.md) checks the next 19 patches against the same canvas, resource and origin controls. The [image loading replay](loading/README.md) covers image events, decoding, orientation, intrinsic sizing and SVG viewports. The [anchor positioning replay](positioning/README.md) covers position areas, fallback, visibility and transformed geometry. The [activation replay](activation/README.md) checks scripted clicks, popovers, dialogs, details and their anchors. The [selector replay](matching/README.md) covers relative and filtered selectors, language, container queries, containment and fragment links. The [geometry replay](geometry/README.md) covers sticky positioning, client rectangles and 3D transforms. The [inline SVG replay](vector/README.md) covers user units, viewports, transform boxes, paint and attribute namespaces. The [writing modes replay](vertical/README.md) covers vertical text, bidirectional runs, CSSOM coordinates, form controls and flex sizing. The full runs retain the same inventory.
+The [0020 candidate](../candidates/stages.csv) uses the original column sizing and collapsed border patches. The [coverage experiment](../coverage/README.md) adds first-letter styling, embedded images and generated counters. The `fixes` run includes [all six follow-ups](../coverage/fixes.csv) through counter descriptors.
+
+Those follow-ups recover the five original losses but lose **14 other URLs** and **two assertions**. Ten URL losses concern table layout, three involve counters or calculated integers, and one concerns forced colors. Both assertions come from the same table baseline test.
+
+The combined replay starts at `fixes` and applies the batches below in [run order](runs.csv). Each step has its own focused tests. Full runs keep the same URLs throughout.
+
+| Batch | What the report covers |
+|---|---|
+| [controls](controls/README.md) | Combining CSSOM changes with the separate [crash fixes](../crashes/README.md) and [table series](../tables/README.md) |
+| [inlineframes](inlineframes/README.md) | Frame load events and lazy loading |
+| [tableboxes](tableboxes/README.md) | Table wrappers, track visibility and sizing with local Taffy and Stylo changes |
+| [canvaspaths](canvaspaths/README.md) | Canvas 2D, hidden content and both sides of changed visual comparisons |
+| [raster](raster/README.md) | 19 image and filter patches tested against the same canvas, resource and origin controls |
+| [loading](loading/README.md) | Image events, decoding, orientation, intrinsic sizing and SVG viewports |
+| [positioning](positioning/README.md) | CSS anchors, position areas, fallback, visibility and transformed geometry |
+| [activation](activation/README.md) | Scripted clicks, popovers, dialogs, details and their anchors |
+| [matching](matching/README.md) | Relative and filtered selectors, language, container queries, containment and fragment links |
+| [geometry](geometry/README.md) | Sticky positioning, client rectangles and 3D transforms |
+| [vector](vector/README.md) | Inline SVG units, viewports, transform boxes, paint and attribute namespaces |
+| [vertical](vertical/README.md) | Vertical text, bidirectional runs, CSSOM coordinates, form controls and flex sizing |
 
 ## Which failures to work on
 
@@ -23,7 +42,7 @@ Of 1,677 reported URLs that Ladybird passes and both Chrome and Safari miss, Fir
 
 ## Reproduce
 
-From the repository root, check the tables offline and generate a working list. The replay needs the same engine and WPT caches as the coverage experiment.
+From the repository root, check the scores offline and generate a list of failing URLs. The replay needs the same engine and WPT caches as the [coverage experiment](../coverage/README.md#replay). Use a fresh output directory for each replay. Add `--through` with a batch name from the [list above](#patch-batches) to stop the combined replay at that batch.
 
 ```sh
 python3 scripts/parity.py --check --queue /tmp/blitz-wpt.txt
