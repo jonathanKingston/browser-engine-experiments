@@ -1,1 +1,0 @@
-**Apply a rectangular object view box.** Resolve inset, rect and xywh against the natural dimensions before fitting and positioning the content. Clip the full image or embedded document to the fitted source rectangle and the content box. Ignore empty bounds and crops on content without both natural dimensions. The property uses discrete animation.
