@@ -927,14 +927,16 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
-847. **Expose encoded audio and video chunks.** Add `EncodedAudioChunk` and `EncodedVideoChunk` behind `dom_webcodecs_enabled`, which is off by default and part of servoshell's experimental set. Chunks can be cloned to other contexts but not stored. IndexedDB records written before the new clone fields still load.
-848. **Expose raw audio.** Add `AudioData` with conversion between sample formats, cloning and transfer.
-849. **Describe video color spaces.** Add `VideoColorSpace`.
-850. **Expose raw video frames.** Add `VideoFrame` from a buffer, with plane copies, RGB conversion, cloning and transfer. Clones share the pixels.
-851. **Construct frames from images, videos and canvases.** Follow the image source rules for size, orientation and origin.
-852. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
-853. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
-854. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
+847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
+848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+849. **Expose encoded audio and video chunks.** Add `EncodedAudioChunk` and `EncodedVideoChunk` behind `dom_webcodecs_enabled`, which is off by default and part of servoshell's experimental set. Chunks can be cloned to other contexts but not stored. IndexedDB records written before the new clone fields still load.
+850. **Expose raw audio.** Add `AudioData` with conversion between sample formats, cloning and transfer.
+851. **Describe video color spaces.** Add `VideoColorSpace`.
+852. **Expose raw video frames.** Add `VideoFrame` from a buffer, with plane copies, RGB conversion, cloning and transfer. Clones share the pixels.
+853. **Construct frames from images, videos and canvases.** Follow the image source rules for size, orientation and origin.
+854. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
+855. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
+856. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1238,11 +1240,11 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### WebCodecs
 
-Stages 847–854 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+Stages 849–856 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
 
-These counts come from the same patches on stage 825. The pairs on stage 846 are still being measured. The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
+The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
 
-The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records two losses, `the-history-interface/001.html` and `idbtransaction-oncomplete.any.worker.html`. Repeated runs of stage 846 fail both as well, so they are intermittent without these patches. The `createImageBitmap` pages under `canvas/element/manual/imagebitmap` are intermittent for another reason. Their shared script loads a video, which fails with the dummy media backend, and the unhandled rejection sometimes ends the page before its results arrive. Stage 846 does this too.
+The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records two losses, `the-history-interface/001.html` and `idbtransaction-oncomplete.any.worker.html`. Repeated runs of stage 848 fail both as well, so they are intermittent without these patches. The `createImageBitmap` pages under `canvas/element/manual/imagebitmap` are intermittent for another reason. Their shared script loads a video, which fails with the dummy media backend, and the unhandled rejection sometimes ends the page before its results arrive. Stage 848 does this too.
 
 These pairs ran on Linux x86_64 with the dummy media backend, not macOS.
 
@@ -1251,9 +1253,9 @@ Known gaps:
 - `VideoFrame.metadata()` is always empty. Frames cannot be made from SVG images, from `SharedArrayBuffer` or by WebGPU. PQ and HLG content converts to RGB without tone mapping.
 - `copyTo` converts to Display P3 correctly, but the canvas its test compares with ignores that color space.
 - `AudioDecoder` decodes on the script thread. A chunk that ends inside a frame fails with an `EncodingError`.
-- IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written at stage 846 load at stage 852, and the reverse.
+- IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written at stage 848 load at stage 854, and the reverse.
 
-Drop each interface when upstream Servo ships it. Stage 853 does not depend on WebCodecs and can go upstream alone.
+Drop each interface when upstream Servo ships it. Stage 855 does not depend on WebCodecs and can go upstream alone.
 
 ### Source formatting and measured revisions
 
@@ -1434,3 +1436,18 @@ Stages 820–823 were tested after this cutoff. They recover stalled script navi
 The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
 
 All six shards used the existing d7997db4 Servo pin, c154e12b61 WPT pin, macOS build, dummy media backend and experimental settings. Upstream rebase checks are recorded separately.
+
+## Full run through stage 825
+
+The [containershorthand report](results/full/containershorthand.json.xz) covers all 128,648 URLs on WPT `c154e12b61`. Servo passed 100,859 (78.40%). Compared with stage 819, 29 pages gained a pass and 17 lost one. Passing assertions gained 248 and lost 71. The Chrome and Safari priority group gained 14 and lost 11, reaching 86,392 of 95,184.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| Both Firefox and Safari | 94,029 | 86,236 | 12 | 12 | 7,793 |
+| Either Firefox or Safari | 112,894 | 98,867 | 24 | 16 | 14,027 |
+
+All six shards used macOS arm64, experimental features and dummy media. Stage 819 used Servo `d7997db411` and stage 825 used `875075355c`. The comparison includes the upstream revision change. It does not isolate the effect of the six added stages.
+
+WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
+
+The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
