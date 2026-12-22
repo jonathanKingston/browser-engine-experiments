@@ -905,26 +905,27 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
 824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
-825. **Iterate readable streams asynchronously.** Generate the asynchronous iterator prototype and share the existing default reader, with ongoing promises chained in the order Web IDL gives.
-826. **Enable the tree counting functions and restyle siblings when they move.** Use the existing Stylo preference in the experimental configuration and restyle the affected parent’s children after insertion or removal.
-827. **Paint nothing for text filled with a zero-size gradient.** Apply the check already used for paths and rectangles to filled and stroked text.
-828. **Stop hover, active and focus-within at the top layer.** Share one ancestor walk that ends at a top layer element.
-829. **Keep the canvas image smoothing quality.** Store the attribute with the drawing state so save, restore and reset cover it. Rendering does not use the value yet.
-830. **Report callback interface members that are not callable.** Leave the TypeError pending so the existing exception reporting path reaches `window.onerror`.
-831. **Hit test the areas of an image map.** Resolve the map by the hash-name reference rules and return the area as the event target. The image no longer forwards clicks itself.
-832. **Parse area shapes and coordinates by the HTML rules.** Accept the default shape, treat a missing or invalid shape as a rectangle and share the existing number parser.
-833. **Show the focus ring once the keyboard is used.** Update the element that already has focus on key down.
-834. **Reify more keywords in Typed OM.** Derive the keyword conversion for values that already serialize as one identifier.
-835. **Keep opacity percentages in specified Typed OM values.** Reify the authored unit and keep the computed number.
-836. **Reify a specified corner radius with equal axes.** Return the single value when both axes match.
-837. **Serialize contain in its canonical form.** Follow the specification’s keyword order and return `strict` or `content` for equivalent computed values.
-838. **Support scoped style rules.** Enable the existing Stylo `@scope` parser and matcher in the experimental configuration and expose the rules in the CSS object model.
-839. **Match scope starts with mixed-case type selectors.** Index both the authored and the lowercase name so the lookup finds HTML and foreign elements.
-840. **Root scopes without a start at the parent of their stylesheet.** Record the owner’s parent when a sheet is added, in documents and in shadow trees.
-841. **Reflect the alt, coords and shape of image map areas.** Setting these properties now changes the attributes that hit testing reads.
-842. **Parse relative selectors against the closest style or scope rule.** Look past conditional group rules in between when inserting a rule or changing a selector.
-843. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
-844. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
+825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
+826. **Iterate readable streams asynchronously.** Generate the asynchronous iterator prototype and share the existing default reader, with ongoing promises chained in the order Web IDL gives.
+827. **Enable the tree counting functions and restyle siblings when they move.** Use the existing Stylo preference in the experimental configuration and restyle the affected parent’s children after insertion or removal.
+828. **Paint nothing for text filled with a zero-size gradient.** Apply the check already used for paths and rectangles to filled and stroked text.
+829. **Stop hover, active and focus-within at the top layer.** Share one ancestor walk that ends at a top layer element.
+830. **Keep the canvas image smoothing quality.** Store the attribute with the drawing state so save, restore and reset cover it. Rendering does not use the value yet.
+831. **Report callback interface members that are not callable.** Leave the TypeError pending so the existing exception reporting path reaches `window.onerror`.
+832. **Hit test the areas of an image map.** Resolve the map by the hash-name reference rules and return the area as the event target. The image no longer forwards clicks itself.
+833. **Parse area shapes and coordinates by the HTML rules.** Accept the default shape, treat a missing or invalid shape as a rectangle and share the existing number parser.
+834. **Show the focus ring once the keyboard is used.** Update the element that already has focus on key down.
+835. **Reify more keywords in Typed OM.** Derive the keyword conversion for values that already serialize as one identifier.
+836. **Keep opacity percentages in specified Typed OM values.** Reify the authored unit and keep the computed number.
+837. **Reify a specified corner radius with equal axes.** Return the single value when both axes match.
+838. **Serialize contain in its canonical form.** Follow the specification’s keyword order and return `strict` or `content` for equivalent computed values.
+839. **Support scoped style rules.** Enable the existing Stylo `@scope` parser and matcher in the experimental configuration and expose the rules in the CSS object model.
+840. **Match scope starts with mixed-case type selectors.** Index both the authored and the lowercase name so the lookup finds HTML and foreign elements.
+841. **Root scopes without a start at the parent of their stylesheet.** Record the owner’s parent when a sheet is added, in documents and in shadow trees.
+842. **Reflect the alt, coords and shape of image map areas.** Setting these properties now changes the attributes that hit testing reads.
+843. **Parse relative selectors against the closest style or scope rule.** Look past conditional group rules in between when inserting a rule or changing a selector.
+844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
+845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1378,9 +1379,9 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
 
-### Stages 825–844
+### Stages 826–845
 
-The [matched pair](results/focused/areaedges.json.gz) compares stages 824 and 844 on 3,763 pages at Servo `875075355c`. It gained 123 page passes and 883 assertions and lost none. Safari passes 109 of the new pages, and Chrome or Firefox fails 62 of those. Stages 825–844 were built and measured together. Both builds ran on Linux x86_64 with Ubuntu 24.04, not on the macOS setup used for the full runs. No full WPT run has been made.
+The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 123 page passes and 883 assertions and lost none. Safari passes 109 of the new pages, and Chrome or Firefox fails 62 of those. Stages 826–845 were built and measured together. Both builds ran on Linux x86_64 with Ubuntu 24.04, not on the macOS setup used for the full runs. No full WPT run has been made.
 
 * `streams/readable-byte-streams/crashtests/cross-realm-read.html` passes on both sides of this pair but times out intermittently. Ten repeats of 194 crash tests on each build at the previous Servo pin timed out on it twice without these stages and twice with them.
 * `@scope` and the tree counting functions are enabled only in the experimental configuration.
