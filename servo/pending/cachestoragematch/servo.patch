@@ -1,0 +1,325 @@
+Subject: [PATCH] servo: Implement CacheStorage.match
+
+diff --git a/components/script/dom/serviceworker/cachestorage.rs b/components/script/dom/serviceworker/cachestorage.rs
+index cd51124c0148f24a31a54940dfa09ec09974c4d6..59ec21f7ef21f31e0279c5baa6f0d9d5dbb3943a 100644
+--- a/components/script/dom/serviceworker/cachestorage.rs
++++ b/components/script/dom/serviceworker/cachestorage.rs
+@@ -14,13 +14,16 @@ use servo_url::ImmutableOrigin;
+ use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
+ use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
+ 
+-use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::CacheStorageMethods;
++use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::{
++    CacheStorageMethods, MultiCacheQueryOptions,
++};
++use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
+ use crate::dom::bindings::error::Error;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::globalscope::GlobalScope;
+-use crate::dom::serviceworker::cache::Cache;
++use crate::dom::serviceworker::cache::{Cache, storage_query_options};
+ use crate::dom::{Promise, RootedPromise, TracedPromise};
+ use crate::realms::enter_auto_realm;
+ 
+@@ -105,6 +108,22 @@ impl CacheStorage {
+             },
+         };
+         match response {
++            // <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++            CacheStorageThreadResponse::MatchCachesResult(response) => {
++                let Some(promise) = self
++                    .pending_promises
++                    .borrow_mut()
++                    .pop_front()
++                    .map(|promise| promise.root(cx))
++                else {
++                    debug_assert!(false, "No pending promise for MatchCachesResult response.");
++                    return;
++                };
++                // Step 1.1.1.1.1: Resolve promise with the result of running the algorithm specified
++                // in match(request, options) method of Cache interface.
++                // Step 1.1.2: Resolve promise with undefined.
++                Cache::resolve_match(cx, &promise, response.map(|response| *response));
++            },
+             // <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+             // the steps resolving the promise with the result.
+             // Note: spec forgets to queue a task see <https://github.com/w3c/ServiceWorker/issues/1831>
+@@ -243,6 +262,70 @@ fn relevant_name_to_cache_map(
+ }
+ 
+ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
++    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++    fn Match(
++        &self,
++        cx: &mut JSContext,
++        request: RequestOrUSVString,
++        options: &MultiCacheQueryOptions,
++    ) -> RootedPromise {
++        // Step 1: If options["cacheName"] exists, then:
++        // Step 1.1: Return a new promise promise and run the following substeps in parallel:
++        // Step 2: Else:
++        // Step 2.1: Let promise be a promise resolved with undefined.
++        let global = self.global();
++        let promise = Promise::new(cx, &global);
++
++        // Note: this is the start of the algorithm specified in match(request, options) method of
++        // Cache interface. The specification runs it once per cache, so not at all without a cache.
++        let request = match Cache::request_for_query(cx, &global, request, &options.parent) {
++            Ok(Some(request)) => request,
++            Ok(None) => {
++                promise.resolve_native(cx, &());
++                return promise;
++            },
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
++
++        let callback = self.get_or_setup_callback();
++        let origin = global.origin().immutable().clone();
++        let proxy_map = match relevant_name_to_cache_map(&global, origin.clone()) {
++            Ok(proxy_map) => proxy_map,
++            Err(err) => {
++                promise.reject_error(cx, err);
++                return promise;
++            },
++        };
++        if global
++            .storage_threads()
++            .send(CacheStorageThreadMessage::MatchCaches {
++                cache_name: options.cacheName.as_ref().map(|name| name.to_string()),
++                request: Box::new(request),
++                options: storage_query_options(&options.parent),
++                callback,
++                proxy: proxy_map,
++                origin,
++            })
++            .is_err()
++        {
++            promise.reject_error(
++                cx,
++                Error::Operation(Some("Could not run the parallel steps.".to_string())),
++            );
++            return promise;
++        }
++
++        self.pending_promises
++            .borrow_mut()
++            .push_back(promise.to_traced());
++
++        // Step 2.3: Return promise.
++        promise
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+     fn Has(&self, cx: &mut JSContext, cache_name: DOMString) -> RootedPromise {
+         let global = self.global();
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 2073db591631f9aab162801168c5acccf2dbcbd9..983ec189339bdf4b9cab508c51034e657ecb1830 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -116,7 +116,7 @@ DOMInterfaces = {
+ },
+ 
+ 'CacheStorage': {
+-    'cx': ['Has', 'Open', 'Delete', 'Keys'],
++    'cx': ['Has', 'Open', 'Delete', 'Keys', 'Match'],
+ },
+ 
+ 'Cache': {
+diff --git a/components/script_bindings/webidls/CacheStorage.webidl b/components/script_bindings/webidls/CacheStorage.webidl
+index 7402937913d08273737f1df9f0d6307753fdf34d..6846a6433e5c2ef92fb55b10fbee2f2a696713fd 100644
+--- a/components/script_bindings/webidls/CacheStorage.webidl
++++ b/components/script_bindings/webidls/CacheStorage.webidl
+@@ -5,8 +5,13 @@
+ // https://w3c.github.io/ServiceWorker/#cachestorage
+ [Pref="dom_serviceworker_enabled", SecureContext, Exposed=(Window,Worker)]
+ interface CacheStorage {
++  [NewObject] Promise<(Response or undefined)> match(RequestInfo request, optional MultiCacheQueryOptions options = {});
+   [NewObject] Promise<boolean> has(DOMString cacheName);
+   [NewObject] Promise<Cache> open(DOMString cacheName);
+   [NewObject] Promise<boolean> delete(DOMString cacheName);
+   [NewObject] Promise<sequence<DOMString>> keys();
+ };
++
++dictionary MultiCacheQueryOptions : CacheQueryOptions {
++  DOMString cacheName;
++};
+diff --git a/components/shared/storage/cache_storage.rs b/components/shared/storage/cache_storage.rs
+index 0eed498708f2e5e01a21c532137b705715e0838e..bad53a9bc3a56fea94cdb5d2a44349b4c8ec3286 100644
+--- a/components/shared/storage/cache_storage.rs
++++ b/components/shared/storage/cache_storage.rs
+@@ -125,6 +125,16 @@ pub enum CacheOperationResponse {
+ 
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub enum CacheStorageThreadMessage {
++    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++    MatchCaches {
++        /// The one cache to look in, or `None` for all of them.
++        cache_name: Option<String>,
++        request: Box<RequestBuilder>,
++        options: CacheQueryOptions,
++        callback: GenericCallback<CacheStorageThreadResponse>,
++        proxy: StorageProxyMap,
++        origin: ImmutableOrigin,
++    },
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+     HasCache {
+         cache_name: String,
+@@ -155,6 +165,8 @@ pub enum CacheStorageThreadMessage {
+ 
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub enum CacheStorageThreadResponse {
++    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++    MatchCachesResult(Option<Box<Response>>),
+     HasCacheResult(Result<bool, String>),
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
+     OpenCacheResult(Result<CacheHandle, String>),
+diff --git a/components/storage/cache_storage.rs b/components/storage/cache_storage.rs
+index 3418a63d7544dd186b9a038f040eda109a1836a9..e66ddeb9ba6d20873360a6d8b361b732488a0a80 100644
+--- a/components/storage/cache_storage.rs
++++ b/components/storage/cache_storage.rs
+@@ -28,6 +28,15 @@ use url::Position;
+ trait CacheStorageEngine {
+     type Error: Debug;
+ 
++    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++    fn match_caches(
++        &self,
++        origin: &ImmutableOrigin,
++        cache_name: Option<&str>,
++        request: &RequestBuilder,
++        options: &CacheQueryOptions,
++    ) -> Option<Response>;
++
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+     fn has_cache(
+         &self,
+@@ -323,16 +332,47 @@ impl Drop for PendingCacheOperation {
+     }
+ }
+ 
++/// A value of the name to cache map.
++struct NamedCache {
++    list: Arc<Mutex<RequestResponseList>>,
++    /// Runs operations on `list`, for the Cache objects in script that represent it.
++    handle: CacheHandle,
++}
++
+ pub struct MemCacheStorageEngine {
+     /// “A name to cache map is an ordered map”
+     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
+-    caches_by_origin: HashMap<ImmutableOrigin, IndexMap<String, CacheHandle>>,
++    caches_by_origin: HashMap<ImmutableOrigin, IndexMap<String, NamedCache>>,
+     operations: Sender<PendingCacheOperation>,
+ }
+ 
+ impl CacheStorageEngine for MemCacheStorageEngine {
+     type Error = ();
+ 
++    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++    /// The parallel steps.
++    fn match_caches(
++        &self,
++        origin: &ImmutableOrigin,
++        cache_name: Option<&str>,
++        request: &RequestBuilder,
++        options: &CacheQueryOptions,
++    ) -> Option<Response> {
++        // Steps 1.1.1 and 2.2: For each cacheName → cache of the relevant name to cache map:
++        // Step 1.1.1.1: If options["cacheName"] matches cacheName, then:
++        // Step 1.1.1.1.1: Resolve promise with the result of running the algorithm specified in
++        // match(request, options) method of Cache interface with request and options.
++        // Step 2.2.1.1: If response is not undefined, return response.
++        // Step 2.2.1.2: Return the result of running the algorithm specified in match(request,
++        // options) method of Cache interface with request and options as the arguments.
++        // Note: promise resolved in script.
++        self.caches_by_origin
++            .get(origin)?
++            .iter()
++            .filter(|(name, _)| cache_name.is_none_or(|cache_name| cache_name == name.as_str()))
++            .find_map(|(_, cache)| cache.list.lock().match_all(Some(request), options).next())
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+     /// The parallel steps.
+     fn has_cache(
+@@ -368,16 +408,17 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+             // Step 2.1.1.1: Resolve promise with a new Cache object that represents value.
+             // Note: promise resolved in script.
+             // Step 2.1.1.2: Abort these steps.
+-            return Ok(cache.clone());
++            return Ok(cache.handle.clone());
+         }
+ 
+         // Step 2.2: Let cache be a new request response list.
+         let list = Arc::new(Mutex::new(RequestResponseList { list: Vec::new() }));
+         let operations = self.operations.clone();
+-        let cache = CacheHandle::new(move |message| {
++        let cache_list = list.clone();
++        let handle = CacheHandle::new(move |message| {
+             let Ok(operation) = message else { return };
+             let task = PendingCacheOperation {
+-                cache: list.clone(),
++                cache: cache_list.clone(),
+                 operation: Some(operation),
+             };
+             let _ = operations.send(task);
+@@ -398,14 +439,17 @@ impl CacheStorageEngine for MemCacheStorageEngine {
+         if response.is_err() {
+             return Err(CacheStorageError::Internal(()));
+         }
+-        self.caches_by_origin
+-            .entry(origin)
+-            .or_default()
+-            .insert(cache_name, cache.clone());
++        self.caches_by_origin.entry(origin).or_default().insert(
++            cache_name,
++            NamedCache {
++                list,
++                handle: handle.clone(),
++            },
++        );
+ 
+         // Step 2.4: Resolve promise with a new Cache object that represents cache.
+         // Note: promise resolved in script.
+-        Ok(cache)
++        Ok(handle)
+     }
+ 
+     fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<String> {
+@@ -542,6 +586,31 @@ where
+                 },
+             };
+             match message {
++                CacheStorageThreadMessage::MatchCaches {
++                    cache_name,
++                    request,
++                    options,
++                    callback,
++                    proxy: _,
++                    origin,
++                } => {
++                    // <https://w3c.github.io/ServiceWorker/#cache-storage-match>
++                    // Step 1.1: [...] run the following substeps in parallel:
++                    let response = self.engine.match_caches(
++                        &origin,
++                        cache_name.as_deref(),
++                        &request,
++                        &options,
++                    );
++                    if callback
++                        .send(CacheStorageThreadResponse::MatchCachesResult(
++                            response.map(Box::new),
++                        ))
++                        .is_err()
++                    {
++                        error!("Failed to send response to script for MatchCaches message.");
++                    }
++                },
+                 CacheStorageThreadMessage::HasCache {
+                     cache_name,
+                     callback,
