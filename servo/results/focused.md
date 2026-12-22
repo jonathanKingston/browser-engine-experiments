@@ -354,7 +354,3 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [mapcontext](focused/mapcontext.json.gz) | 39 / 48 (81.25%) | 39 / 48 (81.25%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [screenmedia](focused/screenmedia.json.gz) | 24 / 43 (55.81%) | 30 / 43 (69.77%) | 6 | 0 | 6 | 0 | 36 | 6 | 0 | 0 |
 | [iteratorremoval](focused/iteratorremoval.json.gz) | 13 / 17 (76.47%) | 15 / 17 (88.24%) | 2 | 0 | 0 | 0 | 28 | 0 | 0 | 0 |
-| [stylenonce](focused/stylenonce.json.gz) | 132 / 233 (56.65%) | 134 / 233 (57.51%) | 2 | 0 | 2 | 0 | 1 | 0 | 0 | 0 |
-| [clippolygon](focused/clippolygon.json.gz) | 330 / 606 (54.46%) | 350 / 606 (57.76%) | 20 | 0 | 20 | 0 | 1 | 0 | 0 | 0 |
-| [clippathshape](focused/clippathshape.json.gz) | 350 / 606 (57.76%) | 342 / 606 (56.44%) | 4 | 12 | 2 | 12 | 0 | 0 | 0 | 0 |
-| [maskimage](focused/maskimage.json.gz) | 502 / 845 (59.41%) | 579 / 845 (68.52%) | 82 | 5 | 78 | 1 | 1,037 | 0 | 0 | 0 |
