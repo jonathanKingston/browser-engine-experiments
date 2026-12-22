@@ -354,10 +354,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [mapcontext](focused/mapcontext.json.gz) | 39 / 48 (81.25%) | 39 / 48 (81.25%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [screenmedia](focused/screenmedia.json.gz) | 24 / 43 (55.81%) | 30 / 43 (69.77%) | 6 | 0 | 6 | 0 | 36 | 6 | 0 | 0 |
 | [iteratorremoval](focused/iteratorremoval.json.gz) | 13 / 17 (76.47%) | 15 / 17 (88.24%) | 2 | 0 | 0 | 0 | 28 | 0 | 0 | 0 |
-| [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,009 / 1,706 (59.14%) | 1,070 / 1,706 (62.72%) | 61 | 0 | 26 | 0 | 1,838 | 30 | 0 | 0 |
-| [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 1 | 15 | 0 | 0 |
-| [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,109 / 1,706 (65.01%) | 39 | 0 | 23 | 0 | 328 | 12 | 0 | 0 |
-| [webcodecsvideobackend – webcodecsvideodecoder](focused/webcodecsvideodecoder.json.gz) | 1,109 / 1,706 (65.01%) | 1,127 / 1,706 (66.06%) | 19 | 1 | 1 | 1 | 295 | 1 | 0 | 0 |
-| [webcodecsh264decoder](focused/webcodecsh264decoder.json.gz) | 1,127 / 1,706 (66.06%) | 1,145 / 1,706 (67.12%) | 19 | 1 | 3 | 1 | 125 | 1 | 0 | 0 |
-| [webcodecsvideoencoderbackend – webcodecsvideoencoder](focused/webcodecsvideoencoder.json.gz) | 1,145 / 1,706 (67.12%) | 1,270 / 1,706 (74.44%) | 125 | 0 | 46 | 0 | 790 | 0 | 0 | 0 |
-| [webcodecsvideocolors](focused/webcodecsvideocolors.json.gz) | 1,270 / 1,706 (74.44%) | 1,277 / 1,706 (74.85%) | 8 | 1 | 2 | 1 | 8 | 1 | 0 | 0 |
+| [xmlbytes](focused/xmlbytes.json.gz) | 12 / 15 (80.00%) | 12 / 15 (80.00%) | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [iframesvg](focused/iframesvg.json.gz) | 8 / 15 (53.33%) | 9 / 15 (60.00%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [htmlpop](focused/htmlpop.json.gz) | 133 / 181 (73.48%) | 133 / 181 (73.48%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [objectchild](focused/objectchild.json.gz) | 133 / 181 (73.48%) | 137 / 181 (75.69%) | 4 | 0 | 2 | 0 | 16 | 0 | 0 | 0 |

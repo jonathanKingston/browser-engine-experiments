@@ -929,20 +929,24 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
-849. **Expose encoded audio and video chunks.** Add `EncodedAudioChunk` and `EncodedVideoChunk` behind `dom_webcodecs_enabled`, which is off by default and part of servoshell's experimental set. Chunks can be cloned to other contexts but not stored. IndexedDB records written before the new clone fields still load.
-850. **Expose raw audio.** Add `AudioData` with conversion between sample formats, cloning and transfer.
-851. **Describe video color spaces.** Add `VideoColorSpace`.
-852. **Expose raw video frames.** Add `VideoFrame` from a buffer, with plane copies, RGB conversion, cloning and transfer. Clones share the pixels.
-853. **Construct frames from images, videos and canvases.** Follow the image source rules for size, orientation and origin.
-854. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
-855. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
-856. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
-857. **Decode encoded video with GStreamer.** Give the media backend an interface for VP8, VP9 and AV1 decoders. Nothing uses it yet.
-858. **Decode video.** Add `VideoDecoder`. It reports a codec as unsupported if no installed GStreamer element decodes it, which is always so with the dummy media backend.
-859. **Decode H.264.** Accept `avc1` and `avc3`, in the AVC and Annex B formats. `dom_webcodecs_h264_enabled` is on by default, and turning it off makes H.264 unsupported for decoding and encoding.
-860. **Encode video with GStreamer.** Give the media backend an interface for VP8, VP9, AV1 and H.264 encoders, and share the pipeline code with the decoder.
-861. **Encode video.** Add `VideoEncoder`, with temporal layers for VP8 and VP9 and a quantizer for each frame for VP9 and AV1.
-862. **Read the colors of VP9 and AV1 streams.** GStreamer's decoders ignore them, so frames had colors guessed from their height.
+849. **XML decoding errors** stop the XML input stream at the first invalid byte sequence.
+850. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
+851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
+852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
+853. **Expose encoded audio and video chunks.** Add `EncodedAudioChunk` and `EncodedVideoChunk` behind `dom_webcodecs_enabled`, which is off by default and part of servoshell's experimental set. Chunks can be cloned to other contexts but not stored. IndexedDB records written before the new clone fields still load.
+854. **Expose raw audio.** Add `AudioData` with conversion between sample formats, cloning and transfer.
+855. **Describe video color spaces.** Add `VideoColorSpace`.
+856. **Expose raw video frames.** Add `VideoFrame` from a buffer, with plane copies, RGB conversion, cloning and transfer. Clones share the pixels.
+857. **Construct frames from images, videos and canvases.** Follow the image source rules for size, orientation and origin.
+858. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
+859. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
+860. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
+861. **Decode encoded video with GStreamer.** Give the media backend an interface for VP8, VP9 and AV1 decoders. Nothing uses it yet.
+862. **Decode video.** Add `VideoDecoder`. It reports a codec as unsupported if no installed GStreamer element decodes it, which is always so with the dummy media backend.
+863. **Decode H.264.** Accept `avc1` and `avc3`, in the AVC and Annex B formats. `dom_webcodecs_h264_enabled` is on by default, and turning it off makes H.264 unsupported for decoding and encoding.
+864. **Encode video with GStreamer.** Give the media backend an interface for VP8, VP9, AV1 and H.264 encoders, and share the pipeline code with the decoder.
+865. **Encode video.** Add `VideoEncoder`, with temporal layers for VP8 and VP9 and a quantizer for each frame for VP9 and AV1.
+866. **Read the colors of VP9 and AV1 streams.** GStreamer's decoders ignore them, so frames had colors guessed from their height.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1246,13 +1250,13 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### WebCodecs
 
-Stages 849–856 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. Stages 857–862 add [video codecs](#webcodecs-video). `AudioEncoder`, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+Stages 853–860 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. Stages 861–866 add [video codecs](#webcodecs-video). `AudioEncoder`, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
 
-The three focused pairs for stages 849–856 share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
+These counts come from the same patches when `main` had 848 stages. The pairs on stage 852 are still being measured. The three focused pairs for stages 853–860 share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
 
 The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records the loss of `idbtransaction-oncomplete.any.worker.html`, which passes again in the next pair.
 
-Some pages in this selection are intermittent. In 12 repeated runs of each build on stage 846, `the-history-interface/001.html` failed 7 of 12 without these patches and 17 of 36 with them. The `idbtransaction-oncomplete` pages failed 8 of 36 without them and 14 of 108 with them. The first pair counts one history page and two of these IndexedDB pages as gains, which these patches did not cause. The `createImageBitmap` pages under `canvas/element/manual/imagebitmap` are intermittent for another reason. Their shared script loads a video, which fails with the dummy media backend, and the unhandled rejection sometimes ends the page before its results arrive. This happens without these patches too.
+Some pages in this selection are intermittent. In 12 repeated runs of each build, made when `main` had 846 stages, `the-history-interface/001.html` failed 7 of 12 without these patches and 17 of 36 with them. The `idbtransaction-oncomplete` pages failed 8 of 36 without them and 14 of 108 with them. The first pair counts one history page and two of these IndexedDB pages as gains, which these patches did not cause. The `createImageBitmap` pages under `canvas/element/manual/imagebitmap` are intermittent for another reason. Their shared script loads a video, which fails with the dummy media backend, and the unhandled rejection sometimes ends the page before its results arrive. This happens without these patches too.
 
 These pairs ran on Linux x86_64 with the dummy media backend, not macOS.
 
@@ -1263,23 +1267,25 @@ Known gaps:
 - `AudioDecoder` decodes on the script thread. A chunk that ends inside a frame fails with an `EncodingError`.
 - IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written before these stages load after them, and the reverse.
 
-Drop each interface when upstream Servo ships it. Stage 855 does not depend on WebCodecs and can go upstream alone.
+Drop each interface when upstream Servo ships it. Stage 859 does not depend on WebCodecs and can go upstream alone.
 
 #### WebCodecs video
 
-Stages 857–862 add `VideoDecoder` and `VideoEncoder` for VP8, VP9, AV1 and H.264. They use the GStreamer elements that are installed, and no new crates.
+Stages 861–866 add `VideoDecoder` and `VideoEncoder` for VP8, VP9, AV1 and H.264. They use the GStreamer elements that are installed, and no new crates.
 
-The four focused pairs use the same 1,706 URLs as above, on Linux x86_64 with GStreamer 1.24.2. Both builds of each pair have the GStreamer media backend, because the dummy one has no codecs. Do not compare them with the pairs above: stage 856 passes 100 WebCodecs URLs with GStreamer and 99 without.
+These counts come from the same patches when `main` had 848 stages. The pairs on the current stages are still being measured.
+
+The four focused pairs use the same 1,706 URLs as above, on Linux x86_64 with GStreamer 1.24.2. Both builds of each pair have the GStreamer media backend, because the dummy one has no codecs. Do not compare them with the pairs above: stage 860 passes 100 WebCodecs URLs with GStreamer and 99 without.
 
 | Through stage | WebCodecs URLs passing, of 375 | Priority URLs, of 123 | Passing assertions |
 |---|---:|---:|---:|
-| 856 | 100 | 48 | 2,109 |
-| [858](results/focused/webcodecsvideodecoder.json.gz) | 118 | 48 | 2,403 |
-| [859](results/focused/webcodecsh264decoder.json.gz) | 136 | 50 | 2,527 |
-| [861](results/focused/webcodecsvideoencoder.json.gz) | 259 | 94 | 3,315 |
-| [862](results/focused/webcodecsvideocolors.json.gz) | 267 | 96 | 3,323 |
+| 860 | 100 | 48 | 2,109 |
+| [862](results/focused/webcodecsvideodecoder.json.gz) | 118 | 48 | 2,403 |
+| [863](results/focused/webcodecsh264decoder.json.gz) | 136 | 50 | 2,527 |
+| [865](results/focused/webcodecsvideoencoder.json.gz) | 259 | 94 | 3,315 |
+| [866](results/focused/webcodecsvideocolors.json.gz) | 267 | 96 | 3,323 |
 
-No WebCodecs URL is lost and none crashes. The three lost URLs are the intermittent `idbtransaction-oncomplete` pages described above. The 213 video codec pages gave the same outcomes in four runs of stage 862. With `dom_webcodecs_h264_enabled` off, 651 pages, including all of `webcodecs`, had the same outcomes at stage 859 as at stage 858.
+No WebCodecs URL is lost and none crashes. The three lost URLs are the intermittent `idbtransaction-oncomplete` pages described above. The 213 video codec pages gave the same outcomes in four runs of stage 866. With `dom_webcodecs_h264_enabled` off, 651 pages, including all of `webcodecs`, had the same outcomes at stage 863 as at stage 862.
 
 To replay a pair, pass `--media-stack gstreamer` to `replay_servo.py --build`. The results depend on the installed plugins. These had `vpx`, `aom`, `libav`, `openh264` and `x264`. The H.264 encoders and decoders may need patent licences, and `x264` is GPL, so `openh264enc` is preferred to it.
 
