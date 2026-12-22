@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_dashboard import build, write
+from servo_dashboard import build, estimate, write
 from servo_score import PINS, RESULTS
 
 
@@ -25,6 +25,15 @@ def count(cell):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_estimate_counts_each_url_once_and_only_after_the_full_run(self):
+        results = {"a": "FAIL", "b": "PASS", "c": "PASS", "d": "FAIL"}
+        measured = [{"from": n, "to": n} for n in (1, 2, 3, 4)]
+        # The full run already covers the first pair, and the last is beyond the estimate.
+        statuses = [{"d": "PASS"}, {"a": "PASS", "b": "CRASH"}, {"a": "PASS", "b": "PASS"}, {"c": "FAIL"}]
+        self.assertEqual(estimate(results, 1, 3, measured, statuses),
+                         {"a": "PASS", "b": "PASS", "c": "PASS", "d": "FAIL"})
+        self.assertEqual(results["a"], "FAIL")
+
     def test_saved_results_add_up(self):
         data = build()
         latest = data["runs"][-1]
@@ -82,6 +91,11 @@ class DashboardTests(unittest.TestCase):
                           for row in data["focused"]},
                          {name: [count(cell) for cell in cells]
                           for name, cells in table("focused.md", "| [").items()})
+
+        expected = data["estimate"]
+        self.assertEqual(expected["passed"], latest["passed"] + expected["gains"] - expected["losses"])
+        self.assertEqual(expected["name"], PINS["patches"][-1]["name"])
+        self.assertTrue(all("estimated" in run for run in data["runs"][1:]))
 
         with tempfile.TemporaryDirectory() as folder:
             write(Path(folder), data)
