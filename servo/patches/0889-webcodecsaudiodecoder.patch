@@ -1,0 +1,1113 @@
+Subject: [PATCH] servo: Add AudioDecoder for PCM and G.711
+
+diff --git a/components/script/dom/bindings/mod.rs b/components/script/dom/bindings/mod.rs
+index 09ebc13607abf273dc3fdd4718ed1e7138a82915..46c81618a14f95ca3ef00276d853c5999ab1b947 100644
+--- a/components/script/dom/bindings/mod.rs
++++ b/components/script/dom/bindings/mod.rs
+@@ -139,7 +139,7 @@ pub(crate) mod buffer_source {
+         Constructor, HeapBufferSource, byte_size, create_array_buffer_with_size,
+         create_buffer_source, create_buffer_source_with_constructor,
+         create_heap_buffer_source_with_length, get_buffer_source_copy, get_buffer_source_mut_slice,
+-        get_buffer_source_slice,
++        get_buffer_source_slice, is_buffer_source_detached,
+     };
+ }
+ pub(crate) mod cell;
+diff --git a/components/script/dom/webcodecs/audiodata.rs b/components/script/dom/webcodecs/audiodata.rs
+index d08e5294a41ad92cfbe32a1a5ac76bd702ecac2b..8a13b7f0579e4138b58d54b335597f369df933a6 100644
+--- a/components/script/dom/webcodecs/audiodata.rs
++++ b/components/script/dom/webcodecs/audiodata.rs
+@@ -52,6 +52,14 @@ impl AudioData {
+         }
+     }
+ 
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        media: SerializableAudioData,
++    ) -> DomRoot<AudioData> {
++        Self::new_with_proto(cx, global, None, media)
++    }
++
+     fn new_with_proto(
+         cx: &mut JSContext,
+         global: &GlobalScope,
+diff --git a/components/script/dom/webcodecs/audiodecoder.rs b/components/script/dom/webcodecs/audiodecoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2cc23f1f10279ae743b3bb5d79b1de2b2ce77ba
+--- /dev/null
++++ b/components/script/dom/webcodecs/audiodecoder.rs
+@@ -0,0 +1,465 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsapi::JSObject;
++use js::rust::HandleObject;
++use js::typedarray::ArrayBufferU8;
++use script_bindings::callback::{ExceptionHandling, TracedCallback};
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use script_bindings::trace::RootedTraceableBox;
++use servo_constellation_traits::SerializableEncodedChunk;
++use stylo_atoms::Atom;
++
++use crate::dom::audiodata::AudioData;
++use crate::dom::bindings::buffer_source::{
++    create_buffer_source, get_buffer_source_copy, is_buffer_source_detached,
++};
++use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::{
++    AudioDataOutputCallback, AudioDecoderConfig, AudioDecoderInit, AudioDecoderMethods,
++    AudioDecoderSupport, CodecState, WebCodecsErrorCallback,
++};
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::codecqueue::{CodecQueue, ControlMessage};
++use crate::dom::domexception::{DOMErrorName, DOMException};
++use crate::dom::encodedaudiochunk::EncodedAudioChunk;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::pcm::PcmDecoder;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::realms::enter_auto_realm;
++
++/// <https://www.w3.org/TR/webcodecs/#audiodecoder-interface>
++#[dom_struct]
++pub(crate) struct AudioDecoder {
++    eventtarget: EventTarget,
++    /// The internal slots for the state and the control message queue. A message to
++    /// configure this contains `None` if the configuration is not supported.
++    queue: CodecQueue<Option<PcmDecoder>>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-codec-implementation-slot>
++    decoder: Cell<Option<PcmDecoder>>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-output-callback-slot>
++    output_callback: TracedCallback<AudioDataOutputCallback>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-error-callback-slot>
++    error_callback: TracedCallback<WebCodecsErrorCallback>,
++}
++
++impl AudioDecoder {
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    fn new_inherited(init: &AudioDecoderInit) -> AudioDecoder {
++        AudioDecoder {
++            eventtarget: EventTarget::new_inherited(),
++            queue: CodecQueue::new(),
++            decoder: Cell::new(None),
++            output_callback: init.output.clone(),
++            error_callback: init.error.clone(),
++        }
++    }
++
++    /// Queue a task for the steps of a control message that involve
++    /// `[[codec implementation]]`. It does nothing if there is a reset before it runs.
++    ///
++    /// The task source stands in for `[[codec work queue]]`: tasks run in order, so
++    /// the outputs of a chunk precede the results of any later control message.
++    fn queue_codec_work(&self, steps: impl FnOnce(&AudioDecoder, &mut JSContext) + Send + 'static) {
++        let this = Trusted::new(self);
++        let generation = self.queue.generation();
++        self.global()
++            .task_manager()
++            .codec_task_source()
++            .queue(task!(codec_work: move |cx| {
++                let this = this.root();
++                if this.queue.generation() == generation {
++                    steps(&this, cx);
++                }
++            }));
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#process-the-control-message-queue>
++    fn process_control_message_queue(&self) {
++        while let Some(message) = self.queue.next_message() {
++            match message {
++                ControlMessage::Configure(decoder) => {
++                    // Step 1. Assign true to [[message queue blocked]].
++                    self.queue.set_blocked(true);
++
++                    // Step 2. Enqueue the following steps to [[codec work queue]]
++                    self.queue_codec_work(move |this, cx| this.configure_codec(cx, decoder));
++                },
++                ControlMessage::Decode(chunk) => {
++                    // Step 1. If [[codec saturated]] equals true, return "not processed".
++                    // Step 2. If decoding chunk will cause the [[codec implementation]] to
++                    // become saturated, assign true to [[codec saturated]].
++                    // NOTE: The PCM decoder is never saturated.
++
++                    // Step 3. Decrement [[decodeQueueSize]] and run the Schedule Dequeue Event
++                    // algorithm.
++                    self.queue.decrement_size();
++                    self.schedule_dequeue_event();
++
++                    // Step 4. Enqueue the following steps to the [[codec work queue]]
++                    self.queue_codec_work(move |this, cx| this.decode_chunk(cx, chunk));
++                },
++                ControlMessage::Flush => {
++                    // Step 1. Enqueue the following steps to the [[codec work queue]]
++                    // NOTE: The PCM decoder has no internal pending outputs.
++                    self.queue_codec_work(|this, cx| this.queue.finish_flush(cx));
++                },
++            }
++        }
++    }
++
++    /// Step 2 of running a control message to configure the decoder.
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-configure>
++    fn configure_codec(&self, cx: &mut JSContext, decoder: Option<PcmDecoder>) {
++        // Step 2.1. Let supported be the result of running the Check Configuration Support
++        // algorithm with config.
++        // Step 2.2. If supported is false, queue a task to run the Close AudioDecoder algorithm
++        // with NotSupportedError and abort these steps.
++        if decoder.is_none() {
++            let _ = self.close_audio_decoder(
++                cx,
++                DOMErrorName::NotSupportedError,
++                "The audio configuration is not supported",
++            );
++            return;
++        }
++
++        // Step 2.3. If needed, assign [[codec implementation]] with an implementation supporting
++        // config.
++        // Step 2.4. Configure [[codec implementation]] with config.
++        // Step 2.5. Assign [[priming samples to discard]] with the number of priming samples
++        // indicated by config.description.
++        // NOTE: None of the supported codecs have priming samples.
++        self.decoder.set(decoder);
++
++        // Step 2.6.1. Assign false to [[message queue blocked]].
++        self.queue.set_blocked(false);
++
++        // Step 2.6.2. Queue a task to Process the control message queue.
++        self.queue_codec_work(|this, _| this.process_control_message_queue());
++    }
++
++    /// Step 4 of running a control message to decode a chunk.
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-decode>
++    fn decode_chunk(&self, cx: &mut JSContext, chunk: SerializableEncodedChunk) {
++        // Step 4.2. Attempt to use [[codec implementation]] to decode the chunk.
++        let output = self
++            .decoder
++            .get()
++            .ok_or(())
++            .and_then(|decoder| decoder.decode(&chunk));
++
++        match output {
++            // Step 4.3. If decoding results in an error, queue a task to run the Close
++            // AudioDecoder algorithm with EncodingError and return.
++            Err(()) => {
++                let _ = self.close_audio_decoder(
++                    cx,
++                    DOMErrorName::EncodingError,
++                    "The chunk does not contain a whole number of audio frames",
++                );
++            },
++            // Step 4.6. If decoded outputs is not empty, queue a task to run the Output AudioData
++            // algorithm with decoded outputs.
++            // <https://www.w3.org/TR/webcodecs/#output-audiodata>
++            Ok(Some(output)) => {
++                let data = AudioData::new(cx, &self.global(), output);
++                let callback = self.output_callback.root(cx);
++                let _ = callback.Call__(cx, &data, ExceptionHandling::Report);
++            },
++            Ok(None) => {},
++        }
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#audiodecoder-schedule-dequeue-event>
++    fn schedule_dequeue_event(&self) {
++        // Step 1. If [[dequeue event scheduled]] equals true, return.
++        // Step 2. Assign true to [[dequeue event scheduled]].
++        if !self.queue.start_dequeue_event() {
++            return;
++        }
++
++        // Step 3. Queue a task to run the following steps
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .codec_task_source()
++            .queue(task!(dequeue_event: move |cx| {
++                let this = this.root();
++                // Step 3.1. Fire a simple event named dequeue at this.
++                this.upcast::<EventTarget>().fire_event(cx, Atom::from("dequeue"));
++                // Step 3.2. Assign false to [[dequeue event scheduled]].
++                this.queue.finish_dequeue_event();
++            }));
++    }
++
++    /// Returns the exception that pending flushes were rejected with.
++    ///
++    /// <https://www.w3.org/TR/webcodecs/#reset-audiodecoder>
++    fn reset_audio_decoder(
++        &self,
++        cx: &mut JSContext,
++        error_name: DOMErrorName,
++        message: &str,
++    ) -> Fallible<DomRoot<DOMException>> {
++        // Step 1. If [[state]] is "closed", throw an InvalidStateError.
++        // Step 2. Set [[state]] to "unconfigured".
++        // Step 3. Signal [[codec implementation]] to cease producing output for the previous
++        // configuration.
++        // Step 4. Remove all control messages from the [[control message queue]].
++        // Step 5. If [[decodeQueueSize]] is greater than zero:
++        // Step 5.1. Set [[decodeQueueSize]] to zero.
++        if self.queue.reset()? {
++            // Step 5.2. Run the Schedule Dequeue Event algorithm.
++            self.schedule_dequeue_event();
++        }
++
++        // Step 6. For each promise in [[pending flush promises]]:
++        // Step 6.1. Reject promise with exception.
++        // Step 6.2. Remove promise from [[pending flush promises]].
++        let exception =
++            DOMException::new_with_custom_message(cx, &self.global(), error_name, message.into());
++        for promise in self.queue.take_flush_promises(cx) {
++            promise.reject_native(cx, &exception);
++        }
++        Ok(exception)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#close-audiodecoder>
++    fn close_audio_decoder(
++        &self,
++        cx: &mut JSContext,
++        error_name: DOMErrorName,
++        message: &str,
++    ) -> ErrorResult {
++        // Step 1. Run the Reset AudioDecoder algorithm with exception.
++        let exception = self.reset_audio_decoder(cx, error_name, message)?;
++
++        // Step 2. Set [[state]] to "closed".
++        self.queue.close();
++
++        // Step 3. Clear [[codec implementation]] and release associated system resources.
++        self.decoder.set(None);
++
++        // Step 4. If exception is not an AbortError DOMException, invoke the [[error callback]]
++        // with exception.
++        if error_name != DOMErrorName::AbortError {
++            let callback = self.error_callback.root(cx);
++            let _ = callback.Call__(cx, &exception, ExceptionHandling::Report);
++        }
++        Ok(())
++    }
++}
++
++impl AudioDecoderMethods<crate::DomTypeHolder> for AudioDecoder {
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-audiodecoder>
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        init: &AudioDecoderInit,
++    ) -> DomRoot<AudioDecoder> {
++        reflect_dom_object_with_proto(
++            cx,
++            Box::new(AudioDecoder::new_inherited(init)),
++            global,
++            proto,
++        )
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-state>
++    fn State(&self) -> CodecState {
++        self.queue.state()
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-decodequeuesize>
++    fn DecodeQueueSize(&self) -> u32 {
++        self.queue.size()
++    }
++
++    // <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-ondequeue>
++    event_handler!(dequeue, GetOndequeue, SetOndequeue);
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-configure>
++    fn Configure(&self, cx: &mut JSContext, config: &AudioDecoderConfig) -> ErrorResult {
++        // Step 1. If config is not a valid AudioDecoderConfig, throw a TypeError.
++        check_valid_config(cx, config)?;
++
++        // Step 2. If [[state]] is "closed", throw an InvalidStateError.
++        // Step 3. Set [[state]] to "configured".
++        // Step 4. Set [[key chunk required]] to true.
++        // Step 5. Queue a control message to configure the decoder with config.
++        self.queue.configure(decoder_for_config(config))?;
++
++        // Step 6. Process the control message queue.
++        self.process_control_message_queue();
++        Ok(())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-decode>
++    fn Decode(&self, chunk: &EncodedAudioChunk) -> ErrorResult {
++        // Step 1. If [[state]] is not "configured", throw an InvalidStateError.
++        // Step 2. If [[key chunk required]] is true, check that chunk is a key chunk.
++        // Step 3. Increment [[decodeQueueSize]].
++        // Step 4. Queue a control message to decode the chunk.
++        self.queue.decode(chunk.chunk().clone())?;
++
++        // Step 5. Process the control message queue.
++        self.process_control_message_queue();
++        Ok(())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-flush>
++    fn Flush(&self, cx: &mut JSContext) -> RootedPromise {
++        // Step 1. If [[state]] is not "configured", return a promise rejected with
++        // InvalidStateError DOMException.
++        // Step 2. Set [[key chunk required]] to true.
++        // Step 3. Let promise be a new Promise.
++        // Step 4. Append promise to [[pending flush promises]].
++        // Step 5. Queue a control message to flush the codec with promise.
++        let promise = self.queue.flush(cx, &self.global());
++
++        // Step 6. Process the control message queue.
++        self.process_control_message_queue();
++
++        // Step 7. Return promise.
++        promise
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-reset>
++    fn Reset(&self, cx: &mut JSContext) -> ErrorResult {
++        self.reset_audio_decoder(cx, DOMErrorName::AbortError, "The decoder was reset")
++            .map(|_| ())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-close>
++    fn Close(&self, cx: &mut JSContext) -> ErrorResult {
++        self.close_audio_decoder(cx, DOMErrorName::AbortError, "The decoder was closed")
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-isconfigsupported>
++    fn IsConfigSupported(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        config: &AudioDecoderConfig,
++    ) -> RootedPromise {
++        // Step 2. Let p be a new Promise.
++        let promise = Promise::new(cx, global);
++
++        // Step 1. If config is not a valid AudioDecoderConfig, return a promise rejected with
++        // TypeError.
++        if let Err(error) = check_valid_config(cx, config) {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 4.1. Let supported be the result of running the Check Configuration Support
++        // algorithm with config.
++        let supported = decoder_for_config(config).is_some();
++
++        // Step 4.2. Queue a task to run the following steps
++        // NOTE: The members of config are copied now, since script can change the description
++        // before the task runs.
++        let codec = String::from(config.codec.str());
++        let sample_rate = config.sampleRate;
++        let number_of_channels = config.numberOfChannels;
++        let description = config
++            .description
++            .as_ref()
++            .map(|description| get_buffer_source_copy(description.into()));
++        let trusted_promise = TrustedPromise::new(&promise);
++        global.task_manager().codec_task_source().queue(
++            task!(resolve_is_config_supported: move |cx| {
++                let promise = trusted_promise.root(cx);
++                let mut realm = enter_auto_realm(cx, &*promise);
++                let cx = &mut realm.current_realm();
++
++                // Step 4.2.1. Let decoderSupport be a newly constructed AudioDecoderSupport
++                // Step 4.2.1.1. Set config to the result of running the Clone Configuration
++                // algorithm with config.
++                let description = match description {
++                    Some(bytes) => {
++                        rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
++                        let Ok(buffer) =
++                            create_buffer_source::<ArrayBufferU8>(cx, &bytes, buffer.handle_mut())
++                        else {
++                            promise.reject_error(cx, Error::JSFailed);
++                            return;
++                        };
++                        Some(ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer))
++                    },
++                    None => None,
++                };
++                let decoder_support = RootedTraceableBox::new(AudioDecoderSupport {
++                    config: Some(AudioDecoderConfig {
++                        codec: DOMString::from(codec),
++                        sampleRate: sample_rate,
++                        numberOfChannels: number_of_channels,
++                        description,
++                    }),
++                    // Step 4.2.1.2. Set supported to supported.
++                    supported: Some(supported),
++                });
++
++                // Step 4.2.2. Resolve p with decoderSupport.
++                promise.resolve_native(cx, &decoder_support);
++            }),
++        );
++
++        // Step 5. Return p.
++        promise
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#valid-audiodecoderconfig>
++fn check_valid_config(cx: &mut JSContext, config: &AudioDecoderConfig) -> ErrorResult {
++    // Step 1. If codec is empty after stripping leading and trailing ASCII whitespace, return
++    // false.
++    if config
++        .codec
++        .str()
++        .chars()
++        .all(|character| character.is_ascii_whitespace())
++    {
++        return Err(Error::Type(c"codec must not be empty".to_owned()));
++    }
++
++    // Step 2. If description is detached, return false.
++    if let Some(description) = &config.description &&
++        is_buffer_source_detached(cx, description)
++    {
++        return Err(Error::Type(c"description must not be detached".to_owned()));
++    }
++
++    // Step 3. If sampleRate or numberOfChannels are equal to zero, return false.
++    if config.sampleRate == 0 || config.numberOfChannels == 0 {
++        return Err(Error::Type(
++            c"sampleRate and numberOfChannels must be positive".to_owned(),
++        ));
++    }
++
++    // Step 4. Return true.
++    Ok(())
++}
++
++/// Returns `None` if the configuration is not supported.
++///
++/// <https://www.w3.org/TR/webcodecs/#check-configuration-support>
++fn decoder_for_config(config: &AudioDecoderConfig) -> Option<PcmDecoder> {
++    PcmDecoder::new(
++        &config.codec.str(),
++        config.sampleRate,
++        config.numberOfChannels,
++    )
++}
+diff --git a/components/script/dom/webcodecs/codecqueue.rs b/components/script/dom/webcodecs/codecqueue.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f4841464be749542405e09ccf8e3f0063a2d724
+--- /dev/null
++++ b/components/script/dom/webcodecs/codecqueue.rs
+@@ -0,0 +1,248 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::collections::VecDeque;
++
++use js::context::JSContext;
++use script_bindings::cell::DomRefCell;
++use servo_constellation_traits::SerializableEncodedChunk;
++
++use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::CodecState;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++
++/// <https://www.w3.org/TR/webcodecs/#control-message>
++#[derive(JSTraceable, MallocSizeOf)]
++pub(crate) enum ControlMessage<Config> {
++    Configure(Config),
++    Decode(#[no_trace] SerializableEncodedChunk),
++    /// Flushes complete in order, so this is for the first pending flush promise.
++    Flush,
++}
++
++/// The control message queue of a decoder, and the internal slots that decide
++/// what can be added to it and when it is processed.
++///
++/// This does not know how messages are run. The decoder takes them from
++/// [`CodecQueue::next_message`] and reports back when they have an effect here.
++/// <https://www.w3.org/TR/webcodecs/#codec-processing-model>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct CodecQueue<Config> {
++    /// `[[state]]`
++    state: Cell<CodecState>,
++    /// `[[control message queue]]`
++    messages: DomRefCell<VecDeque<ControlMessage<Config>>>,
++    /// `[[message queue blocked]]`
++    blocked: Cell<bool>,
++    /// `[[key chunk required]]`
++    key_chunk_required: Cell<bool>,
++    /// `[[decodeQueueSize]]`
++    size: Cell<u32>,
++    /// `[[dequeue event scheduled]]`
++    dequeue_event_scheduled: Cell<bool>,
++    /// `[[pending flush promises]]`
++    pending_flush_promises: DomRefCell<VecDeque<TracedPromise>>,
++    /// The number of resets so far. Work that was started before the last one
++    /// must not have any effect.
++    generation: Cell<u64>,
++}
++
++impl<Config> CodecQueue<Config> {
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn new() -> Self {
++        CodecQueue {
++            state: Cell::new(CodecState::Unconfigured),
++            messages: Default::default(),
++            blocked: Cell::new(false),
++            key_chunk_required: Cell::new(true),
++            size: Cell::new(0),
++            dequeue_event_scheduled: Cell::new(false),
++            pending_flush_promises: Default::default(),
++            generation: Cell::new(0),
++        }
++    }
++
++    pub(crate) fn state(&self) -> CodecState {
++        self.state.get()
++    }
++
++    pub(crate) fn size(&self) -> u32 {
++        self.size.get()
++    }
++
++    pub(crate) fn generation(&self) -> u64 {
++        self.generation.get()
++    }
++
++    /// Steps 2 to 5 of <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-configure>
++    pub(crate) fn configure(&self, config: Config) -> ErrorResult {
++        // Step 2. If [[state]] is "closed", throw an InvalidStateError.
++        if self.state.get() == CodecState::Closed {
++            return Err(closed_error());
++        }
++
++        // Step 3. Set [[state]] to "configured".
++        self.state.set(CodecState::Configured);
++
++        // Step 4. Set [[key chunk required]] to true.
++        self.key_chunk_required.set(true);
++
++        // Step 5. Queue a control message to configure the decoder with config.
++        self.messages
++            .borrow_mut()
++            .push_back(ControlMessage::Configure(config));
++        Ok(())
++    }
++
++    /// Steps 1 to 4 of <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-decode>
++    pub(crate) fn decode(&self, chunk: SerializableEncodedChunk) -> ErrorResult {
++        // Step 1. If [[state]] is not "configured", throw an InvalidStateError.
++        if self.state.get() != CodecState::Configured {
++            return Err(not_configured_error());
++        }
++
++        // Step 2. If [[key chunk required]] is true:
++        // Step 2.1. If chunk.[[type]] is not key, throw a DataError.
++        // Step 2.3. Otherwise, assign false to [[key chunk required]].
++        if self.key_chunk_required.get() {
++            if !chunk.is_key {
++                return Err(Error::Data(Some("A key chunk is required".to_owned())));
++            }
++            self.key_chunk_required.set(false);
++        }
++
++        // Step 3. Increment [[decodeQueueSize]].
++        self.size.set(self.size.get() + 1);
++
++        // Step 4. Queue a control message to decode the chunk.
++        self.messages
++            .borrow_mut()
++            .push_back(ControlMessage::Decode(chunk));
++        Ok(())
++    }
++
++    /// Steps 1 to 5 of <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-flush>
++    pub(crate) fn flush(&self, cx: &mut JSContext, global: &GlobalScope) -> RootedPromise {
++        // Step 3. Let promise be a new Promise.
++        let promise = Promise::new(cx, global);
++
++        // Step 1. If [[state]] is not "configured", return a promise rejected with
++        // InvalidStateError DOMException.
++        if self.state.get() != CodecState::Configured {
++            promise.reject_error(cx, not_configured_error());
++            return promise;
++        }
++
++        // Step 2. Set [[key chunk required]] to true.
++        self.key_chunk_required.set(true);
++
++        // Step 4. Append promise to [[pending flush promises]].
++        self.pending_flush_promises
++            .borrow_mut()
++            .push_back(promise.to_traced());
++
++        // Step 5. Queue a control message to flush the codec with promise.
++        self.messages.borrow_mut().push_back(ControlMessage::Flush);
++        promise
++    }
++
++    /// Dequeue the first message, unless the queue is blocked.
++    /// <https://www.w3.org/TR/webcodecs/#process-the-control-message-queue>
++    pub(crate) fn next_message(&self) -> Option<ControlMessage<Config>> {
++        if self.blocked.get() {
++            return None;
++        }
++        self.messages.borrow_mut().pop_front()
++    }
++
++    /// Set `[[message queue blocked]]`.
++    pub(crate) fn set_blocked(&self, blocked: bool) {
++        self.blocked.set(blocked);
++    }
++
++    /// Decrement `[[decodeQueueSize]]`, because a decode message is being run.
++    pub(crate) fn decrement_size(&self) {
++        self.size.set(self.size.get() - 1);
++    }
++
++    /// Assign `true` to `[[dequeue event scheduled]]` and return whether it was `false`.
++    pub(crate) fn start_dequeue_event(&self) -> bool {
++        !self.dequeue_event_scheduled.replace(true)
++    }
++
++    /// Assign `false` to `[[dequeue event scheduled]]`.
++    pub(crate) fn finish_dequeue_event(&self) {
++        self.dequeue_event_scheduled.set(false);
++    }
++
++    /// The last steps of running a flush message, after any outputs were emitted.
++    /// <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-flush>
++    pub(crate) fn finish_flush(&self, cx: &mut JSContext) {
++        // Remove promise from [[pending flush promises]].
++        let promise = self
++            .pending_flush_promises
++            .borrow_mut()
++            .pop_front()
++            .map(|promise| promise.root(cx));
++
++        // Resolve promise.
++        if let Some(promise) = promise {
++            promise.resolve_native(cx, &());
++        }
++    }
++
++    /// Steps 1 to 5 of <https://www.w3.org/TR/webcodecs/#reset-audiodecoder>
++    ///
++    /// Returns whether to run the Schedule Dequeue Event algorithm. The caller also
++    /// has to reject the promises from [`CodecQueue::take_flush_promises`].
++    pub(crate) fn reset(&self) -> Fallible<bool> {
++        // Step 1. If [[state]] is "closed", throw an InvalidStateError.
++        if self.state.get() == CodecState::Closed {
++            return Err(closed_error());
++        }
++
++        // Step 2. Set [[state]] to "unconfigured".
++        self.state.set(CodecState::Unconfigured);
++
++        // Step 3. Signal [[codec implementation]] to cease producing output for the previous
++        // configuration.
++        // NOTE: This includes a configure message that is blocking the queue, which will
++        // no longer unblock it.
++        self.generation.set(self.generation.get() + 1);
++        self.blocked.set(false);
++
++        // Step 4. Remove all control messages from the [[control message queue]].
++        self.messages.borrow_mut().clear();
++
++        // Step 5. If [[decodeQueueSize]] is greater than zero:
++        // Step 5.1. Set [[decodeQueueSize]] to zero.
++        // Step 5.2. Run the Schedule Dequeue Event algorithm.
++        Ok(self.size.replace(0) > 0)
++    }
++
++    /// Remove all promises from `[[pending flush promises]]`.
++    pub(crate) fn take_flush_promises(&self, cx: &JSContext) -> Vec<RootedPromise> {
++        self.pending_flush_promises
++            .borrow_mut()
++            .drain(..)
++            .map(|promise| promise.root(cx))
++            .collect()
++    }
++
++    /// Step 2 of <https://www.w3.org/TR/webcodecs/#close-audiodecoder>
++    pub(crate) fn close(&self) {
++        self.state.set(CodecState::Closed);
++    }
++}
++
++fn closed_error() -> Error {
++    Error::InvalidState(Some("The codec is closed".to_owned()))
++}
++
++fn not_configured_error() -> Error {
++    Error::InvalidState(Some("The codec is not configured".to_owned()))
++}
+diff --git a/components/script/dom/webcodecs/encodedaudiochunk.rs b/components/script/dom/webcodecs/encodedaudiochunk.rs
+index 3b58697fe0c8daa93f61a3e10a317b74447a33c0..8625c079dc47cb8c5c8fe79c000bcec29bb6e356 100644
+--- a/components/script/dom/webcodecs/encodedaudiochunk.rs
++++ b/components/script/dom/webcodecs/encodedaudiochunk.rs
+@@ -53,6 +53,10 @@ impl EncodedAudioChunk {
+             proto,
+         )
+     }
++
++    pub(crate) fn chunk(&self) -> &SerializableEncodedChunk {
++        &self.chunk
++    }
+ }
+ 
+ impl EncodedAudioChunkMethods<crate::DomTypeHolder> for EncodedAudioChunk {
+diff --git a/components/script/dom/webcodecs/mod.rs b/components/script/dom/webcodecs/mod.rs
+index 4c3fdb667e17876b3f06325962b2ddc272787a83..3fa0a89420b16fa3b8f5d77c87b9d5c7b9fe3981 100644
+--- a/components/script/dom/webcodecs/mod.rs
++++ b/components/script/dom/webcodecs/mod.rs
+@@ -3,8 +3,11 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ pub(crate) mod audiodata;
++pub(crate) mod audiodecoder;
++pub(crate) mod codecqueue;
+ pub(crate) mod encodedaudiochunk;
+ pub(crate) mod encodedvideochunk;
++pub(crate) mod pcm;
+ pub(crate) mod videocolorspace;
+ pub(crate) mod videoframe;
+ 
+diff --git a/components/script/dom/webcodecs/pcm.rs b/components/script/dom/webcodecs/pcm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..556bdda7102f9802b23e1d652964716695912953
+--- /dev/null
++++ b/components/script/dom/webcodecs/pcm.rs
+@@ -0,0 +1,183 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use bytes::Bytes;
++use servo_constellation_traits::{
++    AudioSampleType, SerializableAudioData, SerializableEncodedChunk,
++};
++
++/// How the samples of a chunk are encoded.
++#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
++enum PcmEncoding {
++    U8,
++    S16,
++    S24,
++    S32,
++    F32,
++    ALaw,
++    ULaw,
++}
++
++impl PcmEncoding {
++    /// Recognize the codec strings of
++    /// <https://www.w3.org/TR/webcodecs-pcm-codec-registration/>,
++    /// <https://www.w3.org/TR/webcodecs-alaw-codec-registration/> and
++    /// <https://www.w3.org/TR/webcodecs-ulaw-codec-registration/>.
++    fn from_codec_string(codec: &str) -> Option<PcmEncoding> {
++        Some(match codec {
++            "pcm-u8" => Self::U8,
++            "pcm-s16" => Self::S16,
++            "pcm-s24" => Self::S24,
++            "pcm-s32" => Self::S32,
++            "pcm-f32" => Self::F32,
++            "alaw" => Self::ALaw,
++            "ulaw" => Self::ULaw,
++            _ => return None,
++        })
++    }
++
++    fn bytes_per_sample(self) -> usize {
++        match self {
++            Self::U8 | Self::ALaw | Self::ULaw => 1,
++            Self::S16 => 2,
++            Self::S24 => 3,
++            Self::S32 | Self::F32 => 4,
++        }
++    }
++
++    /// Convert little-endian samples to a type that `AudioData` supports.
++    fn decode(self, data: &Bytes) -> (AudioSampleType, Bytes) {
++        match self {
++            Self::U8 => (AudioSampleType::U8, data.clone()),
++            Self::S16 => (AudioSampleType::S16, to_native_endian::<2>(data)),
++            Self::S24 => (
++                AudioSampleType::S32,
++                convert(data, |[a, b, c]| {
++                    i32::from_le_bytes([0, a, b, c]).to_ne_bytes()
++                }),
++            ),
++            Self::S32 => (AudioSampleType::S32, to_native_endian::<4>(data)),
++            Self::F32 => (AudioSampleType::F32, to_native_endian::<4>(data)),
++            Self::ALaw => (
++                AudioSampleType::S16,
++                convert(data, |[sample]| decode_alaw(sample).to_ne_bytes()),
++            ),
++            Self::ULaw => (
++                AudioSampleType::S16,
++                convert(data, |[sample]| decode_ulaw(sample).to_ne_bytes()),
++            ),
++        }
++    }
++}
++
++/// A decoder for linear PCM and G.711, which needs no state between chunks.
++#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
++pub(crate) struct PcmDecoder {
++    encoding: PcmEncoding,
++    sample_rate: u32,
++    number_of_channels: u32,
++}
++
++impl PcmDecoder {
++    /// Returns `None` if this does not support the codec.
++    pub(crate) fn new(
++        codec: &str,
++        sample_rate: u32,
++        number_of_channels: u32,
++    ) -> Option<PcmDecoder> {
++        Some(PcmDecoder {
++            encoding: PcmEncoding::from_codec_string(codec)?,
++            sample_rate,
++            number_of_channels,
++        })
++    }
++
++    /// Decode a chunk, which has no output if it is empty. It is an error if the
++    /// chunk does not contain a whole number of frames.
++    pub(crate) fn decode(
++        &self,
++        chunk: &SerializableEncodedChunk,
++    ) -> Result<Option<SerializableAudioData>, ()> {
++        if chunk.data.is_empty() {
++            return Ok(None);
++        }
++        let bytes_per_frame = self
++            .encoding
++            .bytes_per_sample()
++            .checked_mul(self.number_of_channels as usize)
++            .ok_or(())?;
++        if !chunk.data.len().is_multiple_of(bytes_per_frame) {
++            return Err(());
++        }
++        let number_of_frames = u32::try_from(chunk.data.len() / bytes_per_frame).map_err(|_| ())?;
++
++        let (sample_type, data) = self.encoding.decode(&chunk.data);
++        Ok(Some(SerializableAudioData {
++            sample_type,
++            planar: false,
++            sample_rate: self.sample_rate as f32,
++            number_of_frames,
++            number_of_channels: self.number_of_channels,
++            timestamp: chunk.timestamp,
++            data,
++        }))
++    }
++}
++
++/// Convert samples of `N` bytes to samples of `M` bytes.
++fn convert<const N: usize, const M: usize>(
++    data: &[u8],
++    convert_sample: impl Fn([u8; N]) -> [u8; M],
++) -> Bytes {
++    let (samples, _) = data.as_chunks::<N>();
++    let mut converted = Vec::with_capacity(samples.len() * M);
++    for sample in samples {
++        converted.extend_from_slice(&convert_sample(*sample));
++    }
++    converted.into()
++}
++
++/// Share the data if it is in native byte order already.
++fn to_native_endian<const N: usize>(data: &Bytes) -> Bytes {
++    if cfg!(target_endian = "little") {
++        return data.clone();
++    }
++    convert(data, |mut sample: [u8; N]| {
++        sample.reverse();
++        sample
++    })
++}
++
++/// <https://www.itu.int/rec/T-REC-G.711>
++fn decode_alaw(sample: u8) -> i16 {
++    // The even bits are inverted.
++    let sample = sample ^ 0x55;
++    let mantissa = i16::from(sample & 0x0f) << 4;
++    let magnitude = match (sample & 0x70) >> 4 {
++        0 => mantissa + 0x008,
++        exponent => (mantissa + 0x108) << (exponent - 1),
++    };
++    if sample & 0x80 == 0 {
++        -magnitude
++    } else {
++        magnitude
++    }
++}
++
++/// <https://www.itu.int/rec/T-REC-G.711>
++fn decode_ulaw(sample: u8) -> i16 {
++    /// Added to the magnitude before encoding, scaled to 16 bits.
++    const BIAS: i16 = 0x84;
++
++    // All bits are inverted.
++    let sample = !sample;
++    let mantissa = i16::from(sample & 0x0f) << 3;
++    let exponent = (sample & 0x70) >> 4;
++    let magnitude = ((mantissa + BIAS) << exponent) - BIAS;
++    if sample & 0x80 == 0 {
++        magnitude
++    } else {
++        -magnitude
++    }
++}
+diff --git a/components/script/tasks/task_manager.rs b/components/script/tasks/task_manager.rs
+index 1f670ac07aa3425cde9eeeb3092b977e68ddd40b..0dba13b8fec670143acc4eb7352401a8344d5d54 100644
+--- a/components/script/tasks/task_manager.rs
++++ b/components/script/tasks/task_manager.rs
+@@ -135,6 +135,7 @@ impl TaskManager {
+     task_source_functions!(self, bitmap_task_source, Bitmap);
+     task_source_functions!(self, canvas_blob_task_source, Canvas);
+     task_source_functions!(self, clipboard_task_source, Clipboard);
++    task_source_functions!(self, codec_task_source, Codec);
+     #[cfg(feature = "subtlecrypto")]
+     task_source_functions!(self, crypto_task_source, Crypto);
+     task_source_functions!(self, database_access_task_source, DatabaseAccess);
+diff --git a/components/script/tasks/task_source.rs b/components/script/tasks/task_source.rs
+index af9fad40c757fec3b83d8a9b164ffaebb2a2d24f..6ffa7ff1febd15345f9f76918b67ef001e4cfc65 100644
+--- a/components/script/tasks/task_source.rs
++++ b/components/script/tasks/task_source.rs
+@@ -25,6 +25,8 @@ pub(crate) enum TaskSourceName {
+     Bitmap,
+     Canvas,
+     Clipboard,
++    /// <https://www.w3.org/TR/webcodecs/#codec-task-source>
++    Codec,
+     /// <https://w3c.github.io/webcrypto/#dfn-crypto-task-source-0>
+     Crypto,
+     DatabaseAccess,
+@@ -66,6 +68,7 @@ impl From<TaskSourceName> for ScriptThreadEventCategory {
+             TaskSourceName::Bitmap => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::Canvas => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::Clipboard => ScriptThreadEventCategory::ScriptEvent,
++            TaskSourceName::Codec => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::Crypto => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::DatabaseAccess => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::DeferredFetch => ScriptThreadEventCategory::NetworkEvent,
+diff --git a/components/script_bindings/buffer_source.rs b/components/script_bindings/buffer_source.rs
+index f3aa143769021d2a7848a7003408fb0f2c7931ed..1cea9c93128dc4bce03eec7cd3223496f40ae731 100644
+--- a/components/script_bindings/buffer_source.rs
++++ b/components/script_bindings/buffer_source.rs
+@@ -153,6 +153,22 @@ pub fn get_buffer_source_mut_slice<'a>(
+     .unwrap_or_default()
+ }
+ 
++/// <https://webidl.spec.whatwg.org/#buffersource-detached>
++pub fn is_buffer_source_detached(
++    cx: &mut JSContext,
++    source: &ArrayBufferViewOrArrayBuffer,
++) -> bool {
++    // SAFETY: The object is rooted before anything can move it.
++    rooted!(&in(cx) let object = unsafe {
++        match source {
++            ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.underlying_object().get(),
++            ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.underlying_object().get(),
++        }
++    });
++    RootedTraceableBox::new(HeapBufferSource::<ArrayBufferU8>::new(object.handle()))
++        .is_detached_buffer(cx)
++}
++
+ pub fn create_heap_buffer_source_with_length<T>(
+     cx: &mut JSContext,
+     len: u32,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 970a15afa932e75cbb43c75c1d33ceafd32c95c4..e01131f88f2c80278a4cecb84e38f4758d13322c 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -66,6 +66,10 @@ DOMInterfaces = {
+     'no_gc': ['Close', 'CopyTo'],
+ },
+ 
++'AudioDecoder': {
++    'cx': ['Close', 'Configure', 'Flush', 'IsConfigSupported', 'Reset'],
++},
++
+ 'BaseAudioContext': {
+     'cx': ['CreateBuffer', 'CreateConvolver', 'CreateDelay', 'CreateGain', 'CreateOscillator', 'CreatePanner', 'CreatePeriodicWave', 'CreateStereoPanner', 'CreateBiquadFilter', 'CreateIIRFilter', 'CreateAnalyser', 'CreateConstantSource', 'CreateChannelMerger', 'CreateChannelSplitter', 'CreateBufferSource', 'Destination', 'Listener'],
+     'realm': ['DecodeAudioData', 'Resume'],
+diff --git a/components/script_bindings/webidls/AudioDecoder.webidl b/components/script_bindings/webidls/AudioDecoder.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..6baa69ab0b79d4cc04f26c53edd410edc3e91b0d
+--- /dev/null
++++ b/components/script_bindings/webidls/AudioDecoder.webidl
+@@ -0,0 +1,53 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://www.w3.org/TR/webcodecs/#audiodecoder-interface
++
++[Exposed=(Window,DedicatedWorker), SecureContext, Pref="dom_webcodecs_enabled"]
++interface AudioDecoder : EventTarget {
++  constructor(AudioDecoderInit init);
++
++  readonly attribute CodecState state;
++  readonly attribute unsigned long decodeQueueSize;
++  attribute EventHandler ondequeue;
++
++  [Throws] undefined configure(AudioDecoderConfig config);
++  [Throws] undefined decode(EncodedAudioChunk chunk);
++  Promise<undefined> flush();
++  [Throws] undefined reset();
++  [Throws] undefined close();
++
++  static Promise<AudioDecoderSupport> isConfigSupported(AudioDecoderConfig config);
++};
++
++dictionary AudioDecoderInit {
++  required AudioDataOutputCallback output;
++  required WebCodecsErrorCallback error;
++};
++
++callback AudioDataOutputCallback = undefined(AudioData output);
++
++// https://www.w3.org/TR/webcodecs/#audio-decoder-support
++dictionary AudioDecoderSupport {
++  boolean supported;
++  AudioDecoderConfig config;
++};
++
++// https://www.w3.org/TR/webcodecs/#audio-decoder-config
++dictionary AudioDecoderConfig {
++  required DOMString codec;
++  required [EnforceRange] unsigned long sampleRate;
++  required [EnforceRange] unsigned long numberOfChannels;
++  /*AllowShared*/BufferSource description;
++};
++
++// https://www.w3.org/TR/webcodecs/#enumdef-codecstate
++enum CodecState {
++  "unconfigured",
++  "configured",
++  "closed"
++};
++
++// https://www.w3.org/TR/webcodecs/#callbackdef-webcodecserrorcallback
++callback WebCodecsErrorCallback = undefined(DOMException error);
