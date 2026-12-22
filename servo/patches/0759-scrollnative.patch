@@ -1,0 +1,416 @@
+Subject: [PATCH] servo: Animate CSSOM scrolling in the native frame loop
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index fd466af96d77a1c504676a000531ca09187be45a..db5d1e3806e3a60f8148555da9a02c63973d8f5d 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -98,6 +98,8 @@ use style::stylist::Stylist;
+ use stylo_atoms::Atom;
+ use time::Duration as TimeDuration;
+ use url::{Host, Position};
++use webrender_api::ExternalScrollId;
++use webrender_api::units::LayoutVector2D;
+ 
+ use crate::css::stylesheet_loader::StylesheetContextId;
+ use crate::css::stylesheet_set::StylesheetSetRef;
+@@ -413,6 +415,35 @@ impl PendingScrollEvent {
+     }
+ }
+ 
++/// A running CSSOM View smooth scroll, sampled on rendering updates.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct SmoothScroll {
++    target: Dom<EventTarget>,
++    #[no_trace]
++    id: ExternalScrollId,
++    #[no_trace]
++    from: LayoutVector2D,
++    #[no_trace]
++    to: LayoutVector2D,
++    #[no_trace]
++    started: CrossProcessInstant,
++}
++
++impl SmoothScroll {
++    /// <https://drafts.csswg.org/cssom-view/#concept-smooth-scroll>
++    fn position(&self, now: CrossProcessInstant) -> LayoutVector2D {
++        // CSSOM View leaves the duration and timing function to the user agent.
++        // Use a monotonic ease-out and land exactly on the requested offset.
++        let progress = (now - self.started).as_seconds_f32() / 0.25;
++        if progress >= 1.0 {
++            return self.to;
++        }
++        self.from
++            .lerp(self.to, 1.0 - (1.0 - progress.max(0.0)).powi(3))
++    }
++}
++
+ /// Reasons why a [`Document`] might need a rendering update that is otherwise
+ /// untracked via other [`Document`] properties.
+ #[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf)]
+@@ -734,6 +765,8 @@ pub(crate) struct Document {
+     /// > Each Document has an associated list of pending scroll events, which stores
+     /// > pairs of (EventTarget, DOMString), initially empty.
+     pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
++    /// Only boxes with an outstanding animation have a record.
++    smooth_scrolls: DomRefCell<Vec<SmoothScroll>>,
+     /// A pending traversal must not undo a later viewport scroll. Count
+     /// actual changes before scroll events are coalesced for dispatch.
+     viewport_scroll_generation: Cell<u64>,
+@@ -1875,15 +1908,94 @@ impl Document {
+         }
+     }
+ 
++    pub(crate) fn is_smooth_scrolling(&self, target: &EventTarget) -> bool {
++        self.smooth_scrolls
++            .borrow()
++            .iter()
++            .any(|scroll| &*scroll.target == target)
++    }
++
++    pub(crate) fn cancel_smooth_scroll(&self, id: ExternalScrollId) {
++        self.smooth_scrolls
++            .borrow_mut()
++            .retain(|scroll| scroll.id != id);
++    }
++
++    pub(crate) fn start_smooth_scroll(
++        &self,
++        id: ExternalScrollId,
++        element: Option<&Element>,
++        from: LayoutVector2D,
++        to: LayoutVector2D,
++    ) {
++        if from == to {
++            self.cancel_smooth_scroll(id);
++            return;
++        }
++        self.request_frame_if_idle();
++        let mut scrolls = self.smooth_scrolls.borrow_mut();
++        if let Some(scroll) = scrolls.iter_mut().find(|scroll| scroll.id == id) {
++            // Repeated requests for the same destination must not restart the clock.
++            if scroll.to != to {
++                scroll.from = from;
++                scroll.to = to;
++                scroll.started = CrossProcessInstant::now();
++            }
++            return;
++        }
++        let target = element.map_or_else(|| self.upcast::<EventTarget>(), |e| e.upcast());
++        scrolls.push(SmoothScroll {
++            target: Dom::from_ref(target),
++            id,
++            from,
++            to,
++            started: CrossProcessInstant::now(),
++        });
++    }
++
++    /// Sample before scroll events and animation callbacks. Return whether the
++    /// painter needs a frame, allowing the caller to coalesce nested scrolls.
++    pub(crate) fn advance_smooth_scrolls(
++        &self,
++        cx: &mut JSContext,
++        frame_timestamp: CrossProcessInstant,
++    ) -> bool {
++        if self.smooth_scrolls.borrow().is_empty() || self.window.throttled() {
++            return false;
++        }
++
++        let mut needs_frame = false;
++        let mut index = 0;
++        loop {
++            let mut scrolls = self.smooth_scrolls.borrow_mut();
++            let Some(scroll) = scrolls.get(index) else {
++                break;
++            };
++            let target = scroll.target.as_rooted();
++            let element = target.downcast::<Element>();
++            if element
++                .is_some_and(|e| !e.upcast::<Node>().is_connected() || &*e.owner_document() != self)
++            {
++                scrolls.remove(index);
++                continue;
++            }
++
++            let id = scroll.id;
++            let position = scroll.position(frame_timestamp);
++            if position == scroll.to {
++                scrolls.remove(index);
++            } else {
++                index += 1;
++            }
++            drop(scrolls);
++            needs_frame |= self.window.apply_scroll_position(cx, id, position, element);
++        }
++        needs_frame
++    }
++
+     /// <https://drafts.csswg.org/cssom-view/#document-run-the-scroll-steps>
+     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
+         // Step 1: For each scrolling box `box` that was scrolled:
+-        //
+-        // Note: Since scrolling is currently synchronous (no scroll animations /
+-        // smooth scrolling), we consider any box event target that had a scroll
+-        // event to be a box that scrolled. Once scrolling is asynchronous this
+-        // should reflect scrolling targets which have finished their scroll
+-        // animation.
+         let boxes_that_were_scrolled: Vec<_> = self
+             .pending_scroll_events
+             .borrow()
+@@ -1898,6 +2010,10 @@ impl Document {
+             .collect();
+ 
+         for target in boxes_that_were_scrolled.into_iter() {
++            if self.is_smooth_scrolling(&target) {
++                continue;
++            }
++
+             // Step 1.1: If box belongs to a viewport, let doc be the viewport’s associated
+             // Document and target be the viewport. If box belongs to a VisualViewport,
+             // let doc be the VisualViewport’s associated document and target be the
+@@ -2146,10 +2262,20 @@ impl Document {
+         }
+     }
+ 
+-    /// Whether or not this `Document` has any active requestAnimationFrame callbacks
+-    /// registered.
+-    pub(crate) fn has_active_request_animation_frame_callbacks(&self) -> bool {
+-        !self.animation_frame_list.borrow().is_empty()
++    pub(crate) fn needs_animation_frame(&self) -> bool {
++        !self.animation_frame_list.borrow().is_empty() || !self.smooth_scrolls.borrow().is_empty()
++    }
++
++    /// Smooth scrolls and requestAnimationFrame share a single frame request.
++    /// While callbacks are running we are already scheduled.
++    fn request_frame_if_idle(&self) {
++        if !self.running_animation_callbacks.get() && !self.needs_animation_frame() {
++            self.window().send_to_constellation(
++                ScriptToConstellationMessage::ChangeRunningAnimationsState(
++                    AnimationState::AnimationCallbacksPresent,
++                ),
++            );
++        }
+     }
+ 
+     pub(crate) fn is_running_animation_frame_callbacks(&self) -> bool {
+@@ -2161,25 +2287,10 @@ impl Document {
+         let ident = self.animation_frame_ident.get() + 1;
+         self.animation_frame_ident.set(ident);
+ 
+-        let had_animation_frame_callbacks;
+-        {
+-            let mut animation_frame_list = self.animation_frame_list.borrow_mut();
+-            had_animation_frame_callbacks = !animation_frame_list.is_empty();
+-            animation_frame_list.push_back((ident, Some(callback)));
+-        }
+-
+-        // No need to send a `ChangeRunningAnimationsState` if we're running animation callbacks:
+-        // we're guaranteed to already be in the "animation callbacks present" state.
+-        //
+-        // This reduces CPU usage by avoiding needless thread wakeups in the common case of
+-        // repeated rAF.
+-        if !self.running_animation_callbacks.get() && !had_animation_frame_callbacks {
+-            self.window().send_to_constellation(
+-                ScriptToConstellationMessage::ChangeRunningAnimationsState(
+-                    AnimationState::AnimationCallbacksPresent,
+-                ),
+-            );
+-        }
++        self.request_frame_if_idle();
++        self.animation_frame_list
++            .borrow_mut()
++            .push_back((ident, Some(callback)));
+ 
+         ident
+     }
+@@ -2219,7 +2330,7 @@ impl Document {
+         }
+         self.running_animation_callbacks.set(false);
+ 
+-        if self.animation_frame_list.borrow().is_empty() {
++        if !self.needs_animation_frame() {
+             self.window().send_to_constellation(
+                 ScriptToConstellationMessage::ChangeRunningAnimationsState(
+                     AnimationState::AnimationCallbacksAbsent,
+@@ -4780,6 +4891,7 @@ impl Document {
+             container_first_render_times: DomRefCell::new(Default::default()),
+             adopted_stylesheets: Default::default(),
+             pending_scroll_events: Default::default(),
++            smooth_scrolls: Default::default(),
+             viewport_scroll_generation: Cell::new(0),
+             rendering_update_reasons: Default::default(),
+             waiting_on_canvas_image_updates: Cell::new(false),
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index a8c4b7fca223d900bafc55b0176c807187b76506..ca3409faff5aeabcc24dd0b7984be37f3401bbc4 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -1011,9 +1011,12 @@ impl Element {
+ 
+             // Step 1.3: If `position` is not the same as `scrolling box`’s current scroll position, or
+             // `scrolling box` has an ongoing smooth scroll,
+-            //
+-            // TODO: Handle smooth scrolling.
+-            if position != scrolling_box.scroll_position(cx) {
++            if position != scrolling_box.scroll_position(cx) ||
++                scrolling_box
++                    .node()
++                    .owner_doc()
++                    .is_smooth_scrolling(scrolling_box.node().upcast())
++            {
+                 //  ↪ If `scrolling box` is associated with an element
+                 //    Perform a scroll of the element’s scrolling box to `position`,
+                 //    with the `element` as the associated element and `behavior` as the
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 338e9beb2bf63c6fc72096e503e15695a3f92521..eaff83a49e8e7e214d7568de0b8d71d722594b57 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -104,6 +104,7 @@ use style::dom::OpaqueNode;
+ use style::error_reporting::{ContextualParseError, ParseErrorReporter};
+ use style::properties::style_structs::Font;
+ use style::properties::{ComputedValues, PropertyId};
++use style::queries::values::PrefersReducedMotion;
+ use style::selector_parser::{PseudoElement, SelectorParser};
+ use style::str::HTML_SPACE_CHARACTERS;
+ use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
+@@ -111,7 +112,9 @@ use style_traits::CSSPixel;
+ use stylo_atoms::Atom;
+ use time::Duration as TimeDuration;
+ use webrender_api::ExternalScrollId;
+-use webrender_api::units::{DevicePixel, LayoutPixel, LayoutPoint, LayoutRect, LayoutSize};
++use webrender_api::units::{
++    DevicePixel, LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D,
++};
+ 
+ use crate::dom::StatelessWorkletThreadPool;
+ use crate::dom::bindings::callback::RootedCallback;
+@@ -2706,6 +2709,8 @@ impl Window {
+         // the viewport does not have an ongoing smooth scroll, abort these steps.
+         let scroll_offset = self.scroll_offset(cx);
+         if x == scroll_offset.x && y == scroll_offset.y {
++            self.Document()
++                .cancel_smooth_scroll(self.pipeline_id().root_scroll_id());
+             return;
+         }
+ 
+@@ -2730,57 +2735,45 @@ impl Window {
+         x: f32,
+         y: f32,
+         scroll_id: ExternalScrollId,
+-        _behavior: ScrollBehavior,
++        behavior: ScrollBehavior,
+         element: Option<&Element>,
+     ) {
+-        // Step 1. Abort any ongoing smooth scroll for box.
+-        // TODO: Implement this when we have smooth scrolling.
+-
+-        // Step 2. Resolve all pending scroll Promises whose scroll container is box with
+-        // an interrupted scroll result.
+-        // TODO: Implement this when we have smooth scrolling.
+-
+-        // Step 3. Let scrollPromise be a new Promise.
+-        // TODO: Implement this when we have smooth scrolling.
+-
+-        // Step 4. Return scrollPromise, and run the remaining steps in parallel.
+-        // TODO: Implement this when we have smooth scrolling.
+-
+-        // Step 5. If the user agent honors the scroll-behavior property and one of the
+-        // following is true:
+-        // * behavior is "auto" and element is not null and its computed value of the
+-        //   scroll-behavior property is smooth, or
+-        // * behavior is smooth
+-        // then perform a smooth scroll of box to position; otherwise, perform an instant
+-        // scroll of box to position.
+-        //
+-        // TODO(mrobinson, #18709): Add smooth scrolling support to WebRender so that we
+-        // can properly process ScrollBehavior here.
+-        let (reflow_phases_run, _) = self.reflow(
+-            cx,
+-            ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
+-        );
+-        if reflow_phases_run.needs_frame() {
++        // Steps 1-5. A new scroll supersedes an ongoing one for this box.
++        // TODO: Return a promise and resolve it on completion or interruption.
++        let position = LayoutVector2D::new(x, y);
++        let document = self.Document();
++        if behavior == ScrollBehavior::Smooth &&
++            self.layout().device().reduced_motion() == PrefersReducedMotion::NoPreference &&
++            let Some(from) = self.layout().scroll_offset(scroll_id)
++        {
++            document.start_smooth_scroll(scroll_id, element, from, position);
++            return;
++        }
++        document.cancel_smooth_scroll(scroll_id);
++        if self.apply_scroll_position(cx, scroll_id, position, element) {
+             self.paint_api()
+                 .generate_frame(vec![self.webview_id().into()]);
+         }
++    }
+ 
+-        // Step 6. Wait until either the position has finished updating, or scrollPromise
+-        // has been resolved.
+-        // TODO: Implement this when we have smooth scrolling.
+-
+-        // Step 7. If scrollPromise is still in the pending state:
+-        // Step 7.1. If the scroll position changed as a result of this call, emit the
+-        // scrollend event.
++    /// Update layout and schedule scroll events for one instant scroll or
++    /// one sample of a smooth scroll. The caller requests the paint frame.
++    pub(crate) fn apply_scroll_position(
++        &self,
++        cx: &mut JSContext,
++        scroll_id: ExternalScrollId,
++        position: LayoutVector2D,
++        element: Option<&Element>,
++    ) -> bool {
++        let (reflow_phases_run, _) =
++            self.reflow(cx, ReflowGoal::UpdateScrollNode(scroll_id, position));
+         if reflow_phases_run.contains(ReflowPhasesRun::UpdatedScrollNodeOffset) {
+             match element {
+                 Some(element) if !scroll_id.is_root() => element.handle_scroll_event(),
+                 _ => self.Document().handle_viewport_scroll_event(),
+             };
+         }
+-
+-        // Step 7.2. Resolve scrollPromise with a non-interrupted scroll result.
+-        // TODO: Implement this when we have smooth scrolling.
++        reflow_phases_run.needs_frame()
+     }
+ 
+     pub(crate) fn device_pixel_ratio(&self) -> Scale<f32, CSSPixel, DevicePixel> {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 9584fffa6928f26bd837227a8612f8f8dc457b0e..de6e9bd62118b797f555e7c003985ecba2945307 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1216,6 +1216,9 @@ impl ScriptThread {
+             let resized = document.window().run_the_resize_steps(cx);
+ 
+             // > 9. For each doc of docs, run the scroll steps for doc.
++            if document.advance_smooth_scrolls(cx, frame_timestamp) {
++                painters_generating_frames.insert(document.webview_id().into());
++            }
+             document.run_the_scroll_steps(cx);
+ 
+             // > 10. For each doc of docs, evaluate media queries and report changes for doc.
+@@ -1336,7 +1339,7 @@ impl ScriptThread {
+             document.is_fully_active() &&
+                 !document.window().throttled() &&
+                 (document.animation_manager().needs_animation_ticks() ||
+-                    document.has_active_request_animation_frame_callbacks())
++                    document.needs_animation_frame())
+         });
+ 
+         // If we are not running animations and no rendering update is
+@@ -2102,8 +2105,9 @@ impl ScriptThread {
+         // This issue is still open and states that only user scrolls should halt LCP.
+         window.mark_has_dispatched_scroll_event();
+ 
+-        window
+-            .Document()
++        let document = window.Document();
++        document.cancel_smooth_scroll(scroll_states.scrolled_node);
++        document
+             .event_handler()
+             .handle_embedder_scroll_event(scroll_states.scrolled_node);
+     }

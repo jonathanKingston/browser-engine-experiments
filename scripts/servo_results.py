@@ -8,7 +8,7 @@ from pathlib import Path
 
 from parity import changes, same_urls, score
 from replay_interop import status_digest
-from servo_score import PINS, PREVIOUS, RESULTS, reference, url_status
+from servo_score import PINS, PREVIOUS, REBASES, RESULTS, focused_stages, reference, url_status
 
 FOCUS = RESULTS / "focused"
 HEADER = (
@@ -128,15 +128,17 @@ def render():
         "Each row compares two builds on identical URLs. Ranges cover all patches from the first "
         "named stage through the last. Only the combined change was measured for a range. "
         "The runs overlap and vary in scope. "
-        "Use the [full support table](progress.md) for the Ladybird comparison. "
+        "Use the [full support table](progress.md) for the browser comparison. "
         "Priority counts URLs that Chrome Stable and Safari Stable both pass. "
         "A page leaving CRASH can still fail or time out.", "",
-        f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. "
-        f"Later pairs use `{PINS['servo'][:10]}`. "
+        f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. " +
+        " ".join(f"Later pairs through `{r['through']}` use `{r['from'][:10]}`."
+                 for r in REBASES) + " " +
+        f"Current replay uses `{PINS['servo'][:10]}`. "
         "See the [separate upstream comparison](progress.md#focused-rebase-comparison).", "",
         *HEADER,
     ]
-    for previous, stages in comparisons(PINS["patches"]):
+    for previous, stages in comparisons(focused_stages()):
         before, after = load_pair(previous, stages[-1], inventory)
         name = stages[-1]["name"]
         label = name if len(stages) == 1 else f"{stages[0]['name']} – {name}"
@@ -150,13 +152,15 @@ def main():
     group.add_argument("--check", action="store_true")
     group.add_argument("--changes", metavar="STAGE")
     group.add_argument("--urls", metavar="STAGE")
+    group.add_argument("--pair", metavar="STAGE", nargs="?", const=PINS["patches"][-1]["name"],
+                       help="print the two builds of a comparison, by default the last")
     group.add_argument("--save", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     group.add_argument("--compare", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     args = parser.parse_args()
     pair = args.save or args.compare
-    selected = args.urls or args.changes or (pair and pair[0])
+    selected = args.urls or args.changes or args.pair or (pair and pair[0])
     if selected:
-        for previous, stages in comparisons(PINS["patches"]):
+        for previous, stages in comparisons(focused_stages()):
             stage = stages[-1]
             if stage["name"] == selected:
                 break
@@ -164,6 +168,9 @@ def main():
                 parser.error(f"{selected} was measured in the batch ending at {stage['name']}")
         else:
             parser.error(f"Unknown stage {selected}")
+        if args.pair:
+            print(previous, selected)
+            return
         inventory, browsers = reference()
         if pair:
             data = save_pair(Path(pair[1]), Path(pair[2]), [previous, selected])

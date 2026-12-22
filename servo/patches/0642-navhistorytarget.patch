@@ -1,0 +1,194 @@
+Subject: [PATCH] servo: Resolve navigation targets against joint history
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index f8a5237b6a855bf913830cd418fe7ed0592299aa..e205c4acd0e745c3bf38e3908bfdde41a72aca31 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -167,8 +167,8 @@ use servo_constellation_traits::{
+     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
+     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
+     IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior,
+-    NavigationTraversalError, PaintMetricEvent, PortMessageTask, PortTransferInfo,
+-    RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
++    NavigationTraversalError, NavigationTraversalTarget, PaintMetricEvent, PortMessageTask,
++    PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
+     ScriptToConstellationMessage, ScriptTraversalTarget, ScrollStateUpdate, ServiceWorkerAlgorithm,
+     ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
+@@ -4920,14 +4920,14 @@ where
+         target
+     }
+ 
+-    /// Resolve a same-document Navigation API target against the joint
++    /// Resolve a Navigation API target against the joint
+     /// history at the head of the queue. The offset in one frame's entry
+     /// list need not equal the number of steps across all frames.
+     fn direction_to_history_state(
+         &self,
+         request: &SessionHistoryTraversalRequest,
+         pipeline_id: PipelineId,
+-        target: Option<HistoryStateId>,
++        target: NavigationTraversalTarget,
+     ) -> Result<TraversalDirection, NavigationTraversalError> {
+         use NavigationTraversalError::{InvalidState, Security};
+ 
+@@ -4950,21 +4950,74 @@ where
+             TraversalDirection::Back(_) => &history.past,
+             TraversalDirection::Forward(_) => &history.future,
+         };
++        let sandboxed = SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
++        let origin = if target.pipeline_id == pipeline_id {
++            None
++        } else {
++            let origin = pipeline.url.origin();
++            if !origin.is_tuple() ||
++                pipeline
++                    .load_data
++                    .creation_sandboxing_flag_set
++                    .contains(sandboxed)
++            {
++                return Err(Security);
++            }
++            Some(origin)
++        };
++        let mut current = pipeline_id;
+         for (offset, diff) in diffs.iter().rev().enumerate() {
++            let direction = match request.direction {
++                TraversalDirection::Back(_) => TraversalDirection::Back(offset + 1),
++                TraversalDirection::Forward(_) => TraversalDirection::Forward(offset + 1),
++            };
+             let changed_context = match diff {
++                SessionHistoryDiff::BrowsingContext {
++                    browsing_context_id,
++                    old_reloader: NeedsToReload::No(old),
++                    new_reloader: NeedsToReload::No(new),
++                } if *browsing_context_id == context.id => {
++                    // Only cross a contiguous run of live same-origin documents
++                    // in this context. Check both at preflight and on commit.
++                    let origin = origin.as_ref().ok_or(InvalidState)?;
++                    let (from, to) = match direction {
++                        TraversalDirection::Back(_) => (new, old),
++                        TraversalDirection::Forward(_) => (old, new),
++                    };
++                    if *from != current {
++                        return Err(InvalidState);
++                    }
++                    let next = self.pipelines.get(to).ok_or(InvalidState)?;
++                    if next.browsing_context_id != context.id ||
++                        next.webview_id != request.webview_id ||
++                        !Rc::ptr_eq(&next.event_loop, &pipeline.event_loop) ||
++                        &next.url.origin() != origin ||
++                        next.load_data
++                            .creation_sandboxing_flag_set
++                            .contains(sandboxed)
++                    {
++                        return Err(Security);
++                    }
++                    current = *to;
++                    if current == target.pipeline_id && next.history_state_id == target.state_id {
++                        return Ok(direction);
++                    }
++                    continue;
++                },
+                 SessionHistoryDiff::Pipeline {
+                     pipeline_reloader: NeedsToReload::No(id),
+                     old_history_state_id,
+                     new_history_state_id,
+                     ..
+-                } if *id == pipeline_id => match request.direction {
+-                    TraversalDirection::Back(_) if *old_history_state_id == target => {
+-                        return Ok(TraversalDirection::Back(offset + 1));
+-                    },
+-                    TraversalDirection::Forward(_) if Some(*new_history_state_id) == target => {
+-                        return Ok(TraversalDirection::Forward(offset + 1));
+-                    },
+-                    _ => continue,
++                } if *id == current => {
++                    let state = match direction {
++                        TraversalDirection::Back(_) => *old_history_state_id,
++                        TraversalDirection::Forward(_) => Some(*new_history_state_id),
++                    };
++                    if current == target.pipeline_id && state == target.state_id {
++                        return Ok(direction);
++                    }
++                    continue;
+                 },
+                 SessionHistoryDiff::Pipeline {
+                     pipeline_reloader, ..
+@@ -4980,8 +5033,8 @@ where
+                     ..
+                 } => *browsing_context_id,
+             };
+-            // Never cross a document boundary in the initiating context, or
+-            // let a child move an ancestor or sibling via an interleaved step.
++            // Reject unresolved document boundaries. Never let an interleaved
++            // step move an ancestor or sibling of the initiator.
+             if changed_context == context.id {
+                 return Err(InvalidState);
+             }
+@@ -5147,7 +5200,9 @@ where
+ 
+         for (pipeline_id, (history_state_id, url)) in pipeline_changes.drain() {
+             let traversal_id = match traversal_request.source {
+-                HistoryTraversalSource::NavigationApi(id, _) if id == pipeline_id => {
++                HistoryTraversalSource::NavigationApi(id, target)
++                    if id == pipeline_id && target.pipeline_id == id =>
++                {
+                     Some(traversal_request.id.clone())
+                 },
+                 _ => None,
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 93313be79369f1e1c94bb01ae07a10115cb5e877..2d390390ad0eff5a4d9f5b517b6815290ac0bc16 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -20,8 +20,8 @@ use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::HistoryStateId;
+ use servo_constellation_traits::{
+     HistoryTraversalSource, NavigationHistoryBehavior as HistoryBehavior, NavigationTraversalError,
+-    ScriptToConstellationMessage, ScriptTraversalTarget, SessionHistoryTraversalRequest,
+-    StructuredSerializedData, TraversalDirection,
++    NavigationTraversalTarget, ScriptToConstellationMessage, ScriptTraversalTarget,
++    SessionHistoryTraversalRequest, StructuredSerializedData, TraversalDirection,
+ };
+ use servo_url::ServoUrl;
+ use stylo_atoms::Atom;
+@@ -572,7 +572,10 @@ impl NavigationHistory {
+         } else {
+             TraversalDirection::Forward(index - current)
+         };
+-        let target = self.entries.borrow()[index].state_id;
++        let target = NavigationTraversalTarget {
++            pipeline_id: window.pipeline_id(),
++            state_id: self.entries.borrow()[index].state_id,
++        };
+         SessionHistoryTraversalRequest::new(
+             window.webview_id(),
+             direction,
+diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
+index dfa6c5989acdcc7e9c6219cf2e4cb23d960a15a3..384ccead0a7683dd4c0d1116051fd062a22c4d64 100644
+--- a/components/shared/constellation/lib.rs
++++ b/components/shared/constellation/lib.rs
+@@ -210,12 +210,19 @@ pub enum HistoryTraversalSource {
+     Embedder,
+     /// The traversal was triggered from the script event loop.
+     Script,
+-    /// A same-document Navigation API request. The tuple identifies the
+-    /// initiating pipeline and its target state, including the initial state.
+-    NavigationApi(PipelineId, Option<HistoryStateId>),
++    /// The pipeline initiating the traversal and the exact target entry.
++    NavigationApi(PipelineId, NavigationTraversalTarget),
+ }
+ 
+-/// Failure to resolve a same-document Navigation API entry.
++/// A state identifier is scoped to a document. Several adjacent documents
++/// can each have an initial state without a state ID.
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
++pub struct NavigationTraversalTarget {
++    pub pipeline_id: PipelineId,
++    pub state_id: Option<HistoryStateId>,
++}
++
++/// Failure to resolve a Navigation API entry.
+ #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+ pub enum NavigationTraversalError {
+     /// The entry or its originating document is no longer available.

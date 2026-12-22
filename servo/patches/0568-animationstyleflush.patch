@@ -1,0 +1,225 @@
+Subject: [PATCH] servo: Resolve pending styles before reading CSS animation state
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 498149cf9e1bd60c3b5f8ce5aad53a696ec7d4fc..080ed2c794e6c27903c210446870cae50f9423d7 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -266,7 +266,10 @@ impl Animation {
+             .as_ref()
+             .map(|style| style.document.as_rooted());
+         if let Some(document) = document &&
+-            document.is_active()
++            document.is_active() &&
++            // In a child frame we may need to flush the ancestor layouts first.
++            (document.window().parent_info().is_some() ||
++                !document.restyle_reason(cx.no_gc()).is_empty())
+         {
+             document.window().layout_reflow(cx, QueryMsg::StyleQuery);
+         }
+@@ -619,6 +622,30 @@ impl Animation {
+             .map_or(0.0, |effect| effect.end_time())
+     }
+ 
++    fn is_pending(&self) -> bool {
++        self.pending_task.get().is_some()
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#play-states>
++    fn play_state(&self) -> AnimationPlayState {
++        let current = self.current_time();
++        if current.is_none() && self.start_time.get().is_none() && !self.is_pending() {
++            return AnimationPlayState::Idle;
++        }
++        if self.pending_task.get() == Some(PendingTask::Pause) ||
++            (self.start_time.get().is_none() && !self.is_pending())
++        {
++            return AnimationPlayState::Paused;
++        }
++        let rate = self.effective_playback_rate();
++        if let Some(time) = current &&
++            ((rate > 0.0 && time >= self.effect_end()) || (rate < 0.0 && time <= 0.0))
++        {
++            return AnimationPlayState::Finished;
++        }
++        AnimationPlayState::Running
++    }
++
+     fn unconstrained_current_time(&self) -> Option<f64> {
+         let start = self.start_time.get()?;
+         Some((self.timeline_time()? - start) * *self.playback_rate.get())
+@@ -680,7 +707,7 @@ impl Animation {
+         };
+         if let Some(time) = time &&
+             self.start_time.get().is_some() &&
+-            !self.Pending()
++            !self.is_pending()
+         {
+             let rate = *self.playback_rate.get();
+             let end = self.effect_end();
+@@ -712,7 +739,7 @@ impl Animation {
+     }
+ 
+     fn needs_tick(&self) -> bool {
+-        if !self.Pending() {
++        if !self.is_pending() {
+             if self.start_time.get().is_none() || self.hold_time.get().is_some() {
+                 return false;
+             }
+@@ -886,10 +913,10 @@ impl Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#update-an-animations-finished-state>
+     fn update_finish_notification(&self, cx: &mut JSContext) {
+-        if !self.Pending() && self.hold_time.get().is_none() && !self.finished_notified.get() {
++        if !self.is_pending() && self.hold_time.get().is_none() && !self.finished_notified.get() {
+             return;
+         }
+-        if self.PlayState() != AnimationPlayState::Finished {
++        if self.play_state() != AnimationPlayState::Finished {
+             if self.finished_notified.replace(false) {
+                 *self.finished_promise.borrow_mut() = None;
+             }
+@@ -906,7 +933,7 @@ impl Animation {
+     }
+ 
+     fn notify_finished(&self, cx: &mut JSContext) {
+-        if self.PlayState() != AnimationPlayState::Finished || self.finished_notified.replace(true)
++        if self.play_state() != AnimationPlayState::Finished || self.finished_notified.replace(true)
+         {
+             return;
+         }
+@@ -934,7 +961,11 @@ impl Animation {
+                     .get()
+                     .filter(|_| timeline_time.is_some() && rate != 0.0)
+                     .map(|start| start + self.effect_end() / rate);
+-                (Atom::from("finish"), self.GetCurrentTime(), scheduled)
++                (
++                    Atom::from("finish"),
++                    self.current_time().and_then(Finite::new),
++                    scheduled,
++                )
+             },
+             PlaybackEvent::Cancel => (atom!("cancel"), None, timeline_time.map(|time| *time)),
+         };
+@@ -1028,7 +1059,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
+-    fn GetStartTime(&self) -> Option<Finite<f64>> {
++    fn GetStartTime(&self, cx: &mut JSContext) -> Option<Finite<f64>> {
++        self.flush_style(cx);
+         if self.pending_task.get() == Some(PendingTask::Play) &&
+             self.style_association.borrow().is_some()
+         {
+@@ -1055,7 +1087,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-currenttime>
+-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
++    fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<Finite<f64>> {
++        self.flush_style(cx);
+         self.current_time().and_then(Finite::new)
+     }
+ 
+@@ -1094,10 +1127,10 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#seamlessly-update-the-playback-rate-of-an-animation>
+     fn UpdatePlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
+-        let previous = self.PlayState();
++        let previous = self.play_state();
+         self.pending_playback_rate.set(Some(rate));
+         self.update_target_registration(cx.no_gc());
+-        if self.Pending() {
++        if self.is_pending() {
+             return;
+         }
+         if matches!(
+@@ -1142,28 +1175,15 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         Ok(())
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#play-states>
+-    fn PlayState(&self) -> AnimationPlayState {
+-        let current = self.current_time();
+-        if current.is_none() && self.start_time.get().is_none() && !self.Pending() {
+-            return AnimationPlayState::Idle;
+-        }
+-        if self.pending_task.get() == Some(PendingTask::Pause) ||
+-            (self.start_time.get().is_none() && !self.Pending())
+-        {
+-            return AnimationPlayState::Paused;
+-        }
+-        let rate = self.effective_playback_rate();
+-        if let Some(time) = current &&
+-            ((rate > 0.0 && time >= self.effect_end()) || (rate < 0.0 && time <= 0.0))
+-        {
+-            return AnimationPlayState::Finished;
+-        }
+-        AnimationPlayState::Running
++    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-playstate>
++    fn PlayState(&self, cx: &mut JSContext) -> AnimationPlayState {
++        self.flush_style(cx);
++        self.play_state()
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-2/#the-overall-progress-of-an-animation>
+-    fn GetOverallProgress(&self) -> Option<Finite<f64>> {
++    fn GetOverallProgress(&self, cx: &mut JSContext) -> Option<Finite<f64>> {
++        self.flush_style(cx);
+         let time = self.current_time()?;
+         let end = self.associated_effect.get()?.end_time();
+         if end == 0.0 {
+@@ -1173,17 +1193,20 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pending>
+-    fn Pending(&self) -> bool {
+-        self.pending_task.get().is_some()
++    fn Pending(&self, cx: &mut JSContext) -> bool {
++        self.flush_style(cx);
++        self.is_pending()
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-ready>
+     fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+-        self.current_promise(cx, &self.ready_promise, !self.Pending())
++        self.flush_style(cx);
++        self.current_promise(cx, &self.ready_promise, !self.is_pending())
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-finished>
+     fn Finished(&self, cx: &mut JSContext) -> RootedPromise {
++        self.flush_style(cx);
+         self.current_promise(cx, &self.finished_promise, self.finished_notified.get())
+     }
+ 
+@@ -1219,7 +1242,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#pause-an-animation>
+     fn Pause(&self, cx: &mut JSContext) -> Fallible<()> {
+-        if self.PlayState() == AnimationPlayState::Paused {
++        if self.play_state() == AnimationPlayState::Paused {
+             return Ok(());
+         }
+         if self.current_time().is_none() {
+@@ -1283,7 +1306,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+                 StylePlayback::Cancel,
+             );
+         }
+-        if self.PlayState() != AnimationPlayState::Idle {
++        if self.play_state() != AnimationPlayState::Idle {
+             if self.pending_task.take().is_some() {
+                 self.apply_pending_playback_rate();
+                 Self::reject_and_reset_promise(cx, &self.ready_promise);
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 8ca99c2e4f698f45ccc38c7e116798115deab1f5..f0fef0da4cef98a3bf68e8365e48052fc11b596f 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -36,7 +36,7 @@ DOMInterfaces = {
+ },
+ 
+ 'Animation': {
+-    'cx': ['SetEffect', 'SetTimeline', 'SetCurrentTime', 'SetStartTime', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse'],
++    'cx': ['SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse'],
+ },
+ 
+ 'AnimationEffect': {

@@ -4,7 +4,7 @@
 
 The last 2,500 pages also compared the final layout with one rebuilt from nothing. A box that moves was left stale by incremental layout. This needs no reference browser, but it cannot tell which of the two layouts is right.
 
-The first run used stage 393, `nthof`. Stages 567 to 574 fix what was still failing at stage 566. All 13 original pages, and two smaller ones written while finding the causes, now finish with the same layout as a fresh one.
+The first run used stage 393, `nthof`, on Servo `d7997db411`. Stages 826 to 833 fix what was still failing at stage 825. All 13 original pages, and two smaller ones written while finding the causes, now finish with the same layout as a fresh one.
 
 ## Causes and fixes
 
@@ -26,7 +26,7 @@ The series already fixed one crash the fuzzer found on the unpatched pin, a mess
 
 ## After the fixes
 
-On 1,000 layout and MathML pages with new seeds, stale layouts fell from 12 at stage 566 to three at stage 574. All three also failed at stage 566. Two reduce to the same bug, which is in upstream Servo as well: a `replaceWith()` call on a page with nothing visible leaves the root element at 0 by 0 pixels. The third did not reproduce when reduced.
+On 1,000 layout and MathML pages with new seeds, the fixes cut stale layouts from 12 to three. This compared stage 566 with and without the eight patches, on Servo `d7997db411`. All three also failed without them. Two reduce to the same bug, which is in upstream Servo as well: a `replaceWith()` call on a page with nothing visible leaves the root element at 0 by 0 pixels. The third did not reproduce when reduced.
 
 ## Repeat
 

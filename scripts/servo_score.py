@@ -1,4 +1,4 @@
-"""Compare Servo and Ladybird on the same WPT URLs, including every skip."""
+"""Score Servo beside the public browser runs on the same WPT URLs, including every skip."""
 import argparse
 from collections import Counter
 import csv
@@ -9,13 +9,14 @@ import json
 import lzma
 from pathlib import Path
 
-from parity import browser_pass, changes, same_urls, score, table, work_queue
+from parity import browser_pass, changes, same_urls, samples, score, table, work_queue
 from setup import ROOT
 
 DATA = ROOT / "servo"
 RESULTS = DATA / "results"
 PINS = json.loads((DATA / "pins.json").read_text())
 PREVIOUS = json.loads((DATA / "previous.json").read_text())
+REBASES = json.loads((DATA / "rebases.json").read_text())
 BROWSERS = json.loads((RESULTS / "browsers.json").read_text())
 REFERENCE = RESULTS / "reference.tsv.gz"
 FULL = RESULTS / "full"
@@ -106,15 +107,63 @@ def reference():
     return servo, browsers
 
 
+def archived_pins(rebase):
+    """Keep measured source trees and patch digests independent of current main."""
+    archive = DATA / rebase["archive"]
+    raw = (archive / "index.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != rebase["archive_sha256"]:
+        raise ValueError("Unexpected archive index hash")
+    index = json.loads(raw)
+    raw = (archive / "pins.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != index["pins_sha256"]:
+        raise ValueError("Unexpected archived pins hash")
+    pins = json.loads(raw)
+    stages = pins["patches"]
+    names = [stage["name"] for stage in stages]
+    current = [stage["name"] for stage in PINS["patches"]]
+    shared = min(len(names), len(current))
+    if (pins["servo"], pins["wpt"], names[-1]) != (
+            rebase["from"], PINS["wpt"], rebase["through"]):
+        raise ValueError("Unexpected archived revision or cutoff")
+    if names[:shared] != current[:shared] or len(names) != len(set(names)):
+        raise ValueError("Changed archived stage order")
+    files = {file for stage in stages for file in stage["files"].values()}
+    if files != index["patches"].keys():
+        raise ValueError("Missing or extra archived patch digest")
+    hashes = {file: saved["sha256"] for file, saved in index["patches"].items()}
+    commits = {file: saved["commit"] for file, saved in index["patches"].items() if "commit" in saved}
+    if "previous_sha256" in index:
+        raw = (archive / "previous.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != index["previous_sha256"]:
+            raise ValueError("Unexpected archived previous pins hash")
+        pins["previous"] = json.loads(raw)
+    return {**pins, "patch_sha256": hashes, "patch_commit": index["commit"], "patch_commits": commits}
+
+
+def pins_for_revision(revision):
+    if revision == PINS["servo"]:
+        return PINS
+    for rebase in REBASES:
+        if revision == rebase["from"]:
+            return archived_pins(rebase)
+    raise ValueError(f"No archived pins for {revision}")
+
+
+def first_rebase_pins():
+    return archived_pins(REBASES[0]) if REBASES else PINS
+
+
 def previous_pins():
     """Rebuild the old series from the same patch files and its original Servo trees."""
-    stages = PINS["patches"][:len(PREVIOUS["trees"])]
+    pins = first_rebase_pins()
+    previous = pins.get("previous", PREVIOUS)
+    stages = pins["patches"][:len(previous["trees"])]
     names = [stage["name"] for stage in stages]
-    if names != list(PREVIOUS["trees"]) or names[-1] != PREVIOUS["through"]:
+    if names != list(previous["trees"]) or names[-1] != previous["through"]:
         raise ValueError("Changed historical stage order")
-    patches = [{**stage, "trees": {**stage["trees"], "servo": PREVIOUS["trees"][stage["name"]]}}
+    patches = [{**stage, "trees": {**stage["trees"], "servo": previous["trees"][stage["name"]]}}
                for stage in stages]
-    return {**PINS, "servo": PREVIOUS["servo"], "patches": patches}
+    return {**pins, "servo": previous["servo"], "patches": patches}
 
 
 def source_pins(pins=PINS):
@@ -124,10 +173,68 @@ def source_pins(pins=PINS):
 
 def full_sources():
     sources = source_pins()
+    for rebase in REBASES:
+        archived = source_pins(archived_pins(rebase))
+        for name in rebase["full_runs"]:
+            sources[name] = archived[name]
     historical = source_pins(previous_pins())
     for name in PREVIOUS["full_runs"]:
         sources[name] = historical[name]
     return sources
+
+
+def recorded_sources(stage, sources, digest, records=None):
+    """Keep the original input trees for reports measured before rustfmt."""
+    if records is None:
+        records = PREVIOUS["formatted_sources"]
+    record = records.get(stage)
+    if not record or record["sha256"] != digest:
+        return sources
+    expected = sources.copy()
+    for repo, trees in record["trees"].items():
+        if sources.get(repo) not in (trees["formatted"], trees["recorded"]):
+            raise ValueError(f"Unexpected formatted {repo} tree for {stage}")
+        expected[repo] = trees["recorded"]
+    return expected
+
+
+def full_revision(stage):
+    if stage in PREVIOUS["full_runs"]:
+        return PREVIOUS["servo"]
+    for rebase in REBASES:
+        if stage in rebase["full_runs"]:
+            return rebase["from"]
+    return PINS["servo"]
+
+
+def focused_sources(previous, stage):
+    """Original focused pairs keep their measured base across subsequent rebases."""
+    pins = PINS
+    if stage in PREVIOUS["trees"]:
+        pins = previous_pins()
+    else:
+        for rebase in REBASES:
+            archived = archived_pins(rebase)
+            if any(item["name"] == stage for item in archived["patches"]):
+                pins = archived
+                break
+    sources = source_pins(pins)
+    item = next(item for item in pins["patches"] if item["name"] == stage)
+    if record := item.get("recorded_sources"):
+        if record["stages"] != [previous, stage] or record["sha256"] != item["focused_sha256"]:
+            raise ValueError("Unexpected focused source record")
+        return record["before"].copy(), record["after"].copy()
+    return sources[previous], sources[stage]
+
+
+def focused_stages():
+    stages = PINS["patches"]
+    for rebase in REBASES:
+        archived = archived_pins(rebase)["patches"]
+        for old, current in zip(archived, stages):
+            if any(old.get(key) != current.get(key) for key in ("name", "batch", "focused_sha256")):
+                raise ValueError("Changed archived focused provenance")
+    return stages
 
 
 def local_runs(directory=FULL):
@@ -151,8 +258,9 @@ def local_runs(directory=FULL):
             raise ValueError(f"Unexpected full report hash for {name}")
         data = json.loads(raw)
         del raw
+        expected = recorded_sources(name, sources[name], entry["sha256"])
         if (data["wpt"], data["stage"], data["sources"], data["parent"]) != (
-                PINS["wpt"], name, sources[name], parent):
+                PINS["wpt"], name, expected, parent):
             raise ValueError(f"Unexpected revision, sources or parent for {name}")
         if parent and data["platform"] != platform:
             raise ValueError("Different platforms in full runs")
@@ -196,16 +304,38 @@ REBASE_SUITES = {
 }
 
 
-def rebase_runs(path=RESULTS / "rebase.json.gz"):
+def rebase_runs(path=None, rebase=None):
+    if rebase is None:
+        expected_hash = PREVIOUS["rebase_sha256"]
+        pins = (previous_pins(), first_rebase_pins())
+        comparison = PREVIOUS["comparison"]
+        suites = REBASE_SUITES
+        filename = "rebase.json.gz"
+    else:
+        expected_hash = rebase["report_sha256"]
+        pins = (archived_pins(rebase), pins_for_revision(rebase["to"]))
+        comparison = rebase["comparison"]
+        suites = rebase["suites"]
+        filename = rebase["report"]
+    if path is None:
+        path = RESULTS / filename
     raw = gzip.decompress(path.read_bytes())
-    if hashlib.sha256(raw).hexdigest() != PREVIOUS["rebase_sha256"]:
+    if hashlib.sha256(raw).hexdigest() != expected_hash:
         raise ValueError("Unexpected rebase report hash")
     report = json.loads(raw)
-    pins = (source_pins(previous_pins()), source_pins())
-    sources = [p[stage] for p in pins for stage in ("base", PREVIOUS["comparison"])]
+    sources = [source_pins(p)[stage] for p in pins for stage in ("base", comparison)]
+    if rebase is None:
+        sources = [recorded_sources(stage, sources[i], expected_hash)
+                   for i, stage in enumerate(("base", comparison) * 2)]
+    else:
+        for i, stage in enumerate(("base", comparison), 2):
+            sources[i] = recorded_sources(stage, sources[i], expected_hash,
+                                          rebase.get("formatted_sources", {}))
     if report["wpt"] != PINS["wpt"] or report["sources"] != sources:
         raise ValueError("Wrong sources for the rebase comparison")
-    for name in REBASE_SUITES:
+    if report["suites"].keys() != suites.keys():
+        raise ValueError("Missing or extra rebase selection")
+    for name in suites:
         # Each of the other three runs is relative to the unpatched old pin.
         base, patched, upstream, rebased = report["suites"][name]
         runs = [base, *({**base, **delta} for delta in (patched, upstream, rebased))]
@@ -214,7 +344,7 @@ def rebase_runs(path=RESULTS / "rebase.json.gz"):
         yield name, runs
 
 
-def rebase_table():
+def rebase_table(rebase=None):
     def delta(before, after):
         gains = [0, 0]
         losses = [0, 0]
@@ -224,31 +354,42 @@ def rebase_table():
             losses[index] += left == "PASS"
         return ", ".join(f"+{g}/−{l}" for g, l in zip(gains, losses))
 
+    if rebase is None:
+        old, new = PREVIOUS["servo"], first_rebase_pins()["servo"]
+        comparison, filename = PREVIOUS["comparison"], "rebase.json.gz"
+        heading, suites = "Focused rebase comparison", REBASE_SUITES
+        note = ("The first two rows use benchmark settings. WebRTC uses an extra preference. "
+                "The Khronos suite is outside the shared inventory. Selections overlap.")
+    else:
+        old, new = rebase["from"], rebase["to"]
+        comparison, filename = rebase["comparison"], rebase["report"]
+        heading = f"Focused rebase comparison: {old[:10]} → {new[:10]}"
+        suites = rebase["suites"]
+        note = ("All four builds use macOS arm64, the same release settings, dummy media and "
+                "experimental WPT options. Selections overlap and are not a full-suite score.")
     lines = [
-        "## Focused rebase comparison", "",
-        f"Both patched builds stop at `{PREVIOUS['comparison']}`. "
-        f"[Old Servo](https://github.com/servo/servo/tree/{PREVIOUS['servo']}) and "
-        f"[new Servo](https://github.com/servo/servo/tree/{PINS['servo']}) use the same WPT pin. "
+        f"## {heading}", "",
+        f"Both patched builds stop at `{comparison}`. "
+        f"[Old Servo](https://github.com/servo/servo/tree/{old}) and "
+        f"[new Servo](https://github.com/servo/servo/tree/{new}) use the same WPT pin. "
         "Each change cell shows URL gains/losses, then assertion gains/losses. "
-        "These [focused results](rebase.json.gz) do not update the full score.", "",
+        f"These [focused results]({filename}) do not update the full score.", "",
         "| Selection | Old base | Old patched | New base | New patched | Upstream alone | "
         "Local on old | Local on new | Patched change |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for name, runs in rebase_runs():
-        title = REBASE_SUITES[name]
+    for name, runs in rebase_runs(rebase=rebase):
+        title = suites[name]
         cells = [score(rows.keys(), {t for t, row in rows.items() if row[0] == "PASS"})
                  for rows in runs]
         cells += [delta(runs[i], runs[j]) for _, i, j in REBASE_DELTAS]
         lines.append(f"| {title} | " + " | ".join(cells) + " |")
-    return [*lines, "",
-            "The first two rows use benchmark settings. WebRTC uses an extra preference. "
-            "The Khronos suite is outside the shared inventory. Selections overlap.", ""]
+    extra = rebase.get("notes", []) if rebase else []
+    return [*lines, "", note, "", *(line for text in extra for line in (text, ""))]
 
 
 def render(runs, browsers):
     priority, broader = targets(browsers)
-    ladybird = browsers["ladybird"]
     tests = set(runs[0][1])
     lines = [
         "# Servo WPT support", "",
@@ -256,31 +397,28 @@ def render(runs, browsers):
         f"[WPT {PINS['wpt'][:10]}](https://github.com/web-platform-tests/wpt/tree/{PINS['wpt']}). "
         "Priority covers URLs that Chrome Stable and Safari Stable both pass. "
         "The broader target includes every URL passed by Chrome, Safari or Firefox Stable.", "",
-        "| Full run | Priority | Broader target | All URLs | Gap to Ladybird | Timeouts | Crashes | Skips |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
-        f"| Ladybird | {score(priority, ladybird)} | {score(broader, ladybird)} | "
-        f"{score(tests, ladybird)} | — | — | — | — |",
+        "| Full run | Priority | Broader target | All URLs | Timeouts | Crashes | Skips |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for name, results in runs:
         same_urls(runs[0][1], results)
         passed = passing(results)
         counts = Counter(results.values())
         lines.append(f"| {name} | {score(priority, passed)} | {score(broader, passed)} | "
-                     f"{score(tests, passed)} | {len(passed)-len(ladybird):+,} | "
+                     f"{score(tests, passed)} | "
                      f"{counts['TIMEOUT']:,} | {counts['CRASH']:,} | {counts['SKIP']:,} |")
 
-    gap = len(ladybird) - len(passed)
-    lead = (f"Servo needs **{gap + 1:,}** more net passes to lead." if gap >= 0
-            else f"Servo leads by **{-gap:,}** URLs.")
     lines += [
         "", f"## {name}", "",
-        f"Servo passes {len(passed - ladybird):,} URLs that Ladybird misses. "
-        f"Ladybird passes {len(ladybird - passed):,} that Servo misses. "
-        f"{lead}", "",
-        f"Of the {len(priority - passed):,} priority gaps, "
-        f"{len((priority - passed) & ladybird):,} also pass in Ladybird. "
+        "Each column counts that engine’s passes on the same URLs. "
         "See [scores by area](areas.csv) and [reproduction instructions](../README.md).", "",
+        *samples("Servo", [
+            ("Chrome and Safari", priority),
+            ("All three stable browsers", priority & browsers["firefox"]),
+            ("Any stable browser", broader), ("All URLs", tests),
+        ], passed, browsers), "",
         *rebase_table(),
+        *(line for rebase in REBASES for line in rebase_table(rebase)),
         "## Local runs", "",
         "Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. "
         "The full runs from base through tryorder use the original Servo revision. "
@@ -288,7 +426,7 @@ def render(runs, browsers):
         "different platforms and builds. The [run index](full/runs.json) pins each compressed report "
         "by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.", "",
         "## Public runs", "",
-        "The public Servo result and Ladybird comparison come from wpt.fyi. "
+        "The public Servo result and the browser comparisons come from wpt.fyi. "
         "The [report pins](browsers.json) include the OS, download URL and uncompressed SHA-256 for each browser.", "",
     ]
     for product, run in BROWSERS.items():
@@ -296,10 +434,9 @@ def render(runs, browsers):
                      f"on {run['os_name']} {run['os_version']}")
     areas = io.StringIO()
     writer = csv.writer(areas, lineterminator="\n")
-    writer.writerow(["area", "urls", "servo", "servo_pct", "ladybird", "ladybird_pct", "gap",
-                     "servo_only", "ladybird_only", "priority", "priority_pass", "priority_pct",
-                     "priority_gaps", "broader", "broader_pass", "broader_ladybird"])
-    writer.writerows(table(tests, passed, ladybird, priority, broader))
+    writer.writerow(["area", "urls", "servo", "servo_pct", "priority", "priority_pass", "priority_pct",
+                     "priority_gaps", "broader", "broader_pass", *browsers])
+    writer.writerows(table(tests, passed, browsers, priority, broader))
     return {"progress.md": "\n".join(lines) + "\n", "areas.csv": areas.getvalue()}
 
 
@@ -309,11 +446,14 @@ def main():
     group.add_argument("--import-reports", type=Path, metavar="DIR")
     group.add_argument("--check", action="store_true")
     group.add_argument("--queue", action="store_true", help="print an include-file in priority order")
-    group.add_argument("--rebase-urls", choices=REBASE_SUITES)
-    group.add_argument("--rebase-changes", choices=REBASE_SUITES)
+    suites = [*REBASE_SUITES, *(name for rebase in REBASES for name in rebase["suites"])]
+    group.add_argument("--rebase-urls", choices=suites)
+    group.add_argument("--rebase-changes", choices=suites)
     args = parser.parse_args()
     if args.rebase_urls or args.rebase_changes:
-        runs = dict(rebase_runs())[args.rebase_urls or args.rebase_changes]
+        selection = args.rebase_urls or args.rebase_changes
+        rebase = next((item for item in REBASES if selection in item["suites"]), None)
+        runs = dict(rebase_runs(rebase=rebase))[selection]
         if args.rebase_urls:
             for test in sorted(runs[0]):
                 print("/" + test)
