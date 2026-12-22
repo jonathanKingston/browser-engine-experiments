@@ -7,7 +7,7 @@ This run measured the 115 patches in `servo/pending` at `1a09b917a2` as one buil
 | `serviceworkers` | 102,894 | 87,657 | 1,689 | 7 |
 | With 115 patches | 103,411 | 88,086 | 1,571 | 4 |
 
-The pair gained 593 pages and lost 76. Both builds then ran all 815 pages with a changed result twice more, in opposite orders. Every repeat reproduced 581 gains and 67 losses. Of the 130 pages that stopped timing out, 124 did so every time. Neither of the two new crashes came back.
+The pair gained 593 pages and lost 76. Both builds then ran all 815 pages with a changed result twice more, in opposite orders. Every repeat reproduced 581 gains and 67 losses. Of the 130 pages that stopped timing out, 124 did so every time. Neither of the two new crashes came back. One was a service worker left over from an earlier trusted-types page, which also crashes the build without the patches.
 
 ## The 67 losses
 
