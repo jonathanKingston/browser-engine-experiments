@@ -8,7 +8,7 @@ from pathlib import Path
 
 from parity import changes, same_urls, score
 from replay_interop import status_digest
-from servo_score import PINS, PREVIOUS, RESULTS, reference, url_status
+from servo_score import PINS, PREVIOUS, REBASES, RESULTS, focused_stages, reference, url_status
 
 FOCUS = RESULTS / "focused"
 HEADER = (
@@ -131,12 +131,14 @@ def render():
         "Use the [full support table](progress.md) for the browser comparison. "
         "Priority counts URLs that Chrome Stable and Safari Stable both pass. "
         "A page leaving CRASH can still fail or time out.", "",
-        f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. "
-        f"Later pairs use `{PINS['servo'][:10]}`. "
+        f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. " +
+        " ".join(f"Later pairs through `{r['through']}` use `{r['from'][:10]}`."
+                 for r in REBASES) + " " +
+        f"Current replay uses `{PINS['servo'][:10]}`. "
         "See the [separate upstream comparison](progress.md#focused-rebase-comparison).", "",
         *HEADER,
     ]
-    for previous, stages in comparisons(PINS["patches"]):
+    for previous, stages in comparisons(focused_stages()):
         before, after = load_pair(previous, stages[-1], inventory)
         name = stages[-1]["name"]
         label = name if len(stages) == 1 else f"{stages[0]['name']} – {name}"
@@ -158,7 +160,7 @@ def main():
     pair = args.save or args.compare
     selected = args.urls or args.changes or args.pair or (pair and pair[0])
     if selected:
-        for previous, stages in comparisons(PINS["patches"]):
+        for previous, stages in comparisons(focused_stages()):
             stage = stages[-1]
             if stage["name"] == selected:
                 break
