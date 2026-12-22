@@ -1,13 +1,19 @@
-# Stages 887–890
+# Four Servo fixes at stages 895–898
 
-Each stage addresses one page from the [crash report](../../crashes/README.md#servo-panics). The author verified the original examples on Linux. On macOS arm64 we replayed the four stages after `hoverretarget` and ran each [focused comparison](../results/focused.md) on the same URLs before and after the change. No page or assertion lost a pass. No new crash, error or timeout appeared.
+Each stage addresses one of the [four reported pages](../../crashes/README.md#servo-panics). The author verified the examples on Linux. On macOS arm64 we checked the resulting CSS and DOM state for all four examples, then compared each build with its immediate predecessor after `hoverretarget`. None of these comparisons lost a passing page or introduced a crash, timeout or error.
 
 | Stage | URLs | Passed before | Passed after |
 |---|---:|---:|---:|
 | [anchorside](../results/focused/anchorside.json.gz) | 706 | 395 | 395 |
 | [keyframesappend](../results/focused/keyframesappend.json.gz) | 529 | 420 | 420 |
-| [fontfeaturerule](../results/focused/fontfeaturerule.json.gz) | 888 | 616 | 617 |
+| [fontfeaturerule](../results/focused/fontfeaturerule.json.gz) | 888 | 617 | 617 |
 | [toggleattribute](../results/focused/toggleattribute.json.gz) | 942 | 789 | 790 |
+
+The one lost assertion concerned weight 400 in `at-font-face-font-matching.html`. It passed on both builds in all three [paired repeats](../results/batches/keyframesappend-fontfeaturerule-webcodecs-control-1.json.gz). The one gained page, `moveBefore-range-iframe-crash.html`, changed from TIMEOUT to PASS. It also passed on both builds in all three [repeats](../results/batches/fontfeaturerule-toggleattribute-webcodecs-control-1.json.gz). Neither change repeated in isolation. Both builds in the final pair recorded a crash on `multiple-append-mutated-in-unload.https.html`.
+
+## Earlier comparisons
+
+The Mac measurements before WebCodecs remain available for [anchorside](../results/batches/pre-webcodecs-anchorside.json.gz), [keyframesappend](../results/batches/pre-webcodecs-keyframesappend.json.gz), [fontfeaturerule](../results/batches/pre-webcodecs-fontfeaturerule.json.gz) and [toggleattribute](../results/batches/pre-webcodecs-toggleattribute.json.gz).
 
 Both apparent gains varied. In the main comparisons, `font-feature-settings-descriptor-01.html` and `iframe-document-preserve.window.html` gained a pass. In three [isolated font repeats](../results/batches/keyframesappend-fontfeaturerule-control-1.json.gz), both builds passed every time. In ten [iframe repeats](../results/batches/fontfeaturerule-toggleattribute-control-1.json.gz), the page passed 9 times before and 7 times after. The cross-origin iframe assertions varied between runs. These results do not establish a gain from the patches. The last comparison recorded `CRASH` on `multiple-append-mutated-in-unload.https.html` after about 22 seconds on each build.
 

@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_dashboard import build, estimate, write
-from servo_score import DATA, PINS, RESULTS
+from servo_dashboard import build, estimate, run_summary, write
+from servo_score import DATA, PINS, PRODUCTS, RESULTS
 
 
 def table(name, start):
@@ -25,6 +25,14 @@ def count(cell):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_top_areas_break_ties_by_name(self):
+        results = {f"css/{name}/test.html": "PASS" for name in "fedcba"}
+        results["css/e/other.html"] = "PASS"
+        groups = dict.fromkeys(("priority", "broader", "firefox_safari", "two", "three", "any", "every"), set())
+        browsers = dict.fromkeys(PRODUCTS, set())
+        summary, _ = run_summary("current", results, browsers, groups, previous=set())
+        self.assertEqual(summary["areas"], [["css/e", 2], ["css/a", 1], ["css/b", 1], ["css/c", 1]])
+
     def test_estimate_counts_each_url_once_and_only_after_the_full_run(self):
         results = {"a": "FAIL", "b": "PASS", "c": "PASS", "d": "FAIL"}
         measured = [{"from": n, "to": n} for n in (1, 2, 3, 4)]
@@ -93,6 +101,13 @@ class DashboardTests(unittest.TestCase):
                           for name, cells in table("focused.md", "| [").items()})
 
         waiting = data["waiting"]
+        for rows in (data["areas"], data["tops"]):
+            left = {key: sum(row[key] for row in rows) for key in rows[0] if key != "name"}
+            self.assertEqual(left["expected"], waiting["passed"])
+            self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
+            self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
+                             [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
+        self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
         expected = data["estimate"]

@@ -1,1 +1,0 @@
-**Constrain an SVG object with no natural size.** With auto width and height, use the smaller of the available width and the 300 CSS pixel default. This applies to horizontal writing modes when the SVG supplies neither an intrinsic dimension nor an aspect ratio.

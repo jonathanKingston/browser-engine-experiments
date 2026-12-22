@@ -166,7 +166,7 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
-def build(out, name, jobs, pins=PINS, lint=False):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
     engine = out / "servo"
     config = out / "stylo.toml"
     lines = ['[patch."https://github.com/servo/stylo"]']
@@ -195,10 +195,10 @@ def build(out, name, jobs, pins=PINS, lint=False):
     try:
         lock.write_bytes(local_lock(original, crates, pins))
         if lint:
-            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", "dummy",
+            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
                             "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
             return
-        subprocess.run(["./mach", "build", "-r", "--media-stack", "dummy", "-j", str(jobs),
+        subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     finally:
         lock.write_bytes(original)
@@ -222,6 +222,8 @@ def main():
     parser.add_argument("--lint", action="store_true",
                         help="check the stage with crown, Servo's rooting lint")
     parser.add_argument("--jobs", type=int, default=12)
+    parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
+                        help="media backend to build")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -231,9 +233,9 @@ def main():
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history)
     if args.lint:
-        build(out, stage, args.jobs, pins, lint=True)
+        build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
-        build(out, stage, args.jobs, pins)
+        build(out, stage, args.jobs, pins, args.media_stack)
 
 
 if __name__ == "__main__":
