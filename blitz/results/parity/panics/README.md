@@ -2,7 +2,7 @@
 
 Four patches stop the panics listed in the [crash report](../../../../crashes/README.md#blitz-panics). They apply after [vertical](../vertical/README.md) and change no focused WPT result.
 
-This batch has no full run, so it is listed in [pending.csv](../pending.csv) and the [published scores](../progress.md) stop at `vertical`. Once a full run is added, delete the row there.
+Blitz passed **28,440 of 68,026 URLs (41.81%)** in both [full runs](../progress.md). Every URL and ordered assertion matched, including duplicate names. The runs kept 3,249 timeouts, 2,211 skips and zero crashes. Both digests matched the [recorded result](../runs.csv) for `vertical`.
 
 | Step | What it changes | Drop it when |
 |---|---|---|
@@ -15,12 +15,15 @@ The WPT files do not cover these cases. The [crash pages](../../../../crashes/bl
 
 ## Checks
 
-Each [step](stages.csv) ran the same URLs before and after the patch. No URL or assertion changed, so [changes.csv](changes.csv) is empty. With all four patches, 3,889 URLs covering tables, anchors, canvas, popovers and focus also kept identical results.
+The full runs and all four [focused pairs](stages.csv) used Vello CPU on macOS arm64 with eight Rayon threads. The same URLs ran before and after each patch. No URL or assertion changed, so [changes.csv](changes.csv) has only a header.
 
-These runs used Linux x86_64 with four Rayon threads. The earlier batches used macOS arm64 with eight. Their digests and pass counts cannot be compared with these, and `--focused` reproduces this batch only on a similar Linux machine.
+The original [Linux x86_64 pairs](stages-linux.csv) used four Rayon threads. They also showed no changes within each pair. On the table selection, both Linux builds passed 1,194 URLs and both Mac builds passed 1,197. The separate Linux comparison with all four patches kept identical results on 3,889 URLs covering tables, anchors, canvas, popovers and focus.
 
 ## Reproduce
 
+Use the [coverage caches](../../coverage/README.md) and a fresh output directory on macOS arm64.
+
 ```sh
-python3 scripts/replay_parity.py --out .runs/panics --through panics
+python3 scripts/replay_parity.py --out .runs/panics --through panics --focused --full
+python3 scripts/parity.py --check
 ```
