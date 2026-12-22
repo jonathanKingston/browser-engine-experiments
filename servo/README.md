@@ -927,17 +927,19 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
-847. **Scale the motion path tolerance with the path.** The arc length solver never finishes when the requested error is smaller than the path’s floating point resolution.
-848. **Record the box of an anonymous inline table.** Later changes to its cells and captions reach the table’s cached layout and fragments, as they already do for block-level tables.
-849. **Pass content size changes through `display: contents`.** An element without a box forwards the invalidation from its children to the closest ancestor with a box.
-850. **Rebuild table cells with the table cell formatting context.** Rebuilding in place chose an ordinary block formatting context, so column and MathML styles took effect on the cell.
-851. **Clear the boxes of contents that stop being rendered.** Replaced elements and table columns can keep descendants whose boxes still refer to an earlier fragment tree.
-852. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
-853. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
-854. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
-855. **Ignore box damage below an element that was not rendered.** Rebuilding the root box without running layout left the root element at 0 by 0 pixels.
-856. **Rebuild absolute fragments when their padding or margins change.** A cached layout of the contents reused the old box when only its content size matched.
-857. **Only treat editable elements as removeFormat candidates.** An editing host such as `<b contenteditable>` is not editable itself. The command removed it, or never returned.
+847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
+848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+849. **Scale the motion path tolerance with the path.** The arc length solver never finishes when the requested error is smaller than the path’s floating point resolution.
+850. **Record the box of an anonymous inline table.** Later changes to its cells and captions reach the table’s cached layout and fragments, as they already do for block-level tables.
+851. **Pass content size changes through `display: contents`.** An element without a box forwards the invalidation from its children to the closest ancestor with a box.
+852. **Rebuild table cells with the table cell formatting context.** Rebuilding in place chose an ordinary block formatting context, so column and MathML styles took effect on the cell.
+853. **Clear the boxes of contents that stop being rendered.** Replaced elements and table columns can keep descendants whose boxes still refer to an earlier fragment tree.
+854. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
+855. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
+856. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
+857. **Ignore box damage below an element that was not rendered.** Rebuilding the root box without running layout left the root element at 0 by 0 pixels.
+858. **Rebuild absolute fragments when their padding or margins change.** A cached layout of the contents reused the old box when only its content size matched.
+859. **Only treat editable elements as removeFormat candidates.** An editing host such as `<b contenteditable>` is not editable itself. The command removed it, or never returned.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1241,13 +1243,13 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### Stale layout found by fuzzing
 
-Stages 847–854 fix bugs that the [fuzzer](results/fuzz/README.md) found by comparing the layout after script changes with a fresh one. They were first built one at a time on stage 566. The 13 reduced pages and seven smaller ones went from three passing after the first patch to all 20 after the last, and no page that passed at one stage failed at a later one. The patches are unchanged since. On stage 846, 13 of the 15 saved pages still fail. All 15 pass at stage 854.
+Stages 849–856 fix bugs that the [fuzzer](results/fuzz/README.md) found by comparing the layout after script changes with a fresh one. They were first built one at a time on stage 566. The 13 reduced pages and seven smaller ones went from three passing after the first patch to all 20 after the last, and no page that passed at one stage failed at a later one. The patches are unchanged since. On stage 848, 13 of the 15 saved pages still fail. All 15 pass at stage 856.
 
-On 4,130 WPT pages for tables, sizing, columns, MathML, canvas, iframes and other areas the patches touch, stages 846 and 854 each pass 3,371 pages, with one more passing assertion at stage 854. This pair was measured on Linux x86-64. We repeated every changed page eight times on both builds. `contain-intrinsic-size/auto-007` is a real gain: it never passes at stage 846 and always passes at stage 854. `document-write/iframe_005` goes from never passing to passing in two of the eight. The two losses, `caption-orthogonal-margin-in-table-block-axis` and `mo-lspace-rspace-with-positive-scriptlevel`, also fail in at least half of the repeats at stage 846.
+On 4,130 WPT pages for tables, sizing, columns, MathML, canvas, iframes and other areas the patches touch, stage 848 passes 3,371 and stage 856 passes 3,372. This pair was measured on Linux x86-64. We also repeated pages that changed, eight times on each of several nearby stages. `contain-intrinsic-size/auto-007` is a real gain: it passed none of 32 runs without the patches and all 32 with them. Four other pages change between runs with or without the patches: `caption-orthogonal-margin-in-table-block-axis`, `form-control-in-inline-content-intrinsic-size-001`, `mo-lspace-rspace-with-positive-scriptlevel` and `document-write/iframe_005`.
 
-A second round led to stages 855–857. Each was built separately on the eight stages above, before the move to `875075355c`. Every stage fixed only its own reduced pages.
+A second round led to stages 857–859. Each was built separately on the eight stages above, before the move to `875075355c`. Every stage fixed only its own reduced pages.
 
-On 2,026 WPT pages for positioning, display, CSSOM View, anchor positioning, popovers and editing, passes went from 1,374 at stage 854 to 1,375 at stage 857. The one change, `anchor-inline-box-vrl`, is not from these patches. It passed eight repeats on both builds. This pair was also measured on Linux x86-64.
+On 2,026 WPT pages for positioning, display, CSSOM View, anchor positioning, popovers and editing, stages 856 and 859 each pass 1,375, with the same result for every assertion. This pair was also measured on Linux x86-64.
 
 ### Source formatting and measured revisions
 
@@ -1428,3 +1430,18 @@ Stages 820–823 were tested after this cutoff. They recover stalled script navi
 The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
 
 All six shards used the existing d7997db4 Servo pin, c154e12b61 WPT pin, macOS build, dummy media backend and experimental settings. Upstream rebase checks are recorded separately.
+
+## Full run through stage 825
+
+The [containershorthand report](results/full/containershorthand.json.xz) covers all 128,648 URLs on WPT `c154e12b61`. Servo passed 100,859 (78.40%). Compared with stage 819, 29 pages gained a pass and 17 lost one. Passing assertions gained 248 and lost 71. The Chrome and Safari priority group gained 14 and lost 11, reaching 86,392 of 95,184.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| Both Firefox and Safari | 94,029 | 86,236 | 12 | 12 | 7,793 |
+| Either Firefox or Safari | 112,894 | 98,867 | 24 | 16 | 14,027 |
+
+All six shards used macOS arm64, experimental features and dummy media. Stage 819 used Servo `d7997db411` and stage 825 used `875075355c`. The comparison includes the upstream revision change. It does not isolate the effect of the six added stages.
+
+WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
+
+The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
