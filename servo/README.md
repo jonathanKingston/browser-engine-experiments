@@ -970,6 +970,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 887. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
 888. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
 889. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
+890. **Expose service workers in secure contexts.** Turn on the existing `dom_serviceworker_enabled` preference in the experimental configuration, and add the missing `[SecureContext]` to `navigator.serviceWorker` and its container. Workers register and run their scripts, but `waitUntil` ignores its promise, `Cache` has only `keys()` and nothing intercepts fetches yet. Drop this once upstream enables the preference by default.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
