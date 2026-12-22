@@ -928,9 +928,10 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
-848. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
-849. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
-850. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
+848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+849. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
+850. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
+851. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1398,20 +1399,20 @@ The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) u
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
-### WebRTC data channels, stages 848–850
+### WebRTC data channels, stages 849–851
 
 WebRTC stays off by default. The three focused pairs run the same 430 WebRTC, media capture and related pages with the standard preferences. All 6 page passes and 135 assertion passes stayed the same at every stage.
 
-With `--pref=dom_webrtc_enabled=true` on both sides, the [stage 847 to 850 comparison](results/controls/screenmedia-rtcdatachannels-pref.json.gz) gained 26 pages and 559 assertions. No page lost a pass and three assertions did. These runs are excluded from both the focused and full scores.
+With `--pref=dom_webrtc_enabled=true` on both sides, the [stage 848 to 851 comparison](results/controls/iteratorremoval-rtcdatachannels-pref.json.gz) gained 26 pages and 559 assertions. No page lost a pass and three assertions did. These runs are excluded from both the focused and full scores.
 
 | Build | Pages | Assertions | Timeouts | Crashes |
 | --- | ---: | ---: | ---: | ---: |
-| 847 | 23 / 430 | 463 / 2,962 | 71 | 1 |
-| [848](results/controls/screenmedia-webrtcbackend-pref.json.gz) | 26 / 430 | 716 / 3,520 | 7 | 0 |
-| [849](results/controls/webrtcbackend-rtcnegotiation-pref.json.gz) | 37 / 430 | 912 / 3,520 | 17 | 0 |
-| [850](results/controls/rtcnegotiation-rtcdatachannels-pref.json.gz) | 49 / 430 | 1,019 / 3,520 | 15 | 0 |
+| 848 | 23 / 430 | 463 / 2,962 | 70 | 1 |
+| [849](results/controls/iteratorremoval-webrtcbackend-pref.json.gz) | 26 / 430 | 716 / 3,520 | 7 | 0 |
+| [850](results/controls/webrtcbackend-rtcnegotiation-pref.json.gz) | 37 / 430 | 912 / 3,520 | 17 | 0 |
+| [851](results/controls/rtcnegotiation-rtcdatachannels-pref.json.gz) | 49 / 430 | 1,019 / 3,520 | 15 | 0 |
 
-* All three lost assertions are in `webrtc/RTCPeerConnection-onnegotiationneeded.html`. The page now stops at the missing `addTrack` and `addTransceiver` before they finish. Two of them pass on their own at stage 850. The third needs `addTransceiver`.
+* All three lost assertions are in `webrtc/RTCPeerConnection-onnegotiationneeded.html`. The page now stops at the missing `addTrack` and `addTransceiver` before they finish. Two of them pass on their own at stage 851. The third needs `addTransceiver`.
 * Four pages that failed at once now time out. `RTCPeerConnection-setRemoteDescription-nomsid.html` and `protocol/msid-parse.html` wait for tracks, `getStats-remote-candidate-ufrag.html` needs statistics, and `protocol/dtls-fingerprint-validation.html` waits for a failure that `rtc` does not report.
 * The rest of `RTCDataChannel-close.html` passes, but its negotiated case closes the connection after 100 ms, before it has opened, and times out. The same steps pass with a one second wait.
 
