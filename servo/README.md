@@ -937,6 +937,12 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 854. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
 855. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
 856. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
+857. **Decode encoded video with GStreamer.** Give the media backend an interface for VP8, VP9 and AV1 decoders. Nothing uses it yet.
+858. **Decode video.** Add `VideoDecoder`. It reports a codec as unsupported if no installed GStreamer element decodes it, which is always so with the dummy media backend.
+859. **Decode H.264.** Accept `avc1` and `avc3`, in the AVC and Annex B formats. `dom_webcodecs_h264_enabled` is on by default, and turning it off makes H.264 unsupported for decoding and encoding.
+860. **Encode video with GStreamer.** Give the media backend an interface for VP8, VP9, AV1 and H.264 encoders, and share the pipeline code with the decoder.
+861. **Encode video.** Add `VideoEncoder`, with temporal layers for VP8 and VP9 and a quantizer for each frame for VP9 and AV1.
+862. **Read the colors of VP9 and AV1 streams.** GStreamer's decoders ignore them, so frames had colors guessed from their height.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1240,9 +1246,9 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### WebCodecs
 
-Stages 849–856 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+Stages 849–856 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. Stages 857–862 add [video codecs](#webcodecs-video). `AudioEncoder`, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
 
-The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
+The three focused pairs for stages 849–856 share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
 
 The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records the loss of `idbtransaction-oncomplete.any.worker.html`, which passes again in the next pair.
 
@@ -1258,6 +1264,33 @@ Known gaps:
 - IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written before these stages load after them, and the reverse.
 
 Drop each interface when upstream Servo ships it. Stage 855 does not depend on WebCodecs and can go upstream alone.
+
+#### WebCodecs video
+
+Stages 857–862 add `VideoDecoder` and `VideoEncoder` for VP8, VP9, AV1 and H.264. They use the GStreamer elements that are installed, and no new crates.
+
+The four focused pairs use the same 1,706 URLs as above, on Linux x86_64 with GStreamer 1.24.2. Both builds of each pair have the GStreamer media backend, because the dummy one has no codecs. Do not compare them with the pairs above: stage 856 passes 100 WebCodecs URLs with GStreamer and 99 without.
+
+| Through stage | WebCodecs URLs passing, of 375 | Priority URLs, of 123 | Passing assertions |
+|---|---:|---:|---:|
+| 856 | 100 | 48 | 2,109 |
+| [858](results/focused/webcodecsvideodecoder.json.gz) | 118 | 48 | 2,403 |
+| [859](results/focused/webcodecsh264decoder.json.gz) | 136 | 50 | 2,527 |
+| [861](results/focused/webcodecsvideoencoder.json.gz) | 259 | 94 | 3,315 |
+| [862](results/focused/webcodecsvideocolors.json.gz) | 267 | 96 | 3,323 |
+
+No WebCodecs URL is lost and none crashes. The three lost URLs are the intermittent `idbtransaction-oncomplete` pages described above. The 213 video codec pages gave the same outcomes in four runs of stage 862. With `dom_webcodecs_h264_enabled` off, 651 pages, including all of `webcodecs`, had the same outcomes at stage 859 as at stage 858.
+
+To replay a pair, pass `--media-stack gstreamer` to `replay_servo.py --build`. The results depend on the installed plugins. These had `vpx`, `aom`, `libav`, `openh264` and `x264`. The H.264 encoders and decoders may need patent licences, and `x264` is GPL, so `openh264enc` is preferred to it.
+
+Known gaps:
+
+- H.265, `alpha: "keep"`, spatial layers, temporal layers for AV1 and H.264, and quantizers for H.264 report as unsupported. AV1 encoding is 8-bit only.
+- H.264 decoding cannot start at a recovery point without an IDR picture. GStreamer's `avdec_h264` loses that frame and reports an error. The four `videoDecoder-h264-sei` URLs fail.
+- `av1enc` and `openh264enc` do not write colors into the stream. A decoder without `decoderConfig.colorSpace` guesses them, which fails the last check of `full-cycle-test` for AV1 and H.264.
+- `VideoEncoder` rejects H.264 above the size, rate or bitrate of the level in the codec string. The levels of VP9 and AV1 do not limit anything.
+- Configuring a `VideoEncoder` again starts a new encoder, so the next frame is a key frame.
+- Hardware codecs are selected if they are installed, for decoding only. None were available to test.
 
 ### Source formatting and measured revisions
 
@@ -1290,7 +1323,7 @@ python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
 
-Omit `--build` for a clean application check. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 

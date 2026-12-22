@@ -357,3 +357,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,009 / 1,706 (59.14%) | 1,070 / 1,706 (62.72%) | 61 | 0 | 26 | 0 | 1,838 | 30 | 0 | 0 |
 | [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 1 | 15 | 0 | 0 |
 | [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,109 / 1,706 (65.01%) | 39 | 0 | 23 | 0 | 328 | 12 | 0 | 0 |
+| [webcodecsvideobackend – webcodecsvideodecoder](focused/webcodecsvideodecoder.json.gz) | 1,109 / 1,706 (65.01%) | 1,127 / 1,706 (66.06%) | 19 | 1 | 1 | 1 | 295 | 1 | 0 | 0 |
+| [webcodecsh264decoder](focused/webcodecsh264decoder.json.gz) | 1,127 / 1,706 (66.06%) | 1,145 / 1,706 (67.12%) | 19 | 1 | 3 | 1 | 125 | 1 | 0 | 0 |
+| [webcodecsvideoencoderbackend – webcodecsvideoencoder](focused/webcodecsvideoencoder.json.gz) | 1,145 / 1,706 (67.12%) | 1,270 / 1,706 (74.44%) | 125 | 0 | 46 | 0 | 790 | 0 | 0 | 0 |
+| [webcodecsvideocolors](focused/webcodecsvideocolors.json.gz) | 1,270 / 1,706 (74.44%) | 1,277 / 1,706 (74.85%) | 8 | 1 | 2 | 1 | 8 | 1 | 0 | 0 |

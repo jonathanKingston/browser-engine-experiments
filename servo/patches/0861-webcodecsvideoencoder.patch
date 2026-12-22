@@ -1,0 +1,1589 @@
+Subject: [PATCH] servo: Add VideoEncoder
+
+diff --git a/components/script/dom/webcodecs/audiodecoder.rs b/components/script/dom/webcodecs/audiodecoder.rs
+index 1c8513225a1875a5236bf13ef0c34665fbfcbd64..06c0529f4c38d90b0720e595d2937fe67cbaf0af 100644
+--- a/components/script/dom/webcodecs/audiodecoder.rs
++++ b/components/script/dom/webcodecs/audiodecoder.rs
+@@ -30,6 +30,7 @@ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::codecqueue::{CodecQueue, ControlMessage};
+ use crate::dom::domexception::{DOMErrorName, DOMException};
+ use crate::dom::encodedaudiochunk::EncodedAudioChunk;
+@@ -96,7 +97,7 @@ impl AudioDecoder {
+                     // Step 2. Enqueue the following steps to [[codec work queue]]
+                     self.queue_codec_work(move |this, cx| this.configure_codec(cx, decoder));
+                 },
+-                ControlMessage::Decode(chunk) => {
++                ControlMessage::Process(NoTrace(chunk)) => {
+                     // Step 1. If [[codec saturated]] equals true, return "not processed".
+                     // Step 2. If decoding chunk will cause the [[codec implementation]] to
+                     // become saturated, assign true to [[codec saturated]].
+diff --git a/components/script/dom/webcodecs/codecqueue.rs b/components/script/dom/webcodecs/codecqueue.rs
+index e6500ffa21c37ee333802aae0ba3034722419d86..d9d6101250843f01697ac773571eb8b6e4bc5b03 100644
+--- a/components/script/dom/webcodecs/codecqueue.rs
++++ b/components/script/dom/webcodecs/codecqueue.rs
+@@ -11,38 +11,40 @@ use servo_constellation_traits::SerializableEncodedChunk;
+ 
+ use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::CodecState;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ 
+ /// <https://www.w3.org/TR/webcodecs/#control-message>
+ #[derive(JSTraceable, MallocSizeOf)]
+-pub(crate) enum ControlMessage<Config> {
++pub(crate) enum ControlMessage<Config, Input> {
+     Configure(Config),
+-    Decode(#[no_trace] SerializableEncodedChunk),
++    /// Decodes or encodes the input.
++    Process(Input),
+     /// Flushes complete in order, so this is for the first pending flush promise.
+     Flush,
+ }
+ 
+-/// The control message queue of a decoder, and the internal slots that decide
+-/// what can be added to it and when it is processed.
++/// The control message queue of a decoder or encoder, and the internal slots that
++/// decide what can be added to it and when it is processed.
+ ///
+-/// This does not know how messages are run. The decoder takes them from
++/// This does not know how messages are run. The codec takes them from
+ /// [`CodecQueue::next_message`] and reports back when they have an effect here.
+ /// <https://www.w3.org/TR/webcodecs/#codec-processing-model>
+ #[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+-pub(crate) struct CodecQueue<Config> {
++pub(crate) struct CodecQueue<Config, Input = NoTrace<SerializableEncodedChunk>> {
+     /// `[[state]]`
+     state: Cell<CodecState>,
+     /// `[[control message queue]]`
+-    messages: DomRefCell<VecDeque<ControlMessage<Config>>>,
++    messages: DomRefCell<VecDeque<ControlMessage<Config, Input>>>,
+     /// `[[message queue blocked]]`
+     blocked: Cell<bool>,
+     /// `[[codec saturated]]`
+     saturated: Cell<bool>,
+-    /// `[[key chunk required]]`
++    /// `[[key chunk required]]`, which only decoders use.
+     key_chunk_required: Cell<bool>,
+-    /// `[[decodeQueueSize]]`
++    /// `[[decodeQueueSize]]` or `[[encodeQueueSize]]`
+     size: Cell<u32>,
+     /// `[[dequeue event scheduled]]`
+     dequeue_event_scheduled: Cell<bool>,
+@@ -53,7 +55,7 @@ pub(crate) struct CodecQueue<Config> {
+     generation: Cell<u64>,
+ }
+ 
+-impl<Config> CodecQueue<Config> {
++impl<Config, Input> CodecQueue<Config, Input> {
+     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+     pub(crate) fn new() -> Self {
+         CodecQueue {
+@@ -101,39 +103,21 @@ impl<Config> CodecQueue<Config> {
+         Ok(())
+     }
+ 
+-    /// Steps 1 to 4 of <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-decode>
+-    ///
+-    /// `is_key_chunk` inspects the data of the chunk if it has to be a key chunk.
+-    pub(crate) fn decode(
+-        &self,
+-        chunk: SerializableEncodedChunk,
+-        is_key_chunk: impl FnOnce(&[u8]) -> bool,
+-    ) -> ErrorResult {
+-        // Step 1. If [[state]] is not "configured", throw an InvalidStateError.
++    /// Throw an InvalidStateError if `[[state]]` is not "configured".
++    pub(crate) fn check_configured(&self) -> ErrorResult {
+         if self.state.get() != CodecState::Configured {
+             return Err(not_configured_error());
+         }
++        Ok(())
++    }
+ 
+-        // Step 2. If [[key chunk required]] is true:
+-        // Step 2.1. If chunk.[[type]] is not key, throw a DataError.
+-        // Step 2.2. Implementers SHOULD inspect the chunk's [[internal data]] to verify that it is
+-        // truly a key chunk. If a mismatch is detected, throw a DataError.
+-        // Step 2.3. Otherwise, assign false to [[key chunk required]].
+-        if self.key_chunk_required.get() {
+-            if !chunk.is_key || !is_key_chunk(&chunk.data) {
+-                return Err(Error::Data(Some("A key chunk is required".to_owned())));
+-            }
+-            self.key_chunk_required.set(false);
+-        }
+-
+-        // Step 3. Increment [[decodeQueueSize]].
++    /// Increment `[[decodeQueueSize]]` or `[[encodeQueueSize]]`, and queue a control message to
++    /// process the input.
++    pub(crate) fn enqueue(&self, input: Input) {
+         self.size.set(self.size.get() + 1);
+-
+-        // Step 4. Queue a control message to decode the chunk.
+         self.messages
+             .borrow_mut()
+-            .push_back(ControlMessage::Decode(chunk));
+-        Ok(())
++            .push_back(ControlMessage::Process(input));
+     }
+ 
+     /// Steps 1 to 5 of <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-flush>
+@@ -164,12 +148,12 @@ impl<Config> CodecQueue<Config> {
+     /// Dequeue the first message, unless the queue is blocked or the message cannot be
+     /// processed yet because the codec is saturated.
+     /// <https://www.w3.org/TR/webcodecs/#process-the-control-message-queue>
+-    pub(crate) fn next_message(&self) -> Option<ControlMessage<Config>> {
++    pub(crate) fn next_message(&self) -> Option<ControlMessage<Config, Input>> {
+         if self.blocked.get() {
+             return None;
+         }
+         self.messages.borrow_mut().pop_front_if(|message| {
+-            !self.saturated.get() || !matches!(message, ControlMessage::Decode(_))
++            !self.saturated.get() || !matches!(message, ControlMessage::Process(_))
+         })
+     }
+ 
+@@ -183,7 +167,8 @@ impl<Config> CodecQueue<Config> {
+         self.saturated.set(saturated);
+     }
+ 
+-    /// Decrement `[[decodeQueueSize]]`, because a decode message is being run.
++    /// Decrement `[[decodeQueueSize]]` or `[[encodeQueueSize]]`, because a message to process an
++    /// input is being run.
+     pub(crate) fn decrement_size(&self) {
+         self.size.set(self.size.get() - 1);
+     }
+@@ -259,6 +244,37 @@ impl<Config> CodecQueue<Config> {
+     }
+ }
+ 
++impl<Config> CodecQueue<Config> {
++    /// Steps 1 to 4 of <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-decode>
++    ///
++    /// `is_key_chunk` inspects the data of the chunk if it has to be a key chunk.
++    pub(crate) fn decode(
++        &self,
++        chunk: SerializableEncodedChunk,
++        is_key_chunk: impl FnOnce(&[u8]) -> bool,
++    ) -> ErrorResult {
++        // Step 1. If [[state]] is not "configured", throw an InvalidStateError.
++        self.check_configured()?;
++
++        // Step 2. If [[key chunk required]] is true:
++        // Step 2.1. If chunk.[[type]] is not key, throw a DataError.
++        // Step 2.2. Implementers SHOULD inspect the chunk's [[internal data]] to verify that it is
++        // truly a key chunk. If a mismatch is detected, throw a DataError.
++        // Step 2.3. Otherwise, assign false to [[key chunk required]].
++        if self.key_chunk_required.get() {
++            if !chunk.is_key || !is_key_chunk(&chunk.data) {
++                return Err(Error::Data(Some("A key chunk is required".to_owned())));
++            }
++            self.key_chunk_required.set(false);
++        }
++
++        // Step 3. Increment [[decodeQueueSize]].
++        // Step 4. Queue a control message to decode the chunk.
++        self.enqueue(NoTrace(chunk));
++        Ok(())
++    }
++}
++
+ fn closed_error() -> Error {
+     Error::InvalidState(Some("The codec is closed".to_owned()))
+ }
+diff --git a/components/script/dom/webcodecs/encodedvideochunk.rs b/components/script/dom/webcodecs/encodedvideochunk.rs
+index 9ed383d286e92dbb195d06463346c8859d5bee11..b525505dcd80919fa4303d93b9accca9b77fd5db 100644
+--- a/components/script/dom/webcodecs/encodedvideochunk.rs
++++ b/components/script/dom/webcodecs/encodedvideochunk.rs
+@@ -40,6 +40,14 @@ impl EncodedVideoChunk {
+         }
+     }
+ 
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        chunk: SerializableEncodedChunk,
++    ) -> DomRoot<EncodedVideoChunk> {
++        Self::new_with_proto(cx, global, None, chunk)
++    }
++
+     fn new_with_proto(
+         cx: &mut JSContext,
+         global: &GlobalScope,
+@@ -150,7 +158,7 @@ impl Serializable<crate::DomTypeHolder> for EncodedVideoChunk {
+     ) -> Result<DomRoot<Self>, ()> {
+         // Step 1. For all named fields in serialized, assign the value of each named field to the
+         // EncodedVideoChunk internal slot in value with the same name as the named field.
+-        Ok(Self::new_with_proto(cx, owner, None, serialized))
++        Ok(Self::new(cx, owner, serialized))
+     }
+ 
+     fn serialized_storage<'a>(
+diff --git a/components/script/dom/webcodecs/mod.rs b/components/script/dom/webcodecs/mod.rs
+index 46bad5047b397129e337adb50b08a78b70919d27..5576d196cd80840bc47aae6dfc01ea6b6187883f 100644
+--- a/components/script/dom/webcodecs/mod.rs
++++ b/components/script/dom/webcodecs/mod.rs
+@@ -11,6 +11,7 @@ pub(crate) mod pcm;
+ pub(crate) mod videocodec;
+ pub(crate) mod videocolorspace;
+ pub(crate) mod videodecoder;
++pub(crate) mod videoencoder;
+ pub(crate) mod videoframe;
+ 
+ use js::context::{JSContext, NoGC};
+diff --git a/components/script/dom/webcodecs/videocodec.rs b/components/script/dom/webcodecs/videocodec.rs
+index 764caf2e04a15c44f832f4dc39fbe59638107a79..adaf64bc3424af472cd9b9f252a9971e52ff2c19 100644
+--- a/components/script/dom/webcodecs/videocodec.rs
++++ b/components/script/dom/webcodecs/videocodec.rs
+@@ -7,6 +7,7 @@
+ 
+ use std::iter;
+ 
++use euclid::default::Size2D;
+ use pixels::VideoPixelFormat;
+ use servo_config::pref;
+ use servo_media::video_codec::{VideoCodec, VideoDecoderConfig};
+@@ -18,39 +19,54 @@ enum ChromaSubsampling {
+     Yuv444,
+ }
+ 
+-/// Returns the codec and the format of its pictures, or `None` if `codec` is not a valid or
+-/// recognized codec string.
++/// What a codec string says about the encoded data.
++pub(crate) struct CodecString {
++    pub(crate) codec: VideoCodec,
++    /// The number of the profile, or 0 for VP8, which does not have any.
++    pub(crate) profile: u8,
++    /// The number of the level as it is in the codec string, or 0 for VP8.
++    pub(crate) level: u8,
++    /// The constraints of H.264, which say what other profiles the encoded data conforms to.
++    pub(crate) constraints: u8,
++    /// The format of the pictures.
++    pub(crate) format: VideoPixelFormat,
++}
++
++/// Returns `None` if `codec` is not a valid or recognized codec string.
+ ///
+ /// <https://www.w3.org/TR/webcodecs/#valid-codec-string>
+-pub(crate) fn parse_codec_string(codec: &str) -> Option<(VideoCodec, VideoPixelFormat)> {
++pub(crate) fn parse_codec_string(codec: &str) -> Option<CodecString> {
+     // <https://www.w3.org/TR/webcodecs-vp8-codec-registration/#fully-qualified-codec-strings>
+     if codec == "vp8" {
+-        return Some((VideoCodec::Vp8, VideoPixelFormat::I420));
++        return Some(CodecString {
++            codec: VideoCodec::Vp8,
++            profile: 0,
++            level: 0,
++            constraints: 0,
++            format: VideoPixelFormat::I420,
++        });
+     }
+     let (name, parameters) = codec.split_once('.')?;
+     let parameters: Vec<&str> = parameters.split('.').collect();
+     match name {
+-        "avc1" | "avc3" if pref!(dom_webcodecs_h264_enabled) => {
+-            Some((VideoCodec::H264, parse_h264_parameters(&parameters)?))
+-        },
+-        "vp09" => Some((VideoCodec::Vp9, parse_vp9_parameters(&parameters)?)),
+-        "av01" => Some((VideoCodec::Av1, parse_av1_parameters(&parameters)?)),
++        "avc1" | "avc3" if pref!(dom_webcodecs_h264_enabled) => parse_h264_parameters(&parameters),
++        "vp09" => parse_vp9_parameters(&parameters),
++        "av01" => parse_av1_parameters(&parameters),
+         _ => None,
+     }
+ }
+ 
+-/// The parameters are the profile, constraints and level, with two hexadecimal digits each. The
+-/// constraints only say which other profiles the stream conforms to.
++/// The parameters are the profile, constraints and level, with two hexadecimal digits each.
+ ///
+ /// <https://www.rfc-editor.org/rfc/rfc6381#section-3.3>
+-fn parse_h264_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
++fn parse_h264_parameters(parameters: &[&str]) -> Option<CodecString> {
+     let [parameters] = parameters else {
+         return None;
+     };
+     if parameters.len() != 6 || !parameters.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+         return None;
+     }
+-    let [_, profile, _constraints, level] = u32::from_str_radix(parameters, 16).ok()?.to_be_bytes();
++    let [_, profile, constraints, level] = u32::from_str_radix(parameters, 16).ok()?.to_be_bytes();
+     let is_known_level = matches!(
+         level,
+         9..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52 | 60..=62
+@@ -58,24 +74,31 @@ fn parse_h264_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
+     if !is_known_level {
+         return None;
+     }
+-    match profile {
++    let format = match profile {
+         // Baseline, Main and High.
+-        66 | 77 | 100 => Some(VideoPixelFormat::I420),
++        66 | 77 | 100 => VideoPixelFormat::I420,
+         // High 10.
+-        110 => Some(VideoPixelFormat::I420P10),
++        110 => VideoPixelFormat::I420P10,
+         // High 4:2:2.
+-        122 => Some(VideoPixelFormat::I422P10),
++        122 => VideoPixelFormat::I422P10,
+         // High 4:4:4 Predictive.
+-        244 => Some(VideoPixelFormat::I444),
+-        _ => None,
+-    }
++        244 => VideoPixelFormat::I444,
++        _ => return None,
++    };
++    Some(CodecString {
++        codec: VideoCodec::H264,
++        profile,
++        level,
++        constraints,
++        format,
++    })
+ }
+ 
+ /// The parameters are the profile, level and bit depth, then optionally the chroma subsampling,
+ /// color primaries, transfer characteristics, matrix coefficients and whether the range is full.
+ ///
+ /// <https://www.webmproject.org/vp9/mp4/#codecs-parameter-string>
+-fn parse_vp9_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
++fn parse_vp9_parameters(parameters: &[&str]) -> Option<CodecString> {
+     let parameters = parameters
+         .iter()
+         .map(|parameter| parse_digits(parameter, 2))
+@@ -104,7 +127,13 @@ fn parse_vp9_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
+         (1, 8) | (3, 10 | 12) => &[ChromaSubsampling::Yuv444, ChromaSubsampling::Yuv422],
+         _ => return None,
+     };
+-    pixel_format(chroma_subsampling, allowed, *bit_depth)
++    Some(CodecString {
++        codec: VideoCodec::Vp9,
++        profile: *profile,
++        level: *level,
++        constraints: 0,
++        format: pixel_format(chroma_subsampling, allowed, *bit_depth)?,
++    })
+ }
+ 
+ /// The parameters are the profile, level with tier and bit depth, then optionally whether it is
+@@ -112,7 +141,7 @@ fn parse_vp9_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
+ /// coefficients and whether the range is full.
+ ///
+ /// <https://aomediacodec.github.io/av1-isobmff/#codecsparam>
+-fn parse_av1_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
++fn parse_av1_parameters(parameters: &[&str]) -> Option<CodecString> {
+     let [profile, level_and_tier, bit_depth, optional @ ..] = parameters else {
+         return None;
+     };
+@@ -155,7 +184,13 @@ fn parse_av1_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
+         ],
+         _ => return None,
+     };
+-    pixel_format(chroma_subsampling, allowed, bit_depth)
++    Some(CodecString {
++        codec: VideoCodec::Av1,
++        profile,
++        level,
++        constraints: 0,
++        format: pixel_format(chroma_subsampling, allowed, bit_depth)?,
++    })
+ }
+ 
+ /// Parses a decimal number with exactly `length` digits.
+@@ -191,6 +226,142 @@ fn pixel_format(
+     })
+ }
+ 
++/// What a level allows. Sizes are in macroblocks for H.264, and in pixels for other codecs.
++struct LevelLimits {
++    max_width: u32,
++    max_height: u32,
++    max_picture_size: u32,
++    /// How large all of the pictures of a second can be together.
++    max_rate: u64,
++    /// In thousands of bits per second.
++    max_bitrate: u32,
++}
++
++/// Table A-1 of <https://www.itu.int/rec/T-REC-H.264>.
++///
++/// The limits for the bitrate are those of the Baseline and Main profiles. The other profiles allow
++/// more, but not every encoder does.
++fn h264_level_limits(level: u8) -> Option<LevelLimits> {
++    let (max_rate, max_picture_size, max_bitrate): (_, u32, _) = match level {
++        10 => (1_485, 99, 64),
++        11 => (3_000, 396, 192),
++        12 => (6_000, 396, 384),
++        13 => (11_880, 396, 768),
++        20 => (11_880, 396, 2_000),
++        21 => (19_800, 792, 4_000),
++        22 => (20_250, 1_620, 4_000),
++        30 => (40_500, 1_620, 10_000),
++        31 => (108_000, 3_600, 14_000),
++        32 => (216_000, 5_120, 20_000),
++        40 => (245_760, 8_192, 20_000),
++        41 => (245_760, 8_192, 50_000),
++        42 => (522_240, 8_704, 50_000),
++        50 => (589_824, 22_080, 135_000),
++        51 => (983_040, 36_864, 240_000),
++        52 => (2_073_600, 36_864, 240_000),
++        60 => (4_177_920, 139_264, 240_000),
++        61 => (8_355_840, 139_264, 480_000),
++        62 => (16_711_680, 139_264, 800_000),
++        // TODO: Support level 1b, which is also written in other ways than 9.
++        _ => return None,
++    };
++    let max_side = (max_picture_size * 8).isqrt();
++    Some(LevelLimits {
++        max_width: max_side,
++        max_height: max_side,
++        max_picture_size,
++        max_rate,
++        max_bitrate,
++    })
++}
++
++/// Returns the bitrate to use when `bitrate` is `None`, and otherwise the same one. Returns `None`
++/// if encoding with these parameters cannot result in what the codec string says.
++pub(crate) fn check_encoder_parameters(
++    codec: &CodecString,
++    size: Size2D<u32>,
++    framerate: f64,
++    bitrate: Option<u64>,
++) -> Option<u32> {
++    // This also excludes numbers that are not finite.
++    if !(framerate > 0. && framerate <= f64::from(u16::MAX)) {
++        return None;
++    }
++
++    let limits = match codec.codec {
++        VideoCodec::H264 => {
++            // What encoders here output, even if it is not required: no arbitrary slice order or
++            // redundant slices in the Baseline profile, and no interlacing or B-frames in others.
++            let known_constraints = match codec.profile {
++                66 => 0b1110_0000,
++                77 => 0b0100_1100,
++                100 => 0b0000_1100,
++                _ => 0,
++            };
++            // The cropping of the picture is in units of chroma samples.
++            let chroma = codec.format.planes()[1].subsampling;
++            if codec.constraints & !known_constraints != 0 ||
++                !size.width.is_multiple_of(chroma.width) ||
++                !size.height.is_multiple_of(chroma.height)
++            {
++                return None;
++            }
++            h264_level_limits(codec.level)?
++        },
++        // The size is in 14 bits.
++        VideoCodec::Vp8 => LevelLimits {
++            max_width: 16_383,
++            max_height: 16_383,
++            ..highest_limits()
++        },
++        VideoCodec::Vp9 | VideoCodec::Av1 => highest_limits(),
++    };
++    let coded_size = match codec.codec {
++        VideoCodec::H264 => Size2D::new(size.width.div_ceil(16), size.height.div_ceil(16)),
++        _ => size,
++    };
++    let picture_size = coded_size.width as u64 * coded_size.height as u64;
++    if coded_size.width > limits.max_width ||
++        coded_size.height > limits.max_height ||
++        picture_size > limits.max_picture_size as u64 ||
++        picture_size as f64 * framerate > limits.max_rate as f64
++    {
++        return None;
++    }
++
++    // Encoders use thousands of bits.
++    const MIN_BITRATE: u64 = 1_000;
++    let max_bitrate = limits.max_bitrate as u64 * 1_000;
++    let bitrate = match bitrate {
++        Some(bitrate) if (MIN_BITRATE..=max_bitrate).contains(&bitrate) => bitrate,
++        Some(_) => return None,
++        None => {
++            const BITS_PER_PIXEL: f64 = 0.1;
++            let pixels = size.width as f64 * size.height as f64 * framerate;
++            // Small pictures need more bits for each pixel.
++            ((pixels * BITS_PER_PIXEL) as u64)
++                .max(100_000)
++                .min(max_bitrate)
++        },
++    };
++    u32::try_from(bitrate).ok()
++}
++
++/// The size of the highest level of VP9 and AV1. The level in their codec strings does not limit
++/// anything, like in Chrome: pages often use a low one for pictures that are much larger.
++///
++/// <https://www.webmproject.org/vp9/levels/>
++/// <https://aomediacodec.github.io/av1-spec/#levels>
++fn highest_limits() -> LevelLimits {
++    LevelLimits {
++        max_width: 16_384,
++        max_height: 16_384,
++        max_picture_size: 35_651_584,
++        max_rate: u64::MAX,
++        max_bitrate: 2_000_000,
++    }
++}
++
+ /// Whether `data` starts with a key frame. This only looks at the headers.
+ ///
+ /// <https://www.w3.org/TR/webcodecs/#key-chunk>
+diff --git a/components/script/dom/webcodecs/videodecoder.rs b/components/script/dom/webcodecs/videodecoder.rs
+index fd39781c081adb5fa1e37679285369a6adca35df..3166d57e4c17bd5892ce61348fe164b8a9761e01 100644
+--- a/components/script/dom/webcodecs/videodecoder.rs
++++ b/components/script/dom/webcodecs/videodecoder.rs
+@@ -42,13 +42,14 @@ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::codecqueue::{CodecQueue, ControlMessage};
+ use crate::dom::domexception::{DOMErrorName, DOMException};
+ use crate::dom::encodedvideochunk::EncodedVideoChunk;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise};
+-use crate::dom::videocodec::{avc_length_size, is_key_chunk, parse_codec_string};
++use crate::dom::videocodec::{CodecString, avc_length_size, is_key_chunk, parse_codec_string};
+ use crate::dom::videoframe::{VideoFrame, parse_rotation, rotate_size};
+ use crate::realms::enter_auto_realm;
+ 
+@@ -197,7 +198,7 @@ impl VideoDecoder {
+                         None => configure(),
+                     }
+                 },
+-                ControlMessage::Decode(chunk) => self.decode_chunk(chunk),
++                ControlMessage::Process(NoTrace(chunk)) => self.decode_chunk(chunk),
+                 ControlMessage::Flush => {
+                     // Step 1. Enqueue the following steps to the [[codec work queue]]
+                     // Step 1.1. Signal [[codec implementation]] to emit all internal pending
+@@ -698,7 +699,7 @@ fn is_valid_size(width: Option<u32>, height: Option<u32>) -> bool {
+ ///
+ /// <https://www.w3.org/TR/webcodecs/#check-configuration-support>
+ fn parse_config(config: &VideoDecoderConfig) -> Option<ActiveConfig> {
+-    let (codec, format) = parse_codec_string(&config.codec.str())?;
++    let CodecString { codec, format, .. } = parse_codec_string(&config.codec.str())?;
+     let description = match (codec, &config.description) {
+         (VideoCodec::H264, Some(description)) => {
+             let description = Bytes::from(get_buffer_source_copy(description.into()));
+diff --git a/components/script/dom/webcodecs/videoencoder.rs b/components/script/dom/webcodecs/videoencoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..768d15a1e0adbcc3d07c4e84fd48b1ade30a52c2
+--- /dev/null
++++ b/components/script/dom/webcodecs/videoencoder.rs
+@@ -0,0 +1,870 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use bytes::Bytes;
++use dom_struct::dom_struct;
++use euclid::default::Size2D;
++use js::context::JSContext;
++use js::jsapi::JSObject;
++use js::rust::HandleObject;
++use js::typedarray::ArrayBufferU8;
++use rustc_hash::FxHashMap;
++use script_bindings::callback::{ExceptionHandling, TracedCallback};
++use script_bindings::cell::DomRefCell;
++use script_bindings::num::Finite;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
++use script_bindings::trace::RootedTraceableBox;
++use script_bindings::weakref::WeakRef;
++use servo_constellation_traits::SerializableEncodedChunk;
++use servo_media::ServoMedia;
++use servo_media::video_codec::{self, EncodedVideoFrame, RawVideoFrame, VideoCodec};
++use stylo_atoms::Atom;
++
++use crate::conversions::Convert;
++use crate::dom::bindings::buffer_source::create_buffer_source;
++use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::{
++    CodecState, WebCodecsErrorCallback,
++};
++use crate::dom::bindings::codegen::Bindings::VideoDecoderBinding::{
++    HardwareAcceleration, VideoDecoderConfig,
++};
++use crate::dom::bindings::codegen::Bindings::VideoEncoderBinding::{
++    AvcBitstreamFormat, AvcEncoderConfig, EncodedVideoChunkMetadata,
++    EncodedVideoChunkOutputCallback, LatencyMode, SvcOutputMetadata, VideoEncoderBitrateMode,
++    VideoEncoderConfig, VideoEncoderEncodeOptions, VideoEncoderInit, VideoEncoderMethods,
++    VideoEncoderSupport,
++};
++use crate::dom::bindings::codegen::Bindings::VideoFrameBinding::{AlphaOption, VideoFrameMethods};
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::codecqueue::{CodecQueue, ControlMessage};
++use crate::dom::domexception::{DOMErrorName, DOMException};
++use crate::dom::encodedvideochunk::EncodedVideoChunk;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::videocodec::{check_encoder_parameters, parse_codec_string};
++use crate::dom::videoframe::VideoFrame;
++use crate::realms::enter_auto_realm;
++
++/// How many frames the codec implementation can have before it is
++/// [saturated](https://www.w3.org/TR/webcodecs/#saturated).
++const MAX_FRAMES_IN_ENCODER: usize = 8;
++
++/// The parts of a supported `VideoEncoderConfig` that are used after `configure` returns.
++#[derive(Clone, JSTraceable, MallocSizeOf)]
++struct ActiveConfig {
++    #[ignore_malloc_size_of = "Defined in servo-media"]
++    #[no_trace]
++    encoder: video_codec::VideoEncoderConfig,
++    codec: String,
++    #[no_trace]
++    display_size: Option<Size2D<u32>>,
++}
++
++/// The `VideoDecoderConfig` that describes the output.
++#[derive(JSTraceable, MallocSizeOf, PartialEq)]
++struct OutputConfig {
++    codec: String,
++    coded_width: u32,
++    coded_height: u32,
++    #[no_trace]
++    display_aspect: Option<Size2D<u32>>,
++    #[no_trace]
++    description: Option<Bytes>,
++    #[no_trace]
++    color_space: pixels::VideoColorSpace,
++    orientation: Orientation,
++}
++
++/// The rotation in degrees and whether to flip a frame.
++#[derive(Clone, Copy, Default, JSTraceable, MallocSizeOf, PartialEq)]
++struct Orientation {
++    rotation: u16,
++    flip: bool,
++}
++
++/// A clone of the frame to encode, and the options for it.
++#[derive(JSTraceable, MallocSizeOf)]
++struct EncodeInput(
++    #[ignore_malloc_size_of = "Defined in servo-media"]
++    #[no_trace]
++    RawVideoFrame,
++);
++
++/// <https://www.w3.org/TR/webcodecs/#videoencoder-interface>
++#[dom_struct]
++pub(crate) struct VideoEncoder {
++    eventtarget: EventTarget,
++    /// The internal slots for the state and the control message queue. A message to
++    /// configure this contains `None` if the configuration is not supported.
++    queue: CodecQueue<Option<ActiveConfig>, EncodeInput>,
++    /// The codec of the last call to `configure`, which the options of the next frame are for.
++    #[ignore_malloc_size_of = "Defined in servo-media"]
++    #[no_trace]
++    codec: Cell<Option<VideoCodec>>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-codec-implementation-slot>
++    ///
++    /// The implementation also stands in for `[[codec work queue]]`.
++    #[ignore_malloc_size_of = "Defined in servo-media"]
++    #[no_trace]
++    encoder: DomRefCell<Option<Box<dyn video_codec::VideoEncoder>>>,
++    /// How many frames `encoder` is not done with.
++    frames_in_encoder: Cell<usize>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-active-encoder-config-slot>
++    active_config: DomRefCell<Option<ActiveConfig>>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-active-output-config-slot>
++    active_output_config: DomRefCell<Option<OutputConfig>>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-active-orientation-slot>
++    active_orientation: Cell<Option<Orientation>>,
++    /// The orientation of all of the frames that `encoder` got.
++    encoder_orientation: Cell<Orientation>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-output-callback-slot>
++    output_callback: TracedCallback<EncodedVideoChunkOutputCallback>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-error-callback-slot>
++    error_callback: TracedCallback<WebCodecsErrorCallback>,
++    id: VideoEncoderId,
++}
++
++impl VideoEncoder {
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    fn new_inherited(init: &VideoEncoderInit) -> VideoEncoder {
++        VideoEncoder {
++            eventtarget: EventTarget::new_inherited(),
++            queue: CodecQueue::new(),
++            codec: Cell::new(None),
++            encoder: Default::default(),
++            frames_in_encoder: Cell::new(0),
++            active_config: Default::default(),
++            active_output_config: Default::default(),
++            active_orientation: Cell::new(None),
++            encoder_orientation: Default::default(),
++            output_callback: init.output.clone(),
++            error_callback: init.error.clone(),
++            id: VideoEncoderId::new(),
++        }
++    }
++
++    /// Returns a function that queues a task to run `steps`. They do nothing if there is a reset
++    /// before the task runs.
++    ///
++    /// The function keeps this object alive, so only use it for work that is certain to end.
++    fn codec_callback(
++        &self,
++        steps: impl FnOnce(&VideoEncoder, &mut JSContext) + Send + 'static,
++    ) -> Box<dyn FnOnce() + Send> {
++        let this = Trusted::new(self);
++        let generation = self.queue.generation();
++        let task_source = self
++            .global()
++            .task_manager()
++            .codec_task_source()
++            .to_sendable();
++        Box::new(move || {
++            task_source.queue(task!(codec_work: move |cx| {
++                let this = this.root();
++                if this.queue.generation() == generation {
++                    steps(&this, cx);
++                }
++            }));
++        })
++    }
++
++    /// Returns the function that receives the output of a new codec implementation.
++    ///
++    /// The codec implementation belongs to this object, so this must not keep this object alive.
++    /// Anything that is certain to cause an output also has a function from
++    /// [`Self::codec_callback`].
++    fn output_callback(&self) -> video_codec::VideoEncoderOutputCallback {
++        let id = self.id.0;
++        let generation = self.queue.generation();
++        let task_source = self
++            .global()
++            .task_manager()
++            .codec_task_source()
++            .to_sendable();
++        Box::new(move |output| {
++            task_source.queue(task!(codec_output: move |cx| {
++                let Some(this) = VideoEncoderId::find(id) else {
++                    return;
++                };
++                if this.queue.generation() != generation {
++                    return;
++                }
++                match output {
++                    // Step 4.5 of running a control message to encode the frame. If encoded outputs
++                    // is not empty, queue a task to run the Output EncodedVideoChunks algorithm
++                    // with encoded outputs.
++                    Ok(frame) => this.output_encoded_video_chunk(cx, frame),
++                    // Step 4.2. If encoding results in an error, queue a task to run the Close
++                    // VideoEncoder algorithm with EncodingError and return.
++                    Err(error) => {
++                        let _ = this.close_video_encoder(
++                            cx,
++                            DOMErrorName::EncodingError,
++                            &format!("Encoding failed: {}", error.0),
++                        );
++                    },
++                }
++            }));
++        })
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#process-the-control-message-queue>
++    fn process_control_message_queue(&self) {
++        while let Some(message) = self.queue.next_message() {
++            match message {
++                ControlMessage::Configure(config) => {
++                    // Step 1. Assign true to [[message queue blocked]].
++                    self.queue.set_blocked(true);
++
++                    // Step 2. Enqueue the following steps to [[codec work queue]]
++                    let configure =
++                        self.codec_callback(move |this, cx| this.configure_codec(cx, config));
++                    match self.encoder.borrow_mut().take() {
++                        // Output all of the chunks of the previous configuration first.
++                        Some(encoder) => encoder.flush(configure),
++                        None => configure(),
++                    }
++                },
++                ControlMessage::Process(input) => self.encode_frame(input),
++                ControlMessage::Flush => {
++                    // Step 1. Enqueue the following steps to the [[codec work queue]]
++                    // Step 1.1. Signal [[codec implementation]] to emit all internal pending
++                    // outputs.
++                    // Step 1.2. Let encoded outputs be a list of encoded video data outputs
++                    // emitted by [[codec implementation]].
++                    // Step 1.3. Queue a task to perform these steps
++                    // NOTE: Every output has its own task before this one.
++                    if let Some(encoder) = &*self.encoder.borrow() {
++                        encoder.flush(self.codec_callback(|this, cx| this.queue.finish_flush(cx)));
++                    }
++                },
++            }
++        }
++    }
++
++    /// Step 2 of running a control message to configure the encoder.
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-configure>
++    fn configure_codec(&self, cx: &mut JSContext, config: Option<ActiveConfig>) {
++        // Step 2.1. Let supported be the result of running the Check Configuration Support
++        // algorithm with config.
++        // Step 2.3. If needed, assign [[codec implementation]] with an implementation supporting
++        // config.
++        // Step 2.4. Configure [[codec implementation]] with config.
++        let encoder = config.as_ref().and_then(|config| {
++            ServoMedia::get().create_video_encoder(&config.encoder, self.output_callback())
++        });
++
++        // Step 2.2. If supported is false, queue a task to run the Close VideoEncoder algorithm
++        // with NotSupportedError and abort these steps.
++        if encoder.is_none() {
++            let _ = self.close_video_encoder(
++                cx,
++                DOMErrorName::NotSupportedError,
++                "The video configuration is not supported",
++            );
++            return;
++        }
++        *self.encoder.borrow_mut() = encoder;
++
++        // Step 2.5. Assign config to [[active encoder config]].
++        *self.active_config.borrow_mut() = config;
++
++        // Step 2.6.1. Assign false to [[message queue blocked]].
++        self.queue.set_blocked(false);
++
++        // Step 2.6.2. Queue a task to Process the control message queue.
++        self.codec_callback(|this, _| this.process_control_message_queue())();
++    }
++
++    /// Running a control message to encode the frame, when the codec is not saturated.
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-encode>
++    fn encode_frame(&self, EncodeInput(frame): EncodeInput) {
++        // Step 1. If [[codec saturated]] equals true, return "not processed".
++        // NOTE: The queue does not return this message then.
++
++        // Step 2. If encoding frame will cause the [[codec implementation]] to become saturated,
++        // assign true to [[codec saturated]].
++        let frames_in_encoder = self.frames_in_encoder.get() + 1;
++        self.frames_in_encoder.set(frames_in_encoder);
++        self.queue
++            .set_saturated(frames_in_encoder >= MAX_FRAMES_IN_ENCODER);
++
++        // Step 3. Decrement [[encodeQueueSize]] and run the Schedule Dequeue Event algorithm.
++        self.queue.decrement_size();
++        self.schedule_dequeue_event();
++
++        // Step 4. Enqueue the following steps to the [[codec work queue]]
++        // Step 4.1. Attempt to use [[codec implementation]] to encode the frameClone according to
++        // options.
++        self.encoder_orientation.set(Orientation {
++            rotation: frame.data.rotation,
++            flip: frame.data.flip,
++        });
++        if let Some(encoder) = &*self.encoder.borrow() {
++            encoder.encode(
++                frame,
++                self.codec_callback(|this, _| {
++                    // Step 4.3. If [[codec saturated]] equals true and [[codec implementation]] is
++                    // no longer saturated, queue a task to perform the following steps
++                    this.frames_in_encoder.set(this.frames_in_encoder.get() - 1);
++                    // Step 4.3.1. Assign false to [[codec saturated]].
++                    this.queue.set_saturated(false);
++                    // Step 4.3.2. Process the control message queue.
++                    this.process_control_message_queue();
++                }),
++            );
++        }
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#output-encodedvideochunks>
++    fn output_encoded_video_chunk(&self, cx: &mut JSContext, output: EncodedVideoFrame) {
++        // Step 1.4. Let encoderConfig be the [[active encoder config]].
++        let Some(encoder_config) = self.active_config.borrow().clone() else {
++            return;
++        };
++
++        // Step 1.1. Let chunkInit be an EncodedVideoChunkInit with the data and type of output, and
++        // the timestamp and duration from the VideoFrame associated with output.
++        // Step 1.2. Let chunk be a new EncodedVideoChunk constructed with chunkInit.
++        let chunk = EncodedVideoChunk::new(
++            cx,
++            &self.global(),
++            SerializableEncodedChunk {
++                is_key: output.chunk.is_key,
++                timestamp: output.chunk.timestamp,
++                duration: output.chunk.duration,
++                data: output.chunk.data,
++            },
++        );
++
++        // Step 1.5. Let outputConfig be a VideoDecoderConfig that describes output.
++        let output_config = OutputConfig {
++            codec: encoder_config.codec,
++            coded_width: encoder_config.encoder.width,
++            coded_height: encoder_config.encoder.height,
++            display_aspect: encoder_config.display_size,
++            description: output.description,
++            color_space: output.color_space,
++            orientation: self.encoder_orientation.get(),
++        };
++
++        // Step 1.6. If outputConfig and [[active output config]] are not equal dictionaries:
++        // Step 1.6.1. Assign outputConfig to chunkMetadata.decoderConfig.
++        // Step 1.6.2. Assign outputConfig to [[active output config]].
++        let decoder_config = if self.active_output_config.borrow().as_ref() == Some(&output_config)
++        {
++            None
++        } else {
++            let Ok(decoder_config) = output_config.to_decoder_config(cx) else {
++                return;
++            };
++            *self.active_output_config.borrow_mut() = Some(output_config);
++            Some(decoder_config)
++        };
++
++        // Step 1.7. If encoderConfig.scalabilityMode describes multiple temporal layers, assign the
++        // zero-based index of the temporal layer for output to chunkMetadata.svc.temporalLayerId.
++        let svc = (encoder_config.encoder.temporal_layers > 1).then(|| SvcOutputMetadata {
++            temporalLayerId: Some(output.temporal_layer.into()),
++        });
++
++        // Step 1.3. Let chunkMetadata be a new EncodedVideoChunkMetadata.
++        // Step 1.8. If encoderConfig.alpha is set to "keep", assign the encoded alpha data to
++        // chunkMetadata.alphaSideData.
++        // NOTE: That is not supported.
++        let chunk_metadata = RootedTraceableBox::new(EncodedVideoChunkMetadata {
++            decoderConfig: decoder_config,
++            svc,
++            alphaSideData: None,
++        });
++
++        // Step 1.9. Invoke [[output callback]] with chunk and chunkMetadata.
++        let callback = self.output_callback.root(cx);
++        let _ = callback.Call__(cx, &chunk, &chunk_metadata, ExceptionHandling::Report);
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#videoencoder-schedule-dequeue-event>
++    fn schedule_dequeue_event(&self) {
++        // Step 1. If [[dequeue event scheduled]] equals true, return.
++        // Step 2. Assign true to [[dequeue event scheduled]].
++        if !self.queue.start_dequeue_event() {
++            return;
++        }
++
++        // Step 3. Queue a task to run the following steps
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .codec_task_source()
++            .queue(task!(dequeue_event: move |cx| {
++                let this = this.root();
++                // Step 3.1. Fire a simple event named dequeue at this.
++                this.upcast::<EventTarget>().fire_event(cx, Atom::from("dequeue"));
++                // Step 3.2. Assign false to [[dequeue event scheduled]].
++                this.queue.finish_dequeue_event();
++            }));
++    }
++
++    /// Returns the exception that pending flushes were rejected with.
++    ///
++    /// <https://www.w3.org/TR/webcodecs/#reset-videoencoder>
++    fn reset_video_encoder(
++        &self,
++        cx: &mut JSContext,
++        error_name: DOMErrorName,
++        message: &str,
++    ) -> Fallible<DomRoot<DOMException>> {
++        // Step 1. If [[state]] is "closed", throw an InvalidStateError.
++        // Step 2. Set [[state]] to "unconfigured".
++        // Step 5. Signal [[codec implementation]] to cease producing output for the previous
++        // configuration.
++        // Step 6. Remove all control messages from the [[control message queue]].
++        // Step 7. If [[encodeQueueSize]] is greater than zero:
++        // Step 7.1. Set [[encodeQueueSize]] to zero.
++        let needs_dequeue_event = self.queue.reset()?;
++        *self.encoder.borrow_mut() = None;
++        self.frames_in_encoder.set(0);
++
++        // Step 3. Set [[active encoder config]] to null.
++        *self.active_config.borrow_mut() = None;
++
++        // Step 4. Set [[active output config]] to null.
++        *self.active_output_config.borrow_mut() = None;
++
++        if needs_dequeue_event {
++            // Step 7.2. Run the Schedule Dequeue Event algorithm.
++            self.schedule_dequeue_event();
++        }
++
++        // Step 8. For each promise in [[pending flush promises]]:
++        // Step 8.1. Reject promise with exception.
++        // Step 8.2. Remove promise from [[pending flush promises]].
++        let exception =
++            DOMException::new_with_custom_message(cx, &self.global(), error_name, message.into());
++        for promise in self.queue.take_flush_promises(cx) {
++            promise.reject_native(cx, &exception);
++        }
++        Ok(exception)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#close-videoencoder>
++    fn close_video_encoder(
++        &self,
++        cx: &mut JSContext,
++        error_name: DOMErrorName,
++        message: &str,
++    ) -> ErrorResult {
++        // Step 1. Run the Reset VideoEncoder algorithm with exception.
++        // Step 3. Clear [[codec implementation]] and release associated system resources.
++        // NOTE: Resetting already does that.
++        let exception = self.reset_video_encoder(cx, error_name, message)?;
++
++        // Step 2. Set [[state]] to "closed".
++        self.queue.close();
++
++        // Step 4. If exception is not an AbortError DOMException, invoke the [[error callback]]
++        // with exception.
++        if error_name != DOMErrorName::AbortError {
++            let callback = self.error_callback.root(cx);
++            let _ = callback.Call__(cx, &exception, ExceptionHandling::Report);
++        }
++        Ok(())
++    }
++}
++
++impl VideoEncoderMethods<crate::DomTypeHolder> for VideoEncoder {
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-videoencoder>
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        init: &VideoEncoderInit,
++    ) -> DomRoot<VideoEncoder> {
++        let encoder = reflect_weak_referenceable_dom_object_with_proto(
++            cx,
++            Rc::new(VideoEncoder::new_inherited(init)),
++            global,
++            proto,
++        );
++        encoder.id.register(&encoder);
++        encoder
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-state>
++    fn State(&self) -> CodecState {
++        self.queue.state()
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-encodequeuesize>
++    fn EncodeQueueSize(&self) -> u32 {
++        self.queue.size()
++    }
++
++    // <https://www.w3.org/TR/webcodecs/#dom-videoencoder-ondequeue>
++    event_handler!(dequeue, GetOndequeue, SetOndequeue);
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-configure>
++    fn Configure(&self, _cx: &mut JSContext, config: &VideoEncoderConfig) -> ErrorResult {
++        // Step 1. If config is not a valid VideoEncoderConfig, throw a TypeError.
++        check_valid_config(config)?;
++
++        // Step 2. If [[state]] is "closed", throw an InvalidStateError.
++        // Step 3. Set [[state]] to "configured".
++        // Step 5. Queue a control message to configure the encoder using config.
++        let config = parse_config(config);
++        let codec = config.as_ref().map(|config| config.encoder.codec);
++        self.queue.configure(config)?;
++        self.codec.set(codec);
++
++        // Step 4. Set [[active orientation]] to null.
++        self.active_orientation.set(None);
++
++        // Step 6. Process the control message queue.
++        self.process_control_message_queue();
++        Ok(())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-encode>
++    fn Encode(&self, frame: &VideoFrame, options: &VideoEncoderEncodeOptions) -> ErrorResult {
++        // Step 1. If the value of frame's [[Detached]] internal slot is true, throw a TypeError.
++        // Step 5. Let frameClone hold the result of running the Clone VideoFrame algorithm with
++        // frame.
++        // NOTE: This does not copy the pixels, which never change.
++        let Some(data) = frame.data().clone() else {
++            return Err(Error::Type(c"The frame is closed".to_owned()));
++        };
++
++        // Step 2. If [[state]] is not "configured", throw an InvalidStateError.
++        self.queue.check_configured()?;
++
++        // The specification does not say what to do with numbers that are too large.
++        let quantizer = match self.codec.get() {
++            Some(VideoCodec::Vp9) => options.vp9.as_ref().and_then(|options| options.quantizer),
++            Some(VideoCodec::Av1) => options.av1.as_ref().and_then(|options| options.quantizer),
++            _ => None,
++        };
++        let quantizer = quantizer
++            .flatten()
++            .map(u8::try_from)
++            .transpose()
++            .map_err(|_| Error::Type(c"quantizer must not be greater than 255".to_owned()))?;
++
++        // Step 3. If [[active orientation]] is not null and does not match frame's [[rotation]] and
++        // [[flip]] throw a DataError.
++        // Step 4. If [[active orientation]] is null, set it to frame's [[rotation]] and [[flip]].
++        let orientation = Orientation {
++            rotation: data.rotation,
++            flip: data.flip,
++        };
++        if self
++            .active_orientation
++            .get()
++            .is_some_and(|active_orientation| active_orientation != orientation)
++        {
++            return Err(Error::Data(Some(
++                "The rotation and flip must be the same for all frames".to_owned(),
++            )));
++        }
++        self.active_orientation.set(Some(orientation));
++
++        // Step 6. Increment [[encodeQueueSize]].
++        // Step 7. Queue a control message to encode frameClone.
++        self.queue.enqueue(EncodeInput(RawVideoFrame {
++            data,
++            timestamp: frame.Timestamp(),
++            duration: frame.GetDuration(),
++            is_key: options.keyFrame,
++            quantizer,
++        }));
++
++        // Step 8. Process the control message queue.
++        self.process_control_message_queue();
++        Ok(())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-flush>
++    fn Flush(&self, cx: &mut JSContext) -> RootedPromise {
++        // Step 1. If [[state]] is not "configured", return a promise rejected with
++        // InvalidStateError DOMException.
++        // Step 2. Let promise be a new Promise.
++        // Step 3. Append promise to [[pending flush promises]].
++        // Step 4. Queue a control message to flush the codec with promise.
++        let promise = self.queue.flush(cx, &self.global());
++
++        // Step 5. Process the control message queue.
++        self.process_control_message_queue();
++
++        // Step 6. Return promise.
++        promise
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-reset>
++    fn Reset(&self, cx: &mut JSContext) -> ErrorResult {
++        self.reset_video_encoder(cx, DOMErrorName::AbortError, "The encoder was reset")
++            .map(|_| ())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-close>
++    fn Close(&self, cx: &mut JSContext) -> ErrorResult {
++        self.close_video_encoder(cx, DOMErrorName::AbortError, "The encoder was closed")
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoencoder-isconfigsupported>
++    fn IsConfigSupported(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        config: &VideoEncoderConfig,
++    ) -> RootedPromise {
++        // Step 2. Let p be a new Promise.
++        let promise = Promise::new(cx, global);
++
++        // Step 1. If config is not a valid VideoEncoderConfig, return a promise rejected with
++        // TypeError.
++        if let Err(error) = check_valid_config(config) {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 4.1. Let supported be the result of running the Check Configuration Support
++        // algorithm with config.
++        let supported = parse_config(config)
++            .is_some_and(|config| ServoMedia::get().is_video_encoder_supported(&config.encoder));
++
++        // Step 4.2. Queue a task to run the following steps
++        let codec = String::from(config.codec.str());
++        let width = config.width;
++        let height = config.height;
++        let display_width = config.displayWidth;
++        let display_height = config.displayHeight;
++        let bitrate = config.bitrate;
++        let framerate = config.framerate.map(|framerate| *framerate);
++        let hardware_acceleration = config.hardwareAcceleration;
++        let alpha = config.alpha;
++        let scalability_mode = config
++            .scalabilityMode
++            .as_ref()
++            .map(|mode| String::from(mode.str()));
++        let bitrate_mode = config.bitrateMode;
++        let latency_mode = config.latencyMode;
++        let content_hint = config
++            .contentHint
++            .as_ref()
++            .map(|hint| String::from(hint.str()));
++        let avc_format = config.avc.as_ref().map(|avc| avc.format);
++        let trusted_promise = TrustedPromise::new(&promise);
++        global.task_manager().codec_task_source().queue(
++            task!(resolve_is_config_supported: move |cx| {
++                let promise = trusted_promise.root(cx);
++                let mut realm = enter_auto_realm(cx, &*promise);
++                let cx = &mut realm.current_realm();
++
++                // Step 4.2.1. Let encoderSupport be a newly constructed VideoEncoderSupport
++                let encoder_support = VideoEncoderSupport {
++                    // Step 4.2.1.1. Set config to the result of running the Clone Configuration
++                    // algorithm with config.
++                    config: Some(VideoEncoderConfig {
++                        codec: DOMString::from(codec),
++                        width,
++                        height,
++                        displayWidth: display_width,
++                        displayHeight: display_height,
++                        bitrate,
++                        framerate: framerate.map(Finite::wrap),
++                        hardwareAcceleration: hardware_acceleration,
++                        alpha,
++                        scalabilityMode: scalability_mode.map(DOMString::from),
++                        bitrateMode: bitrate_mode,
++                        latencyMode: latency_mode,
++                        contentHint: content_hint.map(DOMString::from),
++                        avc: avc_format.map(|format| AvcEncoderConfig { format }),
++                    }),
++                    // Step 4.2.1.2. Set supported to supported.
++                    supported: Some(supported),
++                };
++
++                // Step 4.2.2. Resolve p with encoderSupport.
++                promise.resolve_native(cx, &encoder_support);
++            }),
++        );
++
++        // Step 5. Return p.
++        promise
++    }
++}
++
++/// Identifies a [`VideoEncoder`] in functions that can run on other threads, but should not keep it
++/// alive. [`WeakRef`] can only be used on the thread of the object.
++#[derive(JSTraceable, MallocSizeOf)]
++struct VideoEncoderId(u64);
++
++thread_local! {
++    static VIDEO_ENCODERS: RefCell<FxHashMap<u64, WeakRef<VideoEncoder>>> = Default::default();
++}
++
++impl VideoEncoderId {
++    fn new() -> Self {
++        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
++        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
++    }
++
++    fn register(&self, encoder: &VideoEncoder) {
++        VIDEO_ENCODERS.with_borrow_mut(|encoders| {
++            encoders.insert(self.0, WeakRef::new(encoder));
++        });
++    }
++
++    fn find(id: u64) -> Option<DomRoot<VideoEncoder>> {
++        VIDEO_ENCODERS.with_borrow(|encoders| encoders.get(&id)?.root())
++    }
++}
++
++impl Drop for VideoEncoderId {
++    fn drop(&mut self) {
++        // This fails if the thread is shutting down.
++        let _ = VIDEO_ENCODERS.try_with(|encoders| encoders.borrow_mut().remove(&self.0));
++    }
++}
++
++impl OutputConfig {
++    fn to_decoder_config(&self, cx: &mut JSContext) -> Result<VideoDecoderConfig, ()> {
++        let description = match &self.description {
++            Some(description) => {
++                rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
++                Some(ArrayBufferViewOrArrayBuffer::ArrayBuffer(
++                    create_buffer_source::<ArrayBufferU8>(cx, description, buffer.handle_mut())?,
++                ))
++            },
++            None => None,
++        };
++        Ok(VideoDecoderConfig {
++            codec: DOMString::from(self.codec.clone()),
++            description,
++            codedWidth: Some(self.coded_width),
++            codedHeight: Some(self.coded_height),
++            displayAspectWidth: self.display_aspect.map(|size| size.width),
++            displayAspectHeight: self.display_aspect.map(|size| size.height),
++            colorSpace: Some(self.color_space.convert()),
++            hardwareAcceleration: HardwareAcceleration::No_preference,
++            optimizeForLatency: false,
++            rotation: Finite::wrap(self.orientation.rotation.into()),
++            flip: self.orientation.flip,
++        })
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#valid-videoencoderconfig>
++fn check_valid_config(config: &VideoEncoderConfig) -> ErrorResult {
++    // Step 1. If codec is empty after stripping leading and trailing ASCII whitespace, return
++    // false.
++    if config
++        .codec
++        .str()
++        .chars()
++        .all(|character| character.is_ascii_whitespace())
++    {
++        return Err(Error::Type(c"codec must not be empty".to_owned()));
++    }
++
++    // Step 2. If width = 0 or height = 0, return false.
++    if config.width == 0 || config.height == 0 {
++        return Err(Error::Type(c"width and height must not be 0".to_owned()));
++    }
++
++    // Step 3. If displayWidth = 0 or displayHeight = 0, return false.
++    if config.displayWidth == Some(0) || config.displayHeight == Some(0) {
++        return Err(Error::Type(
++            c"displayWidth and displayHeight must not be 0".to_owned(),
++        ));
++    }
++
++    // Step 4. If bitrate = 0, return false.
++    if config.bitrate == Some(0) {
++        return Err(Error::Type(c"bitrate must not be 0".to_owned()));
++    }
++
++    // Step 5. Return true.
++    Ok(())
++}
++
++/// Returns `None` if there cannot be an encoder for `config`. The media backend decides whether the
++/// rest is supported.
++///
++/// NOTE: `hardwareAcceleration` and `contentHint` are hints, so this ignores them.
++///
++/// <https://www.w3.org/TR/webcodecs/#check-configuration-support>
++fn parse_config(config: &VideoEncoderConfig) -> Option<ActiveConfig> {
++    // TODO: Support encoding alpha.
++    if config.alpha == AlphaOption::Keep {
++        return None;
++    }
++
++    // <https://www.w3.org/TR/webrtc-svc/#scalabilitymodes*>
++    let temporal_layers = match &config.scalabilityMode {
++        None => 1,
++        Some(mode) => match &*mode.str() {
++            "L1T1" => 1,
++            "L1T2" => 2,
++            "L1T3" => 3,
++            _ => return None,
++        },
++    };
++
++    let bitrate_mode = match config.bitrateMode {
++        VideoEncoderBitrateMode::Constant => video_codec::VideoEncoderBitrateMode::Constant,
++        VideoEncoderBitrateMode::Variable => video_codec::VideoEncoderBitrateMode::Variable,
++        VideoEncoderBitrateMode::Quantizer => video_codec::VideoEncoderBitrateMode::Quantizer,
++    };
++    let codec = parse_codec_string(&config.codec.str())?;
++    let framerate = config.framerate.map_or(30., |framerate| *framerate);
++    let bitrate = check_encoder_parameters(
++        &codec,
++        Size2D::new(config.width, config.height),
++        framerate,
++        // This has no effect if the quantizer is set for each frame.
++        config
++            .bitrate
++            .filter(|_| config.bitrateMode != VideoEncoderBitrateMode::Quantizer),
++    )?;
++
++    Some(ActiveConfig {
++        encoder: video_codec::VideoEncoderConfig {
++            codec: codec.codec,
++            profile: codec.profile,
++            level: codec.level,
++            format: codec.format,
++            width: config.width,
++            height: config.height,
++            bitrate,
++            bitrate_mode,
++            framerate,
++            temporal_layers,
++            is_realtime: config.latencyMode == LatencyMode::Realtime,
++            is_annex_b: config
++                .avc
++                .as_ref()
++                .is_some_and(|avc| avc.format == AvcBitstreamFormat::Annexb),
++        },
++        codec: config.codec.str().to_owned(),
++        // These default to the width and height, but a decoder needs both or none.
++        display_size: (config.displayWidth.is_some() || config.displayHeight.is_some()).then(
++            || {
++                Size2D::new(
++                    config.displayWidth.unwrap_or(config.width),
++                    config.displayHeight.unwrap_or(config.height),
++                )
++            },
++        ),
++    })
++}
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 98f5a95e2a27bae0907014fc9e27259d0fb58680..223df6c4c27a279b25d66e8e0f43131b94e82bc2 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2539,6 +2539,11 @@ DOMInterfaces = {
+     'weakReferenceable': True,
+ },
+ 
++'VideoEncoder': {
++    'cx': ['Close', 'Configure', 'Flush', 'IsConfigSupported', 'Reset'],
++    'weakReferenceable': True,
++},
++
+ 'VideoFrame': {
+     'cx': ['Clone', 'ColorSpace', 'GetCodedRect', 'GetVisibleRect'],
+     'realm': ['CopyTo'],
+diff --git a/components/script_bindings/webidls/VideoEncoder.webidl b/components/script_bindings/webidls/VideoEncoder.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..54aeb1604168ee6b30589160309eedec46a25f4b
+--- /dev/null
++++ b/components/script_bindings/webidls/VideoEncoder.webidl
+@@ -0,0 +1,114 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://www.w3.org/TR/webcodecs/#videoencoder-interface
++
++[Exposed=(Window,DedicatedWorker), SecureContext, Pref="dom_webcodecs_enabled"]
++interface VideoEncoder : EventTarget {
++  constructor(VideoEncoderInit init);
++
++  readonly attribute CodecState state;
++  readonly attribute unsigned long encodeQueueSize;
++  attribute EventHandler ondequeue;
++
++  [Throws] undefined configure(VideoEncoderConfig config);
++  [Throws] undefined encode(VideoFrame frame, optional VideoEncoderEncodeOptions options = {});
++  Promise<undefined> flush();
++  [Throws] undefined reset();
++  [Throws] undefined close();
++
++  static Promise<VideoEncoderSupport> isConfigSupported(VideoEncoderConfig config);
++};
++
++dictionary VideoEncoderInit {
++  required EncodedVideoChunkOutputCallback output;
++  required WebCodecsErrorCallback error;
++};
++
++callback EncodedVideoChunkOutputCallback =
++    undefined (EncodedVideoChunk chunk,
++               optional EncodedVideoChunkMetadata metadata = {});
++
++// https://www.w3.org/TR/webcodecs/#encoded-video-chunk-metadata
++dictionary EncodedVideoChunkMetadata {
++  VideoDecoderConfig decoderConfig;
++  SvcOutputMetadata svc;
++  BufferSource alphaSideData;
++};
++
++dictionary SvcOutputMetadata {
++  unsigned long temporalLayerId;
++};
++
++// https://www.w3.org/TR/webcodecs/#video-encoder-support
++dictionary VideoEncoderSupport {
++  boolean supported;
++  VideoEncoderConfig config;
++};
++
++// https://www.w3.org/TR/webcodecs/#video-encoder-config
++dictionary VideoEncoderConfig {
++  required DOMString codec;
++  required [EnforceRange] unsigned long width;
++  required [EnforceRange] unsigned long height;
++  [EnforceRange] unsigned long displayWidth;
++  [EnforceRange] unsigned long displayHeight;
++  [EnforceRange] unsigned long long bitrate;
++  double framerate;
++  HardwareAcceleration hardwareAcceleration = "no-preference";
++  AlphaOption alpha = "discard";
++  DOMString scalabilityMode;
++  VideoEncoderBitrateMode bitrateMode = "variable";
++  LatencyMode latencyMode = "quality";
++  DOMString contentHint;
++
++  // https://www.w3.org/TR/webcodecs-avc-codec-registration/#videoencoderconfig-extensions
++  AvcEncoderConfig avc;
++};
++
++// https://www.w3.org/TR/webcodecs/#latency-mode
++enum LatencyMode {
++  "quality",
++  "realtime"
++};
++
++// https://www.w3.org/TR/webcodecs/#video-encoder-options
++dictionary VideoEncoderEncodeOptions {
++  boolean keyFrame = false;
++
++  // https://www.w3.org/TR/webcodecs-avc-codec-registration/#videoencoderencodeoptions-extensions
++  VideoEncoderEncodeOptionsForAvc avc;
++  // https://www.w3.org/TR/webcodecs-vp9-codec-registration/#videoencoderencodeoptions-extensions
++  VideoEncoderEncodeOptionsForVp9 vp9;
++  // https://www.w3.org/TR/webcodecs-av1-codec-registration/#videoencoderencodeoptions-extensions
++  VideoEncoderEncodeOptionsForAv1 av1;
++};
++
++// https://www.w3.org/TR/webcodecs/#video-encoder-bitrate-mode
++enum VideoEncoderBitrateMode {
++  "constant",
++  "variable",
++  "quantizer"
++};
++
++dictionary AvcEncoderConfig {
++  AvcBitstreamFormat format = "avc";
++};
++
++enum AvcBitstreamFormat {
++  "annexb",
++  "avc"
++};
++
++dictionary VideoEncoderEncodeOptionsForAvc {
++  unsigned short? quantizer;
++};
++
++dictionary VideoEncoderEncodeOptionsForVp9 {
++  unsigned short? quantizer;
++};
++
++dictionary VideoEncoderEncodeOptionsForAv1 {
++  unsigned short? quantizer;
++};

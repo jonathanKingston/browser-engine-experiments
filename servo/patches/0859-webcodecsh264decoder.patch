@@ -1,0 +1,592 @@
+Subject: [PATCH] servo: Decode H.264 in VideoDecoder
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 162c246a16919b31967466f8814bdbce577d3e37..4079cee74dfaba4c8d0c2c5ee22f91dd7deaf16b 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -356,6 +356,9 @@ pub struct Preferences {
+     pub dom_web_animations_enabled: bool,
+     /// Enable the WebCodecs API: <https://www.w3.org/TR/webcodecs/>
+     pub dom_webcodecs_enabled: bool,
++    /// Support H.264 in WebCodecs, if there is a codec for it. When this is disabled, H.264 is
++    /// reported as not supported.
++    pub dom_webcodecs_h264_enabled: bool,
+     /// Enable WebGL2 APIs.
+     // feature: WebGL2 | #41394 | Web/API/WebGL2RenderingContext
+     pub dom_webgl2_enabled: bool,
+@@ -659,6 +662,7 @@ impl Preferences {
+             dom_transient_activation_duration_ms: 5000,
+             dom_web_animations_enabled: false,
+             dom_webcodecs_enabled: false,
++            dom_webcodecs_h264_enabled: true,
+             dom_webgl2_enabled: false,
+             dom_webgpu_enabled: false,
+             dom_webgpu_wgpu_backend: String::new(),
+diff --git a/components/media/backends/gstreamer/video_decoder.rs b/components/media/backends/gstreamer/video_decoder.rs
+index a6d1859d8f97e2e3030043a984c21c699d36c1e3..cd9e84e314dbc4b57a030b4d2f73fa2ade002f78 100644
+--- a/components/media/backends/gstreamer/video_decoder.rs
++++ b/components/media/backends/gstreamer/video_decoder.rs
+@@ -38,6 +38,9 @@ const FORMATS: [(VideoFormat, VideoPixelFormat); 13] = [
+     (VideoFormat::Gbr12le, VideoPixelFormat::I444P12),
+ ];
+ 
++const H264_CAPS: &str = "video/x-h264";
++const H264_PARSER: &str = "h264parse";
++
+ /// The name of the caps that carry the timestamp and duration of a chunk to its frame.
+ const TIMESTAMP_CAPS: &str = "timestamp/x-webcodecs";
+ 
+@@ -52,8 +55,21 @@ fn raw_caps(filter: impl Fn(VideoPixelFormat) -> bool) -> gstreamer::Caps {
+         .build()
+ }
+ 
+-fn encoded_caps(codec: VideoCodec) -> gstreamer::Caps {
+-    match codec {
++fn encoded_caps(config: &VideoDecoderConfig) -> gstreamer::Caps {
++    match config.codec {
++        VideoCodec::H264 => {
++            let caps = gstreamer::Caps::builder(H264_CAPS).field("alignment", "au");
++            match &config.description {
++                Some(description) => caps
++                    .field("stream-format", "avc")
++                    .field(
++                        "codec_data",
++                        gstreamer::Buffer::from_slice(description.clone()),
++                    )
++                    .build(),
++                None => caps.field("stream-format", "byte-stream").build(),
++            }
++        },
+         VideoCodec::Vp8 => gstreamer::Caps::new_empty_simple("video/x-vp8"),
+         VideoCodec::Vp9 => gstreamer::Caps::new_empty_simple("video/x-vp9"),
+         VideoCodec::Av1 => gstreamer::Caps::builder("video/x-av1")
+@@ -65,7 +81,11 @@ fn encoded_caps(codec: VideoCodec) -> gstreamer::Caps {
+ 
+ /// Returns the best installed decoder for `config`, if there is one.
+ pub(crate) fn find_decoder(config: &VideoDecoderConfig) -> Option<gstreamer::ElementFactory> {
+-    let input = encoded_caps(config.codec);
++    let input = encoded_caps(config);
++    // A parser can find out what the caps do not say, and convert between the formats of H.264.
++    let parsed_input = (config.codec == VideoCodec::H264 &&
++        gstreamer::ElementFactory::find(H264_PARSER).is_some())
++    .then(|| gstreamer::Caps::new_empty_simple(H264_CAPS));
+     let output = raw_caps(|format| {
+         format == config.format ||
+             (format, config.format) == (VideoPixelFormat::NV12, VideoPixelFormat::I420)
+@@ -76,14 +96,22 @@ pub(crate) fn find_decoder(config: &VideoDecoderConfig) -> Option<gstreamer::Ele
+         gstreamer::Rank::MARGINAL,
+     )
+     .into_iter()
+-    .filter(|factory| factory.can_sink_all_caps(&input) && factory.can_src_any_caps(&output))
++    .filter(|factory| {
++        let accepts_input = factory.can_sink_all_caps(&input) ||
++            parsed_input
++                .as_ref()
++                .is_some_and(|input| factory.can_sink_any_caps(input));
++        accepts_input && factory.can_src_any_caps(&output)
++    })
+     .min_by_key(|factory| {
+         let is_hardware = factory.has_type(gstreamer::ElementFactoryType::HARDWARE);
+-        match config.hardware_acceleration {
++        let is_unwanted = match config.hardware_acceleration {
+             HardwareAcceleration::NoPreference => false,
+             HardwareAcceleration::PreferHardware => !is_hardware,
+             HardwareAcceleration::PreferSoftware => is_hardware,
+-        }
++        };
++        // Avoid the parser, because it drops chunks that it does not understand.
++        (is_unwanted, !factory.can_sink_all_caps(&input))
+     })
+ }
+ 
+@@ -104,7 +132,7 @@ impl GStreamerVideoDecoder {
+         output: VideoDecoderOutputCallback,
+     ) -> Option<Self> {
+         let factory = find_decoder(config)?;
+-        let config = *config;
++        let config = config.clone();
+         let (requests, receiver) = mpsc::channel();
+         thread::Builder::new()
+             .name("VideoDecoder".to_owned())
+@@ -163,8 +191,10 @@ fn run(
+ struct DecoderPipeline {
+     pipeline: gstreamer::Pipeline,
+     bus: gstreamer::Bus,
+-    /// The pad that is linked to the decoder.
++    /// The pad that is linked to the decoder, or to the parser before it.
+     source: gstreamer::Pad,
++    /// Whether every chunk must start with a start code.
++    is_annex_b: bool,
+     /// How many chunks were decoded so far.
+     chunk_count: u64,
+ }
+@@ -176,16 +206,22 @@ impl DecoderPipeline {
+         output: Arc<Mutex<VideoDecoderOutputCallback>>,
+     ) -> Result<Self, VideoCodecError> {
+         let decoder = factory.create().build().map_err(to_error)?;
+-        // Fail instead of skipping chunks that cannot be decoded.
+-        if decoder.has_property("max-errors") {
+-            decoder.set_property_from_str("max-errors", "0");
+-        }
++        // Fail instead of skipping chunks that cannot be decoded, and do not output frames that
++        // depend on missing ones.
++        let mut properties = vec![("max-errors", "0"), ("output-corrupt", "false")];
+         if config.optimize_for_latency {
+-            // Do not decode several frames in parallel. These are for dav1d and FFmpeg.
+-            for (name, value) in [("max-frame-delay", "1"), ("thread-type", "slice")] {
+-                if decoder.has_property(name) {
+-                    decoder.set_property_from_str(name, value);
+-                }
++            // Do not decode several frames in parallel. These are for dav1d and FFmpeg. By default,
++            // the latter then also guesses how much H.264 frames are reordered, if the stream does
++            // not say, and drops frames when it is wrong.
++            properties.extend([
++                ("max-frame-delay", "1"),
++                ("thread-type", "slice"),
++                ("std-compliance", "strict"),
++            ]);
++        }
++        for (name, value) in properties {
++            if decoder.has_property(name) {
++                decoder.set_property_from_str(name, value);
+             }
+         }
+ 
+@@ -222,25 +258,38 @@ impl DecoderPipeline {
+             .map_err(to_error)?;
+         decoder.link(&sink).map_err(to_error)?;
+ 
++        let caps = encoded_caps(config);
++        let first = if factory.can_sink_all_caps(&caps) {
++            decoder
++        } else {
++            let parser = gstreamer::ElementFactory::make(H264_PARSER)
++                .build()
++                .map_err(to_error)?;
++            pipeline.add(&parser).map_err(to_error)?;
++            parser.link(&decoder).map_err(to_error)?;
++            parser
++        };
++
+         let source = gstreamer::Pad::new(gstreamer::PadDirection::Src);
+         source.set_active(true).map_err(to_error)?;
+-        let decoder_sink = decoder
++        let first_sink = first
+             .static_pad("sink")
+             .ok_or_else(|| VideoCodecError("The decoder has no sink pad".to_owned()))?;
+-        source.link(&decoder_sink).map_err(to_error)?;
++        source.link(&first_sink).map_err(to_error)?;
+ 
+         let bus = pipeline.bus().expect("Pipelines always have a bus");
+         let this = Self {
+             pipeline,
+             bus,
+             source,
++            is_annex_b: config.codec == VideoCodec::H264 && config.description.is_none(),
+             chunk_count: 0,
+         };
+         this.pipeline
+             .set_state(gstreamer::State::Playing)
+             .map_err(to_error)?;
+         this.push_event(gstreamer::event::StreamStart::new("webcodecs"))?;
+-        this.push_event(gstreamer::event::Caps::new(&encoded_caps(config.codec)))?;
++        this.push_event(gstreamer::event::Caps::new(&caps))?;
+         this.push_segment()?;
+         Ok(this)
+     }
+@@ -250,6 +299,12 @@ impl DecoderPipeline {
+         if chunk.data.is_empty() {
+             return Err(VideoCodecError("The chunk is empty".to_owned()));
+         }
++        // They also skip everything before the first start code, which can be all of the chunk.
++        if self.is_annex_b && !starts_with_start_code(&chunk.data) {
++            return Err(VideoCodecError(
++                "The chunk does not begin with a start code".to_owned(),
++            ));
++        }
+ 
+         // GStreamer cannot represent every timestamp, and some decoders change timestamps that do
+         // not increase. Use a made-up one, and attach the one of the chunk as metadata, which
+@@ -329,6 +384,12 @@ impl Drop for DecoderPipeline {
+     }
+ }
+ 
++/// Annex B of H.264 allows any number of zeros before a start code.
++fn starts_with_start_code(data: &[u8]) -> bool {
++    let zeros = data.iter().take_while(|byte| **byte == 0).count();
++    zeros >= 2 && data.get(zeros) == Some(&1)
++}
++
+ fn to_error(error: impl ToString) -> VideoCodecError {
+     VideoCodecError(error.to_string())
+ }
+diff --git a/components/media/servo-media/video_codec.rs b/components/media/servo-media/video_codec.rs
+index 56b40508612f7fe6d8592c238f0f63965c32fdfb..5c03ac9badee61dd148dc5b142f4f6c773bd6e9d 100644
+--- a/components/media/servo-media/video_codec.rs
++++ b/components/media/servo-media/video_codec.rs
+@@ -10,6 +10,7 @@ use pixels::{VideoFrameData, VideoPixelFormat};
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum VideoCodec {
++    H264,
+     Vp8,
+     Vp9,
+     Av1,
+@@ -23,9 +24,14 @@ pub enum HardwareAcceleration {
+     PreferSoftware,
+ }
+ 
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Debug)]
+ pub struct VideoDecoderConfig {
+     pub codec: VideoCodec,
++    /// What the decoder needs to know before the first chunk, for codecs that have it.
++    ///
++    /// For H.264, this is an `AVCDecoderConfigurationRecord`. Without it, chunks are in the Annex B
++    /// format.
++    pub description: Option<Bytes>,
+     /// The chroma subsampling and bit depth that the decoder must support. What it outputs depends
+     /// on the encoded data.
+     pub format: VideoPixelFormat,
+diff --git a/components/script/dom/webcodecs/videocodec.rs b/components/script/dom/webcodecs/videocodec.rs
+index dda424845a996da7a0fd9ce65aa5544447c09b9a..764caf2e04a15c44f832f4dc39fbe59638107a79 100644
+--- a/components/script/dom/webcodecs/videocodec.rs
++++ b/components/script/dom/webcodecs/videocodec.rs
+@@ -5,8 +5,11 @@
+ //! What the interfaces for video have to know about each codec.
+ //! <https://www.w3.org/TR/webcodecs-codec-registry/#video-codec-registry>
+ 
++use std::iter;
++
+ use pixels::VideoPixelFormat;
+-use servo_media::video_codec::VideoCodec;
++use servo_config::pref;
++use servo_media::video_codec::{VideoCodec, VideoDecoderConfig};
+ 
+ #[derive(Clone, Copy, Eq, PartialEq)]
+ enum ChromaSubsampling {
+@@ -27,12 +30,47 @@ pub(crate) fn parse_codec_string(codec: &str) -> Option<(VideoCodec, VideoPixelF
+     let (name, parameters) = codec.split_once('.')?;
+     let parameters: Vec<&str> = parameters.split('.').collect();
+     match name {
++        "avc1" | "avc3" if pref!(dom_webcodecs_h264_enabled) => {
++            Some((VideoCodec::H264, parse_h264_parameters(&parameters)?))
++        },
+         "vp09" => Some((VideoCodec::Vp9, parse_vp9_parameters(&parameters)?)),
+         "av01" => Some((VideoCodec::Av1, parse_av1_parameters(&parameters)?)),
+         _ => None,
+     }
+ }
+ 
++/// The parameters are the profile, constraints and level, with two hexadecimal digits each. The
++/// constraints only say which other profiles the stream conforms to.
++///
++/// <https://www.rfc-editor.org/rfc/rfc6381#section-3.3>
++fn parse_h264_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
++    let [parameters] = parameters else {
++        return None;
++    };
++    if parameters.len() != 6 || !parameters.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++        return None;
++    }
++    let [_, profile, _constraints, level] = u32::from_str_radix(parameters, 16).ok()?.to_be_bytes();
++    let is_known_level = matches!(
++        level,
++        9..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52 | 60..=62
++    );
++    if !is_known_level {
++        return None;
++    }
++    match profile {
++        // Baseline, Main and High.
++        66 | 77 | 100 => Some(VideoPixelFormat::I420),
++        // High 10.
++        110 => Some(VideoPixelFormat::I420P10),
++        // High 4:2:2.
++        122 => Some(VideoPixelFormat::I422P10),
++        // High 4:4:4 Predictive.
++        244 => Some(VideoPixelFormat::I444),
++        _ => None,
++    }
++}
++
+ /// The parameters are the profile, level and bit depth, then optionally the chroma subsampling,
+ /// color primaries, transfer characteristics, matrix coefficients and whether the range is full.
+ ///
+@@ -156,8 +194,13 @@ fn pixel_format(
+ /// Whether `data` starts with a key frame. This only looks at the headers.
+ ///
+ /// <https://www.w3.org/TR/webcodecs/#key-chunk>
+-pub(crate) fn is_key_chunk(codec: VideoCodec, data: &[u8]) -> bool {
+-    match codec {
++pub(crate) fn is_key_chunk(config: &VideoDecoderConfig, data: &[u8]) -> bool {
++    match config.codec {
++        VideoCodec::H264 => match &config.description {
++            Some(description) => avc_length_size(description)
++                .is_some_and(|length_size| is_h264_key_chunk(avc_nal_units(data, length_size))),
++            None => is_h264_key_chunk(annex_b_nal_units(data)),
++        },
+         // <https://datatracker.ietf.org/doc/html/rfc6386#section-9.1>
+         VideoCodec::Vp8 => {
+             matches!(data, [first, _, _, 0x9d, 0x01, 0x2a, ..] if first & 1 == 0)
+@@ -173,6 +216,110 @@ pub(crate) fn is_key_chunk(codec: VideoCodec, data: &[u8]) -> bool {
+     }
+ }
+ 
++/// Returns the size of the length before each NAL unit, or `None` if `description` is not a valid
++/// `AVCDecoderConfigurationRecord`. This does not check the parameter sets.
++///
++/// <https://www.w3.org/TR/webcodecs-avc-codec-registration/#videodecoderconfig-description>
++pub(crate) fn avc_length_size(description: &[u8]) -> Option<usize> {
++    // The version, profile, constraints, level, size of the length minus one, then the number of
++    // sequence parameter sets. The picture parameter sets come after those.
++    match description {
++        [1, _, _, _, length_size, _, _, ..] => match length_size & 0b11 {
++            // This is reserved.
++            2 => None,
++            length_size => Some(length_size as usize + 1),
++        },
++        _ => None,
++    }
++}
++
++fn avc_nal_units(mut data: &[u8], length_size: usize) -> impl Iterator<Item = &[u8]> {
++    iter::from_fn(move || {
++        let (length, rest) = data.split_at_checked(length_size)?;
++        let length = length
++            .iter()
++            .fold(0, |length, byte| (length << 8) | *byte as usize);
++        let (nal_unit, rest) = rest.split_at_checked(length)?;
++        data = rest;
++        Some(nal_unit)
++    })
++}
++
++/// To avoid searching for the end of large slices, each item continues until the end of `data`.
++fn annex_b_nal_units(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
++    iter::from_fn(move || {
++        let start_code = data.windows(3).position(|bytes| bytes == [0, 0, 1])?;
++        data = &data[start_code + 3..];
++        Some(data)
++    })
++}
++
++/// Whether the picture is one that decoding can start at. That is an IDR picture, or one that the
++/// encoder marked as a recovery point.
++///
++/// See table 7-1 of <https://www.itu.int/rec/T-REC-H.264>.
++fn is_h264_key_chunk<'a>(nal_units: impl Iterator<Item = &'a [u8]>) -> bool {
++    for nal_unit in nal_units {
++        let Some((header, payload)) = nal_unit.split_first() else {
++            continue;
++        };
++        match header & 0b1_1111 {
++            // Slices of other pictures.
++            1..=4 => return false,
++            // A slice of an IDR picture.
++            5 => return true,
++            // Supplemental enhancement information.
++            6 if has_recovery_point(payload) => return true,
++            _ => {},
++        }
++    }
++    false
++}
++
++/// Whether supplemental enhancement information has a message that marks a recovery point.
++///
++/// See section 7.3.2.3.1 and annex D of <https://www.itu.int/rec/T-REC-H.264>.
++fn has_recovery_point(payload: &[u8]) -> bool {
++    const RECOVERY_POINT: usize = 6;
++
++    // The type and size of each message are the sum of all bytes up to the first that is not 255.
++    fn read_sum(bytes: &mut impl Iterator<Item = u8>) -> Option<usize> {
++        let mut sum = 0;
++        loop {
++            let byte = bytes.next()?;
++            sum += byte as usize;
++            if byte != 255 {
++                return Some(sum);
++            }
++        }
++    }
++
++    // After two zeros, a 3 is not part of the payload, and less than that ends the NAL unit.
++    let mut bytes = payload
++        .iter()
++        .scan(0, |zeros, byte| {
++            let is_after_zeros = *zeros >= 2;
++            *zeros = if *byte == 0 { *zeros + 1 } else { 0 };
++            match byte {
++                0..=2 if is_after_zeros => None,
++                3 if is_after_zeros => Some(None),
++                _ => Some(Some(*byte)),
++            }
++        })
++        .flatten();
++    while let Some(payload_type) = read_sum(&mut bytes) &&
++        let Some(size) = read_sum(&mut bytes)
++    {
++        if payload_type == RECOVERY_POINT {
++            return true;
++        }
++        if size > 0 && bytes.nth(size - 1).is_none() {
++            return false;
++        }
++    }
++    false
++}
++
+ /// Whether there is a sequence header before the first frame, which key chunks must have.
+ /// <https://aomediacodec.github.io/av1-spec/#obu-syntax>
+ fn has_av1_sequence_header(mut data: &[u8]) -> bool {
+diff --git a/components/script/dom/webcodecs/videodecoder.rs b/components/script/dom/webcodecs/videodecoder.rs
+index 323422f69839c4a8fa36c84ba1a316c6b53fc3bf..fd39781c081adb5fa1e37679285369a6adca35df 100644
+--- a/components/script/dom/webcodecs/videodecoder.rs
++++ b/components/script/dom/webcodecs/videodecoder.rs
+@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
+ use std::rc::Rc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
++use bytes::Bytes;
+ use dom_struct::dom_struct;
+ use euclid::default::Size2D;
+ use js::context::JSContext;
+@@ -47,7 +48,7 @@ use crate::dom::encodedvideochunk::EncodedVideoChunk;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise};
+-use crate::dom::videocodec::{is_key_chunk, parse_codec_string};
++use crate::dom::videocodec::{avc_length_size, is_key_chunk, parse_codec_string};
+ use crate::dom::videoframe::{VideoFrame, parse_rotation, rotate_size};
+ use crate::realms::enter_auto_realm;
+ 
+@@ -57,9 +58,9 @@ use crate::realms::enter_auto_realm;
+ const MAX_CHUNKS_IN_DECODER: usize = 8;
+ 
+ /// The parts of a supported `VideoDecoderConfig` that are used after `configure` returns.
+-#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
++#[derive(Clone, JSTraceable, MallocSizeOf)]
+ struct ActiveConfig {
+-    #[ignore_malloc_size_of = "Does not own anything"]
++    #[ignore_malloc_size_of = "Defined in servo-media"]
+     #[no_trace]
+     decoder: video_codec::VideoDecoderConfig,
+     #[no_trace]
+@@ -77,10 +78,10 @@ pub(crate) struct VideoDecoder {
+     /// The internal slots for the state and the control message queue. A message to
+     /// configure this contains `None` if the codec string is not supported.
+     queue: CodecQueue<Option<ActiveConfig>>,
+-    /// The codec of the last call to `configure`, which the next chunk is for.
+-    #[ignore_malloc_size_of = "Does not own anything"]
++    /// The configuration of the last call to `configure`, which the next chunk is for.
++    #[ignore_malloc_size_of = "Defined in servo-media"]
+     #[no_trace]
+-    codec: Cell<Option<VideoCodec>>,
++    chunk_config: DomRefCell<Option<video_codec::VideoDecoderConfig>>,
+     /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-codec-implementation-slot>
+     ///
+     /// The implementation also stands in for `[[codec work queue]]`.
+@@ -90,7 +91,7 @@ pub(crate) struct VideoDecoder {
+     /// How many chunks `decoder` is not done with.
+     chunks_in_decoder: Cell<usize>,
+     /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-active-decoder-config-slot>
+-    active_config: Cell<Option<ActiveConfig>>,
++    active_config: DomRefCell<Option<ActiveConfig>>,
+     /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-output-callback-slot>
+     output_callback: TracedCallback<VideoFrameOutputCallback>,
+     /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-error-callback-slot>
+@@ -104,10 +105,10 @@ impl VideoDecoder {
+         VideoDecoder {
+             eventtarget: EventTarget::new_inherited(),
+             queue: CodecQueue::new(),
+-            codec: Cell::new(None),
++            chunk_config: Default::default(),
+             decoder: Default::default(),
+             chunks_in_decoder: Cell::new(0),
+-            active_config: Cell::new(None),
++            active_config: Default::default(),
+             output_callback: init.output.clone(),
+             error_callback: init.error.clone(),
+             id: VideoDecoderId::new(),
+@@ -221,7 +222,7 @@ impl VideoDecoder {
+         // Step 2.3. If needed, assign [[codec implementation]] with an implementation supporting
+         // config.
+         // Step 2.4. Configure [[codec implementation]] with config.
+-        let decoder = config.and_then(|config| {
++        let decoder = config.as_ref().and_then(|config| {
+             ServoMedia::get().create_video_decoder(&config.decoder, self.output_callback())
+         });
+ 
+@@ -238,7 +239,7 @@ impl VideoDecoder {
+         *self.decoder.borrow_mut() = decoder;
+ 
+         // Step 2.5. Assign config to [[active decoder config]].
+-        self.active_config.set(config);
++        *self.active_config.borrow_mut() = config;
+ 
+         // Step 2.6.1. Assign false to [[message queue blocked]].
+         self.queue.set_blocked(false);
+@@ -289,7 +290,7 @@ impl VideoDecoder {
+ 
+     /// <https://www.w3.org/TR/webcodecs/#output-videoframes>
+     fn output_video_frame(&self, cx: &mut JSContext, output: DecodedVideoFrame) {
+-        let Some(config) = self.active_config.get() else {
++        let Some(config) = self.active_config.borrow().clone() else {
+             return;
+         };
+ 
+@@ -464,8 +465,9 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
+         // Step 4. Set [[key chunk required]] to true.
+         // Step 5. Queue a control message to configure the decoder with config.
+         let config = parse_config(config);
++        let chunk_config = config.as_ref().map(|config| config.decoder.clone());
+         self.queue.configure(config)?;
+-        self.codec.set(config.map(|config| config.decoder.codec));
++        *self.chunk_config.borrow_mut() = chunk_config;
+ 
+         // Step 6. Process the control message queue.
+         self.process_control_message_queue();
+@@ -479,9 +481,10 @@ impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
+         // Step 3. Increment [[decodeQueueSize]].
+         // Step 4. Queue a control message to decode the chunk.
+         self.queue.decode(chunk.chunk().clone(), |data| {
+-            self.codec
+-                .get()
+-                .is_none_or(|codec| is_key_chunk(codec, data))
++            self.chunk_config
++                .borrow()
++                .as_ref()
++                .is_none_or(|config| is_key_chunk(config, data))
+         })?;
+ 
+         // Step 5. Process the control message queue.
+@@ -690,16 +693,25 @@ fn is_valid_size(width: Option<u32>, height: Option<u32>) -> bool {
+     }
+ }
+ 
+-/// Returns `None` if the codec string is not supported. The media backend decides whether the rest
+-/// is supported.
++/// Returns `None` if the codec string or the description is not supported. The media backend decides
++/// whether the rest is supported.
+ ///
+ /// <https://www.w3.org/TR/webcodecs/#check-configuration-support>
+ fn parse_config(config: &VideoDecoderConfig) -> Option<ActiveConfig> {
+-    // NOTE: None of these codecs use the description.
+     let (codec, format) = parse_codec_string(&config.codec.str())?;
++    let description = match (codec, &config.description) {
++        (VideoCodec::H264, Some(description)) => {
++            let description = Bytes::from(get_buffer_source_copy(description.into()));
++            avc_length_size(&description)?;
++            Some(description)
++        },
++        // The other codecs do not use it.
++        _ => None,
++    };
+     Some(ActiveConfig {
+         decoder: video_codec::VideoDecoderConfig {
+             codec,
++            description,
+             format,
+             hardware_acceleration: match config.hardwareAcceleration {
+                 HardwareAcceleration::No_preference => {
