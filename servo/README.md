@@ -1052,6 +1052,8 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 967. **Look up custom elements in the registry of the parser's insertion parent.** Tell the tree sink where the next element goes before creating it. Scoped constructors now run during parsing, before the attributes are added.
 968. **Decide what new objects represent before firing load.** Lay out newly connected objects once when nothing else delays the load event, so that a rendered image can delay it.
 969. **Start transitions from the style before container size queries.** Rounds of style and layout for size queries belong to one style change. Restore the transitions and the earlier style before each repeated round.
+882. **Reject conflicting WebDriver input sources.** Check the stored device type and pointer subtype before dispatch. A source ID can change type after Release Actions clears the input state.
+883. **Refresh hover when the hit target changes at the same point.** Keep the hovered parent when its child is removed, then process boundary events before suppressing duplicate mouse movement. Drop this patch when upstream handles a replacement under the pointer without an extra move event.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1746,6 +1748,23 @@ These stages correct earlier ones, or the base engine, where they differ from a 
 * `back-forward-multiple-frames.html` times out now and then on both builds.
 * WPT shows no change for stages 853, 858, 859, 861–863, 866 and 867. Local pages reproduced each of these problems before the patches and passed after them. Chromium 158 agrees with all of them except the dispose order in stage 861.
 * Stage 867 has a cost. Restyling 20,000 elements in 100 size containers took 80 ms instead of 74 ms, using medians of 12 alternating launches just before main's stages 826–848 were added.
+### WebDriver input sources at stage 882
+
+Reusing an active mouse ID for a keyboard command could stop the dispatcher on both stages 846 and 881. The corrected build returned HTTP 400 with `invalid argument` on macOS and Linux arm64. The original mouse still worked, and the same ID accepted key actions after release. A Rust test checks all 36 combinations of source and action types, including the three pointer subtypes.
+
+The [325-page Mac comparison](results/focused/actionsource.json.gz) lost one page and two assertions. The affected cases involve releasing actions in an iframe and closing a browsing context on pointer down. A select test changed from failure to timeout. The same selection kept every page and assertion status on Linux. The [larger Mac comparison](results/batches/wdcaret-actionsource.json.gz) gained two pages and lost none, with the pointer assertion still lost. Neither pair introduced a new crash.
+
+Across the [entire series since stage 846](results/batches/mapcontext-actionsource.json.gz), the Mac build passed 1,806 of 3,185 pages, up from 1,686. Of the 120 gains, Firefox and Safari both pass 84 and at least one passes 107. Linux passed 1,808, up from 1,689. Neither platform lost a page in this comparison. These focused measurements leave the full score unchanged.
+
+### Hover after replacing a button at stage 883
+
+In `css/selectors/user-action-pseudo-top-layer.html`, the modal dialog test started reaching its click after stage 829 fixed focus propagation. Its replacement button appears at the same coordinates. A subsequent mouse move hit the new button, but Servo returned before updating `:hover`. Running the click on older builds exposed the same problem.
+
+The [replacement button check](bench/hover-retarget.html) uses two mouse sources to send input at one point. With the original button hidden or removed, the new button matched `:hover` in all six checks at stage 883 and none at 882. Repeating the move at the same position added no events. Moving one pixel then produced `pointermove` and `mousemove` on both builds. At stage 882 the one-pixel move missed `mouseenter` if the original button had been removed. Stage 883 sent `mouseover` and `mouseenter` once on the replacement in both cases, even before the one-pixel move. This change requires incoming input. A layout change alone still needs separate handling.
+
+The [148-page Mac comparison](results/focused/hoverretarget.json.gz) went from 58 to 62 passes, with four gains, no page losses, seven assertion gains and two assertion losses. Neither build crashed. The two losses were a same-origin iframe click and the pointer-down window closure case with a subsequent button release. In three isolated pairs, the [iframe click](results/batches/actionsource-hoverretarget-click.json.gz) passed on both builds and the [window closure](results/batches/actionsource-hoverretarget-dialog.json.gz) failed on both. The same-origin release-actions case and the window closure variant without a release passed on both in all three pairs. The linked controls show the first pair of each selection.
+
+Only the popover hover page and non-modal dialog assertion improved in all three isolated comparisons of those cases. The dialog page still lacks customizable select support. These focused results leave the full score unchanged.
 
 ## Full run through stage 819
 
