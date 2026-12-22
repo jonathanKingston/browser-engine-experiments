@@ -14,17 +14,18 @@ Every full run uses the same 128,648 URLs at [WPT c154e12b61](https://github.com
 | Local [siblingsubtree](full/siblingsubtree.json.xz) | 84,668 / 95,184 (88.95%) | 97,512 / 120,442 (80.96%) | 98,575 / 128,648 (76.62%) | 1,898 | 14 | 319 |
 | Local [canvasmath](full/canvasmath.json.xz) | 85,307 / 95,184 (89.62%) | 98,305 / 120,442 (81.62%) | 99,441 / 128,648 (77.30%) | 1,890 | 9 | 319 |
 | Local [svgsubpixels](full/svgsubpixels.json.xz) | 85,437 / 95,184 (89.76%) | 98,480 / 120,442 (81.77%) | 99,618 / 128,648 (77.43%) | 1,875 | 8 | 319 |
+| Local [scrollsettle](full/scrollsettle.json.xz) | 86,389 / 95,184 (90.76%) | 99,654 / 120,442 (82.74%) | 100,847 / 128,648 (78.39%) | 1,616 | 10 | 319 |
 
-## Local [svgsubpixels](full/svgsubpixels.json.xz)
+## Local [scrollsettle](full/scrollsettle.json.xz)
 
 Each column counts that engine’s passes on the same URLs. See [scores by area](areas.csv) and [reproduction instructions](../README.md).
 
 | Sample | URLs | Servo | Chrome | Safari | Firefox | Ladybird |
 |---|---:|---:|---:|---:|---:|---:|
-| Chrome and Safari | 95,184 | 85,437 (89.76%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
-| All three stable browsers | 92,701 | 84,425 (91.07%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
-| Any stable browser | 120,442 | 98,480 (81.77%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
-| All URLs | 128,648 | 99,618 (77.43%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
+| Chrome and Safari | 95,184 | 86,389 (90.76%) | 95,184 (100.00%) | 95,184 (100.00%) | 92,701 (97.39%) | 89,992 (94.55%) |
+| All three stable browsers | 92,701 | 85,302 (92.02%) | 92,701 (100.00%) | 92,701 (100.00%) | 92,701 (100.00%) | 88,544 (95.52%) |
+| Any stable browser | 120,442 | 99,654 (82.74%) | 115,904 (96.23%) | 97,642 (81.07%) | 109,281 (90.73%) | 104,854 (87.06%) |
+| All URLs | 128,648 | 100,847 (78.39%) | 115,904 (90.09%) | 97,642 (75.90%) | 109,281 (84.95%) | 106,005 (82.40%) |
 
 ## Focused rebase comparison
 
