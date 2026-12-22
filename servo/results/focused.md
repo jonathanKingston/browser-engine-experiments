@@ -382,3 +382,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [svgobjectbox](focused/svgobjectbox.json.gz) | 28 / 42 (66.67%) | 29 / 42 (69.05%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | [embedname](focused/embedname.json.gz) | 1 / 5 (20.00%) | 1 / 5 (20.00%) | 0 | 0 | 0 | 0 | 38 | 0 | 0 | 0 |
 | [nameditem](focused/nameditem.json.gz) | 14 / 25 (56.00%) | 21 / 25 (84.00%) | 7 | 0 | 4 | 0 | 38 | 0 | 0 | 0 |
+| [weakcursor](focused/weakcursor.json.gz) | 14 / 17 (82.35%) | 14 / 17 (82.35%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
