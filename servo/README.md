@@ -1380,6 +1380,15 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
 
+### Corrections in stages 826–844
+
+These stages correct earlier ones, or the base engine, where they differ from a specification. The [13,596-page comparison](results/focused/querytransition.json.gz) covers the affected CSS areas, HTML parsing, embedded content, the navigation API, custom elements, MathML and SVG. It gained 51 pages and 76 assertions, and lost one page. Both builds ran on Linux x86-64. Only the last stage was built, so use the replay to isolate a stage.
+
+* The lost page, `navigate-form-onformdata-navigate-crash.html`, times out now and then on both builds. With the processor busy it timed out in one of 60 runs before the patches and two of 60 after. All 30 idle runs passed on each build. `back-forward-multiple-frames.html` also times out on both.
+* Three pages vary on both builds, so do not count their four assertions as gains: `form-control-in-inline-content-intrinsic-size-001.html`, `mo-lspace-rspace-with-positive-scriptlevel.html` and `intercept-cross-origin-focus-without-user-activation.html`.
+* WPT shows no change for stages 830, 835, 836, 838–840, 843 and 844. Local pages reproduced each of these problems before the patches and passed after them. Chromium 158 agrees with all of them except the dispose order in stage 838.
+* Stage 844 has a cost. Restyling 20,000 elements in 100 size containers took 80 ms instead of 74 ms, using medians of 12 alternating launches.
+
 ## Full run through stage 819
 
 The [scrollsettle report](results/full/scrollsettle.json.xz) covers the same 128,648 URLs as stage 638, with no missing or extra URLs. Servo passes 100,847 pages, or 78.39%. Of the 95,184 pages both stable Chrome and Safari pass, Servo passes 86,389, or 90.76%.
