@@ -1,0 +1,296 @@
+Subject: Invalidate :has() when an element’s state changes
+Reference: https://drafts.csswg.org/selectors-4/#has-pseudo
+Waiting for the style pass missed elements removed or inserted in between.
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 637a194..99c691a 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -2313,7 +2313,15 @@ impl BaseDocument {
+         if self.style_depends_on_state(state) {
+             self.snapshot_node_state_only(node_id);
+         }
++        let old = self.element_state(node_id);
+         cb(&mut self.nodes[node_id]);
++        self.invalidate_relative_selectors_for_state(node_id, old);
++    }
++
++    pub(crate) fn element_state(&self, node_id: NodeId) -> ElementState {
++        self.get_node(node_id)
++            .and_then(|node| node.element_data())
++            .map_or(ElementState::empty(), |element| element.element_state)
+     }
+ 
+     fn set_layer_state(
+diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.rs
+index 451ffdb..33abd14 100644
+--- a/packages/blitz-dom/src/mutator.rs
++++ b/packages/blitz-dom/src/mutator.rs
+@@ -379,6 +379,13 @@ impl DocumentMutator<'_> {
+     }
+ 
+     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
++        let state = self.doc.element_state(node_id);
++        self.set_attribute_inner(node_id, name, value);
++        self.doc
++            .invalidate_relative_selectors_for_state(node_id, state);
++    }
++
++    fn set_attribute_inner(&mut self, node_id: NodeId, name: QualName, value: &str) {
+         if name.expanded() == nsname!("name") && !self.doc.open_details.is_empty() {
+             Self::forget_details(self.doc, node_id);
+         }
+@@ -628,6 +635,13 @@ impl DocumentMutator<'_> {
+     }
+ 
+     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
++        let state = self.doc.element_state(node_id);
++        self.clear_attribute_inner(node_id, name);
++        self.doc
++            .invalidate_relative_selectors_for_state(node_id, state);
++    }
++
++    fn clear_attribute_inner(&mut self, node_id: NodeId, name: QualName) {
+         if matches!(name.expanded(), nsname!("open") | nsname!("name"))
+             && !self.doc.open_details.is_empty()
+         {
+diff --git a/packages/blitz-dom/src/stylo/relative_selector.rs b/packages/blitz-dom/src/stylo/relative_selector.rs
+index 83ad1c8..b4ca702 100644
+--- a/packages/blitz-dom/src/stylo/relative_selector.rs
++++ b/packages/blitz-dom/src/stylo/relative_selector.rs
+@@ -10,20 +10,21 @@
+ 
+ use blitz_traits::node_id::NodeId;
+ use markup5ever::{QualName, local_name, ns};
+-use selectors::{Element, OpaqueElement, attr::CaseSensitivity, matching::ElementSelectorFlags};
++use selectors::{Element, matching::ElementSelectorFlags};
+ use smallvec::SmallVec;
+ use style::Atom;
+-use style::context::QuirksMode;
+ use style::dom::TElement;
+-use style::invalidation::element::element_wrapper::{ElementSnapshot, ElementWrapper, Snapshots};
+-use style::invalidation::element::invalidation_map::{InvalidationMap, TSStateForInvalidation};
++use style::invalidation::element::element_wrapper::{ElementWrapper, Snapshots};
++use style::invalidation::element::invalidation_map::TSStateForInvalidation;
+ use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
+ use style::invalidation::element::relative_selector::{
+-    DomMutationOperation, RelativeSelectorDependencyCollector, RelativeSelectorInvalidator,
++    DomMutationOperation, RelativeSelectorInvalidator,
+ };
+ 
+ use style::invalidation::element::restyle_hints::RestyleHint;
+ 
++use style_dom::ElementState;
++
+ use super::dom::BlitzNode;
+ use crate::node::parse_classes;
+ 
+@@ -36,16 +37,14 @@ impl crate::document::BaseDocument {
+             .any(|(data, _)| data.relative_invalidation_map_attributes().used)
+     }
+ 
+-    /// Invalidate `:has()` anchors affected by the state changes recorded in
+-    /// the document's snapshots. Must run before the style
++    /// Invalidate filtered positional selectors affected by the state changes
++    /// recorded in the document's snapshots. Must run before the style
+     /// traversal consumes the snapshots.
+     pub(super) fn invalidate_selectors_for_snapshots(&self) {
+         if self.snapshots.is_empty() {
+             return;
+         }
+-        let relative = self.has_relative_selector_dependencies();
+         let snapshots = Snapshots::new(&self.snapshots);
+-        let quirks_mode = self.stylist.quirks_mode();
+         for opaque in self.snapshots.keys() {
+             let id = NodeId::from_u64(opaque.id() as u64);
+             let Some(element) = self.nodes.get(id).map(BlitzNode) else {
+@@ -65,29 +64,6 @@ impl crate::document::BaseDocument {
+                     invalidate_filtered_children(parent);
+                 }
+             }
+-            if !relative {
+-                continue;
+-            }
+-            let invalidator = RelativeSelectorInvalidator {
+-                element,
+-                quirks_mode,
+-                snapshots: Some(&snapshots),
+-                invalidated: relative_selector_invalidated,
+-                sibling_traversal_map: SiblingTraversalMap::default(),
+-            };
+-            invalidator.invalidate_relative_selectors_for_this(
+-                &self.stylist,
+-                |element, scope, data, quirks_mode, collector| {
+-                    collect_state_dependencies(
+-                        *element,
+-                        scope,
+-                        data.relative_selector_invalidation_map(),
+-                        quirks_mode,
+-                        &snapshots,
+-                        collector,
+-                    );
+-                },
+-            );
+         }
+     }
+ 
+@@ -202,6 +178,50 @@ impl crate::document::BaseDocument {
+         );
+     }
+ 
++    /// Invalidate relative selectors affected by the state changes since `old`.
++    /// Like attributes, don't defer this past a later move or removal. An
++    /// element that has never been styled has no snapshot to compare with.
++    pub(crate) fn invalidate_relative_selectors_for_state(&self, id: NodeId, old: ElementState) {
++        let changes = self.element_state(id) ^ old;
++        if changes.is_empty() {
++            return;
++        }
++        let Some(element) = self.nodes.get(id).map(BlitzNode) else {
++            return;
++        };
++        if !element.flags.is_in_document() || !self.has_relative_selector_dependencies() {
++            return;
++        }
++        RelativeSelectorInvalidator {
++            element,
++            quirks_mode: self.stylist.quirks_mode(),
++            snapshots: None,
++            invalidated: relative_selector_invalidated,
++            sibling_traversal_map: SiblingTraversalMap::default(),
++        }
++        .invalidate_relative_selectors_for_this(
++            &self.stylist,
++            |element, scope, data, quirks_mode, collector| {
++                data.relative_selector_invalidation_map()
++                    .state_affecting_selectors
++                    // Some states are only looked up while the element has them.
++                    .lookup_with_additional(
++                        *element,
++                        quirks_mode,
++                        None,
++                        &[],
++                        changes,
++                        |dependency| {
++                            if dependency.state.intersects(changes) {
++                                collector.add_dependency(&dependency.dep, *element, scope);
++                            }
++                            true
++                        },
++                    );
++            },
++        );
++    }
++
+     // A child-list mutation can change a structural pseudo-class on
+     // a node which wasn't itself added or removed.
+     pub(crate) fn invalidate_relative_structure(&self, id: NodeId, state: TSStateForInvalidation) {
+@@ -413,57 +433,6 @@ impl crate::document::BaseDocument {
+     }
+ }
+ 
+-/// Collect the relative selector dependencies of `element` affected by the
+-/// state changes between its snapshot and its current state. (Attribute
+-/// changes are invalidated when they happen.)
+-fn collect_state_dependencies<'a, 'b>(
+-    element: BlitzNode<'a>,
+-    scope: Option<OpaqueElement>,
+-    map: &'a InvalidationMap,
+-    quirks_mode: QuirksMode,
+-    snapshots: &Snapshots<'_>,
+-    collector: &mut RelativeSelectorDependencyCollector<'a, 'b, BlitzNode<'a>>,
+-) {
+-    let wrapper = ElementWrapper::new(element, snapshots);
+-    let state_changes = wrapper.state_changes();
+-    if state_changes.is_empty() {
+-        return;
+-    }
+-    let Some(snapshot) = wrapper.snapshot() else {
+-        return;
+-    };
+-
+-    // State dependencies are keyed by id and class, so also look them up by
+-    // the ones the element had when the snapshot was taken.
+-    let removed_id = snapshot
+-        .id_changed()
+-        .then(|| snapshot.id_attr())
+-        .flatten()
+-        .filter(|old_id| element.id() != Some(*old_id));
+-    let mut classes_removed = SmallVec::<[Atom; 8]>::new();
+-    if snapshot.class_changed() {
+-        snapshot.each_class(|c| {
+-            if !element.has_class(c, CaseSensitivity::CaseSensitive) {
+-                classes_removed.push(c.0.clone());
+-            }
+-        });
+-    }
+-
+-    map.state_affecting_selectors.lookup_with_additional(
+-        element,
+-        quirks_mode,
+-        removed_id,
+-        &classes_removed,
+-        state_changes,
+-        |dependency| {
+-            if dependency.state.intersects(state_changes) {
+-                collector.add_dependency(&dependency.dep, element, scope);
+-            }
+-            true
+-        },
+-    );
+-}
+-
+ /// The search directions a newly attached element (or the next sibling of a
+ /// removed one) inherits from its parent and previous sibling.
+ fn inherit_relative_selector_search_direction(
+diff --git a/tests/blitz-tests/tests/has_selector_invalidation.rs b/tests/blitz-tests/tests/has_selector_invalidation.rs
+index b8af049..1d84962 100644
+--- a/tests/blitz-tests/tests/has_selector_invalidation.rs
++++ b/tests/blitz-tests/tests/has_selector_invalidation.rs
+@@ -212,6 +212,46 @@ fn has_rematches_after_an_attribute_change_on_an_inserted_element() {
+     assert_eq!(background_of(&harness, "#anchor"), GREEN);
+ }
+ 
++/// The element's snapshot is lost when it is removed before the next style update.
++#[test]
++fn has_rematches_after_a_state_change_then_a_removal() {
++    let mut harness = Harness::from_html(
++        "<style>#anchor {background:red} #anchor:has(:focus) {background:green}</style>\
++         <div id=anchor><p><i></i><input id=field><i></i></p></div>",
++    );
++    let field = harness.node("#field");
++    harness.base_mut().set_focus_to(field);
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++    {
++        let mut doc = harness.base_mut();
++        doc.clear_focus();
++        doc.mutate().remove_node(field);
++    }
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++}
++
++/// An element has no snapshot before its first style.
++#[test]
++fn has_rematches_after_a_state_change_on_an_inserted_element() {
++    let mut harness = Harness::from_html(
++        "<style>#anchor {background:red} #anchor:has(:required) {background:green}</style>\
++         <div id=anchor><p><i></i><i id=last></i></p></div>",
++    );
++    let last = harness.node("#last");
++    assert_eq!(background_of(&harness, "#anchor"), RED);
++    {
++        let mut doc = harness.base_mut();
++        let mut mutator = doc.mutate();
++        let input = mutator.create_element(qual_name("input"), Vec::new());
++        mutator.insert_nodes_before(last, &[input]);
++        mutator.set_attribute(input, attr_name("required"), "");
++    }
++    harness.pump();
++    assert_eq!(background_of(&harness, "#anchor"), GREEN);
++}
++
+ #[test]
+ fn has_rematches_after_inserting_several_siblings_between() {
+     let mut harness = page("<div id=anchor class=c></div><p class=x></p>");

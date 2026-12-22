@@ -28,6 +28,33 @@ The series already fixed one crash the fuzzer found on the unpatched pin, a mess
 
 On 1,000 layout and MathML pages with new seeds, the fixes cut stale layouts from 12 to three. This compared stage 566 with and without the eight patches, on Servo `d7997db411`. All three also failed without them. Two reduce to the same bug, which is in upstream Servo as well: a `replaceWith()` call on a page with nothing visible leaves the root element at 0 by 0 pixels. The third did not reproduce when reduced.
 
+## Second round
+
+The seven page types missing from the check above ran next: 2,800 new pages, 400 of each, at the end of the first eight fixes. There were no crashes. Nine pages failed, and all nine also failed on the unpatched `d7997db411` pin, one of them in only one of three replays.
+
+| Page | Problem | Cause | Fixed by |
+|---|---|---|---|
+| [base-hidden-children](base-hidden-children.html) | Root element 0 by 0 pixels, seven of the nine pages | Changing the children of a `display: none` element rebuilt the root box but skipped layout. | `hiddenchildren` |
+| [base-absolute-padding](base-absolute-padding.html) | Stale percentage padding | An absolutely positioned box reused its old fragment when only the content size matched. | `absolutesides` |
+| [base-removeformat-host](base-removeformat-host.html) | `removeFormat` hangs or removes the editing host | The candidate check did not require the element to be editable, as the specification does. | `removeformathost` |
+
+The first of these is also the `replaceWith()` bug above.
+
+A third run covered all nine page types with 250 new pages each. It used all 11 fixes on stage 824, still on `d7997db411`. Of the 2,250 pages, two had stale layouts and none hung or crashed. Both also fail without `hiddenchildren`, `absolutesides` and `removeformathost`, and neither is fixed.
+
+- `mixed-700183`: removing an image next to an emoji leaves the old page height. It also fails on the unpatched pin.
+- `layout-700183`: a nested table with padding of 10 million pixels changes size. The unpatched pin passes, so an earlier stage probably causes it.
+
+## How it works
+
+Each page comes from a page type and a seed, so the same pair always gives the same page. The generator writes random CSS rules, then a tree of up to about 60 elements, then a list of script steps that change them. Three quarters of the CSS declarations on a page come from 14 properties picked for that page, which makes features meet more often than an even spread would. Values include ordinary, empty, huge and invalid ones.
+
+A page fails if the browser panics, exits or hangs. With `--relayout` it also fails if any box moves by more than a pixel once the root element has been hidden and shown again. `--reduce` deletes lines while the page still fails in the same way.
+
+To cover a new feature, add its properties to `PROPS`, or its elements and attributes to the matching lists. For a new page type, add its name to `KINDS` and its steps to `Gen`.
+
+The comparison only finds layouts that change. If the first and the fresh layout are wrong in the same way, the page passes. Comparing with another browser would find some of these.
+
 ## Repeat
 
 ```sh

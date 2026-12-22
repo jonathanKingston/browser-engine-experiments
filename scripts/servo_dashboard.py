@@ -15,7 +15,7 @@ import subprocess
 from blitz_overlap import STAGE
 from parity import area, changes
 from servo_peers import firefox_safari
-from servo_pending import combine, entries
+from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
 from servo_score import (
     BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
@@ -215,6 +215,7 @@ def build():
     landed = estimate(latest_rows, last_full["stage"], len(PINS["patches"]), measured, changed)
     expected, landed_passed = run_summary(PINS["patches"][-1]["name"], landed, browsers, groups, latest)
     waiting = list(entries(servo))
+    batches = Counter(measured_with().values())
     gained, lost = combine(waiting)
     landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
     claimed, _ = run_summary("pending", landed, browsers, groups, landed_passed)
@@ -277,8 +278,9 @@ def build():
                     **{key: sum(row[key] for row in pending)
                        for key in ("gains", "losses", "priority_gains", "priority_losses")}},
         "estimate": expected,
-        "waiting": {**claimed, "entries": [
-            {"name": name, "gains": len(plus), "losses": len(minus), "measured": paired}
+        "waiting": {**claimed, "patches": batches.total(),
+                    "unknown": sorted(batches.keys() - {entry[0] for entry in waiting}), "entries": [
+            {"name": name, "patches": batches[name], "gains": len(plus), "losses": len(minus), "measured": paired}
             for name, plus, minus, paired in waiting]},
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],

@@ -1327,7 +1327,7 @@ Omit `--build` for a clean application check. Use `--sources DIR` to fetch the p
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
-Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
+Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices. `svgscriptend` and `parserregistry` do the same for [html5ever 0.40.1](https://github.com/servo/html5ever/tree/d7232d746d3112f08926d169591576bd12fe2fdf) and [markup5ever 0.40.0](https://github.com/servo/html5ever/tree/a193ea7f2492d1e51eb32955a09c241345348dba).
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Patch files are named after their stage, as in `selectors.patch` and `selectors-stylo.patch`. Earlier files start with the stage's position too. Rename those if a rebase moves the stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`. Park the stage before opening a pull request.
 
@@ -1337,6 +1337,25 @@ For a full run, replace `--urls` and its argument with `--shard N` for each N fr
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
+## Check rooting
+
+Servo's `crown` lint finds JavaScript-managed values that are held without a root. Run it on the last stage when a patch touches `components/script`, and before recording a new pair.
+
+```sh
+rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
+python3 scripts/replay_servo.py --out "$out" --lint
+```
+
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
+
+Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
+
+| Where | Why it is safe |
+|---|---|
+| `Document::append_constructed_stylesheet` | The caller already roots the stylesheet's owner. The neighboring upstream function has the same exception. |
+| `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
+| `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
+| `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
 ### Park and land stages
 
 Pull requests that append to `pins.json`, this list and `focused.md` conflict with each other. Build and measure a stage as above, then park it:

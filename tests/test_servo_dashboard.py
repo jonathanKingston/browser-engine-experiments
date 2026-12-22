@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import build, estimate, write
-from servo_score import PINS, RESULTS
+from servo_score import DATA, PINS, RESULTS
 
 
 def table(name, start):
@@ -92,6 +92,9 @@ class DashboardTests(unittest.TestCase):
                          {name: [count(cell) for cell in cells]
                           for name, cells in table("focused.md", "| [").items()})
 
+        waiting = data["waiting"]
+        self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
+        self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
         expected = data["estimate"]
         self.assertEqual(expected["passed"], latest["passed"] + expected["gains"] - expected["losses"])
         self.assertEqual(expected["name"], PINS["patches"][-1]["name"])
