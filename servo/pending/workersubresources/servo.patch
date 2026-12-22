@@ -1,0 +1,654 @@
+Subject: [PATCH] servo: Let the controller of a document handle its subresources
+
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 6ed5d9d8902474fc9faa28ce92e9802214b0ea36..b7d3b1553949f59b69fed8c3ead7c02e6d5649d4 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -9,7 +9,7 @@ use std::collections::HashMap;
+ use std::sync::Arc;
+ 
+ use log::warn;
+-use net_traits::request::{Destination, Request, RequestBuilder};
++use net_traits::request::{Destination, Origin, Request, RequestBuilder};
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+     PublishRegistrations, PublishedRegistration, RegistrationPublisher, ServiceWorkerController,
+@@ -17,6 +17,7 @@ use net_traits::service_workers::{
+ };
+ use net_traits::{NetworkError, ResourceFetchTiming};
+ use servo_base::generic_channel::{GenericCallback, GenericSender};
++use servo_base::id::ServiceWorkerRegistrationId;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::oneshot;
+ 
+@@ -86,12 +87,26 @@ impl ServiceWorkers {
+             .registrations
+             .iter()
+             .filter(|registration| {
+-                client_url
+-                    .as_str()
+-                    .starts_with(registration.scope_url.as_str())
++                !registration.is_unregistered &&
++                    client_url
++                        .as_str()
++                        .starts_with(registration.scope_url.as_str())
+             })
+             .max_by_key(|registration| registration.scope_url.as_str().len())
+     }
++
++    /// The registration with this id, if it belongs to the origin.
++    fn registration(
++        &self,
++        origin: &ImmutableOrigin,
++        id: ServiceWorkerRegistrationId,
++    ) -> Option<&PublishedRegistration> {
++        self.origins
++            .get(origin)?
++            .registrations
++            .iter()
++            .find(|registration| registration.id == id)
++    }
+ }
+ 
+ /// Connect the service worker manager that the constellation has started for an origin,
+@@ -150,9 +165,17 @@ pub(crate) fn controller_for_request(
+     }
+ 
+     // Else if request is a subresource request, then:
+-    // TODO: clients do not have a controller yet.
++    // If client’s active service worker is non-null, set registration to client’s active
++    // service worker’s containing service worker registration. Else, return null.
++    // Note: most clients do not have one, so most requests are done here.
+     if request.is_subresource_request() {
+-        return None;
++        let client = request.client.as_ref()?;
++        let registration_id = client.service_worker_registration_id?;
++        let Origin::Origin(origin) = &client.origin else {
++            return None;
++        };
++        let service_workers = context.state.service_workers.read();
++        return controller(service_workers.registration(origin, registration_id)?);
+     }
+ 
+     // Else if request is a non-subresource request, then:
+@@ -172,7 +195,10 @@ pub(crate) fn controller_for_request(
+     // storage key and request’s url.
+     // If registration is null or registration’s active worker is null, return null.
+     let service_workers = context.state.service_workers.read();
+-    let registration = service_workers.match_registration(&url)?;
++    controller(service_workers.match_registration(&url)?)
++}
++
++fn controller(registration: &PublishedRegistration) -> Option<ServiceWorkerController> {
+     Some(ServiceWorkerController {
+         registration_id: registration.id,
+         scope_url: registration.scope_url.clone(),
+@@ -191,6 +217,13 @@ pub(crate) async fn handle_fetch(
+     let origin = controller.scope_url.origin();
+     let manager = context.state.service_workers.read().manager(&origin)?;
+ 
++    // If client is not null, initialize e's clientId attribute to client's id.
++    // TODO: a navigation does not carry the id of the client that started it.
++    let client_id = request
++        .client
++        .as_ref()
++        .and_then(|client| client.service_worker_client_id);
++
+     let cancellation = context
+         .cancellation_listener
+         .clone()
+@@ -210,7 +243,7 @@ pub(crate) async fn handle_fetch(
+         .send(ServiceWorkerFetch {
+             registration_id: controller.registration_id,
+             request: Box::new(request_for_service_worker(request)),
+-            client_id: None,
++            client_id,
+             resulting_client_id: request.reserved_client_id,
+             response_sender,
+         })
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 2651ac35cdb00103653dd3c3e3623b20726c935f..ea3544f1582f1298f61c96b65ecb50f80261313a 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -2,11 +2,27 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use http::header::{HeaderMap, HeaderValue, RANGE, SET_COOKIE};
+ use net::service_workers::ServiceWorkers;
+-use net_traits::service_workers::PublishedRegistration;
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::request::{
++    InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBuilder, RequestClient,
++    RequestMode,
++};
++use net_traits::response::{Response, ResponseBody, ResponseType};
++use net_traits::service_workers::{
++    ActiveServiceWorker, PublishedRegistration, ServiceWorkerFetchResponse, ServiceWorkerResponse,
++};
+ use servo_base::generic_channel;
+-use servo_base::id::{ServiceWorkerRegistrationId, TEST_NAMESPACE};
+-use servo_url::ServoUrl;
++use servo_base::id::{
++    ServiceWorkerId, ServiceWorkerRegistrationId, TEST_NAMESPACE, TEST_WEBVIEW_ID,
++};
++use servo_url::{ImmutableOrigin, ServoUrl};
++
++use crate::{fetch_with_context, new_fetch_context};
+ 
+ fn url(path: &str) -> ServoUrl {
+     ServoUrl::parse("https://example.com")
+@@ -28,6 +44,7 @@ fn matching_scope(scopes: &[&str], path: &str) -> Option<String> {
+                 id: ServiceWorkerRegistrationId::new(),
+                 scope_url: url(scope),
+                 active_worker: None,
++                is_unregistered: false,
+             })
+             .collect(),
+     );
+@@ -65,3 +82,271 @@ fn test_match_registration_of_other_origin() {
+     let service_workers = ServiceWorkers::default();
+     assert!(service_workers.match_registration(&url("/")).is_none());
+ }
++
++const SECRET: &[u8] = b"secret";
++
++/// The internal response that the service worker in `fetch_from_service_worker` responds with.
++fn service_worker_response(response_type: ResponseType, status: u16) -> ServiceWorkerResponse {
++    let mut headers = HeaderMap::new();
++    headers.insert(SET_COOKIE, HeaderValue::from_static("secret"));
++    ServiceWorkerResponse {
++        response_type,
++        url_list: vec![ServoUrl::parse("https://other.example/").unwrap()],
++        status: http::StatusCode::from_u16(status).unwrap().into(),
++        headers,
++        body: SECRET.to_vec(),
++    }
++}
++
++fn published_registration() -> PublishedRegistration {
++    // A thread can only install a namespace once.
++    std::thread::spawn(|| {
++        servo_base::id::PipelineNamespace::install(TEST_NAMESPACE);
++        PublishedRegistration {
++            id: ServiceWorkerRegistrationId::new(),
++            scope_url: url("/"),
++            active_worker: Some(ActiveServiceWorker {
++                id: ServiceWorkerId::new(),
++                script_url: url("/sw.js"),
++                handles_fetch: true,
++            }),
++            is_unregistered: false,
++        }
++    })
++    .join()
++    .unwrap()
++}
++
++fn controlled_client(
++    origin: ImmutableOrigin,
++    registration_id: ServiceWorkerRegistrationId,
++) -> RequestClient {
++    RequestClient {
++        preloaded_resources: Default::default(),
++        policy_container: Default::default(),
++        origin: Origin::Origin(origin),
++        is_nested_browsing_context: false,
++        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++        upgrade_insecure_navigations_set: Default::default(),
++        has_trustworthy_ancestor_origin: true,
++        network_partition_key: None,
++        service_worker_client_id: None,
++        service_worker_registration_id: Some(registration_id),
++    }
++}
++
++/// Fetch a subresource for a client whose service worker responds with `response`.
++fn fetch_from_service_worker(
++    mode: RequestMode,
++    redirect_mode: RedirectMode,
++    headers: HeaderMap,
++    response: ServiceWorkerResponse,
++) -> Response {
++    let origin = url("/").origin();
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    let mut context = new_fetch_context(None, None, None);
++    let registration = published_registration();
++    let client = controlled_client(origin.clone(), registration.id);
++    {
++        let mut service_workers = context.state.service_workers.write();
++        service_workers.add_manager(origin.clone(), sender);
++        service_workers.set_registrations(&origin, vec![registration]);
++    }
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::from_url_without_having_claimed_blob(url("/resource")),
++        Referrer::NoReferrer,
++    )
++    .mode(mode)
++    .redirect_mode(redirect_mode)
++    .headers(headers)
++    .origin(origin)
++    .policy_container(Default::default())
++    .client(client)
++    .build();
++
++    let worker = std::thread::spawn(move || {
++        receiver
++            .recv()
++            .unwrap()
++            .response_sender
++            .send(ServiceWorkerFetchResponse::Response(Box::new(response)))
++            .unwrap();
++    });
++    let response = fetch_with_context(request, &mut context);
++    worker.join().unwrap();
++    response
++}
++
++#[test]
++fn test_client_cannot_name_service_worker_of_other_origin() {
++    let origin = url("/").origin();
++    let other_url = ServoUrl::parse("https://127.0.0.1:2/").unwrap();
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    let mut context = new_fetch_context(None, None, None);
++    let registration = published_registration();
++    let client = controlled_client(other_url.origin(), registration.id);
++    {
++        let mut service_workers = context.state.service_workers.write();
++        service_workers.add_manager(origin.clone(), sender.clone());
++        service_workers.set_registrations(&origin, vec![registration.clone()]);
++        // Nor does it help if the manager of the other origin claims to have it.
++        service_workers.add_manager(other_url.origin(), sender);
++        service_workers.set_registrations(&other_url.origin(), vec![registration]);
++    }
++
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::from_url_without_having_claimed_blob(other_url.clone()),
++        Referrer::NoReferrer,
++    )
++    .origin(other_url.origin())
++    .policy_container(Default::default())
++    .client(client)
++    .build();
++    let was_asked = Arc::new(AtomicBool::new(false));
++    let manager_was_asked = was_asked.clone();
++    std::thread::spawn(move || {
++        while receiver.recv().is_ok() {
++            manager_was_asked.store(true, Ordering::SeqCst);
++        }
++    });
++    let response = fetch_with_context(request, &mut context);
++    assert!(response.is_network_error());
++    assert!(!was_asked.load(Ordering::SeqCst));
++}
++
++#[test]
++fn test_fetch_without_service_worker_manager() {
++    let origin = ServoUrl::parse("https://127.0.0.1:2/").unwrap();
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    drop(receiver);
++    let mut context = new_fetch_context(None, None, None);
++    let registration = PublishedRegistration {
++        scope_url: origin.clone(),
++        ..published_registration()
++    };
++    let client = controlled_client(origin.origin(), registration.id);
++    {
++        let mut service_workers = context.state.service_workers.write();
++        service_workers.add_manager(origin.origin(), sender);
++        service_workers.set_registrations(&origin.origin(), vec![registration]);
++    }
++
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::from_url_without_having_claimed_blob(origin.clone()),
++        Referrer::NoReferrer,
++    )
++    .origin(origin.origin())
++    .policy_container(Default::default())
++    .client(client)
++    .build();
++    fetch_with_context(request, &mut context);
++    // The fetch went on to the network, and so will all others.
++    let service_workers = context.state.service_workers.read();
++    assert!(service_workers.manager(&origin.origin()).is_none());
++}
++
++fn assert_reveals_nothing(response: &Response) {
++    assert!(!response.status.in_range(100..600));
++    assert_eq!(response.headers, HeaderMap::new());
++    assert!(matches!(&*response.body.lock(), ResponseBody::Empty));
++}
++
++#[test]
++fn test_opaque_response_from_service_worker_stays_opaque() {
++    let response = fetch_from_service_worker(
++        RequestMode::NoCors,
++        RedirectMode::Follow,
++        HeaderMap::new(),
++        service_worker_response(ResponseType::Opaque, 200),
++    );
++    assert_eq!(response.response_type, ResponseType::Opaque);
++    assert!(response.url().is_none());
++    assert!(response.url_list.is_empty());
++    assert_reveals_nothing(&response);
++    // An image, for example, still needs the internal response.
++    assert!(
++        matches!(&*response.actual_response().body.lock(), ResponseBody::Done(body) if body == SECRET)
++    );
++}
++
++#[test]
++fn test_opaque_response_from_service_worker_needs_no_cors_mode() {
++    for mode in [RequestMode::CorsMode, RequestMode::SameOrigin] {
++        let response = fetch_from_service_worker(
++            mode,
++            RedirectMode::Follow,
++            HeaderMap::new(),
++            service_worker_response(ResponseType::Opaque, 200),
++        );
++        assert!(response.is_network_error());
++    }
++}
++
++#[test]
++fn test_cors_response_from_service_worker_to_same_origin_request() {
++    let fetch = |mode| {
++        fetch_from_service_worker(
++            mode,
++            RedirectMode::Follow,
++            HeaderMap::new(),
++            service_worker_response(ResponseType::Cors, 200),
++        )
++    };
++    assert!(fetch(RequestMode::SameOrigin).is_network_error());
++    assert_eq!(
++        fetch(RequestMode::CorsMode).response_type,
++        ResponseType::Cors
++    );
++}
++
++#[test]
++fn test_opaque_redirect_from_service_worker_needs_manual_redirect_mode() {
++    let fetch = |redirect_mode| {
++        fetch_from_service_worker(
++            RequestMode::NoCors,
++            redirect_mode,
++            HeaderMap::new(),
++            service_worker_response(ResponseType::OpaqueRedirect, 302),
++        )
++    };
++    assert!(fetch(RedirectMode::Follow).is_network_error());
++    assert!(fetch(RedirectMode::Error).is_network_error());
++    let response = fetch(RedirectMode::Manual);
++    assert_eq!(response.response_type, ResponseType::OpaqueRedirect);
++    assert_reveals_nothing(&response);
++}
++
++#[test]
++fn test_redirected_response_from_service_worker_needs_follow_redirect_mode() {
++    let fetch = |redirect_mode| {
++        let mut response = service_worker_response(ResponseType::Basic, 200);
++        response.url_list.insert(0, url("/redirect"));
++        fetch_from_service_worker(
++            RequestMode::NoCors,
++            redirect_mode,
++            HeaderMap::new(),
++            response,
++        )
++    };
++    assert!(fetch(RedirectMode::Error).is_network_error());
++    assert!(fetch(RedirectMode::Manual).is_network_error());
++    assert!(!fetch(RedirectMode::Follow).is_network_error());
++}
++
++#[test]
++fn test_partial_opaque_response_from_service_worker_needs_range_request() {
++    let fetch = |headers| {
++        fetch_from_service_worker(
++            RequestMode::NoCors,
++            RedirectMode::Follow,
++            headers,
++            service_worker_response(ResponseType::Opaque, 206),
++        )
++    };
++    assert!(fetch(HeaderMap::new()).is_network_error());
++    let headers = HeaderMap::from_iter([(RANGE, HeaderValue::from_static("bytes=0-"))]);
++    assert_eq!(fetch(headers).response_type, ResponseType::Opaque);
++}
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 1a50bb04c6550733ffd78dd699ad52b7d0b607aa..04e6bc774f6ec26bcd45f32fb076d2dd750c7b27 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -2407,6 +2407,9 @@ impl GlobalScope {
+             upgrade_insecure_navigations_set: self.upgrade_insecure_navigations_set().clone(),
+             has_trustworthy_ancestor_origin: false,
+             network_partition_key: None,
++            // TODO: workers can be controlled by a service worker too.
++            service_worker_client_id: None,
++            service_worker_registration_id: None,
+         }
+     }
+ 
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index 9620c47ade559f2eb1250994926783f7c2fda8a3..4647e0ac2b9b96ad2b05b40af8d7e813234b58f0 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -26,6 +26,7 @@ use regex::Regex;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_base::generic_channel;
++use servo_base::id::ServiceWorkerClientId;
+ use servo_config::pref;
+ use servo_url::ServoUrl;
+ 
+@@ -304,6 +305,11 @@ impl Navigator {
+             ));
+     }
+ 
++    /// The id of the service worker client of this global, if it was needed before.
++    pub(crate) fn service_worker_client_id(&self) -> Option<ServiceWorkerClientId> {
++        self.service_worker.get()?.client_id()
++    }
++
+     /// Forget the service worker client of a document that has been replaced.
+     pub(crate) fn reset_service_worker_client(&self) {
+         if let Some(container) = self.service_worker.get() {
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index d6c809063fb1f2e442546738d294b8b8ae0df896..a0220a0e0ba98a6983c2bd580a658150c8ef0f4f 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -319,14 +319,22 @@ impl ServiceWorkerManager {
+     /// Tell net about the registrations. This has to happen before clients can find out
+     /// about a change, so that it applies to every fetch that they start afterwards.
+     fn publish_registrations(&self) {
+-        let registrations = self
+-            .registrations
+-            .values()
+-            .map(|registration| PublishedRegistration {
++        let publish =
++            |registration: &ServiceWorkerRegistration, is_unregistered| PublishedRegistration {
+                 id: registration.id,
+                 scope_url: registration.scope_url.clone(),
+                 active_worker: self.active_worker(registration),
+-            })
++                is_unregistered,
++            };
++        let registrations = self
++            .registrations
++            .values()
++            .map(|registration| publish(registration, false))
++            .chain(
++                self.unregistered
++                    .iter()
++                    .map(|registration| publish(registration, true)),
++            )
+             .collect();
+         let (done, done_receiver) = generic_channel::channel().unwrap();
+         // Note: wait for net, since the fetches of clients arrive there on another channel.
+@@ -976,6 +984,8 @@ impl ServiceWorkerManager {
+         // Step 1: Let registration be the result of running Get Registration given job’s storage key and job’s scope url.
+         // Step 3: Remove registration map[(registration’s storage key, job’s scope url)].
+         let registration = self.registrations.remove(&job.scope_url);
++        let has_registration = registration.is_some();
++        self.unregistered.extend(registration);
+         self.publish_registrations();
+ 
+         // Step 2: If registration is null, then:
+@@ -983,12 +993,11 @@ impl ServiceWorkerManager {
+         // Step 4: Invoke Resolve Job Promise with job and true.
+         self.settle_job_promise(
+             &job.scope_url,
+-            JobResult::ResolvePromise(JobResultValue::Unregister(registration.is_some())),
++            JobResult::ResolvePromise(JobResultValue::Unregister(has_registration)),
+         );
+ 
+         // Step 5: Invoke Try Clear Registration with registration.
+-        if let Some(registration) = registration {
+-            self.unregistered.push(registration);
++        if has_registration {
+             self.try_clear_registration(self.unregistered.len() - 1);
+         }
+ 
+@@ -1007,6 +1016,7 @@ impl ServiceWorkerManager {
+                 .all(|worker_id| self.has_no_pending_events(worker_id))
+         {
+             let registration = self.unregistered.swap_remove(index);
++            self.publish_registrations();
+             self.clear_registration(registration);
+         }
+     }
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index 9507e8cf4355c2192b6afcc0d74819c7ff63d118..ee7d61295b21083a17b2a27ebdc9bc2dda0a5d8a 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -494,6 +494,10 @@ impl ServiceWorkerContainer {
+             .fire_event(cx, Atom::from("controllerchange"));
+     }
+ 
++    pub(crate) fn client_id(&self) -> Option<ServiceWorkerClientId> {
++        self.client.borrow().as_ref().map(|client| client.id)
++    }
++
+     /// Forget the client, since the document that it belongs to has been replaced.
+     pub(crate) fn reset_client(&self) {
+         *self.client.borrow_mut() = None;
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index cd20f470e8ca7696b3c60e8fd8b40cbecea2709d..b4278d38ffd09a56f537c0535d13b0603957aadd 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -1145,6 +1145,15 @@ impl Window {
+                 .clone(),
+             has_trustworthy_ancestor_origin,
+             network_partition_key,
++            service_worker_client_id: self
++                .navigator
++                .get()
++                .and_then(|navigator| navigator.service_worker_client_id()),
++            service_worker_registration_id: self
++                .service_worker_controller
++                .borrow()
++                .as_ref()
++                .map(|controller| controller.registration_id),
+         }
+     }
+ 
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index 7833d266763a2aa7ba1e78aa0c20d0044fd69308..833787414f93db20ef055d7fde132b77e3eae88e 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -491,6 +491,8 @@ impl DedicatedWorkerGlobalScope {
+                     upgrade_insecure_navigations_set,
+                     has_trustworthy_ancestor_origin: current_global_ancestor_trustworthy,
+                     network_partition_key: None,
++                    service_worker_client_id: None,
++                    service_worker_registration_id: None,
+                 };
+ 
+                 let event_loop_sender = ScriptEventLoopSender::DedicatedWorker {
+diff --git a/components/script/dom/workers/sharedworkerglobalscope.rs b/components/script/dom/workers/sharedworkerglobalscope.rs
+index 7de2daf3ee178e0938a088179a753be8663d2880..0f339f93b2167b45cf0459fc94b57ea96cf4e3d9 100644
+--- a/components/script/dom/workers/sharedworkerglobalscope.rs
++++ b/components/script/dom/workers/sharedworkerglobalscope.rs
+@@ -289,6 +289,8 @@ impl SharedWorkerGlobalScope {
+                 .clone(),
+             has_trustworthy_ancestor_origin: creation.has_trustworthy_ancestor_origin,
+             network_partition_key: creation.top_level_site,
++            service_worker_client_id: None,
++            service_worker_registration_id: None,
+         };
+         // <https://html.spec.whatwg.org/multipage/#set-up-a-worker-environment-settings-object>
+         // Step 3. Let origin be a unique opaque origin if worker global scope's url's scheme is "data"; otherwise outside settings's origin.
+diff --git a/components/script/dom/worklet/worklet.rs b/components/script/dom/worklet/worklet.rs
+index 1bc8cffa968ce2f71ccf1ec161a6fae87d1d4c1b..b919a6e366d9e7d3ff834cc96d398a378333a2da 100644
+--- a/components/script/dom/worklet/worklet.rs
++++ b/components/script/dom/worklet/worklet.rs
+@@ -779,6 +779,8 @@ impl WorkletThread {
+             upgrade_insecure_navigations_set: global.upgrade_insecure_navigations_set().clone(),
+             has_trustworthy_ancestor_origin: global.has_trustworthy_ancestor_origin(),
+             network_partition_key: None,
++            service_worker_client_id: None,
++            service_worker_registration_id: None,
+         };
+ 
+         // Step 2. If moduleResponsesMap[requestURL] is "fetching", wait in parallel until that entry's value changes, then queue a task on the networking task source to proceed with running the following steps.
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index eaa5a6886d7bc7d4a2fdc50b1efc9474cfe3726c..5db1fcc6e9dcfcb2c551e42259fbfd3da858c63c 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -291,6 +291,8 @@ impl InProgressLoad {
+                 .clone(),
+             has_trustworthy_ancestor_origin: self.load_data.has_trustworthy_ancestor_origin,
+             network_partition_key: None,
++            service_worker_client_id: None,
++            service_worker_registration_id: None,
+         };
+ 
+         let mut request_builder = RequestBuilder::new(
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index bc3347e9e3be0f81f0b757ed042e50e2b5410d5b..d7c2a3124a3454c88ff0cdf1b2404679a19c10d8 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -16,7 +16,7 @@ use parking_lot::Mutex;
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::GenericSharedMemory;
+-use servo_base::id::{PipelineId, ServiceWorkerClientId, WebViewId};
++use servo_base::id::{PipelineId, ServiceWorkerClientId, ServiceWorkerRegistrationId, WebViewId};
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::oneshot::Sender as TokioSender;
+ use url::Position;
+@@ -276,6 +276,14 @@ pub struct RequestClient {
+     pub has_trustworthy_ancestor_origin: bool,
+     /// <https://fetch.spec.whatwg.org/#determining-the-network-partition-key>
+     pub network_partition_key: NetworkPartitionKey,
++    /// The id of this client, if it is controlled by a service worker.
++    pub service_worker_client_id: Option<ServiceWorkerClientId>,
++    /// The registration that contains the active service worker of this client:
++    /// <https://html.spec.whatwg.org/multipage/#concept-environment-active-service-worker>
++    ///
++    /// Net looks it up among those that the service worker manager of [`Self::origin`] has
++    /// published, so this cannot name a service worker of another origin.
++    pub service_worker_registration_id: Option<ServiceWorkerRegistrationId>,
+ }
+ 
+ /// <https://html.spec.whatwg.org/multipage/#system-visibility-state>
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index 6d47ff444be49c5ee7e7b811f714a7809e1ba54b..42704583fb76b65b06d22c28720eafad0b6a2bdb 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -30,6 +30,9 @@ pub struct PublishedRegistration {
+     /// A registration without one is published too, since it prevents
+     /// registrations with a shorter scope from matching.
+     pub active_worker: Option<ActiveServiceWorker>,
++    /// Whether it is <https://w3c.github.io/ServiceWorker/#dfn-service-worker-registration-unregistered>.
++    /// It does not match any client then, but those that are using it stay controlled.
++    pub is_unregistered: bool,
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
