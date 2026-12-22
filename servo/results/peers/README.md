@@ -21,6 +21,26 @@ The [complete local runs](../full) use macOS arm64, experimental features and du
 | Local [svgsubpixels](../full/svgsubpixels.json.xz) | 99,618 / 128,648 (77.43%) | 96,441 / 109,684 (87.93%) | 84,425 / 92,701 (91.07%) |
 | Local [scrollsettle](../full/scrollsettle.json.xz) | 100,847 / 128,648 (78.39%) | 97,546 / 109,684 (88.93%) | 85,302 / 92,701 (92.02%) |
 
+## Firefox and Safari
+
+The first set contains URLs that both Firefox and Safari pass, regardless of Chrome. The second contains every URL that at least one of the two passes. The last two columns count the URLs each build misses in those sets.
+
+| Build | Both pass | At least one passes | Missed from both | Missed from either |
+|---|---:|---:|---:|---:|
+| Servo nightly | 80,608 / 94,029 (85.73%) | 91,821 / 112,894 (81.33%) | 13,421 | 21,073 |
+| Local [base](../full/base.json.xz) | 80,515 / 94,029 (85.63%) | 91,680 / 112,894 (81.21%) | 13,514 | 21,214 |
+| Local [builtin](../full/builtin.json.xz) | 81,694 / 94,029 (86.88%) | 93,026 / 112,894 (82.40%) | 12,335 | 19,868 |
+| Local [flowedges](../full/flowedges.json.xz) | 82,052 / 94,029 (87.26%) | 93,734 / 112,894 (83.03%) | 11,977 | 19,160 |
+| Local [tryorder](../full/tryorder.json.xz) | 82,506 / 94,029 (87.75%) | 94,298 / 112,894 (83.53%) | 11,523 | 18,596 |
+| Local [svgroot](../full/svgroot.json.xz) | 83,203 / 94,029 (88.49%) | 95,179 / 112,894 (84.31%) | 10,826 | 17,715 |
+| Local [gridaxes](../full/gridaxes.json.xz) | 83,730 / 94,029 (89.05%) | 95,827 / 112,894 (84.88%) | 10,299 | 17,067 |
+| Local [siblingsubtree](../full/siblingsubtree.json.xz) | 84,524 / 94,029 (89.89%) | 96,768 / 112,894 (85.72%) | 9,505 | 16,126 |
+| Local [canvasmath](../full/canvasmath.json.xz) | 85,154 / 94,029 (90.56%) | 97,540 / 112,894 (86.40%) | 8,875 | 15,354 |
+| Local [svgsubpixels](../full/svgsubpixels.json.xz) | 85,284 / 94,029 (90.70%) | 97,709 / 112,894 (86.55%) | 8,745 | 15,185 |
+| Local [scrollsettle](../full/scrollsettle.json.xz) | 86,236 / 94,029 (91.71%) | 98,859 / 112,894 (87.57%) | 7,793 | 14,035 |
+
+To replay the latest local gaps, use `python3 scripts/servo_peers.py --missing both > urls.txt` from the repository root. Use `--missing either` for the larger set, with the common gaps first. Pass the resulting file to [the focused runner](../../README.md#replay-a-patch).
+
 ## Peer combinations
 
 Each row is disjoint. For example, the Chrome and Firefox row excludes Safari passes.

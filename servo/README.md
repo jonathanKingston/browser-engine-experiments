@@ -926,6 +926,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 843. **Parse relative selectors against the closest style or scope rule.** Look past conditional group rules in between when inserting a rule or changing a selector.
 844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
+846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1381,14 +1382,17 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
 
-### Stages 826–845
+### Stages 826–846
 
-The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 124 page passes and 884 assertions, lost one page pass and lost no assertions. Safari passes 110 of the new pages, and Chrome or Firefox fails 62 of those. Stages 826–845 were built and measured together. Both builds ran on Linux x86_64 with Ubuntu 24.04, not on the macOS setup used for the full runs. No full WPT run has been made.
+The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 124 page passes and 884 assertions, lost one page pass and lost no assertions. Safari passes 110 of the new pages, and Chrome or Firefox fails 62 of those. That pair ran on Ubuntu 24.04 x86_64.
 
 * The lost page is `streams/readable-byte-streams/crashtests/cross-realm-read.html`, which timed out. It is intermittent on both sides. Ten repeats of 194 crash tests on each build at the previous Servo pin timed out on it twice without these stages and twice with them.
 * The gain on `html/canvas/offscreen/text/2d.text.draw.align.start.ltr.html` is not credited to these stages. It failed once at stage 825, then passed eight repeats on both builds.
 * `@scope` and the tree counting functions are enabled only in the experimental configuration.
-* A right click on an image map area now targets the `<area>`. The context menu finds its link but no longer the image.
+
+The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
+
+At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
 ## Full run through stage 819
 

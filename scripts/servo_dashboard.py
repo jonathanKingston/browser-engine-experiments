@@ -13,6 +13,7 @@ import re
 import subprocess
 
 from parity import area, changes
+from servo_peers import firefox_safari
 from servo_results import comparisons, load_pair
 from servo_score import (
     BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
@@ -87,6 +88,7 @@ def run_summary(name, results, browsers, groups, previous=None):
         # What each browser passes that Servo fails, then the reverse.
         "against": {product: [len(browsers[product] - passed), len(passed - browsers[product])]
                     for product in PRODUCTS},
+        "firefox_safari_misses": len(groups["firefox_safari"] - passed),
         "two_misses": len(groups["two"] - passed), "three_misses": len(groups["three"] - passed),
         "alone_pass": len(passed - groups["any"]), "alone_fail": len(groups["every"] - passed),
     }
@@ -133,7 +135,9 @@ def build():
     index = stages()
     priority, broader = targets(browsers)
     two, three = agreement(browsers)
-    groups = {"priority": priority, "broader": broader, "two": two, "three": three,
+    both, _ = firefox_safari(browsers)
+    groups = {"priority": priority, "broader": broader, "firefox_safari": both,
+              "two": two, "three": three,
               "any": set().union(*browsers.values()), "every": set.intersection(*browsers.values())}
     tests = set(servo)
 
@@ -239,7 +243,8 @@ def build():
         "patches": len(PINS["patches"]),
         "platform": platform,
         "totals": {"urls": len(tests), "priority": len(priority), "broader": len(broader),
-                   "two": len(two), "three": len(three), "every": len(groups["every"]),
+                   "firefox_safari": len(both), "two": len(two), "three": len(three),
+                   "every": len(groups["every"]),
                    "browsers": {product: {"passed": len(urls), "priority": len(urls & priority),
                                           "broader": len(urls & broader)}
                                 for product, urls in browsers.items()}},
