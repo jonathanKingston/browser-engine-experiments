@@ -1453,7 +1453,7 @@ Each stage addresses one page from the [crash report](../crashes/README.md#servo
 | [fontfeaturerule](results/focused/fontfeaturerule.json.gz) | 888 | 616 | 617 |
 | [toggleattribute](results/focused/toggleattribute.json.gz) | 942 | 789 | 790 |
 
-The two observed gains were `font-variant-ligatures-01.html` and `moveBefore-range-iframe-crash.html`. Neither establishes a change in full-suite support. The last pair recorded `CRASH` on `multiple-append-mutated-in-unload.https.html` after about 22 seconds on both builds.
+The two observed gains were `font-variant-ligatures-01.html` and `moveBefore-range-iframe-crash.html`. Both pages passed on each build in three isolated repeats. The three pairs had identical statuses within each comparison, so one copy is saved for [fontfeaturerule](results/batches/keyframesappend-fontfeaturerule-repeat.json.gz) and one for [toggleattribute](results/batches/fontfeaturerule-toggleattribute-repeat.json.gz). We do not attribute these gains to the patches. The last pair recorded `CRASH` on `multiple-append-mutated-in-unload.https.html` after about 22 seconds on both builds.
 
 The original Linux x86_64 pairs used the earlier branch after `iteratorremoval` at stage 848. The links below preserve those reports.
 
