@@ -1,0 +1,1 @@
+**Alias Arial and Helvetica, Courier and Courier New, and Times and Times New Roman.** Blink and WebKit try the other family of each pair when neither the family nor its substitutes are installed, so Helvetica also reaches Liberation Sans on Linux. Fontconfig appends these partners only as defaults, which stage 849 ignores. This pair ran on Linux x86_64 rather than macOS.
