@@ -46,7 +46,7 @@ class HistoryTests(unittest.TestCase):
         before, after = focused_sources(PREVIOUS["through"], following)
         self.assertEqual((before, after), (middle[PREVIOUS["through"]], middle[following]))
         last = PINS["patches"][-1]
-        future = {**last, "name": "future", "trees": {**last["trees"], "servo": "f" * 40}}
+        future = {"files": last["files"], "name": "future", "trees": {**last["trees"], "servo": "f" * 40}}
         with patch.dict(PINS, patches=[*PINS["patches"], future]):
             self.assertEqual(focused_sources(last["name"], "future"),
                              (current[last["name"]], future["trees"]))
