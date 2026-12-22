@@ -79,7 +79,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 
 ## Patch series
 
-[Focused results](results/focused.md) compare consecutive builds. Each [stage](pins.json) records the Git trees of all active sources, including unchanged trees. These patches are local experiments against the pinned MPL-2.0 sources. Keep their upstream license and author notices when rebasing.
+[Focused results](results/focused.md) compare consecutive builds, or name the base when other stages landed in between. Each [stage](pins.json) records the Git trees of all active sources, including unchanged trees. These patches are local experiments against the pinned MPL-2.0 sources. Keep their upstream license and author notices when rebasing.
 
 1. **Selectors** wires Servo's experimental preference to the existing Stylo `:has()` parser. [Jonathan Kingston’s Copse experiment](https://github.com/copse-dev/stylo/commit/8f3d7f370b3c021936e216f80aa52677ad1e2b47) identified the switch. On this pin, enabling parsing alone loses passing assertions under mutation. The patch uses existing selector flags, coalesces shared ancestor and sibling paths per restyle and marks dependencies outside a nested selector's search path. A parent flag avoids searching previous siblings on unrelated child mutations. Drop both halves when Servo handles these invalidations. Recheck nested `:is()`, `:not()`, sibling insertion and removal, and `has-complexity.html`.
 2. **Canvas** uses the HTML unsigned integer parser for the aspect ratio hint. Bitmap defaults still apply to the surface. Missing or invalid attributes supply no hint. Remove this when explicit, zero, invalid and absent dimensions agree with `canvas-aspect-ratio.html` and flex sizing under containment still passes.
@@ -1329,13 +1329,61 @@ Starting at stage 171, a group of patches can share a single pair. For example, 
 
 Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
 
-The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Each patch file is named after its stage's position and name, as in `0001-selectors.patch` and `0001-selectors-stylo.patch`. Rename the files when a rebase moves a stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
+The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Patch files are named after their stage, as in `selectors.patch` and `selectors-stylo.patch`. Earlier files start with the stage's position too. Rename those if a rebase moves the stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`. Park the stage before opening a pull request.
 
 The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes and newly crashed pages in the run summary and keeps both reports for a week. Neither fails the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
+
+### Park and land stages
+
+Pull requests that append to `pins.json`, this list and `focused.md` conflict with each other. Build and measure a stage as above, then park it:
+
+```sh
+python3 scripts/land_servo.py --park STAGE
+```
+
+This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note, its comparison if it has one and the source trees that were built. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet. A stage that adds a source, such as another crate, still needs appending by hand.
+
+Pending entries can merge in any order, before they are measured. The Servo workflow checks that the ones a pull request changes apply to the end of the series and are formatted. To run the same check:
+
+```sh
+python3 scripts/land_servo.py --check --out .runs/servo STAGE
+```
+
+Until an entry has a comparison, it can list the pages it should change in `urls.txt`, one signed WPT URL per line:
+
+```
++/css/css-flexbox/gap-015.html
+-/css/css-flexbox/row-005.html?variant
+```
+
+The check rejects a URL that is repeated or missing from the pinned WPT inventory. It cannot tell whether the claim is true. `python3 scripts/servo_pending.py` adds up every pending entry, and the workflow shows the result in its run summary. A URL in several entries counts once, and as lost if any of them loses it. The dashboard adds these changes to its estimate and marks each entry as measured or claimed. A saved comparison replaces the list. Landing still needs that comparison.
+
+To land entries, name them on an up-to-date `main` and commit the result:
+
+```sh
+python3 scripts/land_servo.py --out .runs/servo STAGE...
+```
+
+Each entry needs a comparison, or a batch that ends in one. It goes to the end of the series after the stages it was built on, takes the next number and is replayed. Nothing changes if any of them fails to apply. Rebase that entry alone.
+
+An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds, and the focused table names the base. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
+
+To convert a branch that already appended stages, borrow the current scripts, park its first new stage, put the branch's own scripts back, commit, then merge:
+
+```sh
+git checkout origin/main -- scripts
+python3 scripts/land_servo.py --park STAGE
+git restore --source=HEAD --staged --worktree scripts
+git add -A servo
+git commit -m "Park STAGE"
+git merge origin/main
+```
+
+A branch cut before the last Servo rebase needs rebasing first.
 
 ## Record full runs
 
@@ -1352,7 +1400,7 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
 
 ### First 22 patches
 
