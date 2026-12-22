@@ -380,3 +380,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [classcss](focused/classcss.json.gz) | 9 / 14 (64.29%) | 11 / 14 (78.57%) | 2 | 0 | 2 | 0 | 17 | 0 | 0 | 0 |
 | [objectsize](focused/objectsize.json.gz) | 36 / 49 (73.47%) | 37 / 49 (75.51%) | 1 | 0 | 1 | 0 | 19 | 0 | 0 | 0 |
 | [svgobjectbox](focused/svgobjectbox.json.gz) | 28 / 42 (66.67%) | 29 / 42 (69.05%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [embedname](focused/embedname.json.gz) | 1 / 5 (20.00%) | 1 / 5 (20.00%) | 0 | 0 | 0 | 0 | 38 | 0 | 0 | 0 |
