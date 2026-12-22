@@ -1,0 +1,1 @@
+**Apply the effective touch-action of the hit element.** Carry touch-action through the fragment tree and the hit test tags so a restriction on an ancestor limits panning on its descendants. Adapted from [servo/servo#50937](https://github.com/servo/servo/pull/50937) by Euclid Ye. Drop this when the change reaches the pin.
