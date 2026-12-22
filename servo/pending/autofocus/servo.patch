@@ -1,0 +1,336 @@
+Subject: [PATCH] servo: Focus elements with the autofocus attribute
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index fd2f1ed08db067074419827616d893204e1e4805..18d78ac02067a2448b6f4e37ab9babb0253a66a5 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5566,6 +5566,10 @@ impl Document {
+         self.policy_container.borrow().get_referrer_policy()
+     }
+ 
++    pub(crate) fn target_element(&self) -> Option<DomRoot<Element>> {
++        self.target_element.get()
++    }
++
+     pub(crate) fn set_target_element(&self, no_gc: &NoGC, node: Option<&Element>) {
+         if let Some(ref element) = self.target_element.get() {
+             element.set_target_state(no_gc, false);
+diff --git a/components/script/dom/document/focus.rs b/components/script/dom/document/focus.rs
+index 48ef1934b654ed0ce77ca0311efc3788725ad123..ec6ac6d81a260c8e861862d5267b67b658445205 100644
+--- a/components/script/dom/document/focus.rs
++++ b/components/script/dom/document/focus.rs
+@@ -4,8 +4,10 @@
+ 
+ use std::cell::{Cell, Ref};
+ use std::cmp::Ordering;
++use std::iter::successors;
+ 
+ use bitflags::bitflags;
++use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+ use embedder_traits::FocusSequenceNumber;
+ use js::context::{JSContext, NoGC};
+ use js::gc::RootedGuard;
+@@ -20,6 +22,7 @@ use servo_constellation_traits::{
+     RemoteFocusOperation, ScriptToConstellationMessage, SequentialFocusDirection,
+ };
+ 
++use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::focusevent::FocusEventType;
+ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+@@ -172,6 +175,10 @@ pub(crate) struct DocumentFocusHandler {
+     /// <https://html.spec.whatwg.org/multipage/#sequential-focus-navigation-starting-point>
+     sequential_focus_navigation_starting_point: MutNullableDom<Node>,
+     last_user_interaction_was_keyboard: Cell<bool>,
++    /// <https://html.spec.whatwg.org/multipage/#autofocus-candidates>
++    autofocus_candidates: DomRefCell<Vec<Dom<Element>>>,
++    /// <https://html.spec.whatwg.org/multipage/#autofocus-processed-flag>
++    autofocus_processed: Cell<bool>,
+ }
+ 
+ impl DocumentFocusHandler {
+@@ -183,6 +190,8 @@ impl DocumentFocusHandler {
+             has_focus: Cell::new(has_focus),
+             sequential_focus_navigation_starting_point: Default::default(),
+             last_user_interaction_was_keyboard: Cell::new(true),
++            autofocus_candidates: Default::default(),
++            autofocus_processed: Cell::new(false),
+         }
+     }
+ 
+@@ -789,6 +798,183 @@ impl DocumentFocusHandler {
+         self.focus(cx, &FocusableArea::Viewport, FocusTrigger::Script);
+     }
+ 
++    /// Run the steps for when an element with the `autofocus` attribute is inserted into this
++    /// [`Document`].
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#the-autofocus-attribute>
++    pub(crate) fn queue_autofocus_candidate(&self, element: &Element) {
++        // > 2. Let target be the element's node document.
++        let target = self.window.Document();
++
++        // > 3. If target is not fully active, then return.
++        if element.owner_document() != target || !target.is_fully_active() {
++            return;
++        }
++
++        // > 4. If target's active sandboxing flag set has the sandboxed automatic features browsing
++        // >    context flag, then return.
++        if target.has_active_sandboxing_flag(
++            SandboxingFlagSet::SANDBOXED_AUTOMATIC_FEATURES_BROWSING_CONTEXT_FLAG,
++        ) {
++            return;
++        }
++
++        // TODO: Step 5. If the allow focus steps given target return false, then return.
++
++        // > 6. For each ancestorNavigable of target's ancestor navigables: if ancestorNavigable's
++        // >    active document's origin is not same origin with target's origin, then return.
++        //
++        // Documents with the same origin are always in the same `ScriptThread`.
++        let Some(window_proxy) = self.window.undiscarded_window_proxy() else {
++            return;
++        };
++        if !successors(window_proxy.parent(), |ancestor| ancestor.parent()).all(|ancestor| {
++            ancestor
++                .document()
++                .is_some_and(|document| document.origin().same_origin(&target.origin()))
++        }) {
++            return;
++        }
++
++        // > 7. Let topDocument be target's node navigable's top-level traversable's active document.
++        let Some(top_document) = self.window.top_level_document_if_local() else {
++            return;
++        };
++
++        // > 8. If topDocument's autofocus processed flag is false, then remove the element from
++        // >    topDocument's autofocus candidates, and append the element to topDocument's autofocus
++        // >    candidates.
++        let top_focus_handler = top_document.focus_handler();
++        if !top_focus_handler.autofocus_processed.get() {
++            let mut candidates = top_focus_handler.autofocus_candidates.borrow_mut();
++            candidates.retain(|candidate| **candidate != *element);
++            candidates.push(Dom::from_ref(element));
++        }
++    }
++
++    /// Empty the autofocus candidates and set the autofocus processed flag.
++    fn set_autofocus_processed(&self) {
++        self.autofocus_candidates.borrow_mut().clear();
++        self.autofocus_processed.set(true);
++    }
++
++    /// Run the last steps of the dialog and popover focusing steps, which stop later elements with
++    /// the `autofocus` attribute from taking the focus.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#dialog-focusing-steps>
++    /// <https://html.spec.whatwg.org/multipage/#popover-focusing-steps>
++    pub(crate) fn set_top_level_autofocus_processed(&self) {
++        // > 7. Let topDocument be control's node navigable's top-level traversable's active document.
++        let Some(top_document) = self.window.top_level_document_if_local() else {
++            return;
++        };
++
++        // > 8. If control's node document's origin is not the same as the origin of topDocument, then
++        // >    return.
++        if !self
++            .window
++            .Document()
++            .origin()
++            .same_origin(&top_document.origin())
++        {
++            return;
++        }
++
++        // > 9. Empty topDocument's autofocus candidates.
++        // > 10. Set topDocument's autofocus processed flag to true.
++        top_document.focus_handler().set_autofocus_processed();
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates>
++    pub(crate) fn flush_autofocus_candidates(&self, cx: &mut JSContext) {
++        // > 1. If topDocument's autofocus processed flag is true, then return.
++        // > 2. Let candidates be topDocument's autofocus candidates.
++        // > 3. If candidates is empty, then return.
++        if self.autofocus_processed.get() || self.autofocus_candidates.borrow().is_empty() {
++            return;
++        }
++
++        // > 4. If topDocument's focused area is not topDocument itself, or topDocument has non-null
++        // >    target element, then:
++        let top_document = self.window.Document();
++        if *self.focused_area() != FocusableArea::Viewport ||
++            top_document.target_element().is_some()
++        {
++            // > 4.1. Empty candidates.
++            // > 4.2. Set topDocument's autofocus processed flag to true.
++            // > 4.3. Return.
++            self.set_autofocus_processed();
++            return;
++        }
++
++        // > 5. While candidates is not empty:
++        loop {
++            // > 5.1. Let element be candidates[0].
++            let Some(element) = self
++                .autofocus_candidates
++                .borrow()
++                .first()
++                .map(|element| element.as_rooted())
++            else {
++                return;
++            };
++
++            // > 5.2. Let doc be element's node document.
++            let document = element.owner_document();
++
++            // > 5.3. If doc is not fully active, then remove element from candidates, and continue.
++            // > 5.4. If doc's node navigable's top-level traversable is not the same as
++            // >      topDocument's node navigable, then remove element from candidates, and continue.
++            let is_in_top_document = document.is_fully_active() &&
++                document.window().top_level_document_if_local().as_ref() == Some(&top_document);
++
++            // > 5.5. If doc's script-blocking style sheet set is not empty, then return.
++            if is_in_top_document && document.has_a_stylesheet_that_is_blocking_scripts() {
++                return;
++            }
++
++            // > 5.6. Remove element from candidates.
++            self.autofocus_candidates.borrow_mut().remove(0);
++            if !is_in_top_document {
++                continue;
++            }
++
++            // > 5.7. Let inclusiveAncestorDocuments be a list consisting of the active document of
++            // >      doc's inclusive ancestor navigables.
++            // > 5.8. If any Document in inclusiveAncestorDocuments has non-null target element, then
++            // >      continue.
++            let window_proxy = document.window().undiscarded_window_proxy();
++            if successors(window_proxy.as_deref(), |ancestor| ancestor.parent()).any(|ancestor| {
++                ancestor
++                    .document()
++                    .is_some_and(|document| document.target_element().is_some())
++            }) {
++                continue;
++            }
++
++            // > 5.9. Let target be element.
++            // > 5.10. If target is not a focusable area, then set target to the result of getting the
++            // >       focusable area for target.
++            if element
++                .upcast::<Node>()
++                .get_the_focusable_area(cx, FocusTrigger::Script)
++                .is_none()
++            {
++                continue;
++            }
++
++            // > 5.11. If target is not null, then:
++            // > 5.11.1. Empty candidates.
++            // > 5.11.2. Set topDocument's autofocus processed flag to true.
++            // > 5.11.3. Run the focusing steps for target.
++            //
++            // Other browsers also scroll the element into view.
++            self.set_autofocus_processed();
++            element.focus(cx, &FocusOptions::default(), FocusTrigger::Script);
++            return;
++        }
++    }
++
+     pub(crate) fn set_sequential_focus_navigation_starting_point(&self, node: &Node) {
+         self.sequential_focus_navigation_starting_point
+             .set(Some(node));
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index aeb4c2b55c89538b12f03010a8222c4d071d6442..a38a6e10a834e70daa5670baa5889b34ebe38ce9 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5919,6 +5919,15 @@ impl VirtualMethods for Element {
+ 
+         self.register_current_id_and_name_attribute(cx);
+ 
++        if context.tree_connected &&
++            self.has_attribute(&local_name!("autofocus")) &&
++            (self.is::<HTMLElement>() || self.is::<SVGElement>() || self.is::<MathMLElement>())
++        {
++            self.owner_document()
++                .focus_handler()
++                .queue_autofocus_candidate(self);
++        }
++
+         if self.node.get_flag(NodeFlags::HAS_EVER_ANIMATED) &&
+             let Some(animations) = self
+                 .rare_data()
+diff --git a/components/script/dom/html/htmlelement.rs b/components/script/dom/html/htmlelement.rs
+index 9268e8f4f411f08356afe88861f5683070a81503..afca1d6ea0b82ae9fca4fab6b35588e0fe491b07 100644
+--- a/components/script/dom/html/htmlelement.rs
++++ b/components/script/dom/html/htmlelement.rs
+@@ -919,16 +919,13 @@ impl HTMLElement {
+ 
+         // Step 6. Run the focusing steps given control.
+         // FIXME: Use the focusing steps once they support a focusable area as an argument.
+-        self.owner_document()
++        let document = self.owner_document();
++        document
+             .focus_handler()
+             .focus(cx, control, FocusTrigger::Script);
+ 
+-        // TODO: Step 7. Let topDocument be the active document of control's node document's
+-        // node navigable's top-level traversable.
+-        // TODO: Step 8. If control's node document's origin is not the same as the origin of
+-        // topDocument, then return.
+-        // TODO: Step 9. Empty topDocument's autofocus candidates.
+-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
++        // Steps 7-10.
++        document.focus_handler().set_top_level_autofocus_processed();
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#check-popover-validity>
+diff --git a/components/script/dom/html/interactive/htmldialogelement.rs b/components/script/dom/html/interactive/htmldialogelement.rs
+index ea9de5a7f390029f84f9fd3df45f6035144cb4eb..a2d40b934716fe4f5b2c81d071f0cdc6d9b86bee 100644
+--- a/components/script/dom/html/interactive/htmldialogelement.rs
++++ b/components/script/dom/html/interactive/htmldialogelement.rs
+@@ -500,17 +500,15 @@ impl HTMLDialogElement {
+ 
+         // Step 6. Run the focusing steps for control.
+         // FIXME: Use the focusing step once they support a focusable area as an argument
++        let document = self.owner_document();
+         if control.is_some() {
+-            let document = self.owner_document();
+             document
+                 .focus_handler()
+                 .focus(cx, &control.take().unwrap(), FocusTrigger::Script);
+         }
+ 
+-        // TODO: Step 7. Let topDocument be control's node navigable's top-level traversable's active document.
+-        // TODO: Step 8. If control's node document's origin is not the same as the origin of topDocument, then return.
+-        // TODO: Step 9. Empty topDocument's autofocus candidates.
+-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
++        // Steps 7-10.
++        document.focus_handler().set_top_level_autofocus_processed();
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dialog-setup-steps>
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index ee321bfec7bee8c7243502554be3dec53bb5a5d7..d1fc31a4b50efe92838c46dd1e2e8943f9d81145 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1217,10 +1217,15 @@ impl ScriptThread {
+             // `process_pending_input_events` handles the focusing steps as well as other events
+             // from `Paint`.
+ 
+-            // TODO: Should this be broken and to match the specification more closely? For instance see
+-            // https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates.
++            // TODO: Should this be broken and to match the specification more closely?
+             self.process_pending_input_events(cx, *pipeline_id);
+ 
++            // > 7. For each doc of docs, flush autofocus candidates for doc if its node navigable is a
++            // >    top-level traversable.
++            if document.window().is_top_level() {
++                document.focus_handler().flush_autofocus_candidates(cx);
++            }
++
+             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
+             let resized = document.window().run_the_resize_steps(cx);
+ 

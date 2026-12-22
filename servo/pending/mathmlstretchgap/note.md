@@ -1,0 +1,1 @@
+**Use the matching gap for scripts on a stretched base.** Apply the minimum gap below the base to an underscript and the gap above it to an overscript. This follows WPT, Chrome, Safari and the OpenType definitions. The prose in MathML Core swaps the two, so recheck if either side changes.

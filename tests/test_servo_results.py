@@ -88,7 +88,25 @@ class ServoResultsTests(unittest.TestCase):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     pair(name)
 
-    def test_pair_can_name_an_earlier_base_than_the_series(self):
+    def test_cross_base_pair_identifies_the_saved_and_replay_builds(self):
+        record = {"stages": ["a", "c"], "sha256": "digest",
+                  "before": {"servo": "original"}, "after": {"servo": "measured"}}
+        stages = [{"name": "a", "trees": record["before"]},
+                  {"name": "b", "trees": {"servo": "later"}},
+                  {"name": "c", "trees": {"servo": "replayed"},
+                   "recorded_sources": record, "focused_sha256": "digest"}]
+        with patch.dict(PINS, patches=stages), patch("servo_results.focused_stages", return_value=stages):
+            for flag, expected in (("--pair", "b c"), ("--measured-pair", "a c")):
+                out, warnings = io.StringIO(), io.StringIO()
+                with patch("sys.argv", ["servo_results.py", flag, "c"]), redirect_stdout(out), \
+                        redirect_stderr(warnings):
+                    main()
+                self.assertEqual(out.getvalue().strip(), expected)
+                self.assertIn("saved comparison a -> c", warnings.getvalue())
+                self.assertIn("current replay b -> c", warnings.getvalue())
+                self.assertIn("after servo: saved measured, replay replayed", warnings.getvalue())
+
+    def test_focused_pair_requires_valid_record_and_standard_settings(self):
         rows = [{"test": "/case?x", "status": "PASS"}]
         raw = encode(save_pair(self.report("a", rows), self.report("c", rows), ["a", "c"]))
         path = self.directory / "pair.json.gz"
@@ -96,9 +114,20 @@ class ServoResultsTests(unittest.TestCase):
         stage = {"name": "c", "focused_sha256": hashlib.sha256(raw).hexdigest()}
         with self.assertRaisesRegex(ValueError, "stage order"):
             load_pair("b", stage, {"case?x": "PASS"}, path)
-        stage["recorded_sources"] = {"stages": ["a", "c"]}
-        before, after = load_pair("b", stage, {"case?x": "PASS"}, path)
-        self.assertEqual(before, after)
+        record = {"stages": ["a", "c"], "sha256": stage["focused_sha256"],
+                  "before": {"servo": "original"}, "after": {"servo": "measured"}}
+        stage["recorded_sources"] = record
+        load_pair("b", stage, {"case?x": "PASS"}, path)
+        for key, value in (("stages", ["a", "d"]), ("sha256", "another"), ("before", {})):
+            with patch.dict(record, {key: value}), self.assertRaisesRegex(ValueError, "source record"):
+                load_pair("b", stage, {"case?x": "PASS"}, path)
+        del stage["recorded_sources"]
+        control = {**json.loads(raw), "extra_args": ["--pref=dom_webrtc_enabled=true"]}
+        raw = encode(control)
+        stage["focused_sha256"] = hashlib.sha256(raw).hexdigest()
+        path.write_bytes(gzip.compress(raw))
+        with self.assertRaisesRegex(ValueError, "nonstandard"):
+            load_pair("a", stage, {"case?x": "PASS"}, path)
 
     def test_crash_counts_are_distinct_from_passing_urls(self):
         before = {"a": ["CRASH", []], "b": ["CRASH", []], "c": ["FAIL", []]}
