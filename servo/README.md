@@ -1029,6 +1029,25 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 852. **Update the default button from the control that changed.** Remember the form’s default button. Refresh only the controls whose `:default` state can change, instead of every control in the form.
 853. **Look for the first legend among appended children only.** Appending to a fieldset no longer scans its earlier children.
 849. **Expose service workers in secure contexts.** Turn on the existing `dom_serviceworker_enabled` preference in the experimental configuration, and add the missing `[SecureContext]` to `navigator.serviceWorker` and its container. Workers register and run their scripts, but `waitUntil` ignores its promise, `Cache` has only `keys()` and nothing intercepts fetches yet. Drop this once upstream enables the preference by default.
+849. **Use the archaic letter for 400 in Georgian numbering.** [CSS Counter Styles 3](https://drafts.csswg.org/css-counter-styles-3/#georgian) uses U+10F3 here. The rule had the similar U+10E3.
+850. **Use the matching gap for scripts on a stretched base.** Apply the minimum gap below the base to an underscript and the gap above it to an overscript. This follows WPT, Chrome, Safari and the OpenType definitions. The prose in MathML Core swaps the two, so recheck if either side changes.
+851. **Ignore contents when sizing a contained grid.** Size the explicit tracks without items, then lay out the contents at that fixed size. Containment was previously skipped for these grids.
+852. **Shrink orthogonal boxes to the containing block's size.** Measure content sizes against the same definite block size as the final layout. Fall back to the viewport when it is indefinite.
+853. **Fill the content box with a gradient shape-outside.** Size and position the image like a replaced element’s, and clip the shape to that box before adding its margin.
+854. **Ignore the containing block's own anchor name.** The element that generates the containing block is not an acceptable anchor. A descendant with the same name now applies.
+855. **Prefer the last anchor in tree order.** Index the flat tree in order and compare positions when names repeat. The last box laid out is often a positioned one from earlier in the tree. Pseudo-elements keep their layout order.
+856. **Let positioned boxes use anchors nested in earlier ones.** Lay the boxes out in order whenever one has an anchor query. Repeat the full layout when a positioned box with a nested anchor changes, since its siblings may depend on that anchor.
+857. **Follow the scroll offset of anchors inside calc().** Bind the axis when `anchor()` contributes to a calculation. `anchor-size()` alone does not bind it.
+858. **Balance columns with lines of different heights.** Search for the shortest column that fits every line, using the same line counts as the final placement.
+859. **Resolve percentages on an outer svg element against its viewport.** Use the laid-out content box for an outermost `svg` element and its children without a view box.
+860. **Resolve offset paths against their reference box.** Pass the containing block’s padding, borders and corner radii to path resolution. A box without a shape supplies the path itself. The default is the border box.
+861. **Fire dispose before running intercept handlers.** HTML disposes of replaced entries before it commits the navigate event. Chromium 158 still runs the handlers first and WPT does not cover the order. Recheck which event is still ongoing after the listeners run.
+862. **Restyle element-backed pseudo-elements of moved siblings.** Record structural tests on the originating element separately, since rematching that element alone does not reach the pseudo-element’s node.
+863. **Inherit pseudo-element starting styles from the after-change style.** Keep the element’s style from before its new transitions start. A pseudo-element no longer starts a second transition for the same inherited property.
+864. **Report SVG script elements parsed as HTML.** Return to the parser’s caller at an SVG script end tag or a self-closing tag. Unclosed scripts still do not run.
+865. **Look up custom elements in the registry of the parser's insertion parent.** Tell the tree sink where the next element goes before creating it. Scoped constructors now run during parsing, before the attributes are added.
+866. **Decide what new objects represent before firing load.** Lay out newly connected objects once when nothing else delays the load event, so that a rendered image can delay it.
+867. **Start transitions from the style before container size queries.** Rounds of style and layout for size queries belong to one style change. Restore the transitions and the earlier style before each repeated round.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1504,7 +1523,7 @@ Omit `--build` for a clean application check. Use `--sources DIR` to fetch the p
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
-Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
+Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices. Stages 864 and 865 do the same for [html5ever 0.40.1](https://github.com/servo/html5ever/tree/d7232d746d3112f08926d169591576bd12fe2fdf) and [markup5ever 0.40.0](https://github.com/servo/html5ever/tree/a193ea7f2492d1e51eb32955a09c241345348dba).
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Each patch file is named after its stage's position and name, as in `0001-selectors.patch` and `0001-selectors-stylo.patch`. Rename the files when a rebase moves a stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
 
@@ -1714,6 +1733,15 @@ Do not enable WebRTC by default with these stages. Known gaps:
 * The GStreamer backend only follows the interface change. It has been compiled but not tested. macOS and Windows have not been tested.
 
 The same script code also ran on libwebrtc through `webrtc-sys` 0.3.42, once on each backend at stage 825. libwebrtc passed 48 pages and 1,078 assertions, against 49 and 1,019 for `rtc`. It accepts offers with separate ICE credentials, updates `bufferedAmount` sooner and reports the fingerprint failure. It reported errors in the six pages that close a channel straight after sending. The release build grew by 25 MB instead of 5 MB. A channel label that is not UTF-8 aborted the process in a test outside the browser, and the build downloads a prebuilt library. The stages here use `rtc` alone. Reconsider libwebrtc before adding audio or video.
+### Corrections in stages 849–867
+
+These stages correct earlier ones, or the base engine, where they differ from a specification. The [13,596-page comparison](results/focused/querytransition.json.gz) covers the affected CSS areas, HTML parsing, embedded content, the navigation API, custom elements, MathML and SVG. It gained 49 pages and 72 assertions, and lost three pages with one assertion each. Both builds ran on Linux x86-64. Intermediate stages were not built, so use the replay to isolate one.
+
+* `shape-outside-016.html` measures its text before the web font arrives. It failed 9 of 50 repeats before the patches and 8 of 50 after. `execution-timing/077.html` failed 4 of 50 before and 5 of 50 after.
+* `content-visibility-web-animation-in-auto-subtree.html` failed once and then passed all 53 repeats on each build, including three reruns of its original group. It expects an animation 1 ms from its end to finish within two frames.
+* `back-forward-multiple-frames.html` times out now and then on both builds.
+* WPT shows no change for stages 853, 858, 859, 861–863, 866 and 867. Local pages reproduced each of these problems before the patches and passed after them. Chromium 158 agrees with all of them except the dispose order in stage 861.
+* Stage 867 has a cost. Restyling 20,000 elements in 100 size containers took 80 ms instead of 74 ms, using medians of 12 alternating launches just before main's stages 826–848 were added.
 
 ## Full run through stage 819
 

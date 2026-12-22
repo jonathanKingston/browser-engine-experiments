@@ -27,6 +27,7 @@ The combined replay starts at `fixes` and applies the batches below in [run orde
 | [vector](vector/README.md) | Inline SVG units, viewports, transform boxes, paint and attribute namespaces |
 | [vertical](vertical/README.md) | Vertical text, bidirectional runs, CSSOM coordinates, form controls and flex sizing |
 | [panics](panics/README.md) | Panics in hidden subtrees, wide tables, canvas blurs and anchors. Focused runs only. |
+| [followups](followups/README.md) | Corrections to earlier patches, with focused results only |
 
 ## Which failures to work on
 

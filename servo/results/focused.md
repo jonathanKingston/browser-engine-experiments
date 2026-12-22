@@ -417,3 +417,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [rtcdatachannels](focused/rtcdatachannels.json.gz) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [formvalidity – firstlegend](focused/firstlegend.json.gz) | 1,186 / 1,876 (63.22%) | 1,186 / 1,876 (63.22%) | 2 | 2 | 1 | 0 | 4 | 1 | 0 | 1 |
 | [serviceworkers](focused/serviceworkers.json.gz) | 312 / 1,587 (19.66%) | 823 / 1,587 (51.86%) | 512 | 1 | 435 | 1 | 8,251 | 2 | 0 | 0 |
+| [georgiandigit – querytransition](focused/querytransition.json.gz) | 10,631 / 13,596 (78.19%) | 10,677 / 13,596 (78.53%) | 49 | 3 | 45 | 3 | 72 | 3 | 0 | 0 |
