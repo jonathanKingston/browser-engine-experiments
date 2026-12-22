@@ -933,8 +933,25 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 850. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
 851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
 852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
-853. **Finish loading when a navigation aborts the page.** Report that the old page has stopped loading, so a navigation answered with 204 or 205 no longer leaves the window loading forever.
-854. **Set `downloadRequest` for download links.** Reflect the `download` attribute on `a` and `area` and pass its value to the navigate event. Servo has no downloads yet, so an uncancelled click still navigates.
+853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
+854. **Stop XML parsing at mismatched end tags.** Preserve partial navigation content, report malformed XML through `DOMParser` and return null for failed `responseXML` parses. Keep quoted system identifiers intact.
+855. **Count SVG text characters.** Expose `getNumberOfChars()` on text, tspan and textPath elements. Include text in resource containers and collapse carriage returns under pre-line whitespace handling.
+856. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
+857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
+858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
+859. **Slice decorations across columns.** Position backgrounds and shadows in the joined box and clip them to each fragment. Keep cloned decorations local to each piece.
+860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root.
+861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
+862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
+863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
+864. **Select the clicked option with WebDriver.** Recheck the control after the input event and toggle the option only for multiple selection.
+865. **Reflect the object name.** Connect `HTMLObjectElement.name` to the content attribute and preserve custom element reactions.
+866. **Hide boxes with invisible default anchors.** Exclude the positioned subtree from painting and hit testing when `anchor-visible` requires it.
+867. **Check default anchor references.** Apply `anchor-valid` when a box refers to a missing default anchor, including references with fallback lengths.
+868. **Continue nested floats across columns.** Preserve the containing block’s height and the float’s paint order at column boundaries.
+869. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
+870. **Finish loading when a navigation aborts the page.** Report that the old page has stopped loading, so a navigation answered with 204 or 205 no longer leaves the window loading forever.
+871. **Set `downloadRequest` for download links.** Reflect the `download` attribute on `a` and `area` and pass its value to the navigate event. Servo has no downloads yet, so an uncancelled click still navigates.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1410,13 +1427,13 @@ wptrunner records `CRASH` when Servo does not answer a window list request withi
 
 [webdriver-hangs.py](bench/webdriver-hangs.py) reproduces two such hangs:
 
-* `no-content`: starting a navigation aborts the old document, so its `load` event never fires. If the response is 204 or 205, the constellation still treats the window as loading and every later command for it waits up to 300 seconds. Stage 853 fixes this.
-* `close-race`: a popup closes itself while the client switches to it. Stage 853 does not fix this. Stage `webdriverclosed` in [#167](https://github.com/jonathankingston/browser-engine-experiments/pull/167) does. On stage 852 all four processes hung within 124 rounds. With `webdriverclosed` applied, 1,000 rounds passed.
+* `no-content`: starting a navigation aborts the old document, so its `load` event never fires. If the response is 204 or 205, the constellation still treats the window as loading and every later command for it waits up to 300 seconds. Stage 870 fixes this.
+* `close-race`: a popup closes itself while the client switches to it. Stage 870 does not fix this. Stage `webdriverclosed` in [#167](https://github.com/jonathankingston/browser-engine-experiments/pull/167) does. On stage 852 all four processes hung within 124 rounds. With `webdriverclosed` applied, 1,000 rounds passed.
 
 | Page | Result | Cause |
 | --- | --- | --- |
-| `css/css-view-transitions/navigation/two-phase/swap-continues-when-skipping-preview.tentative.https.html` | `CRASH` to `TIMEOUT` at 853 | Run straight after `reveal-after-aborted-navigation.html`, it inherits a window stuck on a 204 navigation. The remaining timeout is a missing feature that no browser passes. |
-| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` to `OK` at 854 | `downloadRequest` was never set. All four assertions now pass. |
+| `css/css-view-transitions/navigation/two-phase/swap-continues-when-skipping-preview.tentative.https.html` | `CRASH` to `TIMEOUT` at 870 | Run straight after `reveal-after-aborted-navigation.html`, it inherits a window stuck on a 204 navigation. The remaining timeout is a missing feature that no browser passes. |
+| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` to `OK` at 871 | `downloadRequest` was never set. All four assertions now pass. |
 | `html/browsers/browsing-the-web/overlapping-navigations-and-traversals/nav-cancelation-1.html` | Crash not reproduced in about 200 runs | It opens no popup. The recorded 22 seconds match a blocked command, probably from the previous page. |
 | `html/document-isolation-policy/credentialless-cross-origin-isolated.tentative.window.html` | Crash not reproduced in about 210 runs | It opens and closes four popups. The recorded 22 seconds match a blocked command, probably the close race. |
 | `dom/nodes/crashtests/multiple-append-mutated-in-unload.https.html` | Still `CRASH` | It reloads an iframe forever and never fires `load`. |
@@ -1424,9 +1441,9 @@ wptrunner records `CRASH` when Servo does not answer a window list request withi
 | `html/cross-origin-opener-policy/reporting/access-reporting/property-location-set.https.html` | Still `TIMEOUT` | Opener policy access reporting is missing. |
 | `html/document-isolation-policy/data-document-history.tentative.https.html` | Still `TIMEOUT` | Servo restores the iframe document from history without running its script again. Chromium loads it again. |
 
-The [stage 853 pair](results/focused/navigationabort.json.gz) covers 386 pages. Three left `CRASH`. It records one page gain, and losses in `navigation-unload-same-origin-fragment.html` and `same-document-refresh.html`. Both are intermittent on each build. Over 160 more runs per build, the first passed 59 times before the change and 57 after. Over 20 runs, the second passed six and eight times. The page gain, `navigate-child-function-parent.html`, passed all 20 repeats on both builds, so it is not credited to the stage.
+The [stage 870 pair](results/focused/navigationabort.json.gz) covers 386 pages. Three left `CRASH`. It records one page gain, and losses in `navigation-unload-same-origin-fragment.html` and `same-document-refresh.html`. Both are intermittent on each build. Over 160 more runs per build, the first passed 59 times before the change and 57 after. Over 20 runs, the second passed six and eight times. The page gain, `navigate-child-function-parent.html`, passed all 20 repeats on both builds, so it is not credited to the stage.
 
-The [stage 854 pair](results/focused/downloadrequest.json.gz) covers 247 pages. The one lost assertion, in `intercept-cross-origin-focus-without-user-activation.html`, passed 19 of 20 repeats on both builds. Two pages that never reported a result swapped between `TIMEOUT` and `ERROR`. They were not repeated. These focused results do not change the full score.
+The [stage 871 pair](results/focused/downloadrequest.json.gz) covers 247 pages. The one lost assertion, in `intercept-cross-origin-focus-without-user-activation.html`, passed 19 of 20 repeats on both builds. Two pages that never reported a result swapped between `TIMEOUT` and `ERROR`. They were not repeated. These focused results do not change the full score.
 
 ## Full run through stage 819
 
@@ -1456,3 +1473,24 @@ All six shards used macOS arm64, experimental features and dummy media. Stage 81
 WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
 
 The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
+
+## Full run through stage 846
+
+The [mapcontext report](results/full/mapcontext.json.xz) covers all 128,648 URLs. Servo passed 100,999 (78.51%), up 140 from stage 825. Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media. The comparison ends at stage 846.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 100,999 | 148 | 8 | 27,649 |
+| Both Firefox and Safari | 94,029 | 86,319 | 87 | 4 | 7,710 |
+| Either Firefox or Safari | 112,894 | 99,004 | 144 | 7 | 13,890 |
+| Firefox | 109,281 | 97,305 | 102 | 6 | 11,976 |
+| Safari | 97,642 | 88,018 | 129 | 5 | 9,624 |
+| Both Chrome and Safari | 95,184 | 86,487 | 99 | 4 | 8,697 |
+
+Of the 87 gains on URLs that both Firefox and Safari pass, 29 came from `css/css-cascade` and 12 from `compression`. Across the full suite, 977 assertions gained a pass and 101 lost one. WPT recorded 1,605 timeouts, 2,545 errors, 319 skips and five `CRASH` results.
+
+Two URLs retained `CRASH` and six left it. The three new entries were `nav-cancelation-1.html`, `credentialless-cross-origin-isolated.tentative.window.html` and `swap-continues-when-skipping-preview.tentative.https.html`. Their runs ended after about 22, 22 and 72 seconds respectively. The runner logs showed no panic. All five count against the score.
+
+We repeated the 29 URLs with a lost page, a lost assertion or a new severe result. The [first pair](results/batches/containershorthand-mapcontext.json.gz) passed four pages at stage 825 and five at stage 846. The [second pair](results/batches/containershorthand-mapcontext-repeat2.json.gz) ran in reverse order and passed four and three respectively. Neither pair recorded a crash. Only `textpath-shape-001.svg` lost a page pass in the first pair and only `space-like-002.html` in the second. Both builds have passed and failed each of these tests in isolated runs. The picture-in-picture navigation test changed from `ERROR` to `TIMEOUT` in both pairs. Its first subtest timed out on both builds and the other five did not run.
+
+Nine of the original 101 assertion losses repeated in the first pair and 13 in the second. Only the non-modal dialog assertion in `css/selectors/user-action-pseudo-top-layer.html` repeated in both. At stage 825 the preceding modal test stops at a failed focus check. At 846 it passes and clicks a button before the non-modal dialog replaces it at the same point. A separate test that clicked the first button on both builds reproduced missing hover on both. Moving one pixel away from the origin during cleanup or reusing the pointer source restored hover. All losses remain in the score.
