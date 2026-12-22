@@ -378,3 +378,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [flexlines](focused/flexlines.json.gz) | 61 / 85 (71.76%) | 67 / 85 (78.82%) | 6 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
 | [filtercss](focused/filtercss.json.gz) | 9 / 24 (37.50%) | 19 / 24 (79.17%) | 10 | 0 | 10 | 0 | 107 | 0 | 0 | 0 |
 | [classcss](focused/classcss.json.gz) | 9 / 14 (64.29%) | 11 / 14 (78.57%) | 2 | 0 | 2 | 0 | 17 | 0 | 0 | 0 |
+| [objectsize](focused/objectsize.json.gz) | 36 / 49 (73.47%) | 37 / 49 (75.51%) | 1 | 0 | 1 | 0 | 19 | 0 | 0 | 0 |
