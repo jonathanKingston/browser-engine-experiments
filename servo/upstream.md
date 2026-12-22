@@ -96,7 +96,7 @@ Each case ran at n, 2n and 4n in its own process, on Linux at optimization level
 | Insert named slots | 2,000 | 202 ms | 198 ms | 2 ms | Nearly quadratic |
 | Insert list rows with `innerHTML` | 8,000 | 136 ms | 132 ms | 7 ms | Linear |
 
-Stages 849–853 fix the first four rows. They now take between 36 and 46 ms and grow in line with size. See the [new timings](README.md#form-control-validity-and-radio-groups).
+The `formvalidity`, `radiogroups`, `siblingorder`, `defaultbutton` and `firstlegend` patches fix the first four rows. They then take between 36 and 46 ms and grow in line with size. See the [new timings](notes/form-control-validity-and-radio-groups.md).
 
 Take the rest in this order:
 
