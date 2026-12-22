@@ -390,3 +390,17 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,070 / 1,706 (62.72%) | 58 | 0 | 23 | 0 | 1,813 | 19 | 0 | 0 |
 | [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 20 | 53 | 0 | 0 |
 | [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,107 / 1,706 (64.89%) | 39 | 2 | 23 | 2 | 306 | 2 | 0 | 0 |
+| [actionsource](focused/actionsource.json.gz) | 108 / 325 (33.23%) | 109 / 325 (33.54%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [svgfitwidth](focused/svgfitwidth.json.gz) | 273 / 472 (57.84%) | 274 / 472 (58.05%) | 2 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [objectcrop](focused/objectcrop.json.gz) | 274 / 472 (58.05%) | 312 / 472 (66.10%) | 38 | 0 | 0 | 0 | 30 | 0 | 0 | 0 |
+| [objectcycle](focused/objectcycle.json.gz) | 312 / 472 (66.10%) | 313 / 472 (66.31%) | 1 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| [hoverretarget](focused/hoverretarget.json.gz) | 60 / 148 (40.54%) | 62 / 148 (41.89%) | 3 | 1 | 2 | 0 | 7 | 3 | 0 | 0 |
+| [anchorside](focused/anchorside.json.gz) | 395 / 706 (55.95%) | 395 / 706 (55.95%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [keyframesappend](focused/keyframesappend.json.gz) | 420 / 529 (79.40%) | 420 / 529 (79.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [fontfeaturerule](focused/fontfeaturerule.json.gz) | 617 / 888 (69.48%) | 617 / 888 (69.48%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [toggleattribute](focused/toggleattribute.json.gz) | 789 / 942 (83.76%) | 790 / 942 (83.86%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [formvalidity – firstlegend](focused/firstlegend.json.gz) | 1,189 / 1,876 (63.38%) | 1,189 / 1,876 (63.38%) | 3 | 3 | 2 | 1 | 26 | 0 | 0 | 0 |
+| [formorder](focused/formorder.json.gz) | 1,189 / 1,876 (63.38%) | 1,192 / 1,876 (63.54%) | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [columnbreaks – columnedges](focused/columnedges.json.gz) | 1,413 / 3,141 (44.99%) | 2,285 / 3,141 (72.75%) | 873 | 1 | 382 | 0 | 214 | 1 | 0 | 0 |
+| [pickerhide – wdparentframe](focused/wdparentframe.json.gz) | 581 / 1,152 (50.43%) | 620 / 1,152 (53.82%) | 41 | 2 | 11 | 1 | 321 | 1 | 0 | 0 |
+| [serviceworkers](focused/serviceworkers.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 312 / 1,587 (19.66%) | 824 / 1,587 (51.92%) | 513 | 1 | 436 | 1 | 8,253 | 3 | 0 | 1 |
