@@ -2,7 +2,7 @@
 
 We ran every crash recorded in this repository against the end of each series: the panics described in issues and open pull requests, the `CRASH` rows in the saved WPT runs, and the tests the Blitz runner skips. Each panic below has a small page in [servo](servo) or [blitz](blitz). Seven candidate fixes sit in [fixes](fixes). They are not part of either series.
 
-All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on the earlier base `d7997db411`. We have not yet repeated the pages on the current base, `875075355c`, or run Servo with the fixes. Blitz is `vertical/text-input-min-content`.
+All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on `875075355c` unless noted. Blitz is `vertical/text-input-min-content`.
 
 ## Servo panics
 
@@ -18,6 +18,8 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 | [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | None yet |
 | [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | None yet |
 
+With the fixes applied together, the first seven pages finish without a panic. The last two still panic. A before-and-after WPT comparison of the Servo fixes is still running.
+
 Pages for issue 188 and the two issue 189 rows confirm panics that had only been traced through Servo's source. The `canvas-range` panic also happens in Servo without our patches.
 
 [animation-sort](servo/animation-sort.html), from item 1 of [issue 114](https://github.com/jonathanKingston/browser-engine-experiments/issues/114), finished nine runs without a panic. The comparator now groups animations by tree before sorting.
@@ -28,7 +30,7 @@ Four more upstream reports listed in [pull request 218](https://github.com/jonat
 
 ## Servo CRASH rows
 
-wptrunner records `CRASH` whenever WebDriver stops answering, so the status alone does not show a panic. We reran the 387 URLs that crashed in any saved full run, in nightly, or in Servo's own expectations. None panicked and four recorded `CRASH`. The other 383 gave 238 OK, 17 PASS, 5 FAIL, 51 ERROR and 72 TIMEOUT.
+wptrunner records `CRASH` whenever WebDriver stops answering, so the status alone does not show a panic. We reran the 387 URLs that crashed in any saved full run, in nightly, or in Servo's own expectations. This run used the earlier base, `d7997db411`. None panicked and four recorded `CRASH`. The other 383 gave 238 OK, 17 PASS, 5 FAIL, 51 ERROR and 72 TIMEOUT.
 
 | Test | Repeats | Cause |
 |---|---|---|
