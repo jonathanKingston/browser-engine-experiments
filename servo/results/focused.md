@@ -389,3 +389,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [wdcaret](focused/wdcaret.json.gz) | 4 / 7 (57.14%) | 5 / 7 (71.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
 | [motionscale – iframeinsert](focused/iframeinsert.json.gz) | 3,371 / 4,130 (81.62%) | 3,372 / 4,130 (81.65%) | 1 | 0 | 1 | 0 | 2 | 0 | 0 | 0 |
 | [hiddenchildren – removeformathost](focused/removeformathost.json.gz) | 1,375 / 2,026 (67.87%) | 1,375 / 2,026 (67.87%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [stylenonce](focused/stylenonce.json.gz) | 132 / 233 (56.65%) | 134 / 233 (57.51%) | 2 | 0 | 2 | 0 | 1 | 0 | 0 | 0 |
+| [clippolygon](focused/clippolygon.json.gz) | 330 / 606 (54.46%) | 350 / 606 (57.76%) | 20 | 0 | 20 | 0 | 1 | 0 | 0 | 0 |
+| [clippathshape](focused/clippathshape.json.gz) | 350 / 606 (57.76%) | 342 / 606 (56.44%) | 4 | 12 | 2 | 12 | 0 | 0 | 0 | 0 |
+| [maskimage](focused/maskimage.json.gz) | 502 / 845 (59.41%) | 579 / 845 (68.52%) | 82 | 5 | 78 | 1 | 1,037 | 0 | 0 | 0 |
