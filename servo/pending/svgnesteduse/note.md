@@ -1,0 +1,1 @@
+**Resolve use elements inside referenced content.** Search each copied subtree for further references as well as the original SVG. Copy each element once, which also ends reference cycles, and keep the copies in a `defs` element so that they are not drawn themselves.
