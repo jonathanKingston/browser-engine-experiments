@@ -1,6 +1,6 @@
 # Which WPTs does Servo miss that other engines pass?
 
-On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `scrollsettle` misses **12,138** of them. All three browsers pass **7,399** of those misses.
+On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `mapcontext` misses **12,002** of them. All three browsers pass **7,339** of those misses.
 
 The [complete local runs](../full) use macOS arm64, experimental features and dummy media. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
 
@@ -20,6 +20,8 @@ The [complete local runs](../full) use macOS arm64, experimental features and du
 | Local [canvasmath](../full/canvasmath.json.xz) | 99,441 / 128,648 (77.30%) | 96,282 / 109,684 (87.78%) | 84,297 / 92,701 (90.93%) |
 | Local [svgsubpixels](../full/svgsubpixels.json.xz) | 99,618 / 128,648 (77.43%) | 96,441 / 109,684 (87.93%) | 84,425 / 92,701 (91.07%) |
 | Local [scrollsettle](../full/scrollsettle.json.xz) | 100,847 / 128,648 (78.39%) | 97,546 / 109,684 (88.93%) | 85,302 / 92,701 (92.02%) |
+| Local [containershorthand](../full/containershorthand.json.xz) | 100,859 / 128,648 (78.40%) | 97,553 / 109,684 (88.94%) | 85,303 / 92,701 (92.02%) |
+| Local [mapcontext](../full/mapcontext.json.xz) | 100,999 / 128,648 (78.51%) | 97,682 / 109,684 (89.06%) | 85,362 / 92,701 (92.08%) |
 
 ## Firefox and Safari
 
@@ -38,6 +40,8 @@ The first set contains URLs that both Firefox and Safari pass, regardless of Chr
 | Local [canvasmath](../full/canvasmath.json.xz) | 85,154 / 94,029 (90.56%) | 97,540 / 112,894 (86.40%) | 8,875 | 15,354 |
 | Local [svgsubpixels](../full/svgsubpixels.json.xz) | 85,284 / 94,029 (90.70%) | 97,709 / 112,894 (86.55%) | 8,745 | 15,185 |
 | Local [scrollsettle](../full/scrollsettle.json.xz) | 86,236 / 94,029 (91.71%) | 98,859 / 112,894 (87.57%) | 7,793 | 14,035 |
+| Local [containershorthand](../full/containershorthand.json.xz) | 86,236 / 94,029 (91.71%) | 98,867 / 112,894 (87.58%) | 7,793 | 14,027 |
+| Local [mapcontext](../full/mapcontext.json.xz) | 86,319 / 94,029 (91.80%) | 99,004 / 112,894 (87.70%) | 7,710 | 13,890 |
 
 To replay the latest local gaps, use `python3 scripts/servo_peers.py --missing both > urls.txt` from the repository root. Use `--missing either` for the larger set, with the common gaps first. Pass the resulting file to [the focused runner](../../README.md#replay-a-patch).
 
@@ -47,29 +51,29 @@ Each row is disjoint. For example, the Chrome and Firefox row excludes Safari pa
 
 | Only these peers pass | URLs | Local Servo passes | Local Servo misses |
 |---|---:|---:|---:|
-| Chrome, Firefox, Safari | 92,701 | 85,302 | 7,399 |
-| Chrome, Firefox | 13,172 | 10,223 | 2,949 |
-| Chrome, Safari | 2,483 | 1,087 | 1,396 |
-| Firefox, Safari | 1,328 | 934 | 394 |
+| Chrome, Firefox, Safari | 92,701 | 85,362 | 7,339 |
+| Chrome, Firefox | 13,172 | 10,238 | 2,934 |
+| Chrome, Safari | 2,483 | 1,125 | 1,358 |
+| Firefox, Safari | 1,328 | 957 | 371 |
 
 ## Largest gaps by test directory
 
 | Area | At least two pass | Servo misses | Of those, all three pass |
 |---|---:|---:|---:|
 | `css/css-break` | 897 | 483 | 204 |
-| `html/semantics` | 2,466 | 446 | 277 |
+| `html/semantics` | 2,466 | 438 | 275 |
 | `css/css-view-transitions` | 430 | 405 | 370 |
 | `webdriver/tests` | 469 | 344 | 5 |
 | `third_party/test262` | 52,542 | 290 | 117 |
 | `css/css-masking` | 560 | 245 | 184 |
-| `html/canvas` | 3,277 | 245 | 112 |
 | `css/CSS2` | 6,263 | 241 | 179 |
+| `html/canvas` | 3,277 | 235 | 111 |
 | `webcodecs` | 232 | 227 | 116 |
 | `service-workers/service-worker` | 224 | 220 | 165 |
-| `css/css-anchor-position` | 502 | 209 | 161 |
-| `html/browsers` | 680 | 204 | 97 |
-| `IndexedDB` | 814 | 196 | 187 |
-| `css/css-grid` | 1,665 | 170 | 114 |
+| `css/css-anchor-position` | 502 | 207 | 159 |
+| `html/browsers` | 680 | 201 | 96 |
+| `IndexedDB` | 814 | 197 | 188 |
+| `css/css-grid` | 1,665 | 168 | 112 |
 | `css/filter-effects` | 411 | 152 | 97 |
 | `fetch/api` | 474 | 147 | 120 |
 | `webrtc` | 148 | 147 | 129 |
