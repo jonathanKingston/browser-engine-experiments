@@ -2,7 +2,11 @@
 
 This branch combines the 52 open PR heads in [snapshot.json](snapshot.json) on frozen `main` commit `7329cfdb2813e205107695fc82f3e3758c0e3a02`. The user requested one refresh after main and several PRs changed during preparation, then a frozen test batch. The [initial 55-PR snapshot](snapshot-initial.json) and its commits remain in the branch history. The original PR branches are unchanged.
 
-Source validation passes: all 974 stages replay, the original 92 repository checks passed, and all 56 Servo checks pass after the focus and column-constructor API integration fixes. Formatting and saved-result checks also pass. The refreshed main baseline builds and passes three WPT smoke pages with 153 assertions. The candidate build and fresh full Servo WPT comparison are pending. This branch is **not cleared to merge**.
+Both Servo builds succeed. All 974 stages replay, the original 92 repository checks passed, and all 56 Servo checks pass after the focus and column-constructor API integration fixes. Formatting and saved-result checks also pass.
+
+The fresh three-page smoke comparison loses **3 page passes and 35 assertion passes**. The baseline passes all three pages and 153 assertions; the candidate passes none of the three pages completely. The affected pages are `css/css-viewport/zoom/computed-initial.html`, `css/css-sizing/button-min-width.html`, and `css/cssom-view/client-props-zoom.html`. See the [summary and build identities](smoke-summary.json), [paired outcomes](smoke.json.gz), and raw [baseline](smoke-baseline-wptreport.json.gz) / [candidate](smoke-candidate-wptreport.json.gz) reports.
+
+The fresh full six-shard comparison is running, starting with the baseline. The smoke result is not a full-suite result. This branch is **blocked from merging** while the lost passes remain unresolved.
 
 The comparison baseline is stage `textcount` (855). The integration candidate ends at `columnedges` (974), using Servo `875075355c13ed501ee9018ed0ba992d526addb6` and WPT `c154e12b61df783fb65da501f1b414c4a35db3bb` on Linux x86_64 with the dummy media backend. Both endpoints must use the same environment and test selection.
 
