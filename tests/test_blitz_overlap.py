@@ -1,7 +1,5 @@
-import json
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -41,19 +39,38 @@ class BlitzOverlapTests(unittest.TestCase):
         old = {"a": "PASS", "b": "FAIL", "c": "FAIL"}
         rows = {"a": ["PASS", []], "b": ["PASS", []], "c": ["FAIL", []]}
         runs = [({"stage": "full"}, {}, rows)]
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp)
-            (path / "runs.json").write_text(json.dumps([{"stage": "full"}]))
-            with patch.object(overlap, "FULL", path), patch.object(overlap, "PINS", {"patches": patches}), \
-                    patch.object(overlap, "local_runs", return_value=runs), \
-                    patch.object(overlap, "load_pair", return_value=({}, {"a": ["OK", []]})) as pair:
-                latest, history = overlap.progress(old, old)
+        with patch.object(overlap, "PINS", {"patches": patches}), \
+                patch.object(overlap, "focused_stages", return_value=patches), \
+                patch.object(overlap, "local_runs", return_value=runs), \
+                patch.object(overlap, "load_pair", return_value=({}, {"a": ["OK", []]})) as pair:
+            latest, history = overlap.progress(old, old)
         pair.assert_called_once_with("full", patches[-1], old)
         self.assertEqual(latest, {"a": "OK", "b": "PASS", "c": "FAIL"})
         self.assertEqual(old["a"], "PASS")
         self.assertEqual(history, [
             ("full", 3, 1, 0, "2 / 3 (66.67%)"),
             ("last", 1, 0, 1, "1 / 3 (33.33%)"),
+        ])
+
+    def test_full_runs_replace_estimates_through_the_saved_build(self):
+        patches = [{"name": name} for name in (overlap.STAGE, "partial", "full", "saved", "future")]
+        old = {"a?x": "PASS", "a?y": "FAIL"}
+        first = {"a?x": ["TIMEOUT", []], "a?y": ["PASS", []]}
+        runs = [
+            ({"stage": "full"}, {}, first),
+            ({"stage": "saved"}, {}, {**first, "a?x": ["PASS", []]}),
+            ({"stage": "future"}, {}, first),
+        ]
+        with patch.object(overlap, "PINS", {"patches": patches}), \
+                patch.object(overlap, "focused_stages", return_value=patches), \
+                patch.object(overlap, "local_runs", return_value=runs), \
+                patch.object(overlap, "load_pair") as pair:
+            latest, history = overlap.progress(old, old, "saved")
+        pair.assert_not_called()
+        self.assertEqual(latest, {"a?x": "PASS", "a?y": "PASS"})
+        self.assertEqual(history, [
+            ("full", 2, 1, 1, "1 / 2 (50.00%)"),
+            ("saved", 2, 1, 0, "2 / 2 (100.00%)"),
         ])
 
     def test_focused_history_counts_retests_once_and_stops_at_published_build(self):
@@ -64,6 +81,8 @@ class BlitzOverlapTests(unittest.TestCase):
             ({}, {"a?x": ["PASS", []], "a?y": ["TIMEOUT", []]}),
         ]
         with patch.object(overlap, "PINS", {"patches": patches}), \
+                patch.object(overlap, "focused_stages", return_value=patches), \
+                patch.object(overlap, "local_runs", return_value=[]), \
                 patch.object(overlap, "load_pair", side_effect=pairs) as pair:
             latest, history = overlap.progress(old, old, "grid")
         self.assertEqual(pair.call_count, 2)
@@ -78,5 +97,6 @@ class BlitzOverlapTests(unittest.TestCase):
         self.assertEqual((count, len(before), len(after)), (4105, 2267, 2267))
         self.assertEqual(sum("?" in url for url in after), 17)
         report = overlap.render(count, before, after, browsers, nightly)
-        self.assertIn("| `gridaxes` | 366 | 0 | 0 | 1,130 / 2,267 (49.85%) |", report)
+        self.assertIn("| `gridaxes` | 2,267 | 75 | 0 | 1,133 / 2,267 (49.98%) |", report)
+        self.assertIn("Servo passed **1,552 / 2,267 (68.46%)** at `scrollsettle`", report)
         self.assertEqual(overlap.REPORT.read_text(), report)

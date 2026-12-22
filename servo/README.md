@@ -1,6 +1,6 @@
 # Servo WPT experiments
 
-[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
+[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Upstream issues](upstream.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
 
 Each full run scores Servo on the shared WPT inventory. The priority score counts the URLs that Chrome Stable and Safari Stable both pass. Start with those URLs. Within this group, try the ones Firefox Stable also passes first. The work queue uses the same ordering and scoring as Blitz.
 
@@ -10,9 +10,9 @@ The pin includes all 128,648 URLs selected by the Servo WPT runner for testharne
 
 A passing URL requires a standalone `PASS`, or `OK` with at least one subtest and every subtest passing. Timeouts, errors, crashes, missing implementations and skips remain in the denominator. A focused pair never updates the full score.
 
-The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [current revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. Compare local patches on the same machine and revision.
+The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [first rebased revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. The [current replay revision](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) has a separate focused comparison below. Existing full and focused measurements retain their original source pins. Compare local patches on the same machine and revision.
 
-The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. New measurements use the replayed trees. Formatting does not add WPT passes.
+The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Current replay uses the formatted trees. Formatting does not add WPT passes.
 
 ## Reproduce the comparison
 
@@ -44,7 +44,8 @@ Use separate output directories for each revision. Add `--build` to each replay 
 for stage in base columnlegend
 do
   python3 scripts/replay_servo.py --previous --out .runs/servo-old --through "$stage"
-  python3 scripts/replay_servo.py --out .runs/servo-new --through "$stage"
+  python3 scripts/replay_servo.py --pin d7997db4110b8e2e0470c4d8ee2c73c67105bad5 \
+    --out .runs/servo-new --through "$stage"
 done
 python3 scripts/servo_score.py --rebase-urls upstreamfocus > .runs/upstream.txt
 python3 scripts/servo_score.py --rebase-urls pincontrol > .runs/overlap.txt
@@ -56,6 +57,25 @@ Pass each URL list to the [focused runner](#replay-a-patch) for each binary. The
 Two diagnostics use different settings. `rtcconfig` reruns the WebRTC subset with `--binary-arg=--pref=dom_webrtc_enabled=true`, matching Servo's WebRTC test preference. `glfocus` mounts `tests/wpt/webgl/tests` from Servo under `/_webgl/` as an additional wptrunner manifest with empty metadata. The new storage check passed all 16 cases on both new binaries with `--headless --temporary-storage --exit --check-storage-sql-conformance about:blank`. The old pin lacks this command. None of these diagnostics counts toward the full score.
 
 The [original trees](previous.json) also preserve replay of the first 159 patch pairs. On a separate 590-page control through `svgroot`, the old and new patched builds each passed 376 pages with identical assertion results. Full runs from `base` through `tryorder` use the original pin. Later runs measure the combined change in upstream and local code.
+
+The second rebase holds stage 823, `argumentobjectroot`, fixed while moving from `d7997db411` to `875075355c`. The [four-way focused table](results/progress.md#focused-rebase-comparison-d7997db411--875075355c) keeps upstream-only changes, local changes on each base and changes between the patched builds separate. Its 104 changed-area URLs gain two pages and 33 assertions from upstream on both sides. The 132 parser controls gain one page and 31 assertions on both sides. The selections overlap. Neither comparison changes the full score.
+
+```sh
+for pin in d7997db4110b8e2e0470c4d8ee2c73c67105bad5 875075355c13ed501ee9018ed0ba992d526addb6
+do
+  for stage in base argumentobjectroot
+  do
+    python3 scripts/replay_servo.py --pin "$pin" --out ".runs/servo-$pin" --through "$stage"
+  done
+done
+python3 scripts/servo_score.py --rebase-urls upstream104 > .runs/upstream104.txt
+python3 scripts/servo_score.py --rebase-urls parser132 > .runs/parser132.txt
+python3 scripts/servo_score.py --rebase-changes upstream104
+```
+
+[The rebase index](rebases.json) separates the archived source cutoff (`through`) from the fixed four-build cutoff (`comparison`). [The d799 snapshot](history/d7997db411/pins.json) preserves the first 823 source records and appends the later Linux collection measurement. Its [digest index](history/d7997db411/index.json) identifies the original patches at experiments commit `de618cd996f12baf8aa01e7b27c69a56c29dcf01` and names a separate commit for stage 824. Replay reuses a current file only when its digest matches, otherwise reads the original bytes from Git history, and verifies every digest before creating historical checkouts. In a shallow checkout, pass `--fetch-history` to explicitly retrieve the required commit, or run the fetch command printed by the replay script. Scoring and dashboard generation never fetch history.
+
+`--previous` still replays the original `eeea6a9254` series using those patch bytes and their [original tree metadata](history/d7997db411/previous.json). The first rebase report and every existing result payload are unchanged; full runs through `scrollsettle` continue to use their measured revisions.
 
 ## Patch series
 
@@ -884,6 +904,11 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 821. **Share the editing color override between backColor and hiliteColor.** Keep the selection’s background color available through either command after inserting HTML at the caret.
 822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
+824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
+825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
+826. **Shape small caps with font features.** Use the font’s own small capitals when it has them, synthesize them otherwise and honor `font-synthesis-small-caps`. Adapted from [servo/servo#50869](https://github.com/servo/servo/pull/50869) and [servo/stylo#559](https://github.com/servo/stylo/pull/559) by Martin Robinson.
+827. **Order mutation observer callbacks and transient observers.** Notify observers in creation order, and keep observing a removed subtree until its observers have been notified. Adapted from [servo/servo#50365](https://github.com/servo/servo/pull/50365) by Sage Liem.
+828. **Define the unforgeable Location conversion methods.** Give each `Location` its own fixed `toString`, `valueOf` and undefined `Symbol.toPrimitive`. Adapted from [servo/servo#49061](https://github.com/servo/servo/pull/49061) by Josh Matthews.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1164,6 +1189,37 @@ The precommit traversal test involving window.stop lost an assertion in the firs
 
 The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
 
+### Live collections and attribute writes
+
+[Issue #92](https://github.com/jonathanKingston/browser-engine-experiments/issues/92) reported that upstream Servo makes a loop over a live `HTMLCollection` quadratic when each iteration writes an attribute. Every attribute change revved the version of each inclusive ancestor. That cleared the cached length and cursor of every collection rooted above the element. Stage 824 keeps the node version for tree changes and the other existing callers. Attribute writes update three counters on the document instead: `class`, `id` or `name`, and any attribute. Each `CollectionFilter` names the counter it depends on. Tag name, `*`, `children` and `options` collections depend on the tree alone. Class collections compare the `class` counter. The document and window named getters compare the `id` and `name` counter. Form `elements`, `selectedOptions` and the collections built from static functions, such as `links`, keep invalidating on any attribute change. Adopting a node into another document revs its subtree, so a collection never compares counters from two documents. XPath iterators compare the tree version and the any-attribute counter, so attribute changes still invalidate them. Attribute writes on connected SVG elements still rev the tree version for any enclosing SVG image.
+
+The [benchmark](bench/collection-attributes.html) builds 4,000 spans and writes one attribute on each while indexing a collection. A fragment such as `#tag-attr` runs one case. Without one the page runs every case once. First it prints `COLLECTION_CHECK` for 34 checks that collections still update. These cover class changes, named getters, form owners and input types, select options and selectedness, `links`, insertions, removals, adoption and XPath invalidation. Both builds and Chromium pass all 34. Run release builds as `servoshell --headless --exit --temporary-storage --enable-experimental-web-platform-features`. The table gives medians in milliseconds from ten interleaved launches per build on a 4-vCPU Linux x86_64 machine. Chromium 158 ran the same page ten times on the same machine through Playwright.
+
+| Case | Stage 823 | Stage 824 | Chromium 158 |
+| --- | ---: | ---: | ---: |
+| `getElementsByTagName`, `setAttribute` | 1,091.3 | 5.5 | 1.9 |
+| `getElementsByTagName`, `className` | 1,166.3 | 6.5 | 2.1 |
+| `getElementsByTagName`, `style.color` | 1,180.2 | 9.3 | 3.0 |
+| `getElementsByClassName`, `setAttribute` | 1,282.6 | 7.1 | 1.8 |
+| `children`, `setAttribute` | 277.3 | 5.3 | 1.6 |
+| `childNodes`, `setAttribute` | 5.6 | 5.3 | 1.6 |
+| Array, `setAttribute` | 4.7 | 4.4 | 1.2 |
+| `getElementsByTagName`, read only | 1.4 | 1.3 | 0.8 |
+
+Each collection loop now costs about the same as the array control on the same build. The remaining gap to Chromium is the cost of the attribute write itself. The issue's Firefox 162 figures, from a similar page, range from 0.6 to 4.6 ms.
+
+The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
+
+### Patches adapted from open Servo pull requests
+
+These stages adapt upstream pull requests which had not merged at the current pin. Each focused pair ran on Linux x86_64, with URLs and 60 controls chosen before measuring. Every page whose result changed ran twice more on both builds. Drop a stage once its upstream change reaches the pin.
+
+[Stage 826](results/focused/smallcaps.json.gz) covers 428 URLs. Nine pages gained a pass, seven of them passed by both Chrome and Safari, with no page or assertion losses. All nine repeated.
+
+[Stage 827](results/focused/mutationorder.json.gz) covers 748 URLs. Three pages gained a pass, two of them passed by both Chrome and Safari, with no page or assertion losses. All three repeated. `iframe-document-preserve.window.html` varies between runs. In ten more runs it passed seven times without the patch and six with it, with the failures spread over four assertions.
+
+[Stage 828](results/focused/locationvalueof.json.gz) covers 297 URLs. Three pages gained a pass, all passed by both Chrome and Safari, with no page or assertion losses. All three repeated.
+
 ### Source formatting and measured revisions
 
 For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
@@ -1171,6 +1227,8 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 ### Cross-platform checks
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
+
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately.
 
 ## Replay a patch
 
@@ -1201,7 +1259,11 @@ Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Each patch file is named after its stage's position and name, as in `0001-selectors.patch` and `0001-selectors-stylo.patch`. Rename the files when a rebase moves a stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
 
+The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes in the run summary and keeps both reports for a week. A lost pass doesn't fail the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
+
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
+
+The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
 ## Record full runs
 
@@ -1320,7 +1382,7 @@ Against stage 638, the full run gained 1,243 page passes and lost 14, a net gain
 
 The [48-page matched repeat](results/batches/svgsubpixels-scrollsettle.json.gz) includes every lost page or assertion and every new severe outcome. Eight original page losses repeated, one additional page loss appeared and six original losses did not repeat. At assertion level, 36 original losses repeated and 23 additional losses appeared. These selected checks leave the full score unchanged.
 
-Stages 820–823 were tested after this cutoff. They recover stalled script navigation and an editing failure, and add rooting across keyframe and WebIDL conversions. The native animation signal observed in the full run did not reproduce before those changes, so its cause and any reduction in crashes remain unconfirmed. Five editing assertion losses on a contenteditable span between block siblings remain under investigation.
+Stages 820–823 were tested after this cutoff. They recover stalled script navigation and an editing failure, and add rooting across keyframe and WebIDL conversions. The native animation signal observed in the full run did not reproduce before those changes, so its cause and any reduction in crashes remain unconfirmed. The five editing assertion losses on a contenteditable span between block siblings expose an existing empty-line deletion gap. An earlier command had incorrectly wrapped the span in extra blocks, changing the setup for those assertions. Fresh inline hosts fail on both sides of the correction. The five losses remain in the recorded totals.
 
 The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
 
