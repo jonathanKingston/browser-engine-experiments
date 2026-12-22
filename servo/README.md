@@ -929,6 +929,11 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+849. **Update form and fieldset validity from the control that changed.** Forms and fieldsets keep a set of their invalid controls. Each control reports to its form owner and every ancestor fieldset when its validity changes or when it is inserted, moved or removed. This replaces a scan of all controls in the form and the nearest fieldset. See the [form control benchmark](#form-control-validity-and-radio-groups).
+850. **Track the members of each radio button group.** Index radio buttons by name under their form owner, or under the root of their tree. Update the other members only when the group gains or loses its checked or required state. This replaces a walk of the whole tree for each change.
+851. **Compare sibling order from the nearest end.** Walk outwards from both siblings at once. Appending a control to a form no longer walks back through all earlier siblings.
+852. **Update the default button from the control that changed.** Remember the form’s default button. Refresh only the controls whose `:default` state can change, instead of every control in the form.
+853. **Look for the first legend among appended children only.** Appending to a fieldset no longer scans its earlier children.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1229,6 +1234,45 @@ The [benchmark](bench/collection-attributes.html) builds 4,000 spans and writes 
 Each collection loop now costs about the same as the array control on the same build. The remaining gap to Chromium is the cost of the attribute write itself. The issue's Firefox 162 figures, from a similar page, range from 0.6 to 4.6 ms.
 
 The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
+
+### Form control validity and radio groups
+
+The [issue review](upstream.md#what-to-speed-up) found that adding controls to a form or radio group took quadratic time. Stages 849–853 each remove one cause.
+
+* A form and the nearest fieldset rechecked every control whenever one was added, removed or changed. Forms and fieldsets now keep a set of their invalid controls.
+* Each radio button walked the whole tree to find its group. Groups are now indexed by form owner, or tree root without one, and by name.
+* A form keeps its controls in tree order. Comparing two siblings could walk past every earlier control. The walk now starts at both siblings and moves outwards.
+* A form refreshed the `:default` state of every control on each insertion. It now remembers its default button and refreshes only the controls that can change.
+* A fieldset looked through all its children for the first legend on each insertion. An append now looks only at the new children.
+
+The [benchmark](bench/dom-scaling.html) runs each case at n, 2n and 4n in its own process. The table gives medians of three samples in milliseconds at 4n on a 4-vCPU Linux x86_64 machine. The two Servo builds alternated and use the pinned release settings at optimization level 1, so compare the Servo columns with each other.
+
+| Case | 4n | Stage 848 | Stage 853 | Chrome |
+| --- | ---: | ---: | ---: | ---: |
+| `form-radio`: same-name radios in a form | 2,000 | 7,442.7 | 42.1 | 1.8 |
+| `form-buttons`: rows with an input and a button | 2,000 | 4,455.7 | 87.2 | 3.9 |
+| `form-questions`: fieldsets of five required radios | 400 | 3,202.7 | 56.0 | 2.4 |
+| `radio`: same-name radios without a form | 2,000 | 2,948.0 | 45.5 | 0.9 |
+| `fieldset`: text inputs in a fieldset | 2,000 | 2,003.5 | 46.0 | 12.1 |
+| `form-rows`: text inputs in separate rows | 2,000 | 1,595.5 | 59.4 | 2.1 |
+| `form-checkbox`: checkboxes in a form | 2,000 | 1,384.5 | 36.5 | 1.6 |
+| `radio-groups`: radios with different names | 2,000 | 1,343.5 | 47.1 | 1.8 |
+| `form-text`: text inputs in a form | 2,000 | 1,327.1 | 46.4 | 1.5 |
+| `form-append`: inputs appended one at a time | 2,000 | 797.4 | 40.6 | 27.3 |
+| `form-required`: required inputs in a form | 2,000 | 86.9 | 45.6 | 1.4 |
+| `form-clear`: remove required inputs | 2,000 | 43.8 | 5.0 | 0.4 |
+| `text`: text inputs without a form | 2,000 | 42.7 | 44.8 | 0.8 |
+
+At stage 853 each case takes about as long per control as text inputs without a form. Before the rebase onto stage 848, the same patches also stayed linear up to 8,000 controls. That longer run did not include `form-buttons` or `radio-groups`.
+
+These changes also correct stale states. The [state check](bench/form-state.html) makes random changes to controls in forms, fieldsets, shadow trees and detached trees. After each step it compares `:valid`, `:invalid`, `:indeterminate` and `valueMissing` with values worked out from the DOM. Across 80 sequences of 150 steps, stage 848 differed after 6,085 of 12,000 steps and stage 853 after none. Chrome differed after 1,476. A third mode adds submit buttons and legends and checks `:default` and `:disabled`. Across 40 sequences, stage 848 differed after 3,162 of 6,000 steps, stage 853 after 453 and Chrome after 343. The remaining mismatches are all in `:default`. A form appends controls to the end of its list while it is outside a document, so it can pick the wrong default button. That ordering is unchanged from upstream.
+
+The [matched pair](results/focused/firstlegend.json.gz) compares stages 848 and 853 on 1,876 pages of form, fieldset, constraint validation, custom element, selector and `moveBefore` tests on Linux x86_64. Four assertions gained a pass: a form-associated custom element case in `ElementInternals-validation.html` and three in `moveBefore-radio-groups.html`. Both pages now pass in full. Two pages lost a pass, and neither loss comes from these stages.
+
+* `multiple-pickers-crash.html` crashed in the WebDriver server. It panics when a page reuses an action source ID with another type, so the result depends on which page ran before it in the same process. Run after each of six other crash tests, both builds panicked twice after the same four and never after the other two.
+* One `iframe-document-preserve.window.html` assertion failed at stage 853. It also fails intermittently without these stages.
+
+The five patches were also measured one at a time on the same pages after stage 846, before the rebase. The custom element case passes from the validity stage and the three `moveBefore` cases from the radio group stage. The other changes were intermittent. Among them, `show-picker-disabled-readonly.html` and `show-picker-does-not-focus.html` can error on either build when WebDriver sees the file picker before its next command. Servo’s own suite gave identical results at stages 848 and 853 on all 1,257 pages.
 
 ### Source formatting and measured revisions
 
