@@ -934,6 +934,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
 852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
 853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
+854. **Stop XML parsing at mismatched end tags.** Preserve partial navigation content, report malformed XML through `DOMParser` and return null for failed `responseXML` parses. Keep quoted system identifiers intact.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
