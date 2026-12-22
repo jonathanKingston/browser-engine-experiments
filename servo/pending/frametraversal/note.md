@@ -1,0 +1,1 @@
+**Fire `load` at a frame’s container after a history traversal.** Other browsers load the frame again, which pages wait for. Servo keeps the document and its state, and only reports the load. A container now also follows a discarded document that the traversal loads again.
