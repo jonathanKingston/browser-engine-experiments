@@ -40,6 +40,7 @@ class BlitzOverlapTests(unittest.TestCase):
         rows = {"a": ["PASS", []], "b": ["PASS", []], "c": ["FAIL", []]}
         runs = [({"stage": "full"}, {}, rows)]
         with patch.object(overlap, "PINS", {"patches": patches}), \
+                patch.object(overlap, "focused_stages", return_value=patches), \
                 patch.object(overlap, "local_runs", return_value=runs), \
                 patch.object(overlap, "load_pair", return_value=({}, {"a": ["OK", []]})) as pair:
             latest, history = overlap.progress(old, old)
@@ -61,6 +62,7 @@ class BlitzOverlapTests(unittest.TestCase):
             ({"stage": "future"}, {}, first),
         ]
         with patch.object(overlap, "PINS", {"patches": patches}), \
+                patch.object(overlap, "focused_stages", return_value=patches), \
                 patch.object(overlap, "local_runs", return_value=runs), \
                 patch.object(overlap, "load_pair") as pair:
             latest, history = overlap.progress(old, old, "saved")
@@ -79,6 +81,7 @@ class BlitzOverlapTests(unittest.TestCase):
             ({}, {"a?x": ["PASS", []], "a?y": ["TIMEOUT", []]}),
         ]
         with patch.object(overlap, "PINS", {"patches": patches}), \
+                patch.object(overlap, "focused_stages", return_value=patches), \
                 patch.object(overlap, "local_runs", return_value=[]), \
                 patch.object(overlap, "load_pair", side_effect=pairs) as pair:
             latest, history = overlap.progress(old, old, "grid")
