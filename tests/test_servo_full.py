@@ -90,8 +90,10 @@ class ServoRebaseTests(unittest.TestCase):
             with self.subTest(name=name):
                 digest = entry["sha256"]
                 pins = current[name].copy()
+                pins.update({repo: trees["formatted"] for repo, trees in entry["trees"].items()})
                 original = recorded_sources(name, pins, digest)
-                self.assertEqual(pins, current[name])
+                self.assertEqual(recorded_sources(name, current[name], digest), original)
+                self.assertEqual(recorded_sources(name, original, digest), original)
                 self.assertEqual(recorded_sources(name, pins, "another report"), pins)
                 self.assertEqual(recorded_sources("base", pins, digest), pins)
                 self.assertEqual(original.keys(), pins.keys())
@@ -105,11 +107,11 @@ class ServoRebaseTests(unittest.TestCase):
                         recorded_sources(name, {**pins, repo: "unrelated"}, digest)
 
     def test_replay_pins_are_distinct_and_full_history_keeps_its_sources(self):
-        from servo_score import PREVIOUS, full_sources, previous_pins, source_pins
+        from servo_score import PREVIOUS, first_rebase_pins, full_sources, previous_pins, source_pins
         historical = previous_pins()
         stage = PREVIOUS["comparison"]
         old = source_pins(historical)
-        new = source_pins()
+        new = source_pins(first_rebase_pins())
         self.assertNotEqual(old[stage]["servo"], new[stage]["servo"])
         self.assertEqual(old[stage]["stylo"], new[stage]["stylo"])
         self.assertEqual(old[stage]["taffy"], new[stage]["taffy"])

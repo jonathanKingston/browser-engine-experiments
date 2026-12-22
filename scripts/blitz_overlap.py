@@ -8,7 +8,7 @@ import json
 from parity import COVERAGE, area, blitz, same_urls, score
 from replay_interop import status_digest
 from servo_results import comparisons, load_pair
-from servo_score import PINS, RESULTS, local_runs, passing, reference, targets
+from servo_score import PINS, RESULTS, focused_stages, local_runs, passing, reference, targets
 from setup import DATA, PINS as BLITZ_PINS
 
 REPORT = DATA / "results/servo.md"
@@ -80,7 +80,7 @@ def observations(urls, nightly, through=None):
             start = stages[name]
         if start == end:
             return
-    for previous, group in comparisons(PINS["patches"]):
+    for previous, group in comparisons(focused_stages()):
         step = group[-1]
         if start < stages[step["name"]] <= end:
             _, rows = load_pair(previous, step, nightly)
