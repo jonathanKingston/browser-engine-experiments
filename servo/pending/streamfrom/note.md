@@ -1,0 +1,1 @@
+**Create readable streams from iterables.** Support `ReadableStream.from()` for async and sync iterables. Close the iterator when the stream is cancelled, or when a promise from a sync iterator rejects.
