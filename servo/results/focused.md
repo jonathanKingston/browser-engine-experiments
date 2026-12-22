@@ -366,3 +366,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [columnrepaint](focused/columnrepaint.json.gz) | 524 / 1,335 (39.25%) | 525 / 1,335 (39.33%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [columnslice](focused/columnslice.json.gz) | 525 / 1,335 (39.33%) | 532 / 1,335 (39.85%) | 7 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
 | [rootgroup](focused/rootgroup.json.gz) | 352 / 560 (62.86%) | 360 / 560 (64.29%) | 8 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| [areainset](focused/areainset.json.gz) | 71 / 103 (68.93%) | 74 / 103 (71.84%) | 3 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
