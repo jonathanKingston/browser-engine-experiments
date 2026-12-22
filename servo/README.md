@@ -929,25 +929,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
-849. **Use the archaic letter for 400 in Georgian numbering.** [CSS Counter Styles 3](https://drafts.csswg.org/css-counter-styles-3/#georgian) uses U+10F3 here. The rule had the similar U+10E3.
-850. **Use the matching gap for scripts on a stretched base.** Apply the minimum gap below the base to an underscript and the gap above it to an overscript. This follows WPT, Chrome, Safari and the OpenType definitions. The prose in MathML Core swaps the two, so recheck if either side changes.
-851. **Ignore contents when sizing a contained grid.** Size the explicit tracks without items, then lay out the contents at that fixed size. Containment was previously skipped for these grids.
-852. **Shrink orthogonal boxes to the containing block's size.** Measure content sizes against the same definite block size as the final layout. Fall back to the viewport when it is indefinite.
-853. **Fill the content box with a gradient shape-outside.** Size and position the image like a replaced element’s, and clip the shape to that box before adding its margin.
-854. **Ignore the containing block's own anchor name.** The element that generates the containing block is not an acceptable anchor. A descendant with the same name now applies.
-855. **Prefer the last anchor in tree order.** Index the flat tree in order and compare positions when names repeat. The last box laid out is often a positioned one from earlier in the tree. Pseudo-elements keep their layout order.
-856. **Let positioned boxes use anchors nested in earlier ones.** Lay the boxes out in order whenever one has an anchor query. Repeat the full layout when a positioned box with a nested anchor changes, since its siblings may depend on that anchor.
-857. **Follow the scroll offset of anchors inside calc().** Bind the axis when `anchor()` contributes to a calculation. `anchor-size()` alone does not bind it.
-858. **Balance columns with lines of different heights.** Search for the shortest column that fits every line, using the same line counts as the final placement.
-859. **Resolve percentages on an outer svg element against its viewport.** Use the laid-out content box for an outermost `svg` element and its children without a view box.
-860. **Resolve offset paths against their reference box.** Pass the containing block’s padding, borders and corner radii to path resolution. A box without a shape supplies the path itself. The default is the border box.
-861. **Fire dispose before running intercept handlers.** HTML disposes of replaced entries before it commits the navigate event. Chromium 158 still runs the handlers first and WPT does not cover the order. Recheck which event is still ongoing after the listeners run.
-862. **Restyle element-backed pseudo-elements of moved siblings.** Record structural tests on the originating element separately, since rematching that element alone does not reach the pseudo-element’s node.
-863. **Inherit pseudo-element starting styles from the after-change style.** Keep the element’s style from before its new transitions start. A pseudo-element no longer starts a second transition for the same inherited property.
-864. **Report SVG script elements parsed as HTML.** Return to the parser’s caller at an SVG script end tag or a self-closing tag. Unclosed scripts still do not run.
-865. **Look up custom elements in the registry of the parser's insertion parent.** Tell the tree sink where the next element goes before creating it. Scoped constructors now run during parsing, before the attributes are added.
-866. **Decide what new objects represent before firing load.** Lay out newly connected objects once when nothing else delays the load event, so that a rendered image can delay it.
-867. **Start transitions from the style before container size queries.** Rounds of style and layout for size queries belong to one style change. Restore the transitions and the earlier style before each repeated round.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1414,16 +1395,6 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
-
-### Corrections in stages 849–867
-
-These stages correct earlier ones, or the base engine, where they differ from a specification. The [13,596-page comparison](results/focused/querytransition.json.gz) covers the affected CSS areas, HTML parsing, embedded content, the navigation API, custom elements, MathML and SVG. It gained 49 pages and 72 assertions, and lost three pages with one assertion each. Both builds ran on Linux x86-64. Intermediate stages were not built, so use the replay to isolate one.
-
-* `shape-outside-016.html` measures its text before the web font arrives. It failed 9 of 50 repeats before the patches and 8 of 50 after. `execution-timing/077.html` failed 4 of 50 before and 5 of 50 after.
-* `content-visibility-web-animation-in-auto-subtree.html` failed once and then passed all 53 repeats on each build, including three reruns of its original group. It expects an animation 1 ms from its end to finish within two frames.
-* `back-forward-multiple-frames.html` times out now and then on both builds.
-* WPT shows no change for stages 853, 858, 859, 861–863, 866 and 867. Local pages reproduced each of these problems before the patches and passed after them. Chromium 158 agrees with all of them except the dispose order in stage 861.
-* Stage 867 has a cost. Restyling 20,000 elements in 100 size containers took 80 ms instead of 74 ms, using medians of 12 alternating launches just before main's stages 826–848 were added.
 
 ## Full run through stage 819
 
