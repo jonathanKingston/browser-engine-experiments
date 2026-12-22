@@ -1,8 +1,10 @@
 # WebRTC data channels
 
-The stages are `webrtcbackend`, `rtcnegotiation` and `rtcdatachannels`, in that order.
+The stages are `webrtcbackend`, `rtcnegotiation`, `rtcdatachannels`, `rtclocaladdress` and `rtcenable`, in that order. `rtcenable` turns WebRTC on in the experimental configuration that the runs use. It stays off by default. `dom_webrtc_transceiver_enabled` stays off everywhere.
 
-WebRTC stays off by default. The three focused pairs run the same 430 WebRTC, media capture and related pages with the standard preferences. All 6 page passes and 135 assertion passes stayed the same at every stage.
+## Data channels with a preference
+
+The first three focused pairs run the same 430 WebRTC, media capture and related pages with the standard preferences. All 6 page passes and 135 assertion passes stayed the same at every stage.
 
 With `--pref=dom_webrtc_enabled=true` on both sides, the [comparison from `iteratorremoval` to `rtcdatachannels`](../results/controls/iteratorremoval-rtcdatachannels-pref.json.gz) gained 26 pages and 559 assertions. No page lost a pass and three assertions did. These runs are excluded from both the focused and full scores.
 
@@ -17,17 +19,46 @@ With `--pref=dom_webrtc_enabled=true` on both sides, the [comparison from `itera
 * Four pages that failed at once now time out. `RTCPeerConnection-setRemoteDescription-nomsid.html` and `protocol/msid-parse.html` wait for tracks, `getStats-remote-candidate-ufrag.html` needs statistics, and `protocol/dtls-fingerprint-validation.html` waits for a failure that `rtc` does not report.
 * The rest of `RTCDataChannel-close.html` passes, but its negotiated case closes the connection after 100 ms, before it has opened, and times out. The same steps pass with a one second wait.
 
-Both sides of each pair ran on Ubuntu 24.04 x86_64 with the dummy media backend. The runner recorded Servo’s commit as the WPT revision because it reads Git from the working directory. The saved reports use the pinned WPT revision that the tests came from.
+Both sides of each of these pairs ran on Ubuntu 24.04 x86_64 with the dummy media backend. The runner recorded Servo’s commit as the WPT revision because it reads Git from the working directory. The saved reports use the pinned WPT revision that the tests came from.
 
-The `rtcdatachannels` build also connected data channels to Chromium 159 on the same Linux machine, once with each browser making the offer and once with Chromium’s local addresses visible. Text, a 60,000 byte binary message and 100 ordered messages arrived intact in both directions, and the channel closed on both sides. Chromium hid its local addresses in the first two runs, so those connections relied on the address that Servo exposes. Hiding it will also need support for remote `.local` candidates. Firefox, Safari and connections between machines have not been tested.
+The `rtcdatachannels` build also connected data channels to Chromium 159 on the same Linux machine, once with each browser making the offer and once with Chromium’s local addresses visible. Text, a 60,000 byte binary message and 100 ordered messages arrived intact in both directions, and the channel closed on both sides. Chromium hid its local addresses in the first two runs, so those connections relied on the address that Servo exposed at that stage.
 
-Do not enable WebRTC by default with these stages. Known gaps:
+## Local addresses
 
-* Pages can read the local IPv4 addresses of the machine from the candidates. Browsers replace them with mDNS names. Fix this first.
-* There are no tracks, transceivers, statistics, ICE restarts or STUN and TURN servers. Remote `.local` candidates are ignored.
+Before `rtclocaladdress`, any page could read the local IPv4 address of the machine. Each peer connection now has a random multicast DNS name, such as `54a810c0-4c7f-4053-9123-31b7b470346e.local`. `rtc` writes and answers the multicast DNS messages, and all connections of a process share one socket for them. If that socket cannot be used, connections within the process still find each other. The address stays hidden either way.
+
+The address could reach a page in these places:
+
+* `icecandidate` events, all local descriptions, and offers and answers that are created after gathering. They now contain the name.
+* The foundation of the candidate. `rtc` uses a CRC-32C of the address, which is easy to reverse. It is now always 1.
+* The origin and connection lines of descriptions. They were already `0.0.0.0`.
+* Remote descriptions and candidates only repeat what the page passed in. An address that a remote name resolves to is not shown.
+* Statistics, `icecandidateerror`, the selected candidate pair and the address attributes of `RTCIceCandidate` do not exist yet. Hide the address there, too, when adding them.
+
+`local_addresses_are_hidden` in `components/webrtc/tests/peer_connection.rs` checks the first four through a whole connection and a second offer. The tests of the crate pass with a network, with only a loopback interface, and with port 5353 taken. The backend gathers one IPv4 candidate and no IPv6 ones. `rtc` neither hides nor publishes IPv6 addresses, so gathering them needs more work first.
+
+With `--pref=dom_webrtc_enabled=true` on both sides, [hiding the address](../results/controls/rtcdatachannels-rtclocaladdress-pref.json.gz) changed none of the 49 page passes and 1,019 assertion passes on the 430 pages.
+
+`rtcenable` connected to Chromium 159 on the same Linux machine with each browser making the offer, both with Chromium’s addresses hidden and visible. The same messages as above arrived intact in both directions and the channel closed on both sides. The connection also opened when only Servo’s candidate was passed on, and when only Chromium’s was, so each resolves the names of the other.
+
+## Results with WebRTC on
+
+The focused pairs of `rtclocaladdress` and `rtcenable` run 1,463 pages with the standard options. These are the 430 pages above, everything else under `webrtc*`, `mediacapture*`, `permissions-policy`, `audio-output` and `screen-capture`, every `idlharness` page, tests of global interfaces and workers, and all other pages whose source uses an interface behind the preference. `rtclocaladdress` changed nothing.
+
+The comparison of `rtcenable` is still being measured.
+
+## Known gaps
+
+* **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. Add a permission check, or a separate preference, before using this configuration with GStreamer.
+* **The GStreamer backend still shows local addresses.** It has its own ICE agent, which `rtclocaladdress` does not change. It has been compiled up to `rtcdatachannels` but not tested.
+* The Content Security Policy directive `webrtc 'block'` and the connection allowlist have no effect on WebRTC.
+* There are no tracks, transceivers, statistics, ICE restarts or STUN and TURN servers.
 * `rtc` rejects an offer whose media sections have different ICE credentials. This accounts for 34 failures in `RTCPeerConnection-addIceCandidate.html`.
 * `rtc` counts data as sent when the peer acknowledges it, so `bufferedAmount` falls late. Messages over 64 KiB fail.
+* The local address is read when the connection is created. If the network changes before gathering, there is no candidate.
 * The comments cite steps of the WebRTC specification that have not been checked against its current text.
-* The GStreamer backend only follows the interface change. It has been compiled but not tested. macOS and Windows have not been tested.
+* Only Linux x86_64 has been tested. macOS can block multicast until the user allows access to the local network. Firefox, Safari and connections between machines have not been tested.
+
+## libwebrtc
 
 The same script code also ran on libwebrtc through `webrtc-sys` 0.3.42, once on each backend after `containershorthand`. libwebrtc passed 48 pages and 1,078 assertions, against 49 and 1,019 for `rtc`. It accepts offers with separate ICE credentials, updates `bufferedAmount` sooner and reports the fingerprint failure. It reported errors in the six pages that close a channel straight after sending. The release build grew by 25 MB instead of 5 MB. A channel label that is not UTF-8 aborted the process in a test outside the browser, and the build downloads a prebuilt library. The stages here use `rtc` alone. Reconsider libwebrtc before adding audio or video.
