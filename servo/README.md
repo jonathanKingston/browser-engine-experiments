@@ -927,6 +927,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
+847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
