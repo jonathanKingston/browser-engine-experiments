@@ -1,6 +1,6 @@
 # Known crashes in Servo and Blitz
 
-We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Servo stages 887 to 890 and the Blitz [panics batch](../blitz/results/parity/panics/README.md) fix four of the Servo pages and all nine Blitz pages.
+We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Servo stages 895 to 898 and the Blitz [panics batch](../blitz/results/parity/panics/README.md) fix four of the Servo pages and all nine Blitz pages.
 
 All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on `875075355c` unless noted. Blitz is `vertical/text-input-min-content`. Both are the builds before those fixes. All nine Servo pages below still panic at stage 848.
 
@@ -11,10 +11,10 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 | [scroll-tree](servo/scroll-tree.html) | [Issue 96](https://github.com/jonathanKingston/browser-engine-experiments/issues/96) | `layout/display_list.rs`, index out of bounds | `unrenderedboxes` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
 | [canvas-range](servo/canvas-range.html) | [Issue 102](https://github.com/jonathanKingston/browser-engine-experiments/issues/102) | `vello_common`, `util.rs:442` | `canvasrange` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
 | [srcdoc-attribute](servo/srcdoc-attribute.html) | [Issue 108](https://github.com/jonathanKingston/browser-engine-experiments/issues/108) | `attr.rs`, value already borrowed | `attrborrow` in [pull request 167](https://github.com/jonathanKingston/browser-engine-experiments/pull/167) |
-| [anchor-length](servo/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Stylo `length_percentage.rs` | [anchorside](../servo/patches/0887-anchorside-stylo.patch), stage 887 |
-| [keyframes-append](servo/keyframes-append.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189) | `cssstylesheet.rs`, rules already borrowed | [keyframesappend](../servo/patches/0888-keyframesappend.patch), stage 888 |
-| [font-feature-values](servo/font-feature-values.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189), under “Related” | `cssrule.rs`, not implemented | [fontfeaturerule](../servo/patches/0889-fontfeaturerule.patch), stage 889 |
-| [toggle-attribute](servo/toggle-attribute.html) | [servo#49527](https://github.com/servo/servo/issues/49527) | Stylo `attr.rs`, tokens not found | [toggleattribute](../servo/patches/0890-toggleattribute.patch), stage 890 |
+| [anchor-length](servo/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Stylo `length_percentage.rs` | [anchorside](../servo/patches/anchorside-stylo.patch), stage 895 |
+| [keyframes-append](servo/keyframes-append.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189) | `cssstylesheet.rs`, rules already borrowed | [keyframesappend](../servo/patches/keyframesappend.patch), stage 896 |
+| [font-feature-values](servo/font-feature-values.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189), under “Related” | `cssrule.rs`, not implemented | [fontfeaturerule](../servo/patches/fontfeaturerule.patch), stage 897 |
+| [toggle-attribute](servo/toggle-attribute.html) | [servo#49527](https://github.com/servo/servo/issues/49527) | Stylo `attr.rs`, tokens not found | [toggleattribute](../servo/patches/toggleattribute.patch), stage 898 |
 | [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | None yet |
 | [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | None yet |
 
@@ -39,7 +39,7 @@ wptrunner records `CRASH` whenever WebDriver stops answering, so the status alon
 | Test | Repeats | Cause |
 |---|---|---|
 | `dom/nodes/crashtests/multiple-append-mutated-in-unload.https.html` | `CRASH` in 5 of 5 | The test reloads its iframe forever. Servo stays responsive but never fires the page's `load` event. |
-| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` in 4 of 5, `ERROR` in 1 | `NavigateEvent.downloadRequest` is never set, so the test throws before `preventDefault()` and the page navigates away. Stage 883 sets it, and the test passes. |
+| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` in 4 of 5, `ERROR` in 1 | `NavigateEvent.downloadRequest` is never set, so the test throws before `preventDefault()` and the page navigates away. The pending `downloadrequest` stage sets it, and the test passes. |
 | `content-security-policy/inheritance/blob-url-in-main-window-self-navigate-inherits.sub.html` | `CRASH` in 3 of 4, `TIMEOUT` in 1 | A blob document does not inherit the page's policy, so its `alert()` runs and blocks WebDriver. |
 | `html/cross-origin-opener-policy/reporting/navigation-reporting/report-only-four-reports.https.html` | OK in 4 of 4 | Did not repeat. |
 
