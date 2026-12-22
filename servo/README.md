@@ -10,9 +10,9 @@ The pin includes all 128,648 URLs selected by the Servo WPT runner for testharne
 
 A passing URL requires a standalone `PASS`, or `OK` with at least one subtest and every subtest passing. Timeouts, errors, crashes, missing implementations and skips remain in the denominator. A focused pair never updates the full score.
 
-The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [current revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. Compare local patches on the same machine and revision.
+The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [first rebased revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. The [current replay revision](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) has a separate focused comparison below. Existing full and focused measurements retain their original source pins. Compare local patches on the same machine and revision.
 
-The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. New measurements use the replayed trees. Formatting does not add WPT passes.
+The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) and [rebase index](rebases.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. Current replay uses the formatted trees. Formatting does not add WPT passes.
 
 ## Reproduce the comparison
 
@@ -44,7 +44,8 @@ Use separate output directories for each revision. Add `--build` to each replay 
 for stage in base columnlegend
 do
   python3 scripts/replay_servo.py --previous --out .runs/servo-old --through "$stage"
-  python3 scripts/replay_servo.py --out .runs/servo-new --through "$stage"
+  python3 scripts/replay_servo.py --pin d7997db4110b8e2e0470c4d8ee2c73c67105bad5 \
+    --out .runs/servo-new --through "$stage"
 done
 python3 scripts/servo_score.py --rebase-urls upstreamfocus > .runs/upstream.txt
 python3 scripts/servo_score.py --rebase-urls pincontrol > .runs/overlap.txt
@@ -56,6 +57,25 @@ Pass each URL list to the [focused runner](#replay-a-patch) for each binary. The
 Two diagnostics use different settings. `rtcconfig` reruns the WebRTC subset with `--binary-arg=--pref=dom_webrtc_enabled=true`, matching Servo's WebRTC test preference. `glfocus` mounts `tests/wpt/webgl/tests` from Servo under `/_webgl/` as an additional wptrunner manifest with empty metadata. The new storage check passed all 16 cases on both new binaries with `--headless --temporary-storage --exit --check-storage-sql-conformance about:blank`. The old pin lacks this command. None of these diagnostics counts toward the full score.
 
 The [original trees](previous.json) also preserve replay of the first 159 patch pairs. On a separate 590-page control through `svgroot`, the old and new patched builds each passed 376 pages with identical assertion results. Full runs from `base` through `tryorder` use the original pin. Later runs measure the combined change in upstream and local code.
+
+The second rebase holds stage 823, `argumentobjectroot`, fixed while moving from `d7997db411` to `875075355c`. The [four-way focused table](results/progress.md#focused-rebase-comparison-d7997db411--875075355c) keeps upstream-only changes, local changes on each base and changes between the patched builds separate. Its 104 changed-area URLs gain two pages and 33 assertions from upstream on both sides. The 132 parser controls gain one page and 31 assertions on both sides. The selections overlap. Neither comparison changes the full score.
+
+```sh
+for pin in d7997db4110b8e2e0470c4d8ee2c73c67105bad5 875075355c13ed501ee9018ed0ba992d526addb6
+do
+  for stage in base argumentobjectroot
+  do
+    python3 scripts/replay_servo.py --pin "$pin" --out ".runs/servo-$pin" --through "$stage"
+  done
+done
+python3 scripts/servo_score.py --rebase-urls upstream104 > .runs/upstream104.txt
+python3 scripts/servo_score.py --rebase-urls parser132 > .runs/parser132.txt
+python3 scripts/servo_score.py --rebase-changes upstream104
+```
+
+[The rebase index](rebases.json) separates the archived source cutoff (`through`) from the fixed four-build cutoff (`comparison`). [The d799 snapshot](history/d7997db411/pins.json) preserves the first 823 source records and appends the later Linux collection measurement. Its [digest index](history/d7997db411/index.json) identifies the original patches at experiments commit `de618cd996f12baf8aa01e7b27c69a56c29dcf01` and names a separate commit for stage 824. Replay reuses a current file only when its digest matches, otherwise reads the original bytes from Git history, and verifies every digest before creating historical checkouts. In a shallow checkout, pass `--fetch-history` to explicitly retrieve the required commit, or run the fetch command printed by the replay script. Scoring and dashboard generation never fetch history.
+
+`--previous` still replays the original `eeea6a9254` series using those patch bytes and their [original tree metadata](history/d7997db411/previous.json). The first rebase report and every existing result payload are unchanged; full runs through `scrollsettle` continue to use their measured revisions.
 
 ## Patch series
 
@@ -1344,7 +1364,7 @@ Against stage 638, the full run gained 1,243 page passes and lost 14, a net gain
 
 The [48-page matched repeat](results/batches/svgsubpixels-scrollsettle.json.gz) includes every lost page or assertion and every new severe outcome. Eight original page losses repeated, one additional page loss appeared and six original losses did not repeat. At assertion level, 36 original losses repeated and 23 additional losses appeared. These selected checks leave the full score unchanged.
 
-Stages 820–823 were tested after this cutoff. They recover stalled script navigation and an editing failure, and add rooting across keyframe and WebIDL conversions. The native animation signal observed in the full run did not reproduce before those changes, so its cause and any reduction in crashes remain unconfirmed. Five editing assertion losses on a contenteditable span between block siblings remain under investigation.
+Stages 820–823 were tested after this cutoff. They recover stalled script navigation and an editing failure, and add rooting across keyframe and WebIDL conversions. The native animation signal observed in the full run did not reproduce before those changes, so its cause and any reduction in crashes remain unconfirmed. The five editing assertion losses on a contenteditable span between block siblings expose an existing empty-line deletion gap. An earlier command had incorrectly wrapped the span in extra blocks, changing the setup for those assertions. Fresh inline hosts fail on both sides of the correction. The five losses remain in the recorded totals.
 
 The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
 
