@@ -288,3 +288,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [stylenonce](focused/stylenonce.json.gz) | 133 / 233 (57.08%) | 134 / 233 (57.51%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | [clippolygon](focused/clippolygon.json.gz) | 262 / 606 (43.23%) | 282 / 606 (46.53%) | 20 | 0 | 20 | 0 | 1 | 0 | 0 | 0 |
 | [clippathshape](focused/clippathshape.json.gz) | 282 / 606 (46.53%) | 273 / 606 (45.05%) | 3 | 12 | 1 | 12 | 0 | 0 | 0 | 0 |
+| [maskimage](focused/maskimage.json.gz) | 419 / 845 (49.59%) | 493 / 845 (58.34%) | 79 | 5 | 75 | 1 | 914 | 0 | 0 | 0 |
