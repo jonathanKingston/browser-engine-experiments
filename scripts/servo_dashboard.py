@@ -61,7 +61,7 @@ def updated():
         return None
     if not stamp:
         return None
-    return datetime.fromisoformat(stamp).astimezone(timezone.utc).strftime("%-d %b %Y, %H:%M UTC")
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%-d %b %Y, %H:%M UTC")
 
 
 def agreement(browsers):

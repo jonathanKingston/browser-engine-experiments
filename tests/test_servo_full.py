@@ -36,6 +36,14 @@ class FullRunTests(unittest.TestCase):
             paths.append(path)
         return paths
 
+    def test_new_measurements_use_the_replayed_sources(self):
+        from servo_score import full_sources
+        record("base", self.reports("base"), self.folder)
+        record("gridaxes", self.reports("gridaxes"), self.folder)
+        data = json.loads(lzma.decompress((self.folder / "gridaxes.json.xz").read_bytes()))
+        self.assertEqual(data["sources"], full_sources()["gridaxes"])
+        self.assertEqual(len(list(local_runs(self.folder))), 2)
+
     def test_changed_rows_keep_repeated_checks(self):
         record("base", self.reports("base"), self.folder)
         record("selectors", self.reports("selectors", count=1), self.folder)
@@ -75,6 +83,27 @@ class FullRunTests(unittest.TestCase):
 
 
 class ServoRebaseTests(unittest.TestCase):
+    def test_formatting_only_maps_the_named_archive_and_tree(self):
+        from servo_score import PREVIOUS, full_sources, recorded_sources
+        current = full_sources()
+        for name, entry in PREVIOUS["formatted_sources"].items():
+            with self.subTest(name=name):
+                digest = entry["sha256"]
+                pins = current[name].copy()
+                original = recorded_sources(name, pins, digest)
+                self.assertEqual(pins, current[name])
+                self.assertEqual(recorded_sources(name, pins, "another report"), pins)
+                self.assertEqual(recorded_sources("base", pins, digest), pins)
+                self.assertEqual(original.keys(), pins.keys())
+                for repo, tree in pins.items():
+                    if repo not in entry["trees"]:
+                        self.assertEqual(original[repo], tree)
+                        continue
+                    self.assertEqual(original[repo], entry["trees"][repo]["recorded"])
+                    self.assertNotEqual(original[repo], tree)
+                    with self.assertRaisesRegex(ValueError, "formatted"):
+                        recorded_sources(name, {**pins, repo: "unrelated"}, digest)
+
     def test_replay_pins_are_distinct_and_full_history_keeps_its_sources(self):
         from servo_score import PREVIOUS, full_sources, previous_pins, source_pins
         historical = previous_pins()
