@@ -1,6 +1,6 @@
 # Checked Linux shards
 
-Integrated coverage is **42,719 / 128,648** URLs. The matching Linux baseline covers **0** URLs.
+Integrated coverage is **64,232 / 128,648** URLs. The matching Linux baseline covers **0** URLs.
 See the [run plan](README.md), [hashes and counts](checked.json), [provisional priorities](priority.tsv) and [repeat selection](repeats.txt).
 Only finished, inventory-checked reports appear here.
 
@@ -8,6 +8,7 @@ Only finished, inventory-checked reports appear here.
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | zerometrics | 1 | 21,385 | 16,545 | 1,346 | 2,719 | 419 | 290 | 63 | 3 | 0 |
 | zerometrics | 2 | 21,334 | 16,520 | 1,354 | 2,699 | 406 | 305 | 50 | 0 | 0 |
+| zerometrics | 3 | 21,513 | 16,715 | 1,329 | 2,656 | 439 | 320 | 49 | 5 | 1 |
 
 No matched full-run gains or losses are available yet.
 
@@ -19,5 +20,6 @@ The earlier focused baseline used four workers. These figures screen for losses 
 |---|---:|---:|---:|---:|---:|---:|
 | 1 | 557 | 15 | 0 | 37 | 0 | 0 |
 | 2 | 508 | 17 | 0 | 75 | 3 | 0 |
+| 3 | 534 | 16 | 0 | 47 | 10 | 12 |
 
 The local observations ledger retains every unpaired severe result. Integration owns the priority list. Three fresh paired attempts are queued behind the full runs. Per-shard history stays intact when a matched result arrives.

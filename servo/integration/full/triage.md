@@ -44,3 +44,26 @@ need matched repeats. Both are in the priority queue.
   All three four-worker builds previously passed 3/6. Check event ordering
   in the matched repeats before attributing these changes. The pen variant
   has its own [earlier results](../linux/regressions.tsv).
+
+## Integrated shard 3
+
+Five CRASH outcomes have runner termination and hung-server warnings.
+The [priority ledger](priority.tsv) preserves the query variant. The Blob,
+canvas, worker, WebGL and editing test endings are at lines 164800,
+268550, 269619, 367901 and 370797 of `zerometrics/shard-3.log` using LF
+line numbering. The anonymous iframe worker is the long-timeout variant.
+
+The WebDriver server for process 722694 logged `RecvError` in
+`webdriver-0.54.0/src/server.rs:636` at 24:51.87, after a hung-server
+warning at 24:51.64. The backtrace includes Servo's panic hook. The nearest
+preceding crash was WebGL resize at 24:35.57. The shutdown panic alone
+cannot establish its cause. Keep both signals open. The raw log uses
+mixed line endings. The inspector counts universal newlines.
+
+Four variable font assertions lost passes against the earlier selection.
+These exact descriptors had passed nine focused attempts per binary.
+Failures include a measured width of 532 where 487 was expected. The
+prior variability on other descriptors does not resolve these four.
+The 12 missing media-query assertions include six passes. They match
+the [earlier #73 color-branch investigation](../linux/README.md#subtests-and-rendering).
+All losses remain listed individually. No full comparison is available yet.
