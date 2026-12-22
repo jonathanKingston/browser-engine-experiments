@@ -160,7 +160,7 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
-def build(out, name, jobs, pins=PINS):
+def build(out, name, jobs, pins=PINS, media_stack="dummy"):
     engine = out / "servo"
     config = out / "stylo.toml"
     lines = ['[patch."https://github.com/servo/stylo"]']
@@ -181,7 +181,7 @@ def build(out, name, jobs, pins=PINS):
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
     try:
         lock.write_bytes(local_lock(original, crates, pins))
-        subprocess.run(["./mach", "build", "-r", "--media-stack", "dummy", "-j", str(jobs),
+        subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     finally:
         lock.write_bytes(original)
@@ -203,6 +203,8 @@ def main():
                         help="explicitly fetch a missing experiments commit for historical patch bytes")
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--jobs", type=int, default=12)
+    parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
+                        help="media backend to build")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -212,7 +214,7 @@ def main():
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history)
     if args.build:
-        build(out, stage, args.jobs, pins)
+        build(out, stage, args.jobs, pins, args.media_stack)
 
 
 if __name__ == "__main__":
