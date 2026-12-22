@@ -950,8 +950,20 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 867. **Check default anchor references.** Apply `anchor-valid` when a box refers to a missing default anchor, including references with fallback lengths.
 868. **Continue nested floats across columns.** Preserve the containing block’s height and the float’s paint order at column boundaries.
 869. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
-870. **Finish loading when a navigation aborts the page.** Report that the old page has stopped loading, so a navigation answered with 204 or 205 no longer leaves the window loading forever.
-871. **Set `downloadRequest` for download links.** Reflect the `download` attribute on `a` and `area` and pass its value to the navigate event. Servo has no downloads yet, so an uncancelled click still navigates.
+870. **Break single flex items between lines.** Use the paragraph’s line boundaries in auto-sized flex containers and preserve wrapper offsets across columns.
+871. **Expose SVG filter properties in the cascade.** Support flood color and opacity, lighting color and filter color interpolation in CSS and presentation attributes.
+872. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
+873. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
+874. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
+875. **Reflect the embed name.** Connect `HTMLEmbedElement.name` to the element’s name attribute.
+876. **Include embedded elements in document named access.** Use the same eligibility rules for property lookup and enumeration, with an element’s ID before its name.
+877. **Keep a weak reference to the last indexed collection element.** Preserve live collection identity while allowing detached nodes to be collected.
+878. **Reuse live collections for document names.** Preserve collection identity across repeated lookups with multiple matches while handling single matches separately.
+879. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
+880. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
+881. **Place the WebDriver caret in editable content.** Preserve a caret or range that a script already placed inside the editing host before focus. Start at the end only when the host gains focus without such a selection.
+882. **Finish loading when a navigation aborts the page.** Report that the old page has stopped loading, so a navigation answered with 204 or 205 no longer leaves the window loading forever.
+883. **Set `downloadRequest` for download links.** Reflect the `download` attribute on `a` and `area` and pass its value to the navigate event. Servo has no downloads yet, so an uncancelled click still navigates.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1427,13 +1439,13 @@ wptrunner records `CRASH` when Servo does not answer a window list request withi
 
 [webdriver-hangs.py](bench/webdriver-hangs.py) reproduces two such hangs:
 
-* `no-content`: starting a navigation aborts the old document, so its `load` event never fires. If the response is 204 or 205, the constellation still treats the window as loading and every later command for it waits up to 300 seconds. Stage 870 fixes this.
-* `close-race`: a popup closes itself while the client switches to it. Stage 870 does not fix this. Stage `webdriverclosed` in [#167](https://github.com/jonathankingston/browser-engine-experiments/pull/167) does. On stage 852 all four processes hung within 124 rounds. With `webdriverclosed` applied, 1,000 rounds passed.
+* `no-content`: starting a navigation aborts the old document, so its `load` event never fires. If the response is 204 or 205, the constellation still treats the window as loading and every later command for it waits up to 300 seconds. Stage 882 fixes this.
+* `close-race`: a popup closes itself while the client switches to it. Stage 882 does not fix this. Stage `webdriverclosed` in [#167](https://github.com/jonathankingston/browser-engine-experiments/pull/167) does. On stage 852 all four processes hung within 124 rounds. With `webdriverclosed` applied, 1,000 rounds passed.
 
 | Page | Result | Cause |
 | --- | --- | --- |
-| `css/css-view-transitions/navigation/two-phase/swap-continues-when-skipping-preview.tentative.https.html` | `CRASH` to `TIMEOUT` at 870 | Run straight after `reveal-after-aborted-navigation.html`, it inherits a window stuck on a 204 navigation. The remaining timeout is a missing feature that no browser passes. |
-| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` to `OK` at 871 | `downloadRequest` was never set. All four assertions now pass. |
+| `css/css-view-transitions/navigation/two-phase/swap-continues-when-skipping-preview.tentative.https.html` | `CRASH` to `TIMEOUT` at 882 | Run straight after `reveal-after-aborted-navigation.html`, it inherits a window stuck on a 204 navigation. The remaining timeout is a missing feature that no browser passes. |
+| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` to `OK` at 883 | `downloadRequest` was never set. All four assertions now pass. |
 | `html/browsers/browsing-the-web/overlapping-navigations-and-traversals/nav-cancelation-1.html` | Crash not reproduced in about 200 runs | It opens no popup. The recorded 22 seconds match a blocked command, probably from the previous page. |
 | `html/document-isolation-policy/credentialless-cross-origin-isolated.tentative.window.html` | Crash not reproduced in about 210 runs | It opens and closes four popups. The recorded 22 seconds match a blocked command, probably the close race. |
 | `dom/nodes/crashtests/multiple-append-mutated-in-unload.https.html` | Still `CRASH` | It reloads an iframe forever and never fires `load`. |
@@ -1441,9 +1453,9 @@ wptrunner records `CRASH` when Servo does not answer a window list request withi
 | `html/cross-origin-opener-policy/reporting/access-reporting/property-location-set.https.html` | Still `TIMEOUT` | Opener policy access reporting is missing. |
 | `html/document-isolation-policy/data-document-history.tentative.https.html` | Still `TIMEOUT` | Servo restores the iframe document from history without running its script again. Chromium loads it again. |
 
-The [stage 870 pair](results/focused/navigationabort.json.gz) covers 386 pages. Three left `CRASH`. It records one page gain, and losses in `navigation-unload-same-origin-fragment.html` and `same-document-refresh.html`. Both are intermittent on each build. Over 160 more runs per build, the first passed 59 times before the change and 57 after. Over 20 runs, the second passed six and eight times. The page gain, `navigate-child-function-parent.html`, passed all 20 repeats on both builds, so it is not credited to the stage.
+The [stage 882 pair](results/focused/navigationabort.json.gz) covers 386 pages. Three left `CRASH`. It records one page gain, and losses in `navigation-unload-same-origin-fragment.html` and `same-document-refresh.html`. Both are intermittent on each build. Over 160 more runs per build, the first passed 59 times before the change and 57 after. Over 20 runs, the second passed six and eight times. The page gain, `navigate-child-function-parent.html`, passed all 20 repeats on both builds, so it is not credited to the stage.
 
-The [stage 871 pair](results/focused/downloadrequest.json.gz) covers 247 pages. The one lost assertion, in `intercept-cross-origin-focus-without-user-activation.html`, passed 19 of 20 repeats on both builds. Two pages that never reported a result swapped between `TIMEOUT` and `ERROR`. They were not repeated. These focused results do not change the full score.
+The [stage 883 pair](results/focused/downloadrequest.json.gz) covers 247 pages. The one lost assertion, in `intercept-cross-origin-focus-without-user-activation.html`, passed 19 of 20 repeats on both builds. Two pages that never reported a result swapped between `TIMEOUT` and `ERROR`. They were not repeated. These focused results do not change the full score.
 
 ## Full run through stage 819
 
