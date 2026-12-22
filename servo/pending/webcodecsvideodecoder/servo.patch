@@ -1,0 +1,1205 @@
+Subject: [PATCH] servo: Add VideoDecoder
+
+diff --git a/components/script/dom/webcodecs/audiodecoder.rs b/components/script/dom/webcodecs/audiodecoder.rs
+index c2cc23f1f10279ae743b3bb5d79b1de2b2ce77ba..1c8513225a1875a5236bf13ef0c34665fbfcbd64 100644
+--- a/components/script/dom/webcodecs/audiodecoder.rs
++++ b/components/script/dom/webcodecs/audiodecoder.rs
+@@ -313,7 +313,8 @@ impl AudioDecoderMethods<crate::DomTypeHolder> for AudioDecoder {
+         // Step 2. If [[key chunk required]] is true, check that chunk is a key chunk.
+         // Step 3. Increment [[decodeQueueSize]].
+         // Step 4. Queue a control message to decode the chunk.
+-        self.queue.decode(chunk.chunk().clone())?;
++        // NOTE: Every PCM chunk is a key chunk.
++        self.queue.decode(chunk.chunk().clone(), |_| true)?;
+ 
+         // Step 5. Process the control message queue.
+         self.process_control_message_queue();
+diff --git a/components/script/dom/webcodecs/codecqueue.rs b/components/script/dom/webcodecs/codecqueue.rs
+index 6f4841464be749542405e09ccf8e3f0063a2d724..e6500ffa21c37ee333802aae0ba3034722419d86 100644
+--- a/components/script/dom/webcodecs/codecqueue.rs
++++ b/components/script/dom/webcodecs/codecqueue.rs
+@@ -38,6 +38,8 @@ pub(crate) struct CodecQueue<Config> {
+     messages: DomRefCell<VecDeque<ControlMessage<Config>>>,
+     /// `[[message queue blocked]]`
+     blocked: Cell<bool>,
++    /// `[[codec saturated]]`
++    saturated: Cell<bool>,
+     /// `[[key chunk required]]`
+     key_chunk_required: Cell<bool>,
+     /// `[[decodeQueueSize]]`
+@@ -58,6 +60,7 @@ impl<Config> CodecQueue<Config> {
+             state: Cell::new(CodecState::Unconfigured),
+             messages: Default::default(),
+             blocked: Cell::new(false),
++            saturated: Cell::new(false),
+             key_chunk_required: Cell::new(true),
+             size: Cell::new(0),
+             dequeue_event_scheduled: Cell::new(false),
+@@ -99,7 +102,13 @@ impl<Config> CodecQueue<Config> {
+     }
+ 
+     /// Steps 1 to 4 of <https://www.w3.org/TR/webcodecs/#dom-audiodecoder-decode>
+-    pub(crate) fn decode(&self, chunk: SerializableEncodedChunk) -> ErrorResult {
++    ///
++    /// `is_key_chunk` inspects the data of the chunk if it has to be a key chunk.
++    pub(crate) fn decode(
++        &self,
++        chunk: SerializableEncodedChunk,
++        is_key_chunk: impl FnOnce(&[u8]) -> bool,
++    ) -> ErrorResult {
+         // Step 1. If [[state]] is not "configured", throw an InvalidStateError.
+         if self.state.get() != CodecState::Configured {
+             return Err(not_configured_error());
+@@ -107,9 +116,11 @@ impl<Config> CodecQueue<Config> {
+ 
+         // Step 2. If [[key chunk required]] is true:
+         // Step 2.1. If chunk.[[type]] is not key, throw a DataError.
++        // Step 2.2. Implementers SHOULD inspect the chunk's [[internal data]] to verify that it is
++        // truly a key chunk. If a mismatch is detected, throw a DataError.
+         // Step 2.3. Otherwise, assign false to [[key chunk required]].
+         if self.key_chunk_required.get() {
+-            if !chunk.is_key {
++            if !chunk.is_key || !is_key_chunk(&chunk.data) {
+                 return Err(Error::Data(Some("A key chunk is required".to_owned())));
+             }
+             self.key_chunk_required.set(false);
+@@ -150,13 +161,16 @@ impl<Config> CodecQueue<Config> {
+         promise
+     }
+ 
+-    /// Dequeue the first message, unless the queue is blocked.
++    /// Dequeue the first message, unless the queue is blocked or the message cannot be
++    /// processed yet because the codec is saturated.
+     /// <https://www.w3.org/TR/webcodecs/#process-the-control-message-queue>
+     pub(crate) fn next_message(&self) -> Option<ControlMessage<Config>> {
+         if self.blocked.get() {
+             return None;
+         }
+-        self.messages.borrow_mut().pop_front()
++        self.messages.borrow_mut().pop_front_if(|message| {
++            !self.saturated.get() || !matches!(message, ControlMessage::Decode(_))
++        })
+     }
+ 
+     /// Set `[[message queue blocked]]`.
+@@ -164,6 +178,11 @@ impl<Config> CodecQueue<Config> {
+         self.blocked.set(blocked);
+     }
+ 
++    /// Set `[[codec saturated]]`.
++    pub(crate) fn set_saturated(&self, saturated: bool) {
++        self.saturated.set(saturated);
++    }
++
+     /// Decrement `[[decodeQueueSize]]`, because a decode message is being run.
+     pub(crate) fn decrement_size(&self) {
+         self.size.set(self.size.get() - 1);
+@@ -214,6 +233,7 @@ impl<Config> CodecQueue<Config> {
+         // no longer unblock it.
+         self.generation.set(self.generation.get() + 1);
+         self.blocked.set(false);
++        self.saturated.set(false);
+ 
+         // Step 4. Remove all control messages from the [[control message queue]].
+         self.messages.borrow_mut().clear();
+diff --git a/components/script/dom/webcodecs/encodedvideochunk.rs b/components/script/dom/webcodecs/encodedvideochunk.rs
+index d71ee244cbbcd7100b0a663dd69f528350e9aa2a..9ed383d286e92dbb195d06463346c8859d5bee11 100644
+--- a/components/script/dom/webcodecs/encodedvideochunk.rs
++++ b/components/script/dom/webcodecs/encodedvideochunk.rs
+@@ -53,6 +53,10 @@ impl EncodedVideoChunk {
+             proto,
+         )
+     }
++
++    pub(crate) fn chunk(&self) -> &SerializableEncodedChunk {
++        &self.chunk
++    }
+ }
+ 
+ impl EncodedVideoChunkMethods<crate::DomTypeHolder> for EncodedVideoChunk {
+diff --git a/components/script/dom/webcodecs/mod.rs b/components/script/dom/webcodecs/mod.rs
+index 3fa0a89420b16fa3b8f5d77c87b9d5c7b9fe3981..46bad5047b397129e337adb50b08a78b70919d27 100644
+--- a/components/script/dom/webcodecs/mod.rs
++++ b/components/script/dom/webcodecs/mod.rs
+@@ -8,7 +8,9 @@ pub(crate) mod codecqueue;
+ pub(crate) mod encodedaudiochunk;
+ pub(crate) mod encodedvideochunk;
+ pub(crate) mod pcm;
++pub(crate) mod videocodec;
+ pub(crate) mod videocolorspace;
++pub(crate) mod videodecoder;
+ pub(crate) mod videoframe;
+ 
+ use js::context::{JSContext, NoGC};
+diff --git a/components/script/dom/webcodecs/videocodec.rs b/components/script/dom/webcodecs/videocodec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dda424845a996da7a0fd9ce65aa5544447c09b9a
+--- /dev/null
++++ b/components/script/dom/webcodecs/videocodec.rs
+@@ -0,0 +1,217 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! What the interfaces for video have to know about each codec.
++//! <https://www.w3.org/TR/webcodecs-codec-registry/#video-codec-registry>
++
++use pixels::VideoPixelFormat;
++use servo_media::video_codec::VideoCodec;
++
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum ChromaSubsampling {
++    Yuv420,
++    Yuv422,
++    Yuv444,
++}
++
++/// Returns the codec and the format of its pictures, or `None` if `codec` is not a valid or
++/// recognized codec string.
++///
++/// <https://www.w3.org/TR/webcodecs/#valid-codec-string>
++pub(crate) fn parse_codec_string(codec: &str) -> Option<(VideoCodec, VideoPixelFormat)> {
++    // <https://www.w3.org/TR/webcodecs-vp8-codec-registration/#fully-qualified-codec-strings>
++    if codec == "vp8" {
++        return Some((VideoCodec::Vp8, VideoPixelFormat::I420));
++    }
++    let (name, parameters) = codec.split_once('.')?;
++    let parameters: Vec<&str> = parameters.split('.').collect();
++    match name {
++        "vp09" => Some((VideoCodec::Vp9, parse_vp9_parameters(&parameters)?)),
++        "av01" => Some((VideoCodec::Av1, parse_av1_parameters(&parameters)?)),
++        _ => None,
++    }
++}
++
++/// The parameters are the profile, level and bit depth, then optionally the chroma subsampling,
++/// color primaries, transfer characteristics, matrix coefficients and whether the range is full.
++///
++/// <https://www.webmproject.org/vp9/mp4/#codecs-parameter-string>
++fn parse_vp9_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
++    let parameters = parameters
++        .iter()
++        .map(|parameter| parse_digits(parameter, 2))
++        .collect::<Option<Vec<_>>>()?;
++    let [profile, level, bit_depth, optional @ ..] = parameters.as_slice() else {
++        return None;
++    };
++    let is_known_level = matches!(
++        level,
++        10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62
++    );
++    let is_valid_range = optional.get(4).is_none_or(|full_range| *full_range <= 1);
++    if !is_known_level || !is_valid_range || optional.len() > 5 {
++        return None;
++    }
++
++    let chroma_subsampling = match optional.first() {
++        Some(0 | 1) => Some(ChromaSubsampling::Yuv420),
++        Some(2) => Some(ChromaSubsampling::Yuv422),
++        Some(3) => Some(ChromaSubsampling::Yuv444),
++        Some(_) => return None,
++        None => None,
++    };
++    let allowed: &[_] = match (profile, bit_depth) {
++        (0, 8) | (2, 10 | 12) => &[ChromaSubsampling::Yuv420],
++        (1, 8) | (3, 10 | 12) => &[ChromaSubsampling::Yuv444, ChromaSubsampling::Yuv422],
++        _ => return None,
++    };
++    pixel_format(chroma_subsampling, allowed, *bit_depth)
++}
++
++/// The parameters are the profile, level with tier and bit depth, then optionally whether it is
++/// monochrome, the chroma subsampling, color primaries, transfer characteristics, matrix
++/// coefficients and whether the range is full.
++///
++/// <https://aomediacodec.github.io/av1-isobmff/#codecsparam>
++fn parse_av1_parameters(parameters: &[&str]) -> Option<VideoPixelFormat> {
++    let [profile, level_and_tier, bit_depth, optional @ ..] = parameters else {
++        return None;
++    };
++    let profile = parse_digits(profile, 1)?;
++    let level = parse_digits(level_and_tier.strip_suffix(['M', 'H'])?, 2)?;
++    let bit_depth = parse_digits(bit_depth, 2)?;
++    let is_known_level = matches!(level, 0..=23 | 31);
++    let are_valid_colors = optional.iter().skip(2).enumerate().all(|(index, value)| {
++        if index == 3 {
++            matches!(*value, "0" | "1")
++        } else {
++            parse_digits(value, 2).is_some()
++        }
++    });
++    if !is_known_level || !are_valid_colors || optional.len() > 6 {
++        return None;
++    }
++
++    // TODO: Support monochrome. There is no pixel format for it, so it needs a conversion.
++    if optional.first().is_some_and(|value| *value != "0") {
++        return None;
++    }
++
++    // The last digit is the position of the samples.
++    let chroma_subsampling = match optional.get(1).copied() {
++        Some("110" | "111" | "112" | "113") => Some(ChromaSubsampling::Yuv420),
++        Some("100") => Some(ChromaSubsampling::Yuv422),
++        Some("000") => Some(ChromaSubsampling::Yuv444),
++        Some(_) => return None,
++        None => None,
++    };
++    let allowed: &[_] = match (profile, bit_depth) {
++        (0, 8 | 10) => &[ChromaSubsampling::Yuv420],
++        (1, 8 | 10) => &[ChromaSubsampling::Yuv444],
++        (2, 8 | 10) => &[ChromaSubsampling::Yuv422],
++        (2, 12) => &[
++            ChromaSubsampling::Yuv420,
++            ChromaSubsampling::Yuv422,
++            ChromaSubsampling::Yuv444,
++        ],
++        _ => return None,
++    };
++    pixel_format(chroma_subsampling, allowed, bit_depth)
++}
++
++/// Parses a decimal number with exactly `length` digits.
++fn parse_digits(value: &str, length: usize) -> Option<u8> {
++    if value.len() != length || !value.bytes().all(|byte| byte.is_ascii_digit()) {
++        return None;
++    }
++    value.parse().ok()
++}
++
++/// `allowed` is what the profile can have. The first one is used if the codec string does not say:
++/// the default of the codec strings is 4:2:0 even for profiles that cannot have it.
++fn pixel_format(
++    chroma_subsampling: Option<ChromaSubsampling>,
++    allowed: &[ChromaSubsampling],
++    bit_depth: u8,
++) -> Option<VideoPixelFormat> {
++    let chroma_subsampling = chroma_subsampling.unwrap_or(allowed[0]);
++    if !allowed.contains(&chroma_subsampling) {
++        return None;
++    }
++    Some(match (chroma_subsampling, bit_depth) {
++        (ChromaSubsampling::Yuv420, 8) => VideoPixelFormat::I420,
++        (ChromaSubsampling::Yuv420, 10) => VideoPixelFormat::I420P10,
++        (ChromaSubsampling::Yuv420, 12) => VideoPixelFormat::I420P12,
++        (ChromaSubsampling::Yuv422, 8) => VideoPixelFormat::I422,
++        (ChromaSubsampling::Yuv422, 10) => VideoPixelFormat::I422P10,
++        (ChromaSubsampling::Yuv422, 12) => VideoPixelFormat::I422P12,
++        (ChromaSubsampling::Yuv444, 8) => VideoPixelFormat::I444,
++        (ChromaSubsampling::Yuv444, 10) => VideoPixelFormat::I444P10,
++        (ChromaSubsampling::Yuv444, 12) => VideoPixelFormat::I444P12,
++        _ => return None,
++    })
++}
++
++/// Whether `data` starts with a key frame. This only looks at the headers.
++///
++/// <https://www.w3.org/TR/webcodecs/#key-chunk>
++pub(crate) fn is_key_chunk(codec: VideoCodec, data: &[u8]) -> bool {
++    match codec {
++        // <https://datatracker.ietf.org/doc/html/rfc6386#section-9.1>
++        VideoCodec::Vp8 => {
++            matches!(data, [first, _, _, 0x9d, 0x01, 0x2a, ..] if first & 1 == 0)
++        },
++        // Section 6.2 of the VP9 bitstream specification: a frame marker, two bits for the
++        // profile, one that is reserved in profile 3, show_existing_frame, then frame_type.
++        VideoCodec::Vp9 => data.first().is_some_and(|first| {
++            let is_profile_3 = first & 0b0011_0000 == 0b0011_0000;
++            let flags = if is_profile_3 { first >> 1 } else { first >> 2 };
++            first >> 6 == 0b10 && flags & 0b11 == 0
++        }),
++        VideoCodec::Av1 => has_av1_sequence_header(data),
++    }
++}
++
++/// Whether there is a sequence header before the first frame, which key chunks must have.
++/// <https://aomediacodec.github.io/av1-spec/#obu-syntax>
++fn has_av1_sequence_header(mut data: &[u8]) -> bool {
++    const OBU_SEQUENCE_HEADER: u8 = 1;
++    const OBU_FRAME_HEADER: u8 = 3;
++    const OBU_FRAME: u8 = 6;
++
++    while let [header, rest @ ..] = data {
++        match (header >> 3) & 0b1111 {
++            OBU_SEQUENCE_HEADER => return true,
++            OBU_FRAME_HEADER | OBU_FRAME => return false,
++            _ => {},
++        }
++        let has_extension = header & 0b100 != 0;
++        let has_size = header & 0b10 != 0;
++        if !has_size {
++            return false;
++        }
++
++        // Skip this one. The size is in LEB128.
++        let mut rest = rest
++            .get(has_extension as usize..)
++            .unwrap_or_default()
++            .iter();
++        let mut size = 0;
++        for index in 0..8 {
++            let Some(byte) = rest.next() else {
++                return false;
++            };
++            size |= ((byte & 0x7f) as u64) << (index * 7);
++            if byte & 0x80 == 0 {
++                break;
++            }
++        }
++        let rest = rest.as_slice();
++        data = match usize::try_from(size) {
++            Ok(size) if size <= rest.len() => &rest[size..],
++            _ => return false,
++        };
++    }
++    false
++}
+diff --git a/components/script/dom/webcodecs/videodecoder.rs b/components/script/dom/webcodecs/videodecoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e0b9ddf0daff4b973d5bbfd42be59fb379ae5f2
+--- /dev/null
++++ b/components/script/dom/webcodecs/videodecoder.rs
+@@ -0,0 +1,742 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use dom_struct::dom_struct;
++use euclid::default::Size2D;
++use js::context::JSContext;
++use js::jsapi::JSObject;
++use js::rust::HandleObject;
++use js::typedarray::ArrayBufferU8;
++use rustc_hash::FxHashMap;
++use script_bindings::callback::{ExceptionHandling, TracedCallback};
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
++use script_bindings::trace::RootedTraceableBox;
++use script_bindings::weakref::WeakRef;
++use servo_constellation_traits::SerializableEncodedChunk;
++use servo_media::ServoMedia;
++use servo_media::video_codec::{self, DecodedVideoFrame, VideoCodec};
++use stylo_atoms::Atom;
++
++use crate::conversions::Convert;
++use crate::dom::bindings::buffer_source::{
++    create_buffer_source, get_buffer_source_copy, is_buffer_source_detached,
++};
++use crate::dom::bindings::codegen::Bindings::AudioDecoderBinding::{
++    CodecState, WebCodecsErrorCallback,
++};
++use crate::dom::bindings::codegen::Bindings::VideoDecoderBinding::{
++    HardwareAcceleration, VideoDecoderConfig, VideoDecoderInit, VideoDecoderMethods,
++    VideoDecoderSupport, VideoFrameOutputCallback,
++};
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::codecqueue::{CodecQueue, ControlMessage};
++use crate::dom::domexception::{DOMErrorName, DOMException};
++use crate::dom::encodedvideochunk::EncodedVideoChunk;
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::videocodec::{is_key_chunk, parse_codec_string};
++use crate::dom::videoframe::{VideoFrame, parse_rotation, rotate_size};
++use crate::realms::enter_auto_realm;
++
++/// How many chunks the codec implementation can have before it is
++/// [saturated](https://www.w3.org/TR/webcodecs/#saturated). This also limits how many frames can be
++/// waiting for this thread to output them.
++const MAX_CHUNKS_IN_DECODER: usize = 8;
++
++/// The parts of a supported `VideoDecoderConfig` that are used after `configure` returns.
++#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
++struct ActiveConfig {
++    #[ignore_malloc_size_of = "Does not own anything"]
++    #[no_trace]
++    decoder: video_codec::VideoDecoderConfig,
++    #[no_trace]
++    display_aspect: Option<Size2D<u32>>,
++    #[no_trace]
++    color_space: Option<pixels::VideoColorSpace>,
++    rotation: u16,
++    flip: bool,
++}
++
++/// <https://www.w3.org/TR/webcodecs/#videodecoder-interface>
++#[dom_struct]
++pub(crate) struct VideoDecoder {
++    eventtarget: EventTarget,
++    /// The internal slots for the state and the control message queue. A message to
++    /// configure this contains `None` if the codec string is not supported.
++    queue: CodecQueue<Option<ActiveConfig>>,
++    /// The codec of the last call to `configure`, which the next chunk is for.
++    #[ignore_malloc_size_of = "Does not own anything"]
++    #[no_trace]
++    codec: Cell<Option<VideoCodec>>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-codec-implementation-slot>
++    ///
++    /// The implementation also stands in for `[[codec work queue]]`.
++    #[ignore_malloc_size_of = "Defined in servo-media"]
++    #[no_trace]
++    decoder: DomRefCell<Option<Box<dyn video_codec::VideoDecoder>>>,
++    /// How many chunks `decoder` is not done with.
++    chunks_in_decoder: Cell<usize>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-active-decoder-config-slot>
++    active_config: Cell<Option<ActiveConfig>>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-output-callback-slot>
++    output_callback: TracedCallback<VideoFrameOutputCallback>,
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-error-callback-slot>
++    error_callback: TracedCallback<WebCodecsErrorCallback>,
++    id: VideoDecoderId,
++}
++
++impl VideoDecoder {
++    fn new_inherited(init: &VideoDecoderInit) -> VideoDecoder {
++        VideoDecoder {
++            eventtarget: EventTarget::new_inherited(),
++            queue: CodecQueue::new(),
++            codec: Cell::new(None),
++            decoder: Default::default(),
++            chunks_in_decoder: Cell::new(0),
++            active_config: Cell::new(None),
++            output_callback: init.output.clone(),
++            error_callback: init.error.clone(),
++            id: VideoDecoderId::new(),
++        }
++    }
++
++    /// Returns a function that queues a task to run `steps`. They do nothing if there is a reset
++    /// before the task runs.
++    ///
++    /// The function keeps this object alive, so only use it for work that is certain to end.
++    fn codec_callback(
++        &self,
++        steps: impl FnOnce(&VideoDecoder, &mut JSContext) + Send + 'static,
++    ) -> Box<dyn FnOnce() + Send> {
++        let this = Trusted::new(self);
++        let generation = self.queue.generation();
++        let task_source = self
++            .global()
++            .task_manager()
++            .codec_task_source()
++            .to_sendable();
++        Box::new(move || {
++            task_source.queue(task!(codec_work: move |cx| {
++                let this = this.root();
++                if this.queue.generation() == generation {
++                    steps(&this, cx);
++                }
++            }));
++        })
++    }
++
++    /// Returns the function that receives the output of a new codec implementation.
++    ///
++    /// The codec implementation belongs to this object, so this must not keep this object alive.
++    /// Anything that is certain to cause an output also has a function from
++    /// [`Self::codec_callback`].
++    fn output_callback(&self) -> video_codec::VideoDecoderOutputCallback {
++        let id = self.id.0;
++        let generation = self.queue.generation();
++        let task_source = self
++            .global()
++            .task_manager()
++            .codec_task_source()
++            .to_sendable();
++        Box::new(move |output| {
++            task_source.queue(task!(codec_output: move |cx| {
++                let Some(this) = VideoDecoderId::find(id) else {
++                    return;
++                };
++                if this.queue.generation() != generation {
++                    return;
++                }
++                match output {
++                    // Step 4.5 of running a control message to decode a chunk. If decoded outputs
++                    // is not empty, queue a task to run the Output VideoFrame algorithm with
++                    // decoded outputs.
++                    Ok(frame) => this.output_video_frame(cx, frame),
++                    // Step 4.2. If decoding results in an error, queue a task to run the Close
++                    // VideoDecoder algorithm with EncodingError and return.
++                    Err(error) => {
++                        let _ = this.close_video_decoder(
++                            cx,
++                            DOMErrorName::EncodingError,
++                            &format!("Decoding failed: {}", error.0),
++                        );
++                    },
++                }
++            }));
++        })
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#process-the-control-message-queue>
++    fn process_control_message_queue(&self) {
++        while let Some(message) = self.queue.next_message() {
++            match message {
++                ControlMessage::Configure(config) => {
++                    // Step 1. Assign true to [[message queue blocked]].
++                    self.queue.set_blocked(true);
++
++                    // Step 2. Enqueue the following steps to [[codec work queue]]
++                    let configure =
++                        self.codec_callback(move |this, cx| this.configure_codec(cx, config));
++                    match self.decoder.borrow_mut().take() {
++                        // Output all of the frames of the previous configuration first.
++                        Some(decoder) => decoder.flush(configure),
++                        None => configure(),
++                    }
++                },
++                ControlMessage::Decode(chunk) => self.decode_chunk(chunk),
++                ControlMessage::Flush => {
++                    // Step 1. Enqueue the following steps to the [[codec work queue]]
++                    // Step 1.1. Signal [[codec implementation]] to emit all internal pending
++                    // outputs.
++                    // Step 1.2. Let decoded outputs be a list of decoded video data outputs
++                    // emitted by [[codec implementation]].
++                    // Step 1.3. Queue a task to perform these steps
++                    // NOTE: Every output has its own task before this one.
++                    if let Some(decoder) = &*self.decoder.borrow() {
++                        decoder.flush(self.codec_callback(|this, cx| this.queue.finish_flush(cx)));
++                    }
++                },
++            }
++        }
++    }
++
++    /// Step 2 of running a control message to configure the decoder.
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-configure>
++    fn configure_codec(&self, cx: &mut JSContext, config: Option<ActiveConfig>) {
++        // Step 2.1. Let supported be the result of running the Check Configuration Support
++        // algorithm with config.
++        // Step 2.3. If needed, assign [[codec implementation]] with an implementation supporting
++        // config.
++        // Step 2.4. Configure [[codec implementation]] with config.
++        let decoder = config.and_then(|config| {
++            ServoMedia::get().create_video_decoder(&config.decoder, self.output_callback())
++        });
++
++        // Step 2.2. If supported is false, queue a task to run the Close VideoDecoder algorithm
++        // with NotSupportedError and abort these steps.
++        if decoder.is_none() {
++            let _ = self.close_video_decoder(
++                cx,
++                DOMErrorName::NotSupportedError,
++                "The video configuration is not supported",
++            );
++            return;
++        }
++        *self.decoder.borrow_mut() = decoder;
++
++        // Step 2.5. Assign config to [[active decoder config]].
++        self.active_config.set(config);
++
++        // Step 2.6.1. Assign false to [[message queue blocked]].
++        self.queue.set_blocked(false);
++
++        // Step 2.6.2. Queue a task to Process the control message queue.
++        self.codec_callback(|this, _| this.process_control_message_queue())();
++    }
++
++    /// Running a control message to decode a chunk, when the codec is not saturated.
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-decode>
++    fn decode_chunk(&self, chunk: SerializableEncodedChunk) {
++        // Step 1. If [[codec saturated]] equals true, return "not processed".
++        // NOTE: The queue does not return this message then.
++
++        // Step 2. If decoding chunk will cause the [[codec implementation]] to become saturated,
++        // assign true to [[codec saturated]].
++        let chunks_in_decoder = self.chunks_in_decoder.get() + 1;
++        self.chunks_in_decoder.set(chunks_in_decoder);
++        self.queue
++            .set_saturated(chunks_in_decoder >= MAX_CHUNKS_IN_DECODER);
++
++        // Step 3. Decrement [[decodeQueueSize]] and run the Schedule Dequeue Event algorithm.
++        self.queue.decrement_size();
++        self.schedule_dequeue_event();
++
++        // Step 4. Enqueue the following steps to the [[codec work queue]]
++        // Step 4.1. Attempt to use [[codec implementation]] to decode the chunk.
++        if let Some(decoder) = &*self.decoder.borrow() {
++            decoder.decode(
++                video_codec::EncodedVideoChunk {
++                    is_key: chunk.is_key,
++                    timestamp: chunk.timestamp,
++                    duration: chunk.duration,
++                    data: chunk.data,
++                },
++                self.codec_callback(|this, _| {
++                    // Step 4.3. If [[codec saturated]] equals true and [[codec implementation]] is
++                    // no longer saturated, queue a task to perform the following steps
++                    this.chunks_in_decoder.set(this.chunks_in_decoder.get() - 1);
++                    // Step 4.3.1. Assign false to [[codec saturated]].
++                    this.queue.set_saturated(false);
++                    // Step 4.3.2. Process the control message queue.
++                    this.process_control_message_queue();
++                }),
++            );
++        }
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#output-videoframes>
++    fn output_video_frame(&self, cx: &mut JSContext, output: DecodedVideoFrame) {
++        let Some(config) = self.active_config.get() else {
++            return;
++        };
++
++        // Step 1.1. Let timestamp and duration be the timestamp and duration from the
++        // EncodedVideoChunk associated with output.
++        // Step 1.4. Let colorSpace be the VideoColorSpace for output as detected by the codec
++        // implementation.
++        let mut data = output.data;
++
++        // Step 1.5. If colorSpace exists in the [[active decoder config]], assign its value to
++        // colorSpace. In that case, User Agents MAY replace null members of colorSpace with the
++        // corresponding values detected by the codec implementation.
++        if let Some(color_space) = config.color_space {
++            let detected = data.color_space;
++            data.color_space = pixels::VideoColorSpace {
++                primaries: color_space.primaries.or(detected.primaries),
++                transfer: color_space.transfer.or(detected.transfer),
++                matrix: color_space.matrix.or(detected.matrix),
++                full_range: color_space.full_range.or(detected.full_range),
++            };
++        }
++
++        // Step 1.6. Assign the values of rotation and flip to rotation and flip respectively.
++        data.rotation = config.rotation;
++        data.flip = config.flip;
++
++        // Step 1.2. Let displayAspectWidth and displayAspectHeight be undefined.
++        // Step 1.3. If displayAspectWidth and displayAspectHeight exist in the [[active decoder
++        // config]], assign their values to displayAspectWidth and displayAspectHeight respectively.
++        if let Some(display_aspect) = config.display_aspect {
++            data.display_size = grow_to_aspect_ratio(data.visible_rect.size, display_aspect);
++        }
++        // The display size is the size after the rotation.
++        // <https://www.w3.org/TR/webcodecs/#display-size>
++        data.display_size = rotate_size(data.display_size, config.rotation);
++
++        // Step 1.7. Let frame be the result of running the Create a VideoFrame algorithm.
++        let frame = VideoFrame::new(
++            cx,
++            &self.global(),
++            None,
++            data,
++            output.timestamp,
++            output.duration,
++        );
++
++        // Step 1.8. Invoke [[output callback]] with frame.
++        let callback = self.output_callback.root(cx);
++        let _ = callback.Call__(cx, &frame, ExceptionHandling::Report);
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#videodecoder-schedule-dequeue-event>
++    fn schedule_dequeue_event(&self) {
++        // Step 1. If [[dequeue event scheduled]] equals true, return.
++        // Step 2. Assign true to [[dequeue event scheduled]].
++        if !self.queue.start_dequeue_event() {
++            return;
++        }
++
++        // Step 3. Queue a task to run the following steps
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .codec_task_source()
++            .queue(task!(dequeue_event: move |cx| {
++                let this = this.root();
++                // Step 3.1. Fire a simple event named dequeue at this.
++                this.upcast::<EventTarget>().fire_event(cx, Atom::from("dequeue"));
++                // Step 3.2. Assign false to [[dequeue event scheduled]].
++                this.queue.finish_dequeue_event();
++            }));
++    }
++
++    /// Returns the exception that pending flushes were rejected with.
++    ///
++    /// <https://www.w3.org/TR/webcodecs/#reset-videodecoder>
++    fn reset_video_decoder(
++        &self,
++        cx: &mut JSContext,
++        error_name: DOMErrorName,
++        message: &str,
++    ) -> Fallible<DomRoot<DOMException>> {
++        // Step 1. If state is "closed", throw an InvalidStateError.
++        // Step 2. Set state to "unconfigured".
++        // Step 3. Signal [[codec implementation]] to cease producing output for the previous
++        // configuration.
++        // Step 4. Remove all control messages from the [[control message queue]].
++        // Step 5. If [[decodeQueueSize]] is greater than zero:
++        // Step 5.1. Set [[decodeQueueSize]] to zero.
++        let needs_dequeue_event = self.queue.reset()?;
++        *self.decoder.borrow_mut() = None;
++        self.chunks_in_decoder.set(0);
++        if needs_dequeue_event {
++            // Step 5.2. Run the Schedule Dequeue Event algorithm.
++            self.schedule_dequeue_event();
++        }
++
++        // Step 6. For each promise in [[pending flush promises]]:
++        // Step 6.1. Reject promise with exception.
++        // Step 6.2. Remove promise from [[pending flush promises]].
++        let exception =
++            DOMException::new_with_custom_message(cx, &self.global(), error_name, message.into());
++        for promise in self.queue.take_flush_promises(cx) {
++            promise.reject_native(cx, &exception);
++        }
++        Ok(exception)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#close-videodecoder>
++    fn close_video_decoder(
++        &self,
++        cx: &mut JSContext,
++        error_name: DOMErrorName,
++        message: &str,
++    ) -> ErrorResult {
++        // Step 1. Run the Reset VideoDecoder algorithm with exception.
++        // Step 3. Clear [[codec implementation]] and release associated system resources.
++        // NOTE: Resetting already does that.
++        let exception = self.reset_video_decoder(cx, error_name, message)?;
++
++        // Step 2. Set state to "closed".
++        self.queue.close();
++
++        // Step 4. If exception is not an AbortError DOMException, invoke the [[error callback]]
++        // with exception.
++        if error_name != DOMErrorName::AbortError {
++            let callback = self.error_callback.root(cx);
++            let _ = callback.Call__(cx, &exception, ExceptionHandling::Report);
++        }
++        Ok(())
++    }
++}
++
++impl VideoDecoderMethods<crate::DomTypeHolder> for VideoDecoder {
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-videodecoder>
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        init: &VideoDecoderInit,
++    ) -> DomRoot<VideoDecoder> {
++        let decoder = reflect_weak_referenceable_dom_object_with_proto(
++            cx,
++            Rc::new(VideoDecoder::new_inherited(init)),
++            global,
++            proto,
++        );
++        decoder.id.register(&decoder);
++        decoder
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-state>
++    fn State(&self) -> CodecState {
++        self.queue.state()
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-decodequeuesize>
++    fn DecodeQueueSize(&self) -> u32 {
++        self.queue.size()
++    }
++
++    // <https://www.w3.org/TR/webcodecs/#dom-videodecoder-ondequeue>
++    event_handler!(dequeue, GetOndequeue, SetOndequeue);
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-configure>
++    fn Configure(&self, cx: &mut JSContext, config: &VideoDecoderConfig) -> ErrorResult {
++        // Step 1. If config is not a valid VideoDecoderConfig, throw a TypeError.
++        check_valid_config(cx, config)?;
++
++        // Step 2. If [[state]] is "closed", throw an InvalidStateError.
++        // Step 3. Set [[state]] to "configured".
++        // Step 4. Set [[key chunk required]] to true.
++        // Step 5. Queue a control message to configure the decoder with config.
++        let config = parse_config(config);
++        self.queue.configure(config)?;
++        self.codec.set(config.map(|config| config.decoder.codec));
++
++        // Step 6. Process the control message queue.
++        self.process_control_message_queue();
++        Ok(())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-decode>
++    fn Decode(&self, chunk: &EncodedVideoChunk) -> ErrorResult {
++        // Step 1. If [[state]] is not "configured", throw an InvalidStateError.
++        // Step 2. If [[key chunk required]] is true, check that chunk is a key chunk.
++        // Step 3. Increment [[decodeQueueSize]].
++        // Step 4. Queue a control message to decode the chunk.
++        self.queue.decode(chunk.chunk().clone(), |data| {
++            self.codec
++                .get()
++                .is_none_or(|codec| is_key_chunk(codec, data))
++        })?;
++
++        // Step 5. Process the control message queue.
++        self.process_control_message_queue();
++        Ok(())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-flush>
++    fn Flush(&self, cx: &mut JSContext) -> RootedPromise {
++        // Step 1. If [[state]] is not "configured", return a promise rejected with
++        // InvalidStateError DOMException.
++        // Step 2. Set [[key chunk required]] to true.
++        // Step 3. Let promise be a new Promise.
++        // Step 4. Append promise to [[pending flush promises]].
++        // Step 5. Queue a control message to flush the codec with promise.
++        let promise = self.queue.flush(cx, &self.global());
++
++        // Step 6. Process the control message queue.
++        self.process_control_message_queue();
++
++        // Step 7. Return promise.
++        promise
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-reset>
++    fn Reset(&self, cx: &mut JSContext) -> ErrorResult {
++        self.reset_video_decoder(cx, DOMErrorName::AbortError, "The decoder was reset")
++            .map(|_| ())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-close>
++    fn Close(&self, cx: &mut JSContext) -> ErrorResult {
++        self.close_video_decoder(cx, DOMErrorName::AbortError, "The decoder was closed")
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videodecoder-isconfigsupported>
++    fn IsConfigSupported(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        config: &VideoDecoderConfig,
++    ) -> RootedPromise {
++        // Step 2. Let p be a new Promise.
++        let promise = Promise::new(cx, global);
++
++        // Step 1. If config is not a valid VideoDecoderConfig, return a promise rejected with
++        // TypeError.
++        if let Err(error) = check_valid_config(cx, config) {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 4.1. Let supported be the result of running the Check Configuration Support
++        // algorithm with config.
++        let supported = parse_config(config)
++            .is_some_and(|config| ServoMedia::get().is_video_decoder_supported(&config.decoder));
++
++        // Step 4.2. Queue a task to run the following steps
++        // NOTE: The members of config are copied now, since script can change the description
++        // before the task runs.
++        let codec = String::from(config.codec.str());
++        let description = config
++            .description
++            .as_ref()
++            .map(|description| get_buffer_source_copy(description.into()));
++        let coded_width = config.codedWidth;
++        let coded_height = config.codedHeight;
++        let display_aspect_width = config.displayAspectWidth;
++        let display_aspect_height = config.displayAspectHeight;
++        let color_space: Option<pixels::VideoColorSpace> =
++            config.colorSpace.as_ref().map(Convert::convert);
++        let hardware_acceleration = config.hardwareAcceleration;
++        let optimize_for_latency = config.optimizeForLatency;
++        let rotation = config.rotation;
++        let flip = config.flip;
++        let trusted_promise = TrustedPromise::new(&promise);
++        global.task_manager().codec_task_source().queue(
++            task!(resolve_is_config_supported: move |cx| {
++                let promise = trusted_promise.root(cx);
++                let mut realm = enter_auto_realm(cx, &*promise);
++                let cx = &mut realm.current_realm();
++
++                // Step 4.2.1. Let decoderSupport be a newly constructed VideoDecoderSupport
++                // Step 4.2.1.1. Set config to the result of running the Clone Configuration
++                // algorithm with config.
++                let description = match description {
++                    Some(bytes) => {
++                        rooted!(&in(cx) let mut buffer = std::ptr::null_mut::<JSObject>());
++                        let Ok(buffer) =
++                            create_buffer_source::<ArrayBufferU8>(cx, &bytes, buffer.handle_mut())
++                        else {
++                            promise.reject_error(cx, Error::JSFailed);
++                            return;
++                        };
++                        Some(ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer))
++                    },
++                    None => None,
++                };
++                let decoder_support = RootedTraceableBox::new(VideoDecoderSupport {
++                    config: Some(VideoDecoderConfig {
++                        codec: DOMString::from(codec),
++                        description,
++                        codedWidth: coded_width,
++                        codedHeight: coded_height,
++                        displayAspectWidth: display_aspect_width,
++                        displayAspectHeight: display_aspect_height,
++                        colorSpace: color_space.map(Convert::convert),
++                        hardwareAcceleration: hardware_acceleration,
++                        optimizeForLatency: optimize_for_latency,
++                        rotation,
++                        flip,
++                    }),
++                    // Step 4.2.1.2. Set supported to supported.
++                    supported: Some(supported),
++                });
++
++                // Step 4.2.2. Resolve p with decoderSupport.
++                promise.resolve_native(cx, &decoder_support);
++            }),
++        );
++
++        // Step 5. Return p.
++        promise
++    }
++}
++
++/// Identifies a [`VideoDecoder`] in functions that can run on other threads, but should not keep it
++/// alive. [`WeakRef`] can only be used on the thread of the object.
++#[derive(JSTraceable, MallocSizeOf)]
++struct VideoDecoderId(u64);
++
++thread_local! {
++    static VIDEO_DECODERS: RefCell<FxHashMap<u64, WeakRef<VideoDecoder>>> = Default::default();
++}
++
++impl VideoDecoderId {
++    fn new() -> Self {
++        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
++        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
++    }
++
++    fn register(&self, decoder: &VideoDecoder) {
++        VIDEO_DECODERS.with_borrow_mut(|decoders| {
++            decoders.insert(self.0, WeakRef::new(decoder));
++        });
++    }
++
++    fn find(id: u64) -> Option<DomRoot<VideoDecoder>> {
++        VIDEO_DECODERS.with_borrow(|decoders| decoders.get(&id)?.root())
++    }
++}
++
++impl Drop for VideoDecoderId {
++    fn drop(&mut self) {
++        // This fails if the thread is shutting down.
++        let _ = VIDEO_DECODERS.try_with(|decoders| decoders.borrow_mut().remove(&self.0));
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#valid-videodecoderconfig>
++fn check_valid_config(cx: &mut JSContext, config: &VideoDecoderConfig) -> ErrorResult {
++    // Step 1. If codec is empty after stripping leading and trailing ASCII whitespace, return
++    // false.
++    if config
++        .codec
++        .str()
++        .chars()
++        .all(|character| character.is_ascii_whitespace())
++    {
++        return Err(Error::Type(c"codec must not be empty".to_owned()));
++    }
++
++    // Step 2. If one of codedWidth or codedHeight is provided but the other isn't, return false.
++    // Step 3. If codedWidth = 0 or codedHeight = 0, return false.
++    if !is_valid_size(config.codedWidth, config.codedHeight) {
++        return Err(Error::Type(
++            c"codedWidth and codedHeight must be both present and not 0".to_owned(),
++        ));
++    }
++
++    // Step 4. If one of displayAspectWidth or displayAspectHeight is provided but the other isn't,
++    // return false.
++    // Step 5. If displayAspectWidth = 0 or displayAspectHeight = 0, return false.
++    if !is_valid_size(config.displayAspectWidth, config.displayAspectHeight) {
++        return Err(Error::Type(
++            c"displayAspectWidth and displayAspectHeight must be both present and not 0".to_owned(),
++        ));
++    }
++
++    // Step 6. If description is detached, return false.
++    if let Some(description) = &config.description &&
++        is_buffer_source_detached(cx, description)
++    {
++        return Err(Error::Type(c"description must not be detached".to_owned()));
++    }
++
++    // Step 7. Return true.
++    Ok(())
++}
++
++/// Whether both dimensions are missing, or both are present and not 0.
++fn is_valid_size(width: Option<u32>, height: Option<u32>) -> bool {
++    match (width, height) {
++        (None, None) => true,
++        (Some(width), Some(height)) => width != 0 && height != 0,
++        _ => false,
++    }
++}
++
++/// Returns `None` if the codec string is not supported. The media backend decides whether the rest
++/// is supported.
++///
++/// <https://www.w3.org/TR/webcodecs/#check-configuration-support>
++fn parse_config(config: &VideoDecoderConfig) -> Option<ActiveConfig> {
++    // NOTE: None of these codecs use the description.
++    let (codec, format) = parse_codec_string(&config.codec.str())?;
++    Some(ActiveConfig {
++        decoder: video_codec::VideoDecoderConfig {
++            codec,
++            format,
++            hardware_acceleration: match config.hardwareAcceleration {
++                HardwareAcceleration::No_preference => {
++                    video_codec::HardwareAcceleration::NoPreference
++                },
++                HardwareAcceleration::Prefer_hardware => {
++                    video_codec::HardwareAcceleration::PreferHardware
++                },
++                HardwareAcceleration::Prefer_software => {
++                    video_codec::HardwareAcceleration::PreferSoftware
++                },
++            },
++            optimize_for_latency: config.optimizeForLatency,
++        },
++        display_aspect: config
++            .displayAspectWidth
++            .zip(config.displayAspectHeight)
++            .map(Size2D::from),
++        color_space: config.colorSpace.as_ref().map(Convert::convert),
++        rotation: parse_rotation(*config.rotation),
++        flip: config.flip,
++    })
++}
++
++/// Increase the width or height of `size` until it has the aspect ratio of `aspect`.
++///
++/// Step 1.8 of <https://www.w3.org/TR/webcodecs/#create-a-videoframe>
++fn grow_to_aspect_ratio(size: Size2D<u32>, aspect: Size2D<u32>) -> Size2D<u32> {
++    let (size, aspect) = (size.to_u64(), aspect.to_u64());
++    let divide = |dividend: u64, divisor: u64| {
++        let quotient = (dividend + divisor / 2) / divisor;
++        quotient.try_into().unwrap_or(u32::MAX)
++    };
++    // The product of two `u32`, plus half of another one, always fits.
++    let (width, height) = (size.width * aspect.height, size.height * aspect.width);
++    if width < height {
++        Size2D::new(divide(height, aspect.height), size.height as u32)
++    } else {
++        Size2D::new(size.width as u32, divide(width, aspect.width))
++    }
++}
+diff --git a/components/script/dom/webcodecs/videoframe.rs b/components/script/dom/webcodecs/videoframe.rs
+index f25782e8b32326aa7d896f2b603fc685927904c4..ee66ae408a30790076afad31a5ef24ee35509d7f 100644
+--- a/components/script/dom/webcodecs/videoframe.rs
++++ b/components/script/dom/webcodecs/videoframe.rs
+@@ -324,7 +324,7 @@ fn parse_display_size(width: Option<u32>, height: Option<u32>) -> Fallible<Optio
+ }
+ 
+ /// <https://www.w3.org/TR/webcodecs/#videoframe-parse-rotation>
+-fn parse_rotation(rotation: f64) -> u16 {
++pub(super) fn parse_rotation(rotation: f64) -> u16 {
+     // Step 1. Let alignedRotation be the nearest multiple of 90 to rotation, rounding ties towards
+     // positive infinity.
+     // Step 2. Let fullTurns be the greatest multiple of 360 less than or equal to alignedRotation.
+@@ -340,7 +340,7 @@ fn parse_rotation(rotation: f64) -> u16 {
+ }
+ 
+ /// Swaps the dimensions of `size` if `rotation` is 90 or 270.
+-fn rotate_size(size: Size2D<u32>, rotation: u16) -> Size2D<u32> {
++pub(super) fn rotate_size(size: Size2D<u32>, rotation: u16) -> Size2D<u32> {
+     match rotation {
+         90 | 270 => Size2D::new(size.height, size.width),
+         _ => size,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index e01131f88f2c80278a4cecb84e38f4758d13322c..0f7122a3de407b96e97560a336a381da971a9de4 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2534,6 +2534,11 @@ DOMInterfaces = {
+     'cx': ['StartTime', 'Duration'],
+ },
+ 
++'VideoDecoder': {
++    'cx': ['Close', 'Configure', 'Flush', 'IsConfigSupported', 'Reset'],
++    'weakReferenceable': True,
++},
++
+ 'VideoFrame': {
+     'cx': ['Clone', 'ColorSpace', 'GetCodedRect', 'GetVisibleRect'],
+     'realm': ['CopyTo'],
+diff --git a/components/script_bindings/webidls/VideoDecoder.webidl b/components/script_bindings/webidls/VideoDecoder.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a953e669e3199d8c99b5f05a7f069cf76b3716d
+--- /dev/null
++++ b/components/script_bindings/webidls/VideoDecoder.webidl
+@@ -0,0 +1,57 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://www.w3.org/TR/webcodecs/#videodecoder-interface
++
++[Exposed=(Window,DedicatedWorker), SecureContext, Pref="dom_webcodecs_enabled"]
++interface VideoDecoder : EventTarget {
++  constructor(VideoDecoderInit init);
++
++  readonly attribute CodecState state;
++  readonly attribute unsigned long decodeQueueSize;
++  attribute EventHandler ondequeue;
++
++  [Throws] undefined configure(VideoDecoderConfig config);
++  [Throws] undefined decode(EncodedVideoChunk chunk);
++  Promise<undefined> flush();
++  [Throws] undefined reset();
++  [Throws] undefined close();
++
++  static Promise<VideoDecoderSupport> isConfigSupported(VideoDecoderConfig config);
++};
++
++dictionary VideoDecoderInit {
++  required VideoFrameOutputCallback output;
++  required WebCodecsErrorCallback error;
++};
++
++callback VideoFrameOutputCallback = undefined(VideoFrame output);
++
++// https://www.w3.org/TR/webcodecs/#video-decoder-support
++dictionary VideoDecoderSupport {
++  boolean supported;
++  VideoDecoderConfig config;
++};
++
++// https://www.w3.org/TR/webcodecs/#video-decoder-config
++dictionary VideoDecoderConfig {
++  required DOMString codec;
++  /*AllowShared*/BufferSource description;
++  [EnforceRange] unsigned long codedWidth;
++  [EnforceRange] unsigned long codedHeight;
++  [EnforceRange] unsigned long displayAspectWidth;
++  [EnforceRange] unsigned long displayAspectHeight;
++  VideoColorSpaceInit colorSpace;
++  HardwareAcceleration hardwareAcceleration = "no-preference";
++  boolean optimizeForLatency = false;
++  double rotation = 0;
++  boolean flip = false;
++};
++
++// https://www.w3.org/TR/webcodecs/#hardware-acceleration
++enum HardwareAcceleration {
++  "no-preference",
++  "prefer-hardware",
++  "prefer-software"
++};

@@ -1,1 +1,0 @@
-**Refresh hover when the hit target changes at the same point.** Keep the hovered parent when its child is removed, then process boundary events before suppressing duplicate mouse movement. Drop this patch when upstream handles a replacement under the pointer without an extra move event.
