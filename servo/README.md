@@ -934,14 +934,13 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
 852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
 853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
-854. **Clear hover from the ancestors of removed elements.** They kept `:hover` because the hover target no longer led to them. Set the state again if the target returns under other ancestors.
-855. **Update hover when layout changes under a stationary pointer.** Hit test the last pointer position after each new frame and fire the boundary events without a move event. See [boundary events caused by layout changes](https://w3c.github.io/pointerevents/#boundary-events-caused-by-layout-changes).
-856. **Hide file pickers in the order they were shown.** Send the hide request through the file manager thread, like the show request, so that it cannot arrive first and leave the picker open.
-857. **Tell Paint about frames on their initial document.** A frame that stays on its initial `about:blank` never navigates, so Paint did not know its parent.
-858. **Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.
-859. **Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
-860. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
-861. **Keep WebDriver input state for each window.** A button left pressed in a closed window made the next press in another window a no-op.
+854. **Hide file pickers in the order they were shown.** Send the hide request through the file manager thread, like the show request, so that it cannot arrive first and leave the picker open.
+855. **Tell Paint about frames on their initial document.** A frame that stays on its initial `about:blank` never navigates, so Paint did not know its parent.
+856. **Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.
+857. **Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
+858. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
+859. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
+860. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
