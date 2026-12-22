@@ -372,4 +372,3 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [singleoption](focused/singleoption.json.gz) | 5 / 6 (83.33%) | 6 / 6 (100.00%) | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 0 |
 | [objectname](focused/objectname.json.gz) | 3 / 10 (30.00%) | 4 / 10 (40.00%) | 1 | 0 | 0 | 0 | 39 | 0 | 0 | 0 |
 | [visibleanchor](focused/visibleanchor.json.gz) | 17 / 22 (77.27%) | 19 / 22 (86.36%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| [expectlink](focused/expectlink.json.gz) | 554 / 773 (71.67%) | 588 / 773 (76.07%) | 34 | 0 | 25 | 0 | 36 | 0 | 0 | 0 |
