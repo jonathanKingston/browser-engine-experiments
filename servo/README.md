@@ -914,6 +914,9 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 831. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
 832. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
 833. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
+834. **Ignore box damage below an element that was not rendered.** Rebuilding the root box without running layout left the root element at 0 by 0 pixels.
+835. **Rebuild absolute fragments when their padding or margins change.** A cached layout of the contents reused the old box when only its content size matched.
+836. **Only treat editable elements as removeFormat candidates.** An editing host such as `<b contenteditable>` is not editable itself. The command removed it, or never returned.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1220,6 +1223,10 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 Stages 826–833 fix bugs that the [fuzzer](results/fuzz/README.md) found by comparing the layout after script changes with a fresh one. They were first built one at a time on stage 566. The 13 reduced pages and seven smaller ones went from three passing after the first patch to all 20 after the last, and no page that passed at one stage failed at a later one. The patches are unchanged since. On stage 825, 13 of the 15 saved pages still fail. All 15 pass at stage 833.
 
 On 4,130 WPT pages for tables, sizing, columns, MathML, canvas, iframes and other areas the patches touch, stages 825 and 833 each pass 3,371 pages and one more assertion passes at stage 833. This pair was measured on Linux x86-64, unlike the macOS pairs around it. `contain-intrinsic-size/auto-007` is a real gain: it failed eight repeats without the patches and passed eight with them. `caption-orthogonal-margin-in-table-block-axis` is the one loss. It fails now and then with or without the patches. In 57 loads each of a copy of the page, one caption margin was briefly 4px short 17 times at stage 825 and 10 times at stage 833, only when the Ahem font was served without a delay.
+
+A second round led to stages 834–836. Each was built separately on the eight stages above, before the move to `875075355c`. Every stage fixed only its own reduced pages.
+
+On 2,026 WPT pages for positioning, display, CSSOM View, anchor positioning, popovers and editing, stages 833 and 836 each pass 1,372, with the same result for every assertion. This pair was also measured on Linux x86-64.
 
 ### Source formatting and measured revisions
 
