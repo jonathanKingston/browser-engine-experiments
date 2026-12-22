@@ -1406,6 +1406,15 @@ The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) u
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
+### Stages 856–858
+
+The [matched pair](results/focused/framesandbox.json.gz) compares stages 855 and 858 on 1,352 pages covering navigation, history, iframes, objects and user activation, on Ubuntu 24.04 x86_64. Three pages gained a pass and two lost one. The three gains are `back-forward-multiple-frames.html` and two Navigation API tests of `dispose` events in child frames. Each passed five of five repeats with these stages and none without.
+
+* `html/browsers/history/the-history-interface/001.html` lost its pass in the pair. It then failed two of five repeats on both builds.
+* `html/browsers/windows/consume-user-activation/window-open.html` recorded a `CRASH` after 22 seconds, with no panic in the log. It then passed 20 of 20 repeats on both builds.
+* `same-document-refresh.html` passed on both sides of the pair, so it shows no gain there. On the 852-stage series it failed 10 of 25 runs without stage 856 and none of 29 with it.
+* `window-open-multi-global.html` and `consumption-sameorigin.html` still time out now and then. WebDriver can click before the target has painted, and the click is lost.
+
 ## Full run through stage 819
 
 The [scrollsettle report](results/full/scrollsettle.json.xz) covers the same 128,648 URLs as stage 638, with no missing or extra URLs. Servo passes 100,847 pages, or 78.39%. Of the 95,184 pages both stable Chrome and Safari pass, Servo passes 86,389, or 90.76%.
