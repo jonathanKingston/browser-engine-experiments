@@ -1,0 +1,1464 @@
+Subject: [PATCH] servo: Exchange WebRTC session descriptions and ICE candidates
+
+diff --git a/components/script/dom/webrtc/rtcpeerconnection.rs b/components/script/dom/webrtc/rtcpeerconnection.rs
+index f75724a4675901762930af896147b90daaabc1eb..0be5b7adb5c35001846775ef8c230227cf3e2811 100644
+--- a/components/script/dom/webrtc/rtcpeerconnection.rs
++++ b/components/script/dom/webrtc/rtcpeerconnection.rs
+@@ -20,21 +20,24 @@ use servo_media::ServoMedia;
+ use servo_media::streams::MediaStreamType;
+ use servo_media::streams::registry::MediaStreamId;
+ use servo_media::webrtc::{
+-    DataChannelEvent, DataChannelId, DataChannelInit, DataChannelState, GatheringState,
+-    IceCandidate, IceConnectionState, SdpType, SessionDescription, SignalingState,
+-    WebRtcController, WebRtcSignaller,
++    DataChannelEvent, DataChannelId, DataChannelInit, DataChannelState, DescriptionState,
++    DescriptionType, GatheringState, IceCandidate, IceConnectionState, PeerConnectionState,
++    SdpType, SessionDescription, SignalingState, WebRtcController, WebRtcError, WebRtcSignaller,
+ };
+ use servo_url::ServoUrl;
++use stylo_atoms::Atom;
+ 
+ use crate::conversions::Convert;
+ use crate::dom::bindings::codegen::Bindings::RTCDataChannelBinding::RTCDataChannelInit;
++use crate::dom::bindings::codegen::Bindings::RTCErrorBinding::{RTCErrorDetailType, RTCErrorInit};
+ use crate::dom::bindings::codegen::Bindings::RTCIceCandidateBinding::RTCIceCandidateInit;
+ use crate::dom::bindings::codegen::Bindings::RTCPeerConnectionBinding::{
+     RTCAnswerOptions, RTCConfiguration, RTCIceConnectionState, RTCIceGatheringState,
+-    RTCOfferOptions, RTCPeerConnectionMethods, RTCRtpTransceiverInit, RTCSignalingState,
++    RTCOfferOptions, RTCPeerConnectionMethods, RTCPeerConnectionState, RTCRtpTransceiverInit,
++    RTCSignalingState,
+ };
+ use crate::dom::bindings::codegen::Bindings::RTCSessionDescriptionBinding::{
+-    RTCSdpType, RTCSessionDescriptionInit,
++    RTCLocalSessionDescriptionInit, RTCSdpType, RTCSessionDescriptionInit,
+ };
+ use crate::dom::bindings::codegen::UnionTypes::{
+     MediaStreamTrackOrString, USVStringOrUSVStringSequence,
+@@ -52,7 +55,7 @@ use crate::dom::mediastreamtrack::MediaStreamTrack;
+ use crate::dom::promise::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::rtcdatachannel::RTCDataChannel;
+ use crate::dom::rtcdatachannelevent::RTCDataChannelEvent;
+-use crate::dom::rtcerror::backend_error_message;
++use crate::dom::rtcerror::{RTCError, backend_error_message};
+ use crate::dom::rtcicecandidate::RTCIceCandidate;
+ use crate::dom::rtcpeerconnectioniceevent::RTCPeerConnectionIceEvent;
+ use crate::dom::rtcrtptransceiver::RTCRtpTransceiver;
+@@ -72,6 +75,8 @@ pub(crate) struct RTCPeerConnection {
+     configuration: DomRefCell<Option<RTCConfiguration>>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-isclosed>
+     is_closed: Cell<bool>,
++    /// <https://w3c.github.io/webrtc-pc/#dfn-negotiationneeded>
++    negotiation_needed: Cell<bool>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-operations>
+     operations: DomRefCell<VecDeque<ChainedOperation>>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-updatenegotiationneededflagonemptychain>
+@@ -80,22 +85,27 @@ pub(crate) struct RTCPeerConnection {
+     last_created_offer: DomRefCell<TracedDOMString>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-lastcreatedanswer>
+     last_created_answer: DomRefCell<TracedDOMString>,
++    /// Whether [[LastCreatedOffer]] and [[LastCreatedAnswer]] may no longer accurately represent
++    /// the system state.
++    last_created_descriptions_outdated: Cell<bool>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-signalingstate>
+     signaling_state: Cell<RTCSignalingState>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-iceconnectionstate>
+     ice_connection_state: Cell<RTCIceConnectionState>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-icegatheringstate>
+     ice_gathering_state: Cell<RTCIceGatheringState>,
++    /// <https://w3c.github.io/webrtc-pc/#dfn-connectionstate>
++    connection_state: Cell<RTCPeerConnectionState>,
++    /// <https://w3c.github.io/webrtc-pc/#dfn-pendinglocaldescription>
++    pending_local_description: MutNullableDom<RTCSessionDescription>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-currentlocaldescription>
+     current_local_description: MutNullableDom<RTCSessionDescription>,
++    /// <https://w3c.github.io/webrtc-pc/#dfn-pendingremotedescription>
++    pending_remote_description: MutNullableDom<RTCSessionDescription>,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-currentremotedescription>
+     current_remote_description: MutNullableDom<RTCSessionDescription>,
+-
+-    // Helps track state changes between the time createOffer/createAnswer
+-    // is called and resolved
+-    offer_answer_generation: Cell<u32>,
+-    offer_promises: DomRefCell<Vec<TracedPromise>>,
+-    answer_promises: DomRefCell<Vec<TracedPromise>>,
++    /// Whether the connection has created any [`RTCDataChannel`]s.
++    has_created_data_channel: Cell<bool>,
+     data_channels: DomRefCell<FxHashMap<DataChannelId, Dom<RTCDataChannel>>>,
+ }
+ 
+@@ -140,12 +150,12 @@ impl WebRtcSignaller for RTCSignaller {
+             }));
+     }
+ 
+-    fn update_signaling_state(&self, state: SignalingState) {
++    fn update_connection_state(&self, state: PeerConnectionState) {
+         let this = self.trusted.clone();
+         self.task_source
+-            .queue(task!(update_signaling_state: move |cx| {
++            .queue(task!(update_connection_state: move |cx| {
+                 let this = this.root();
+-                this.update_signaling_state(cx, state);
++                this.update_connection_state(cx, state);
+             }));
+     }
+ 
+@@ -164,7 +174,6 @@ impl WebRtcSignaller for RTCSignaller {
+         event: DataChannelEvent,
+         _: &WebRtcController,
+     ) {
+-        // XXX(ferjm) get label and options from channel properties.
+         let this = self.trusted.clone();
+         self.task_source
+             .queue(task!(on_data_channel_event: move |cx| {
+@@ -187,18 +196,21 @@ impl RTCPeerConnection {
+             controller: DomRefCell::new(None),
+             configuration: DomRefCell::new(None),
+             is_closed: Cell::new(false),
++            negotiation_needed: Cell::new(false),
+             operations: DomRefCell::new(VecDeque::new()),
+             update_negotiation_needed_flag_on_empty_chain: Cell::new(false),
+             last_created_offer: DomRefCell::new(TracedDOMString::default()),
+             last_created_answer: DomRefCell::new(TracedDOMString::default()),
++            last_created_descriptions_outdated: Cell::new(false),
+             signaling_state: Cell::new(RTCSignalingState::Stable),
+             ice_connection_state: Cell::new(RTCIceConnectionState::New),
+             ice_gathering_state: Cell::new(RTCIceGatheringState::New),
++            connection_state: Cell::new(RTCPeerConnectionState::New),
++            pending_local_description: MutNullableDom::new(None),
+             current_local_description: MutNullableDom::new(None),
++            pending_remote_description: MutNullableDom::new(None),
+             current_remote_description: MutNullableDom::new(None),
+-            offer_answer_generation: Cell::new(0),
+-            offer_promises: DomRefCell::new(vec![]),
+-            answer_promises: DomRefCell::new(vec![]),
++            has_created_data_channel: Cell::new(false),
+             data_channels: DomRefCell::new(FxHashMap::default()),
+         }
+     }
+@@ -450,6 +462,7 @@ impl RTCPeerConnection {
+         if self.is_closed.get() {
+             return;
+         }
++        self.add_local_candidate(cx, &candidate);
+         let candidate = RTCIceCandidate::new(
+             cx,
+             self.global().as_window(),
+@@ -469,18 +482,98 @@ impl RTCPeerConnection {
+         event.upcast::<Event>().fire(cx, self.upcast());
+     }
+ 
++    /// Add `candidate` to the local descriptions it belongs to.
++    fn add_local_candidate(&self, cx: &mut JSContext, candidate: &IceCandidate) {
++        for description in [
++            self.pending_local_description.get(),
++            self.current_local_description.get(),
++        ]
++        .into_iter()
++        .flatten()
++        {
++            description.add_candidate(cx, candidate);
++        }
++    }
++
++    /// The backend needs a negotiation, for reasons that [`Self::is_negotiation_needed`] doesn't
++    /// cover.
+     fn on_negotiation_needed(&self, cx: &mut JSContext) {
+-        if self.is_closed.get() {
++        if self.is_closed.get() || self.signaling_state.get() != RTCSignalingState::Stable {
+             return;
+         }
+-        let event = Event::new(
+-            cx,
+-            &self.global(),
+-            atom!("negotiationneeded"),
+-            EventBubbles::DoesNotBubble,
+-            EventCancelable::NotCancelable,
++        self.fire_negotiation_needed(cx);
++    }
++
++    /// <https://w3c.github.io/webrtc-pc/#dfn-update-the-negotiation-needed-flag>
++    fn update_negotiation_needed_flag(&self) {
++        // Step 1. If the length of connection.[[Operations]] is not 0, then set
++        // connection.[[UpdateNegotiationNeededFlagOnEmptyChain]] to true, and abort these steps.
++        if !self.operations.borrow().is_empty() {
++            self.update_negotiation_needed_flag_on_empty_chain.set(true);
++            return;
++        }
++
++        // Step 2. Queue a task to run the following steps:
++        let trusted_connection = Trusted::new(self);
++        self.global().task_manager().networking_task_source().queue(
++            task!(update_negotiation_needed_flag: move |cx| {
++                let connection = trusted_connection.root();
++
++                // Step 2.1. If connection.[[IsClosed]] is true, abort these steps.
++                if connection.is_closed.get() {
++                    return;
++                }
++
++                // Step 2.2. If the length of connection.[[Operations]] is not 0, then set
++                // connection.[[UpdateNegotiationNeededFlagOnEmptyChain]] to true, and abort these
++                // steps.
++                if !connection.operations.borrow().is_empty() {
++                    connection.update_negotiation_needed_flag_on_empty_chain.set(true);
++                    return;
++                }
++
++                // Step 2.3. If connection.[[SignalingState]] is not "stable", abort these steps.
++                if connection.signaling_state.get() != RTCSignalingState::Stable {
++                    return;
++                }
++
++                // Step 2.4. If the result of checking if negotiation is needed is false, clear the
++                // negotiation-needed flag by setting connection.[[NegotiationNeeded]] to false, and
++                // abort these steps.
++                if !connection.is_negotiation_needed() {
++                    connection.negotiation_needed.set(false);
++                    return;
++                }
++
++                connection.fire_negotiation_needed(cx);
++            }),
+         );
+-        event.upcast::<Event>().fire(cx, self.upcast());
++    }
++
++    /// Step 2.5 to 2.7 of
++    /// <https://w3c.github.io/webrtc-pc/#dfn-update-the-negotiation-needed-flag>
++    fn fire_negotiation_needed(&self, cx: &mut JSContext) {
++        // Step 2.5. If connection.[[NegotiationNeeded]] is already true, abort these steps.
++        // Step 2.6. Set connection.[[NegotiationNeeded]] to true.
++        if self.negotiation_needed.replace(true) {
++            return;
++        }
++
++        // Step 2.7. Fire an event named negotiationneeded at connection.
++        self.upcast::<EventTarget>()
++            .fire_event(cx, atom!("negotiationneeded"));
++    }
++
++    /// <https://w3c.github.io/webrtc-pc/#dfn-check-if-negotiation-is-needed>
++    fn is_negotiation_needed(&self) -> bool {
++        // TODO: Check the transceivers. The backend reports the changes to its streams.
++
++        // If connection has created any RTCDataChannels, and no m= section in description has been
++        // negotiated yet for data, return true.
++        self.has_created_data_channel.get() &&
++            self.current_local_description
++                .get()
++                .is_none_or(|description| !description.has_data_media_description())
+     }
+ 
+     fn on_add_stream(&self, cx: &mut JSContext, id: MediaStreamId, ty: MediaStreamType) {
+@@ -588,6 +681,9 @@ impl RTCPeerConnection {
+ 
+         // step 4
+         self.ice_gathering_state.set(state);
++        if state == RTCIceGatheringState::Complete {
++            self.add_local_candidate(cx, &IceCandidate::default());
++        }
+ 
+         // step 5
+         let event = Event::new(
+@@ -642,27 +738,61 @@ impl RTCPeerConnection {
+         event.upcast::<Event>().fire(cx, self.upcast());
+     }
+ 
+-    fn update_signaling_state(&self, cx: &mut JSContext, state: SignalingState) {
++    /// <https://www.w3.org/TR/webrtc/#update-the-connection-state>
++    fn update_connection_state(&self, cx: &mut JSContext, state: PeerConnectionState) {
++        // Step 1. If connection.[[IsClosed]] is true, abort these steps.
+         if self.is_closed.get() {
+             return;
+         }
+ 
+-        let state: RTCSignalingState = state.convert();
++        // Step 2. Let newState be the value of deriving a new state value as described by the
++        // RTCPeerConnectionState enum.
++        //
++        // NOTE: This is done by the backend.
++        let state: RTCPeerConnectionState = state.convert();
+ 
+-        if state == self.signaling_state.get() {
++        // Step 3. If connection.[[ConnectionState]] is equal to newState, abort these steps.
++        if state == self.connection_state.get() {
+             return;
+         }
+ 
+-        self.signaling_state.set(state);
++        // Step 4. Set connection.[[ConnectionState]] to newState.
++        self.connection_state.set(state);
+ 
+-        let event = Event::new(
+-            cx,
+-            &self.global(),
+-            atom!("signalingstatechange"),
+-            EventBubbles::DoesNotBubble,
+-            EventCancelable::NotCancelable,
+-        );
+-        event.upcast::<Event>().fire(cx, self.upcast());
++        // Step 5. Fire an event named connectionstatechange at connection.
++        self.upcast::<EventTarget>()
++            .fire_event(cx, Atom::from("connectionstatechange"));
++    }
++
++    /// Reject `promise` with the exception for `error`, as described in
++    /// <https://w3c.github.io/webrtc-pc/#set-description>.
++    fn reject_with_backend_error(
++        &self,
++        cx: &mut JSContext,
++        promise: &RootedPromise,
++        error: WebRtcError,
++    ) {
++        let error = match error {
++            WebRtcError::SdpSyntax(message) => {
++                let init = RTCErrorInit {
++                    errorDetail: RTCErrorDetailType::Sdp_syntax_error,
++                    receivedAlert: None,
++                    sctpCauseCode: None,
++                    sdpLineNumber: None,
++                    sentAlert: None,
++                };
++                let error = RTCError::new(cx, self.global().as_window(), &init, message.into());
++                promise.reject_native(cx, &error);
++                return;
++            },
++            WebRtcError::InvalidAccess(message) => Error::InvalidAccess(Some(message)),
++            WebRtcError::InvalidModification(message) => Error::InvalidModification(Some(message)),
++            WebRtcError::InvalidState(message) => Error::InvalidState(Some(message)),
++            WebRtcError::Backend(message) | WebRtcError::Operation(message) => {
++                Error::Operation(Some(message))
++            },
++        };
++        promise.reject_error(cx, error);
+     }
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dfn-creating-an-offer>
+@@ -759,12 +889,15 @@ impl RTCPeerConnection {
+                     let connection = trusted_connection.root();
+                     let promise = trusted_promise.root(cx);
+ 
++                    if connection.is_closed.get() {
++                        return;
++                    }
++
+                     // TODO: Sub-steps of Step 3.
+                     let session_description = match result {
+                         Ok(session_description) => session_description,
+                         Err(error) => {
+-                            let message = backend_error_message(error);
+-                            promise.reject_error(cx, Error::Operation(Some(message)));
++                            connection.reject_with_backend_error(cx, &promise, error);
+                             return;
+                         },
+                     };
+@@ -780,6 +913,7 @@ impl RTCPeerConnection {
+                     // Step 5. Set the [[LastCreatedOffer]] internal slot to sdpString.
+                     *connection.last_created_offer.safe_borrow_mut(cx) =
+                         session_description.sdp.into();
++                    connection.last_created_descriptions_outdated.set(false);
+ 
+                     // Step 6. Resolve p with offer.
+                     promise.resolve_native(cx, &offer);
+@@ -886,12 +1020,15 @@ impl RTCPeerConnection {
+                     let connection = trusted_connection.root();
+                     let promise = trusted_promise.root(cx);
+ 
++                    if connection.is_closed.get() {
++                        return;
++                    }
++
+                     // TODO: Sub-steps of Step 3.
+                     let session_description = match result {
+                         Ok(session_description) => session_description,
+                         Err(error) => {
+-                            let message = backend_error_message(error);
+-                            promise.reject_error(cx, Error::Operation(Some(message)));
++                            connection.reject_with_backend_error(cx, &promise, error);
+                             return;
+                         },
+                     };
+@@ -907,12 +1044,440 @@ impl RTCPeerConnection {
+                     // Step 5. Set the [[LastCreatedAnswer]] internal slot to sdpString.
+                     *connection.last_created_answer.safe_borrow_mut(cx) =
+                         session_description.sdp.into();
++                    connection.last_created_descriptions_outdated.set(false);
+ 
+                     // Step 6. Resolve p with answer.
+                     promise.resolve_native(cx, &answer);
+                 }))
+             }));
+     }
++
++    /// Whether a description of type `type_` can be applied in the current signaling state, as
++    /// described in [RFC9429] (section 5.5. and 5.6.).
++    fn is_valid_description_type(&self, side: DescriptionType, type_: RTCSdpType) -> bool {
++        let state = self.signaling_state.get();
++        match (side, type_) {
++            (DescriptionType::Local, RTCSdpType::Offer) => matches!(
++                state,
++                RTCSignalingState::Stable | RTCSignalingState::Have_local_offer
++            ),
++            (DescriptionType::Local, RTCSdpType::Answer | RTCSdpType::Pranswer) => matches!(
++                state,
++                RTCSignalingState::Have_remote_offer | RTCSignalingState::Have_local_pranswer
++            ),
++            (DescriptionType::Local, RTCSdpType::Rollback) => {
++                state == RTCSignalingState::Have_local_offer
++            },
++            (DescriptionType::Remote, RTCSdpType::Offer) => matches!(
++                state,
++                RTCSignalingState::Stable | RTCSignalingState::Have_remote_offer
++            ),
++            (DescriptionType::Remote, RTCSdpType::Answer | RTCSdpType::Pranswer) => matches!(
++                state,
++                RTCSignalingState::Have_local_offer | RTCSignalingState::Have_remote_pranswer
++            ),
++            (DescriptionType::Remote, RTCSdpType::Rollback) => {
++                state == RTCSignalingState::Have_remote_offer
++            },
++        }
++    }
++
++    /// Step 4 of <https://w3c.github.io/webrtc-pc/#dom-peerconnection-setlocaldescription>
++    fn set_local_description(
++        &self,
++        cx: &mut CurrentRealm,
++        promise_handler: &PromiseNativeHandler,
++        type_: Option<RTCSdpType>,
++        sdp: &str,
++    ) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        promise.append_native_handler(cx, promise_handler);
++
++        // Step 4.1. Let type be description.type if present, or "offer" if not present and
++        // connection.[[SignalingState]] is either "stable", "have-local-offer", or
++        // "have-remote-pranswer"; otherwise "answer".
++        let type_ = type_.unwrap_or(match self.signaling_state.get() {
++            RTCSignalingState::Stable |
++            RTCSignalingState::Have_local_offer |
++            RTCSignalingState::Have_remote_pranswer => RTCSdpType::Offer,
++            _ => RTCSdpType::Answer,
++        });
++
++        // NOTE: The specification checks this when applying the description, after Step 4.2 and
++        // 4.3, but the web platform tests expect the InvalidStateError to take precedence.
++        if !self.is_valid_description_type(DescriptionType::Local, type_) {
++            promise.reject_error(cx, invalid_description_type_error());
++            return promise;
++        }
++
++        let last_created_description = match type_ {
++            RTCSdpType::Offer => Some(&self.last_created_offer),
++            RTCSdpType::Answer | RTCSdpType::Pranswer => Some(&self.last_created_answer),
++            RTCSdpType::Rollback => None,
++        };
++        let sdp = match last_created_description {
++            // Step 4.4. If sdp is the empty string, and type is "offer", then run the following
++            // steps:
++            // Step 4.4.1. Set sdp to the value of connection.[[LastCreatedOffer]].
++            // Step 4.4.2. If sdp is the empty string, or if it no longer accurately represents the
++            // offerer's system state of connection, then let p be the result of creating an offer
++            // with connection, and return the result of reacting to p with a fulfillment step that
++            // sets the local session description indicated by its first argument.
++            //
++            // Step 4.5. If sdp is the empty string, and type is "answer" or "pranswer", then run
++            // the same steps with connection.[[LastCreatedAnswer]].
++            //
++            // NOTE: The backend creates a description when it is given an empty one.
++            Some(_) if sdp.is_empty() && self.last_created_descriptions_outdated.get() => {
++                String::new()
++            },
++            Some(last_created_description) if sdp.is_empty() => {
++                last_created_description.borrow().to_string()
++            },
++            // Step 4.2. If type is "offer", and sdp is not the empty string and not equal to
++            // connection.[[LastCreatedOffer]], then return a promise rejected with a newly created
++            // InvalidModificationError and abort these steps.
++            // Step 4.3. If type is "answer" or "pranswer", and sdp is not the empty string and not
++            // equal to connection.[[LastCreatedAnswer]], then return a promise rejected with a
++            // newly created InvalidModificationError and abort these steps.
++            Some(last_created_description) if *last_created_description.borrow() != *sdp => {
++                promise.reject_error(
++                    cx,
++                    Error::InvalidModification(Some(
++                        "The description is not the last created one".into(),
++                    )),
++                );
++                return promise;
++            },
++            Some(_) => sdp.to_owned(),
++            // The content of a rollback is ignored.
++            None => String::new(),
++        };
++
++        // Step 4.6. Return the result of setting the local session description indicated by {type,
++        // sdp}.
++        self.set_session_description(DescriptionType::Local, type_, sdp, None, &promise);
++        promise
++    }
++
++    /// Step 3 of <https://w3c.github.io/webrtc-pc/#dom-peerconnection-setremotedescription>
++    fn set_remote_description(
++        &self,
++        cx: &mut CurrentRealm,
++        promise_handler: &PromiseNativeHandler,
++        type_: RTCSdpType,
++        sdp: &str,
++    ) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        promise.append_native_handler(cx, promise_handler);
++
++        // Step 3.1. If description.type is "offer" and is invalid for the current
++        // [[SignalingState]] of connection as described in [RFC9429] (section 5.5. and 5.6.), then
++        // run the following steps:
++        // Step 3.1.1. Let p be the result of setting the local session description indicated by
++        // {type: "rollback"}.
++        // Step 3.1.2. Return the result of reacting to p with a fulfillment step that sets the
++        // remote session description description, and abort these steps.
++        if type_ == RTCSdpType::Offer &&
++            self.is_valid_description_type(DescriptionType::Local, RTCSdpType::Rollback)
++        {
++            self.set_session_description(
++                DescriptionType::Local,
++                RTCSdpType::Rollback,
++                String::new(),
++                Some(sdp.to_owned()),
++                &promise,
++            );
++            return promise;
++        }
++
++        // Step 3.2. Return the result of setting the remote session description description.
++        if !self.is_valid_description_type(DescriptionType::Remote, type_) {
++            promise.reject_error(cx, invalid_description_type_error());
++            return promise;
++        }
++        let sdp = if type_ == RTCSdpType::Rollback {
++            // The content of a rollback is ignored.
++            String::new()
++        } else {
++            sdp.to_owned()
++        };
++        self.set_session_description(DescriptionType::Remote, type_, sdp, None, &promise);
++        promise
++    }
++
++    /// <https://w3c.github.io/webrtc-pc/#set-description>
++    ///
++    /// If this is an implicit rollback, `remote_offer` is the offer to set after it. `promise` is
++    /// settled once that is done.
++    fn set_session_description(
++        &self,
++        side: DescriptionType,
++        type_: RTCSdpType,
++        sdp: String,
++        remote_offer: Option<String>,
++        promise: &RootedPromise,
++    ) {
++        let trusted_connection = Trusted::new(self);
++        let trusted_promise = TrustedPromise::new(promise);
++        let networking_task_source = self
++            .global()
++            .task_manager()
++            .networking_task_source()
++            .to_sendable();
++        let callback = Box::new(move |result: Result<DescriptionState, WebRtcError>| {
++            networking_task_source.queue(task!(set_session_description: move |cx| {
++                let connection = trusted_connection.root();
++                let promise = trusted_promise.root(cx);
++
++                // If connection.[[IsClosed]] is true, then abort these steps.
++                if connection.is_closed.get() {
++                    return;
++                }
++
++                match result {
++                    Ok(state) => connection.session_description_applied(cx, side, type_, state),
++                    Err(error) => {
++                        connection.reject_with_backend_error(cx, &promise, error);
++                        return;
++                    },
++                }
++
++                // The event handlers may have closed the connection.
++                if connection.is_closed.get() {
++                    return;
++                }
++
++                match remote_offer {
++                    Some(remote_offer) => connection.set_session_description(
++                        DescriptionType::Remote,
++                        RTCSdpType::Offer,
++                        remote_offer,
++                        None,
++                        &promise,
++                    ),
++                    // Resolve p with undefined.
++                    None => promise.resolve_native(cx, &()),
++                }
++            }));
++        });
++
++        let description = SessionDescription {
++            type_: type_.convert(),
++            sdp,
++        };
++        let controller = self.controller.borrow();
++        let controller = controller
++            .as_ref()
++            .expect("RTCPeerConnection should have a WebRtcController");
++        match side {
++            DescriptionType::Local => controller.set_local_description(description, callback),
++            DescriptionType::Remote => controller.set_remote_description(description, callback),
++        }
++    }
++
++    /// The steps of <https://w3c.github.io/webrtc-pc/#set-description> for a description that was
++    /// applied successfully, except for resolving the promise.
++    fn session_description_applied(
++        &self,
++        cx: &mut JSContext,
++        side: DescriptionType,
++        type_: RTCSdpType,
++        state: DescriptionState,
++    ) {
++        let (current, pending, other_current, other_pending) = match side {
++            DescriptionType::Local => (
++                &self.current_local_description,
++                &self.pending_local_description,
++                &self.current_remote_description,
++                &self.pending_remote_description,
++            ),
++            DescriptionType::Remote => (
++                &self.current_remote_description,
++                &self.pending_remote_description,
++                &self.current_local_description,
++                &self.pending_local_description,
++            ),
++        };
++        let applied_description = match (side, type_) {
++            (DescriptionType::Local, RTCSdpType::Answer) => state.current_local,
++            (DescriptionType::Local, _) => state.pending_local,
++            (DescriptionType::Remote, RTCSdpType::Answer) => state.current_remote,
++            (DescriptionType::Remote, _) => state.pending_remote,
++        };
++        let sdp = applied_description
++            .map(|description| description.sdp)
++            .unwrap_or_default();
++
++        if side == DescriptionType::Remote {
++            self.last_created_descriptions_outdated.set(true);
++        }
++
++        match type_ {
++            RTCSdpType::Offer | RTCSdpType::Pranswer => {
++                if side == DescriptionType::Local {
++                    let last_created_description = if type_ == RTCSdpType::Offer {
++                        &self.last_created_offer
++                    } else {
++                        &self.last_created_answer
++                    };
++                    // The backend may have created a new description to apply.
++                    if *last_created_description.borrow() != *sdp {
++                        *last_created_description.safe_borrow_mut(cx) = sdp.clone().into();
++                        self.last_created_descriptions_outdated.set(false);
++                    }
++                }
++                let description = RTCSessionDescription::new(
++                    cx,
++                    self.global().as_window(),
++                    None,
++                    type_,
++                    sdp.into(),
++                );
++                pending.set(Some(&description));
++            },
++            RTCSdpType::Answer => {
++                // This completes an offer/answer negotiation.
++                let description = RTCSessionDescription::new(
++                    cx,
++                    self.global().as_window(),
++                    None,
++                    type_,
++                    sdp.into(),
++                );
++                current.set(Some(&description));
++                other_current.set(other_pending.get().as_deref());
++                pending.set(None);
++                other_pending.set(None);
++                *self.last_created_offer.safe_borrow_mut(cx) = TracedDOMString::default();
++                *self.last_created_answer.safe_borrow_mut(cx) = TracedDOMString::default();
++            },
++            RTCSdpType::Rollback => {
++                pending.set(None);
++                other_pending.set(None);
++            },
++        }
++
++        let signaling_state: RTCSignalingState = state.signaling_state.convert();
++        let old_signaling_state = self.signaling_state.replace(signaling_state);
++
++        // If connection.[[SignalingState]] is now "stable", clear the negotiation-needed flag and
++        // update the negotiation-needed flag.
++        if signaling_state == RTCSignalingState::Stable {
++            self.negotiation_needed.set(false);
++            self.update_negotiation_needed_flag();
++        }
++
++        // If connection.[[SignalingState]] changed above, fire an event named signalingstatechange
++        // at connection.
++        if signaling_state != old_signaling_state {
++            self.upcast::<EventTarget>()
++                .fire_event(cx, atom!("signalingstatechange"));
++        }
++    }
++
++    /// Step 4 of <https://w3c.github.io/webrtc-pc/#dom-peerconnection-addicecandidate>
++    fn add_ice_candidate(
++        &self,
++        cx: &mut CurrentRealm,
++        promise_handler: &PromiseNativeHandler,
++        candidate: &IceCandidate,
++    ) -> RootedPromise {
++        // Step 4.6. Let p be a new promise.
++        let promise = Promise::new_in_realm(cx);
++        promise.append_native_handler(cx, promise_handler);
++
++        // Step 4.1. If remoteDescription is null return a promise rejected with a newly created
++        // InvalidStateError.
++        let Some(remote_description) = self.GetRemoteDescription() else {
++            promise.reject_error(
++                cx,
++                Error::InvalidState(Some("There is no remote description".into())),
++            );
++            return promise;
++        };
++
++        // Step 4.2 to 4.5. If candidate.sdpMid, candidate.sdpMLineIndex or
++        // candidate.usernameFragment doesn't match a media description of an applied remote
++        // description, return a promise rejected with a newly created OperationError.
++        if !remote_description.accepts_candidate(candidate) &&
++            self.current_remote_description
++                .get()
++                .is_none_or(|description| !description.accepts_candidate(candidate))
++        {
++            promise.reject_error(
++                cx,
++                Error::Operation(Some(
++                    "The candidate doesn't match the remote description".into(),
++                )),
++            );
++            return promise;
++        }
++
++        // Step 4.7. In parallel, if the candidate is not administratively prohibited, add the ICE
++        // candidate candidate as described in [RFC9429] (section 4.1.19.).
++        let trusted_connection = Trusted::new(self);
++        let trusted_promise = TrustedPromise::new(&promise);
++        let networking_task_source = self
++            .global()
++            .task_manager()
++            .networking_task_source()
++            .to_sendable();
++        let added_candidate = candidate.clone();
++        self.controller
++            .borrow()
++            .as_ref()
++            .expect("RTCPeerConnection should have a WebRtcController")
++            .add_ice_candidate(
++                candidate.clone(),
++                Box::new(move |result| {
++                    networking_task_source.queue(task!(add_ice_candidate: move |cx| {
++                        let connection = trusted_connection.root();
++                        let promise = trusted_promise.root(cx);
++
++                        // If connection.[[IsClosed]] is true, then abort these steps.
++                        if connection.is_closed.get() {
++                            return;
++                        }
++
++                        // If candidate could not be successfully added, reject p with a newly
++                        // created OperationError and abort these steps.
++                        if let Err(error) = result {
++                            promise.reject_error(
++                                cx,
++                                Error::Operation(Some(backend_error_message(error))),
++                            );
++                            return;
++                        }
++
++                        // Add candidate to connection.[[PendingRemoteDescription]].sdp and
++                        // connection.[[CurrentRemoteDescription]].sdp, if they are non-null and
++                        // represent the ICE generation for which candidate was processed.
++                        for description in [
++                            connection.pending_remote_description.get(),
++                            connection.current_remote_description.get(),
++                        ]
++                        .into_iter()
++                        .flatten()
++                        {
++                            description.add_candidate(cx, &added_candidate);
++                        }
++
++                        // Resolve p with undefined.
++                        promise.resolve_native(cx, &());
++                    }));
++                }),
++            );
++
++        // Step 4.8. Return p.
++        promise
++    }
++}
++
++fn invalid_description_type_error() -> Error {
++    Error::InvalidState(Some(
++        "The description's type is invalid for the connection.[[SignalingState]]".into(),
++    ))
+ }
+ 
+ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+@@ -1031,52 +1596,52 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+         SetOnsignalingstatechange
+     );
+ 
++    // https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-onconnectionstatechange
++    event_handler!(
++        connectionstatechange,
++        GetOnconnectionstatechange,
++        SetOnconnectionstatechange
++    );
++
+     // https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-ondatachannel
+     event_handler!(datachannel, GetOndatachannel, SetOndatachannel);
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-addicecandidate>
+     fn AddIceCandidate(
+         &self,
+-        current_realm: &mut CurrentRealm,
++        cx: &mut CurrentRealm,
+         candidate: &RTCIceCandidateInit,
+     ) -> RootedPromise {
+-        let p = Promise::new_in_realm(current_realm);
+-        if candidate.sdpMid.is_none() && candidate.sdpMLineIndex.is_none() {
+-            p.reject_error(
+-                current_realm,
+-                Error::Type(c"one of sdpMid and sdpMLineIndex must be set".to_owned()),
+-            );
+-            return p;
+-        }
+-
+-        // XXXManishearth add support for sdpMid
+-        if candidate.sdpMLineIndex.is_none() {
+-            p.reject_error(
+-                current_realm,
+-                Error::Type(c"servo only supports sdpMLineIndex right now".to_owned()),
+-            );
+-            return p;
+-        }
++        // Step 1. Let candidate be the method's argument.
+ 
+-        // XXXManishearth this should be enqueued
+-        // https://w3c.github.io/webrtc-pc/#enqueue-an-operation
++        // Step 2. Let connection be the RTCPeerConnection object on which the method was invoked.
+ 
+-        self.controller
+-            .safe_borrow_mut(current_realm.no_gc())
+-            .as_ref()
+-            .unwrap()
+-            .add_ice_candidate(
+-                IceCandidate {
+-                    sdp_mline_index: candidate.sdpMLineIndex,
+-                    candidate: candidate.candidate.to_string(),
+-                    ..Default::default()
+-                },
+-                Box::new(|_| {}),
++        // Step 3. If candidate.candidate is not an empty string and both candidate.sdpMid and
++        // candidate.sdpMLineIndex are null, return a promise rejected with a newly created
++        // TypeError.
++        if !candidate.candidate.is_empty() &&
++            candidate.sdpMid.is_none() &&
++            candidate.sdpMLineIndex.is_none()
++        {
++            let promise = Promise::new_in_realm(cx);
++            promise.reject_error(
++                cx,
++                Error::Type(c"one of sdpMid and sdpMLineIndex must be set".to_owned()),
+             );
++            return promise;
++        }
+ 
+-        // XXXManishearth this should wait for the callback
+-        p.resolve_native(current_realm, &());
+-        p
++        // Step 4. Return the result of chaining the following steps to connection's operations
++        // chain.
++        self.chain_operation(
++            cx,
++            Operation::AddIceCandidate(IceCandidate {
++                candidate: candidate.candidate.to_string(),
++                sdp_mid: candidate.sdpMid.as_ref().map(ToString::to_string),
++                sdp_mline_index: candidate.sdpMLineIndex,
++                username_fragment: candidate.usernameFragment.as_ref().map(ToString::to_string),
++            }),
++        )
+     }
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-createoffer>
+@@ -1115,116 +1680,89 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-localdescription>
+     fn GetLocalDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
++        // The localDescription attribute MUST return [[PendingLocalDescription]] if it is not null
++        // and otherwise it MUST return [[CurrentLocalDescription]].
++        self.pending_local_description
++            .get()
++            .or_else(|| self.current_local_description.get())
++    }
++
++    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-currentlocaldescription>
++    fn GetCurrentLocalDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+         self.current_local_description.get()
+     }
+ 
++    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-pendinglocaldescription>
++    fn GetPendingLocalDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
++        self.pending_local_description.get()
++    }
++
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-remotedescription>
+     fn GetRemoteDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
++        // The remoteDescription attribute MUST return [[PendingRemoteDescription]] if it is not null
++        // and otherwise it MUST return [[CurrentRemoteDescription]].
++        self.pending_remote_description
++            .get()
++            .or_else(|| self.current_remote_description.get())
++    }
++
++    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-currentremotedescription>
++    fn GetCurrentRemoteDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
+         self.current_remote_description.get()
+     }
+ 
++    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-pendingremotedescription>
++    fn GetPendingRemoteDescription(&self) -> Option<DomRoot<RTCSessionDescription>> {
++        self.pending_remote_description.get()
++    }
++
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-setlocaldescription>
+     fn SetLocalDescription(
+         &self,
+-        current_realm: &mut CurrentRealm,
+-        desc: &RTCSessionDescriptionInit,
++        cx: &mut CurrentRealm,
++        description: &RTCLocalSessionDescriptionInit,
+     ) -> RootedPromise {
+-        // XXXManishearth validate the current state
+-        let p = Promise::new_in_realm(current_realm);
+-        let this = Trusted::new(self);
+-        let desc: SessionDescription = desc.convert();
+-        let trusted_promise = TrustedPromise::from(&p);
+-        let task_source = self
+-            .global()
+-            .task_manager()
+-            .networking_task_source()
+-            .to_sendable();
+-        self.controller
+-            .borrow()
+-            .as_ref()
+-            .unwrap()
+-            .set_local_description(
+-                desc.clone(),
+-                Box::new(move |_| {
+-                    task_source.queue(task!(local_description_set: move |current_realm| {
+-                        // XXXManishearth spec actually asks for an intricate
+-                        // dance between pending/current local/remote descriptions
+-                        let this = this.root();
+-                        let desc = desc.convert();
+-                        let desc = RTCSessionDescription::new(
+-                            current_realm,
+-                            this.global().as_window(),
+-                            None,
+-                            desc.type_,
+-                            desc.sdp,
+-                        );
+-                        this.current_local_description.set(Some(&desc));
+-                        trusted_promise.root(current_realm).resolve_native(current_realm, &())
+-                    }));
+-                }),
+-            );
++        // Step 1. Let description be the method's first argument.
+ 
+-        // FIXME: Remove this promise rejection when implementing the backend part of this method.
+-        p.reject_error(
+-            current_realm,
+-            Error::NotSupported(Some("Not supported this method".into())),
+-        );
++        // Step 2. Let connection be the RTCPeerConnection object on which the method was invoked.
+ 
+-        p
++        // Step 3. Let sdp be description.sdp.
++
++        // Step 4. Return the result of chaining the following steps to connection's operations
++        // chain.
++        self.chain_operation(
++            cx,
++            Operation::SetLocalDescription {
++                type_: description.type_,
++                sdp: description.sdp.to_string(),
++            },
++        )
+     }
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-setremotedescription>
+     fn SetRemoteDescription(
+         &self,
+-        current_realm: &mut CurrentRealm,
+-        desc: &RTCSessionDescriptionInit,
++        cx: &mut CurrentRealm,
++        description: &RTCSessionDescriptionInit,
+     ) -> RootedPromise {
+-        // XXXManishearth validate the current state
+-        let p = Promise::new_in_realm(current_realm);
+-        let this = Trusted::new(self);
+-        let desc: SessionDescription = desc.convert();
+-        let trusted_promise = TrustedPromise::from(&p);
+-        let task_source = self
+-            .global()
+-            .task_manager()
+-            .networking_task_source()
+-            .to_sendable();
+-        self.controller
+-            .borrow()
+-            .as_ref()
+-            .unwrap()
+-            .set_remote_description(
+-                desc.clone(),
+-                Box::new(move |_| {
+-                    task_source.queue(task!(remote_description_set: move |current_realm| {
+-                        // XXXManishearth spec actually asks for an intricate
+-                        // dance between pending/current local/remote descriptions
+-                        let this = this.root();
+-                        let desc = desc.convert();
+-                        let desc = RTCSessionDescription::new(
+-                            current_realm,
+-                            this.global().as_window(),
+-                            None,
+-                            desc.type_,
+-                            desc.sdp,
+-                        );
+-                        this.current_remote_description.set(Some(&desc));
+-                        trusted_promise.root(current_realm).resolve_native(current_realm, &())
+-                    }));
+-                }),
+-            );
++        // Step 1. Let description be the method's first argument.
+ 
+-        // FIXME: Remove this promise rejection when implementing the backend part of this method.
+-        p.reject_error(
+-            current_realm,
+-            Error::NotSupported(Some("Not supported this method".into())),
+-        );
++        // Step 2. Let connection be the RTCPeerConnection object on which the method was invoked.
+ 
+-        p
++        // Step 3. Return the result of chaining the following steps to connection's operations
++        // chain.
++        self.chain_operation(
++            cx,
++            Operation::SetRemoteDescription {
++                type_: description.type_,
++                sdp: description.sdp.to_string(),
++            },
++        )
+     }
+ 
+     /// <https://w3c.github.io/webrtc-pc/#legacy-interface-extensions>
+     fn AddStream(&self, stream: &MediaStream) {
++        self.last_created_descriptions_outdated.set(true);
+         for track in &*stream.get_tracks() {
+             self.controller
+                 .borrow()
+@@ -1244,6 +1782,11 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+         self.ice_connection_state.get()
+     }
+ 
++    /// <https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-connectionstate>
++    fn ConnectionState(&self) -> RTCPeerConnectionState {
++        self.connection_state.get()
++    }
++
+     /// <https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-signalingstate>
+     fn SignalingState(&self) -> RTCSignalingState {
+         self.signaling_state.get()
+@@ -1309,8 +1852,8 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+         // Step 11
+         self.ice_connection_state.set(RTCIceConnectionState::Closed);
+ 
+-        // Step 11
+-        // (no current support for connection state)
++        // Step 12
++        self.connection_state.set(RTCPeerConnectionState::Closed);
+     }
+ 
+     /// <https://www.w3.org/TR/webrtc/#dom-peerconnection-createdatachannel>
+@@ -1330,14 +1873,16 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+                 ..init.convert()
+             })
+             .ok_or_else(|| Error::Operation(Some("Could not create the data channel".into())))?;
+-        Ok(RTCDataChannel::new(
+-            cx,
+-            &self.global(),
+-            self,
+-            label,
+-            init,
+-            servo_media_id,
+-        ))
++        let channel = RTCDataChannel::new(cx, &self.global(), self, label, init, servo_media_id);
++
++        // If channel was the first RTCDataChannel created on connection, update the
++        // negotiation-needed flag for connection.
++        if !self.has_created_data_channel.replace(true) {
++            self.last_created_descriptions_outdated.set(true);
++            self.update_negotiation_needed_flag();
++        }
++
++        Ok(channel)
+     }
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-addtransceiver>
+@@ -1351,32 +1896,13 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+     }
+ }
+ 
+-impl Convert<RTCSessionDescriptionInit> for SessionDescription {
+-    fn convert(self) -> RTCSessionDescriptionInit {
+-        let type_ = match self.type_ {
+-            SdpType::Answer => RTCSdpType::Answer,
+-            SdpType::Offer => RTCSdpType::Offer,
+-            SdpType::Pranswer => RTCSdpType::Pranswer,
+-            SdpType::Rollback => RTCSdpType::Rollback,
+-        };
+-        RTCSessionDescriptionInit {
+-            type_,
+-            sdp: self.sdp.into(),
+-        }
+-    }
+-}
+-
+-impl Convert<SessionDescription> for &RTCSessionDescriptionInit {
+-    fn convert(self) -> SessionDescription {
+-        let type_ = match self.type_ {
++impl Convert<SdpType> for RTCSdpType {
++    fn convert(self) -> SdpType {
++        match self {
+             RTCSdpType::Answer => SdpType::Answer,
+             RTCSdpType::Offer => SdpType::Offer,
+             RTCSdpType::Pranswer => SdpType::Pranswer,
+             RTCSdpType::Rollback => SdpType::Rollback,
+-        };
+-        SessionDescription {
+-            type_,
+-            sdp: self.sdp.to_string(),
+         }
+     }
+ }
+@@ -1405,6 +1931,19 @@ impl Convert<RTCIceConnectionState> for IceConnectionState {
+     }
+ }
+ 
++impl Convert<RTCPeerConnectionState> for PeerConnectionState {
++    fn convert(self) -> RTCPeerConnectionState {
++        match self {
++            PeerConnectionState::New => RTCPeerConnectionState::New,
++            PeerConnectionState::Connecting => RTCPeerConnectionState::Connecting,
++            PeerConnectionState::Connected => RTCPeerConnectionState::Connected,
++            PeerConnectionState::Disconnected => RTCPeerConnectionState::Disconnected,
++            PeerConnectionState::Failed => RTCPeerConnectionState::Failed,
++            PeerConnectionState::Closed => RTCPeerConnectionState::Closed,
++        }
++    }
++}
++
+ impl Convert<RTCSignalingState> for SignalingState {
+     fn convert(self) -> RTCSignalingState {
+         match self {
+@@ -1424,6 +1963,19 @@ enum Operation {
+     CreateOffer,
+     /// <https://w3c.github.io/webrtc-pc/#dfn-creating-an-answer>
+     CreateAnswer,
++    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-setlocaldescription>
++    SetLocalDescription {
++        type_: Option<RTCSdpType>,
++        sdp: String,
++    },
++    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-setremotedescription>
++    SetRemoteDescription { type_: RTCSdpType, sdp: String },
++    /// <https://w3c.github.io/webrtc-pc/#dom-peerconnection-addicecandidate>
++    AddIceCandidate(
++        #[no_trace]
++        #[ignore_malloc_size_of = "Defined in servo-media"]
++        IceCandidate,
++    ),
+ }
+ 
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+@@ -1460,6 +2012,20 @@ impl RootedOperation {
+             Operation::CreateOffer => self.connection.create_offer(cx, &self.promise_handler),
+             // <https://w3c.github.io/webrtc-pc/#dfn-creating-an-answer>
+             Operation::CreateAnswer => self.connection.create_answer(cx, &self.promise_handler),
++            // <https://w3c.github.io/webrtc-pc/#dom-peerconnection-setlocaldescription>
++            Operation::SetLocalDescription { type_, sdp } => {
++                self.connection
++                    .set_local_description(cx, &self.promise_handler, *type_, sdp)
++            },
++            // <https://w3c.github.io/webrtc-pc/#dom-peerconnection-setremotedescription>
++            Operation::SetRemoteDescription { type_, sdp } => self
++                .connection
++                .set_remote_description(cx, &self.promise_handler, *type_, sdp),
++            // <https://w3c.github.io/webrtc-pc/#dom-peerconnection-addicecandidate>
++            Operation::AddIceCandidate(candidate) => {
++                self.connection
++                    .add_ice_candidate(cx, &self.promise_handler, candidate)
++            },
+         }
+     }
+ }
+@@ -1560,8 +2126,8 @@ impl Callback for ChainedPromiseHandler {
+             .update_negotiation_needed_flag_on_empty_chain
+             .set(false);
+ 
+-        // TODO:
+         // Step 7.4.6. Update the negotiation-needed flag for connection.
++        self.connection.update_negotiation_needed_flag();
+     }
+ }
+ 
+diff --git a/components/script/dom/webrtc/rtcsessiondescription.rs b/components/script/dom/webrtc/rtcsessiondescription.rs
+index 8720157273bd883a7dc266fdf712ca7296bd4b02..93dce4f3d4f7311ea61fc7115143f52d224953d4 100644
+--- a/components/script/dom/webrtc/rtcsessiondescription.rs
++++ b/components/script/dom/webrtc/rtcsessiondescription.rs
+@@ -3,10 +3,12 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use dom_struct::dom_struct;
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
++use servo_media::webrtc::IceCandidate;
+ 
+ use crate::dom::bindings::codegen::Bindings::RTCSessionDescriptionBinding::{
+     RTCSdpType, RTCSessionDescriptionInit, RTCSessionDescriptionMethods,
+@@ -20,7 +22,7 @@ use crate::dom::window::Window;
+ pub(crate) struct RTCSessionDescription {
+     reflector: Reflector,
+     ty: RTCSdpType,
+-    sdp: TracedDOMString,
++    sdp: DomRefCell<TracedDOMString>,
+ }
+ 
+ impl RTCSessionDescription {
+@@ -28,7 +30,7 @@ impl RTCSessionDescription {
+         RTCSessionDescription {
+             reflector: Reflector::new(),
+             ty,
+-            sdp: sdp.traced(),
++            sdp: DomRefCell::new(sdp.traced()),
+         }
+     }
+ 
+@@ -46,6 +48,100 @@ impl RTCSessionDescription {
+             proto,
+         )
+     }
++
++    /// Whether there is a media description for data channels.
++    pub(crate) fn has_data_media_description(&self) -> bool {
++        self.sdp.borrow().contains("\nm=application ")
++    }
++
++    /// Whether `candidate` can be added to this description. An end-of-candidates indication that
++    /// doesn't name a media description applies to all of them, even if there are none.
++    pub(crate) fn accepts_candidate(&self, candidate: &IceCandidate) -> bool {
++        if candidate.sdp_mid.is_none() &&
++            candidate.sdp_mline_index.is_none() &&
++            candidate.username_fragment.is_none()
++        {
++            return true;
++        }
++
++        let sdp = self.sdp.borrow().to_string();
++        let (session, media_descriptions) = split_sdp(&sdp);
++        media_descriptions
++            .iter()
++            .enumerate()
++            .any(|(index, media_description)| {
++                candidate_applies_to(candidate, session, media_description, index)
++            })
++    }
++
++    /// Add `candidate`, or an end-of-candidates indication if its candidate string is empty, to the
++    /// media descriptions it applies to.
++    pub(crate) fn add_candidate(&self, no_gc: &NoGC, candidate: &IceCandidate) {
++        let line = if candidate.candidate.is_empty() {
++            "a=end-of-candidates".to_owned()
++        } else {
++            format!("a={}", candidate.candidate)
++        };
++
++        let sdp = self.sdp.borrow().to_string();
++        let (session, media_descriptions) = split_sdp(&sdp);
++        let mut new_sdp = session.to_owned();
++        for (index, media_description) in media_descriptions.into_iter().enumerate() {
++            new_sdp.push_str(media_description);
++            if candidate_applies_to(candidate, session, media_description, index) &&
++                !media_description.lines().any(|other| other == line)
++            {
++                if !new_sdp.ends_with('\n') {
++                    new_sdp.push_str("\r\n");
++                }
++                new_sdp.push_str(&line);
++                new_sdp.push_str("\r\n");
++            }
++        }
++        *self.sdp.safe_borrow_mut(no_gc) = new_sdp.into();
++    }
++}
++
++/// Split `sdp` into its session-level section and its media descriptions.
++fn split_sdp(sdp: &str) -> (&str, Vec<&str>) {
++    let mut boundaries: Vec<usize> = sdp
++        .match_indices("\nm=")
++        .map(|(index, _)| index + 1)
++        .collect();
++    boundaries.push(sdp.len());
++
++    let media_descriptions = boundaries
++        .windows(2)
++        .map(|range| &sdp[range[0]..range[1]])
++        .collect();
++    (&sdp[..boundaries[0]], media_descriptions)
++}
++
++/// Whether `candidate` belongs to `media_description`, which is the one at `index` in its SDP.
++fn candidate_applies_to(
++    candidate: &IceCandidate,
++    session: &str,
++    media_description: &str,
++    index: usize,
++) -> bool {
++    let has_line = |line: String| {
++        media_description
++            .lines()
++            .chain(session.lines())
++            .any(|other| other == line)
++    };
++
++    let matches_media_description = match (&candidate.sdp_mid, candidate.sdp_mline_index) {
++        (Some(mid), _) => has_line(format!("a=mid:{mid}")),
++        (None, Some(mline_index)) => usize::from(mline_index) == index,
++        (None, None) => true,
++    };
++
++    matches_media_description &&
++        candidate
++            .username_fragment
++            .as_ref()
++            .is_none_or(|username_fragment| has_line(format!("a=ice-ufrag:{username_fragment}")))
+ }
+ 
+ impl RTCSessionDescriptionMethods<crate::DomTypeHolder> for RTCSessionDescription {
+@@ -72,6 +168,6 @@ impl RTCSessionDescriptionMethods<crate::DomTypeHolder> for RTCSessionDescriptio
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcsessiondescription-sdp>
+     fn Sdp(&self) -> DOMString {
+-        self.sdp.clone().root()
++        self.sdp.borrow().clone().root()
+     }
+ }
+diff --git a/components/script_bindings/webidls/RTCIceCandidate.webidl b/components/script_bindings/webidls/RTCIceCandidate.webidl
+index 266fe353f37cb443e0c24394d1ffc233cfcd8a69..9a5f0c552a5746b562372a9f0ad781455c321b4b 100644
+--- a/components/script_bindings/webidls/RTCIceCandidate.webidl
++++ b/components/script_bindings/webidls/RTCIceCandidate.webidl
+@@ -29,5 +29,5 @@ dictionary RTCIceCandidateInit {
+     DOMString       candidate = "";
+     DOMString?      sdpMid = null;
+     unsigned short? sdpMLineIndex = null;
+-    DOMString       usernameFragment;
++    DOMString?      usernameFragment = null;
+ };
+diff --git a/components/script_bindings/webidls/RTCPeerConnection.webidl b/components/script_bindings/webidls/RTCPeerConnection.webidl
+index 6337b7bbabfd78a19d212c026fe59f0184934ebc..c11b9b95f0f1383e9210a3a3cd454965015ae12b 100644
+--- a/components/script_bindings/webidls/RTCPeerConnection.webidl
++++ b/components/script_bindings/webidls/RTCPeerConnection.webidl
+@@ -9,19 +9,19 @@ interface RTCPeerConnection : EventTarget {
+     [Throws] constructor(optional RTCConfiguration configuration = {});
+     Promise<RTCSessionDescriptionInit> createOffer(optional RTCOfferOptions options = {});
+     Promise<RTCSessionDescriptionInit> createAnswer(optional RTCAnswerOptions options = {});
+-    Promise<undefined>                      setLocalDescription(RTCSessionDescriptionInit description);
++    Promise<undefined>                      setLocalDescription(optional RTCLocalSessionDescriptionInit description = {});
+     readonly attribute RTCSessionDescription? localDescription;
+-    // readonly attribute RTCSessionDescription? currentLocalDescription;
+-    // readonly attribute RTCSessionDescription? pendingLocalDescription;
++    readonly attribute RTCSessionDescription? currentLocalDescription;
++    readonly attribute RTCSessionDescription? pendingLocalDescription;
+     Promise<undefined>                      setRemoteDescription(RTCSessionDescriptionInit description);
+     readonly attribute RTCSessionDescription? remoteDescription;
+-    // readonly attribute RTCSessionDescription? currentRemoteDescription;
+-    // readonly attribute RTCSessionDescription? pendingRemoteDescription;
++    readonly attribute RTCSessionDescription? currentRemoteDescription;
++    readonly attribute RTCSessionDescription? pendingRemoteDescription;
+     Promise<undefined>                      addIceCandidate(optional RTCIceCandidateInit candidate = {});
+     readonly attribute RTCSignalingState      signalingState;
+     readonly attribute RTCIceGatheringState   iceGatheringState;
+     readonly attribute RTCIceConnectionState  iceConnectionState;
+-    // readonly attribute RTCPeerConnectionState connectionState;
++    readonly attribute RTCPeerConnectionState connectionState;
+     // readonly attribute boolean?               canTrickleIceCandidates;
+     // static sequence<RTCIceServer>      getDefaultIceServers();
+     RTCConfiguration getConfiguration();
+@@ -33,7 +33,7 @@ interface RTCPeerConnection : EventTarget {
+              attribute EventHandler           onsignalingstatechange;
+              attribute EventHandler           oniceconnectionstatechange;
+              attribute EventHandler           onicegatheringstatechange;
+-    //          attribute EventHandler           onconnectionstatechange;
++             attribute EventHandler           onconnectionstatechange;
+ 
+     // removed from spec, but still shipped by browsers
+     undefined addStream (MediaStream stream);
+@@ -89,6 +89,15 @@ enum RTCIceGatheringState {
+     "complete"
+ };
+ 
++enum RTCPeerConnectionState {
++    "closed",
++    "failed",
++    "disconnected",
++    "new",
++    "connecting",
++    "connected"
++};
++
+ enum RTCIceConnectionState {
+     "new",
+     "checking",
+diff --git a/components/script_bindings/webidls/RTCSessionDescription.webidl b/components/script_bindings/webidls/RTCSessionDescription.webidl
+index 0fb325eae41c5d04f0a94069d7163defae6ef7cc..03a093a42242373589ba99f959125b0955a75fd9 100644
+--- a/components/script_bindings/webidls/RTCSessionDescription.webidl
++++ b/components/script_bindings/webidls/RTCSessionDescription.webidl
+@@ -17,6 +17,11 @@ dictionary RTCSessionDescriptionInit {
+              DOMString  sdp = "";
+ };
+ 
++dictionary RTCLocalSessionDescriptionInit {
++    RTCSdpType type;
++    DOMString  sdp = "";
++};
++
+ enum RTCSdpType {
+     "offer",
+     "pranswer",
