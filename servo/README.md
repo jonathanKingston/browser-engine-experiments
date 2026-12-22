@@ -1345,7 +1345,9 @@ Pull requests that append to `pins.json`, this list and `focused.md` conflict wi
 python3 scripts/land_servo.py --park STAGE
 ```
 
-This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note and the source trees that were built. For a measured entry, parking also checks the saved comparison and keeps its `focused_sha256` in `stage.json`. Older entries without that field still use the checks inside their saved comparison and gain a digest on landing. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet. A stage that adds a source, such as another crate, still needs appending by hand.
+This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note and the source trees that were built. For a measured entry, parking also checks the saved comparison and keeps its `focused_sha256` in `stage.json`. Older entries without that field still use the checks inside their saved comparison and gain a digest on landing. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet.
+
+A stage can add a source, such as another crate. List the crate in `CRATES` in `scripts/replay_servo.py`. Parking moves its revision from `pins.json` to the entry, and landing puts it back. If the series has gained the same source in the meantime, both must use the same revision.
 
 Pending entries can merge in any order, before they are measured. The Servo workflow checks that the entries a pull request changes apply to the end of the series and are formatted. Checking one member includes its pending dependencies and the rest of its batch. To run the same check:
 

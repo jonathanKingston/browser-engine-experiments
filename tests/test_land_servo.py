@@ -45,11 +45,15 @@ class LandTests(unittest.TestCase):
             self.trees[name] = git(repo, "write-tree")
         (self.data / "README.md").write_text("## Patch series\n\n## After\n")
         self.append("start", "stylo", "one", "start")
+        # Like a crate that no stage patches yet.
+        taffy = self.sources / "taffy"
+        git(self.directory, "clone", "-q", str(self.sources / "servo"), str(taffy))
         mocks = ExitStack()
         self.addCleanup(mocks.close)
         for target in ("land_servo.DATA", "replay_servo.DATA", "servo_pending.DATA"):
             mocks.enter_context(patch(target, self.data))
         mocks.enter_context(patch.dict(PINS, self.pins))
+        del PINS["taffy"]
         mocks.enter_context(patch("servo_score.REBASES", []))
         mocks.enter_context(patch("land_servo.reference", return_value=({"case": "FAIL"}, {})))
         mocks.enter_context(patch("land_servo.render", return_value="table\n"))
@@ -73,6 +77,10 @@ class LandTests(unittest.TestCase):
         readme = self.data / "README.md"
         note = f"{len(stages)}. **{name.title()}.** Changes {repo}.\n"
         readme.write_text(readme.read_text().replace("\n## After", note + "\n## After"))
+
+    def add_taffy(self, name, old):
+        PINS["taffy"] = self.pins["taffy"] = git(self.sources / "taffy", "rev-parse", "HEAD")
+        self.append(name, "taffy", old, name)
 
     def measure(self, stage, base):
         reports = []
@@ -331,6 +339,82 @@ class LandTests(unittest.TestCase):
         check(self.out(), ["draft"], self.sources)
         land(self.out(), ["draft"], self.sources)
         self.assertFalse(urls.parent.exists())
+
+    def test_added_source_is_pinned_when_it_lands(self):
+        self.add_taffy("crate", "one")
+        self.append("later", "servo", "two", "later")
+        (self.data / "pins.json").write_text(json.dumps(PINS, indent=2) + "\n")
+        (self.data / "results/focused.md").write_text("table\n")
+        before = self.files()
+        revision = PINS["taffy"]
+        park("crate")
+        self.assertNotIn("taffy", PINS)
+        entry = json.loads((self.data / "pending/crate/stage.json").read_text())
+        self.assertEqual(entry["sources"], {"taffy": revision})
+        self.assertEqual(check(self.out("check"), ["later"], self.sources), ["crate", "later"])
+        self.assertNotIn("taffy", PINS)
+        land(self.out(), ["crate", "later"], self.sources)
+        self.assertEqual(self.files(), before)
+        self.assertEqual((self.out() / "taffy/file").read_text(), "crate\n" + "same\n" * 8 + "two\n")
+
+    def test_failure_partway_through_a_new_source_restores_both_pins_and_trees(self):
+        self.append("first", "servo", "one", "first")
+        self.add_taffy("crate", "one")
+        self.append("later", "stylo", "two", "later")
+        original = self.files()
+        revision = PINS["taffy"]
+        with patch("land_servo.render", side_effect=ValueError("bad table")):
+            with self.assertRaisesRegex(ValueError, "bad table"):
+                park("first")
+        self.assertEqual(self.files(), original)
+        self.assertEqual(PINS["taffy"], revision)
+        names = park("first")
+        before = self.files()
+        out = self.out()
+
+        def stop_after_crate(*args):
+            if "taffy" in PINS:
+                self.assertEqual(prepare(*args, through="crate"), "crate")
+                raise ValueError("stopped partway")
+            return prepare(*args)
+
+        with patch("land_servo.prepare", side_effect=stop_after_crate):
+            with self.assertRaisesRegex(ValueError, "stopped partway"):
+                land(out, names, self.sources)
+        self.assertEqual(self.files(), before)
+        self.assertNotIn("taffy", PINS)
+        self.assertEqual(prepare(out, self.sources), "start")
+        self.assertEqual(git(out / "taffy", "write-tree"), git(out / "taffy", "rev-parse", "HEAD^{tree}"))
+        self.assertEqual((out / "taffy/file").read_text(), TEXT)
+        self.assertEqual(land(out, names, self.sources), names)
+        self.assertEqual(PINS["taffy"], revision)
+
+    def test_source_gained_since_measuring_needs_the_same_revision(self):
+        self.add_taffy("left", "one")
+        park("left")
+        self.restart()
+        git(self.sources / "taffy", "reset", "-q", "--hard")
+        self.add_taffy("right", "two")
+        park("right")
+        out = self.out()
+        land(out, ["right"], self.sources)
+        path = self.data / "pending/left/stage.json"
+        entry = json.loads(path.read_text())
+        path.write_text(json.dumps({**entry, "sources": {"taffy": "0" * 40}}))
+        with self.assertRaisesRegex(ValueError, "left pins taffy at 0{40}, not"):
+            check(out, ["left"], self.sources)
+        path.write_text(json.dumps(entry))
+        land(out, ["left"], self.sources)
+        self.assertEqual((out / "taffy/file").read_text(), "left\n" + "same\n" * 8 + "right\n")
+        # The measured build used the crate before any patch.
+        self.assertNotIn("taffy", self.pins["patches"][-1]["recorded_sources"]["before"])
+        path.parent.mkdir()
+        saved = self.data / "results/focused/left.json.gz"
+        path.with_name("focused.json.gz").write_bytes(saved.read_bytes())
+        for name in ("sources", "trees"):
+            path.write_text(json.dumps({**entry, name: entry["before"] if name == "trees" else {}}))
+            with self.assertRaisesRegex(ValueError, "left must patch each source it adds"):
+                check(out, ["left"], self.sources)
 
     def test_unexpected_files_and_notes_are_reported(self):
         self.append("draft", "servo", "one", "draft")
