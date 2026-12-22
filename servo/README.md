@@ -625,6 +625,20 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 564. **Apply line limits to button content.** Reuse the distinction between compressible controls and buttons when checking the line limit.
 565. **Report missing structured clone objects as read failures.** Reject missing object tables, absent entries and invalid indices through the existing clone error path.
 566. **Keep serialized platform objects with classic history entries.** Retain the object tables on the document and read a fresh copy on each traversal. Plain JavaScript state continues to use the resource thread.
+567. **Release attribute values before running change steps.** Clone the value when an attribute is appended, replaced or removed, as changing it already does. A `navigate` handler that writes the same `srcdoc` node no longer stops the script thread.
+568. **Attribute window.open navigations to the source document.** Use the entry document’s origin for the load instead of the target’s. A frame no longer sees the URL its cross-origin embedder opens in it.
+569. **Measure the document timeline from the performance time origin.** Keep animation frame timestamps in step with `performance.now()` after `document.open()` resets the navigation start.
+570. **Renumber counters after removing an element.** Note an outgoing element whose styles reset, set or increment a counter. Text changes and other removals avoid the document-wide counter pass.
+571. **Stop at the clamped line after a second break.** Ignore any break after the last permitted line, including one already pending from preserved newlines or an emergency break.
+572. **Set the block ellipsis in the direction of its container.** Give the ellipsis the container’s bidi level and vertical orientation. A string with a strong character uses its own direction. Custom strings still lack font fallback.
+573. **Return to parallel canvas drawing after a blurred shadow.** Restore the worker threads once the scene holding the blur has been rendered.
+574. **Limit canvas shadow work to the shape.** Clip the color of a shadow without blur to the source. Estimate the size of a blurred layer from the source, which avoids flushing large canvases early. Text still uses the whole canvas.
+575. **Traverse to history entries unknown to the Navigation API.** Entries from before a reload have no navigation entry. Ask the constellation to traverse to them without a `navigate` event.
+576. **Keep redirect targets out of embedded image URLs.** Report the requested URL for an `object` or `embed` image, as `img` does.
+577. **Resolve use elements inside referenced content.** Search each copied subtree for further references as well as the original SVG. Copy each element once, which also ends reference cycles, and keep the copies in a `defs` element so that they are not drawn themselves.
+578. **Restyle pseudo-elements after sibling changes.** A structural selector on the originating element also affects placeholders, markers and other pseudo-elements with their own styles. Request a subtree restyle for these.
+579. **Start transitions from the current script animation sample.** Include script effects in the style before a change, and compare the styles before resolving new keyframes. Sampling an effect no longer starts a transition.
+580. **Keep the transform of an SVG shape without a path.** Resolve the transform with the geometry only when `transform-box` needs it. An empty shape can still draw a filter.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1030,3 +1044,22 @@ Later focused checks recovered the file input and popover inside clamped lines, 
 Stage 432 lets the history traversal test reach a state containing ImageData. Reading that state without its object table could stop Servo. Stages 565 and 566 handle missing data as a clone read failure and retain the tables with the live document. State after a full document eviction remains outside this change.
 
 The [77-page comparison](results/focused/historyobjects.json.gz) kept all 70 URL passes and gained 28 passing assertions. The history test now reaches 28 of 29 assertions before timing out on traversal order. It receives no URL pass credit. In a separate same-origin iframe check, the guard alone restored the original pixel values on 0 of 8 traversals. Retaining the table restored them on all 8, including after an earlier result was mutated.
+
+### Fixes from the series review
+
+Stages 567 to 580 fix bugs found while reviewing stages 19 to 554. They were built and measured together on Linux x86_64, unlike the macOS pairs above. The [3,750-page comparison](results/focused/svgshapetransform.json.gz) went from 2,636 to 2,642 passing URLs, with seven gains and one loss. The gains are two pages that remove pseudo-elements with counters, four `line-clamp` pages for ellipsis direction, vertical writing and empty lines, and a cross-origin `window.open()` page. The loss, `navigate-history-traversal-during-onnavigate-should-reject.html`, timed out. In 30 repeats of each build it timed out twice on stage 566 and never on stage 580. One assertion in `html/browsers/history/the-history-interface/001.html` also changed, and varies on both builds. `open-features-tokenization-width-height.html`, which failed all 18 assertions before, reported a crash. It did not recur in 30 repeats. Both builds hang at times on the pages in that directory that open many windows.
+
+Most of these bugs have no WPT that fails without the fix. The [review checks](bench/review-fixes.html) cover the counter, line clamp, animation, timeline and `srcdoc` changes. Stage 566 failed the first five checks, then stopped the script thread on the sixth. Stage 580 passed all six. Chromium 159 passed the first five and does not send the `navigate` event used by the sixth. Separate local pages reproduced the cross-origin `window.open()` event, the dropped traversal after a reload, the redirect target in a paint entry, nested `use` elements, pseudo-element restyles and the empty SVG shape on stage 566. Each gave the expected result on stage 580.
+
+The [shadow cost page](bench/canvas-shadow-cost.html) gives these medians of three runs, in milliseconds on four cores.
+
+| Operation | Canvas | Stage 566 | Stage 580 |
+|---|---|---:|---:|
+| 2,000 images after one blurred shadow | 800×600 | 42.9 | 25.6 |
+| 2,000 images after one blurred shadow | 1600×1200 | 55.0 | 34.3 |
+| 100 blurred shadows | 800×600 | 14.2 | 13.1 |
+| 100 blurred shadows | 1600×1200 | 67.7 | 23.5 |
+| 30 shadows with an offset and no blur | 800×600 | 19.8 | 1.9 |
+| 30 shadows with an offset and no blur | 1600×1200 | 85.0 | 10.1 |
+
+Pixel hashes for seven shadow cases were identical on both builds.
