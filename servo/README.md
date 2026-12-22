@@ -1408,6 +1408,14 @@ The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) u
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
+### Stages 854–860
+
+These stages come from three pages that lost passes in the stage 846 full run. The [matched pair](results/focused/wdparentframe.json.gz) compares stages 853 and 860 on 1,152 pages on Ubuntu 24.04 x86_64. They cover WebDriver clicks, actions and frames, pointer and mouse events, hover, pickers and popovers. It gained 41 page passes and 295 assertions and lost no page or assertion passes. Neither build recorded a crash.
+
+* `show-picker-disabled-readonly.html` ended in an error in 8 of 10 runs before these stages. A hide request could overtake the show request, so WebDriver found a picker open after the page had closed it.
+* `element_click/iframe.py` failed 11 assertions in every run and a twelfth in 3 of 10. `pointer_mouse.py` failed 5 in every run and a sixth in 4 of 10. Both pages now pass all 10 runs.
+* Many WebDriver files gain only `test_no_browsing_context`. Its fixture clicks a button in a nested frame to remove a frame, and that click used to miss.
+
 ## Full run through stage 819
 
 The [scrollsettle report](results/full/scrollsettle.json.xz) covers the same 128,648 URLs as stage 638, with no missing or extra URLs. Servo passes 100,847 pages, or 78.39%. Of the 95,184 pages both stable Chrome and Safari pass, Servo passes 86,389, or 90.76%.
