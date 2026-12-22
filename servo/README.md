@@ -927,10 +927,12 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
-847. **Reject an anchor side that is not a percentage.** `calc(anchor(--a 10px))` parsed and then panicked when layout resolved it. Check the type of the calculation while parsing. See [the page](../crashes/servo/anchor-length.html). Drop this when Stylo checks the type itself.
-848. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
-849. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
-850. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
+847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
+848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+849. **Reject an anchor side that is not a percentage.** `calc(anchor(--a 10px))` parsed and then panicked when layout resolved it. Check the type of the calculation while parsing. See [the page](../crashes/servo/anchor-length.html). Drop this when Stylo checks the type itself.
+850. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
+851. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
+852. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1398,9 +1400,11 @@ The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) u
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
-### Stages 847–850
+### Stages 849–852
 
 Each stage fixes one page from the [crash report](../crashes/README.md#servo-panics). The page panics on the stage before and loads on the stage itself. No page or assertion pass changed for a reason we could tie to a patch. These pairs ran on Linux x86_64.
+
+The results below predate stages 847 and 848, so `anchorside` was compared with `mapcontext`. The pairs are being rerun on the current order.
 
 | Stage | Compared with | URLs | Changed |
 |---|---|---:|---|
@@ -1424,3 +1428,18 @@ Stages 820–823 were tested after this cutoff. They recover stalled script navi
 The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
 
 All six shards used the existing d7997db4 Servo pin, c154e12b61 WPT pin, macOS build, dummy media backend and experimental settings. Upstream rebase checks are recorded separately.
+
+## Full run through stage 825
+
+The [containershorthand report](results/full/containershorthand.json.xz) covers all 128,648 URLs on WPT `c154e12b61`. Servo passed 100,859 (78.40%). Compared with stage 819, 29 pages gained a pass and 17 lost one. Passing assertions gained 248 and lost 71. The Chrome and Safari priority group gained 14 and lost 11, reaching 86,392 of 95,184.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| Both Firefox and Safari | 94,029 | 86,236 | 12 | 12 | 7,793 |
+| Either Firefox or Safari | 112,894 | 98,867 | 24 | 16 | 14,027 |
+
+All six shards used macOS arm64, experimental features and dummy media. Stage 819 used Servo `d7997db411` and stage 825 used `875075355c`. The comparison includes the upstream revision change. It does not isolate the effect of the six added stages.
+
+WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
+
+The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
