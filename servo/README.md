@@ -1428,3 +1428,24 @@ All six shards used macOS arm64, experimental features and dummy media. Stage 81
 WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
 
 The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
+
+## Full run through stage 846
+
+The [mapcontext report](results/full/mapcontext.json.xz) covers all 128,648 URLs. Servo passed 100,999 (78.51%), up 140 from stage 825. Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media. The comparison ends at stage 846.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 100,999 | 148 | 8 | 27,649 |
+| Both Firefox and Safari | 94,029 | 86,319 | 87 | 4 | 7,710 |
+| Either Firefox or Safari | 112,894 | 99,004 | 144 | 7 | 13,890 |
+| Firefox | 109,281 | 97,305 | 102 | 6 | 11,976 |
+| Safari | 97,642 | 88,018 | 129 | 5 | 9,624 |
+| Both Chrome and Safari | 95,184 | 86,487 | 99 | 4 | 8,697 |
+
+Of the 87 gains on URLs that both Firefox and Safari pass, 29 came from `css/css-cascade` and 12 from `compression`. Across the full suite, 977 assertions gained a pass and 101 lost one. WPT recorded 1,605 timeouts, 2,545 errors, 319 skips and five `CRASH` results.
+
+Two URLs retained `CRASH` and six left it. The three new entries were `nav-cancelation-1.html`, `credentialless-cross-origin-isolated.tentative.window.html` and `swap-continues-when-skipping-preview.tentative.https.html`. Their runs ended after about 22, 22 and 72 seconds respectively. The runner logs showed no panic. All five count against the score.
+
+We repeated the 29 URLs with a lost page, a lost assertion or a new severe result. The [first pair](results/batches/containershorthand-mapcontext.json.gz) passed four pages at stage 825 and five at stage 846. The [second pair](results/batches/containershorthand-mapcontext-repeat2.json.gz) ran in reverse order and passed four and three respectively. Neither pair recorded a crash. Only `textpath-shape-001.svg` lost a page pass in the first pair and only `space-like-002.html` in the second. Both builds have passed and failed each of these tests in isolated runs. The picture-in-picture navigation test changed from `ERROR` to `TIMEOUT` in both pairs. Its first subtest timed out on both builds and the other five did not run.
+
+Nine of the original 101 assertion losses repeated in the first pair and 13 in the second. Only the non-modal dialog assertion in `css/selectors/user-action-pseudo-top-layer.html` repeated in both. At stage 825 the preceding modal test stops at a failed focus check. At 846 it passes and clicks a button before the non-modal dialog replaces it at the same point. A separate test that clicked the first button on both builds reproduced missing hover on both. Moving one pixel away from the origin during cleanup or reusing the pointer source restored hover. All losses remain in the score.
