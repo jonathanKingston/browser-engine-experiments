@@ -1247,6 +1247,8 @@ The `--changes` command prints saved URL and subtest changes as JSON lines. Occu
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
+The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
+
 ## Record full runs
 
 [Local runs](results/full/runs.json) start with the unpatched local `base`. Record new builds in patch order, after testing their separate focused pairs. Use all six shards from the same stage on the same platform. For a fresh series use a separate experiment checkout with an empty `servo/results/full` directory.
