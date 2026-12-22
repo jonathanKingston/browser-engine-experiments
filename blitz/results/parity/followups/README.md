@@ -17,7 +17,7 @@ Each patch cites the specification text it follows. Tests marked with a file nam
 | 8 | Compare anchor order only between boxes with the same containing block | 2 WPT pages |
 | 9 | Ignore `position: sticky` on columns | Unit test |
 | 10 | Write SVG paint that overrides an attribute with the parent’s value | Unit test |
-| 11 | Measure the central baseline from the alphabetic one | Unit test, 7 WPT pages |
+| 11 | Place boxes and lines in vertical text by the same central baseline | Unit test, 7 WPT pages |
 | 12 | Apply the containment that `content-visibility` adds | 9 WPT pages |
 | 13 | Start no transitions while a new query container gets its size | Unit test |
 | 14 | Size an embedded SVG without dimensions as 300 by 150 | Unit test |
@@ -31,6 +31,8 @@ Drop a patch when the one it corrects is dropped or upstream handles the same ca
 
 Each step ran on the same [9,531 URLs](../focus/followups.txt.gz). Passes went from 5,769 to 5,797. Thirty URLs gained a pass and two lost one. Thirty-six assertions gained a pass and none lost one. There were no new timeouts or crashes. These ran on Linux x86-64, so compare them only with each other.
 
+The final build also ran 20,007 URLs from the other CSS directories. It gained three pages and lost none, and no assertion changed. An earlier version of patch 11 lost three pages and 28 assertions here, because lines still exported their alphabetic baseline.
+
 Patch 14 loses `replaced-intrinsic-001.xht` and `replaced-intrinsic-002.xht` in `css/CSS2/normal-flow/`. They expect an SVG without dimensions to fill its container. CSS 2 gives it 300 by 150. Chromium does the same, and none of the four [pinned browser lists](../README.md#scope) pass either test.
 
 ## Still open
@@ -42,8 +44,16 @@ Patch 14 loses `replaced-intrinsic-001.xht` and `replaced-intrinsic-002.xht` in 
 
 ## Reproduce
 
-Replay the series through `vertical`, then apply the patches in manifest order. Every step records the Blitz, Stylo and Taffy trees.
+Replay the series through `vertical`, then apply the patches in manifest order. `apply_step` in the replay script checks the Blitz, Stylo and Taffy trees of each step.
 
 ```sh
 python3 scripts/replay_parity.py --out .runs/followups --through vertical
+python3 - <<'EOF'
+import csv, sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+from replay_parity import RESULTS, apply_step
+for step in csv.DictReader((RESULTS / "followups/stages.csv").open()):
+    apply_step(Path(".runs/followups/blitz").resolve(), step)
+EOF
 ```
