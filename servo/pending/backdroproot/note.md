@@ -1,0 +1,1 @@
+**Stop backdrop filters at the backdrop root.** Filter only the content painted inside the nearest ancestor that forms a backdrop root. Adapted from [servo/servo#49419](https://github.com/servo/servo/pull/49419) by Shubham Gupta.
