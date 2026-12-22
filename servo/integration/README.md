@@ -2,7 +2,7 @@
 
 This branch combines the 52 open PR heads in [snapshot.json](snapshot.json) on frozen `main` commit `7329cfdb2813e205107695fc82f3e3758c0e3a02`. The user requested one refresh after main and several PRs changed during preparation, then a frozen test batch. The [initial 55-PR snapshot](snapshot-initial.json) and its commits remain in the branch history. The original PR branches are unchanged.
 
-Validation is in progress. This branch is **not cleared to merge**.
+Source validation passes: all 974 stages replay, all 92 repository tests pass, and formatting plus saved-result checks pass. Builds and fresh full Servo WPT comparisons are pending. This branch is **not cleared to merge**.
 
 The comparison baseline is stage `textcount` (855). The integration candidate ends at `columnedges` (974), using Servo `875075355c13ed501ee9018ed0ba992d526addb6` and WPT `c154e12b61df783fb65da501f1b414c4a35db3bb` on Linux x86_64 with the dummy media backend. Both endpoints must use the same environment and test selection.
 
