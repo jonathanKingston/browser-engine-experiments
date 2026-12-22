@@ -12,9 +12,9 @@ The four focused pairs use the 1,706 URLs of the [earlier WebCodecs pairs](../RE
 | `webcodecsvideoencoder` | 259 | 94 | 3,315 |
 | `webcodecsvideocolors` | 267 | 96 | 3,323 |
 
-No WebCodecs URL is lost and none crashes. The one lost URL is the intermittent `the-history-interface/001.html`, which passes again in the last pair.
+No WebCodecs URL is lost and none crashes. The two lost URLs, `the-history-interface/001.html` and `idbtransaction-oncomplete.any.worker.html`, are [intermittent without these patches](../README.md#webcodecs).
 
-Two more checks used the same patches when `main` had 848 stages. The 213 video codec pages gave the same outcomes in four runs with every stage. With `dom_webcodecs_h264_enabled` off, 651 pages, including all of `webcodecs`, had the same outcomes with and without `webcodecsh264decoder`.
+Two more checks used an earlier version of these patches, when `main` had 848 stages. The 213 video codec pages gave the same outcomes in four runs with every stage. With `dom_webcodecs_h264_enabled` off, 651 pages, including all of `webcodecs`, had the same outcomes with and without `webcodecsh264decoder`.
 
 To replay a pair, pass `--media-stack gstreamer` to `replay_servo.py --build`. The results depend on the installed plugins. These had `vpx`, `aom`, `libav`, `openh264` and `x264`. The H.264 encoders and decoders may need patent licences, and `x264` is GPL, so `openh264enc` is preferred to it.
 
