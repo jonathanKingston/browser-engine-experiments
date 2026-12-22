@@ -9,11 +9,12 @@ import subprocess
 import tempfile
 
 from check_patch_format import check_series
-from replay_servo import SOURCES, prepare
+from replay_servo import CRATES, SOURCES, prepare, verify
 from servo_dashboard import NOTE
 from servo_pending import FOCUSED, PENDING, URLS, read_urls
 from servo_results import comparisons, load_pair, render
 from servo_score import DATA, PINS, reference
+from setup import checkout, git
 
 STAGE, TEXT = "stage.json", "note.md"
 
@@ -43,11 +44,11 @@ def park(first):
         name = stage["name"]
         if "recorded_sources" in stage:
             raise ValueError(f"{name} has already landed on another base")
-        if stage["trees"].keys() != previous["trees"].keys():
-            raise ValueError(f"{name} adds a source. Append it to pins.json by hand")
         if (DATA / PENDING / name).exists():
             raise ValueError(f"{name} is already pending")
         entry = {"after": previous["name"], "before": previous["trees"], "trees": stage["trees"]}
+        if added := {repo: PINS[repo] for repo in stage["trees"] if repo not in previous["trees"]}:
+            entry["sources"] = added
         if "batch" in stage:
             entry["batch"] = stage["batch"]
         entries.append((stage, entry, lines[index[number]].split(". ", 1)[1]))
@@ -65,6 +66,9 @@ def park(first):
     dropped = {index[number] for number in range(start + 1, len(stages) + 1)}
     readme.write_text("".join(line for i, line in enumerate(lines) if i not in dropped))
     del stages[start:]
+    for _, entry, _ in entries:
+        for repo in entry.get("sources", {}):
+            del PINS[repo]
     dump(DATA / "pins.json", PINS)
     (DATA / "results/focused.md").write_text(render())
     return [stage["name"] for stage, _, _ in entries]
@@ -78,6 +82,9 @@ def load(name):
                if repo + ".patch" in files}
     if extra := files - {STAGE, TEXT, FOCUSED, URLS, *(path.name for path in patches.values())}:
         raise ValueError(f"Unexpected files in {name}: {', '.join(sorted(extra))}")
+    added = entry["trees"].keys() - entry["before"].keys()
+    if added != entry.get("sources", {}).keys() or added - patches.keys():
+        raise ValueError(f"{name} must patch each source it adds and pin its revision under sources")
     note = (directory / TEXT).read_text()
     if not patches or not NOTE.match("1. " + note) or len(note.splitlines()) != 1:
         raise ValueError(f"{name} needs a patch and a note on one line, starting with a **title**")
@@ -107,34 +114,51 @@ def ordered(entries, landed):
     return result
 
 
+def add_sources(out, entry, trees, pins, sources=None):
+    """Fetch the sources an entry adds. The series can have gained one since it was measured."""
+    for repo, revision in entry.get("sources", {}).items():
+        if pins.setdefault(repo, revision) != revision:
+            raise ValueError(f"{entry['name']} pins {repo} at {revision}, not {pins[repo]}")
+        if repo in trees:
+            continue
+        if repo not in CRATES:
+            raise ValueError(f"Add {repo} to CRATES in scripts/replay_servo.py")
+        path = out / repo
+        if not path.exists():
+            checkout(path, sources / repo if sources else CRATES[repo].repo, revision)
+        tree = git(path, "rev-parse", "HEAD^{tree}")
+        verify(path, revision, tree)
+        trees = {**trees, repo: tree}
+    return trees
+
+
 def apply(out, entry, trees, indexes):
     """Try the patches in a separate index, leaving the checkout at the end of the series."""
     trees = trees.copy()
     for repo, patch in entry["patches"].items():
-        if repo not in trees:
-            raise ValueError(f"{entry['name']} adds a source. Append it to pins.json by hand")
         env = {**os.environ, "GIT_INDEX_FILE": str(indexes / repo)}
 
-        def git(*args):
+        def index(*args):
             return subprocess.run(["git", *args], cwd=out / repo, env=env, text=True, check=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.strip()
 
         try:
-            git("read-tree", trees[repo])
-            git("apply", "--cached", "--whitespace=error-all", patch)
-            git("diff", "--cached", "--check", trees[repo])
+            index("read-tree", trees[repo])
+            index("apply", "--cached", "--whitespace=error-all", patch)
+            index("diff", "--cached", "--check", trees[repo])
         except subprocess.CalledProcessError as exc:
             raise ValueError(f"{entry['name']} does not apply to {repo}. "
                              f"Rebase this entry:\n{exc.stdout.strip()}") from None
-        tree = git("write-tree")
+        tree = index("write-tree")
         if tree == trees[repo]:
             raise ValueError(f"{entry['name']} does not change {repo}")
         trees[repo] = tree
     return trees
 
 
-def plan(out, entries, measured=True):
+def plan(out, entries, sources=None, measured=True):
     """Build and check every new record before changing a file."""
+    pins = PINS.copy()
     stages = PINS["patches"].copy()
     trees = stages[-1]["trees"]
     base, group = stages[-1], []
@@ -145,6 +169,7 @@ def plan(out, entries, measured=True):
     with tempfile.TemporaryDirectory() as indexes:
         for entry in entries:
             name = entry["name"]
+            trees = add_sources(out, entry, trees, pins, sources)
             trees = apply(out, entry, trees, Path(indexes))
             files = {repo: f"patches/{name}.patch" if repo == "servo" else f"patches/{name}-{repo}.patch"
                      for repo in entry["patches"]}
@@ -188,7 +213,7 @@ def check(out, names, sources=None):
                 names.append(entries[name]["after"])
     entries = ordered(list(entries.values()), landed)
     prepare(out, sources)
-    stages = plan(out, entries, measured=False)[len(landed):]
+    stages = plan(out, entries, sources, measured=False)[len(landed):]
     failures = 0
     for repo in SOURCES:
         patches = [(entry["patches"][repo], stage["trees"][repo])
@@ -205,7 +230,7 @@ def land(out, names, sources=None):
     landed = [stage["name"] for stage in PINS["patches"]]
     entries = ordered([load(name) for name in dict.fromkeys(names)], landed)
     prepare(out, sources)
-    stages = plan(out, entries)
+    stages = plan(out, entries, sources)
     readme = DATA / "README.md"
     lines = readme.read_text().splitlines(keepends=True)
     end = notes(lines)[len(landed)] + 1
@@ -224,6 +249,8 @@ def land(out, names, sources=None):
         directory.rmdir()
     readme.write_text("".join(lines))
     PINS["patches"][:] = stages
+    for entry in entries:
+        PINS.update(entry.get("sources", {}))
     dump(DATA / "pins.json", PINS)
     (DATA / "results/focused.md").write_text(render())
     prepare(out, sources)
