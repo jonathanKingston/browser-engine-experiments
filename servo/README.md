@@ -983,6 +983,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 828. **Define the unforgeable Location conversion methods.** Give each `Location` its own fixed `toString`, `valueOf` and undefined `Symbol.toPrimitive`. Adapted from [servo/servo#49061](https://github.com/servo/servo/pull/49061) by Josh Matthews.
 829. **Add `DynamicsCompressorNode`.** Compress audio during rendering and reject the automation rates its parameters do not allow. Adapted from [servo/servo#50921](https://github.com/servo/servo/pull/50921) by Kevin Lu.
 830. **Stop backdrop filters at the backdrop root.** Filter only the content painted inside the nearest ancestor that forms a backdrop root. Adapted from [servo/servo#49419](https://github.com/servo/servo/pull/49419) by Shubham Gupta.
+824. **CSS zoom.** Add `zoom` to the experimental configuration and scale layout by it. Adapted from [servo/servo#50504](https://github.com/servo/servo/pull/50504) by Shubham Gupta. Script still sees many scaled values, so recheck the lost pages below when zoom gains CSSOM support upstream. Drop this stage once the pin includes the upstream preference in the experimental set.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1185,7 +1186,7 @@ The [geometry check](bench/column-geometry.html) exercises column placement, the
 
 On the same 3,335 URLs, the final layout batch gained 86 passes and lost one, with 20 additional passing assertions and no assertion losses. The one loss was `shape-outside-ellipse-031.html`. Both versions passed it on four paired repeats of 32 pages and ten further pairs on four pages. Its neighbor `shape-outside-ellipse-030.html` failed once in the larger repeats with the same pair of image hashes. The [repeat results](results/column-repetitions.csv) are separate from the original score. The cause of the intermittent image difference remains open.
 
-A separate zoom change was left out after regressions in the preliminary batch. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
+A separate zoom change was left out after regressions in the preliminary batch. Stage 824 now enables zoom on its own. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
 
 ### CSS Typed OM
 
@@ -1315,6 +1316,13 @@ These stages adapt upstream pull requests which had not merged at the current pi
 [Stage 829](results/focused/audiocompressor.json.gz) covers 423 URLs. Five pages gained a pass, four of them passed by both Chrome and Safari, with no page or assertion losses. Assertions gained 115, including those on three pages which still fail. All changes repeated. The runs use the dummy media backend, so they cover the interface and offline rendering, not audible output.
 
 [Stage 830](results/focused/backdroproot.json.gz) covers 667 URLs. Eight pages gained a pass, six of them passed by both Chrome and Safari, and one lost it. All nine changes repeated. The lost page, `backdrop-filter-backdrop-root-animation-in-effect.html`, passed before because Servo drew a white box in the reference, which should be black. The reference now renders correctly. The test still fails because a finished animation with a forwards fill does not act like the matching `will-change` value.
+### CSS zoom
+
+Stage 824 enables the zoom support already in the pinned Servo and Stylo. The upstream pull request adds the preference, and this stage also lists it with Servo's experimental settings. The [focused pair](results/focused/csszoom.json.gz) covers 1,118 URLs chosen before measuring. They hold every page that mentions zoom, all of `css-viewport` and `css-shapes`, pages which enumerate CSS properties and 200 controls. It gained 74 pages and lost 22. Of those, 62 and 12 pass in both Chrome and Safari.
+
+All 22 lost pages use zoom. They repeated the same results twice on each build. Most compare values which should not change with zoom, such as `offsetWidth`, `clientWidth`, resize observer sizes and computed border, outline and column rule widths. They passed while Servo ignored the property and now read the scaled value. Four check the viewport inside a zoomed iframe. Upstream expects 14 of the 22 to fail. Its CI enables zoom only for `css-viewport/zoom`, so its expectations don't cover seven of the other eight. The `path-zoom.html` and `scrollTo-zoom.html` reference mismatches have not been traced.
+
+Three more pages lost assertions. `all-length-properties.html` skips a property when its setup checks fail. With zoom enabled it runs 55 of its 118 assertions. Those 55 pass, but the 63 it skips count as lost, and the failing setup check has not been traced. This pair ran on Linux x86_64, not macOS.
 
 ### Source formatting and measured revisions
 
