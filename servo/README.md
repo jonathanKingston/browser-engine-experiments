@@ -906,10 +906,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
 824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
 825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
-826. **Shape small caps with font features.** Use the font’s own small capitals when it has them, synthesize them otherwise and honor `font-synthesis-small-caps`. Adapted from [servo/servo#50869](https://github.com/servo/servo/pull/50869) and [servo/stylo#559](https://github.com/servo/stylo/pull/559) by Martin Robinson.
-827. **Order mutation observer callbacks and transient observers.** Notify observers in creation order, and keep observing a removed subtree until its observers have been notified. Adapted from [servo/servo#50365](https://github.com/servo/servo/pull/50365) by Sage Liem.
-828. **Define the unforgeable Location conversion methods.** Give each `Location` its own fixed `toString`, `valueOf` and undefined `Symbol.toPrimitive`. Adapted from [servo/servo#49061](https://github.com/servo/servo/pull/49061) by Josh Matthews.
-829. **Add `DynamicsCompressorNode`.** Compress audio during rendering and reject the automation rates its parameters do not allow. Adapted from [servo/servo#50921](https://github.com/servo/servo/pull/50921) by Kevin Lu.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1210,18 +1206,6 @@ The [benchmark](bench/collection-attributes.html) builds 4,000 spans and writes 
 Each collection loop now costs about the same as the array control on the same build. The remaining gap to Chromium is the cost of the attribute write itself. The issue's Firefox 162 figures, from a similar page, range from 0.6 to 4.6 ms.
 
 The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
-
-### Patches adapted from open Servo pull requests
-
-These stages adapt upstream pull requests which had not merged at the current pin. Each focused pair ran on Linux x86_64, with URLs and 60 controls chosen before measuring. Every page whose result changed ran twice more on both builds. Drop a stage once its upstream change reaches the pin.
-
-[Stage 826](results/focused/smallcaps.json.gz) covers 428 URLs. Nine pages gained a pass, seven of them passed by both Chrome and Safari, with no page or assertion losses. All nine repeated.
-
-[Stage 827](results/focused/mutationorder.json.gz) covers 748 URLs. Three pages gained a pass, two of them passed by both Chrome and Safari, with no page or assertion losses. All three repeated. `iframe-document-preserve.window.html` varies between runs. In ten more runs it passed seven times without the patch and six with it, with the failures spread over four assertions.
-
-[Stage 828](results/focused/locationvalueof.json.gz) covers 297 URLs. Three pages gained a pass, all passed by both Chrome and Safari, with no page or assertion losses. All three repeated.
-
-[Stage 829](results/focused/audiocompressor.json.gz) covers 423 URLs. Five pages gained a pass, four of them passed by both Chrome and Safari, with no page or assertion losses. Assertions gained 115, including those on three pages which still fail. All changes repeated. The runs use the dummy media backend, so they cover the interface and offline rendering, not audible output.
 
 ### Source formatting and measured revisions
 
