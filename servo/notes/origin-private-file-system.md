@@ -4,17 +4,20 @@ The stages are `opfsstorage`, `opfsdirectories`, `opfsiteration`, `opfsgetfile`,
 
 ## Results
 
-Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `serviceworkers`, plus `opaqueorigins`. Each patch was also compiled on its own. Each build ran the list three times. The saved pair is the first run of each.
+Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `workerimports`, plus `opaqueorigins`. Each patch was also compiled on its own. The full set also compiles on stage `rtcdatachannels`, but was not measured there. Each build ran the list three times. The saved pair is the first run of each.
 
 | Pages | Count | Passed before | Passed after |
 |---|---:|---:|---:|
-| `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 926, 927, 927 | 1,005, 1,004, 1,005 |
-| Controls for messages, inherited origins and service workers | 444 | 211, 210, 211 | 211, 210, 211 |
+| `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 928, 927, 928 | 1,004, 1,005, 1,005 |
+| Controls for messages, inherited origins and service workers | 444 | 245, 246, 246 | 245, 246, 246 |
 
 * 77 file system pages gained a pass in all three runs, including the 15 in service workers. Chrome and Firefox both pass 98 pages in `/fs/`, `/file-system-access/` and `/storage/`. Servo passed 22 of them and now passes all 98.
-* No page that passed every baseline run failed all three with the stages. One failed once: `about-blank-window.html` in `/html/browsers/origin/inheritance/` crashed, with no panic message. In 12 repeats on each build it did not crash again with the stages, or with `opaqueorigins` alone. It crashed once without either. In the same directory, `about-blank-popup-navigated-by-non-opener.window.html?same-site&5-last` crashed once before and never in 12 repeats on each build.
-* `IndexedDB/idbtransaction-oncomplete.any` is unstable on both builds. Two read-only transactions race, and the test expects the first to finish first. In ten runs of its four variants on each build, with an earlier version of this batch, 4 of 40 failed before and 6 of 40 after.
+* No page that passed every baseline run failed all three with the stages. `service-workers/service-worker/getregistration.https.html` failed once, because a registration was still there after `unregister()`. Two of its tests use the same scope and can run at the same time. It passed 15 repeats on each build.
+* `about-srcdoc.html` in `/html/browsers/origin/inheritance/` crashed once before and never with the stages. In earlier rounds, `about-blank-window.html` in the same directory crashed once with the stages and once on a build without them. Neither crash printed a panic message, and the cause is not known.
+* `IndexedDB/idbtransaction-oncomplete.any` is unstable on both builds. Two read-only transactions race, and the test expects the first to finish first. In ten runs of its four variants on each build, in the first round, 4 of 40 failed before and 6 of 40 after.
 * Three `FileSystemObserver.https.tentative.any` pages went from `OK` to `ERROR`. They used to fail at `getDirectory()`. Now they go further and need `FileSystemObserver`, which is missing. They lost no passing assertion.
+
+Two earlier rounds, on stage `serviceworkers` with and without `opaqueorigins`, gained the same 77 pages.
 
 35 pages in `/fs/` and `/file-system-access/` still fail. They need `move()`, `remove()`, `getUniqueId()`, `FileSystemObserver`, lock modes, storage buckets, the back/forward cache, or the file pickers and their permission methods. Chrome and Firefox do not both pass any of them.
 
@@ -60,6 +63,6 @@ A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone su
 * The comments cite steps that come from the tests and earlier knowledge of the specification. They have not been checked against its current text.
 * macOS and Windows have not been tested. Private browsing has only been tested through the shared temporary directory code.
 
-* The pending service worker entries, `workerready` and those with it, change some of the same lines. With both sets, only `opfsgetfile` needs merging by hand, because each set adds a value to what `new_resource_threads` returns. That combination has not been built or tested. The results above do not need those entries.
+* The pending service worker entry `workermanagernet` also adds a value to what `new_resource_threads` returns, so it needs merging by hand with `opfsgetfile`. The two have not been built together.
 
 Two older bugs in blobs also affect these files. The blob URL of a slice cannot be fetched, and a slice of a slice can read past the end of the first one. Both also happen with blobs in memory on the baseline.
