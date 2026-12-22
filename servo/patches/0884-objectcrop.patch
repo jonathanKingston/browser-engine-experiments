@@ -1,0 +1,141 @@
+Subject: [PATCH] servo: Fit and position the selected source rectangle of a replaced object
+
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index bd8fa62835ee537753beb6c57df86250fb64e031..659a79d8144150e22f7f31c22b0d8be21d6b345f 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -1018,7 +1018,11 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+             ),
+         );
+ 
+-        let common = self.common_properties(state, rect, &style);
++        let clip = fragment
++            .clip
++            .translate(state.origin.to_vector())
++            .to_webrender();
++        let common = self.common_properties(state, clip, &style);
+         self.wr().push_iframe(
+             rect,
+             common.clip_rect,
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index 6127f2b4094d153ceb9b03ddfdf5452bf23cce52..69a9f211472a607d183e63c7d185a4d7478730df 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -170,6 +170,7 @@ pub(crate) struct ImageFragment {
+ 
+ #[derive(MallocSizeOf)]
+ pub(crate) struct IFrameFragment {
++    pub clip: PhysicalRect<Au>,
+     pub base: BaseFragment,
+     pub style: SharedStyle,
+     pub pipeline_id: PipelineId,
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+index 5b108364e885a61ae7eaf82f76438a3fa4b00973..080fd889b4f859cf3f228f493ebfb4f9c09e3129 100644
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -27,6 +27,7 @@ use style::properties::ComputedValues;
+ use style::url::ComputedUrl;
+ use style::values::CSSFloat;
+ use style::values::computed::Content;
++use style::values::computed::basic_shape::ObjectViewBox;
+ use style::values::computed::image::Image as ComputedImage;
+ use style::values::generics::counters::{GenericContentItem, GenericContentItems};
+ use web_atoms::local_name;
+@@ -500,7 +501,7 @@ impl ReplacedContents {
+         &self,
+         style: &ServoArc<ComputedValues>,
+         size: PhysicalSize<Au>,
+-    ) -> (PhysicalSize<Au>, PhysicalRect<Au>) {
++    ) -> (PhysicalSize<Au>, PhysicalRect<Au>, PhysicalRect<Au>) {
+         if let ReplacedContentKind::Image(ImageInfo {
+             image: Some(Image::Raster(image)),
+             showing_broken_image_icon: true,
+@@ -512,12 +513,36 @@ impl ReplacedContents {
+                 Au::from_f32_px(image.metadata.height as f32),
+             )
+             .min(size);
+-            return (PhysicalSize::zero(), size.into());
++            return (PhysicalSize::zero(), size.into(), size.into());
+         }
+ 
+-        let object_fit_size = self
+-            .natural_size
+-            .object_fit_size(*style.get_object_fit(), size);
++        // Apply the view box in natural coordinates before object-fit.
++        // The viewport still contains the full image, translated so that the
++        // selected source rectangle lands at the object-position.
++        let source = match style.get_object_view_box() {
++            ObjectViewBox::Rect(rect)
++                if self.natural_size.width.is_some() && self.natural_size.height.is_some() =>
++            {
++                let natural = self.natural_size.object_fit_size(ObjectFit::None, size);
++                let (insets, _) = crate::shape::inset_geometry(rect, natural.width, natural.height);
++                let width = natural.width - insets.left - insets.right;
++                let height = natural.height - insets.top - insets.bottom;
++                (width > Au::zero() && height > Au::zero()).then_some((
++                    natural,
++                    insets,
++                    PhysicalSize::new(width, height),
++                ))
++            },
++            ObjectViewBox::None | ObjectViewBox::Rect(_) => None,
++        };
++        let fit = *style.get_object_fit();
++        let object_fit_size = match &source {
++            Some((_, _, crop)) => {
++                NaturalSizes::from_width_and_height(crop.width.to_f32_px(), crop.height.to_f32_px())
++                    .object_fit_size(fit, size)
++            },
++            None => self.natural_size.object_fit_size(fit, size),
++        };
+         let object_position = style.get_object_position();
+         let horizontal_position = object_position
+             .horizontal
+@@ -526,10 +551,28 @@ impl ReplacedContents {
+             .vertical
+             .to_used_value(size.height - object_fit_size.height);
+ 
+-        let object_position = PhysicalPoint::new(horizontal_position, vertical_position);
++        let mut object_position = PhysicalPoint::new(horizontal_position, vertical_position);
++        let mut clip = PhysicalRect::new(PhysicalPoint::origin(), size);
++        let mut object_fit_size = object_fit_size;
++        if let Some((natural, insets, crop)) = source {
++            // Contain and none can expose the parts outside the selected
++            // rectangle even when the content box itself clips overflow.
++            clip = clip
++                .intersection(&PhysicalRect::new(object_position, object_fit_size))
++                .unwrap_or_default();
++            let scale_x = object_fit_size.width.to_f32_px() / crop.width.to_f32_px();
++            let scale_y = object_fit_size.height.to_f32_px() / crop.height.to_f32_px();
++            object_position.x -= insets.left.scale_by(scale_x);
++            object_position.y -= insets.top.scale_by(scale_y);
++            object_fit_size = PhysicalSize::new(
++                natural.width.scale_by(scale_x),
++                natural.height.scale_by(scale_y),
++            );
++        }
+         (
+             object_fit_size,
+             PhysicalRect::new(object_position, object_fit_size),
++            clip,
+         )
+     }
+ 
+@@ -542,8 +585,7 @@ impl ReplacedContents {
+         if style.skips_contents(FragmentFlags::IS_REPLACED) {
+             return Vec::new();
+         }
+-        let (object_fit_size, rect) = self.calculate_fragment_rect(style, size);
+-        let clip = PhysicalRect::new(PhysicalPoint::origin(), size);
++        let (object_fit_size, rect, clip) = self.calculate_fragment_rect(style, size);
+ 
+         let base = BaseFragment::new(self.base_fragment_info, PhysicalSize::default());
+         let logical_rect = |rect| {
+@@ -630,6 +672,7 @@ impl ReplacedContents {
+                         base,
+                         style: style.clone().into(),
+                         pipeline_id: iframe.pipeline_id,
++                        clip,
+                     })),
+                     logical_rect(rect),
+                 )]

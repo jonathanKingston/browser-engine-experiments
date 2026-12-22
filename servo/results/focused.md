@@ -386,6 +386,9 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [namedidentity](focused/namedidentity.json.gz) | 7 / 9 (77.78%) | 9 / 9 (100.00%) | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | [pipechunks](focused/pipechunks.json.gz) | 10 / 17 (58.82%) | 16 / 17 (94.12%) | 6 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
 | [wdactive](focused/wdactive.json.gz) | 6 / 9 (66.67%) | 8 / 9 (88.89%) | 2 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
-| [wdcaret](focused/wdcaret.json.gz) | 4 / 7 (57.14%) | 5 / 7 (71.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
-| [actionsource](focused/actionsource.json.gz) | 109 / 325 (33.54%) | 108 / 325 (33.23%) | 0 | 1 | 0 | 0 | 0 | 2 | 0 | 0 |
-| [hoverretarget](focused/hoverretarget.json.gz) | 58 / 148 (39.19%) | 62 / 148 (41.89%) | 4 | 0 | 1 | 0 | 7 | 2 | 0 | 0 |
+| [wdcaret](focused/wdcaret.json.gz) | 571 / 785 (72.74%) | 572 / 785 (72.87%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [actionsource](focused/actionsource.json.gz) | 108 / 325 (33.23%) | 109 / 325 (33.54%) | 1 | 0 | 0 | 0 | 2 | 1 | 0 | 0 |
+| [svgfitwidth](focused/svgfitwidth.json.gz) | 272 / 472 (57.63%) | 274 / 472 (58.05%) | 2 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [objectcrop](focused/objectcrop.json.gz) | 274 / 472 (58.05%) | 312 / 472 (66.10%) | 38 | 0 | 0 | 0 | 30 | 0 | 0 | 0 |
+| [objectcycle](focused/objectcycle.json.gz) | 312 / 472 (66.10%) | 313 / 472 (66.31%) | 1 | 0 | 1 | 0 | 1 | 0 | 1 | 0 |
+| [hoverretarget](focused/hoverretarget.json.gz) | 60 / 148 (40.54%) | 62 / 148 (41.89%) | 2 | 0 | 1 | 0 | 7 | 1 | 0 | 0 |
