@@ -1327,6 +1327,25 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
 
+### Fixes from the series review
+
+Stages 824 to 836 fix bugs found while reviewing stages 19 to 554. They were built and measured together on Linux x86_64, unlike the macOS runs. The [3,750-page comparison](results/focused/svgshapetransform.json.gz) went from 2,898 to 2,907 passing URLs, with nine gains and no losses. Eight gains belong to these stages: two pages that remove pseudo-elements with counters, five clamping pages for ellipsis direction, vertical writing and empty lines, and a cross-origin `window.open()` page. The ninth, `mo-lspace-rspace-with-positive-scriptlevel.html`, passes on some runs of stage 823 as well. Two other pages changed status without passing. `location_replace_session_history.html` and `window-open-multi-global.html` also vary between runs of stage 823.
+
+Most of these bugs have no WPT that fails without the fix. The [review checks](bench/review-fixes.html) cover the counter, line clamp, timeline and `srcdoc` changes. Stage 823 fails the first four checks, then the script thread stops on the fifth. Stage 836 passes all five. Chromium 159 passes the first four and does not send the `navigate` event used by the fifth. Separate local pages reproduced the cross-origin `window.open()` event, the dropped traversal after a reload, the redirect target in a paint entry, nested `use` elements, pseudo-element restyles and the empty SVG shape on stage 823. Each gave the expected result on stage 836.
+
+The [shadow cost page](bench/canvas-shadow-cost.html) gives these medians of three runs, in milliseconds on four cores.
+
+| Operation | Canvas | Stage 823 | Stage 836 |
+|---|---|---:|---:|
+| 2,000 images after one blurred shadow | 800×600 | 61.5 | 24.4 |
+| 2,000 images after one blurred shadow | 1600×1200 | 71.8 | 40.8 |
+| 100 blurred shadows | 800×600 | 21.8 | 13.5 |
+| 100 blurred shadows | 1600×1200 | 100.0 | 24.5 |
+| 30 shadows with an offset and no blur | 800×600 | 21.8 | 2.2 |
+| 30 shadows with an offset and no blur | 1600×1200 | 87.3 | 10.9 |
+
+Pixel hashes for seven shadow cases were identical on both builds.
+
 ## Full run through stage 819
 
 The [scrollsettle report](results/full/scrollsettle.json.xz) covers the same 128,648 URLs as stage 638, with no missing or extra URLs. Servo passes 100,847 pages, or 78.39%. Of the 95,184 pages both stable Chrome and Safari pass, Servo passes 86,389, or 90.76%.
