@@ -1,0 +1,518 @@
+Subject: [PATCH] servo: Queue CSS events when playback crosses interval boundaries
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index f41c81f211147546faaa91e70497a90e244af93b..f02bc6ed1acc9cdeec4cf15ac759614bcc331601 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -30,7 +30,10 @@ use stylo_atoms::Atom;
+ use time::Duration;
+ 
+ use crate::dom::NodeFlags;
+-use crate::dom::animationeffect::{AnimationEffect, IncludedEndpoints, SpecifiedTimingProperties};
++use crate::dom::animationeffect::{
++    AnimationEffect, IncludedEndpoints, SpecifiedTimingProperties, StyleEventAction,
++    StyleEventPhase, StyleEventTiming,
++};
+ use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+     AnimationMethods, AnimationPlayState, AnimationReplaceState,
+@@ -157,6 +160,7 @@ pub(crate) struct StyleAnimation {
+     pub(crate) order: usize,
+     pub(crate) start: f64,
+     pub(crate) paused_at: Option<f64>,
++    pub(crate) event_phase: StyleEventPhase,
+     pub(crate) timing: SpecifiedTimingProperties,
+     pub(crate) composite: CompositeOperation,
+     pub(crate) keyframes: Vec<Keyframe>,
+@@ -178,6 +182,10 @@ struct StyleAssociation {
+     script_effect: bool,
+     /// Replacing the entire effect also severs CSS timing updates.
+     effect_replaced: bool,
++    /// Keep the previous frame's phase across seeks and timing changes.
++    #[no_trace]
++    event_phase: StyleEventPhase,
++    events_pending: bool,
+ }
+ 
+ #[derive(Clone, Copy, MallocSizeOf, PartialEq)]
+@@ -313,6 +321,8 @@ impl Animation {
+                 paused_by_style: Some(style.paused_at.is_some()),
+                 script_effect: false,
+                 effect_replaced: false,
++                event_phase: style.event_phase,
++                events_pending: false,
+             }));
+         // Both samples come from the native clock. Expose them at the same
+         // resolution as the document timeline.
+@@ -407,6 +417,7 @@ impl Animation {
+     }
+ 
+     pub(crate) fn canceled_by_style(&self, cx: &mut JSContext) {
++        self.cancel_style_events();
+         self.disassociate_from_style();
+         self.Cancel(cx);
+     }
+@@ -466,10 +477,14 @@ impl Animation {
+         if self.timeline.get().as_deref() == timeline {
+             return;
+         }
++        let previous = self.current_time();
+         self.timeline.set(timeline);
+         if self.start_time.get().is_some() {
+             self.hold_time.set(None);
+         }
++        if previous.is_some() && self.current_time().is_none() {
++            self.update_style_events(previous);
++        }
+         self.update_finished_state(cx, false);
+     }
+ 
+@@ -997,9 +1012,101 @@ impl Animation {
+         }
+         self.update_target_registration(cx.no_gc());
+         self.update_finish_notification(cx);
++        self.request_style_events();
+         self.maybe_request_ticks();
+     }
+ 
++    fn request_style_events(&self) {
++        if let Some(style) = self.style_association.borrow_mut().as_mut() {
++            style.events_pending = true;
++        }
++    }
++
++    fn cancel_style_events(&self) {
++        if self.style_association.borrow().is_none() {
++            return;
++        }
++        if let Some(time) = self.current_time() {
++            self.update_style_events(Some(time));
++        }
++    }
++
++    /// For reflected CSS effects the Web Animations clock is authoritative.
++    /// Only sample after pending tasks have completed so that intermediate
++    /// seeks during one frame cannot produce spurious events.
++    fn update_style_events(&self, canceled_at: Option<f64>) {
++        let mut association = self.style_association.borrow_mut();
++        let Some(style) = association.as_mut() else {
++            return;
++        };
++        if canceled_at.is_none() && self.is_pending() {
++            return;
++        }
++        style.events_pending = false;
++        let Some(time) = canceled_at.or_else(|| self.current_time()) else {
++            return;
++        };
++        let rate = *self.playback_rate.get();
++        let mut timing = self.associated_effect.get().map_or_else(
++            || StyleEventTiming::without_effect(time),
++            |effect| effect.style_event_timing(time, rate),
++        );
++        if canceled_at.is_some() {
++            timing.phase = StyleEventPhase::Idle;
++        }
++        let previous = std::mem::replace(&mut style.event_phase, timing.phase);
++        if previous == timing.phase {
++            return;
++        }
++
++        // A seek against the direction of playback can cross both boundaries.
++        // In that case the pair is simultaneous, with start preceding end.
++        let crossed_backwards = matches!(
++            (previous, timing.phase, rate < 0.),
++            (StyleEventPhase::After, StyleEventPhase::Before, false) |
++                (
++                    StyleEventPhase::Idle | StyleEventPhase::Before,
++                    StyleEventPhase::After,
++                    true
++                )
++        );
++        timing.for_each_event(previous, |action, elapsed| {
++            let name = if let Some(transition) = self.downcast::<CSSTransition>() {
++                if action == StyleEventAction::Iteration {
++                    return;
++                }
++                transition.transition_property().clone()
++            } else if let Some(animation) = self.downcast::<CSSAnimation>() {
++                animation.animation_name().clone()
++            } else {
++                return;
++            };
++            let scheduled = if action == StyleEventAction::Cancel || crossed_backwards {
++                Duration::checked_seconds_f64(style.document.current_animation_timeline_value())
++                    .map(|time| *time.to_dom_high_res_time_stamp())
++            } else if rate != 0. &&
++                let Some(start) = self.start_time.get()
++            {
++                self.timeline
++                    .get()
++                    .and_then(|timeline| {
++                        timeline.origin_relative_time(start + (timing.delay + elapsed) / rate)
++                    })
++                    .map(|time| *time)
++            } else {
++                None
++            };
++            style.document.animation_manager().queue_style_event(
++                style.document.window(),
++                self.style_order(style),
++                action,
++                name,
++                elapsed / 1000.,
++                scheduled,
++            );
++        });
++    }
++
+     fn maybe_request_ticks(&self) {
+         if self.needs_tick() &&
+             let Some(document) = self.timeline.get().and_then(|timeline| timeline.document()) &&
+@@ -1052,20 +1159,22 @@ impl Animation {
+ 
+     fn needs_tick(&self) -> bool {
+         if !self.is_pending() {
+-            if self.start_time.get().is_none() || self.hold_time.get().is_some() {
+-                return false;
+-            }
+-            // At normal speed Stylo samples CSS effects. Other rates need
+-            // explicit samples even when they have no playback boundary.
+             let rate = *self.playback_rate.get();
+-            if rate == 0.0 {
+-                return false;
++            if self.start_time.get().is_none() || self.hold_time.get().is_some() || rate == 0. {
++                // A seek or finish on a paused CSS effect may cross a phase
++                // boundary. Check once without keeping paused effects ticking.
++                return self
++                    .style_association
++                    .borrow()
++                    .as_ref()
++                    .is_some_and(|style| style.events_pending);
+             }
+             if rate < 0.0 || self.effect_end().is_finite() {
+                 return true;
+             }
+-            if self.script_order().is_none() {
+-                return rate != 1.0;
++            if self.style_association.borrow().is_some() {
++                // Exposed infinite CSS effects still emit iteration events.
++                return true;
+             }
+             // A running script effect with no end still needs style samples.
+             // Avoid keeping detached subtrees alive indefinitely.
+@@ -1193,6 +1302,7 @@ impl Animation {
+         }
+         self.update_target_registration(cx.no_gc());
+         self.update_finish_notification(cx);
++        self.update_style_events(None);
+     }
+ 
+     fn current_promise(
+@@ -1591,6 +1701,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         self.update_hold_time(true);
+         self.sync_style_playback(cx.no_gc());
+         self.update_target_registration(cx.no_gc());
++        self.request_style_events();
++        self.maybe_request_ticks();
+         self.finish_notification_queued.set(false);
+         self.notify_finished(cx);
+         Ok(())
+@@ -1691,6 +1803,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
+     fn Cancel(&self, cx: &mut JSContext) {
+         self.flush_style(cx);
++        self.cancel_style_events();
+         if let Some(style) = self.style_association.borrow_mut().as_mut() {
+             // A CSS animation remains associated with its name until that
+             // entry disappears. A canceled transition loses its ownership.
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index 1bc8025cbdf306ff621adf8b5af97cbbe864f378..00ecd4d1a36069ca4c37515af477e13fab9b053c 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -137,6 +137,82 @@ enum EffectPhase {
+     After,
+ }
+ 
++/// CSS event dispatch compares consecutive frames, including effects whose
++/// playback is paused or whose clock has moved backwards.
++#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
++pub(crate) enum StyleEventPhase {
++    #[default]
++    Idle,
++    Before,
++    Active(f64),
++    After,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++pub(crate) enum StyleEventAction {
++    Start,
++    Iteration,
++    End,
++    Cancel,
++}
++
++#[derive(Default)]
++pub(super) struct StyleEventTiming {
++    pub(super) phase: StyleEventPhase,
++    pub(super) delay: f64,
++    pub(super) active_time: f64,
++    interval_start: f64,
++    interval_end: f64,
++    iteration_start: f64,
++    duration: f64,
++}
++
++impl StyleEventTiming {
++    pub(super) fn without_effect(time: f64) -> Self {
++        Self {
++            phase: if time < 0. {
++                StyleEventPhase::Before
++            } else {
++                StyleEventPhase::After
++            },
++            ..Self::default()
++        }
++    }
++
++    /// Transitionrun is generated when a transition is created. Its start,
++    /// end and cancel events share the phase boundaries of CSS animations.
++    /// <https://drafts.csswg.org/css-animations-2/#event-dispatch>
++    /// <https://drafts.csswg.org/css-transitions-2/#event-dispatch>
++    pub(super) fn for_each_event(
++        &self,
++        previous: StyleEventPhase,
++        mut queue: impl FnMut(StyleEventAction, f64),
++    ) {
++        use StyleEventAction::{Cancel, End, Iteration, Start};
++        use StyleEventPhase::{Active, After, Before, Idle};
++        match (previous, self.phase) {
++            (Idle | Before, Active(_)) => queue(Start, self.interval_start),
++            (Idle | Before, After) => {
++                queue(Start, self.interval_start);
++                queue(End, self.interval_end);
++            },
++            (Active(_), Before) => queue(End, self.interval_start),
++            (Active(_), After) => queue(End, self.interval_end),
++            (Active(old), Active(new)) if old != new => {
++                let boundary = if old > new { new + 1. } else { new };
++                queue(Iteration, (boundary - self.iteration_start) * self.duration);
++            },
++            (After, Active(_)) => queue(Start, self.interval_end),
++            (After, Before) => {
++                queue(Start, self.interval_end);
++                queue(End, self.interval_start);
++            },
++            (Before | Active(_), Idle) => queue(Cancel, self.active_time),
++            _ => {},
++        }
++    }
++}
++
+ struct IterationProgress {
+     iteration: f64,
+     progress: Finite<f64>,
+@@ -248,14 +324,8 @@ impl SpecifiedTimingProperties {
+         }
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#calculating-progress>
+-    fn iteration_progress(
+-        &self,
+-        local_time: f64,
+-        interval: IncludedEndpoints,
+-    ) -> Option<IterationProgress> {
+-        let phase = self.phase(local_time, interval);
+-        let active_time = self.active_time(local_time, phase)?;
++    /// Return the current iteration and its simple progress before easing.
++    fn iteration_position(&self, active_time: f64, phase: EffectPhase) -> (f64, f64) {
+         let duration = self.iteration_duration.computed_value();
+         let overall = *self.iteration_start +
+             if duration != 0.0 {
+@@ -286,6 +356,18 @@ impl SpecifiedTimingProperties {
+         } else {
+             overall.floor()
+         };
++        (iteration, simple)
++    }
++
++    /// <https://drafts.csswg.org/web-animations-1/#calculating-progress>
++    fn iteration_progress(
++        &self,
++        local_time: f64,
++        interval: IncludedEndpoints,
++    ) -> Option<IterationProgress> {
++        let phase = self.phase(local_time, interval);
++        let active_time = self.active_time(local_time, phase)?;
++        let (iteration, simple) = self.iteration_position(active_time, phase);
+         let reverse = self.reverse_iteration(iteration);
+         let directed = if reverse { 1.0 - simple } else { simple };
+         let before = matches!(
+@@ -391,6 +473,29 @@ impl AnimationEffect {
+             timing.active_time(time, phase).is_some()
+     }
+ 
++    pub(super) fn style_event_timing(&self, time: f64, rate: f64) -> StyleEventTiming {
++        let timing = self.specified_timing_properties.borrow();
++        let delay = *timing.start_delay;
++        let duration = timing.active_duration();
++        let phase = match timing.phase(time, IncludedEndpoints::for_rate(rate)) {
++            EffectPhase::Before => StyleEventPhase::Before,
++            EffectPhase::After => StyleEventPhase::After,
++            EffectPhase::Active => {
++                let (iteration, _) = timing.iteration_position(time - delay, EffectPhase::Active);
++                StyleEventPhase::Active(iteration)
++            },
++        };
++        StyleEventTiming {
++            phase,
++            delay,
++            active_time: (time - delay).max(0.).min(duration),
++            interval_start: (-delay).max(0.).min(duration),
++            interval_end: (timing.end_time() - delay).max(0.).min(duration),
++            iteration_start: *timing.iteration_start,
++            duration: timing.iteration_duration.computed_value(),
++        }
++    }
++
+     pub(super) fn script_sample(
+         &self,
+         time: f64,
+diff --git a/components/script/dom/animations/cssanimation.rs b/components/script/dom/animations/cssanimation.rs
+index 1c1dfb8fe91899403d1943d0351de78858e81492..4f81b65ca7d3380bfa041809428e079d998319a5 100644
+--- a/components/script/dom/animations/cssanimation.rs
++++ b/components/script/dom/animations/cssanimation.rs
+@@ -22,6 +22,10 @@ pub(crate) struct CSSAnimation {
+ }
+ 
+ impl CSSAnimation {
++    pub(super) fn animation_name(&self) -> &Atom {
++        &self.animation_name
++    }
++
+     pub(super) fn new(cx: &mut JSContext, window: &Window, animation_name: Atom) -> DomRoot<Self> {
+         reflect_dom_object(
+             cx,
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 38b7e1b1b6bbeba132462fff877b2f77707f0670..bb73af1d78221b3506a31051c541bc5fde11ed1c 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -51,7 +51,7 @@ use crate::dom::NodeFlags;
+ use crate::dom::animation::{
+     StyleAnimation, StyleAnimationKind, StyleCompositeOrder, StylePlayback,
+ };
+-use crate::dom::animationeffect::SpecifiedTimingProperties;
++use crate::dom::animationeffect::{SpecifiedTimingProperties, StyleEventAction, StyleEventPhase};
+ use crate::dom::animationevent::AnimationEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
+@@ -152,6 +152,16 @@ impl StyleAnimation {
+                 AnimationComposition::Add => CompositeOperation::Add,
+                 AnimationComposition::Accumulate => CompositeOperation::Accumulate,
+             },
++            event_phase: match animation.state {
++                AnimationState::Running => {
++                    StyleEventPhase::Active(match animation.iteration_state {
++                        KeyframesIterationState::Finite(current, _) |
++                        KeyframesIterationState::Infinite(current) => current,
++                    })
++                },
++                AnimationState::Finished => StyleEventPhase::After,
++                _ => StyleEventPhase::Idle,
++            },
+             keyframes: animation
+                 .computed_keyframes()
+                 .iter()
+@@ -186,6 +196,12 @@ impl StyleAnimation {
+             order: transition.generation as usize,
+             start: transition.start_time - transition.delay,
+             paused_at: None,
++            event_phase: match transition.state {
++                AnimationState::Running => StyleEventPhase::Active(0.),
++                AnimationState::Finished => StyleEventPhase::After,
++                // transitionrun has already been queued by handle_new_animations.
++                _ => StyleEventPhase::Before,
++            },
+             timing: SpecifiedTimingProperties::from_transition(transition),
+             composite: CompositeOperation::Replace,
+             // The transition's easing is on its effect. Both keyframes are linear.
+@@ -1087,6 +1103,56 @@ impl AnimationManager {
+         });
+     }
+ 
++    /// Queue a CSS event from a reflected effect. The owning element may
++    /// differ from the effect's current target or have left the flat tree.
++    pub(crate) fn queue_style_event(
++        &self,
++        window: &Window,
++        order: StyleCompositeOrder,
++        action: StyleEventAction,
++        name: Atom,
++        elapsed_time: f64,
++        scheduled_time: Option<f64>,
++    ) {
++        use TransitionOrAnimationEventType as EventType;
++        let event_type = match (order.transition_property.is_some(), action) {
++            (false, StyleEventAction::Start) => EventType::AnimationStart,
++            (false, StyleEventAction::End) => EventType::AnimationEnd,
++            (false, StyleEventAction::Iteration) => EventType::AnimationIteration,
++            (false, StyleEventAction::Cancel) => EventType::AnimationCancel,
++            (true, StyleEventAction::Start) => EventType::TransitionStart,
++            (true, StyleEventAction::End) => EventType::TransitionEnd,
++            (true, StyleEventAction::Cancel) => EventType::TransitionCancel,
++            (true, StyleEventAction::Iteration) => return,
++        };
++        let node = order.owner.to_opaque();
++        let key = AnimationSetKey::new(node, order.pseudo);
++        self.rooted_animation_nodes
++            .borrow_mut()
++            .entry(NoTrace(key))
++            .or_insert_with(|| Dom::from_ref(order.owner));
++        let mut events = self.pending_events.borrow_mut();
++        let was_empty = events.is_empty();
++        events.push(TransitionOrAnimationEvent {
++            pipeline_id: window.pipeline_id(),
++            event_type,
++            node,
++            scheduled_time,
++            order: order.order,
++            pseudo_element: order.pseudo,
++            property_or_animation_name: name,
++            elapsed_time: elapsed_time.abs(),
++        });
++        drop(events);
++        if was_empty &&
++            !self.has_running_animations.get() &&
++            self.web_animations.borrow().is_none() &&
++            self.pending_playback_events.borrow().is_empty()
++        {
++            self.handle_animation_presence_or_pending_events_change(window);
++        }
++    }
++
+     fn add_transition_event(
+         &self,
+         key: &AnimationSetKey,
+@@ -1095,6 +1161,11 @@ impl AnimationManager {
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
++        if transition.script_id != 0 &&
++            !matches!(event_type, TransitionOrAnimationEventType::TransitionRun)
++        {
++            return;
++        }
+         // Calculate the `elapsed-time` property of the event and take the absolute
+         // value to prevent -0 values.
+         let elapsed_time = match event_type {
+@@ -1145,6 +1216,9 @@ impl AnimationManager {
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
++        if animation.script_id != 0 {
++            return;
++        }
+         let iteration_index = match animation.iteration_state {
+             KeyframesIterationState::Finite(current, _) |
+             KeyframesIterationState::Infinite(current) => current,

@@ -2,7 +2,7 @@
 
 Each row compares two builds on identical URLs. Ranges cover all patches from the first named stage through the last. Only the combined change was measured for a range. The runs overlap and vary in scope. Use the [full support table](progress.md) for the browser comparison. Priority counts URLs that Chrome Stable and Safari Stable both pass. A page leaving CRASH can still fail or time out.
 
-Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db411`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
+Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `collectionattributes` use `d7997db411`. Current replay uses `875075355c`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
 
 | Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − | Left CRASH | New CRASH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -285,5 +285,69 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [animationidleframes](focused/animationidleframes.json.gz) | 13 / 71 (18.31%) | 13 / 71 (18.31%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [clampbutton](focused/clampbutton.json.gz) | 738 / 1,206 (61.19%) | 741 / 1,206 (61.44%) | 3 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
 | [historycloneguard – historyobjects](focused/historyobjects.json.gz) | 70 / 77 (90.91%) | 70 / 77 (90.91%) | 0 | 0 | 0 | 0 | 28 | 0 | 1 | 0 |
-| [fontconfigaliases](focused/fontconfigaliases.json.gz) | 481 / 707 (68.03%) | 481 / 707 (68.03%) | 4 | 4 | 1 | 3 | 1 | 4 | 0 | 0 |
-| [alternatefamilies](focused/alternatefamilies.json.gz) | 481 / 707 (68.03%) | 481 / 707 (68.03%) | 0 | 0 | 0 | 0 | 3 | 2 | 0 | 0 |
+| [animationtimingoverride – animationrootcleanup](focused/animationrootcleanup.json.gz) | 13 / 74 (17.57%) | 13 / 74 (17.57%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [animationpausedtime – animationcssscan](focused/animationcssscan.json.gz) | 24 / 123 (19.51%) | 24 / 123 (19.51%) | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [animationtimeinputs – cssruleparents](focused/cssruleparents.json.gz) | 47 / 123 (38.21%) | 56 / 123 (45.53%) | 9 | 0 | 6 | 0 | 34 | 0 | 0 | 0 |
+| [navheaders – cssdetachgroups](focused/cssdetachgroups.json.gz) | 175 / 221 (79.19%) | 177 / 221 (80.09%) | 2 | 0 | 1 | 0 | 6 | 0 | 0 | 0 |
+| [svgtimeline – svgframeclockrunner](focused/svgframeclockrunner.json.gz) | 1 / 124 (0.81%) | 66 / 124 (53.23%) | 65 | 0 | 62 | 0 | 88 | 0 | 0 | 0 |
+| [svgvalidgeometry – svgtransformhints](focused/svgtransformhints.json.gz) | 555 / 949 (58.48%) | 573 / 949 (60.38%) | 22 | 4 | 4 | 2 | 140 | 0 | 0 | 0 |
+| [svganimationtests – svgsetvalue](focused/svgsetvalue.json.gz) | 60 / 146 (41.10%) | 62 / 146 (42.47%) | 2 | 0 | 1 | 0 | 24 | 0 | 0 | 0 |
+| [svgtimehandlers – svgtimeobservers](focused/svgtimeobservers.json.gz) | 21 / 98 (21.43%) | 37 / 98 (37.76%) | 16 | 0 | 9 | 0 | 62 | 0 | 0 | 0 |
+| [svggeometryquery – svgsubpixels](focused/svgsubpixels.json.gz) | 872 / 1,283 (67.97%) | 892 / 1,283 (69.52%) | 20 | 0 | 15 | 0 | 281 | 0 | 0 | 0 |
+| [navreactivation – navothertraversal](focused/navothertraversal.json.gz) | 185 / 250 (74.00%) | 198 / 250 (79.20%) | 13 | 0 | 10 | 0 | 13 | 0 | 0 | 0 |
+| [paragraphblocks – editingcontainers](focused/editingcontainers.json.gz) | 32 / 129 (24.81%) | 101 / 129 (78.29%) | 69 | 0 | 32 | 0 | 784 | 2 | 0 | 0 |
+| [animationtransitionidle – svgfilterunits](focused/svgfilterunits.json.gz) | 130 / 284 (45.77%) | 145 / 284 (51.06%) | 15 | 0 | 12 | 0 | 332 | 0 | 0 | 0 |
+| [legacyboxes – boxalignment](focused/boxalignment.json.gz) | 993 / 1,621 (61.26%) | 1,016 / 1,621 (62.68%) | 25 | 2 | 18 | 2 | 34 | 3 | 0 | 0 |
+| [navnoresponse – navresponsemethod](focused/navresponsemethod.json.gz) | 155 / 202 (76.73%) | 158 / 202 (78.22%) | 3 | 0 | 2 | 0 | 5 | 0 | 0 | 0 |
+| [svgfilterprimitive – svgfiltersubregions](focused/svgfiltersubregions.json.gz) | 41 / 112 (36.61%) | 51 / 112 (45.54%) | 10 | 0 | 7 | 0 | 449 | 0 | 0 | 0 |
+| [animationpausedstart – animationdurationzero](focused/animationdurationzero.json.gz) | 306 / 470 (65.11%) | 308 / 470 (65.53%) | 3 | 1 | 2 | 0 | 6 | 1 | 0 | 1 |
+| [navframehash – navapprovalactive](focused/navapprovalactive.json.gz) | 173 / 231 (74.89%) | 177 / 231 (76.62%) | 5 | 1 | 1 | 1 | 9 | 1 | 1 | 0 |
+| [svgfrozenprecision – svgeventoffsets](focused/svgeventoffsets.json.gz) | 108 / 173 (62.43%) | 116 / 173 (67.05%) | 8 | 0 | 7 | 0 | 8 | 0 | 0 | 0 |
+| [waapiexperimental](focused/waapiexperimental.json.gz) | 295 / 1,278 (23.08%) | 844 / 1,278 (66.04%) | 551 | 2 | 457 | 1 | 17,296 | 13 | 0 | 1 |
+| [textboxes – inkbaselines](focused/inkbaselines.json.gz) | 428 / 653 (65.54%) | 496 / 653 (75.96%) | 68 | 0 | 46 | 0 | 175 | 0 | 0 | 0 |
+| [paragraphsibling](focused/paragraphsibling.json.gz) | 101 / 129 (78.29%) | 101 / 129 (78.29%) | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [svgintervalrules – svgresolvedclock](focused/svgresolvedclock.json.gz) | 49 / 86 (56.98%) | 56 / 86 (65.12%) | 7 | 0 | 2 | 0 | 8 | 0 | 0 | 0 |
+| [animationdisplaybaseboxes – animationdisplayexperimentalboxes](focused/animationdisplayexperimentalboxes.json.gz) | 32 / 52 (61.54%) | 42 / 52 (80.77%) | 10 | 0 | 8 | 0 | 76 | 0 | 0 | 0 |
+| [animationreversebase – animationopacity](focused/animationopacity.json.gz) | 103 / 130 (79.23%) | 109 / 130 (83.85%) | 6 | 0 | 4 | 0 | 18 | 0 | 0 | 0 |
+| [navgodefer – naviframehide](focused/naviframehide.json.gz) | 237 / 311 (76.21%) | 240 / 311 (77.17%) | 3 | 0 | 3 | 0 | 32 | 0 | 0 | 0 |
+| [svgsmilcascade – svgsmilimage](focused/svgsmilimage.json.gz) | 126 / 196 (64.29%) | 147 / 196 (75.00%) | 22 | 1 | 16 | 1 | 20 | 1 | 0 | 0 |
+| [svgpreservealpha – svgfiltersources](focused/svgfiltersources.json.gz) | 87 / 182 (47.80%) | 104 / 182 (57.14%) | 17 | 0 | 15 | 0 | 394 | 0 | 0 | 0 |
+| [animationheldstart](focused/animationheldstart.json.gz) | 46 / 68 (67.65%) | 47 / 68 (69.12%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [navrestoreids – navprotocol](focused/navprotocol.json.gz) | 57 / 73 (78.08%) | 59 / 73 (80.82%) | 2 | 0 | 1 | 0 | 10 | 0 | 0 | 0 |
+| [svgsharedvalues – svgopacitynumber](focused/svgopacitynumber.json.gz) | 172 / 244 (70.49%) | 180 / 244 (73.77%) | 8 | 0 | 8 | 0 | 8 | 0 | 0 | 0 |
+| [operatorreuse](focused/operatorreuse.json.gz) | 1,371 / 1,517 (90.38%) | 1,372 / 1,517 (90.44%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [fieldsetflow – clampabsolutes](focused/clampabsolutes.json.gz) | 1,113 / 1,725 (64.52%) | 1,125 / 1,725 (65.22%) | 13 | 1 | 7 | 1 | 26 | 1 | 0 | 0 |
+| [navgoowner – navgozero](focused/navgozero.json.gz) | 140 / 166 (84.34%) | 145 / 166 (87.35%) | 5 | 0 | 1 | 0 | 5 | 0 | 0 | 0 |
+| [animationnativehint – animationimplicit](focused/animationimplicit.json.gz) | 193 / 247 (78.14%) | 194 / 247 (78.54%) | 1 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
+| [svgnonadditive – svgfilteranimation](focused/svgfilteranimation.json.gz) | 41 / 73 (56.16%) | 65 / 73 (89.04%) | 24 | 0 | 22 | 0 | 24 | 0 | 0 | 0 |
+| [animationslotmove – animationslotindex](focused/animationslotindex.json.gz) | 119 / 146 (81.51%) | 121 / 146 (82.88%) | 2 | 0 | 0 | 0 | 6 | 0 | 1 | 0 |
+| [navhashphase](focused/navhashphase.json.gz) | 100 / 116 (86.21%) | 100 / 116 (86.21%) | 0 | 0 | 0 | 0 | 0 | 22 | 0 | 0 |
+| [svgfirstinterval](focused/svgfirstinterval.json.gz) | 49 / 71 (69.01%) | 50 / 71 (70.42%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [scrollendviewport – scrollbounds](focused/scrollbounds.json.gz) | 100 / 153 (65.36%) | 130 / 153 (84.97%) | 32 | 2 | 27 | 1 | 120 | 5 | 0 | 0 |
+| [svgnumberfactory – svgfilterlists](focused/svgfilterlists.json.gz) | 81 / 126 (64.29%) | 98 / 126 (77.78%) | 17 | 0 | 16 | 0 | 181 | 0 | 0 | 0 |
+| [dictionaryroots](focused/dictionaryroots.json.gz) | 12 / 18 (66.67%) | 12 / 18 (66.67%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [animationrange](focused/animationrange.json.gz) | 13 / 45 (28.89%) | 14 / 45 (31.11%) | 1 | 0 | 0 | 0 | 11 | 0 | 0 | 0 |
+| [animationcolors](focused/animationcolors.json.gz) | 25 / 41 (60.98%) | 28 / 41 (68.29%) | 3 | 0 | 2 | 0 | 150 | 0 | 0 | 0 |
+| [vectorcsspixels – svguserunits](focused/svguserunits.json.gz) | 811 / 1,090 (74.40%) | 812 / 1,090 (74.50%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [transitionfinishsync – transitioncustomempty](focused/transitioncustomempty.json.gz) | 37 / 44 (84.09%) | 38 / 44 (86.36%) | 1 | 0 | 1 | 0 | 2 | 0 | 0 | 0 |
+| [svglistvalues – svgpositionunits](focused/svgpositionunits.json.gz) | 136 / 180 (75.56%) | 145 / 180 (80.56%) | 9 | 0 | 7 | 0 | 9 | 0 | 0 | 0 |
+| [wsextensions – fetchkeepalive](focused/fetchkeepalive.json.gz) | 31 / 49 (63.27%) | 42 / 49 (85.71%) | 11 | 0 | 11 | 0 | 13 | 0 | 0 | 0 |
+| [svgouterstyle](focused/svgouterstyle.json.gz) | 566 / 868 (65.21%) | 567 / 868 (65.32%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [webkithandlers – eventactive](focused/eventactive.json.gz) | 144 / 206 (69.90%) | 164 / 206 (79.61%) | 20 | 0 | 17 | 0 | 62 | 0 | 0 | 0 |
+| [pointeractivation – pointertapcancel](focused/pointertapcancel.json.gz) | 135 / 246 (54.88%) | 145 / 246 (58.94%) | 10 | 0 | 9 | 0 | 32 | 3 | 0 | 0 |
+| [cssrangeproperties – cssrangeexperimental](focused/cssrangeexperimental.json.gz) | 16 / 35 (45.71%) | 22 / 35 (62.86%) | 6 | 0 | 5 | 0 | 231 | 0 | 0 | 0 |
+| [transitioncomplete – transitionhiddenpseudo](focused/transitionhiddenpseudo.json.gz) | 61 / 78 (78.21%) | 63 / 78 (80.77%) | 2 | 0 | 2 | 0 | 3 | 0 | 0 | 0 |
+| [animationbreaklimits – animationmatrixcss](focused/animationmatrixcss.json.gz) | 56 / 92 (60.87%) | 74 / 92 (80.43%) | 18 | 0 | 17 | 0 | 402 | 0 | 0 | 0 |
+| [animatedvariables](focused/animatedvariables.json.gz) | 533 / 609 (87.52%) | 535 / 609 (87.85%) | 2 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
+| [xhrparams – xhrfield](focused/xhrfield.json.gz) | 26 / 45 (57.78%) | 27 / 45 (60.00%) | 1 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
+| [blobtype – blobrange](focused/blobrange.json.gz) | 21 / 30 (70.00%) | 23 / 30 (76.67%) | 2 | 0 | 2 | 0 | 94 | 0 | 0 | 0 |
+| [fetchpriority](focused/fetchpriority.json.gz) | 25 / 28 (89.29%) | 28 / 28 (100.00%) | 3 | 0 | 3 | 0 | 5 | 0 | 0 | 0 |
+| [pointersecure – pointerdevice](focused/pointerdevice.json.gz) | 118 / 227 (51.98%) | 126 / 227 (55.51%) | 8 | 0 | 6 | 0 | 31 | 0 | 0 | 0 |
+| [scrollnested – scrollsettle](focused/scrollsettle.json.gz) | 139 / 170 (81.76%) | 143 / 170 (84.12%) | 4 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
+| [navjscompletion](focused/navjscompletion.json.gz) | 66 / 88 (75.00%) | 69 / 88 (78.41%) | 3 | 0 | 3 | 0 | 20 | 0 | 0 | 0 |
+| [coloroverride](focused/coloroverride.json.gz) | 0 / 13 (0.00%) | 0 / 13 (0.00%) | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 0 |
+| [animationkeyframeroot](focused/animationkeyframeroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [argumentobjectroot](focused/argumentobjectroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [collectionattributes](focused/collectionattributes.json.gz) | 232 / 457 (50.77%) | 232 / 457 (50.77%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [fontconfigaliases](focused/fontconfigaliases.json.gz) | 490 / 707 (69.31%) | 490 / 707 (69.31%) | 4 | 4 | 1 | 3 | 2 | 4 | 0 | 0 |
+| [alternatefamilies](focused/alternatefamilies.json.gz) | 490 / 707 (69.31%) | 490 / 707 (69.31%) | 0 | 0 | 0 | 0 | 2 | 1 | 0 | 0 |
