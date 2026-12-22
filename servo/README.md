@@ -992,6 +992,13 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 909. **Span columns from inside of other blocks.** A spanner can be a descendant of blocks in the same formatting context. The pieces of its ancestors before and after it are balanced separately.
 910. **Position the first float relative to its containing block.** A negative margin can move that block above the formatting context’s origin. Use the position of an earlier float as a constraint only after placing one.
 911. **Trim lines at column boundaries.** Use the shaped line’s remaining leading when fitting groups of lines and placing the first line of each column. Honor the nearer block’s trim edges and whether its decorations repeat.
+912. **Hide file pickers in the order they were shown.** Send the hide request through the file manager thread, like the show request, so that it cannot arrive first and leave the picker open. [Measurements](notes/pickerhide.md).
+913. **Tell Paint about frames on their initial document.** A frame that stays on its initial `about:blank` never navigates, so Paint did not know its parent.
+914. **Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.
+915. **Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
+916. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
+917. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
+918. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
