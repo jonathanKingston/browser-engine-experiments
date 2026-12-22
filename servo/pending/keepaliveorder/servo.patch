@@ -1,0 +1,182 @@
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 69c82946c..7b95190ee 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -99,6 +99,53 @@ pub struct InFlightKeepAliveRecord {
+ pub type SharedInflightKeepAliveRecords =
+     Arc<Mutex<FxHashMap<PipelineId, Vec<InFlightKeepAliveRecord>>>>;
+ 
++/// Register in submission order before spawning network tasks. A later task
++/// can run first, but must still account for the earlier request's body.
++pub(crate) struct KeepAliveRecordGuard {
++    records: SharedInflightKeepAliveRecords,
++    pipeline: PipelineId,
++    id: RequestId,
++}
++
++impl KeepAliveRecordGuard {
++    pub(crate) fn register(
++        request: &Request,
++        records: &SharedInflightKeepAliveRecords,
++    ) -> Option<Self> {
++        if !request.keep_alive || !request.is_subresource_request() {
++            return None;
++        }
++
++        // Fetch step 15. Append a record to the client's fetch group.
++        let pipeline = request
++            .pipeline_id
++            .expect("Must always set a pipeline ID for keep-alive requests");
++        let record = InFlightKeepAliveRecord {
++            request_id: request.id,
++            keep_alive_body_length: request.keep_alive_body_length(),
++        };
++        records.lock().entry(pipeline).or_default().push(record);
++        Some(Self {
++            records: records.clone(),
++            pipeline,
++            id: request.id,
++        })
++    }
++}
++
++impl Drop for KeepAliveRecordGuard {
++    fn drop(&mut self) {
++        // Release the record even if the task is cancelled before its first poll.
++        let mut records = self.records.lock();
++        if let Some(group) = records.get_mut(&self.pipeline) {
++            group.retain(|record| record.request_id != self.id);
++            if group.is_empty() {
++                records.remove(&self.pipeline);
++            }
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub struct FetchContext {
+     pub state: Arc<HttpState>,
+@@ -199,6 +246,16 @@ pub type DoneChannel = Option<(TokioSender<Data>, TokioReceiver<Data>)>;
+ 
+ /// [Fetch](https://fetch.spec.whatwg.org#concept-fetch)
+ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext) -> Response {
++    let record = KeepAliveRecordGuard::register(&request, &context.in_flight_keep_alive_records);
++    fetch_with_record(request, target, context, record).await
++}
++
++pub(crate) async fn fetch_with_record(
++    request: Request,
++    target: Target<'_>,
++    context: &FetchContext,
++    _record: Option<KeepAliveRecordGuard>,
++) -> Response {
+     // Step 7. Let timingInfo be a new fetch timing info whose start time
+     // and post-redirect start time are the coarsened shared current time
+     // given crossOriginIsolatedCapability,
+@@ -281,28 +338,6 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
+     // internal priority to an implementation-defined object.
+     // TODO: figure out what a Priority object is.
+ 
+-    // Step 15. If request is a subresource request:
+-    //
+-    // We only check for keep-alive requests here, since that's currently the only usage
+-    let should_track_in_flight_record = request.keep_alive && request.is_subresource_request();
+-    let pipeline_id = request.pipeline_id;
+-
+-    if should_track_in_flight_record {
+-        // Step 15.1. Let record be a new fetch record whose request is request
+-        // and controller is fetchParams’s controller.
+-        let record = InFlightKeepAliveRecord {
+-            request_id: request.id,
+-            keep_alive_body_length: request.keep_alive_body_length(),
+-        };
+-        // Step 15.2. Append record to request’s client’s fetch group’s fetch records.
+-        let mut in_flight_records = context.in_flight_keep_alive_records.lock();
+-        in_flight_records
+-            .entry(pipeline_id.expect("Must always set a pipeline ID for keep-alive requests"))
+-            .or_default()
+-            .push(record);
+-    };
+-    let request_id = request.id;
+-
+     // Step 17: Run main fetch given fetchParams.
+     let response = main_fetch(&mut fetch_params, false, target, &mut None, context).await;
+ 
+@@ -310,16 +345,6 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
+         request_body_stream_closer.disarm();
+     }
+ 
+-    // Mimics <https://fetch.spec.whatwg.org/#done-flag>
+-    if should_track_in_flight_record {
+-        context
+-            .in_flight_keep_alive_records
+-            .lock()
+-            .get_mut(&pipeline_id.expect("Must always set a pipeline ID for keep-alive requests"))
+-            .expect("Must always have initialized tracked requests before starting fetch")
+-            .retain(|record| record.request_id != request_id);
+-    }
+-
+     // Step 18: Return fetchParams’s controller.
+     // TODO: We don't implement fetchParams as defined in the spec
+     response
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 8e019b1ba..b9ab44ae3 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1506,15 +1506,10 @@ async fn http_network_or_cache_fetch(
+                 // Step 8.10.4.2. Increment inflightKeepaliveBytes by inflightRequest’s body’s length.
+                 records
+                     .iter()
+-                    .map(|record| {
+-                        if record.request_id == http_request.id {
+-                            // Don't double count for this request. We have already added it in
+-                            // `fetch::methods::fetch`
+-                            0
+-                        } else {
+-                            record.keep_alive_body_length
+-                        }
+-                    })
++                    // Only earlier, unfinished requests count against this one.
++                    // Later tasks may already have started on another worker.
++                    .take_while(|record| record.request_id != http_request.id)
++                    .map(|record| record.keep_alive_body_length)
+                     .sum()
+             })
+             .unwrap_or_default();
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 3b7f676d6..1097df192 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -60,8 +60,8 @@ use crate::fetch::cors_cache::CorsCache;
+ use crate::fetch::fetch_params::{FetchParams, SharedPreloadedResources};
+ use crate::fetch::methods::{
+     AutoRequestBodyStreamCloser, BackpressureListener, CancellationListener, FetchContext,
+-    SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
+-    transfers_request_body_stream_to_later_manual_redirect,
++    KeepAliveRecordGuard, SharedInflightKeepAliveRecords, WebSocketChannel, fetch,
++    fetch_with_record, transfers_request_body_stream_to_later_manual_redirect,
+ };
+ use crate::filemanager_thread::FileManager;
+ use crate::hsts::{self, HstsList};
+@@ -894,6 +894,11 @@ impl CoreResourceManager {
+             preloaded_resources.insert(preload_id.clone(), entry);
+         }
+ 
++        let keep_alive_record = if res_init_.is_none() {
++            KeepAliveRecordGuard::register(&request, &in_flight_keep_alive_records)
++        } else {
++            None
++        };
+         spawn_task(async move {
+             // XXXManishearth: Check origin against pipeline id (also ensure that the mode is allowed)
+             // todo load context / mimesniff in fetch
+@@ -943,7 +948,8 @@ impl CoreResourceManager {
+                 },
+                 None => {
+                     let preload_id = request.preload_id.clone();
+-                    let response = fetch(request, &mut sender, &context).await;
++                    let response =
++                        fetch_with_record(request, &mut sender, &context, keep_alive_record).await;
+                     if let Some(preload_id) = preload_id {
+                         Self::handle_preloaded_response(preloaded_resources, preload_id, response);
+                     }
