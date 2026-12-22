@@ -951,6 +951,17 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 868. **Continue nested floats across columns.** Preserve the containing block’s height and the float’s paint order at column boundaries.
 869. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
 870. **Break single flex items between lines.** Use the paragraph’s line boundaries in auto-sized flex containers and preserve wrapper offsets across columns.
+871. **Expose SVG filter properties in the cascade.** Support flood color and opacity, lighting color and filter color interpolation in CSS and presentation attributes.
+872. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
+873. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
+874. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
+875. **Reflect the embed name.** Connect `HTMLEmbedElement.name` to the element’s name attribute.
+876. **Include embedded elements in document named access.** Use the same eligibility rules for property lookup and enumeration, with an element’s ID before its name.
+877. **Keep a weak reference to the last indexed collection element.** Preserve live collection identity while allowing detached nodes to be collected.
+878. **Reuse live collections for document names.** Preserve collection identity across repeated lookups with multiple matches while handling single matches separately.
+879. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
+880. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
+881. **Place the WebDriver caret in editable content.** Preserve a caret or range that a script already placed inside the editing host before focus. Start at the end only when the host gains focus without such a selection.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
