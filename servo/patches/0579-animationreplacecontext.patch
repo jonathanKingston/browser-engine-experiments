@@ -1,0 +1,182 @@
+Subject: [PATCH] servo: Limit replacement checks to affected targets
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 07413159bf2c1376b749601eab4ff0c0323daeff..ae3f816ca6c9c68cc11123eef0e4522e20f5983b 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -482,36 +482,55 @@ impl Animation {
+                 })
+     }
+ 
+-    /// <https://drafts.csswg.org/web-animations-1/#removing-replaced-animations>
+-    pub(crate) fn remove_replaced_animations(cx: &mut JSContext, target: &Element) {
+-        let mut animations: SmallVec<[DomRoot<Self>; 4]> = {
+-            let data = target.rare_data();
+-            let Some(animations) = data
+-                .as_ref()
+-                .and_then(|data| data.relevant_animations.as_ref())
+-            else {
+-                return;
+-            };
+-            animations
+-                .iter()
+-                .filter(|animation| animation.is_replaceable(cx.no_gc()))
+-                .map(Dom::as_rooted)
+-                .collect()
++    fn replacement_candidates(no_gc: &NoGC, target: &Element) -> SmallVec<[DomRoot<Self>; 4]> {
++        let data = target.rare_data();
++        let Some(animations) = data
++            .as_ref()
++            .and_then(|data| data.relevant_animations.as_ref())
++        else {
++            return SmallVec::new();
+         };
++        animations
++            .iter()
++            .filter(|animation| animation.is_replaceable(no_gc))
++            .map(Dom::as_rooted)
++            .collect()
++    }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#removing-replaced-animations>
++    pub(crate) fn remove_replaced_animations(cx: &mut JSContext, target: &Element) {
++        let mut animations = Self::replacement_candidates(cx.no_gc(), target);
+         if animations.is_empty() {
+             return;
+         }
++        let logical = animations.len() > 1 &&
++            animations.iter().any(|animation| {
++                animation
++                    .associated_effect
++                    .get_unrooted(cx.no_gc())
++                    .and_then(UnrootedDom::downcast::<KeyframeEffect>)
++                    .is_some_and(|effect| effect.has_logical_properties())
++            });
++        if logical {
++            let document = target.owner_document();
++            Self::flush_pending_styles(cx, &document);
++            if !target.upcast::<Node>().is_connected() || target.owner_document() != document {
++                return;
++            }
++            animations = Self::replacement_candidates(cx.no_gc(), target);
++        }
+ 
+         // Only animations without a CSS owner are replaceable, so composite
+         // order is their creation order. Accumulate coverage from the top of
+         // the effect stack, separately for the element and each pseudo.
+         animations.sort_unstable_by_key(|animation| animation.sequence);
+-        let mut coverage: SmallVec<[(Option<AnimationPseudo>, PropertyDeclarationIdSet); 1]> =
+-            SmallVec::new();
+-        let writing_mode = target
+-            .style_without_reflow()
+-            .map_or_else(WritingMode::horizontal_tb, |style| style.writing_mode);
++        let mut coverage: SmallVec<
++            [(
++                Option<AnimationPseudo>,
++                WritingMode,
++                PropertyDeclarationIdSet,
++            ); 1],
++        > = SmallVec::new();
+         for animation in animations.iter().rev() {
+             let Some(effect) = animation
+                 .associated_effect
+@@ -523,12 +542,25 @@ impl Animation {
+             let pseudo = effect.target_pseudo();
+             let index = coverage
+                 .iter()
+-                .position(|(p, _)| *p == pseudo)
++                .position(|(p, _, _)| *p == pseudo)
+                 .unwrap_or_else(|| {
+-                    coverage.push((pseudo, PropertyDeclarationIdSet::default()));
++                    let writing_mode =
++                        if logical && !matches!(&pseudo, Some(AnimationPseudo::Named(_))) {
++                            target
++                                .owner_document_unrooted(cx.no_gc())
++                                .animation_manager()
++                                .watch_script_writing_mode(
++                                    target,
++                                    pseudo.as_ref().and_then(AnimationPseudo::style),
++                                )
++                        } else {
++                            WritingMode::horizontal_tb()
++                        };
++                    coverage.push((pseudo, writing_mode, PropertyDeclarationIdSet::default()));
+                     coverage.len() - 1
+                 });
+-            if !effect.add_target_properties(writing_mode, &mut coverage[index].1) &&
++            let (_, mode, covered) = &mut coverage[index];
++            if !effect.add_target_properties(*mode, covered) &&
+                 animation.replace_state.get() == AnimationReplaceState::Active
+             {
+                 animation.replace_state.set(AnimationReplaceState::Removed);
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index ad7bb45f9d08b62c0f5a345c9239309671e8dd36..c3b1a12edf6757320627cec8e90d703e32ec4196 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -238,6 +238,17 @@ impl KeyframeEffect {
+         self.target_pseudo.borrow().clone()
+     }
+ 
++    pub(super) fn has_logical_properties(&self) -> bool {
++        self.keyframes.borrow().iter().any(|frame| {
++            frame.declarations.iter().any(|property| {
++                property
++                    .block
++                    .normal_declaration_iter()
++                    .any(|declaration| declaration.id().is_logical())
++            })
++        })
++    }
++
+     /// Accumulate all target properties, reporting whether at least one is
+     /// not yet covered by a higher-order animation. The parsed declarations
+     /// already expand shorthands and preserve custom property names.
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index ffcf283e260986ecb107a2cc5c2c0c23ba1fc420..a135fe770a289e854166226424001526e9a8db44 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -38,6 +38,7 @@ use style::animation::{
+ };
+ use style::dom::OpaqueNode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
++use style::logical_geometry::WritingMode;
+ use style::properties::longhands::animation_composition::computed_value::single_value::T as AnimationComposition;
+ use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use style::selector_parser::PseudoElement;
+@@ -360,6 +361,15 @@ impl AnimationManager {
+         let mut changes = Vec::new();
+         let has_objects = self.style_objects.borrow().is_some();
+         for (key, set) in sets.iter_mut() {
++            // Only a fresh restyle can change the writing mode of a watched
++            // script stack. Root the target now, directly after layout, just
++            // as for CSS animations. Detaching a node clears its script sets.
++            if set.take_script_writing_mode_change() {
++                let node = root_newly_animated_node(key.node);
++                if let Some(target) = node.downcast::<Element>() {
++                    self.request_replacement_check(window, target);
++                }
++            }
+             if has_objects {
+                 self.collect_style_changes(set, &mut changes);
+             }
+@@ -779,6 +789,20 @@ impl AnimationManager {
+         node.dirty(no_gc, NodeDamage::Style);
+     }
+ 
++    pub(crate) fn watch_script_writing_mode(
++        &self,
++        target: &Element,
++        pseudo: Option<PseudoElement>,
++    ) -> WritingMode {
++        let key = AnimationSetKey::new(target.upcast::<Node>().to_opaque(), pseudo);
++        self.sets
++            .sets
++            .write()
++            .get_mut(&key)
++            .and_then(ElementAnimationSet::watch_script_writing_mode)
++            .unwrap_or_else(WritingMode::horizontal_tb)
++    }
++
+     pub(crate) fn request_replacement_check(&self, window: &Window, element: &Element) {
+         let mut targets = self.replacement_targets.borrow_mut();
+         let was_empty = targets.is_none();

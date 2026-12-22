@@ -12,6 +12,8 @@ A passing URL requires a standalone `PASS`, or `OK` with at least one subtest an
 
 The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [current revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. Compare local patches on the same machine and revision.
 
+The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. New measurements use the replayed trees. Formatting does not add WPT passes.
+
 ## Reproduce the comparison
 
 From the repository root, run these commands with Python 3.9 or newer.
@@ -625,7 +627,264 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 564. **Apply line limits to button content.** Reuse the distinction between compressible controls and buttons when checking the line limit.
 565. **Report missing structured clone objects as read failures.** Reject missing object tables, absent entries and invalid indices through the existing clone error path.
 566. **Keep serialized platform objects with classic history entries.** Retain the object tables on the document and read a fresh copy on each traversal. Plain JavaScript state continues to use the resource thread.
-567. **Apply the focusVisible option when focus moves.** Set the focus indication with the focused area so focus listeners observe it. Ignore the option when focus stays in place, including on a shadow host’s delegate. Drop when upstream reads the option.
+567. **Keep script timing changes on CSS effects.** Apply timing specified by updateTiming when the CSS animation is restyled.
+568. **Resolve pending styles before reading CSS animation state.** Include ancestors of the active document when a child frame still needs a style update.
+569. **Preserve playback decisions made through the animation API.** Distinguish the CSS play state from a pause or play requested by script.
+570. **Keep the association of a canceled CSS animation.** Remember cancellation while the same animation name continues to apply.
+571. **Limit animation restyles to changed and running effects.** Skip clean idle and filling effects while still delivering their final sample.
+572. **Preserve the identity of a finished CSS animation.** Keep a filling animation available to script while it still contributes style.
+573. **Release unused animation targets.** Keep nodes alive while an animation or its pending events need the target.
+574. **Expose paused CSS samples at a consistent precision.** Use the same clock resolution for hold times and sampled positions.
+575. **Share pending style updates across playback queries.** Include ancestor layout when a frame can be affected by its parent.
+576. **Use animation clock precision for cancellation events.** Convert the sampled elapsed time to seconds when constructing the event.
+577. **Sort style animations and events in composite order.** Share the order of effects on elements and pseudo-elements with the event queue.
+578. **Remove superseded animations on monotonic timelines.** Check every affected property before removing a finished effect and preserve persisted effects.
+579. **Limit replacement checks to affected targets.** Refresh logical property context after a restyle and reuse it between samples.
+580. **Commit animated values to inline style.** Resolve the effect stack through the committing animation before writing the properties it affects.
+581. **Order disassociated effects with script animations.** Assign a sequence number when an animation leaves its CSS owner.
+582. **Queue CSS events when playback crosses interval boundaries.** Compare the previous and current phases, including when seeking across an interval.
+583. **Keep script sampling out of the CSS animation scan.** Avoid visiting script effects a second time during the same update.
+584. **Accept CSS time values in animation setters.** Convert numeric time units to milliseconds and reject incompatible dimensions.
+585. **Use the current frame timestamp for playback requested in its callback.** Carry that time into the pending play task and discard it on a timeline change.
+586. **Recognize animation listeners on the event path.** Include supported legacy event names when checking for observers.
+587. **Honor preferences on dictionary members.** Skip a disabled member before attempting to read its property.
+588. **Expose CSS animation objects to event observers.** Create an observable animation identity when a listener first needs one.
+589. **Read and update CSS keyframe selectors.** Use the keyframe parser and serialize the current selector.
+590. **Forward assignments to the keyframe style object.** Keep the live declaration object and forward changes to its CSS text.
+591. **Provide indexed access to keyframe rules.** Reuse the selector search and the same rule wrapper for indexed lookups.
+592. **Retain the grouping rule for each CSS rule.** Track the parent without requiring an earlier script lookup.
+593. **Delay navigation response delivery until the body starts.** For a navigation created by another document, hold only the headers until a nonempty chunk or completion.
+594. **Avoid recursive frame navigation.** Compare the destination against ancestor document URLs including frames with an initial blank document.
+595. **Refresh live CSS rule lists after stylesheet replacement.** Keep the list object while replacing its rules.
+596. **Detach a removed grouping rule without losing its children.** Retain each child’s link to the removed group while clearing the link to the previous parent.
+597. **Track time for each outer SVG fragment.** Share a clock among nested SVG elements and support pausing, resuming and seeking.
+598. **Resolve targets for SVG animation elements.** Prefer a local reference when specified and otherwise target the parent, without starting external requests.
+599. **Parse SVG animation intervals.** Read clock values, begin and end lists, repeat limits and fill behavior for declarative animations.
+600. **Sample animated SVG lengths.** Keep the underlying length available to script and clear stale samples when effects change.
+601. **Compose SVG length animations.** Account for the underlying length when interpolating to a destination or adding an offset.
+602. **Interpolate between SVG keyframes.** Apply key times, spacing and spline easing when selecting the current pair of values.
+603. **Paint sampled SVG presentation lengths.** Use the sampled values when serializing for paint and retain the original DOM attributes.
+604. **Advance SVG animations with rendering updates.** Use the document clock for running fragments and stop requesting frames when there is no active work.
+605. **Reject negative SVG dimensions and radii.** Keep signed coordinates and unitless user lengths valid when parsing presentation attributes.
+606. **Validate SVG viewport dimensions.** Parse width and height with the existing nonnegative length and percentage parser.
+607. **Use inherited font metrics for SVG lengths.** Apply the font size presentation attribute on shapes as well as text.
+608. **Interpolate lengths in SVG user units.** Resolve relative lengths against the target viewport when an animation mixes units.
+609. **Collect SVG presentation hints in attribute order.** Visit existing attribute storage once during layout without constructing DOM attribute objects.
+610. **Restrict SVG hints to applicable elements.** Distinguish geometry from similarly named attributes and keep animation fill behavior separate from paint.
+611. **Parse SVG text presentation hints through Stylo.** Use the property parser for enabled text properties, aliases and shorthands.
+612. **Pass SVG paint attributes to style resolution.** Include paint, interpolation and rendering properties in the presentation hint pass.
+613. **Resolve SVG presentation attributes that contain URLs.** Use the same document URL and property checks as CSS declarations.
+614. **Apply SVG transforms to CSS layout boxes.** Convert SVG transform lists, including rotations with a center, to a CSS presentation hint.
+615. **Expose conditional attributes on SVG animations.** Keep the SVG string lists synchronized with changes to their attributes.
+616. **Record script-created SVG animation intervals.** Combine begin and end requests with declarative timing without rewriting the source attributes.
+617. **Handle backward seeks across SVG animation intervals.** Discard instance times when rewinding across an interval boundary and preserve them within an interval.
+618. **Pace SVG keyframes by distance.** Compute distances in user units and ignore key times in paced mode.
+619. **Honor conditional SVG animation targets.** Reevaluate whether the effect applies after a change to the relevant conditions.
+620. **Switch discrete destination values at the sample boundary.** Keep the underlying value during the initial part of a discrete to-animation.
+621. **Apply SVG set elements as constant values.** Use only the destination value and bypass interpolation and additive composition.
+622. **Register SVG animation event handlers.** Map timing attributes to begin, repeat and end events.
+623. **Expose SVG timing events to script.** Provide the associated window and repeat count using the existing event infrastructure.
+624. **Dispatch SVG timing events on seeks.** Compare intervals before and after a seek and queue the resulting boundary events.
+625. **Queue SVG timing events during playback.** Advance event state on frame ticks even for animations with no sampled geometry.
+626. **Process timing changes on a paused SVG fragment.** Update the event queue after script inserts a begin or end time.
+627. **Skip allocation for unobserved timing events.** Check the event path before creating a time event.
+628. **Share SVG shape queries.** Use the same geometry for rectangles, ellipses and paths across length and position queries.
+629. **Compute SVG bounding boxes in the requested space.** Transform shape geometry before taking extents, including the curved edges of ellipses.
+630. **Include embedded SVG content in bounding boxes.** Use the viewport rectangle for images and foreign objects.
+631. **Collect bounds from SVG container descendants.** Walk contributing children and keep direct queries on non-rendered elements separate.
+632. **Accumulate transforms for SVG bounds.** Map descendant user coordinates into the queried container.
+633. **Use current length samples for SVG geometry.** Substitute animated coordinates in geometry queries without changing the base values.
+634. **Measure local SVG use references.** Resolve local shape targets and apply the instance offset before collecting their bounds.
+635. **Preserve the endpoint of a seek.** Reuse the requested offset when checking whether playback has reached its finish time.
+636. **Normalize zero in animation timing results.** Avoid exposing negative zero from a reversed playback rate.
+637. **Dispatch transitionrun before boundary events.** Preserve the pending run event when a seek or finish precedes the first sample.
+638. **Retain fractional SVG viewport sizes through rasterization.** Separate the requested viewport from the integer pixel buffer and key the rasterization request by both.
+639. **Reactivate the destination document on traversal.** Restore the selected document and its navigation state when a history step crosses a document boundary.
+640. **Refresh the forward history of other documents.** Rebuild visible entries as the joint history changes and discard obsolete forward entries.
+641. **Sequence traversals across document boundaries.** Resolve pending steps against the selected entry before dispatching the next traversal.
+642. **Resolve navigation targets against joint history.** Map the requested entry to its joint history step, including intervening subframe entries.
+643. **Track API traversals into another document.** Associate the traversal request with the destination entry and propagate the result to the initiating document.
+644. **Split editable blocks according to their CSS layout.** Treat a paragraph container with block display as a candidate even when its tag is normally inline.
+645. **Keep paragraph insertion inside the editing host.** Provide an initial paragraph when there is no enclosing block to split.
+646. **Limit paragraph boundary searches to the editing host.** Keep neighboring content outside the host out of the new paragraph.
+647. **Check HTML insertion commands without regard to case.** Use the same ASCII comparison for the trusted input check and command dispatch.
+648. **Insert contextual HTML fragments in editable content.** Use the existing range and fragment parsing operations for the insertHTML command.
+649. **Split inline wrappers around inserted blocks.** Preserve inline formatting on both sides of the insertion point.
+650. **Retain the caret after an inserted text run.** Place the selection at the end of text inserted by a fragment.
+651. **Convert fragments for plaintext editing hosts.** Use rendered text and line breaks while preserving the host’s whitespace conventions.
+652. **Split insertion containers at block boundaries.** Move the insertion point out of existing inline content before inserting a paragraph.
+653. **Retain script-canceled transitions in the idle state.** Preserve CSS ownership until the transition is no longer associated with its element.
+654. **Restart a canceled transition on playback.** Distinguish the initial run event from the one required by replay.
+655. **Write typed SVG values to their original attributes.** Retain the case-sensitive SVG attribute name when a reflected value changes.
+656. **Reflect SVG enumerations through live objects.** Share keyword tables and keep base and animated enumeration values separate.
+657. **Expose mask and clip path coordinate systems.** Reflect unit selectors and mask geometry through their SVG interfaces.
+658. **Expose SVG text path attributes.** Reflect placement and referenced geometry using the existing SVG length and enumeration types.
+659. **Implement marker orientation and sizing.** Provide the reflected marker dimensions, coordinate system and orientation operations.
+660. **Represent SVG angles with explicit units.** Parse and serialize angle values and convert between supported units.
+661. **Reflect SVG filter coordinates.** Expose the filter region and the coordinate systems for filter primitives.
+662. **Map legacy WebKit boxes to flex layout.** Enable the existing display keywords in the experimental profile and map them to Servo flex containers.
+663. **Keep clamped vertical boxes in block flow.** Use the specified display value when identifying a legacy line clamp.
+664. **Honor legacy box orientation and direction.** Map the two legacy axes to the corresponding flex direction.
+665. **Resolve legacy box alignment.** Use legacy packing and alignment on the main and cross axes of the flex container.
+666. **Distinguish responses that create no document.** End provisional work for responses such as no-content results while preserving the active document.
+667. **Keep pending navigation state for non-document responses.** Retain the event and abort signal until a later navigation supersedes them.
+668. **Share filter primitive attributes.** Use a common implementation for the filter primitive region and result name.
+669. **Expose SVG color matrix attributes.** Reflect the input, operation and values through the color matrix interface.
+670. **Represent SVG composite operations.** Provide animated inputs and coefficients for the composite filter primitive.
+671. **Expose displacement map channel selection.** Share the SVG enumeration machinery for horizontal and vertical channel selectors.
+672. **Reflect morphology parameters.** Represent the operator and the two radii for the morphology filter.
+673. **Expose convolution parameters.** Use the SVG numeric types for the kernel, target and edge settings.
+674. **Expose noise filter parameters.** Reflect base frequency, octaves, seed and tile settings on turbulence elements.
+675. **Share component transfer functions.** Use a common implementation for the four channel elements and their transfer parameters.
+676. **Expose the remaining filter subregion interfaces.** Share primitive attributes across the flood, merge and related elements.
+677. **Sample a paused animation when assigning its start time.** Recompute the need for animation ticks after sampling the new time.
+678. **Enforce the SVG transform attribute grammar.** Reject CSS units that cannot appear in an SVG transform list.
+679. **Recognize SVG transform attribute aliases.** Keep gradientTransform and patternTransform case-sensitive.
+680. **Require a fresh embedder decision after navigation changes.** Associate outstanding approval replies with the requests that produced them.
+681. **Exclude replaced animation properties from native sampling.** Respect keyframes supplied by script when determining which CSS properties still need native updates.
+682. **Resolve zero-duration animation boundaries.** Use the current iteration and direction to select the sample at a timing boundary.
+683. **Navigate iframe fragments within the current document.** Use the same-document path for applicable changes to an iframe source.
+684. **Preserve the initial iframe URL.** Apply the query and fragment before exposing a blank document and dispatching its initial load event.
+685. **Discard stale navigation approvals.** Release pending requests when a pipeline exits and ignore replies for frames that have been replaced.
+686. **Stabilize frozen animation endpoints.** Avoid losing the final sample when subtraction rounds the elapsed time just short of the endpoint.
+687. **Resolve SVG timing references within their fragment.** Use the appropriate SVG fragment when looking up an animation source by ID.
+688. **Schedule SVG animations from DOM events.** Associate event conditions with local sources and update the interval when an event fires.
+689. **Resolve SVG repeat conditions.** Check the requested repeat number against completed simple durations.
+690. **Parse event offsets and escaped SVG IDs.** Keep escaped separators in source names and parse signed offsets separately.
+691. **Exercise Web Animations in experimental builds.** Enable the Web Animations API for the experimental profile used by WPT.
+692. **Expose text box trimming in experimental builds.** Connect Servo's experimental preference to Stylo's text box properties.
+693. **Trim the first and last formatted lines.** Measure the requested line edges using the font metrics and include cap height when the font supplies it.
+694. **Use ideographic ink baselines for text box edges.** Read the font's ink baselines and fall back to the corresponding ideographic baselines.
+695. **Stop an editing paragraph at a block sibling.** Keep a phrasing element with block display in its own paragraph.
+696. **Resolve declarative and dynamic SVG instance times.** Apply interval selection rules to both timing offsets and times inserted by script.
+697. **Resolve dependent SVG animation intervals.** Follow begin and end references between animations without recursing indefinitely on cycles.
+698. **Invalidate SVG timing dependencies when references change.** Refresh affected intervals on the next sample after timing conditions or their targets change.
+699. **Resolve pending timing changes before getStartTime.** Update the root's syncbase intervals at the current animation time before returning a start time.
+700. **Validate resolved SVG clock values.** Check the results of offset and repeat calculations before using them as interval bounds.
+701. **Keep effects that temporarily hide their own box.** Use the underlying display value to distinguish an animated box from a descendant hidden by an ancestor.
+702. **Handle discrete display changes during playback.** Retain the visible value during the active part of an entry or exit effect and update boxes after a seek.
+703. **Enable animated display in experimental builds.** Activate the display animation preference for the experimental WPT configuration.
+704. **Resolve missing endpoints during a transition reversal.** Include underlying values when the replacement effect omits a property.
+705. **Use eased progress when shortening reversed transitions.** Derive the shortening factor and sampled property value from the same easing calculation.
+706. **Hold an interrupted pending play at its initial time.** Preserve the start position when a pause replaces a pending play before its first sample.
+707. **Translate captured ready times between timelines.** Convert a pending operation's stored ready time when the active timeline changes.
+708. **Include temporary opacity effects in style updates.** Account for opacity changes from starting styles and keyframes when comparing the final styles.
+709. **Queue classic history traversal requests.** Run pending history steps in order so that traversal events observe the correct active entry.
+710. **Preserve the nested document's page showing state.** Check whether the frame was showing before unloading it changes that state.
+711. **Apply SVG animation overrides in the cascade.** Keep animation declarations separate from author style attributes and leave their contents intact.
+712. **Share key times and easing across SVG animation values.** Select the current interval and apply its spline consistently for each typed value.
+713. **Compute paced timing from successive distances.** Use the cumulative distance between values to allocate each segment's share of the duration.
+714. **Sample animated SVG opacity properties.** Parse and interpolate opacity values and release the override when the effect stops contributing.
+715. **Interpolate SVG solid paint colors.** Leave currentColor resolution to the target's style and avoid accessing paint servers while sampling.
+716. **Refresh the sampled style after a scripted SVG seek.** Make computed style reflect the requested time before the next frame.
+717. **Paint sampled SVG lengths and colors.** Write the animated values to the detached rendering copy while preserving the source attributes.
+718. **Reflect preserveAlpha on convolution filters.** Expose the boolean base and animated values through a stable wrapper.
+719. **Share the parser for integer filter attributes.** Validate both components of a number pair and retain the reflected object when an attribute changes.
+720. **Expose animated SVG numbers.** Use the same typed attribute machinery for number getters, setters and percentage inputs.
+721. **Reflect component transfer coefficients.** Expose slopes, intercepts and other function parameters with the defaults for their transfer functions.
+722. **Reflect filter parameters with two components.** Share a single underlying attribute between its horizontal and vertical number wrappers.
+723. **Expose drop shadow offsets and blur radii.** Use the filter's defaults for missing offsets and standard deviations.
+724. **Update both blur radii in one mutation.** Write the two standard deviation components together when script changes them.
+725. **Expose diffuse and specular lighting parameters.** Reflect surface scale, lighting constants and kernel lengths through the shared number getters.
+726. **Reflect the parameters of SVG light sources.** Expose source positions and directions without treating a light source as a filter primitive.
+727. **Order events for an initially paused animation.** Use the sampling time for a held start so that a new effect follows cancellation of the previous one.
+728. **Restore identifiers of joint history entries.** Adopt identifiers already exposed to another document when creating a restored entry's wrapper.
+729. **Refresh restored navigation entry state before pageshow.** Update the serialized data of existing entry wrappers without replacing the wrappers.
+730. **Distinguish malformed schemes from ignored scheme changes.** Use URL scheme syntax to handle valid protocol assignments that leave the URL unchanged.
+731. **Share additive composition across SVG values.** Use the same interpolation and accumulation logic for compatible typed attributes.
+732. **Look up SVG numeric defaults by attribute.** Share the element-specific fallback value between reflection and animation.
+733. **Sample numeric SVG attributes.** Make the sampled number available through the animated wrapper and the rendering copy.
+734. **Interpolate integer SVG attributes before rounding.** Keep fractional progress through interpolation and round the final components.
+735. **Sample boolean attributes discretely.** Select the active boolean value without attempting numeric addition.
+736. **Choose the SVG animation parser by target attribute.** Look up the target attribute once and invoke the matching grammar.
+737. **Read underlying SVG values only when needed.** Skip parsing the base value on frames where the effect replaces it completely.
+738. **Share opacity number and percentage parsing.** Use the reflected number parser when reading animation opacity input.
+739. **Recompute MathML operator spacing when siblings change.** Invalidate spacing based on the operator's inferred form when its position in a row changes.
+740. **Keep legacy box fieldsets in flow layout.** Use a flow root for the anonymous content box and preserve modern flex and grid behavior.
+741. **Use a zero automatic minimum in legacy boxes.** Allow legacy box items to shrink below the automatic minimum used by modern flex layout.
+742. **Use the legacy box factor for both growth and shrinkage.** Apply the resolved factor consistently when distributing space and freezing items.
+743. **Preserve inline absolute positions when clamping lines.** Collect positioned descendants of clamped content and forward their static positions.
+744. **Keep the issuing document with a history traversal.** Recheck the source document when a queued history traversal starts, since an earlier traversal may have replaced it.
+745. **Validate the document before history reloads.** Apply the active document check to a zero delta before delegating to reload.
+746. **Restyle animation rules on ordinary ticks.** Request rule replacement for a clean primary style and preserve full restyles for pending changes and pseudo-elements.
+747. **Refresh implicit animation endpoints.** Take missing endpoints from the underlying style again when it changes.
+748. **Sample non-additive SVG attributes discretely.** Share discrete value sampling for attributes whose values cannot be added.
+749. **Reflect marker orientations.** Keep the marker orientation keyword and angle views in sync with the attribute and convert the supported angle units.
+750. **Animate marker orientations.** Interpolate angles and use discrete sampling when a keyword is involved.
+751. **Share SVG enumeration keyword lookup.** Use the same mapping to parse attributes and reflect their enumeration values.
+752. **Sample animated SVG enumerations.** Apply case-sensitive attribute keywords to the animated enumeration view.
+753. **Resolve filter keywords for the target primitive.** Use the appropriate SVG enumeration when the same attribute name appears on several filter elements.
+754. **Handle slots nested in moved subtrees.** Include descendant slots when moving a node without disconnecting it.
+755. **Reindex slots after a move.** Register the moved slots in their new tree order even when the move bypasses normal binding.
+756. **Queue hash changes at the navigation step.** Schedule the event with the old and new URLs for the fragment navigation.
+757. **Select the first active SVG interval.** Skip intervals that ended before the fragment began when calculating frozen values.
+758. **Route viewport scroll completion through the event queue.** Share scroll completion scheduling for document and visual viewport events.
+759. **Animate CSSOM scrolling in the native frame loop.** Track progress and cancellation per scrolling box with the existing animation tick.
+760. **Apply the computed scroll behavior.** Resolve automatic CSSOM scrolls from the element style while keeping user scrolling independent.
+761. **Cancel pending movement during restoration.** Let traversal restore an offset even before the first frame of a pending scroll.
+762. **Constrain script scroll destinations.** Use the scroll tree to calculate reachable offsets before starting an animation.
+763. **Create standalone SVG numbers.** Provide the SVG number factory and mutable scalar value.
+764. **Reflect SVG number lists.** Keep live base and animated lists tied to their attribute and detach displaced entries on mutation.
+765. **Share reflected SVG list storage.** Use common slot management for live items and their owner lists.
+766. **Reflect text positioning length lists.** Preserve units and item identity when accessing and updating SVG text coordinates.
+767. **Reflect numeric filter attributes as lists.** Connect filter primitive list mutations to the shared SVG number list implementation.
+768. **Keep converted dictionary members rooted.** Retain parent and converted values across later property reads that can invoke script.
+769. **Validate animation range offsets.** Parse and serialize the supported offsets and reject invalid names, units and lengths.
+770. **Choose the animation color space before substitution.** Use the original color types when deciding whether interpolation uses sRGB.
+771. **Keep SVG user coordinates independent of raster scale.** Carry CSS viewport dimensions separately from the device dimensions of an image tile.
+772. **Resolve intrinsic SVG lengths in the image viewport.** Preserve fixed user units and the percentage basis when the root has no explicit viewBox.
+773. **Flush pending style before finishing a transition.** Observe retargeting and changes to the transition before finishing it synchronously.
+774. **Handle guaranteed-invalid transition endpoints.** Retain missing custom values when sampling the endpoints of a transition.
+775. **Support owned values in SVG animation sampling.** Permit list values in the shared sampler and obtain the underlying value only when needed.
+776. **Sample SVG number list frames.** Interpolate matching lists and handle additive list values using the scalar animation rules.
+777. **Update live SVG list views from sampled values.** Refresh animated items without changing the underlying attribute or its base list.
+778. **Animate SVG text position lists.** Resolve length values in the relevant axis and sample the lists through the common animation code.
+779. **Keep the first unit at equal interpolation weights.** Use the same unit choice as SVG angle interpolation for the midpoint of a length animation.
+780. **Expose WebSocket extensions.** Report the empty negotiated extension list for the current loader.
+781. **Preserve keepalive on derived requests.** Carry the flag into both the request copy and the network builder.
+782. **Apply the outer SVG transform once.** Leave the root transform to the CSS box when preparing the rasterized SVG, including transforms supplied by inline style.
+783. **Map WebKit handler names to event types.** Connect legacy lowercase handler attributes to the corresponding case-sensitive animation and transition events.
+784. **Select the legacy listener list on fallback.** Look up legacy listeners separately when dispatching a trusted event without a matching modern listener.
+785. **Check wheel listener options before dispatch.** Consult the existing listener bucket without invoking script.
+786. **Route trusted wheel events to legacy handlers.** Use the trusted event fallback for mousewheel listeners.
+787. **Check the active document before invoking listeners.** Account for adoption or navigation by an earlier callback during dispatch.
+788. **Associate click activation with its pointer.** Carry the initiating device information through activation and context menu handling.
+789. **Preserve the pointer source for mouse compatibility events.** Keep the pointer identifier and type on clicks produced by the mouse compatibility path.
+790. **Dispatch auxiliary clicks for the secondary button.** Include the secondary button among the non-primary click sources.
+791. **Respect pointer capture when targeting clicks.** Remember capture at pointer release before implicit capture release runs.
+792. **Resolve a common target for a click.** Recheck connected press and release targets after mouseup listeners can move them.
+793. **Respect canceled mouse pointerdown.** Suppress compatibility mouse events for the affected sequence and reset suppression on release.
+794. **Keep tap activation independent of compatibility events.** Allow a tap to activate the target even when pointerdown suppressed compatibility mouse events.
+795. **Connect the animation range properties.** Expose Stylo’s animation attachment offsets through a layout preference.
+796. **Enable animation ranges for experimental testing.** Include the attachment range preference in the experimental feature set.
+797. **Complete transitions on a synchronous seek.** Notice a seek to the end before the next native tick.
+798. **Borrow keyframes while interpolating.** Sample the selected interval with its timing function without copying the two keyframes.
+799. **Preserve exact paused animation progress.** Avoid rounding an explicit paused time before computing its sample.
+800. **Resolve transitions for queried pseudo-elements.** Keep computed style for eagerly resolved pseudos even when their box is absent.
+801. **Keep widows and orphans positive during interpolation.** Use Stylo’s positive integer type for both properties, including typed values.
+802. **Interpolate matching background size keywords.** Keep identical contain and cover endpoints valid in layer interpolation.
+803. **Resolve transform origins against the reference box.** Use the same box for transform and perspective origins as for transform coordinates.
+804. **Serialize a two-dimensional transform as a matrix.** Check the resulting matrix even when the function list contains a 3D function.
+805. **Track animated custom properties through substitution.** Propagate animation taint to prevent cycles and compare it alongside the existing value while preserving CSS-wide inheritance handling.
+806. **Apply UTF-8 to form parameters in XHR.** Handle URLSearchParams alongside the other UTF-8 request bodies when updating the content type.
+807. **Combine repeated request header values in XHR.** Validate field values and append repeated headers with the HTTP comma separator while preserving their bytes.
+808. **Preserve empty and nonstandard blob types.** Retain the Blob type independently of MIME parsing.
+809. **Resolve ranges for blob URLs.** Check range endpoints against the blob size before streaming the selected data.
+810. **Carry Fetch priority through request construction.** Propagate the requested priority hint without changing the network scheduler.
+811. **Restrict coalesced pointer samples to secure contexts.** Apply the secure context requirement to the coalesced event interface.
+812. **Expose coalesced pointer samples on demand.** Create individual event objects from the recorded sample coordinates, times and modifiers when requested.
+813. **Keep motion history when combining pointer input.** Store the earlier samples with the input queue entry that replaces them.
+814. **Convert between pointer orientation representations.** Derive missing tilt or altitude and azimuth while preserving author-supplied values.
+815. **Expose pointer contact geometry.** Read contact width and height from the pointer event data.
+816. **Expose the pointer device identifier fallback.** Return the unavailable value while the embedder has no stable device identity.
+817. **Use pending destinations for nested scrolling.** Account for scrolls already scheduled on a child when calculating a parent destination.
+818. **Round offsets in scrolling box coordinates.** Apply rounding to the content offset before transforming it to viewport coordinates.
+819. **Queue scroll completion after the final change.** Track actual scrolling so a canceled or unchanged request cannot generate a spurious completion.
+820. **Ignore superseded JavaScript navigation completions.** Preserve a newer document request when an earlier script returns a string, including before the page first accesses History.
+821. **Share the editing color override between backColor and hiliteColor.** Keep the selection’s background color available through either command after inserting HTML at the caret.
+822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
+823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
+824. **Apply the focusVisible option when focus moves.** Set the focus indication with the focused area so focus listeners observe it. Ignore the option when focus stays in place, including on a shadow host’s delegate. Drop when upstream reads the option.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -908,13 +1167,13 @@ The [focused table](results/focused.md) uses the standard runner preferences. Sc
 
 ### Focus indication
 
-Upstream leaves the `focusVisible` option of `focus()` unimplemented. Stage 567 adds it with the rule that [Ladybird adopted](https://github.com/LadybirdBrowser/ladybird/commit/0ccd70cf1e4ab7147e218e085041fa2a3752d573) from the current [HTML specification](https://html.spec.whatwg.org/multipage/interaction.html#dom-focus). The option applies only when the call moves focus. This is an independent implementation. Later script focus without the option still follows the last keyboard or pointer interaction.
+Upstream leaves the `focusVisible` option of `focus()` unimplemented. Stage 824 adds it with the rule that [Ladybird adopted](https://github.com/LadybirdBrowser/ladybird/commit/0ccd70cf1e4ab7147e218e085041fa2a3752d573) from the current [HTML specification](https://html.spec.whatwg.org/multipage/interaction.html#dom-focus). The option applies only when the call moves focus. This is an independent implementation. Later script focus without the option still follows the last keyboard or pointer interaction.
 
 The [focused comparison](results/focused/focusvisible.json.gz) covers 587 URLs across focus, `:focus-visible`, `:focus-within`, shadow DOM focus, inert, dialog, popover and navigation focus tests on Linux x86_64. `focusVisible.html` and `focusVisible-already-focused.html` now pass, with five new passing assertions. Chrome, Safari and Firefox pass both.
 
-The pair also records one lost page. `focus-event-after-switching-iframes.sub.html` ended in a WebDriver “No such window” error. It ended the same way in 3 of 6 repeats on the earlier build and 4 of 6 on the new one. `activeelement-after-nested-loses-focus.html` passed in the pair but is also intermittent. It failed 2 of 246 repeats on the earlier build and 7 of 246 on the new one. Neither page uses the option.
+The pair also shows `focus-event-after-switching-iframes.sub.html` as gained, which is not an improvement. It intermittently ends in a WebDriver “No such window” error, and did so on the baseline here. When this change was first measured after stage 566, the same error hit 3 of 6 repeats without it and 4 of 6 with it. `activeelement-after-nested-loses-focus.html` was also intermittent there, failing 2 of 246 repeats without the change and 7 of 246 with it. Neither page uses the option.
 
-The [extra page](bench/focus-visible.html) checks delegates that already have focus, focus listeners, text inputs and iframes. It went from 5 to 10 of 10 checks. On this host wptrunner reads its revision from the Servo checkout, so both reports had that field replaced with the WPT pin the runner had verified.
+The [extra page](bench/focus-visible.html) checks delegates that already have focus, focus listeners, text inputs and iframes. It went from 5 to 10 of 10 checks. On this host wptrunner reads its revision from the Servo checkout, so both reports had that field replaced with the WPT pin the runner had verified. Both builds predate a formatting pass over earlier patches. The three Rust files it changed in the final trees have identical output when both versions are formatted.
 
 ### Source formatting and measured revisions
 
@@ -951,7 +1210,7 @@ Starting at stage 171, a group of patches can share a single pair. For example, 
 
 Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
 
-The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
+The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Each patch file is named after its stage's position and name, as in `0001-selectors.patch` and `0001-selectors-stylo.patch`. Rename the files when a rebase moves a stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
@@ -970,7 +1229,7 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
 
 ### First 22 patches
 
@@ -1039,3 +1298,41 @@ Later focused checks recovered the file input and popover inside clamped lines, 
 Stage 432 lets the history traversal test reach a state containing ImageData. Reading that state without its object table could stop Servo. Stages 565 and 566 handle missing data as a clone read failure and retain the tables with the live document. State after a full document eviction remains outside this change.
 
 The [77-page comparison](results/focused/historyobjects.json.gz) kept all 70 URL passes and gained 28 passing assertions. The history test now reaches 28 of 29 assertions before timing out on traversal order. It receives no URL pass credit. In a separate same-origin iframe check, the guard alone restored the original pixel values on 0 of 8 traversals. Retaining the table restored them on all 8, including after an earlier result was mutated.
+
+### First 638 patches
+
+The [full svgsubpixels run](results/full/svgsubpixels.json.xz) passed **99,618 of 128,648 URLs (77.43%)**. Against stage 531, 200 pages gained a pass and 23 lost one. Among pages Chrome Stable and Safari Stable both pass, 143 gained and 13 lost a pass, bringing Servo to 85,437 of 95,184 (89.76%). Individual assertions gained 911 passes and lost 103. The six shards had 1,875 timeouts and eight crash reports.
+
+The [matched repeat](results/batches/canvasmath-svgsubpixels.json.gz) covers 51 URLs selected for pass losses and new severe outcomes. Nine of the original URL losses and nine assertion losses repeated. One other URL loss and 18 other assertion losses appeared. Only the anchor download case repeated among the seven new crash reports. It hit the runner watchdog. Rapid ordinary clicks again commit the last requested URL by stage 682. The download case still times out. These repeats do not change the full score.
+
+Two balanced text cases ignored clamping when a prefixed declaration was also present. Both recovered by stage 665. Two skew cases with invalid units recovered after the change to SVG transform parsing. A table caption check still depends on whether different boxes see the same font while Ahem loads. Its widths agree once fonts settle. Initial MathML spacing checks are also sensitive to font delivery on both sides of this comparison.
+
+All shards used the same pinned Servo, WPT, dummy media backend and experimental settings as stage 531. The measured Servo tree was `3ed2d8bcc416609fb84231294a2f9ac6ec43e140`. Replay includes Rust formatting changes verified by comparing the formatted sources.
+
+### Focused checks through stage 823
+
+The [batch table](results/focused.md) identifies the exact endpoints of each matched pair. Page and assertion changes belong to the pair as a whole. The selections overlap.
+
+* With `--pref=dom_web_animations_enabled=true` on both sides, 210 URLs gained 29 page passes and 199 assertions but lost six assertions from [stage 566 to 596](results/controls/historyobjects-cssdetachgroups-pref.json.gz). Relative to the same baseline, [638](results/controls/historyobjects-svgsubpixels-pref.json.gz) gained 32 pages and 209 assertions, and [690](results/controls/historyobjects-svgeventoffsets-pref.json.gz) gained 37 pages and 234 assertions. Neither later comparison lost a page or assertion.
+* The [1,278-page animation check](results/batches/svgeventoffsets-scrollsettle.json.gz) used the regular experimental settings at stages 690 and 819. It gained 618 pages and 18,430 assertions with no lost passes at either level. After enabling Web Animations, slot reindexing, invalid range handling and cycle detection needed follow-up corrections. The custom property check retains animation provenance without skipping CSS-wide keyword handling.
+* The [47-page review](results/batches/historyobjects-scrollsettle.json.gz) repeats every page with a lost pass at either level or a new error, timeout or crash in a focused pair from 567 through 819. Compared with stage 566, 22 pages gained a pass and two lost one. Assertions gained 111 and lost none. Both losses are outer SVG transform comparisons. Applying equivalent CSS matrices to the old build reproduces the raster differences. The zoom case also needs CSS zoom. Five previously failing pages now time out, covering transition completion, iframe scroll completion, seeking past an SVG repeat and two cross-document history traversals.
+* The history traversal check now passes all 38 assertions, including ImageData after a round trip. Dynamic MathML operator spacing and an SVG background with unspecified dimensions again match their references. The corrected SVG paints all 10,000 pixels of the 100 by 100 tile, up from 2,178.
+* [Stage 820](results/focused/navjscompletion.json.gz) restored navigation cases that stalled when a script returned a string after starting a new document request. The 88-page comparison gained three pages and 20 assertions with no losses. Both native tests for superseded and delayed navigation approvals passed.
+* [Stage 821](results/focused/coloroverride.json.gz) restored an editing assertion after inserting HTML at a collapsed selection. All 13 pages still have failures, with 33 more passing assertions and no losses.
+* A shadow-root animation test in the 819 full run recorded a native signal while starting iterator conversion. [Stage 822](results/focused/animationkeyframeroot.json.gz) roots the keyframe input across effect allocation. [Stage 823](results/focused/argumentobjectroot.json.gz) also roots WebIDL object arguments while later conversions can run script. The same 61 URLs and all 602 assertions had identical outcomes at 821, 822 and 823. Two reversed repeats of 14 pages passed on both endpoints. The signal did not reproduce before the changes, so these checks give no measured crash reduction.
+* The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
+
+
+## Full run through stage 819
+
+The [scrollsettle report](results/full/scrollsettle.json.xz) covers the same 128,648 URLs as stage 638, with no missing or extra URLs. Servo passes 100,847 pages, or 78.39%. Of the 95,184 pages both stable Chrome and Safari pass, Servo passes 86,389, or 90.76%.
+
+Against stage 638, the full run gained 1,243 page passes and lost 14, a net gain of 1,229. The Chrome and Safari intersection gained 961 and lost nine. Assertions gained 21,484 and lost 100. The runner recorded 1,616 timeouts and 10 crashes, compared with 1,875 and eight at stage 638. The 319 skips remain in the denominator.
+
+The [48-page matched repeat](results/batches/svgsubpixels-scrollsettle.json.gz) includes every lost page or assertion and every new severe outcome. Eight original page losses repeated, one additional page loss appeared and six original losses did not repeat. At assertion level, 36 original losses repeated and 23 additional losses appeared. These selected checks leave the full score unchanged.
+
+Stages 820–823 were tested after this cutoff. They recover stalled script navigation and an editing failure, and add rooting across keyframe and WebIDL conversions. The native animation signal observed in the full run did not reproduce before those changes, so its cause and any reduction in crashes remain unconfirmed. Five editing assertion losses on a contenteditable span between block siblings remain under investigation.
+
+The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
+
+All six shards used the existing d7997db4 Servo pin, c154e12b61 WPT pin, macOS build, dummy media backend and experimental settings. Upstream rebase checks are recorded separately.

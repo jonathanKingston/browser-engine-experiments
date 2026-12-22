@@ -1,0 +1,326 @@
+Subject: [PATCH] servo: Advance SVG animations with rendering updates
+
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index d796f1f70f96653176b413921ba2bdd552fd1dbe..e63f015dc087c0dccf34163587a0ae826e595eb1 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -67,6 +67,7 @@ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::keyframeeffect::Keyframe;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::transitionevent::TransitionEvent;
+ use crate::dom::types::{
+     Animation as WebAnimation, CSSAnimation, CSSTransition, Document, Element, KeyframeEffect,
+@@ -122,6 +123,9 @@ pub(crate) struct AnimationManager {
+     /// has not changed.
+     timeline_value_at_last_dirty: Cell<f64>,
+ 
++    /// SVG fragment clocks do not participate in the CSS animation set.
++    active_svg_roots: DomRefCell<Option<Box<FxHashSet<Dom<SVGSVGElement>>>>>,
++
+     /// The [`TimerId`] of the currently scheduled animated image update callback.
+     #[no_trace]
+     image_callback_timer_id: Cell<Option<TimerId>>,
+@@ -256,6 +260,7 @@ impl AnimationManager {
+             pending_sources: Default::default(),
+             pending_playback_events: Default::default(),
+             timeline_value_at_last_dirty: Cell::new(0.0),
++            active_svg_roots: Default::default(),
+             image_callback_timer_id: Default::default(),
+         }
+     }
+@@ -279,6 +284,7 @@ impl AnimationManager {
+         self.pending_events.borrow_mut().clear();
+         *self.pending_sources.borrow_mut() = None;
+         self.pending_playback_events.borrow_mut().clear();
++        *self.active_svg_roots.borrow_mut() = None;
+     }
+ 
+     // Mark all animations dirty, if they haven't been marked dirty since the
+@@ -292,6 +298,7 @@ impl AnimationManager {
+         if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
+             return false;
+         }
++        self.advance_svg_animations(no_gc);
+         self.timeline_value_at_last_dirty
+             .set(current_timeline_value);
+ 
+@@ -583,9 +590,14 @@ impl AnimationManager {
+         self.handle_animation_presence_or_pending_events_change(window);
+     }
+ 
++    /// Both kinds of animation need ticks even when no CSS target is rooted.
++    fn has_running_web_or_svg_animations(&self) -> bool {
++        self.web_animations.borrow().is_some() || self.active_svg_roots.borrow().is_some()
++    }
++
+     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
+         let has_running_animations = self.has_running_animations.get() ||
+-            self.web_animations.borrow().is_some() ||
++            self.has_running_web_or_svg_animations() ||
+             self.replacement_targets.borrow().is_some();
+         let has_pending_events = !self.pending_events.borrow().is_empty() ||
+             !self.pending_playback_events.borrow().is_empty();
+@@ -935,7 +947,7 @@ impl AnimationManager {
+         drop(targets);
+         // Synchronous finish() and changes to a filling effect do not
+         // necessarily leave any animations waiting for another tick.
+-        if was_empty && self.web_animations.borrow().is_none() {
++        if was_empty && !self.has_running_web_or_svg_animations() {
+             self.handle_animation_presence_or_pending_events_change(window);
+         }
+     }
+@@ -1019,13 +1031,53 @@ impl AnimationManager {
+         };
+         if was_empty &&
+             !self.has_running_animations.get() &&
+-            self.web_animations.borrow().is_none() &&
++            !self.has_running_web_or_svg_animations() &&
+             self.pending_events.borrow().is_empty()
+         {
+             self.handle_animation_presence_or_pending_events_change(window);
+         }
+     }
+ 
++    pub(crate) fn set_svg_animation_active(&self, root: &SVGSVGElement, active: bool) {
++        let changed = {
++            let mut slot = self.active_svg_roots.borrow_mut();
++            let had_animations = slot.is_some();
++            if active {
++                slot.get_or_insert_with(Default::default)
++                    .insert(Dom::from_ref(root));
++            } else if let Some(roots) = slot.as_mut() {
++                roots.remove(&Dom::from_ref(root));
++                if roots.is_empty() {
++                    *slot = None;
++                }
++            }
++            had_animations != slot.is_some()
++        };
++        if changed {
++            self.handle_animation_presence_or_pending_events_change(&root.owner_window());
++        }
++    }
++
++    fn advance_svg_animations(&self, no_gc: &NoGC) {
++        let mut slot = self.active_svg_roots.borrow_mut();
++        let Some(roots) = slot.as_mut() else { return };
++        let mut owner = None;
++        roots.retain(|root| {
++            if root.advance_svg_animations(no_gc) {
++                return true;
++            }
++            owner.get_or_insert_with(|| root.owner_window());
++            false
++        });
++        if roots.is_empty() &&
++            let Some(window) = owner
++        {
++            *slot = None;
++            drop(slot);
++            self.handle_animation_presence_or_pending_events_change(&window);
++        }
++    }
++
+     pub(crate) fn running_animation_count(&self) -> usize {
+         self.sets
+             .sets
+@@ -1039,7 +1091,7 @@ impl AnimationManager {
+     /// or an undelivered playback event can need a rendering opportunity even
+     /// when there is no native animation to drive the next frame.
+     pub(crate) fn needs_animation_ticks(&self) -> bool {
+-        self.web_animations.borrow().is_some() ||
++        self.has_running_web_or_svg_animations() ||
+             !self.pending_playback_events.borrow().is_empty() ||
+             self.running_animation_count() != 0
+     }
+@@ -1273,7 +1325,7 @@ impl AnimationManager {
+         drop(events);
+         if was_empty &&
+             !self.has_running_animations.get() &&
+-            self.web_animations.borrow().is_none() &&
++            !self.has_running_web_or_svg_animations() &&
+             self.pending_playback_events.borrow().is_empty()
+         {
+             self.handle_animation_presence_or_pending_events_change(window);
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 9fc6f16ab77e9fde03829c6912c87339ec5fe46f..e5bc733509ff548535fc7d74d6511edcc03720e7 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -215,7 +215,7 @@ struct Progress {
+     iterations: f64,
+ }
+ 
+-#[derive(JSTraceable, MallocSizeOf)]
++#[derive(JSTraceable, MallocSizeOf, PartialEq)]
+ struct AnimatedLength {
+     #[no_trace]
+     name: LocalName,
+@@ -233,6 +233,7 @@ pub(super) struct AnimationSet {
+     lengths: FxHashMap<Dom<SVGElement>, Vec<AnimatedLength>>,
+     sampled_at: Option<f64>,
+     order_changed: bool,
++    needs_tick: bool,
+ }
+ 
+ impl AnimationSet {
+@@ -247,6 +248,7 @@ impl AnimationSet {
+         }
+         self.clear_samples();
+         self.sampled_at = Some(time);
++        self.needs_tick = false;
+         // The most recent interval wins, with later elements in tree
+         // order breaking ties. Resolve tree order only after a change.
+         if self.order_changed {
+@@ -265,6 +267,13 @@ impl AnimationSet {
+         for animation in &self.animations {
+             if let Some(progress) = animation.with_timing(|timing| {
+                 timing.effect.as_ref()?;
++                if let Some(last) = timing.intervals.last() {
++                    // A static set with an indefinite duration needs no further ticks
++                    // once its last interval starts.
++                    self.needs_tick |= last.begin > time ||
++                        (last.end > time &&
++                            (last.end.is_finite() || timing.duration.is_finite()));
++                }
+                 timing.progress(time)
+             }) {
+                 active.push((animation, progress));
+@@ -302,11 +311,23 @@ impl AnimationSet {
+ 
+ impl SVGSVGElement {
+     pub(super) fn register_animation(&self, animation: &SVGAnimationElement) {
+-        let mut set = self.animations().borrow_mut();
+-        let set = set.get_or_insert_with(Default::default);
+-        set.animations.insert(Dom::from_ref(animation));
+-        set.order_changed = true;
+-        set.clear_samples();
++        let first = {
++            let mut slot = self.animations().borrow_mut();
++            let set = slot.get_or_insert_with(Default::default);
++            set.animations.insert(Dom::from_ref(animation));
++            set.order_changed = true;
++            set.clear_samples();
++            set.animations.len() == 1
++        };
++        if first ||
++            !self
++                .animations()
++                .borrow()
++                .as_ref()
++                .is_some_and(|set| set.needs_tick)
++        {
++            self.update_animation_schedule();
++        }
+     }
+ 
+     pub(super) fn unregister_animation(&self, animation: &SVGAnimationElement) {
+@@ -316,12 +337,36 @@ impl SVGSVGElement {
+             set.order_changed = true;
+             if set.animations.is_empty() {
+                 *slot = None;
++                drop(slot);
++                self.update_animation_schedule();
+             } else {
+                 set.clear_samples();
+             }
+         }
+     }
+ 
++    /// Advance each fragment once per document tick. Discrete and
++    /// stationary samples keep the decoded image and its raster sizes.
++    pub(crate) fn advance_svg_animations(&self, no_gc: &NoGC) -> bool {
++        let time = self.animation_time();
++        let (changed, needs_tick) = {
++            let mut slot = self.animations().borrow_mut();
++            let Some(set) = slot.as_mut() else {
++                return false;
++            };
++            if set.sampled_at == Some(time) {
++                return set.needs_tick;
++            }
++            let previous = std::mem::take(&mut set.lengths);
++            set.sample(no_gc, time);
++            (previous != set.lengths, set.needs_tick)
++        };
++        if changed {
++            self.invalidate_animated_image(no_gc);
++        }
++        needs_tick
++    }
++
+     /// Presentation attributes in the detached image copy receive the
+     /// same values that live SVGAnimatedLength objects observe. Only
+     /// whitelisted numeric lengths can reach this path.
+diff --git a/components/script/dom/svg/svganimationelement.rs b/components/script/dom/svg/svganimationelement.rs
+index 29235bdb8ce033eb1f38ba5e3a51a6fd303ccf2d..dcf08f22bbc53340b31b5827de95d62b8693189b 100644
+--- a/components/script/dom/svg/svganimationelement.rs
++++ b/components/script/dom/svg/svganimationelement.rs
+@@ -92,6 +92,9 @@ impl VirtualMethods for SVGAnimationElement {
+         mutation: AttributeMutation,
+     ) {
+         self.timing.borrow_mut().take();
++        if let Some(root) = self.timeline.get() {
++            root.update_animation_schedule();
++        }
+         self.super_type()
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
+diff --git a/components/script/dom/svg/svglength.rs b/components/script/dom/svg/svglength.rs
+index 419a995bded076afb563455679ee7b2dbef24cd6..f7723d5e5cf9644e03889c5259c658bdabf027f8 100644
+--- a/components/script/dom/svg/svglength.rs
++++ b/components/script/dom/svg/svglength.rs
+@@ -96,7 +96,7 @@ impl Unit {
+     }
+ }
+ 
+-#[derive(Clone, Copy, Default, MallocSizeOf)]
++#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
+ pub(super) struct Length {
+     value: f32,
+     unit: Unit,
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index ec39541f987a716238a376be4b1b8b45f307579d..6219c1062efd8b2fe3edae3753a0071d6eb14568 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -153,11 +153,19 @@ impl SVGSVGElement {
+             started: (!paused && self.upcast::<Node>().is_connected()).then_some(now),
+             paused,
+         });
++        self.update_animation_schedule();
+         if seek.is_some() && self.animations.borrow().is_some() {
+             self.invalidate_serialized_subtree(no_gc);
+         }
+     }
+ 
++    pub(super) fn update_animation_schedule(&self) {
++        let active = self.clock.get().started.is_some() && self.animations.borrow().is_some();
++        self.owner_document()
++            .animation_manager()
++            .set_svg_animation_active(self, active);
++    }
++
+     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut JSContext) {
+         // Use the final content box, not an intermediate grid or flex measurement.
+         // A viewBox already defines the user coordinate system for the decoder.
+@@ -354,6 +362,10 @@ impl SVGSVGElement {
+         if let Some(animations) = self.animations.borrow_mut().as_mut() {
+             animations.clear_samples();
+         }
++        self.invalidate_animated_image(no_gc);
++    }
++
++    pub(super) fn invalidate_animated_image(&self, no_gc: &NoGC) {
+         // Coalesce mutations until the next serialization. This also skips
+         // detached clones, nested viewports and initial tree construction.
+         if self.cached_serialized_data_url.borrow().is_none() {
+@@ -362,7 +374,7 @@ impl SVGSVGElement {
+         self.evict_decoded_image();
+         *self.cached_serialized_data_url.borrow_mut() = None;
+         self.serialized_viewport.set(None);
+-        // The mutation already updated the ancestor versions.
++        // A new image does not change the live DOM.
+         if self.upcast::<Node>().is_connected() {
+             self.upcast::<Element>().restyle(no_gc, NodeDamage::Other);
+         }

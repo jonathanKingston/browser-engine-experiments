@@ -189,6 +189,14 @@ class ServoResultsTests(unittest.TestCase):
             trees[name] = git(source, "write-tree")
             stages.append(dict(name=name, trees=trees.copy(), files={name: diff}))
         with patch.dict(PINS, patches=stages, **pins):
+            # A bad intermediate pin for an untouched repo must fail even
+            # when the last stage has the right tree again.
+            invalid = self.directory / "invalid"
+            invalid.mkdir()
+            with patch.dict(stages[0]["trees"], servo=trees["stylo"]):
+                with self.assertRaisesRegex(ValueError, "Wrong staged tree after stylo"):
+                    prepare(invalid, repo)
+            self.assertEqual((invalid / "taffy/file").read_text(), "base\n")
             self.assertEqual(prepare(out, repo, "stylo"), "stylo")
             self.assertFalse((out / "taffy").exists())
             self.assertEqual(prepare(out, repo), "taffy")

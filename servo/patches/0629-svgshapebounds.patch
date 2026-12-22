@@ -1,0 +1,180 @@
+Subject: [PATCH] servo: Compute SVG bounding boxes in the requested space
+
+diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
+index 0f28e53e0f436fcfd13a1094851b812b689418b4..730ab14cf5f30017deda7335e605eb1cdf708c2a 100644
+--- a/components/script/dom/svg/geometry.rs
++++ b/components/script/dom/svg/geometry.rs
+@@ -22,6 +22,8 @@ use style::values::generics::basic_shape::{ArcSize, ArcSweep, CommandEndPoint, C
+ use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize};
+ use style::values::specified::svg_path::{PathCommand, SVGPathData, SVGPathPosition};
+ 
++mod bounds;
++
+ use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::element::Element;
+diff --git a/components/script/dom/svg/geometry/bounds.rs b/components/script/dom/svg/geometry/bounds.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..209b3cc94338745202a71a4dc8cc8d75ad9b4bf2
+--- /dev/null
++++ b/components/script/dom/svg/geometry/bounds.rs
+@@ -0,0 +1,100 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://svgwg.org/svg2-draft/coords.html#BoundingBoxes>
++
++use html5ever::local_name;
++use js::context::{JSContext, NoGC};
++use kurbo::{Affine, ParamCurveExtrema, PathEl, Point, Rect};
++use style::properties::ComputedValues;
++
++use super::GeometryQuery;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::element::Element;
++use crate::dom::node::Node;
++use crate::dom::svg::svgelement::SVGElement;
++use crate::dom::svg::svggeometryelement::SVGGeometryElement;
++use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++
++/// Transform into the requested coordinate system before computing
++/// extrema. Transforming an axis-aligned box can overestimate the result.
++struct FillBounds(Affine);
++
++impl FillBounds {
++    fn expand_by_ellipse(self, rect: Rect, rx: f64, ry: f64) -> Rect {
++        let [a, b, c, d, _, _] = self.0.as_coeffs();
++        rect.inflate((a * rx).hypot(c * ry), (b * rx).hypot(d * ry))
++    }
++}
++
++impl GeometryQuery for FillBounds {
++    // A missing shape must not enlarge its parent. A line or point is a
++    // valid contribution even when one or both dimensions are zero.
++    type Output = Option<Rect>;
++
++    fn path(self, elements: impl Iterator<Item = PathEl>) -> Self::Output {
++        let mut last_move = None;
++        let mut elements = elements
++            .map(|el| self.0 * el)
++            .take_while(PathEl::is_finite)
++            .peekable();
++        if !matches!(elements.peek(), Some(PathEl::MoveTo(_))) {
++            return None;
++        }
++        let segments = kurbo::segments(elements.inspect(|el| {
++            if let PathEl::MoveTo(point) = *el {
++                last_move = Some(point);
++            }
++        }));
++        let bounds = segments
++            .map(|segment| ParamCurveExtrema::bounding_box(&segment))
++            .reduce(|a, b| a.union(b));
++        bounds.or_else(|| last_move.map(|point| Rect::from_points(point, point)))
++    }
++
++    fn rect(self, rect: Rect, rx: f64, ry: f64) -> Self::Output {
++        if rx <= 0. || ry <= 0. {
++            return Some(self.0.transform_rect_bbox(rect));
++        }
++        // Each corner is part of an ellipse centered at a corner of
++        // the inset rectangle.
++        let inner = self.0.transform_rect_bbox(rect.inflate(-rx, -ry));
++        Some(self.expand_by_ellipse(inner, rx, ry))
++    }
++
++    fn ellipse(self, center: Point, rx: f64, ry: f64) -> Self::Output {
++        let point = self.0 * center;
++        Some(self.expand_by_ellipse(Rect::from_points(point, point), rx, ry))
++    }
++}
++
++impl SVGGraphicsElement {
++    fn shape_bounds(
++        &self,
++        no_gc: &NoGC,
++        style: Option<&ComputedValues>,
++        transform: Affine,
++    ) -> Option<Rect> {
++        if !self.is::<SVGGeometryElement>() {
++            return None;
++        }
++        // Line endpoints are attributes, not presentation properties.
++        let style = style.filter(|_| self.upcast::<Element>().local_name() != &local_name!("line"));
++        self.query_geometry(
++            style,
++            || self.upcast::<SVGElement>().animation_viewport_size(no_gc),
++            FillBounds(transform),
++        )
++        .filter(Rect::is_finite)
++    }
++
++    pub(in crate::dom::svg) fn object_bounds(&self, cx: &mut JSContext) -> Option<Rect> {
++        let style = self
++            .upcast::<Node>()
++            .is_connected()
++            .then(|| self.upcast::<Element>().style(cx))
++            .flatten();
++        self.shape_bounds(cx.no_gc(), style.as_deref(), Affine::IDENTITY)
++    }
++}
+diff --git a/components/script/dom/svg/svggraphicselement.rs b/components/script/dom/svg/svggraphicselement.rs
+index 545673321790f22a17767d6010abdfae3ca41eb8..72f5977b38f890d8686abd1433f76957057f9ad9 100644
+--- a/components/script/dom/svg/svggraphicselement.rs
++++ b/components/script/dom/svg/svggraphicselement.rs
+@@ -9,8 +9,10 @@ use stylo_dom::ElementState;
+ 
+ use crate::dom::bindings::codegen::Bindings::SVGGraphicsElementBinding::SVGGraphicsElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
++use crate::dom::domrect::DOMRect;
+ use crate::dom::element::AttributeMutation;
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+@@ -70,4 +72,17 @@ impl VirtualMethods for SVGGraphicsElement {
+ 
+ impl SVGGraphicsElementMethods<crate::DomTypeHolder> for SVGGraphicsElement {
+     svg_tests_getters!();
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getBBox>
++    fn GetBBox(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
++        let bounds = self.object_bounds(cx).unwrap_or_default();
++        DOMRect::new(
++            cx,
++            &self.global(),
++            bounds.x0,
++            bounds.y0,
++            bounds.width(),
++            bounds.height(),
++        )
++    }
+ }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 203534a26c3f1649489d23c7b04458d88b10e41f..a6c1e521bfbbd6f26ff634dfad4c2c0970c74607 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1418,7 +1418,7 @@ DOMInterfaces = {
+ 
+ 'SVGGraphicsElement': {
+     'weakReferenceable': True,
+-    'cx': ['RequiredExtensions', 'SystemLanguage'],
++    'cx': ['RequiredExtensions', 'SystemLanguage', 'GetBBox'],
+ },
+ 
+ 'SVGImageElement': {
+diff --git a/components/script_bindings/webidls/SVGGraphicsElement.webidl b/components/script_bindings/webidls/SVGGraphicsElement.webidl
+index 09883a8987a20c3287478cf9241021920ca768ad..f17073f90ae3c6b5f888c67f9c02991f014598d0 100644
+--- a/components/script_bindings/webidls/SVGGraphicsElement.webidl
++++ b/components/script_bindings/webidls/SVGGraphicsElement.webidl
+@@ -14,7 +14,7 @@
+ interface SVGGraphicsElement : SVGElement {
+   //[SameObject] readonly attribute SVGAnimatedTransformList transform;
+ 
+-  //DOMRect getBBox(optional SVGBoundingBoxOptions options);
++  [NewObject] DOMRect getBBox();
+   //DOMMatrix? getCTM();
+   //DOMMatrix? getScreenCTM();
+ };
