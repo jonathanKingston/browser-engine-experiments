@@ -1,0 +1,815 @@
+Subject: [PATCH] taffy: Align grid items by their baselines in the inline axis
+
+diff --git a/src/compute/block.rs b/src/compute/block.rs
+index 46c173970444d134e7891820e5a06a210149b9ba..8e3f817e9e7cb7bf5add9d2f190918c608da2e9f 100644
+--- a/src/compute/block.rs
++++ b/src/compute/block.rs
+@@ -804,6 +804,7 @@ fn compute_inner(
+         #[cfg(feature = "content_size")]
+         scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
+         baselines: Baselines::from_first(first_baseline),
++        inline_baselines: Baselines::NONE,
+         top_margin: if own_margins_collapse_with_children.start {
+             first_child_top_margin_set
+         } else {
+diff --git a/src/compute/grid/alignment.rs b/src/compute/grid/alignment.rs
+index e758409d2d25d4d6eff4e72289cd720fbb4f62f4..ade828cfbc918c7df66b28f26b3aa063e270d477 100644
+--- a/src/compute/grid/alignment.rs
++++ b/src/compute/grid/alignment.rs
+@@ -5,8 +5,8 @@ use crate::compute::common::alignment::{
+ };
+ use crate::geometry::{InBothAbsAxis, Line, Point, Rect, Size};
+ use crate::style::{
+-    AlignContent, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, CoreStyle, GridItemStyle, Overflow,
+-    Position,
++    AlignContent, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, AvailableSpace, CoreStyle, GridItemStyle,
++    Overflow, Position,
+ };
+ use crate::tree::{Baselines, Layout, LayoutInput, LayoutPartialTreeExt, RequestedAxis, RunMode, SizingMode};
+ use crate::util::sys::f32_max;
+@@ -108,6 +108,7 @@ pub(super) fn align_and_position_item(
+     // their percentages against the final grid area here.
+     let node = item.node;
+     let baseline_shims = item.baseline_shims;
++    let inline_baseline_shims = item.inline_baseline_shims;
+     let style = tree.get_grid_child_style(node);
+ 
+     let overflow = item.overflow;
+@@ -183,6 +184,15 @@ pub(super) fn align_and_position_item(
+                     AlignSelf::STRETCH
+                 }
+             }
++            // Only the fallback alignment of baseline alignment is `safe`. The stacking axis of grid lanes always
++            // uses the fallback.
++            // https://www.w3.org/TR/css-align-3/#baseline-values
++            _ if normal_alignment.horizontal.is_none()
++                && !position.is_out_of_flow()
++                && item.participates_in_inline_baseline_alignment() =>
++            {
++                AlignItems { safety: AlignmentSafety::Unsafe, ..justify_self }
++            }
+             _ => justify_self,
+         },
+         vertical: match align_self.keyword {
+@@ -209,7 +219,8 @@ pub(super) fn align_and_position_item(
+         item.margin.map(|margin| margin.maybe_resolve(containing_block_size.width, |val, basis| tree.calc(val, basis)));
+ 
+     let grid_area_minus_item_margins_size = Size {
+-        width: grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right).max(0.0),
++        width: (grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right) - inline_baseline_shims.sum())
++            .max(0.0),
+         height: (grid_area_size.height.maybe_sub(margin.top).maybe_sub(margin.bottom) - baseline_shims.sum()).max(0.0),
+     };
+ 
+@@ -394,7 +405,7 @@ pub(super) fn align_and_position_item(
+         position,
+         inset_horizontal,
+         margin.horizontal_components(),
+-        Line { start: 0.0, end: 0.0 },
++        inline_baseline_shims,
+         direction,
+     );
+     let (y_without_relative_offset, y_margin) = align_item_within_area(
+@@ -417,7 +428,12 @@ pub(super) fn align_and_position_item(
+         height: if overflow.x == Overflow::Scroll { scrollbar_width } else { 0.0 },
+     };
+ 
+-    let resolved_margin = Rect { left: x_margin.start, right: x_margin.end, top: y_margin.start, bottom: y_margin.end };
++    let resolved_margin = Rect {
++        left: margin.left.unwrap_or(x_margin.start),
++        right: margin.right.unwrap_or(x_margin.end),
++        top: y_margin.start,
++        bottom: y_margin.end,
++    };
+ 
+     // Bubble out-of-flow candidates from the item's subtree, translating anchors from
+     // item-relative to container-relative coordinates
+@@ -499,7 +515,8 @@ pub(super) fn align_item_within_area(
+ 
+     // Compute offset in the axis
+     let alignment_based_offset = match alignment_keyword {
+-        // TODO: Add support for baseline alignment. For now we treat it as "start".
++        // First-baseline aligned items are aligned to "start" with a baseline shim applied as
++        // an extra start-side margin
+         AlignItemsKeyword::Start
+         | AlignItemsKeyword::FlexStart
+         | AlignItemsKeyword::Baseline
+diff --git a/src/compute/grid/lanes.rs b/src/compute/grid/lanes.rs
+index 2ad0a49dd4bb92486d470c6ca19359d89a75d2a2..8c8bfec8815452833e9ac390345b7aa5f9e1aa36 100644
+--- a/src/compute/grid/lanes.rs
++++ b/src/compute/grid/lanes.rs
+@@ -570,15 +570,36 @@ fn measure_margin_box_baselines(
+     baselines
+ }
+ 
++/// Measure the first or last baseline of each item that is aligned by it in the inline axis, as the distance from
++/// the left or right of its margin box
++fn measure_inline_margin_box_baselines(
++    tree: &mut impl LayoutGridContainer,
++    items: &[GridItem],
++    direction: Direction,
++    last: bool,
++    get_grid_area_size: impl Fn(usize) -> Size<Option<f32>>,
++) -> Vec<Option<f32>> {
++    let keyword = if last { AlignItemsKeyword::LastBaseline } else { AlignItemsKeyword::Baseline };
++    let mut baselines = Vec::with_capacity(items.len());
++    for (index, item) in items.iter().enumerate() {
++        let participates = item.justify_self.keyword == keyword && item.participates_in_inline_baseline_alignment();
++        baselines.push(participates.then(|| {
++            let grid_area_size = get_grid_area_size(index);
++            item.inline_baseline_distance(tree, grid_area_size, last, last == direction.is_rtl())
++        }));
++    }
++    baselines
++}
++
+ /// Shim the baseline-aligned items so that the baselines of those starting (or for last baselines, ending) in the
+ /// same track line up. `shared_track` returns `None` for an item that has not been placed yet: track sizing assumes such items
+ /// are in every track, so they are shimmed to the largest baseline of any track, and the items of each track
+-/// to the larger of their track's baseline and that of the unplaced items.
++/// to the larger of their track's baseline and that of the unplaced items. `shim` is the shim of the item to set.
+ fn shim_baseline_aligned_items(
+     items: &mut [GridItem],
+     margin_box_baselines: &[Option<f32>],
+     track_count: usize,
+-    last: bool,
++    shim: fn(&mut GridItem) -> &mut f32,
+     shared_track: impl Fn(&GridItem, usize) -> Option<usize>,
+ ) {
+     let mut unplaced_baseline = f32::NEG_INFINITY;
+@@ -600,8 +621,7 @@ fn shim_baseline_aligned_items(
+             Some(track) => f32_max(track_baselines[track], unplaced_baseline),
+             None => any_track_baseline,
+         };
+-        let shim = if last { &mut item.baseline_shims.end } else { &mut item.baseline_shims.start };
+-        *shim = group_baseline - baseline;
++        *shim(item) = group_baseline - baseline;
+         item.known_dimensions_cache = None;
+     }
+ }
+@@ -708,6 +728,7 @@ impl ItemGroup {
+             baseline: None,
+             last_baseline: None,
+             baseline_shims: Line { start: 0.0, end: 0.0 },
++            inline_baseline_shims: Line { start: 0.0, end: 0.0 },
+             row_indexes,
+             column_indexes,
+             crosses_flexible_row: false,
+@@ -1034,6 +1055,7 @@ fn intrinsic_auto_repeat_track_sizes<Tree: LayoutGridContainer>(
+         &mut items,
+         |_, _, _| None,
+         false,
++        None,
+     );
+ 
+     // The size of a track of the repeat is the largest growth limit among its repetitions. Sizes are floored so
+@@ -1354,8 +1376,12 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
+     drop(placements);
+ 
+     // Baseline alignment works in the grid axis as it does in a grid
+-    // (https://drafts.csswg.org/css-grid-3/#grid-lanes-baseline-alignment), and Taffy only has horizontal
+-    // baselines. The shims go in before track sizing so that the tracks grow to fit the aligned items.
++    // (https://drafts.csswg.org/css-grid-3/#grid-lanes-baseline-alignment). The shims go in before track sizing so that the tracks grow to fit the aligned items.
++    let start_shim: fn(&mut GridItem) -> &mut f32 = |item| &mut item.baseline_shims.start;
++    let end_shim: fn(&mut GridItem) -> &mut f32 = |item| &mut item.baseline_shims.end;
++    let left_shim: fn(&mut GridItem) -> &mut f32 = |item| &mut item.inline_baseline_shims.start;
++    let right_shim: fn(&mut GridItem) -> &mut f32 = |item| &mut item.inline_baseline_shims.end;
++    let inline_shims = if direction.is_rtl() { [right_shim, left_shim] } else { [left_shim, right_shim] };
+     let mut margin_box_baselines: Vec<Option<f32>> = Vec::new();
+     let mut margin_box_last_baselines: Vec<Option<f32>> = Vec::new();
+     if grid_axis == AbstractAxis::Block
+@@ -1369,14 +1395,39 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
+             item.resolve_track_flags(&stacking_axis_tracks, &grid_axis_tracks);
+         }
+         margin_box_baselines = measure_margin_box_baselines(tree, &items, inner_node_size, false);
+-        shim_baseline_aligned_items(&mut items, &margin_box_baselines, track_count, false, |item, index| {
++        shim_baseline_aligned_items(&mut items, &margin_box_baselines, track_count, start_shim, |item, index| {
+             (index < definite_count).then_some((item.row_indexes.start / 2) as usize)
+         });
+         margin_box_last_baselines = measure_margin_box_baselines(tree, &items, inner_node_size, true);
+-        shim_baseline_aligned_items(&mut items, &margin_box_last_baselines, track_count, true, |item, index| {
++        shim_baseline_aligned_items(&mut items, &margin_box_last_baselines, track_count, end_shim, |item, index| {
+             (index < definite_count).then_some((item.row_indexes.end / 2) as usize - 1)
+         });
+     }
++    let has_inline_baseline_aligned_item = grid_axis == AbstractAxis::Inline
++        && items.iter().any(|item| {
++            matches!(item.justify_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
++        });
++    if has_inline_baseline_aligned_item {
++        for item in &mut items {
++            item.resolve_track_indexes(col_counts, row_counts);
++            item.resolve_track_flags(&grid_axis_tracks, &stacking_axis_tracks);
++        }
++        let grid_area_size = Size { width: None, height: inner_node_size.height };
++        for last in [false, true] {
++            let baselines = measure_inline_margin_box_baselines(tree, &items, direction, last, |_| grid_area_size);
++            shim_baseline_aligned_items(
++                &mut items,
++                &baselines,
++                track_count,
++                inline_shims[last as usize],
++                |item, index| {
++                    let tracks = item.column_indexes;
++                    let track = if last { tracks.end / 2 - 1 } else { tracks.start / 2 };
++                    (index < definite_count).then_some(track as usize)
++                },
++            );
++        }
++    }
+ 
+     // Auto-placed items are assumed to be placed at every possible start line for track sizing
+     // (https://drafts.csswg.org/css-grid-3/#track-sizing). Rather than copying every item, one virtual item per
+@@ -1481,6 +1532,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
+         &mut items[..sizing_count],
+         stacking_track_size_estimate,
+         false,
++        None,
+     );
+     let track_size_sum = grid_axis_tracks.iter().map(|track| track.base_size).sum::<f32>();
+ 
+@@ -1531,6 +1583,7 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
+             &mut items[..sizing_count],
+             stacking_track_size_estimate,
+             false,
++            None,
+         );
+     }
+     // Only the order of the auto-placed items needs restoring: the virtual items are discarded
+@@ -1778,13 +1831,37 @@ pub fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
+     }
+     // Now that every item has a track, its baseline is shared with the items of that track only
+     if !margin_box_baselines.is_empty() {
+-        shim_baseline_aligned_items(&mut items, &margin_box_baselines, track_count, false, |_, index| {
++        shim_baseline_aligned_items(&mut items, &margin_box_baselines, track_count, start_shim, |_, index| {
+             Some(lane_placements[index].start_track)
+         });
+-        shim_baseline_aligned_items(&mut items, &margin_box_last_baselines, track_count, true, |_, index| {
++        shim_baseline_aligned_items(&mut items, &margin_box_last_baselines, track_count, end_shim, |_, index| {
+             Some(lane_placements[index].start_track + lane_placements[index].span - 1)
+         });
+     }
++    if has_inline_baseline_aligned_item {
++        for item in &mut items {
++            item.inline_baseline_shims = Line { start: 0.0, end: 0.0 };
++            item.known_dimensions_cache = None;
++        }
++        for last in [false, true] {
++            // Measure the baselines again now that the size of each item's grid area is known
++            let baselines = measure_inline_margin_box_baselines(tree, &items, direction, last, |index| {
++                let lane = &lane_placements[index];
++                let area = grid_axis_area(&grid_axis_tracks, lane.start_track, lane.span, grid_axis_reversed);
++                Size { width: Some(area.end - area.start), height: inner_node_size.height }
++            });
++            shim_baseline_aligned_items(
++                &mut items,
++                &baselines,
++                track_count,
++                inline_shims[last as usize],
++                |_, index| {
++                    let lane = &lane_placements[index];
++                    Some(if last { lane.start_track + lane.span - 1 } else { lane.start_track })
++                },
++            );
++        }
++    }
+     // Content distribution moves the stacking range as a whole
+     // (https://drafts.csswg.org/css-grid-3/#stacking-content-alignment)
+     let stacking_free_space = stacking_axis_content_box - stacking_range_end;
+diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
+index 5ce1bf776810cf16e3637bf6b15fec3d5f3a270e..e685258e461bcd84eea235e01539619ea474e324 100644
+--- a/src/compute/grid/mod.rs
++++ b/src/compute/grid/mod.rs
+@@ -21,7 +21,7 @@ use alignment::{align_and_position_item, align_tracks};
+ use explicit_grid::{AutoRepeatStrategy, compute_explicit_grid_size_in_axis, initialize_grid_tracks};
+ use implicit_grid::compute_grid_size_estimate;
+ use placement::{ItemPlacement, place_grid_items};
+-use track_sizing::track_sizing_algorithm;
++use track_sizing::{shim_inline_baseline_aligned_items, track_sizing_algorithm};
+ use types::{CellOccupancyMatrix, GridAreasMap, GridTrack, NamedLineResolver};
+ 
+ use crate::sys::{DefaultCheapStr, String};
+@@ -530,6 +530,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+     // the track spans are still in hand, before sorting for track sizing.
+     let mut has_baseline_aligned_item = false;
+     let mut has_last_baseline_aligned_item = false;
++    let mut inline_baseline_direction = None;
+     let mut measure_after_rows = false;
+     let can_transfer_height =
+         run_mode == RunMode::ComputeSize && outer_node_size.width.is_none() && outer_node_size.height.is_some();
+@@ -539,6 +540,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+         has_baseline_aligned_item = has_baseline_aligned_item || item.participates_in_baseline_alignment();
+         has_last_baseline_aligned_item =
+             has_last_baseline_aligned_item || item.participates_in_last_baseline_alignment();
++        if item.participates_in_inline_baseline_alignment() {
++            inline_baseline_direction = Some(direction);
++        }
+ 
+         // A percentage height can transfer through an aspect ratio after row sizing.
+         if can_transfer_height && item.crosses_intrinsic_column && item.aspect_ratio.is_some() {
+@@ -576,6 +580,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+             track.max_track_sizing_function.definite_value(parent_size, |val, basis| tree.calc(val, basis))
+         },
+         has_baseline_aligned_item,
++        inline_baseline_direction,
+     );
+     let initial_column_sum = columns.iter().map(|track| track.base_size).sum::<f32>();
+     inner_node_size.width = inner_node_size.width.or_else(|| initial_column_sum.into());
+@@ -622,6 +627,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+         &mut items,
+         |track: &GridTrack, _, _| Some(track.base_size),
+         has_last_baseline_aligned_item,
++        None,
+     );
+     let initial_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
+ 
+@@ -739,6 +745,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+             &mut items,
+             |track: &GridTrack, _, _| Some(track.base_size),
+             has_baseline_aligned_item,
++            inline_baseline_direction,
+         );
+ 
+         if shared_for_sizing {
+@@ -798,6 +805,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+             &mut items,
+             |track: &GridTrack, _, _| Some(track.base_size),
+             has_last_baseline_aligned_item,
++            None,
+         );
+     }
+ 
+@@ -889,8 +897,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+         padding,
+     };
+ 
+-    // Position in-flow children (stored in items vector)
+-    for (index, item) in items.iter_mut().enumerate() {
++    let item_grid_area = |item: &GridItem| {
+         // Tracks are stored in logical order. In RTL the physical offsets are assigned
+         // right-to-left, so an item's physical left edge is derived from its logical end
+         // line and its physical right edge from its logical start line.
+@@ -914,6 +921,20 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+         if shared_rows {
+             grid_area.bottom = f32_max(grid_area.top, grid_area.bottom);
+         }
++        grid_area
++    };
++
++    // The tracks were sized with estimates of the baselines. Align the items by those they have in their grid areas.
++    if let Some(direction) = inline_baseline_direction {
++        shim_inline_baseline_aligned_items(tree, &mut items, direction, |_, item| {
++            let grid_area = item_grid_area(item);
++            Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top }.map(Some)
++        });
++    }
++
++    // Position in-flow children (stored in items vector)
++    for (index, item) in items.iter_mut().enumerate() {
++        let grid_area = item_grid_area(item);
+         if item.is_subgrid {
+             tree.set_subgrid_tracks(
+                 item.node,
+@@ -1649,7 +1670,10 @@ impl DetailedGridItemsInfo {
+ mod tests {
+     use crate::prelude::*;
+     use crate::tree::TaffyView;
+-    use crate::{Baselines, Contain, LayoutInput, LayoutOutput, LayoutPartialTreeExt, Overflow, Point, SizingMode};
++    use crate::{
++        AlignmentSafety, Baselines, Contain, Direction, LayoutInput, LayoutOutput, LayoutPartialTreeExt, Overflow,
++        Point, SizingMode,
++    };
+ 
+     /// Leaf context: a fixed border-box size and the baselines the leaf reports
+     type Leaf = (Size<f32>, Baselines);
+@@ -1824,4 +1848,160 @@ mod tests {
+         assert_eq!(taffy.layout(wrapping).unwrap().location.y, 0.0);
+         assert_eq!(taffy.layout(short).unwrap().location.y, 10.0);
+     }
++
++    /// Lays out `children` in a grid of the given width with `justify-items: baseline`, or `last baseline`.
++    /// Returns the grid's width and each child's `x`. The baselines of a leaf are those in the inline axis.
++    fn inline_baseline_offsets(
++        taffy: &mut TaffyTree<Leaf>,
++        children: &[NodeId],
++        style: Style,
++        available_width: AvailableSpace,
++    ) -> (f32, Vec<f32>) {
++        let root = taffy.new_with_children(style, children).unwrap();
++        let available_space = Size { width: available_width, height: AvailableSpace::MaxContent };
++        taffy
++            .compute_layout_with_measure(root, available_space, |_, _, context, _| {
++                let (size, inline_baselines) = *context.unwrap();
++                LayoutOutput { inline_baselines, ..LayoutOutput::from_outer_size(size) }
++            })
++            .unwrap();
++        let offsets = children.iter().map(|child| taffy.layout(*child).unwrap().location.x).collect();
++        (taffy.layout(root).unwrap().size.width, offsets)
++    }
++
++    fn vertical_leaf(
++        taffy: &mut TaffyTree<Leaf>,
++        style: Style,
++        width: f32,
++        first: Option<f32>,
++        last: Option<f32>,
++    ) -> NodeId {
++        taffy.new_leaf_with_context(style, (Size { width, height: 10.0 }, Baselines { first, last })).unwrap()
++    }
++
++    fn justify_items(justify_items: AlignItems) -> Style {
++        Style { display: Display::Grid, justify_items, ..Default::default() }
++    }
++
++    /// The shims align the baselines from either side of the column, and grow it. An item without a baseline is
++    /// aligned by its left edge.
++    #[test]
++    fn inline_baseline_aligned_items_share_a_baseline() {
++        for (style, expected) in [
++            (justify_items(AlignItems::BASELINE), (60.0, vec![0.0, 20.0, 25.0])),
++            (justify_items(AlignItems::LAST_BASELINE), (60.0, vec![20.0, 0.0, 35.0])),
++            (Style { direction: Direction::Rtl, ..justify_items(AlignItems::BASELINE) }, (60.0, vec![0.0, 20.0, 25.0])),
++            (
++                Style { direction: Direction::Rtl, ..justify_items(AlignItems::LAST_BASELINE) },
++                (60.0, vec![20.0, 0.0, 35.0]),
++            ),
++        ] {
++            let mut taffy = TaffyTree::new();
++            let a = vertical_leaf(&mut taffy, Style::default(), 30.0, Some(25.0), Some(15.0));
++            let b = vertical_leaf(&mut taffy, Style::default(), 40.0, Some(5.0), Some(35.0));
++            let c = vertical_leaf(&mut taffy, Style::default(), 25.0, None, None);
++            let result = inline_baseline_offsets(&mut taffy, &[a, b, c], style, AvailableSpace::MaxContent);
++            assert_eq!(result, expected);
++        }
++    }
++
++    /// Items share a baseline in the column nearest to the edge they are aligned to
++    #[test]
++    fn inline_baseline_group_is_the_first_or_last_column_spanned() {
++        for (keyword, expected) in
++            [(AlignItems::BASELINE, vec![20.0, 0.0, 100.0]), (AlignItems::LAST_BASELINE, vec![150.0, 50.0, 120.0])]
++        {
++            let mut taffy = TaffyTree::new();
++            let spanning = Style { grid_column: Line { start: line(1), end: span(2) }, ..Default::default() };
++            let a = vertical_leaf(&mut taffy, spanning, 50.0, Some(10.0), Some(10.0));
++            let first = Style { grid_column: line(1), ..Default::default() };
++            let b = vertical_leaf(&mut taffy, first, 50.0, Some(30.0), Some(30.0));
++            let last = Style { grid_column: line(2), ..Default::default() };
++            let c = vertical_leaf(&mut taffy, last, 70.0, Some(20.0), Some(40.0));
++            let style = Style { grid_template_columns: vec![length(100.0), length(100.0)], ..justify_items(keyword) };
++            let offsets = inline_baseline_offsets(&mut taffy, &[a, b, c], style, AvailableSpace::MaxContent).1;
++            assert_eq!(offsets, expected);
++        }
++    }
++
++    /// Items with an auto inline margin, or a width that depends on the column, do not take part. Margins count
++    /// towards the distance to the baseline, and the shims are not part of the used margins.
++    #[test]
++    fn inline_baseline_participation_and_margins() {
++        let mut taffy = TaffyTree::new();
++        let auto_margin = Style { margin: Rect { left: auto(), ..Rect::zero() }, ..Default::default() };
++        let a = vertical_leaf(&mut taffy, auto_margin, 30.0, Some(25.0), None);
++        let percentage = Style { size: Size { width: percent(0.5), height: auto() }, ..Default::default() };
++        let b = vertical_leaf(&mut taffy, percentage, 30.0, Some(25.0), None);
++        let margin = Style { margin: Rect { left: length(7.0), ..Rect::zero() }, ..Default::default() };
++        let c = vertical_leaf(&mut taffy, margin, 30.0, Some(10.0), None);
++        let d = vertical_leaf(&mut taffy, Style::default(), 30.0, Some(5.0), None);
++        assert_eq!(
++            inline_baseline_offsets(
++                &mut taffy,
++                &[a, b, c, d],
++                justify_items(AlignItems::BASELINE),
++                AvailableSpace::MaxContent
++            ),
++            (42.0, vec![12.0, 0.0, 7.0, 12.0])
++        );
++        assert_eq!(taffy.layout(d).unwrap().margin.left, 0.0);
++    }
++
++    /// `safe` applies to the fallback alignment of an item that cannot take part, not to items that share a baseline
++    #[test]
++    fn safe_inline_baseline_fallback() {
++        let mut taffy = TaffyTree::new();
++        let percentage = Style { size: Size { width: percent(2.0), height: auto() }, ..Default::default() };
++        let a = vertical_leaf(&mut taffy, percentage, 30.0, None, Some(20.0));
++        let b = vertical_leaf(&mut taffy, Style::default(), 100.0, None, Some(100.0));
++        let safe = AlignItems { safety: AlignmentSafety::Safe, ..AlignItems::LAST_BASELINE };
++        let style = Style {
++            size: Size { width: length(50.0), height: auto() },
++            grid_template_columns: vec![minmax(length(0.0), fr(1.0))],
++            ..justify_items(safe)
++        };
++        let offsets = inline_baseline_offsets(&mut taffy, &[a, b], style, AvailableSpace::MaxContent).1;
++        assert_eq!(offsets, vec![0.0, -50.0]);
++    }
++
++    /// Items stay finite and aligned when they are much larger or smaller than their column
++    #[test]
++    fn inline_baselines_of_huge_and_empty_items() {
++        let mut taffy = TaffyTree::new();
++        taffy.disable_rounding();
++        let huge = vertical_leaf(&mut taffy, Style::default(), 1.0e7, Some(1.0e6), Some(1.0e6));
++        let empty = vertical_leaf(&mut taffy, Style::default(), 0.0, None, None);
++        let tiny = vertical_leaf(&mut taffy, Style::default(), 0.5, Some(0.25), Some(0.25));
++        let style = Style { grid_template_columns: vec![length(10.0)], ..justify_items(AlignItems::BASELINE) };
++        let offsets = inline_baseline_offsets(&mut taffy, &[huge, empty, tiny], style, AvailableSpace::MaxContent).1;
++        assert_eq!(offsets, vec![0.0, 1.0e6, 999_999.75]);
++    }
++
++    /// While the column is sized the distance to a baseline is that of the item at its min-content width, so that a
++    /// min-content column does not grow by the width of the text it wraps
++    #[test]
++    fn inline_baselines_are_estimated_at_the_min_content_width() {
++        let mut taffy: TaffyTree<bool> = TaffyTree::new();
++        let wrapping = taffy.new_leaf_with_context(Style::default(), true).unwrap();
++        let fixed = taffy.new_leaf_with_context(Style::default(), false).unwrap();
++        let style = Style { grid_template_columns: vec![min_content()], ..justify_items(AlignItems::BASELINE) };
++        let root = taffy.new_with_children(style, &[wrapping, fixed]).unwrap();
++        // Text of two 40px words beside a 50px box, both with a baseline at their right edge
++        taffy
++            .compute_layout_with_measure(root, Size::MAX_CONTENT, |inputs, _, wraps, _| {
++                let width = match (*wraps.unwrap(), inputs.known_dimensions.width, inputs.available_space.width) {
++                    (_, Some(width), _) => width,
++                    (false, ..) => 50.0,
++                    (true, _, AvailableSpace::Definite(width)) => width.clamp(40.0, 90.0),
++                    (true, _, AvailableSpace::MinContent) => 40.0,
++                    (true, _, AvailableSpace::MaxContent) => 90.0,
++                };
++                let inline_baselines = Baselines { first: Some(width), last: Some(width) };
++                LayoutOutput { inline_baselines, ..LayoutOutput::from_outer_size(Size { width, height: 10.0 }) }
++            })
++            .unwrap();
++        assert_eq!(taffy.layout(root).unwrap().size.width, 50.0);
++        assert_eq!(taffy.layout(fixed).unwrap().location.x, 0.0);
++    }
+ }
+diff --git a/src/compute/grid/track_sizing.rs b/src/compute/grid/track_sizing.rs
+index c4763a12e35d02873b580378187d8da1c1944ea3..a771ed86a5b81962c3b85e7c5f7aba3627f968af 100644
+--- a/src/compute/grid/track_sizing.rs
++++ b/src/compute/grid/track_sizing.rs
+@@ -4,7 +4,7 @@ use super::types::{GridItem, GridTrack};
+ use crate::compute::common::alignment::child_baseline;
+ use crate::geometry::{AbstractAxis, Line, Size};
+ use crate::style::CalcHandle;
+-use crate::style::{AlignContent, AlignContentKeyword, AvailableSpace};
++use crate::style::{AlignContent, AlignContentKeyword, AlignItemsKeyword, AvailableSpace, Direction};
+ use crate::style_helpers::TaffyMinContent;
+ use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
+ use crate::util::sys::{Vec, f32_max, f32_min};
+@@ -242,6 +242,8 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutGridContainer>(
+     items: &mut [GridItem],
+     get_track_size_estimate: fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
+     has_baseline_aligned_item: bool,
++    // The container's direction if any item is baseline-aligned in the inline axis
++    inline_baseline_direction: Option<Direction>,
+ ) {
+     // 11.4 Initialise Track sizes
+     // Initialize each track’s base size and growth limit.
+@@ -265,6 +267,19 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutGridContainer>(
+         }
+     }
+ 
++    if let Some(direction) = inline_baseline_direction {
++        shim_inline_baseline_aligned_items(tree, items, direction, |tree, item| {
++            item.grid_area_size(
++                axis,
++                axis_tracks,
++                other_axis_tracks,
++                inner_node_size,
++                |track, basis| get_track_size_estimate(track, basis, tree),
++                &|val, basis| tree.calc(val, basis),
++            )
++        });
++    }
++
+     // If all tracks have a fixed min track sizing function and base_size = growth_limit,
+     // then the track sizes are already final and we can skip the rest of this function.
+     // Note that tracks with an intrinsic min track sizing function can still grow beyond
+@@ -575,6 +590,51 @@ fn resolve_item_last_baselines(
+     }
+ }
+ 
++/// Shim items which are baseline-aligned in the inline axis in the same way. Items share a first baseline with those
++/// which start in the same column, and a last baseline with those which end in the same column.
++/// See <https://www.w3.org/TR/css-align-3/#baseline-sharing-group>
++pub(super) fn shim_inline_baseline_aligned_items<Tree: LayoutPartialTree>(
++    tree: &mut Tree,
++    items: &mut [GridItem],
++    direction: Direction,
++    get_grid_area_size: impl Fn(&Tree, &GridItem) -> Size<Option<f32>>,
++) {
++    let sharing_group = |item: &GridItem| match item.justify_self.keyword {
++        AlignItemsKeyword::LastBaseline => (true, item.column.end),
++        _ => (false, item.column.start),
++    };
++    let mut items: Vec<&mut GridItem> =
++        items.iter_mut().filter(|item| item.participates_in_inline_baseline_alignment()).collect();
++    items.sort_by_key(|item| sharing_group(item));
++
++    for column_items in items.chunk_by_mut(|a, b| sharing_group(a) == sharing_group(b)) {
++        // Baseline alignment is a no-op for an item on its own
++        if column_items.len() <= 1 {
++            continue;
++        }
++
++        // Items are aligned by the distance from the edge of their margin box to their baseline.
++        // Keep it in the shim until the largest one in the column is known.
++        let (is_last, _) = sharing_group(column_items[0]);
++        let is_left = is_last == direction.is_rtl();
++        let mut max_distance = f32::NEG_INFINITY;
++        for item in column_items.iter_mut() {
++            item.inline_baseline_shims = Line { start: 0.0, end: 0.0 };
++            let grid_area_size = get_grid_area_size(tree, item);
++            let distance = item.inline_baseline_distance(tree, grid_area_size, is_last, is_left);
++            item.inline_baseline_shims.start = distance;
++            max_distance = f32_max(max_distance, distance);
++        }
++
++        for item in column_items.iter_mut() {
++            let shim = max_distance - item.inline_baseline_shims.start;
++            item.inline_baseline_shims =
++                if is_left { Line { start: shim, end: 0.0 } } else { Line { start: 0.0, end: shim } };
++            item.known_dimensions_cache = None;
++        }
++    }
++}
++
+ /// 11.5 Resolve Intrinsic Track Sizes
+ #[allow(clippy::too_many_arguments)]
+ fn resolve_intrinsic_track_sizes<Tree: LayoutGridContainer>(
+diff --git a/src/compute/grid/types/grid_item.rs b/src/compute/grid/types/grid_item.rs
+index d06b424b1881965537b135ee7409b3e84098c843..0c1a915737a5cae282b6cdce2f2e5ecd17913823 100644
+--- a/src/compute/grid/types/grid_item.rs
++++ b/src/compute/grid/types/grid_item.rs
+@@ -73,8 +73,10 @@ pub(in super::super) struct GridItem {
+     pub last_baseline: Option<f32>,
+     /// Shims for baseline alignment: `start` acts like an extra top margin (first-baseline
+     /// alignment) and `end` like an extra bottom margin (last-baseline alignment)
+-    /// TODO: Support vertical text baselines
+     pub baseline_shims: Line<f32>,
++    /// Shims for baseline alignment in the inline axis: `start` acts like an extra left margin and `end` like an
++    /// extra right margin
++    pub inline_baseline_shims: Line<f32>,
+ 
+     /// The item's definite row-start and row-end (same as `row` field, except in a different coordinate system)
+     /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
+@@ -96,7 +98,7 @@ pub(in super::super) struct GridItem {
+     /// Cache for the known_dimensions input to intrinsic sizing computation
+     pub grid_area_size_cache: Option<Size<Option<f32>>>,
+     /// Cache for the known_dimensions passed to the child when computing its intrinsic contributions, stored along with
+-    /// the grid area size it was computed for. Must be cleared whenever `baseline_shims` changes.
++    /// the grid area size it was computed for. Must be cleared whenever the item's baseline shims change.
+     pub known_dimensions_cache: Option<KnownDimensionsCacheEntry>,
+     /// Cache for the min-content size
+     pub min_content_contribution_cache: Size<Option<f32>>,
+@@ -148,6 +150,7 @@ impl GridItem {
+             baseline: None,
+             last_baseline: None,
+             baseline_shims: Line { start: 0.0, end: 0.0 },
++            inline_baseline_shims: Line { start: 0.0, end: 0.0 },
+             row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
+             column_indexes: Line { start: 0, end: 0 }, // Properly initialised later
+             crosses_flexible_row: false,            // Properly initialised later
+@@ -199,6 +202,18 @@ impl GridItem {
+             && !self.has_cyclic_block_size_dependency()
+     }
+ 
++    /// Returns true if the item participates in baseline alignment in the inline axis: it has `justify-self: baseline`
++    /// or `last baseline`, neither of its inline-axis margins are `auto`, and its width does not depend on the size of
++    /// its column(s) in turn.
++    /// See <https://www.w3.org/TR/css-align-3/#baseline-align-self>
++    #[inline(always)]
++    pub fn participates_in_inline_baseline_alignment(&self) -> bool {
++        matches!(self.justify_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
++            && !self.margin.left.is_auto()
++            && !self.margin.right.is_auto()
++            && !(self.size.width.0.uses_percentage() && (self.crosses_intrinsic_column || self.crosses_flexible_column))
++    }
++
+     /// This item's placement in the specified axis in OriginZero coordinates
+     pub fn placement(&self, axis: AbstractAxis) -> Line<OriginZeroLine> {
+         match axis {
+@@ -585,8 +600,10 @@ impl GridItem {
+         tree: &impl LayoutPartialTree,
+     ) -> Size<f32> {
+         Rect {
+-            left: self.margin.left.resolve_or_zero(Some(0.0), |val, basis| tree.calc(val, basis)),
+-            right: self.margin.right.resolve_or_zero(Some(0.0), |val, basis| tree.calc(val, basis)),
++            left: self.margin.left.resolve_or_zero(Some(0.0), |val, basis| tree.calc(val, basis))
++                + self.inline_baseline_shims.start,
++            right: self.margin.right.resolve_or_zero(Some(0.0), |val, basis| tree.calc(val, basis))
++                + self.inline_baseline_shims.end,
+             top: self.margin.top.resolve_or_zero(inner_node_width, |val, basis| tree.calc(val, basis))
+                 + self.baseline_shims.start,
+             bottom: self.margin.bottom.resolve_or_zero(inner_node_width, |val, basis| tree.calc(val, basis))
+@@ -653,6 +670,40 @@ impl GridItem {
+         )
+     }
+ 
++    /// Lay the item out in a grid area of the given size to find its first or last baseline in the inline axis, as the
++    /// distance from the left or right edge of its margin box
++    pub fn inline_baseline_distance(
++        &self,
++        tree: &mut impl LayoutPartialTree,
++        grid_area_size: Size<Option<f32>>,
++        is_last: bool,
++        is_left: bool,
++    ) -> f32 {
++        let known_dimensions = self.known_dimensions(tree, grid_area_size);
++        let available_space = self
++            .available_space_minus_margins(grid_area_size, grid_area_size, tree)
++            .map(|opt| opt.map_or(AvailableSpace::MinContent, AvailableSpace::Definite));
++        let available_space = self.keyword_adjusted_available_space(grid_area_size, available_space, tree);
++        let output = tree.perform_child_layout(
++            self.node,
++            known_dimensions,
++            grid_area_size,
++            available_space,
++            SizingMode::InherentSize,
++            Line::FALSE,
++        );
++
++        let width = output.size.width;
++        let baselines = output.inline_baselines;
++        let mut baseline = if is_last { baselines.last } else { baselines.first }.unwrap_or(0.0);
++        if self.overflow.x.is_scroll_container() {
++            baseline = baseline.min(width).max(0.0);
++        }
++        let (distance, margin) =
++            if is_left { (baseline, self.margin.left) } else { (width - baseline, self.margin.right) };
++        distance + margin.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis))
++    }
++
+     /// Retrieve the item's min content contribution from the cache or compute it using the provided parameters
+     #[inline(always)]
+     pub fn min_content_contribution_cached(
+@@ -720,7 +771,9 @@ impl GridItem {
+         }
+         let margin = self.margin.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
+         Size {
+-            width: available_space.width.map(|width| f32_max(width - margin.horizontal_axis_sum(), 0.0)),
++            width: available_space
++                .width
++                .map(|width| f32_max(width - margin.horizontal_axis_sum() - self.inline_baseline_shims.sum(), 0.0)),
+             height: available_space
+                 .height
+                 .map(|height| f32_max(height - margin.vertical_axis_sum() - self.baseline_shims.sum(), 0.0)),
+diff --git a/src/compute/leaf.rs b/src/compute/leaf.rs
+index 1394861136d72f1a6237f63af152cf8cdd7420d2..06bb14fb5b61eb4e8da9eac221277509e5194225 100644
+--- a/src/compute/leaf.rs
++++ b/src/compute/leaf.rs
+@@ -105,6 +105,7 @@ where
+             #[cfg(feature = "content_size")]
+             scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
+             baselines: Baselines::NONE,
++            inline_baselines: Baselines::NONE,
+             top_margin: CollapsibleMarginSet::ZERO,
+             bottom_margin: CollapsibleMarginSet::ZERO,
+             margins_can_collapse_through: false,
+@@ -164,6 +165,7 @@ where
+         #[cfg(feature = "content_size")]
+         scrollable_overflow_rect,
+         baselines: Baselines::NONE,
++        inline_baselines: Baselines::NONE,
+         top_margin: CollapsibleMarginSet::ZERO,
+         bottom_margin: CollapsibleMarginSet::ZERO,
+         margins_can_collapse_through: !has_styles_preventing_being_collapsed_through
+diff --git a/src/tree/layout.rs b/src/tree/layout.rs
+index 69e68e69f37266c9044e7450136c85564b355ac7..ef9c4dee50311ba6aeab0c57ab6ee1e96dfb60fb 100644
+--- a/src/tree/layout.rs
++++ b/src/tree/layout.rs
+@@ -586,6 +586,10 @@ pub struct LayoutOutput {
+     pub scrollable_overflow_rect: ScrollableOverflow,
+     /// The first and last baselines of the node in the horizontal axis, if any
+     pub baselines: Baselines,
++    /// The first and last baselines of the node in the vertical axis (i.e. baselines for vertical text), if any.
++    /// They are measured from the left edge of the node's border box, and the first one is the one nearest to the
++    /// inline start of the parent. A node without them is aligned by its left edge.
++    pub inline_baselines: Baselines,
+     /// Top margin that can be collapsed with. This is used for CSS block layout and can be set to
+     /// `CollapsibleMarginSet::ZERO` for other layout modes that don't support margin collapsing
+     pub top_margin: CollapsibleMarginSet,
+@@ -621,6 +625,7 @@ impl LayoutOutput {
+         #[cfg(feature = "content_size")]
+         scrollable_overflow_rect: ScrollableOverflow::ZERO,
+         baselines: Baselines::NONE,
++        inline_baselines: Baselines::NONE,
+         top_margin: CollapsibleMarginSet::ZERO,
+         bottom_margin: CollapsibleMarginSet::ZERO,
+         margins_can_collapse_through: false,
+@@ -643,6 +648,7 @@ impl LayoutOutput {
+             #[cfg(feature = "content_size")]
+             scrollable_overflow_rect,
+             baselines,
++            inline_baselines: Baselines::NONE,
+             top_margin: CollapsibleMarginSet::ZERO,
+             bottom_margin: CollapsibleMarginSet::ZERO,
+             margins_can_collapse_through: false,
+@@ -666,6 +672,7 @@ impl LayoutOutput {
+             #[cfg(feature = "content_size")]
+             scrollable_overflow_rect: self.scrollable_overflow_rect.transpose(),
+             baselines: Baselines::NONE,
++            inline_baselines: Baselines::NONE,
+             top_margin: CollapsibleMarginSet::ZERO,
+             bottom_margin: CollapsibleMarginSet::ZERO,
+             margins_can_collapse_through: false,
