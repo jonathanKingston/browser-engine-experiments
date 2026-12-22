@@ -884,26 +884,27 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 821. **Share the editing color override between backColor and hiliteColor.** Keep the selection’s background color available through either command after inserting HTML at the caret.
 822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
-824. **Iterate readable streams asynchronously.** Generate the asynchronous iterator prototype and share the existing default reader, with ongoing promises chained in the order Web IDL gives.
-825. **Enable the tree counting functions and restyle siblings when they move.** Use the existing Stylo preference in the experimental configuration and restyle the affected parent’s children after insertion or removal.
-826. **Paint nothing for text filled with a zero-size gradient.** Apply the check already used for paths and rectangles to filled and stroked text.
-827. **Stop hover, active and focus-within at the top layer.** Share one ancestor walk that ends at a top layer element.
-828. **Keep the canvas image smoothing quality.** Store the attribute with the drawing state so save, restore and reset cover it. Rendering does not use the value yet.
-829. **Report callback interface members that are not callable.** Leave the TypeError pending so the existing exception reporting path reaches `window.onerror`.
-830. **Hit test the areas of an image map.** Resolve the map by the hash-name reference rules and return the area as the event target. The image no longer forwards clicks itself.
-831. **Parse area shapes and coordinates by the HTML rules.** Accept the default shape, treat a missing or invalid shape as a rectangle and share the existing number parser.
-832. **Show the focus ring once the keyboard is used.** Update the element that already has focus on key down.
-833. **Reify more keywords in Typed OM.** Derive the keyword conversion for values that already serialize as one identifier.
-834. **Keep opacity percentages in specified Typed OM values.** Reify the authored unit and keep the computed number.
-835. **Reify a specified corner radius with equal axes.** Return the single value when both axes match.
-836. **Serialize contain in its canonical form.** Follow the specification’s keyword order and return `strict` or `content` for equivalent computed values.
-837. **Support scoped style rules.** Enable the existing Stylo `@scope` parser and matcher in the experimental configuration and expose the rules in the CSS object model.
-838. **Match scope starts with mixed-case type selectors.** Index both the authored and the lowercase name so the lookup finds HTML and foreign elements.
-839. **Root scopes without a start at the parent of their stylesheet.** Record the owner’s parent when a sheet is added, in documents and in shadow trees.
-840. **Reflect the alt, coords and shape of image map areas.** Setting these properties now changes the attributes that hit testing reads.
-841. **Parse relative selectors against the closest style or scope rule.** Look past conditional group rules in between when inserting a rule or changing a selector.
-842. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
-843. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
+824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
+825. **Iterate readable streams asynchronously.** Generate the asynchronous iterator prototype and share the existing default reader, with ongoing promises chained in the order Web IDL gives.
+826. **Enable the tree counting functions and restyle siblings when they move.** Use the existing Stylo preference in the experimental configuration and restyle the affected parent’s children after insertion or removal.
+827. **Paint nothing for text filled with a zero-size gradient.** Apply the check already used for paths and rectangles to filled and stroked text.
+828. **Stop hover, active and focus-within at the top layer.** Share one ancestor walk that ends at a top layer element.
+829. **Keep the canvas image smoothing quality.** Store the attribute with the drawing state so save, restore and reset cover it. Rendering does not use the value yet.
+830. **Report callback interface members that are not callable.** Leave the TypeError pending so the existing exception reporting path reaches `window.onerror`.
+831. **Hit test the areas of an image map.** Resolve the map by the hash-name reference rules and return the area as the event target. The image no longer forwards clicks itself.
+832. **Parse area shapes and coordinates by the HTML rules.** Accept the default shape, treat a missing or invalid shape as a rectangle and share the existing number parser.
+833. **Show the focus ring once the keyboard is used.** Update the element that already has focus on key down.
+834. **Reify more keywords in Typed OM.** Derive the keyword conversion for values that already serialize as one identifier.
+835. **Keep opacity percentages in specified Typed OM values.** Reify the authored unit and keep the computed number.
+836. **Reify a specified corner radius with equal axes.** Return the single value when both axes match.
+837. **Serialize contain in its canonical form.** Follow the specification’s keyword order and return `strict` or `content` for equivalent computed values.
+838. **Support scoped style rules.** Enable the existing Stylo `@scope` parser and matcher in the experimental configuration and expose the rules in the CSS object model.
+839. **Match scope starts with mixed-case type selectors.** Index both the authored and the lowercase name so the lookup finds HTML and foreign elements.
+840. **Root scopes without a start at the parent of their stylesheet.** Record the owner’s parent when a sheet is added, in documents and in shadow trees.
+841. **Reflect the alt, coords and shape of image map areas.** Setting these properties now changes the attributes that hit testing reads.
+842. **Parse relative selectors against the closest style or scope rule.** Look past conditional group rules in between when inserting a rule or changing a selector.
+843. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
+844. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1184,6 +1185,27 @@ The precommit traversal test involving window.stop lost an assertion in the firs
 
 The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
 
+### Live collections and attribute writes
+
+[Issue #92](https://github.com/jonathanKingston/browser-engine-experiments/issues/92) reported that upstream Servo makes a loop over a live `HTMLCollection` quadratic when each iteration writes an attribute. Every attribute change revved the version of each inclusive ancestor. That cleared the cached length and cursor of every collection rooted above the element. Stage 824 keeps the node version for tree changes and the other existing callers. Attribute writes update three counters on the document instead: `class`, `id` or `name`, and any attribute. Each `CollectionFilter` names the counter it depends on. Tag name, `*`, `children` and `options` collections depend on the tree alone. Class collections compare the `class` counter. The document and window named getters compare the `id` and `name` counter. Form `elements`, `selectedOptions` and the collections built from static functions, such as `links`, keep invalidating on any attribute change. Adopting a node into another document revs its subtree, so a collection never compares counters from two documents. XPath iterators compare the tree version and the any-attribute counter, so attribute changes still invalidate them. Attribute writes on connected SVG elements still rev the tree version for any enclosing SVG image.
+
+The [benchmark](bench/collection-attributes.html) builds 4,000 spans and writes one attribute on each while indexing a collection. A fragment such as `#tag-attr` runs one case. Without one the page runs every case once. First it prints `COLLECTION_CHECK` for 34 checks that collections still update. These cover class changes, named getters, form owners and input types, select options and selectedness, `links`, insertions, removals, adoption and XPath invalidation. Both builds and Chromium pass all 34. Run release builds as `servoshell --headless --exit --temporary-storage --enable-experimental-web-platform-features`. The table gives medians in milliseconds from ten interleaved launches per build on a 4-vCPU Linux x86_64 machine. Chromium 158 ran the same page ten times on the same machine through Playwright.
+
+| Case | Stage 823 | Stage 824 | Chromium 158 |
+| --- | ---: | ---: | ---: |
+| `getElementsByTagName`, `setAttribute` | 1,091.3 | 5.5 | 1.9 |
+| `getElementsByTagName`, `className` | 1,166.3 | 6.5 | 2.1 |
+| `getElementsByTagName`, `style.color` | 1,180.2 | 9.3 | 3.0 |
+| `getElementsByClassName`, `setAttribute` | 1,282.6 | 7.1 | 1.8 |
+| `children`, `setAttribute` | 277.3 | 5.3 | 1.6 |
+| `childNodes`, `setAttribute` | 5.6 | 5.3 | 1.6 |
+| Array, `setAttribute` | 4.7 | 4.4 | 1.2 |
+| `getElementsByTagName`, read only | 1.4 | 1.3 | 0.8 |
+
+Each collection loop now costs about the same as the array control on the same build. The remaining gap to Chromium is the cost of the attribute write itself. The issue's Firefox 162 figures, from a similar page, range from 0.6 to 4.6 ms.
+
+The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
+
 ### Source formatting and measured revisions
 
 For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
@@ -1191,6 +1213,8 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 ### Cross-platform checks
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
+
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately.
 
 ## Replay a patch
 
@@ -1332,9 +1356,9 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
 
-### Stages 824–843
+### Stages 825–844
 
-These stages have no matched pair yet, so they claim no gains and `servo_results.py --check` fails until one is recorded.
+These stages were moved after stage 824 and are being measured again. No matched pair is recorded yet, so `servo_results.py --check` fails until one is.
 
 ## Full run through stage 819
 

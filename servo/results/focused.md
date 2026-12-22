@@ -348,3 +348,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [coloroverride](focused/coloroverride.json.gz) | 0 / 13 (0.00%) | 0 / 13 (0.00%) | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 0 |
 | [animationkeyframeroot](focused/animationkeyframeroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [argumentobjectroot](focused/argumentobjectroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [collectionattributes](focused/collectionattributes.json.gz) | 232 / 457 (50.77%) | 232 / 457 (50.77%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
