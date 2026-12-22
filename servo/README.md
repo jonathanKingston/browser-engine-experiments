@@ -929,22 +929,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
-849. **Release attribute values before running change steps.** Clone the value when an attribute is appended, replaced or removed, as changing it already does. A `navigate` handler that writes the same `srcdoc` node no longer stops the script thread.
-850. **Attribute window.open navigations to the source document.** Use the entry document’s origin for the load instead of the target’s. A frame no longer sees the URL its cross-origin embedder opens in it.
-851. **Measure the document timeline from the performance time origin.** Keep animation frame timestamps in step with `performance.now()` after `document.open()` resets the navigation start.
-852. **Renumber counters after removing an element.** Note an outgoing element whose styles reset, set or increment a counter. Text changes and other removals avoid the document-wide counter pass.
-853. **Stop at the clamped line after a second break.** Ignore any break after the last permitted line, including one already pending from preserved newlines or an emergency break.
-854. **Set the block ellipsis in the direction of its container.** Give the ellipsis the container’s bidi level and vertical orientation. A string with a strong character uses its own direction. Custom strings still lack font fallback.
-855. **Return to parallel canvas drawing after a blurred shadow.** Restore the worker threads once the scene holding the blur has been rendered.
-856. **Limit canvas shadow work to the shape.** Clip the color of a shadow without blur to the source. Estimate the size of a blurred layer from the source, which avoids flushing large canvases early. Text still uses the whole canvas.
-857. **Traverse to history entries unknown to the Navigation API.** Entries from before a reload have no navigation entry. Ask the constellation to traverse to them without a `navigate` event.
-858. **Keep redirect targets out of embedded image URLs.** Report the requested URL for an `object` or `embed` image, as `img` does.
-859. **Resolve use elements inside referenced content.** Search each copied subtree for further references as well as the original SVG. Copy each element once, which also ends reference cycles, and keep the copies in a `defs` element so that they are not drawn themselves.
-860. **Restyle pseudo-elements after sibling changes.** A structural selector on the originating element also affects placeholders, markers and other pseudo-elements with their own styles. Request a subtree restyle for these.
-861. **Keep the transform of an SVG shape without a path.** Resolve the transform with the geometry only when `transform-box` needs it. An empty shape can still draw a filter.
-862. **Stop waiting for a window that has closed itself.** WebDriver waited up to five minutes for the browsing context of a listed window. Return `no such window` once the embedder has removed it.
-863. **Reject a traversal repeated by its own navigate event.** That traversal has already collected its promises. A second call for the same entry now fails with `InvalidStateError`, as in Chromium. A call made before the event still shares its result.
-864. **Replace a pending page load with a newer navigation.** Follow the existing iframe behavior. Script may already have abandoned the older response, which left the page with neither. A navigation during a history traversal still fails.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1413,35 +1397,6 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
-
-### Fixes from the series review
-
-Stages 849 to 861 fix bugs found while reviewing stages 19 to 554. Stages 862 to 864 fix three causes of WPT timeouts. They were built and measured together on Linux x86_64, unlike the macOS runs. The [1,856-page comparison](results/focused/supersedeload.json.gz) of stages 848 and 864 went from 1,296 to 1,306 passing URLs, with 11 gains and one loss. Nine gains belong to these stages: two pages that remove pseudo-elements with counters, five clamping pages for ellipsis direction, vertical writing and empty lines, a cross-origin `window.open()` page and a page that calls `navigation.back()` from its own `navigate` event. The other two, `same-document-refresh.html` and `the-history-interface/001.html`, pass on some runs of stage 848. So does the lost page, `mo-lspace-rspace-with-positive-scriptlevel.html`, which also fails on some.
-
-A [wider comparison](results/batches/mapcontext-supersedeload.json.gz) covered 4,720 pages before stages 847 and 848 were added below these. It went from 3,464 to 3,472 passing URLs, with ten gains and two losses. The same nine pages gained. The tenth, `navigate-form-onformdata-navigate-crash.html`, also passes at stage 848. The losses are the MathML page above and `window-open-multi-global.html`, which timed out in two of 30 runs of stage 825.
-
-Most of these bugs have no WPT that fails without the fix. The [review checks](bench/review-fixes.html) cover the counter, line clamp, timeline and `srcdoc` changes. Stage 848 fails the first four checks, then the script thread stops on the fifth. Stage 864 passes all five. Chromium 159 passes the first four and does not send the `navigate` event used by the fifth. Separate local pages reproduced the cross-origin `window.open()` event, the dropped traversal after a reload, the redirect target in a paint entry, nested `use` elements, pseudo-element restyles and the empty SVG shape on stage 848. Each gave the expected result on stage 864.
-
-The timeouts had these causes:
-
-* WebDriver switched to a window that was closing itself, then waited up to five minutes for it. A loop that opens and closes windows hung stage 848 after eight switches. Stage 864 finished all 60 rounds.
-* A second click on a link before its page arrived cancelled the first load and then lost its own. The page stayed where it was if it had used the Navigation API. Stage 864 loads the target.
-* The promises from `navigation.back()` were left pending when the page called it again while handling that traversal.
-
-One cause remains. WebDriver can click in a new window before the window accepts input, and the click is lost. `cross-origin-top-navigation-with-user-activation-in-parent.window.html` timed out in 19 of 150 runs without stages 862 to 864 and 11 of 150 with them, on an earlier Servo pin.
-
-The [shadow cost page](bench/canvas-shadow-cost.html) gives these medians of three runs, in milliseconds on four cores.
-
-| Operation | Canvas | Stage 848 | Stage 864 |
-|---|---|---:|---:|
-| 2,000 images after one blurred shadow | 800×600 | 52.4 | 29.2 |
-| 2,000 images after one blurred shadow | 1600×1200 | 55.4 | 44.2 |
-| 100 blurred shadows | 800×600 | 15.2 | 15.7 |
-| 100 blurred shadows | 1600×1200 | 69.8 | 25.9 |
-| 30 shadows with an offset and no blur | 800×600 | 21.7 | 2.4 |
-| 30 shadows with an offset and no blur | 1600×1200 | 89.8 | 12.4 |
-
-Pixel hashes for seven shadow cases were identical on both builds.
 
 ## Full run through stage 819
 
