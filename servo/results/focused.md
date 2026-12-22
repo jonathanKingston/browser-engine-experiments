@@ -358,3 +358,6 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [iframesvg](focused/iframesvg.json.gz) | 8 / 15 (53.33%) | 9 / 15 (60.00%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | [htmlpop](focused/htmlpop.json.gz) | 133 / 181 (73.48%) | 133 / 181 (73.48%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [objectchild](focused/objectchild.json.gz) | 133 / 181 (73.48%) | 137 / 181 (75.69%) | 4 | 0 | 2 | 0 | 16 | 0 | 0 | 0 |
+| [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,068 / 1,706 (62.60%) | 58 | 2 | 23 | 2 | 1,815 | 36 | 0 | 0 |
+| [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,068 / 1,706 (62.60%) | 1,070 / 1,706 (62.72%) | 2 | 0 | 2 | 0 | 48 | 30 | 0 | 0 |
+| [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,107 / 1,706 (64.89%) | 38 | 1 | 22 | 1 | 313 | 3 | 0 | 0 |
