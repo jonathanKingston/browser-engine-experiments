@@ -962,8 +962,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 879. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
 880. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
 881. **Place the WebDriver caret in editable content.** Preserve a caret or range that a script already placed inside the editing host before focus. Start at the end only when the host gains focus without such a selection.
-882. **Refresh SVG fonts after web font changes.** Drop the fonts resolved for SVG images when a web font arrives or its rule is removed, and decode an image again if that happens while its text is being laid out.
-883. **Hold the load event for web fonts.** Wait for the fonts requested by the current styles. A font with an unusable URL or unreadable data now tries its next source, so it can’t block the event.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
