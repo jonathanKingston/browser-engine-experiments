@@ -371,3 +371,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [httpstatus](focused/httpstatus.json.gz) | 14 / 17 (82.35%) | 17 / 17 (100.00%) | 3 | 0 | 3 | 0 | 18 | 0 | 0 | 0 |
 | [singleoption](focused/singleoption.json.gz) | 5 / 6 (83.33%) | 6 / 6 (100.00%) | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 0 |
 | [objectname](focused/objectname.json.gz) | 3 / 10 (30.00%) | 4 / 10 (40.00%) | 1 | 0 | 0 | 0 | 39 | 0 | 0 | 0 |
+| [visibleanchor](focused/visibleanchor.json.gz) | 17 / 22 (77.27%) | 19 / 22 (86.36%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
