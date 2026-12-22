@@ -1,0 +1,192 @@
+Subject: [PATCH] servo: Use current length samples for SVG geometry
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 2b099a23eb18009d76f3020a282c6ff84d565599..b9fba9d9554abf96c4f97abb695177e489c453db 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -10,6 +10,7 @@ use html5ever::{LocalName, ns};
+ use indexmap::IndexMap;
+ use js::context::{JSContext, NoGC};
+ use rustc_hash::FxHashMap;
++use smallvec::SmallVec;
+ 
+ mod events;
+ mod length;
+@@ -484,6 +485,30 @@ impl SVGSVGElement {
+         }
+     }
+ 
++    /// Copy only the target's animated coordinates before a geometry
++    /// query, which may in turn need to resolve a percentage against layout.
++    pub(super) fn geometry_lengths(
++        &self,
++        no_gc: &NoGC,
++        target: &SVGElement,
++    ) -> SmallVec<[(LocalName, f64); 4]> {
++        let mut slot = self.animations().borrow_mut();
++        let Some(set) = slot.as_mut() else {
++            return SmallVec::new();
++        };
++        set.sample(no_gc, self.animation_time(), None);
++        let Some(values) = set.lengths.get(&Dom::from_ref(target)) else {
++            return SmallVec::new();
++        };
++        values
++            .iter()
++            .map(|length| {
++                let context = LengthContext::new(no_gc, target, &length.name);
++                (length.name.clone(), context.user_units(length.value))
++            })
++            .collect()
++    }
++
+     pub(super) fn animated_length(
+         &self,
+         no_gc: &NoGC,
+diff --git a/components/script/dom/svg/geometry.rs b/components/script/dom/svg/geometry.rs
+index e0342263da3e6ecff0acbe599d428a7865ebcaa6..a3150eef2106b19cd335e97b3410967454686968 100644
+--- a/components/script/dom/svg/geometry.rs
++++ b/components/script/dom/svg/geometry.rs
+@@ -9,7 +9,7 @@ use std::cell::LazyCell;
+ use std::f64::consts::{FRAC_PI_2, PI, TAU};
+ 
+ use cssparser::Parser;
+-use html5ever::local_name;
++use html5ever::{LocalName, local_name};
+ use js::context::{JSContext, NoGC};
+ use kurbo::{
+     Arc, ArcAppendIter, BezPath, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point, Shape,
+@@ -115,8 +115,20 @@ impl SVGGeometryElement {
+         } else {
+             None
+         };
++        let svg = self.upcast::<SVGElement>();
++        let animated = if self.upcast::<Node>().is_connected() &&
++            !matches!(
++                *name,
++                local_name!("polygon") | local_name!("polyline") | local_name!("path")
++            ) {
++            svg.outermost_svg()
++                .map(|root| root.geometry_lengths(cx.no_gc(), svg))
++        } else {
++            None
++        };
+         self.upcast::<SVGGraphicsElement>().query_geometry(
+             style.as_deref(),
++            animated.as_deref().unwrap_or_default(),
+             || self.upcast::<SVGElement>().viewport_size(cx),
+             Distance(distance),
+         )
+@@ -160,6 +172,7 @@ impl SVGGraphicsElement {
+     fn query_geometry<Q: GeometryQuery>(
+         &self,
+         style: Option<&ComputedValues>,
++        animated: &[(LocalName, f64)],
+         viewport: impl FnOnce() -> (f32, f32),
+         query: Q,
+     ) -> Q::Output {
+@@ -190,6 +203,9 @@ impl SVGGraphicsElement {
+ 
+         let viewport = LazyCell::new(viewport);
+         let coordinate = |name, value: Option<&LengthPercentage>, axis: Axis| {
++            if let Some((_, value)) = animated.iter().find(|(property, _)| property == &name) {
++                return Some(*value);
++            }
+             if let Some(length) = value {
+                 let basis = if length.has_percentage() {
+                     axis.basis(*viewport)
+diff --git a/components/script/dom/svg/geometry/bounds.rs b/components/script/dom/svg/geometry/bounds.rs
+index 6f27179128367df6bd58cd75ee7db1130cae8588..56e71ce16cef913682469ef6728f5c9f769a1634 100644
+--- a/components/script/dom/svg/geometry/bounds.rs
++++ b/components/script/dom/svg/geometry/bounds.rs
+@@ -21,6 +21,7 @@ use crate::dom::node::Node;
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svggeometryelement::SVGGeometryElement;
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+ /// Transform into the requested coordinate system before computing
+ /// extrema. Transforming an axis-aligned box can overestimate the result.
+@@ -80,6 +81,7 @@ impl SVGGraphicsElement {
+         no_gc: &NoGC,
+         style: Option<&ComputedValues>,
+         transform: Affine,
++        animated_root: Option<&SVGSVGElement>,
+     ) -> Option<Rect> {
+         let tag = self.upcast::<Element>().local_name();
+         if !self.is::<SVGGeometryElement>() &&
+@@ -89,8 +91,10 @@ impl SVGGraphicsElement {
+         }
+         // Line endpoints are attributes, not presentation properties.
+         let style = style.filter(|_| tag != &local_name!("line"));
++        let animated = animated_root.map(|root| root.geometry_lengths(no_gc, self.upcast()));
+         self.query_geometry(
+             style,
++            animated.as_deref().unwrap_or_default(),
+             || self.upcast::<SVGElement>().animation_viewport_size(no_gc),
+             FillBounds(transform),
+         )
+@@ -99,7 +103,12 @@ impl SVGGraphicsElement {
+ 
+     /// Map a descendant's local user coordinates to its parent. A direct
+     /// getBBox query never includes the queried element's own transform.
+-    fn local_transform(&self, no_gc: &NoGC, style: Option<&ComputedValues>) -> Affine {
++    fn local_transform(
++        &self,
++        no_gc: &NoGC,
++        style: Option<&ComputedValues>,
++        animated_root: Option<&SVGSVGElement>,
++    ) -> Affine {
+         let Some(style) = style else {
+             return self
+                 .upcast::<Element>()
+@@ -122,7 +131,7 @@ impl SVGGraphicsElement {
+         let reference = LazyCell::new(|| {
+             if fill_box {
+                 return self
+-                    .shape_bounds(no_gc, Some(style), Affine::IDENTITY)
++                    .shape_bounds(no_gc, Some(style), Affine::IDENTITY, animated_root)
+                     .unwrap_or_default();
+             }
+             let (width, height) = self.upcast::<SVGElement>().animation_viewport_size(no_gc);
+@@ -173,6 +182,11 @@ impl SVGGraphicsElement {
+             .then(|| self.upcast::<Element>().style(cx))
+             .flatten();
+         let no_gc = cx.no_gc();
++        // Find the fragment once even when measuring a whole subtree.
++        let root = self.upcast::<SVGElement>().outermost_svg();
++        let animated_root = root
++            .as_deref()
++            .filter(|root| root.animations().borrow().is_some());
+         if !matches!(
+             *self.upcast::<Element>().local_name(),
+             local_name!("svg") |
+@@ -181,7 +195,7 @@ impl SVGGraphicsElement {
+                 local_name!("defs") |
+                 local_name!("symbol")
+         ) {
+-            return self.shape_bounds(no_gc, style.as_deref(), Affine::IDENTITY);
++            return self.shape_bounds(no_gc, style.as_deref(), Affine::IDENTITY, animated_root);
+         }
+ 
+         // A direct query on a non-rendered element still returns its
+@@ -213,7 +227,7 @@ impl SVGGraphicsElement {
+             if hidden {
+                 continue;
+             }
+-            let transform = parent * child.local_transform(no_gc, style.as_deref());
++            let transform = parent * child.local_transform(no_gc, style.as_deref(), animated_root);
+             if !transform.is_finite() {
+                 continue;
+             }
+@@ -224,7 +238,9 @@ impl SVGGraphicsElement {
+                 if let Some(first) = node.get_first_child_unrooted(no_gc) {
+                     pending.push((first, transform));
+                 }
+-            } else if let Some(rect) = child.shape_bounds(no_gc, style.as_deref(), transform) {
++            } else if let Some(rect) =
++                child.shape_bounds(no_gc, style.as_deref(), transform, animated_root)
++            {
+                 bounds = Some(bounds.map_or(rect, |bounds| bounds.union(rect)));
+             }
+         }
