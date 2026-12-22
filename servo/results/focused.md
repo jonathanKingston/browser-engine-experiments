@@ -2,7 +2,7 @@
 
 Each row compares two builds on identical URLs. Ranges cover all patches from the first named stage through the last. Only the combined change was measured for a range. The runs overlap and vary in scope. Use the [full support table](progress.md) for the browser comparison. Priority counts URLs that Chrome Stable and Safari Stable both pass. A page leaving CRASH can still fail or time out.
 
-Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db411`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
+Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `collectionattributes` use `d7997db411`. Current replay uses `875075355c`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
 
 | Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − | Left CRASH | New CRASH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -348,4 +348,10 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs use `d7997db4
 | [coloroverride](focused/coloroverride.json.gz) | 0 / 13 (0.00%) | 0 / 13 (0.00%) | 0 | 0 | 0 | 0 | 33 | 0 | 0 | 0 |
 | [animationkeyframeroot](focused/animationkeyframeroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [argumentobjectroot](focused/argumentobjectroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| [attrborrow – svgshapetransform](focused/svgshapetransform.json.gz) | 2,898 / 3,750 (77.28%) | 2,907 / 3,750 (77.52%) | 9 | 0 | 5 | 0 | 2 | 0 | 0 | 0 |
+| [collectionattributes](focused/collectionattributes.json.gz) | 232 / 457 (50.77%) | 232 / 457 (50.77%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [containershorthand](focused/containershorthand.json.gz) | 228 / 353 (64.59%) | 238 / 353 (67.42%) | 10 | 0 | 3 | 0 | 63 | 0 | 0 | 0 |
+| [streamiterator – areaedges](focused/areaedges.json.gz) | 2,506 / 3,763 (66.60%) | 2,629 / 3,763 (69.86%) | 124 | 1 | 84 | 1 | 884 | 0 | 0 | 0 |
+| [mapcontext](focused/mapcontext.json.gz) | 39 / 48 (81.25%) | 39 / 48 (81.25%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [screenmedia](focused/screenmedia.json.gz) | 24 / 43 (55.81%) | 30 / 43 (69.77%) | 6 | 0 | 6 | 0 | 36 | 6 | 0 | 0 |
+| [iteratorremoval](focused/iteratorremoval.json.gz) | 13 / 17 (76.47%) | 15 / 17 (88.24%) | 2 | 0 | 0 | 0 | 28 | 0 | 0 | 0 |
+| [attrborrow – supersedeload](focused/supersedeload.json.gz) | 1,296 / 1,856 (69.83%) | 1,306 / 1,856 (70.37%) | 11 | 1 | 6 | 1 | 6 | 2 | 1 | 0 |
