@@ -1,6 +1,6 @@
 # Linux full WPT run
 
-See the [checked coverage](status.md) and [crash investigations](triage.md).
+See the [checked coverage](status.md), [shard triage](triage.md) and [crash investigations](crashes.md).
 
 The [plan](plan.json) identifies the run started on December 21, 2026 at 22:40 UTC.
 The integrated input is `11b76409a7b684064456a94c22ce340c6057dc02` on the private
