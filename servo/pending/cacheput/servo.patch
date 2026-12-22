@@ -1,0 +1,758 @@
+Subject: [PATCH] servo: Implement Cache.put and Cache.delete
+
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index 076cb223951a750b3ac30c1c03e5d7faf647413a..3b3e77feb04f0b9ebc41f8ffe3bf89200837aaa8 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::rc::Rc;
+ use std::str::FromStr;
+ 
+ use bytes::Bytes;
+@@ -10,12 +11,16 @@ use http::header::HeaderMap as HyperHeaders;
+ use hyper_serde::Serde;
+ use js::rust::{HandleObject, HandleValue};
+ use net_traits::http_status::HttpStatus;
+-use net_traits::response::Response as NetTraitsResponse;
+-use net_traits::{Metadata, ResourceFetchTiming, ResourceTimingType};
++use net_traits::response::{
++    Response as NetTraitsResponse, ResponseBody, ResponseType as NetTraitsResponseType,
++};
++use net_traits::{Metadata, NetworkError, ResourceFetchTiming, ResourceTimingType};
++use parking_lot::Mutex;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::cformat;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use script_bindings::str::DOMString;
++use servo_arc::Arc;
+ use servo_url::ServoUrl;
+ use url::Position;
+ 
+@@ -521,6 +526,83 @@ impl Response {
+         self.set_response_members_by_type(cx, new_response_type);
+     }
+ 
++    /// <https://fetch.spec.whatwg.org/#concept-response-clone>
++    /// A copy of the response of this object, for a cache to store. Its body is null.
++    fn for_cache(&self, cx: &mut js::context::JSContext) -> NetTraitsResponse {
++        let response_type = match *self.response_type.borrow() {
++            DOMResponseType::Basic => NetTraitsResponseType::Basic,
++            DOMResponseType::Cors => NetTraitsResponseType::Cors,
++            DOMResponseType::Default => NetTraitsResponseType::Default,
++            DOMResponseType::Error => NetTraitsResponseType::Error(
++                NetworkError::ResourceLoadError("Stored network error".to_owned()),
++            ),
++            DOMResponseType::Opaque => NetTraitsResponseType::Opaque,
++            DOMResponseType::Opaqueredirect => NetTraitsResponseType::OpaqueRedirect,
++        };
++
++        // Step 1. If response is a filtered response, then return a new identical filtered
++        // response whose internal response is a clone of response’s internal response.
++        if let Some(internal_response) = self.internal_response.borrow().as_deref() {
++            let mut internal_response = internal_response.clone();
++            internal_response.body = Arc::new(Mutex::new(ResponseBody::Empty));
++            return internal_response.to_filtered(response_type);
++        }
++
++        // Step 2. Let newResponse be a copy of response, except for its body.
++        let timing = ResourceFetchTiming::new(ResourceTimingType::None);
++        let mut response = match self.url.borrow().clone() {
++            Some(url) => NetTraitsResponse::new(url, timing),
++            None => NetTraitsResponse::new_without_url(timing),
++        };
++        response.response_type = response_type;
++        response.url_list.clone_from(&self.url_list.borrow());
++        response.status.clone_from(&self.status.borrow());
++        response.headers = self.Headers(cx).get_headers_list();
++        response
++    }
++
++    /// Steps 9 to 11 of <https://w3c.github.io/ServiceWorker/#cache-put>
++    ///
++    /// Reads the body to its end, then gives `success_steps` a copy of the whole response.
++    pub(crate) fn read_for_cache(
++        &self,
++        cx: &mut js::context::JSContext,
++        success_steps: Rc<dyn Fn(&mut js::context::JSContext, NetTraitsResponse)>,
++        failure_steps: Rc<dyn Fn(&mut js::context::JSContext, HandleValue)>,
++    ) -> Fallible<()> {
++        // Step 9: Let clonedResponse be a clone of innerResponse.
++        let response = self.for_cache(cx);
++
++        // Step 11: If innerResponse’s body is non-null, run these substeps:
++        // Step 11.1: Let stream be innerResponse’s body’s stream.
++        let stream = if self.internal_response.borrow().is_some() {
++            // The body of an opaque response is null, so this must leave no trace on the
++            // object: read a copy of the body of the internal response.
++            self.Clone(cx)?.internal_body_stream.get()
++        } else {
++            self.body_stream.get()
++        };
++        let Some(stream) = stream else {
++            success_steps(cx, response);
++            return Ok(());
++        };
++
++        // Step 11.2: Let reader be the result of getting a reader for stream.
++        let reader = stream.acquire_default_reader(cx)?;
++
++        // Step 11.3: Set bodyReadPromise to the result of reading all bytes from reader.
++        reader.read_all_bytes(
++            cx,
++            Rc::new(move |cx, bytes| {
++                let response = response.clone();
++                *response.actual_response().body.lock() = ResponseBody::Done(bytes);
++                success_steps(cx, response);
++            }),
++            failure_steps,
++        );
++        Ok(())
++    }
++
+     /// Keep the internal response of an opaque filtered response.
+     pub(crate) fn set_internal_response(&self, metadata: Metadata) {
+         let mut response = NetTraitsResponse::new(
+diff --git a/components/script/dom/serviceworker/cache.rs b/components/script/dom/serviceworker/cache.rs
+index 79052f0c3a6aefc3b0ef1541393969b324a39ffc..a9c013ebbddbd2dc4ff20bf7009a992a424ad8ef 100644
+--- a/components/script/dom/serviceworker/cache.rs
++++ b/components/script/dom/serviceworker/cache.rs
+@@ -2,29 +2,37 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::rc::Rc;
++
+ use dom_struct::dom_struct;
+ use http::Method;
+ use js::context::JSContext;
+ use js::jsval::JSVal;
++use net_traits::fetch::headers::get_decode_and_split_header_name;
+ use net_traits::request::RequestBuilder;
++use net_traits::response::Response as NetTraitsResponse;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::root::DomRoot;
+ use servo_base::generic_channel::GenericCallback;
+ use storage_traits::cache_storage::{
+-    CacheHandle, CacheOperation, CacheOperationResponse, CacheQueryOptions as StorageQueryOptions,
++    CacheHandle, CacheOperation, CacheOperationResponse, CachePutError,
++    CacheQueryOptions as StorageQueryOptions,
+ };
+ 
+ use crate::dom::bindings::codegen::Bindings::CacheBinding::CacheMethods;
+ use crate::dom::bindings::codegen::Bindings::RequestBinding::RequestInit;
++use crate::dom::bindings::codegen::Bindings::ResponseBinding::ResponseMethods;
+ use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
+ use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
+-use crate::dom::bindings::error::Error;
++use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::refcounted::TrustedPromise;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::utils::to_frozen_array;
+ use crate::dom::fetch::request::Request;
++use crate::dom::fetch::response::Response;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::{Promise, RootedPromise};
++use crate::fetch::body::BodyMixin;
+ use crate::realms::enter_auto_realm;
+ 
+ /// <https://w3c.github.io/ServiceWorker/#cache>
+@@ -54,6 +62,56 @@ impl Cache {
+         )
+     }
+ 
++    /// The steps that turn the `request` argument of a method into the request to look up.
++    /// Returns `None` if its method means that nothing can match.
++    pub(crate) fn request_for_query(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        request: RequestOrUSVString,
++        options: &CacheQueryOptions,
++    ) -> Fallible<Option<RequestBuilder>> {
++        match request {
++            // If request is a Request object, then:
++            RequestOrUSVString::Request(request) => {
++                // Set r to request’s request.
++                // If r’s method is not `GET` and options.ignoreMethod is false, return a promise
++                // resolved with the result for no match.
++                if request.request().method != Method::GET && !options.ignoreMethod {
++                    return Ok(None);
++                }
++                Ok(Some(request.for_cache(cx)))
++            },
++            // Else if request is a string, then:
++            input => {
++                // Set r to the associated request of the result of invoking the initial value of
++                // Request as constructor with request as its argument. If this throws an exception,
++                // return a promise rejected with that exception.
++                let request =
++                    Request::constructor(cx, global, None, input, &RequestInit::empty(), None)?;
++                Ok(Some(request.for_cache(cx)))
++            },
++        }
++    }
++
++    /// Run `operation` on the relevant request response list, in parallel.
++    /// `handle_response` settles `promise` with the result.
++    fn send_operation(
++        cx: &mut JSContext,
++        handle: &CacheHandle,
++        promise: &RootedPromise,
++        operation: impl FnOnce(GenericCallback<CacheOperationResponse>) -> CacheOperation,
++    ) {
++        let Some(callback) = Self::response_callback(cx, promise) else {
++            return;
++        };
++        if handle.send(operation(callback)).is_err() {
++            promise.reject_error(
++                cx,
++                Error::Operation(Some("Could not run the parallel steps.".to_string())),
++            );
++        }
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+     fn response_callback(
+         cx: &mut JSContext,
+@@ -90,13 +148,36 @@ impl Cache {
+         }
+     }
+ 
+-    /// <https://w3c.github.io/ServiceWorker/#cache-keys>
++    /// The tasks that the parallel steps of the methods queue.
+     fn handle_response(
+         cx: &mut JSContext,
+         promise: &RootedPromise,
+         response: CacheOperationResponse,
+     ) {
+         match response {
++            // <https://w3c.github.io/ServiceWorker/#cache-put>
++            // Step 19.2.3.1: If errorData is null, resolve cacheJobPromise with undefined.
++            CacheOperationResponse::PutResult(Ok(())) => promise.resolve_native(cx, &()),
++            // Step 19.2.3.2: Else, reject cacheJobPromise with a new exception with errorData, in
++            // realm.
++            CacheOperationResponse::PutResult(Err(CachePutError::DuplicateRequest)) => {
++                promise.reject_error(
++                    cx,
++                    Error::InvalidState(Some("The batch has duplicate requests".to_owned())),
++                );
++            },
++            CacheOperationResponse::PutResult(Err(CachePutError::Internal(error))) => {
++                promise.reject_error(cx, Error::Operation(Some(error)));
++            },
++            // <https://w3c.github.io/ServiceWorker/#cache-delete>
++            // Step 12.3.1.1: If requestResponses is not empty, resolve cacheJobPromise with true.
++            // Step 12.3.1.2: Else, resolve cacheJobPromise with false.
++            CacheOperationResponse::DeleteResult(Ok(deleted)) => {
++                promise.resolve_native(cx, &deleted);
++            },
++            CacheOperationResponse::DeleteResult(Err(error)) => {
++                promise.reject_error(cx, Error::Operation(Some(error)));
++            },
+             CacheOperationResponse::KeysResult(Ok(requests)) => {
+                 Self::resolve_keys(cx, promise, requests)
+             },
+@@ -128,7 +209,183 @@ impl Cache {
+     }
+ }
+ 
++pub(crate) fn storage_query_options(options: &CacheQueryOptions) -> StorageQueryOptions {
++    StorageQueryOptions {
++        ignore_method: options.ignoreMethod,
++        ignore_search: options.ignoreSearch,
++        ignore_vary: options.ignoreVary,
++    }
++}
++
++/// The checks on a request to store that <https://w3c.github.io/ServiceWorker/#cache-put>
++/// and <https://w3c.github.io/ServiceWorker/#cache-addAll> share.
++fn check_request_to_store(request: &RequestBuilder) -> Fallible<()> {
++    // If innerRequest’s url’s scheme is not one of "http" and "https", or innerRequest’s method is
++    // not `GET`, return a promise rejected with a TypeError.
++    if !matches!(request.url.scheme(), "http" | "https") {
++        return Err(Error::Type(
++            c"The URL of the request is not HTTP(S)".to_owned(),
++        ));
++    }
++    if request.method != Method::GET {
++        return Err(Error::Type(
++            c"The method of the request is not GET".to_owned(),
++        ));
++    }
++    Ok(())
++}
++
++/// The checks on a response to store that <https://w3c.github.io/ServiceWorker/#cache-put>
++/// and <https://w3c.github.io/ServiceWorker/#cache-addAll> share.
++fn check_response_to_store(cx: &mut JSContext, response: &Response) -> Fallible<()> {
++    // If innerResponse’s status is 206, return a promise rejected with a TypeError.
++    // Note: the status of an opaque response is 0, whatever its internal response has.
++    if response.Status() == 206 {
++        return Err(Error::Type(c"The response is partial".to_owned()));
++    }
++    // If innerResponse’s header list contains a header named `Vary`, then:
++    // Let fieldValues be the list containing the items corresponding to the Vary header’s
++    // field-values.
++    let headers = response.Headers(cx).get_headers_list();
++    let field_values = get_decode_and_split_header_name("vary", &headers).unwrap_or_default();
++    // For each fieldValue in fieldValues:
++    // If fieldValue matches "*", return a promise rejected with a TypeError.
++    if field_values.iter().any(|value| value == "*") {
++        return Err(Error::Type(
++            c"The response has a `Vary: *` header".to_owned(),
++        ));
++    }
++    Ok(())
++}
++
+ impl CacheMethods<crate::DomTypeHolder> for Cache {
++    /// <https://w3c.github.io/ServiceWorker/#cache-put>
++    fn Put(
++        &self,
++        cx: &mut JSContext,
++        request: RequestOrUSVString,
++        response: &Response,
++    ) -> RootedPromise {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++
++        // Step 19.1: Let cacheJobPromise be a new promise.
++        // Note: step re-ordered to use the promise for the rejections below too.
++        let promise = Promise::new_in_realm(cx);
++
++        // Step 1: Let innerRequest be null.
++        let inner_request = match request {
++            // Step 2: If request is a Request object, then set innerRequest to request’s request.
++            RequestOrUSVString::Request(request) => request.for_cache(cx),
++            // Step 3: Else:
++            // Step 3.1: Let requestObj be the result of invoking Request’s constructor with request
++            // as its argument. If this throws an exception, return a promise rejected with
++            // exception.
++            // Step 3.2: Set innerRequest to requestObj’s request.
++            input => {
++                match Request::constructor(cx, &global, None, input, &RequestInit::empty(), None) {
++                    Ok(request) => request.for_cache(cx),
++                    Err(error) => {
++                        promise.reject_error(cx, error);
++                        return promise;
++                    },
++                }
++            },
++        };
++
++        // Step 4: If innerRequest’s url’s scheme is not one of "http" and "https", or
++        // innerRequest’s method is not `GET`, return a promise rejected with a TypeError.
++        // Step 5: Let innerResponse be response’s response.
++        // Step 6: If innerResponse’s status is 206, return a promise rejected with a TypeError.
++        // Step 7: If innerResponse’s header list contains a header named `Vary`, then: [...]
++        if let Err(error) = check_request_to_store(&inner_request)
++            .and_then(|()| check_response_to_store(cx, response))
++        {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 8: If innerResponse’s body is disturbed or locked, return a promise rejected with a
++        // TypeError.
++        if response.is_unusable() {
++            promise.reject_error(
++                cx,
++                Error::Type(c"The body of the response is disturbed or locked".to_owned()),
++            );
++            return promise;
++        }
++
++        // Step 9: Let clonedResponse be a clone of innerResponse.
++        // Step 10: Let bodyReadPromise be a promise resolved with undefined.
++        // Step 11: If innerResponse’s body is non-null, run these substeps: [...]
++        let handle = self.handle.clone();
++        let success_promise = promise.clone();
++        let failure_promise = promise.clone();
++        let result = response.read_for_cache(
++            cx,
++            Rc::new(move |cx, response: NetTraitsResponse| {
++                // Steps 12 to 17 make a list of one "put" operation.
++                let entries = vec![(inner_request.clone(), response)];
++                // Step 19.2: Return cacheJobPromise and run these steps in parallel:
++                Self::send_operation(cx, &handle, &success_promise, |callback| {
++                    CacheOperation::Put { entries, callback }
++                });
++            }),
++            Rc::new(move |cx, reason| failure_promise.reject(cx, reason)),
++        );
++        if let Err(error) = result {
++            promise.reject_error(cx, error);
++        }
++
++        // Step 19: Return the result of the fulfillment of bodyReadPromise.
++        promise
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#cache-delete>
++    fn Delete(
++        &self,
++        cx: &mut JSContext,
++        request: RequestOrUSVString,
++        options: &CacheQueryOptions,
++    ) -> RootedPromise {
++        // Step 10: Let realm be this’s relevant realm.
++        // Step 11: Let cacheJobPromise be a new promise.
++        // Note: steps re-ordered to use the promise for the early returns below too.
++        let global = self.global();
++        let promise = Promise::new(cx, &global);
++
++        // Step 1: Let r be null.
++        // Step 2: If request is a Request object, then: [...]
++        // Step 3: Else if request is a string, then: [...]
++        let request = match Self::request_for_query(cx, &global, request, options) {
++            Ok(Some(request)) => request,
++            Ok(None) => {
++                // Step 2.2: If r’s method is not `GET` and options.ignoreMethod is false, return a
++                // promise resolved with false.
++                promise.resolve_native(cx, &false);
++                return promise;
++            },
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
++
++        // Steps 4 to 9 make a list of one "delete" operation.
++        // Step 12: Run the following substeps in parallel:
++        Self::send_operation(cx, &self.handle, &promise, |callback| {
++            CacheOperation::Delete {
++                request: Box::new(request),
++                options: storage_query_options(options),
++                callback,
++            }
++        });
++
++        // Step 13: Return cacheJobPromise.
++        promise
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-cache-keys>
+     fn Keys(
+         &self,
+@@ -148,55 +405,31 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
+         // Step 2: If the optional argument request is not omitted, then:
+         let request = match request {
+             None => None,
+-            // Step 2.1: If request is a Request object, then:
+-            Some(RequestOrUSVString::Request(request)) => {
+-                // Step 2.1.1: Set r to request’s request.
+-                // Step 2.1.2: If r’s method is not `GET` and options.ignoreMethod is false, return
+-                // a promise resolved with an empty array.
+-                if request.request().method != Method::GET && !options.ignoreMethod {
++            // Step 2.1: If request is a Request object, then: [...]
++            // Step 2.2: Else if request is a string, then: [...]
++            Some(request) => match Self::request_for_query(cx, &global, request, options) {
++                Ok(Some(request)) => Some(request),
++                Ok(None) => {
++                    // Step 2.1.2: If r’s method is not `GET` and options.ignoreMethod is false,
++                    // return a promise resolved with an empty array.
+                     Self::resolve_keys(cx, &promise, Vec::new());
+                     return promise;
+-                }
+-                Some(request.for_cache(cx))
+-            },
+-            // Step 2.2: Else if request is a string, then:
+-            Some(input) => {
+-                // Step 2.2.1: Set r to the associated request of the result of
+-                // invoking the initial value of Request as
+-                // constructor with request as its argument.
+-                match Request::constructor(cx, &global, None, input, &RequestInit::empty(), None) {
+-                    Ok(request) => Some(request.for_cache(cx)),
+-                    Err(error) => {
+-                        // If this throws an exception, return a promise rejected with that exception.
+-                        promise.reject_error(cx, error);
+-                        return promise;
+-                    },
+-                }
++                },
++                Err(error) => {
++                    promise.reject_error(cx, error);
++                    return promise;
++                },
+             },
+         };
+ 
+         // Step 5: Run these substeps in parallel:
+-        let Some(callback) = Self::response_callback(cx, &promise) else {
+-            return promise;
+-        };
+-        if self
+-            .handle
+-            .send(CacheOperation::Keys {
++        Self::send_operation(cx, &self.handle, &promise, |callback| {
++            CacheOperation::Keys {
+                 request: request.map(Box::new),
+-                options: StorageQueryOptions {
+-                    ignore_method: options.ignoreMethod,
+-                    ignore_search: options.ignoreSearch,
+-                    ignore_vary: options.ignoreVary,
+-                },
++                options: storage_query_options(options),
+                 callback,
+-            })
+-            .is_err()
+-        {
+-            promise.reject_error(
+-                cx,
+-                Error::Operation(Some("Could not run the parallel steps.".to_string())),
+-            );
+-        }
++            }
++        });
+ 
+         // Step 6: Return promise.
+         promise
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index d7d26411d94bdade9b33a9398517162b3adb0642..b8f2ff1ec1be88ea45367bd2ff9e4ff74ce434de 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -120,7 +120,7 @@ DOMInterfaces = {
+ },
+ 
+ 'Cache': {
+-    'cx': ['Keys'],
++    'cx': ['Delete', 'Keys', 'Put'],
+ },
+ 
+ 'CanvasGradient': {
+diff --git a/components/script_bindings/webidls/Cache.webidl b/components/script_bindings/webidls/Cache.webidl
+index c8a728bd7fb5a8913b1439d4fdc9c0728211fab0..7edc06d9a0679c95bf7140996b3ae7c3ba681847 100644
+--- a/components/script_bindings/webidls/Cache.webidl
++++ b/components/script_bindings/webidls/Cache.webidl
+@@ -5,6 +5,8 @@
+ // https://w3c.github.io/ServiceWorker/#cache
+ [Pref="dom_serviceworker_enabled", SecureContext, Exposed=(Window,Worker)]
+ interface Cache {
++  [NewObject] Promise<undefined> put(RequestInfo request, Response response);
++  [NewObject] Promise<boolean> delete(RequestInfo request, optional CacheQueryOptions options = {});
+   // [NewObject] Promise<FrozenArray<Request>> keys(optional RequestInfo request, optional CacheQueryOptions options = {});
+   // Workaround until FrozenArray get implemented.
+   [NewObject] Promise<sequence<Request>> keys(optional RequestInfo request, optional CacheQueryOptions options = {});
+diff --git a/components/shared/net/response.rs b/components/shared/net/response.rs
+index 8bcc1235ba188dac388510819508146b3f4143ab..ea865f51e3abbdb76bdaefcab389d297a6ed912c 100644
+--- a/components/shared/net/response.rs
++++ b/components/shared/net/response.rs
+@@ -138,10 +138,18 @@ pub struct Response {
+ 
+ impl Response {
+     pub fn new(url: ServoUrl, resource_timing: ResourceFetchTiming) -> Response {
++        Response {
++            url: Some(url),
++            ..Response::new_without_url(resource_timing)
++        }
++    }
++
++    /// A response that script made, rather than one that came from a URL.
++    pub fn new_without_url(resource_timing: ResourceFetchTiming) -> Response {
+         Response {
+             response_type: ResponseType::Default,
+             termination_reason: None,
+-            url: Some(url),
++            url: None,
+             url_list: vec![],
+             status: HttpStatus::default(),
+             headers: HeaderMap::new(),
+diff --git a/components/shared/storage/cache_storage.rs b/components/shared/storage/cache_storage.rs
+index cb0d4b441df60c8c2577051c3f67a440351ddce2..b9919ae0e09ab11c4bc794532edd544c86e75b7e 100644
+--- a/components/shared/storage/cache_storage.rs
++++ b/components/shared/storage/cache_storage.rs
+@@ -6,6 +6,7 @@ use std::ops::{Deref, DerefMut};
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::request::RequestBuilder;
++use net_traits::response::Response;
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::{GenericCallback, GenericSender};
+ use servo_url::ImmutableOrigin;
+@@ -65,8 +66,28 @@ pub struct CacheQueryOptions {
+ /// <https://w3c.github.io/ServiceWorker/#dfn-relevant-request-response-list>
+ pub type CacheHandle = GenericCallback<CacheOperation>;
+ 
++/// The errors of [`CacheOperation::Put`].
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub enum CachePutError {
++    /// A request matches one that comes before it in the same batch.
++    DuplicateRequest,
++    Internal(String),
++}
++
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub enum CacheOperation {
++    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
++    /// A batch of "put" operations, of which either all or none take effect.
++    Put {
++        entries: Vec<(RequestBuilder, Response)>,
++        callback: GenericCallback<CacheOperationResponse>,
++    },
++    /// <https://w3c.github.io/ServiceWorker/#cache-delete>
++    Delete {
++        request: Box<RequestBuilder>,
++        options: CacheQueryOptions,
++        callback: GenericCallback<CacheOperationResponse>,
++    },
+     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+     Keys {
+         request: Option<Box<RequestBuilder>>,
+@@ -77,6 +98,11 @@ pub enum CacheOperation {
+ 
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub enum CacheOperationResponse {
++    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
++    PutResult(Result<(), CachePutError>),
++    /// <https://w3c.github.io/ServiceWorker/#cache-delete>
++    /// Whether any request matched.
++    DeleteResult(Result<bool, String>),
+     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+     KeysResult(Result<Vec<RequestBuilder>, String>),
+ }
+diff --git a/components/storage/cache_storage.rs b/components/storage/cache_storage.rs
+index 1ca69fd6383e5f77a45f69bb17a94d1dfb226902..79c9e3aa2d5f0c8796c787f74d023f461f4263b8 100644
+--- a/components/storage/cache_storage.rs
++++ b/components/storage/cache_storage.rs
+@@ -18,8 +18,9 @@ use parking_lot::Mutex;
+ use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
+ use servo_url::ImmutableOrigin;
+ use storage_traits::cache_storage::{
+-    CacheHandle, CacheOperation, CacheOperationResponse, CacheQueryOptions, CacheStorageError,
+-    CacheStorageThreadHandle, CacheStorageThreadMessage, CacheStorageThreadResponse,
++    CacheHandle, CacheOperation, CacheOperationResponse, CachePutError, CacheQueryOptions,
++    CacheStorageError, CacheStorageThreadHandle, CacheStorageThreadMessage,
++    CacheStorageThreadResponse,
+ };
+ use storage_traits::client_storage::StorageProxyMap;
+ use url::Position;
+@@ -111,6 +112,59 @@ fn request_matches_cached_item(
+ }
+ 
+ impl RequestResponseList {
++    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
++    /// For operations whose type is "put".
++    fn put(&mut self, entries: Vec<(RequestBuilder, Response)>) -> Result<(), CachePutError> {
++        let options = CacheQueryOptions::default();
++
++        // Step 2: Let backupCache be a new request response list that is a copy of cache.
++        // Step 3: Let addedItems be an empty list.
++        // Note: the only error is found below, before the list changes, so no backup is needed.
++        for (index, (request, _)) in entries.iter().enumerate() {
++            // Step 4.2.3: If the result of running Query Cache with operation’s request,
++            // operation’s options, and addedItems is not empty, throw an "InvalidStateError"
++            // DOMException.
++            let added_items = &entries[..index];
++            if added_items.iter().any(|(added_request, added_response)| {
++                request_matches_cached_item(request, added_request, added_response, &options)
++            }) {
++                return Err(CachePutError::DuplicateRequest);
++            }
++        }
++
++        for (request, response) in entries {
++            // Steps 4.2.6.1 to 4.2.6.5 check the operation.
++            // Note: script did so before it sent the batch.
++
++            // Step 4.2.6.6: Set requestResponses to the result of running Query Cache with
++            // operation’s request.
++            // Step 4.2.6.7: For each requestResponse of requestResponses:
++            // Step 4.2.6.7.1: Remove the item whose value matches requestResponse from cache.
++            self.list.retain(|(cached_request, cached_response)| {
++                !request_matches_cached_item(&request, cached_request, cached_response, &options)
++            });
++            // Step 4.2.6.8: Append operation’s request/operation’s response to cache.
++            // TODO Step 4.2.6.9: If the cache write operation in the previous two steps failed due
++            // to exceeding the granted quota limit, throw a QuotaExceededError.
++            self.list.push((request, response));
++        }
++        Ok(())
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
++    /// For one operation whose type is "delete". Returns whether any item matched.
++    fn delete(&mut self, request: &RequestBuilder, options: &CacheQueryOptions) -> bool {
++        // Step 4.2.5.1: Set requestResponses to the result of running Query Cache with operation’s
++        // request and operation’s options.
++        // Step 4.2.5.2: For each requestResponse in requestResponses:
++        // Step 4.2.5.2.1: Remove the item whose value matches requestResponse from cache.
++        let length = self.list.len();
++        self.list.retain(|(cached_request, cached_response)| {
++            !request_matches_cached_item(request, cached_request, cached_response, options)
++        });
++        self.list.len() != length
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
+     /// The parallel steps.
+     fn keys(
+@@ -155,16 +209,34 @@ struct PendingCacheOperation {
+ }
+ 
+ impl PendingCacheOperation {
+-    /// <https://w3c.github.io/ServiceWorker/#cache-keys>
++    /// The parallel steps of the methods of <https://w3c.github.io/ServiceWorker/#cache-interface>
+     fn run(mut self) {
+-        let CacheOperation::Keys {
+-            request,
+-            options,
+-            callback,
+-        } = self.operation.take().unwrap();
+-        // Step 5: Run these substeps in parallel:
+-        let requests = self.cache.lock().keys(request.as_deref(), &options);
+-        let response = CacheOperationResponse::KeysResult(Ok(requests));
++        let Some(operation) = self.operation.take() else {
++            return;
++        };
++        let mut cache = self.cache.lock();
++        let (response, callback) = match operation {
++            CacheOperation::Put { entries, callback } => (
++                CacheOperationResponse::PutResult(cache.put(entries)),
++                callback,
++            ),
++            CacheOperation::Delete {
++                request,
++                options,
++                callback,
++            } => (
++                CacheOperationResponse::DeleteResult(Ok(cache.delete(&request, &options))),
++                callback,
++            ),
++            CacheOperation::Keys {
++                request,
++                options,
++                callback,
++            } => (
++                CacheOperationResponse::KeysResult(Ok(cache.keys(request.as_deref(), &options))),
++                callback,
++            ),
++        };
+         if callback.send(response).is_err() {
+             error!("Failed to send Cache operation response to script.");
+         }
+@@ -178,8 +250,19 @@ impl Drop for PendingCacheOperation {
+             return;
+         };
+         let message = "The cache storage thread has stopped".to_owned();
+-        let CacheOperation::Keys { callback, .. } = operation;
+-        let _ = callback.send(CacheOperationResponse::KeysResult(Err(message)));
++        let (response, callback) = match operation {
++            CacheOperation::Put { callback, .. } => (
++                CacheOperationResponse::PutResult(Err(CachePutError::Internal(message))),
++                callback,
++            ),
++            CacheOperation::Delete { callback, .. } => {
++                (CacheOperationResponse::DeleteResult(Err(message)), callback)
++            },
++            CacheOperation::Keys { callback, .. } => {
++                (CacheOperationResponse::KeysResult(Err(message)), callback)
++            },
++        };
++        let _ = callback.send(response);
+     }
+ }
+ 

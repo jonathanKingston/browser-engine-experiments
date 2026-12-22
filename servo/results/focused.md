@@ -404,3 +404,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [columnbreaks – columnedges](focused/columnedges.json.gz) | 1,413 / 3,141 (44.99%) | 2,285 / 3,141 (72.75%) | 873 | 1 | 382 | 0 | 214 | 1 | 0 | 0 |
 | [pickerhide – wdparentframe](focused/wdparentframe.json.gz) | 581 / 1,152 (50.43%) | 620 / 1,152 (53.82%) | 41 | 2 | 11 | 1 | 321 | 1 | 0 | 0 |
 | [serviceworkers](focused/serviceworkers.json.gz) on `webcodecsaudiodecoder` (recorded trees) | 312 / 1,587 (19.66%) | 824 / 1,587 (51.92%) | 513 | 1 | 436 | 1 | 8,253 | 3 | 0 | 1 |
+| [workerstopped – workerimports](focused/workerimports.json.gz) | 825 / 1,587 (51.98%) | 903 / 1,587 (56.90%) | 78 | 0 | 60 | 0 | 530 | 10 | 0 | 0 |

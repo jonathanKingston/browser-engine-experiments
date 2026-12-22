@@ -1000,6 +1000,23 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 917. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
 918. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
 919. **Expose service workers in secure contexts.** Turn on the existing `dom_serviceworker_enabled` preference in the experimental configuration, and add the missing `[SecureContext]` to `navigator.serviceWorker` and its container. Workers register and run their scripts, but `waitUntil` ignores its promise, `Cache` has only `keys()` and nothing intercepts fetches yet. Drop this once upstream enables the preference by default.
+920. **Stop a worker during a callback without a crash.** A script that is stopped this way fails without an exception, which the bindings asserted could not happen. Accept it only for a worker that is closing.
+921. **Run the service worker manager in its own process.** With `--multiprocess` it panicked at startup, because it could not request a pipeline namespace, and its process ended too early.
+922. **Track the promises passed to `waitUntil()`.** Reject calls on untrusted or finished events with an `InvalidStateError`.
+923. **Expose `navigator.serviceWorker` in workers.** A registration that a worker can see can now be unregistered there.
+924. **Send service worker state updates directly to their clients.** A blocked page can no longer hold up activation, and results no longer overtake state updates.
+925. **Run the service worker lifecycle.** Queue jobs by scope, load the script from the worker, and wait for the install and activate events.
+926. **Set the source and origin of service worker messages.** A message that cannot be deserialized fires `messageerror`.
+927. **Implement more of `ServiceWorkerContainer`.** Add `ready`, `getRegistrations()`, `startMessages()`, `controllerchange` and `updatefound`.
+928. **Add `skipWaiting()` and `serviceWorker` to the service worker global.** Both use the lifecycle state that the manager keeps.
+929. **Implement `ServiceWorkerRegistration.update()`.** Compare the main script byte for byte. Imported scripts are not compared yet.
+930. **Reject service worker requests from closed windows.** Their event loop no longer runs the task that would settle the promise.
+931. **Answer the service worker requests that the constellation refuses.** They were dropped, which left their promises pending.
+932. **Let service workers send messages to each other.** The source of such a message is the sending worker, and a redundant worker gets none.
+933. **Reject a redirected service worker script with a `SecurityError`.** This applies to `register()`. An update fails with a `TypeError`.
+934. **Support `updateViaCache`.** Keep the mode on the registration and use it to decide whether scripts may come from the HTTP cache.
+935. **Reject `register()` with a scope that is not a valid URL.** It throws a `TypeError`, as an invalid script URL does.
+936. **Keep the scripts that a service worker imports.** Importing one again uses the stored copy. Importing a new one after installation is a network error. [Measurements and remaining losses](notes/service-worker-lifecycle.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
