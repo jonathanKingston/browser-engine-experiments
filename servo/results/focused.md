@@ -402,3 +402,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [formvalidity – firstlegend](focused/firstlegend.json.gz) | 1,189 / 1,876 (63.38%) | 1,189 / 1,876 (63.38%) | 3 | 3 | 2 | 1 | 26 | 0 | 0 | 0 |
 | [formorder](focused/formorder.json.gz) | 1,189 / 1,876 (63.38%) | 1,192 / 1,876 (63.54%) | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [columnbreaks – columnedges](focused/columnedges.json.gz) | 1,413 / 3,141 (44.99%) | 2,285 / 3,141 (72.75%) | 873 | 1 | 382 | 0 | 214 | 1 | 0 | 0 |
+| [pickerhide – wdparentframe](focused/wdparentframe.json.gz) | 581 / 1,152 (50.43%) | 620 / 1,152 (53.82%) | 41 | 2 | 11 | 1 | 321 | 1 | 0 | 0 |
