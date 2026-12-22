@@ -1,0 +1,1055 @@
+Subject: [PATCH] servo: Stream the bodies of service worker responses
+
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 69c82946c2d493cfced07ef0a50db5a40e18b1c3..75b1665d6435d04ef0030ebf030ca9345618f7c3 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -846,6 +846,8 @@ pub async fn main_fetch(
+     // Execute deferred rebinding of response.
+     if let Some(error) = internal_error {
+         response = Response::network_error(error);
++        // The body of a response that was blocked is of no use, and it may never end.
++        *done_chan = None;
+     }
+ 
+     // Step 19. If response is not a network error and any of the following returns blocked
+@@ -1169,7 +1171,7 @@ async fn scheme_fetch(
+     }
+ }
+ 
+-fn is_null_body_status(status: &HttpStatus) -> bool {
++pub(crate) fn is_null_body_status(status: &HttpStatus) -> bool {
+     matches!(
+         status.try_code(),
+         Some(StatusCode::SWITCHING_PROTOCOLS) |
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index f0ba38661ed233c9418b97b3f76112fbf308d463..96b926ec32afb153532211cd38abc76eaa360090 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -942,7 +942,15 @@ pub(crate) async fn http_fetch(
+             // requestForServiceWorker, with fetchParams’s controller and fetchParams’s
+             // cross-origin isolated capability. [HTML] [SW]
+             // Step 3.5. If fetchResponse is a response:
+-            if let Some(fetch_response) = handle_fetch(request, controller, context).await {
++            if let Some(fetch_response) = handle_fetch(
++                request,
++                controller,
++                &fetch_params.timing_info,
++                done_chan,
++                context,
++            )
++            .await
++            {
+                 // Step 3.5.2. Set fetchParams’s timing info’s final service worker start time
+                 // to serviceWorkerStartTime.
+                 fetch_params.timing_info.set_attributes(&[
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 1e4a957a2ed88a2ce168e0c4004da7617837f688..ded9bbf3570ece68be2fe3f3c2cca54905ee933f 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -6,22 +6,33 @@
+ //! publish it, so that a fetch only has to wait for a manager if a worker has to handle it.
+ 
+ use std::collections::HashMap;
++use std::mem;
+ use std::sync::Arc;
+ 
++use bytes::Bytes;
++use http::Method;
+ use log::warn;
+ use net_traits::request::{Destination, Origin, Request, RequestBuilder};
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+-    PublishRegistrations, PublishedRegistration, RegistrationPublisher, ServiceWorkerController,
+-    ServiceWorkerFetch, ServiceWorkerFetchResponse, ServiceWorkerResponse,
++    PublishRegistrations, PublishedRegistration, RegistrationPublisher, ServiceWorkerBodyRequest,
++    ServiceWorkerController, ServiceWorkerFetch, ServiceWorkerFetchResponse, ServiceWorkerResponse,
++    ServiceWorkerResponseBody,
+ };
+-use net_traits::{NetworkError, ResourceFetchTiming};
++use net_traits::{
++    NetworkError, ResourceAttribute, ResourceFetchTiming, ResourceFetchTimingContainer,
++};
++use parking_lot::Mutex;
++use servo_arc::Arc as ServoArc;
+ use servo_base::generic_channel::{GenericCallback, GenericSender};
+ use servo_base::id::ServiceWorkerRegistrationId;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+-use tokio::sync::oneshot;
++use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+ 
+-use crate::fetch::methods::FetchContext;
++use crate::async_runtime::spawn_task;
++use crate::fetch::methods::{
++    CancellationListener, Data, DoneChannel, FetchContext, is_null_body_status,
++};
+ use crate::http_loader::HttpState;
+ use crate::protocols::is_url_potentially_trustworthy;
+ 
+@@ -209,9 +220,12 @@ fn controller(registration: &PublishedRegistration) -> Option<ServiceWorkerContr
+ /// The part of <https://w3c.github.io/ServiceWorker/#handle-fetch> that lets
+ /// the service worker handle the request.
+ /// Returns `None` if the request has to go to the network.
++/// If the body of the response is streamed, then `done_chan` is set to receive it.
+ pub(crate) async fn handle_fetch(
+     request: &Request,
+     controller: &ServiceWorkerController,
++    timing_info: &ResourceFetchTimingContainer,
++    done_chan: &mut DoneChannel,
+     context: &FetchContext,
+ ) -> Option<Response> {
+     let origin = controller.scope_url.origin();
+@@ -228,13 +242,12 @@ pub(crate) async fn handle_fetch(
+         .cancellation_listener
+         .clone()
+         .cancellation_notified();
+-    let (sender, receiver) = oneshot::channel();
+-    let mut sender = Some(sender);
++    let (sender, mut receiver) = unbounded_channel();
+     let response_sender = GenericCallback::new(move |response| {
+-        if let Some(sender) = sender.take() &&
+-            let Ok(response) = response
++        if let Ok(response) = response &&
++            let Err(error) = sender.send(response)
+         {
+-            let _ = sender.send(response);
++            cancel_body(error.0);
+         }
+     })
+     .ok()?;
+@@ -261,20 +274,151 @@ pub(crate) async fn handle_fetch(
+ 
+     let response = tokio::select! {
+         // The sender is dropped if the worker or its manager goes away.
+-        response = receiver => response.unwrap_or(ServiceWorkerFetchResponse::NetworkError),
+-        _ = cancellation => return Some(Response::network_error(NetworkError::LoadCancelled)),
++        response = receiver.recv() => response.unwrap_or(ServiceWorkerFetchResponse::NetworkError),
++        _ = cancellation => {
++            receiver.close();
++            while let Ok(response) = receiver.try_recv() {
++                cancel_body(response);
++            }
++            return Some(Response::network_error(NetworkError::LoadCancelled));
++        },
+     };
+     match response {
+         ServiceWorkerFetchResponse::Fallback => None,
+-        ServiceWorkerFetchResponse::NetworkError => Some(Response::network_error(
+-            NetworkError::ResourceLoadError("Failed by the service worker".into()),
+-        )),
+-        ServiceWorkerFetchResponse::Response(response) => {
+-            Some(response_from_service_worker(request, *response))
++        ServiceWorkerFetchResponse::Response(mut response) => {
++            let body = mem::replace(
++                &mut response.body,
++                ServiceWorkerResponseBody::Complete(Vec::new()),
++            );
++            let response = response_from_service_worker(request, *response);
++            let response_body = response.actual_response().body.clone();
++            match body {
++                ServiceWorkerResponseBody::Complete(body) => {
++                    *response_body.lock() = ResponseBody::Done(body);
++                },
++                ServiceWorkerResponseBody::Stream(requests) => {
++                    let stream = BodyStream {
++                        requests,
++                        messages: receiver,
++                        is_done: false,
++                    };
++                    // Nothing waits for the end of a body that the fetch ignores.
++                    // Note: the stream is canceled when it is dropped.
++                    if matches!(request.method, Method::HEAD | Method::CONNECT) ||
++                        is_null_body_status(&response.actual_response().status)
++                    {
++                        return Some(response);
++                    }
++                    *response_body.lock() = ResponseBody::Receiving(Vec::new());
++                    let (done_sender, done_receiver) = unbounded_channel();
++                    *done_chan = Some((done_sender.clone(), done_receiver));
++                    spawn_task(stream.transmit(
++                        done_sender,
++                        response_body,
++                        context.cancellation_listener.clone(),
++                        timing_info.clone(),
++                    ));
++                },
++            }
++            Some(response)
++        },
++        ServiceWorkerFetchResponse::NetworkError |
++        ServiceWorkerFetchResponse::BodyChunk(_) |
++        ServiceWorkerFetchResponse::BodyDone => {
++            Some(Response::network_error(service_worker_error()))
+         },
+     }
+ }
+ 
++fn service_worker_error() -> NetworkError {
++    NetworkError::ResourceLoadError("Failed by the service worker".into())
++}
++
++/// Cancel the stream of a response that came too late for its fetch.
++fn cancel_body(response: ServiceWorkerFetchResponse) {
++    if let ServiceWorkerFetchResponse::Response(response) = response &&
++        let ServiceWorkerResponseBody::Stream(requests) = response.body
++    {
++        let _ = requests.send(ServiceWorkerBodyRequest::Cancel);
++    }
++}
++
++/// The body of a response that a service worker is streaming.
++/// Dropping it before the end cancels the stream in the worker.
++struct BodyStream {
++    requests: GenericCallback<ServiceWorkerBodyRequest>,
++    messages: UnboundedReceiver<ServiceWorkerFetchResponse>,
++    is_done: bool,
++}
++
++impl BodyStream {
++    /// The next chunk, or `None` at the end of the body.
++    async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, NetworkError> {
++        let message = match self.requests.send(ServiceWorkerBodyRequest::Chunk) {
++            Ok(()) => self.messages.recv().await,
++            Err(_) => None,
++        };
++        if let Some(ServiceWorkerFetchResponse::BodyChunk(chunk)) = message {
++            return Ok(Some(chunk));
++        }
++        self.is_done = true;
++        match message {
++            Some(ServiceWorkerFetchResponse::BodyDone) => Ok(None),
++            // The sender is dropped if the worker or its manager goes away.
++            _ => Err(service_worker_error()),
++        }
++    }
++
++    /// Move the body to the fetch, for as long as the fetch wants it.
++    /// This always ends with a message that tells the fetch that there is no more.
++    async fn transmit(
++        mut self,
++        done_sender: UnboundedSender<Data>,
++        response_body: ServoArc<Mutex<ResponseBody>>,
++        cancellation_listener: Arc<CancellationListener>,
++        timing_info: ResourceFetchTimingContainer,
++    ) {
++        let mut cancellation = Box::pin(cancellation_listener.cancellation_notified());
++        let end = loop {
++            let chunk = tokio::select! {
++                chunk = self.next_chunk() => chunk,
++                _ = &mut cancellation => break Data::Cancelled,
++                _ = done_sender.closed() => break Data::Cancelled,
++            };
++            match chunk {
++                Ok(Some(chunk)) if chunk.is_empty() => {},
++                Ok(Some(chunk)) => {
++                    if let ResponseBody::Receiving(body) = &mut *response_body.lock() {
++                        body.extend_from_slice(&chunk);
++                    }
++                    let _ = done_sender.send(Data::Payload(Bytes::from(chunk), None));
++                },
++                Ok(None) => break Data::Done,
++                Err(error) => break Data::Error(error),
++            }
++        };
++        {
++            let mut body = response_body.lock();
++            *body = match &mut *body {
++                ResponseBody::Receiving(body) if matches!(end, Data::Done) => {
++                    ResponseBody::Done(mem::take(body))
++                },
++                _ => ResponseBody::Done(Vec::new()),
++            };
++        }
++        timing_info.set_attribute(ResourceAttribute::ResponseEnd);
++        let _ = done_sender.send(end);
++    }
++}
++
++impl Drop for BodyStream {
++    fn drop(&mut self) {
++        if !self.is_done {
++            let _ = self.requests.send(ServiceWorkerBodyRequest::Cancel);
++        }
++    }
++}
++
+ /// The clone of a request that is exposed to a service worker, see step 3.1 of
+ /// <https://fetch.spec.whatwg.org/#concept-http-fetch>.
+ fn request_for_service_worker(request: &Request) -> RequestBuilder {
+@@ -316,7 +460,7 @@ fn response_from_service_worker(request: &Request, response: ServiceWorkerRespon
+         url_list,
+         status,
+         headers,
+-        body,
++        body: _,
+     } = response;
+ 
+     let url = url_list
+@@ -338,7 +482,6 @@ fn response_from_service_worker(request: &Request, response: ServiceWorkerRespon
+     response.range_requested = response.status.is_a_range_status();
+     response.referrer = request.referrer.to_url().cloned();
+     response.referrer_policy = request.referrer_policy;
+-    *response.body.lock() = ResponseBody::Done(body);
+ 
+     match response_type {
+         ResponseType::Default => response,
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 187fa1cb7917062a8ae6b06cb908efb9395e2caf..111ff4569cc7b3ed36779e68b3538a709a468c4e 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use http::Method;
+ use http::header::{HeaderMap, HeaderValue, RANGE, SET_COOKIE};
+ use ipc_channel::ipc;
++use net::fetch::methods::CancellationListener;
+ use net::service_workers::ServiceWorkers;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{
+@@ -16,9 +17,10 @@ use net_traits::request::{
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+-    ActiveServiceWorker, PublishedRegistration, ServiceWorkerFetchResponse, ServiceWorkerResponse,
++    ActiveServiceWorker, PublishedRegistration, ServiceWorkerBodyRequest, ServiceWorkerFetch,
++    ServiceWorkerFetchResponse, ServiceWorkerResponse, ServiceWorkerResponseBody,
+ };
+-use servo_base::generic_channel;
++use servo_base::generic_channel::{self, GenericCallback};
+ use servo_base::id::{
+     ServiceWorkerId, ServiceWorkerRegistrationId, TEST_NAMESPACE, TEST_WEBVIEW_ID,
+ };
+@@ -96,7 +98,7 @@ fn service_worker_response(response_type: ResponseType, status: u16) -> ServiceW
+         url_list: vec![ServoUrl::parse("https://other.example/").unwrap()],
+         status: http::StatusCode::from_u16(status).unwrap().into(),
+         headers,
+-        body: SECRET.to_vec(),
++        body: ServiceWorkerResponseBody::Complete(SECRET.to_vec()),
+     }
+ }
+ 
+@@ -143,6 +145,22 @@ fn fetch_from_service_worker(
+     redirect_mode: RedirectMode,
+     headers: HeaderMap,
+     response: ServiceWorkerResponse,
++) -> Response {
++    fetch_with_service_worker(mode, redirect_mode, headers, move |fetch, _| {
++        fetch
++            .response_sender
++            .send(ServiceWorkerFetchResponse::Response(Box::new(response)))
++            .unwrap();
++    })
++}
++
++/// Fetch a subresource for a client whose service worker runs `worker`, which can also cancel
++/// the fetch.
++fn fetch_with_service_worker(
++    mode: RequestMode,
++    redirect_mode: RedirectMode,
++    headers: HeaderMap,
++    worker: impl FnOnce(ServiceWorkerFetch, Arc<CancellationListener>) + Send + 'static,
+ ) -> Response {
+     let origin = url("/").origin();
+     let (sender, receiver) = generic_channel::channel().unwrap();
+@@ -167,14 +185,9 @@ fn fetch_from_service_worker(
+     .client(client)
+     .build();
+ 
+-    let worker = std::thread::spawn(move || {
+-        receiver
+-            .recv()
+-            .unwrap()
+-            .response_sender
+-            .send(ServiceWorkerFetchResponse::Response(Box::new(response)))
+-            .unwrap();
+-    });
++    let cancellation_listener = context.cancellation_listener.clone();
++    let worker =
++        std::thread::spawn(move || worker(receiver.recv().unwrap(), cancellation_listener));
+     let response = fetch_with_context(request, &mut context);
+     worker.join().unwrap();
+     response
+@@ -413,3 +426,94 @@ fn test_partial_opaque_response_from_service_worker_needs_range_request() {
+     let headers = HeaderMap::from_iter([(RANGE, HeaderValue::from_static("bytes=0-"))]);
+     assert_eq!(fetch(headers).response_type, ResponseType::Opaque);
+ }
++
++/// Fetch a subresource from a service worker that streams `messages`, one for each request
++/// for a chunk. The body never ends if they do not, and the fetch is then canceled.
++///
++/// Returns the response, and whether net has canceled the stream.
++fn fetch_stream_from_service_worker(messages: Vec<ServiceWorkerFetchResponse>) -> (Response, bool) {
++    let (canceled_sender, canceled_receiver) = std::sync::mpsc::channel();
++    let response = fetch_with_service_worker(
++        RequestMode::NoCors,
++        RedirectMode::Follow,
++        HeaderMap::new(),
++        move |fetch, cancellation_listener| {
++            let (request_sender, request_receiver) = std::sync::mpsc::channel();
++            let requests = GenericCallback::new(move |request| {
++                let _ = request_sender.send(request.unwrap());
++            })
++            .unwrap();
++            let mut response = service_worker_response(ResponseType::Basic, 200);
++            response.body = ServiceWorkerResponseBody::Stream(requests);
++            let send = |message| fetch.response_sender.send(message).unwrap();
++            send(ServiceWorkerFetchResponse::Response(Box::new(response)));
++
++            let mut messages = messages.into_iter();
++            let mut is_canceled = false;
++            while let Ok(request) = request_receiver.recv() {
++                match request {
++                    ServiceWorkerBodyRequest::Chunk => match messages.next() {
++                        Some(message) => send(message),
++                        None => cancellation_listener.cancel(),
++                    },
++                    ServiceWorkerBodyRequest::Cancel => is_canceled = true,
++                }
++            }
++            let _ = canceled_sender.send(is_canceled);
++        },
++    );
++    (response, canceled_receiver.recv().unwrap())
++}
++
++#[test]
++fn test_streamed_response_from_service_worker() {
++    let (response, is_canceled) = fetch_stream_from_service_worker(vec![
++        ServiceWorkerFetchResponse::BodyChunk(b"one ".to_vec()),
++        ServiceWorkerFetchResponse::BodyChunk(Vec::new()),
++        ServiceWorkerFetchResponse::BodyChunk(b"two".to_vec()),
++        ServiceWorkerFetchResponse::BodyDone,
++    ]);
++    assert!(!is_canceled);
++    assert!(
++        matches!(&*response.actual_response().body.lock(), ResponseBody::Done(body) if body == b"one two")
++    );
++}
++
++#[test]
++fn test_streamed_response_from_service_worker_with_error() {
++    let (response, _) = fetch_stream_from_service_worker(vec![
++        ServiceWorkerFetchResponse::BodyChunk(b"one".to_vec()),
++        ServiceWorkerFetchResponse::NetworkError,
++    ]);
++    assert!(
++        matches!(&*response.actual_response().body.lock(), ResponseBody::Done(body) if body.is_empty())
++    );
++}
++
++#[test]
++fn test_streamed_response_from_service_worker_that_never_ends_is_canceled() {
++    let (_, is_canceled) =
++        fetch_stream_from_service_worker(vec![ServiceWorkerFetchResponse::BodyChunk(
++            b"one".to_vec(),
++        )]);
++    assert!(is_canceled);
++}
++
++#[test]
++fn test_streamed_response_from_service_worker_that_goes_away() {
++    // Dropping the sender of the response has to end the fetch.
++    fetch_with_service_worker(
++        RequestMode::NoCors,
++        RedirectMode::Follow,
++        HeaderMap::new(),
++        |fetch, _| {
++            let mut response = service_worker_response(ResponseType::Basic, 200);
++            response.body =
++                ServiceWorkerResponseBody::Stream(GenericCallback::new(|_| {}).unwrap());
++            fetch
++                .response_sender
++                .send(ServiceWorkerFetchResponse::Response(Box::new(response)))
++                .unwrap();
++        },
++    );
++}
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index 677b5fc9dea69d29f6c2680f23f07da88480fed5..7627f32ba5fa708ec0bf10a4b94e89f88f963b11 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -125,7 +125,11 @@ impl Response {
+     }
+ 
+     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {
+-        if let Some(body) = self.fetch_body_stream.get() {
++        // Note: the stream may be done already, if the page has canceled it or if this is the
++        // second error of the same fetch.
++        if let Some(body) = self.fetch_body_stream.get() &&
++            body.is_readable()
++        {
+             body.error_native(cx, error);
+         }
+     }
+@@ -561,6 +565,23 @@ impl Response {
+         response
+     }
+ 
++    /// A copy of the response of this object as in [`Self::for_cache`], and the stream to
++    /// read its body from, if that is not null.
++    pub(crate) fn for_cache_with_body(
++        &self,
++        cx: &mut js::context::JSContext,
++    ) -> Fallible<(NetTraitsResponse, Option<DomRoot<ReadableStream>>)> {
++        let response = self.for_cache(cx);
++        let stream = if self.internal_response.borrow().is_some() {
++            // The body of an opaque response is null, so this must leave no trace on the
++            // object: read a copy of the body of the internal response.
++            self.Clone(cx)?.internal_body_stream.get()
++        } else {
++            self.body_stream.get()
++        };
++        Ok((response, stream))
++    }
++
+     /// Steps 9 to 11 of <https://w3c.github.io/ServiceWorker/#cache-put>
+     ///
+     /// Reads the body to its end, then gives `success_steps` a copy of the whole response.
+@@ -571,17 +592,9 @@ impl Response {
+         failure_steps: Rc<dyn Fn(&mut js::context::JSContext, HandleValue)>,
+     ) -> Fallible<()> {
+         // Step 9: Let clonedResponse be a clone of innerResponse.
+-        let response = self.for_cache(cx);
+-
+         // Step 11: If innerResponse’s body is non-null, run these substeps:
+         // Step 11.1: Let stream be innerResponse’s body’s stream.
+-        let stream = if self.internal_response.borrow().is_some() {
+-            // The body of an opaque response is null, so this must leave no trace on the
+-            // object: read a copy of the body of the internal response.
+-            self.Clone(cx)?.internal_body_stream.get()
+-        } else {
+-            self.body_stream.get()
+-        };
++        let (response, stream) = self.for_cache_with_body(cx)?;
+         let Some(stream) = stream else {
+             success_steps(cx, response);
+             return Ok(());
+diff --git a/components/script/dom/serviceworker/extendableevent.rs b/components/script/dom/serviceworker/extendableevent.rs
+index eaf0abd1a6ab5b93375778e38506a01949dbb77b..b51af27bff98b6aabe12b3b3633d1c4fb0309c84 100644
+--- a/components/script/dom/serviceworker/extendableevent.rs
++++ b/components/script/dom/serviceworker/extendableevent.rs
+@@ -78,6 +78,9 @@ pub(crate) struct ExtendableEvent {
+     /// has been told that this event is no longer active.
+     #[no_trace]
+     kind: Cell<Option<ExtendableEventKind>>,
++    /// Whether the service worker has to keep running for this event, even if it is
++    /// no longer active.
++    needs_worker: Cell<bool>,
+ }
+ 
+ impl ExtendableEvent {
+@@ -87,6 +90,7 @@ impl ExtendableEvent {
+             pending_promises_count: Cell::new(0),
+             lifetime_promise_rejected: Cell::new(false),
+             kind: Cell::new(None),
++            needs_worker: Cell::new(false),
+         }
+     }
+ 
+@@ -135,7 +139,7 @@ impl ExtendableEvent {
+     }
+ 
+     fn notify_if_inactive(&self) {
+-        if self.is_active() {
++        if self.is_active() || self.needs_worker.get() {
+             return;
+         }
+         if let Some(kind) = self.kind.take() {
+@@ -146,6 +150,12 @@ impl ExtendableEvent {
+         }
+     }
+ 
++    /// Delay the message to the service worker manager for as long as this is set.
++    pub(crate) fn set_needs_worker(&self, needs_worker: bool) {
++        self.needs_worker.set(needs_worker);
++        self.notify_if_inactive();
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#extendableevent-active>
+     fn is_active(&self) -> bool {
+         // An ExtendableEvent object is said to be active when its timed out flag is unset
+@@ -170,7 +180,8 @@ impl ExtendableEvent {
+         // Note: the handler below keeps the event alive for as long as the promise can settle.
+ 
+         // Step 4. Increment event’s pending promises count by one.
+-        self.increment_pending_promises_count();
++        self.pending_promises_count
++            .set(self.pending_promises_count.get() + 1);
+ 
+         // Step 5. Upon fulfillment or rejection of promise, queue a microtask.
+         let handler = PromiseNativeHandler::new(
+@@ -189,14 +200,8 @@ impl ExtendableEvent {
+         Ok(())
+     }
+ 
+-    /// Keep this event active until a matching call to [`Self::lifetime_promise_settled`].
+-    pub(crate) fn increment_pending_promises_count(&self) {
+-        self.pending_promises_count
+-            .set(self.pending_promises_count.get() + 1);
+-    }
+-
+     /// Step 5 of <https://w3c.github.io/ServiceWorker/#extendableevent-add-lifetime-promise>
+-    pub(crate) fn lifetime_promise_settled(&self) {
++    fn lifetime_promise_settled(&self) {
+         // Step 5.1. Decrement event’s pending promises count by one.
+         self.pending_promises_count
+             .set(self.pending_promises_count.get() - 1);
+diff --git a/components/script/dom/serviceworker/fetchevent.rs b/components/script/dom/serviceworker/fetchevent.rs
+index d09d76ccf54de3bf7c1207438d20dac78c149d1c..c7c35ce301b67900fe698546f0134bc8a3701ad4 100644
+--- a/components/script/dom/serviceworker/fetchevent.rs
++++ b/components/script/dom/serviceworker/fetchevent.rs
+@@ -3,15 +3,18 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
+-use std::rc::Rc;
+ use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use js::jsval::UndefinedValue;
+ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+ use net_traits::request::RequestBuilder;
+-use net_traits::service_workers::{ServiceWorkerFetch, ServiceWorkerFetchResponse};
++use net_traits::service_workers::{
++    ServiceWorkerBodyRequest, ServiceWorkerFetch, ServiceWorkerFetchResponse,
++    ServiceWorkerResponseBody,
++};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::conversions::root_from_handlevalue;
+ use script_bindings::domstring::TracedDOMString;
+@@ -26,20 +29,24 @@ use crate::dom::bindings::codegen::Bindings::ExtendableEventBinding::ExtendableE
+ use crate::dom::bindings::codegen::Bindings::FetchEventBinding::{
+     FetchEventInit, FetchEventMethods,
+ };
++use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamDefaultReaderMethods;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::event::Event;
+ use crate::dom::extendableevent::ExtendableEvent;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
++use crate::dom::readablestream::ReadableStream;
+ use crate::dom::request::Request;
+ use crate::dom::response::Response;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
++use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStreamDefaultReader};
++use crate::realms::enter_auto_realm;
+ 
+ /// A fetch that a service worker has to handle.
+ #[derive(MallocSizeOf)]
+@@ -106,6 +113,7 @@ pub(crate) struct FetchEvent {
+     /// <https://w3c.github.io/ServiceWorker/#fetchevent-respond-with-entered-flag>
+     respond_with_entered: Cell<bool>,
+     /// Answers the fetch that this event was dispatched for, unless that has been done.
++    /// If the body of the response is streamed, then this lasts until its end.
+     ///
+     /// The fetch fails if this is dropped, so it does not hang when the worker is
+     /// terminated, or when the promise passed to `respondWith()` is never settled and
+@@ -113,6 +121,8 @@ pub(crate) struct FetchEvent {
+     #[no_trace]
+     #[conditional_malloc_size_of]
+     response_sender: DomRefCell<Option<Arc<GenericCallback<ServiceWorkerFetchResponse>>>>,
++    /// Reads the body of the response while net is receiving it.
++    reader: MutNullableDom<ReadableStreamDefaultReader>,
+ }
+ 
+ impl FetchEvent {
+@@ -130,6 +140,7 @@ impl FetchEvent {
+             handled: handled.to_traced(),
+             respond_with_entered: Cell::new(false),
+             response_sender: DomRefCell::new(None),
++            reader: Default::default(),
+         }
+     }
+ 
+@@ -227,9 +238,14 @@ impl FetchEvent {
+     fn respond(&self, cx: &mut JSContext, response: ServiceWorkerFetchResponse) {
+         // An event that was created by script cannot get here, since only a trusted
+         // event accepts a response.
+-        let Some(response_sender) = self.response_sender.take() else {
++        let Some(response_sender) = self.response_sender.borrow().clone() else {
+             return;
+         };
++        if self.reader.get().is_some() {
++            self.event.set_needs_worker(true);
++        } else {
++            self.response_sender.take();
++        }
+         let handled = self.handled.root(cx);
+         if matches!(response, ServiceWorkerFetchResponse::NetworkError) {
+             // Reject eventHandled with a "NetworkError" DOMException in workerRealm.
+@@ -264,28 +280,123 @@ impl FetchEvent {
+         // Let potentialResponse be a copy of response’s associated response.
+         // Note: this includes the internal response of an opaque response, which only goes to
+         // net. The type goes along with it, so that the page gets the filtered response too.
+-        // TODO: this waits for the whole body, instead of streaming it. The event has to
+-        // stay active in the meantime, or else the worker could be terminated.
+-        self.event.increment_pending_promises_count();
+-        let success_event = Trusted::new(self);
+-        let failure_event = success_event.clone();
+-        let result = response.read_for_cache(
+-            cx,
+-            Rc::new(move |cx, potential_response| {
+-                let event = success_event.root();
+-                event.respond(cx, potential_response.into());
+-                event.event.lifetime_promise_settled();
+-            }),
+-            Rc::new(move |cx, _error| {
+-                let event = failure_event.root();
+-                event.respond(cx, ServiceWorkerFetchResponse::NetworkError);
+-                event.event.lifetime_promise_settled();
+-            }),
+-        );
+-        if result.is_err() {
++        let Ok((potential_response, stream)) = response.for_cache_with_body(cx) else {
+             self.respond(cx, ServiceWorkerFetchResponse::NetworkError);
+-            self.event.lifetime_promise_settled();
++            return;
++        };
++
++        // If response’s body is non-null, then:
++        let body = match stream {
++            Some(stream) => self.start_reading(cx, &stream),
++            None => Ok(ServiceWorkerResponseBody::Complete(Vec::new())),
++        };
++        let response = match body {
++            Ok(body) => ServiceWorkerFetchResponse::new(potential_response, body),
++            Err(_) => ServiceWorkerFetchResponse::NetworkError,
++        };
++        self.respond(cx, response);
++    }
++
++    /// Get a reader for the body of the response, and what net needs to receive that body.
++    /// The part about bodies of <https://w3c.github.io/ServiceWorker/#fetch-event-respondwith>.
++    fn start_reading(
++        &self,
++        cx: &mut JSContext,
++        stream: &ReadableStream,
++    ) -> Fallible<ServiceWorkerResponseBody> {
++        let bytes = stream.get_in_memory_bytes(cx);
++
++        // Let reader be the result of getting a reader from response’s body’s stream.
++        let reader = stream.acquire_default_reader(cx)?;
++        if let Some(bytes) = bytes {
++            // Net does not have to ask for the chunks if they are all here.
++            stream.set_is_disturbed(true);
++            return Ok(ServiceWorkerResponseBody::Complete(bytes.to_vec()));
+         }
++
++        // Let newStream be a new ReadableStream object, which is set up with these algorithms
++        // as pullAlgorithm and cancelAlgorithm.
++        // Note: net has the other end of newStream, so it makes the requests. The callback
++        // must not hold the sender of the response, or else net would not notice that the
++        // worker has dropped it.
++        let event = Trusted::new(self);
++        let task_source = self
++            .global()
++            .task_manager()
++            .networking_task_source()
++            .to_sendable();
++        let requests = GenericCallback::new(move |request| {
++            let Ok(request) = request else {
++                return warn!("Failed to receive a request for a response body.");
++            };
++            let event = event.clone();
++            task_source.queue(task!(handle_response_body_request: move |cx| {
++                event.root().handle_body_request(cx, request);
++            }));
++        })
++        .map_err(|_| Error::Operation(None))?;
++        self.reader.set(Some(&reader));
++        Ok(ServiceWorkerResponseBody::Stream(requests))
++    }
++
++    fn handle_body_request(&self, cx: &mut JSContext, request: ServiceWorkerBodyRequest) {
++        let Some(reader) = self.reader.get() else {
++            return;
++        };
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        match request {
++            ServiceWorkerBodyRequest::Chunk => {
++                // Read a chunk from reader given readRequest.
++                rooted!(&in(cx) let read_request = ReadRequest::RespondWith {
++                    event: Dom::from_ref(self),
++                });
++                reader.read(cx, &read_request);
++            },
++            ServiceWorkerBodyRequest::Cancel => {
++                // Cancel reader.
++                // Note: this closes a pending read request, which must not send anything.
++                self.finish_body(None);
++                rooted!(&in(cx) let reason = UndefinedValue());
++                let promise = reader.Cancel(cx, reason.handle());
++                promise.set_promise_is_handled(cx);
++            },
++        }
++    }
++
++    /// Send the last message about the body, if net still wants one, and stop reading.
++    fn finish_body(&self, message: Option<ServiceWorkerFetchResponse>) {
++        self.reader.set(None);
++        if let Some(response_sender) = self.response_sender.take() &&
++            let Some(message) = message
++        {
++            let _ = response_sender.send(message);
++        }
++        self.event.set_needs_worker(false);
++    }
++
++    /// The chunk steps of the read request for the body.
++    pub(crate) fn body_chunk_steps(&self, chunk: Fallible<Vec<u8>>) {
++        match chunk {
++            Ok(bytes) => {
++                if let Some(response_sender) = &*self.response_sender.borrow() {
++                    let _ = response_sender.send(ServiceWorkerFetchResponse::BodyChunk(bytes));
++                }
++            },
++            // If chunk is not a Uint8Array object, then error newStream with a TypeError.
++            Err(_) => self.finish_body(Some(ServiceWorkerFetchResponse::NetworkError)),
++        }
++    }
++
++    /// The close steps of the read request for the body.
++    pub(crate) fn body_close_steps(&self) {
++        self.finish_body(Some(ServiceWorkerFetchResponse::BodyDone));
++    }
++
++    /// The error steps of the read request for the body.
++    pub(crate) fn body_error_steps(&self) {
++        self.finish_body(Some(ServiceWorkerFetchResponse::NetworkError));
+     }
+ }
+ 
+diff --git a/components/script/dom/stream/readablestreamdefaultreader.rs b/components/script/dom/stream/readablestreamdefaultreader.rs
+index 5faeb8562bb3223f0cc2fcf92a135dc6e6f612dc..e0b4f5df0f4daa72ad4ab41447f70f1ddf4f0062 100644
+--- a/components/script/dom/stream/readablestreamdefaultreader.rs
++++ b/components/script/dom/stream/readablestreamdefaultreader.rs
+@@ -28,6 +28,7 @@ use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::fetchevent::FetchEvent;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+@@ -123,10 +124,28 @@ pub(crate) enum ReadRequest {
+         iterator: Dom<ReadableStreamAsyncIterator>,
+         promise: TracedPromise,
+     },
++    /// The body of the response to a fetch that a service worker handles.
++    /// <https://w3c.github.io/ServiceWorker/#fetch-event-respondwith>
++    RespondWith { event: Dom<FetchEvent> },
+ }
+ 
+ impl js::rust::Rootable for ReadRequest {}
+ 
++/// The bytes represented by a chunk, or a TypeError if it is not a `Uint8Array` object.
++fn chunk_bytes(cx: &mut js::context::JSContext, chunk: SafeHandleValue) -> Fallible<Vec<u8>> {
++    auto_root!(&in(cx) let array = match Uint8Array::from_jsval(cx, chunk, ()) {
++        Ok(ConversionResult::Success(array)) => array,
++        _ => return Err(Error::Type(c"Chunk is not a Uint8Array.".to_owned())),
++    });
++    if array.is_shared() {
++        return match Vec::<u8>::from_jsval(cx, chunk, ConversionBehavior::EnforceRange) {
++            Ok(ConversionResult::Success(chunk_bytes)) => Ok(chunk_bytes),
++            _ => Err(Error::Type(c"Unknown format for bytes read.".to_owned())),
++        };
++    }
++    Ok(array.as_slice_safe(cx.no_gc()).unwrap_or(&[]).to_vec())
++}
++
+ impl ReadRequest {
+     /// <https://streams.spec.whatwg.org/#read-request-chunk-steps>
+     pub(crate) fn chunk_steps(
+@@ -166,6 +185,10 @@ impl ReadRequest {
+                 // Resolve promise with chunk.
+                 promise.resolve(cx, chunk.handle());
+             },
++            ReadRequest::RespondWith { event } => {
++                let bytes = chunk_bytes(cx, chunk.handle());
++                event.body_chunk_steps(bytes);
++            },
+             ReadRequest::ReadLoop {
+                 success_steps: _,
+                 failure_steps,
+@@ -176,42 +199,18 @@ impl ReadRequest {
+                 let global = reader.global();
+ 
+                 // Step 1. If chunk is not a Uint8Array object, call failureSteps with a TypeError and abort.
+-                auto_root!(&in(cx) let array = match Uint8Array::from_jsval(cx, chunk.handle(), ()) {
+-                    Ok(ConversionResult::Success(array)) => array,
+-                    _ => {
++                let chunk_bytes = match chunk_bytes(cx, chunk.handle()) {
++                    Ok(chunk_bytes) => chunk_bytes,
++                    Err(error) => {
+                         rooted!(&in(cx) let mut v = UndefinedValue());
+-                        Error::Type(c"Chunk is not a Uint8Array.".to_owned())
+-                            .to_jsval(cx, &global, v.handle_mut());
++                        error.to_jsval(cx, &global, v.handle_mut());
+                         (failure_steps)(cx, v.handle());
+                         return;
+                     },
+-                });
++                };
+ 
+                 // Step 2. Append the bytes represented by chunk to bytes.
+-                if array.is_shared() {
+-                    let chunk_bytes = match Vec::<u8>::from_jsval(
+-                        cx,
+-                        chunk.handle(),
+-                        ConversionBehavior::EnforceRange,
+-                    ) {
+-                        Ok(ConversionResult::Success(chunk_bytes)) => chunk_bytes,
+-                        _ => {
+-                            rooted!(&in(cx) let mut v = UndefinedValue());
+-                            Error::Type(c"Unknown format for bytes read.".to_owned()).to_jsval(
+-                                cx,
+-                                &global,
+-                                v.handle_mut(),
+-                            );
+-                            (failure_steps)(cx, v.handle());
+-                            return;
+-                        },
+-                    };
+-                    bytes.borrow_mut().extend_from_slice(&chunk_bytes);
+-                } else {
+-                    bytes
+-                        .borrow_mut()
+-                        .extend_from_slice(array.as_slice_safe(cx.no_gc()).unwrap_or(&[]));
+-                }
++                bytes.borrow_mut().extend_from_slice(&chunk_bytes);
+ 
+                 // Step 3. Read-loop given reader, bytes, successSteps, and failureSteps.
+                 // Spec note: Avoid direct recursion; queue into a microtask.
+@@ -264,6 +263,7 @@ impl ReadRequest {
+             ReadRequest::AsyncIterator { iterator, promise } => {
+                 iterator.close_steps(cx, promise);
+             },
++            ReadRequest::RespondWith { event } => event.body_close_steps(),
+             ReadRequest::ReadLoop {
+                 success_steps,
+                 bytes,
+@@ -296,6 +296,7 @@ impl ReadRequest {
+             ReadRequest::AsyncIterator { iterator, promise } => {
+                 iterator.error_steps(cx, promise, e);
+             },
++            ReadRequest::RespondWith { event } => event.body_error_steps(),
+             ReadRequest::ReadLoop { failure_steps, .. } => {
+                 // Step 1. Call failureSteps with e.
+                 (failure_steps)(cx, e);
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index da23379fef5e4b843d369438b517e89361f54bdf..cdc91c8708c2f3d59bc393534fc7cd51c61d6428 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -714,7 +714,7 @@ impl FetchCallState {
+     ) {
+         let mut realm = enter_auto_realm(cx, &*self.response);
+         let cx = &mut realm.current_realm();
+-        if let Err(NetworkError::DecompressionError) = response {
++        if response.is_err() {
+             self.response
+                 .error_stream(cx, Error::Type(c"Network error occurred".to_owned()));
+         }
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index 42704583fb76b65b06d22c28720eafad0b6a2bdb..ee86100a47a0f0f55f7e3cccc98a76c92c233581 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -5,8 +5,6 @@
+ //! The messages between net and the service worker managers. A manager publishes its
+ //! registrations, and net then hands it the fetches that its workers have to handle.
+ 
+-use std::mem;
+-
+ use http::HeaderMap;
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+@@ -16,7 +14,7 @@ use servo_url::ServoUrl;
+ 
+ use crate::http_status::HttpStatus;
+ use crate::request::RequestBuilder;
+-use crate::response::{Response, ResponseBody, ResponseType};
++use crate::response::{Response, ResponseType};
+ 
+ /// The parts of a <https://w3c.github.io/ServiceWorker/#dfn-service-worker-registration>
+ /// that decide whether a service worker handles a fetch.
+@@ -80,31 +78,34 @@ pub struct ServiceWorkerFetch {
+     pub client_id: Option<ServiceWorkerClientId>,
+     /// <https://w3c.github.io/ServiceWorker/#fetch-event-resultingclientid>
+     pub resulting_client_id: Option<ServiceWorkerClientId>,
+-    /// Receives a single response. If it is dropped without one, for example because
+-    /// the worker is terminated, then the fetch fails with a network error.
++    /// Receives a single response, followed by its body if that is streamed. If it is dropped
++    /// before the end, for example because the worker is terminated, then the fetch fails with
++    /// a network error.
+     pub response_sender: GenericCallback<ServiceWorkerFetchResponse>,
+ }
+ 
+-/// The result of <https://w3c.github.io/ServiceWorker/#handle-fetch>
++/// The result of <https://w3c.github.io/ServiceWorker/#handle-fetch>, and the body
++/// of the response if it is streamed.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub enum ServiceWorkerFetchResponse {
+     /// The worker did not respond, and the fetch goes to the network.
+     Fallback,
++    /// There is no response, or an error while streaming its body.
+     NetworkError,
+     Response(Box<ServiceWorkerResponse>),
++    /// The answer to [`ServiceWorkerBodyRequest::Chunk`].
++    BodyChunk(#[serde(with = "serde_bytes")] Vec<u8>),
++    /// The answer to [`ServiceWorkerBodyRequest::Chunk`] at the end of the body.
++    BodyDone,
+ }
+ 
+-impl From<Response> for ServiceWorkerFetchResponse {
+-    fn from(response: Response) -> Self {
++impl ServiceWorkerFetchResponse {
++    pub fn new(response: Response, body: ServiceWorkerResponseBody) -> Self {
+         let response_type = match response.response_type {
+             ResponseType::Error(_) => return Self::NetworkError,
+             ref response_type => response_type.clone(),
+         };
+         let response = response.to_actual();
+-        let body = match mem::replace(&mut *response.body.lock(), ResponseBody::Empty) {
+-            ResponseBody::Empty => Vec::new(),
+-            ResponseBody::Receiving(body) | ResponseBody::Done(body) => body,
+-        };
+         Self::Response(Box::new(ServiceWorkerResponse {
+             response_type,
+             url_list: response.url_list,
+@@ -129,7 +130,24 @@ pub struct ServiceWorkerResponse {
+         serialize_with = "::hyper_serde::serialize"
+     )]
+     pub headers: HeaderMap,
+-    /// TODO: the whole body is read before it is sent, instead of streaming it.
+-    #[serde(with = "serde_bytes")]
+-    pub body: Vec<u8>,
++    pub body: ServiceWorkerResponseBody,
++}
++
++/// The body of a [`ServiceWorkerResponse`].
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub enum ServiceWorkerResponseBody {
++    /// The whole body, if the worker has it in memory.
++    Complete(#[serde(with = "serde_bytes")] Vec<u8>),
++    /// The body comes from a stream in the worker. Its chunks go to
++    /// [`ServiceWorkerFetch::response_sender`], one for each request.
++    Stream(GenericCallback<ServiceWorkerBodyRequest>),
++}
++
++/// What net wants from a body that is streamed by a service worker.
++#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub enum ServiceWorkerBodyRequest {
++    /// Read a chunk. This has to be answered before the next one is requested.
++    Chunk,
++    /// Cancel the stream, since nothing needs the rest of the body.
++    Cancel,
+ }

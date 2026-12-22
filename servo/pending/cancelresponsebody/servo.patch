@@ -1,0 +1,158 @@
+Subject: [PATCH] servo: Cancel a fetch when the page cancels the body of its response
+
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index 7627f32ba5fa708ec0bf10a4b94e89f88f963b11..65349b58df2561c9187d8b36def8cbb09ee73a83 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
+ use std::rc::Rc;
+ use std::str::FromStr;
+ 
+@@ -11,6 +12,7 @@ use http::header::HeaderMap as HyperHeaders;
+ use hyper_serde::Serde;
+ use js::rust::{HandleObject, HandleValue};
+ use net_traits::http_status::HttpStatus;
++use net_traits::request::RequestId;
+ use net_traits::response::{
+     Response as NetTraitsResponse, ResponseBody, ResponseType as NetTraitsResponseType,
+ };
+@@ -63,6 +65,9 @@ pub(crate) struct Response {
+     /// The stream that receives network delivered bytes for Fetch responses.
+     /// This must remain stable even if `body_stream` is replaced by `tee()` branches during `clone()`.
+     fetch_body_stream: MutNullableDom<ReadableStream>,
++    /// The request of the fetch that `fetch_body_stream` belongs to.
++    #[no_trace]
++    fetch_request_id: Cell<Option<RequestId>>,
+     /// <https://fetch.spec.whatwg.org/#concept-internal-response>
+     /// The internal response of an opaque filtered response, without its body. The other
+     /// members of this object are the filtered view, and script must only ever see those.
+@@ -83,6 +88,7 @@ impl Response {
+             url_list: DomRefCell::new(vec![]),
+             body_stream: MutNullableDom::new(body_stream),
+             fetch_body_stream: MutNullableDom::new(body_stream),
++            fetch_request_id: Default::default(),
+             internal_response: DomRefCell::new(None),
+             internal_body_stream: Default::default(),
+         }
+@@ -107,21 +113,37 @@ impl Response {
+         cx: &mut js::context::JSContext,
+         global: &GlobalScope,
+     ) -> DomRoot<Response> {
++        let response = Self::new(cx, global);
+         // Step 14. of https://fetch.spec.whatwg.org/#concept-http-network-fetch
+         // Set up stream with byte reading support with pullAlgorithm set to
+         // pullAlgorithm, cancelAlgorithm set to cancelAlgorithm.
+         let stream = ReadableStream::new_with_external_underlying_byte_source(
+             cx,
+             global,
+-            UnderlyingSourceType::FetchResponse,
++            UnderlyingSourceType::FetchResponse(&response),
+         )
+         .expect("Failed to create ReadableStream with external underlying source");
+-        reflect_dom_object_with_proto(
+-            cx,
+-            Box::new(Response::new_inherited(Some(&stream))),
+-            global,
+-            None,
+-        )
++        response.body_stream.set(Some(&stream));
++        response.fetch_body_stream.set(Some(&stream));
++        response
++    }
++
++    pub(crate) fn set_fetch_request_id(&self, request_id: RequestId) {
++        self.fetch_request_id.set(Some(request_id));
++    }
++
++    /// The cancelAlgorithm of <https://fetch.spec.whatwg.org/#concept-http-network-fetch>
++    pub(crate) fn cancel_fetch(&self) {
++        // Step 1. Abort fetchParams’s controller with reason, given reason.
++        // Note: the controller is gone if the fetch is done.
++        if let Some(request_id) = self.fetch_request_id.get() &&
++            let Some(controller) = self
++                .global()
++                .fetch_group_mut()
++                .fetch_controller(&request_id)
++        {
++            controller.abort();
++        }
+     }
+ 
+     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {
+diff --git a/components/script/dom/stream/underlyingsourcecontainer.rs b/components/script/dom/stream/underlyingsourcecontainer.rs
+index f6474dc9f5a8abca6d80c88c528da73f2f7e676e..f76e1164ad0d5c4e879bb13162cf0240ee49da39 100644
+--- a/components/script/dom/stream/underlyingsourcecontainer.rs
++++ b/components/script/dom/stream/underlyingsourcecontainer.rs
+@@ -20,6 +20,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::messageport::MessagePort;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::response::Response;
+ use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeUnderlyingSource;
+ use crate::dom::stream::transformstream::TransformStream;
+ 
+@@ -30,7 +31,7 @@ use crate::dom::stream::transformstream::TransformStream;
+ enum UnderlyingSource {
+     Memory(usize),
+     Blob(usize),
+-    FetchResponse,
++    FetchResponse(Dom<Response>),
+     Js(JsUnderlyingSource, Heap<*mut JSObject>),
+     Tee(Dom<DefaultTeeUnderlyingSource>),
+     Transfer(Dom<MessagePort>),
+@@ -50,7 +51,9 @@ impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
+         match underlying_source_type {
+             UnderlyingSourceType::Memory(size) => UnderlyingSource::Memory(size),
+             UnderlyingSourceType::Blob(size) => UnderlyingSource::Blob(size),
+-            UnderlyingSourceType::FetchResponse => UnderlyingSource::FetchResponse,
++            UnderlyingSourceType::FetchResponse(response) => {
++                UnderlyingSource::FetchResponse(Dom::from_ref(response))
++            },
+             UnderlyingSourceType::Js(source) => {
+                 UnderlyingSource::Js(source.clone(), Heap::default())
+             },
+@@ -77,7 +80,7 @@ pub(crate) enum UnderlyingSourceType<'a> {
+     /// A blob as underlying source, with a known total size.
+     Blob(usize),
+     /// A fetch response as underlying source.
+-    FetchResponse,
++    FetchResponse(&'a Response),
+     /// A struct representing a JS object as underlying source,
+     /// and the actual JS object for use as `thisArg` in callbacks.
+     Js(&'a JsUnderlyingSource),
+@@ -100,7 +103,7 @@ impl UnderlyingSourceType<'_> {
+             self,
+             UnderlyingSourceType::Memory(_) |
+                 UnderlyingSourceType::Blob(_) |
+-                UnderlyingSourceType::FetchResponse |
++                UnderlyingSourceType::FetchResponse(_) |
+                 UnderlyingSourceType::Transfer(_)
+         )
+     }
+@@ -200,6 +203,10 @@ impl UnderlyingSourceContainer {
+                 // Call the cancel algorithm for the appropriate branch.
+                 tee_underlyin_source.cancel_algorithm(cx, reason)
+             },
++            UnderlyingSource::FetchResponse(response) => {
++                response.cancel_fetch();
++                None
++            },
+             _ => None,
+         }
+     }
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index 4e56fd0e11b78c23ad7ce4e5dc7dadd5271ed4d4..41da582cd714343aebbe80f95afd56e40e761e17 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -366,6 +366,7 @@ pub(crate) fn Fetch(
+     // Step 3. Let request be requestObject’s request.
+     let request = request_object.request().clone();
+     let request_id = request.id;
++    response.set_fetch_request_id(request_id);
+ 
+     // Step 4. If requestObject’s signal is aborted, then:
+     let signal = request_object.Signal();
