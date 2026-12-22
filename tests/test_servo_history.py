@@ -130,7 +130,8 @@ class HistoryTests(unittest.TestCase):
     def test_history_resolution_is_explicit_and_digest_checked(self):
         pins = previous_pins()
         file = next(iter(pins["patches"][0]["files"].values()))
-        original = patch_bytes(pins, file)
+        original = b"historical patch fixture\n"
+        pins["patch_sha256"][file] = hashlib.sha256(original).hexdigest()
         target = self.directory / file
         target.parent.mkdir(parents=True)
         target.write_bytes(original + b" ")
