@@ -350,4 +350,3 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [argumentobjectroot](focused/argumentobjectroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [collectionattributes](focused/collectionattributes.json.gz) | 232 / 457 (50.77%) | 232 / 457 (50.77%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [containershorthand](focused/containershorthand.json.gz) | 228 / 353 (64.59%) | 238 / 353 (67.42%) | 10 | 0 | 3 | 0 | 63 | 0 | 0 | 0 |
-| [smallcaps](focused/smallcaps.json.gz) | 314 / 428 (73.36%) | 323 / 428 (75.47%) | 9 | 0 | 7 | 0 | 2 | 0 | 0 | 0 |
