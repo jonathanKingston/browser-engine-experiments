@@ -1,0 +1,596 @@
+Subject: [PATCH] servo: Shape small caps with font features
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 492dcc7a68f6c79846d5349b59aa12f3c6d004c1..5fec8c3e57c4f8d8291891a0b9288cb756f6dabc 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8705,6 +8705,7 @@ dependencies = [
+  "num-traits",
+  "parking_lot",
+  "read-fonts",
++ "rustc-hash 2.1.4",
+  "serde",
+  "servo-base",
+  "servo-malloc-size-of",
+@@ -8870,6 +8871,7 @@ dependencies = [
+  "encoding_rs",
+  "euclid",
+  "font-types",
++ "harfrust",
+  "hashlink",
+  "headers",
+  "http",
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 8852daec304725299621d4e620b96c0117bfcc3f..88d415b5c957715c84030cbc428176f36d68d6a3 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -14,7 +14,7 @@ use bitflags::bitflags;
+ use euclid::default::Rect;
+ use euclid::num::Zero;
+ use font_types::{BigEndian, F48Dot16, NameId};
+-use fonts_traits::tag::{CBDT, COLR, ITAL, SBIX, SLNT, WDTH, WGHT};
++use fonts_traits::tag::{CBDT, COLR, ITAL, SBIX, SLNT, SMCP, WDTH, WGHT};
+ use fonts_traits::{FontDescriptor, FontFaceRuleInfo, FontTemplateDescriptor, SkrifaFont};
+ use hashlink::LruCache;
+ use icu_locale_core::subtags::Language;
+@@ -61,6 +61,7 @@ use crate::{
+     EmojiPresentationPreference, FallbackFontSelectionOptions, FontContext, FontData,
+     FontDataAndIndex, FontDataError, FontIdentifier, FontTemplateRef, FontTemplateRefMethods,
+     GlyphId, LocalFontIdentifier, ShapedText, Shaper, compute_used_font_features,
++    unicode_script_to_iso15924_tag,
+ };
+ 
+ pub const LAST_RESORT_GLYPH_ADVANCE: FractionalPixel = 10.0;
+@@ -370,11 +371,6 @@ pub struct Font {
+     /// writing modes.
+     font_instance_key: RwLock<FxHashMap<(PainterId, FontInstanceFlags), FontInstanceKey>>,
+ 
+-    /// If this is a synthesized small caps font, then this font reference is for
+-    /// the version of the font used to replace lowercase ASCII letters. It's up
+-    /// to the consumer of this font to properly use this reference.
+-    pub(crate) synthesized_small_caps: Option<FontRef>,
+-
+     /// Whether or not this font supports color bitmaps or a COLR table. This is
+     /// essentially equivalent to whether or not we use it for emoji presentation.
+     /// This is cached, because getting table data is expensive.
+@@ -388,6 +384,10 @@ pub struct Font {
+ 
+     /// Whether or not synthetic oblique is applied to this font.
+     synthetic_oblique: bool,
++
++    /// If this font does not support OpenType small caps, then this field holds a cached
++    /// font which is used to render synthesized small caps.
++    synthetic_small_caps_font: OnceLock<Option<FontRef>>,
+ }
+ 
+ /// An error indicating that the `name` table contained no usable family names.
+@@ -428,7 +428,6 @@ impl Font {
+         template: FontTemplateRef,
+         descriptor: FontDescriptor,
+         data: Option<FontData>,
+-        synthesized_small_caps: Option<FontRef>,
+         skrifa_font_cache: &SkrifaFontCache,
+     ) -> Result<Font, &'static str> {
+         let mut handle =
+@@ -498,10 +497,10 @@ impl Font {
+             shaper: OnceLock::new(),
+             cached_shape_data: Default::default(),
+             font_instance_key: Default::default(),
+-            synthesized_small_caps,
+             has_color_bitmap_or_colr_table: OnceLock::new(),
+             family_name: Default::default(),
+             synthetic_oblique,
++            synthetic_small_caps_font: OnceLock::new(),
+         })
+     }
+ 
+@@ -1315,6 +1314,27 @@ impl Font {
+     pub fn synthetic_oblique(&self) -> bool {
+         self.synthetic_oblique
+     }
++
++    pub(crate) fn needs_synthetic_small_caps(&self, script: Script) -> bool {
++        self.descriptor.variant == font_variant_caps::T::SmallCaps &&
++            self.descriptor.synthesis_small_caps != FontSynthesis::None &&
++            !self
++                .skrifa_font()
++                .supports_open_type_feature(unicode_script_to_iso15924_tag(script), SMCP)
++    }
++
++    pub(crate) fn synthetic_small_caps_font(&self, font_context: &FontContext) -> Option<FontRef> {
++        const SMALL_CAPS_SCALE_FACTOR: f32 = 0.8; // Matches Firefox (see gfxFont.h)
++
++        self.synthetic_small_caps_font
++            .get_or_init(|| {
++                let mut small_caps_descriptor = self.descriptor.clone();
++                small_caps_descriptor.pt_size =
++                    self.descriptor.pt_size.scale_by(SMALL_CAPS_SCALE_FACTOR);
++                font_context.font(self.template.clone(), &small_caps_descriptor)
++            })
++            .clone()
++    }
+ }
+ 
+ /// This is a port of `SynthesizeVerticalMetricFromHorizontalMetric` from Gecko.
+@@ -1412,9 +1432,7 @@ struct ShapeCacheEntry {
+ impl Font {
+     #[servo_tracing::instrument(name = "Font::shape_text", skip_all)]
+     pub fn shape_text(&self, text: &str, options: &ShapingOptions) -> Arc<ShapedText> {
+-        let font_features: Box<[(Tag, u32)]> =
+-            compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
+-                .collect();
++        let font_features: Box<[(Tag, u32)]> = compute_used_font_features(self, options).collect();
+ 
+         let mut lookup_key = None;
+         if text.len() <= MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH {
+@@ -1475,19 +1493,8 @@ impl Font {
+                 return *glyph;
+             }
+         }
+-        let codepoint = match self.descriptor.variant {
+-            font_variant_caps::T::SmallCaps => codepoint.to_ascii_uppercase(),
+-            font_variant_caps::T::Normal => codepoint,
+-            // The other values are behind `layout.css.font-variant-caps.all-values.enabled`
+-            // which Servo does not enable, so they are never parsed.
+-            font_variant_caps::T::AllSmallCaps |
+-            font_variant_caps::T::PetiteCaps |
+-            font_variant_caps::T::AllPetiteCaps |
+-            font_variant_caps::T::Unicase |
+-            font_variant_caps::T::TitlingCaps => unreachable!(),
+-        };
+-        let glyph_index = self.handle.glyph_index(codepoint);
+ 
++        let glyph_index = self.handle.glyph_index(codepoint);
+         let mut cache = self.cached_shape_data.write();
+         cache.glyph_indices.insert(codepoint, glyph_index);
+         glyph_index
+@@ -1653,11 +1660,15 @@ impl FontGroup {
+ 
+         let options = FallbackFontSelectionOptions::new(codepoint, next_codepoint, language);
+ 
+-        let should_look_for_small_caps = self.descriptor.variant == font_variant_caps::T::SmallCaps &&
+-            options.character.is_ascii_lowercase();
++        let script_for_small_caps = (self.descriptor.variant == font_variant_caps::T::SmallCaps)
++            .then(|| Script::from(options.character));
++        let should_synthesize_small_caps = |font: &FontRef| {
++            script_for_small_caps.is_some_and(|script| font.needs_synthetic_small_caps(script))
++        };
++
+         let font_or_synthesized_small_caps = |font: FontRef| {
+-            if should_look_for_small_caps && font.synthesized_small_caps.is_some() {
+-                return font.synthesized_small_caps.clone();
++            if should_synthesize_small_caps(&font) {
++                return font.synthetic_small_caps_font(font_context);
+             }
+             Some(font)
+         };
+@@ -1673,7 +1684,13 @@ impl FontGroup {
+                 },
+                 _ => {},
+             }
+-            font.has_glyph_for(options.character)
++            if !should_synthesize_small_caps(font) {
++                return font.has_glyph_for(options.character);
++            }
++            options
++                .character
++                .to_uppercase()
++                .all(|character| font.has_glyph_for(character))
+         };
+ 
+         let char_in_template =
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index 68bd741eb5f0eee2c4b1eabe056697119c636ac6..f9737c4dd0aa56f60428286ff161dd8ad1e546eb 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -38,7 +38,6 @@ use servo_config::pref;
+ use servo_url::ServoUrl;
+ use skrifa::font::Blob;
+ use style::Atom;
+-use style::computed_values::font_variant_caps::T as FontVariantCaps;
+ use style::font_face::{
+     FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source, SourceList, UrlSource,
+ };
+@@ -66,8 +65,6 @@ use crate::font_store::{CrossThreadFontStore, FontStore};
+ use crate::system_font_service_proxy::SystemFontServiceProxy;
+ use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
+ 
+-static SMALL_CAPS_SCALE_FACTOR: f32 = 0.8; // Matches FireFox (see gfxFont.h)
+-
+ #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
+ pub(crate) struct FontParameters {
+     pub(crate) font_key: FontKey,
+@@ -325,36 +322,6 @@ impl FontContext {
+         font_template: FontTemplateRef,
+         font_descriptor: &FontDescriptor,
+     ) -> Option<FontRef> {
+-        self.get_font_maybe_synthesizing_small_caps(
+-            font_template,
+-            font_descriptor,
+-            true, /* synthesize_small_caps */
+-        )
+-    }
+-
+-    fn get_font_maybe_synthesizing_small_caps(
+-        &self,
+-        font_template: FontTemplateRef,
+-        font_descriptor: &FontDescriptor,
+-        synthesize_small_caps: bool,
+-    ) -> Option<FontRef> {
+-        // TODO: (Bug #3463): Currently we only support fake small-caps
+-        // painting. We should also support true small-caps (where the
+-        // font supports it) in the future.
+-        let synthesized_small_caps_font =
+-            if font_descriptor.variant == FontVariantCaps::SmallCaps && synthesize_small_caps {
+-                let mut small_caps_descriptor = font_descriptor.clone();
+-                small_caps_descriptor.pt_size =
+-                    font_descriptor.pt_size.scale_by(SMALL_CAPS_SCALE_FACTOR);
+-                self.get_font_maybe_synthesizing_small_caps(
+-                    font_template.clone(),
+-                    &small_caps_descriptor,
+-                    false, /* synthesize_small_caps */
+-                )
+-            } else {
+-                None
+-            };
+-
+         let cache_key = FontCacheKey {
+             font_identifier: font_template.identifier().to_owned(),
+             font_descriptor: font_descriptor.clone(),
+@@ -392,11 +359,7 @@ impl FontContext {
+         // TODO: Inserting `None` into the cache here is a bit bogus. Instead we should somehow
+         // mark this template as invalid so it isn't tried again.
+         let font = self
+-            .create_font(
+-                font_template,
+-                font_descriptor.to_owned(),
+-                synthesized_small_caps_font,
+-            )
++            .create_font(font_template, font_descriptor.to_owned())
+             .ok();
+ 
+         let font = if is_shareable_system_font {
+@@ -467,13 +430,11 @@ impl FontContext {
+         &self,
+         font_template: FontTemplateRef,
+         font_descriptor: FontDescriptor,
+-        synthesized_small_caps: Option<FontRef>,
+     ) -> Result<FontRef, &'static str> {
+         Ok(FontRef(Arc::new(Font::new(
+             font_template.clone(),
+             font_descriptor,
+             self.get_font_data(&font_template.identifier()),
+-            synthesized_small_caps,
+             &self.skrifa_font_cache,
+         )?)))
+     }
+diff --git a/components/fonts/shapers/harfrust.rs b/components/fonts/shapers/harfrust.rs
+index 5f80cc4e5a105f293ec40308d3906a5304351385..b28eca36f6ec76f77b4d56311a1f6b3fea29ac7d 100644
+--- a/components/fonts/shapers/harfrust.rs
++++ b/components/fonts/shapers/harfrust.rs
+@@ -138,7 +138,7 @@ impl Shaper {
+         } else {
+             harfrust::Direction::LeftToRight
+         };
+-        let script_tag = Tag::from_u32(unicode_script_to_iso15924_tag(options.script));
++        let script_tag = unicode_script_to_iso15924_tag(options.script);
+         let script = Script::from_iso15924_tag(script_tag);
+         let language = match options.language_override {
+             Some(language_override) => Language::from_tag(language_override),
+@@ -167,7 +167,19 @@ impl Shaper {
+         buffer.set_direction(direction);
+         buffer.set_script(script);
+         buffer.set_language(language);
+-        buffer.push_str(text);
++
++        if font.needs_synthetic_small_caps(options.script) {
++            // When using synthetic small caps, we modify the text sent to the HarfRust buffer, but
++            // ensuring that when a character maps to multiple characters, all of the mapped
++            // characters have the same cluster index.
++            for (index, character) in text.char_indices() {
++                for uppercase_character in character.to_uppercase() {
++                    buffer.push(uppercase_character as u32, index as u32);
++                }
++            }
++        } else {
++            buffer.push_str(text);
++        }
+ 
+         let font_funcs = FontFuncs { font };
+         let shaper_font = ShaperFont::new(&self.skrifa_font)
+diff --git a/components/fonts/shapers/mod.rs b/components/fonts/shapers/mod.rs
+index da931d4dd6eb19fec72e1de267bcad6e802d6e9b..efda5dfa8efc5c75b6966cf76fc373f5ef5d1f0d 100644
+--- a/components/fonts/shapers/mod.rs
++++ b/components/fonts/shapers/mod.rs
+@@ -4,17 +4,19 @@
+ 
+ use app_units::Au;
+ use euclid::default::Point2D;
+-use fonts_traits::FontFaceRuleInfo;
+ use fonts_traits::tag::{
+     AFRC, CALT, CLIG, CWSH, DLIG, FRAC, FWID, HIST, HLIG, JP04, JP78, JP83, JP90, KERN, LIGA, LNUM,
+-    NALT, ONUM, ORDN, ORNM, PNUM, PWID, RUBY, SALT, SMPL, SUBS, SUPS, SWSH, TNUM, TRAD, VKRN, ZERO,
++    NALT, ONUM, ORDN, ORNM, PNUM, PWID, RUBY, SALT, SMCP, SMPL, SUBS, SUPS, SWSH, TNUM, TRAD, VKRN,
++    ZERO,
+ };
+ use read_fonts::types::Tag;
+ use smallvec::SmallVec;
+ use style::computed_values::font_variant_position::T as FontVariantPosition;
+-use style::values::computed::{FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric};
++use style::values::computed::{
++    FontVariantCaps, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
++};
+ 
+-use crate::{GlyphId, ShapingFlags, ShapingOptions};
++use crate::{Font, GlyphId, ShapingFlags, ShapingOptions};
+ 
+ mod harfrust;
+ pub(crate) use harfrust::Shaper;
+@@ -32,9 +34,9 @@ const HIGHEST_DEFINED_STYLESET_INDEX: u32 = 20;
+ /// > OpenType currently defines cv01 through cv99
+ const HIGHEST_DEFINED_CHARACTER_VARIANT_INDEX: u32 = 99;
+ 
+-/// Utility function to convert a `unicode_script::Script` enum into the corresponding `c_uint` tag that
+-/// harfbuzz uses to represent unicode scipts.
+-fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
++/// Utility function to convert a `unicode_script::Script` enum into the corresponding [`Tag`] that
++/// HarfRust uses to represent Unicode scripts.
++pub(crate) fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> Tag {
+     let bytes: [u8; 4] = match script {
+         unicode_script::Script::Unknown => *b"Zzzz",
+         _ => {
+@@ -43,7 +45,7 @@ fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
+         },
+     };
+ 
+-    u32::from_be_bytes(bytes)
++    Tag::new(&bytes)
+ }
+ 
+ #[derive(Debug, PartialEq)]
+@@ -76,9 +78,11 @@ pub(crate) trait GlyphShapingResult {
+ /// The order of precedence for resolving font-specific font feature properties is specified in
+ /// <https://drafts.csswg.org/css-fonts-4/#apply-font-matching-variations>.
+ pub(crate) fn compute_used_font_features(
++    font: &Font,
+     options: &ShapingOptions,
+-    font_face_rule: Option<&FontFaceRuleInfo>,
+ ) -> impl Iterator<Item = (Tag, u32)> {
++    let template = font.template.borrow();
++    let font_face_rule = template.font_face_rule.as_deref();
+     let mut features: SmallVec<[(Tag, u32); 8]> = SmallVec::new();
+ 
+     let mut add_feature = |tag, value| match features.iter_mut().find(|(set, _)| *set == tag) {
+@@ -110,6 +114,10 @@ pub(crate) fn compute_used_font_features(
+     // Step 10. Font features implied by the value of the font-variant property,
+     // the related font-variant subproperties and any other CSS property that uses
+     // OpenType features (e.g. the font-kerning property) are applied.
++    if font.descriptor.variant == FontVariantCaps::SmallCaps {
++        add_feature(SMCP, 1);
++    }
++
+     if options.ligatures == FontVariantLigatures::NONE {
+         add_feature(LIGA, 0);
+         add_feature(CLIG, 0);
+diff --git a/components/fonts/tests/font_context.rs b/components/fonts/tests/font_context.rs
+index 467b5e7460e5b901a8e4e08395bec238c731d95f..db8295c180ce27814f759c3cc5b80f1b8e08ab21 100644
+--- a/components/fonts/tests/font_context.rs
++++ b/components/fonts/tests/font_context.rs
+@@ -338,6 +338,7 @@ mod font_context {
+             variation_settings: vec![],
+             synthesis_weight: FontSynthesis::Auto,
+             synthesis_style: FontSynthesisStyle::Auto,
++            synthesis_small_caps: FontSynthesis::Auto,
+             optical_sizing: FontOpticalSizing::Auto,
+         };
+ 
+diff --git a/components/malloc_size_of/Cargo.toml b/components/malloc_size_of/Cargo.toml
+index be7a82de666a8e79a45aabb66054dfc39442cb92..5775884d4bacb8ade2aa8bb49f04e64c8fe60901 100644
+--- a/components/malloc_size_of/Cargo.toml
++++ b/components/malloc_size_of/Cargo.toml
+@@ -23,6 +23,7 @@ data-url = { workspace = true }
+ encoding_rs = { workspace = true }
+ euclid = { workspace = true }
+ font-types = { workspace = true }
++harfrust = { workspace = true }
+ hashlink = { workspace = true }
+ headers = { workspace = true }
+ http = { workspace = true }
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index 5f479e49a106ac3e0a662ce6c612f1758a68fd33..bca44499cee8ff4202b8829ab01a6b105294690f 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1350,6 +1350,7 @@ malloc_size_of_is_0!(content_security_policy::PolicySource);
+ malloc_size_of_is_0!(content_security_policy::sandboxing_directive::SandboxingFlagSet);
+ malloc_size_of_is_0!(encoding_rs::Decoder);
+ malloc_size_of_is_0!(font_types::Tag);
++malloc_size_of_is_0!(harfrust::ShapePlan);
+ malloc_size_of_is_0!(http::StatusCode);
+ malloc_size_of_is_0!(http::Method);
+ malloc_size_of_is_0!(icu_locale_core::subtags::Language);
+@@ -1362,7 +1363,7 @@ malloc_size_of_is_0!(resvg::usvg::fontdb::Style);
+ malloc_size_of_is_0!(resvg::usvg::fontdb::Weight);
+ malloc_size_of_is_0!(resvg::usvg::fontdb::Stretch);
+ malloc_size_of_is_0!(resvg::usvg::fontdb::Language);
+-// The Skrifa font type isn't zero-sized, but it's opaque to us, so
++// The Skrifa `Font` type isn't zero-sized, but it's opaque to us, so
+ // we cannot effectively measure it.
+ malloc_size_of_is_0!(skrifa::Font);
+ malloc_size_of_is_0!(std::num::NonZeroU16);
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index 42cf6e0218eff0ebf65fa4804885f940a23f445c..87496d88119048b5f4a7b4b35f5ad11069a502a3 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -2710,17 +2710,7 @@ impl UnshapedTextRun<'_> {
+     }
+ 
+     fn script_and_font_compatible(&self, script: Script, other_font: &Option<FontRef>) -> bool {
+-        if self.script != script {
+-            return false;
+-        }
+-
+-        match (&self.font, other_font) {
+-            (Some(font_a), Some(font_b)) => {
+-                font_a == font_b || *font_a.identifier() == *font_b.identifier()
+-            },
+-            (None, None) => true,
+-            _ => false,
+-        }
++        self.script == script && self.font == *other_font
+     }
+ 
+     fn into_shaped_text_run(self, previous_advance: f32) -> Option<TextRun> {
+diff --git a/components/script/event_loop/svg_font.rs b/components/script/event_loop/svg_font.rs
+index b82adf20494de2af9a7de59fef5e92ee13fc8c69..227e171d81beedbe07707d4bf9d5bc15fe9c5708 100644
+--- a/components/script/event_loop/svg_font.rs
++++ b/components/script/event_loop/svg_font.rs
+@@ -151,6 +151,7 @@ fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
+         variation_settings,
+         synthesis_weight: FontSynthesis::Auto,
+         synthesis_style: FontSynthesisStyle::Auto,
++        synthesis_small_caps: FontSynthesis::Auto,
+         optical_sizing: FontOpticalSizing::Auto,
+     }
+ }
+@@ -165,6 +166,7 @@ fn fallback_descriptor() -> FontDescriptor {
+         variation_settings: vec![],
+         synthesis_weight: FontSynthesis::Auto,
+         synthesis_style: FontSynthesisStyle::Auto,
++        synthesis_small_caps: FontSynthesis::Auto,
+         optical_sizing: FontOpticalSizing::Auto,
+     }
+ }
+diff --git a/components/shared/fonts/Cargo.toml b/components/shared/fonts/Cargo.toml
+index e6e280c0a5c3ef9a5aaa1722ace9107aa9635f8d..ba81b526cc643c4cab088bde8ea61f86ab23592a 100644
+--- a/components/shared/fonts/Cargo.toml
++++ b/components/shared/fonts/Cargo.toml
+@@ -26,6 +26,7 @@ num-traits = { workspace = true }
+ parking_lot = { workspace = true }
+ profile_traits = { workspace = true }
+ read-fonts = { workspace = true }
++rustc-hash = { workspace = true }
+ serde = { workspace = true }
+ servo_arc = { workspace = true }
+ servo-base = { workspace = true }
+diff --git a/components/shared/fonts/font_descriptor.rs b/components/shared/fonts/font_descriptor.rs
+index a6d4b6d853038a9f95981477801a6914a719fdf2..60713b2091cd786c61cba5e98715508c5bdf0a70 100644
+--- a/components/shared/fonts/font_descriptor.rs
++++ b/components/shared/fonts/font_descriptor.rs
+@@ -36,6 +36,7 @@ pub struct FontDescriptor {
+     pub variation_settings: Vec<FontVariation>,
+     pub synthesis_weight: FontSynthesis,
+     pub synthesis_style: FontSynthesisStyle,
++    pub synthesis_small_caps: FontSynthesis,
+     pub optical_sizing: FontOpticalSizing,
+ }
+ 
+@@ -60,6 +61,7 @@ impl<'a> From<&'a FontStyleStruct> for FontDescriptor {
+             variation_settings,
+             synthesis_weight: style.font_synthesis_weight,
+             synthesis_style: style.font_synthesis_style,
++            synthesis_small_caps: style.font_synthesis_small_caps,
+             optical_sizing: style.font_optical_sizing,
+         }
+     }
+diff --git a/components/shared/fonts/lib.rs b/components/shared/fonts/lib.rs
+index 69febb8ea7f022fe0ba3ab4c1f8125b55ef285bf..9f501bae90c166377b2aa54d2888ac03f8cda21c 100644
+--- a/components/shared/fonts/lib.rs
++++ b/components/shared/fonts/lib.rs
+@@ -20,10 +20,14 @@ pub use font_template::*;
+ use fontsan::TableAction;
+ use malloc_size_of_derive::MallocSizeOf;
+ pub use memmap2::Mmap;
+-use read_fonts::{FontRef, ReadError};
++use parking_lot::RwLock;
++use read_fonts::tables::layout::ScriptTags;
++use read_fonts::{FontRef, ReadError, TableProvider};
++use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+ use servo_arc::Arc as ServoArc;
+ use servo_base::generic_channel::GenericSharedMemory;
++use skrifa::Tag;
+ use skrifa::font::Source;
+ use style::font_face::Descriptors;
+ use style::stylesheets::LockedFontFaceRule;
+@@ -34,8 +38,11 @@ pub use system_font_service_proxy::*;
+ pub struct SkrifaFont {
+     font: skrifa::Font,
+     /// A cache of [`harfrust::ShapePlan`]s to avoid having to continually rebuild them.
+-    #[ignore_malloc_size_of = "Conditional compilation makes this a bit annoying."]
+-    shape_plans: parking_lot::RwLock<Vec<Arc<harfrust::ShapePlan>>>,
++    #[conditional_malloc_size_of]
++    shape_plans: RwLock<Vec<Arc<harfrust::ShapePlan>>>,
++    /// A cache of supported OpenType features from this font, keyed by the script tag and the
++    /// feature tag.
++    supported_features: RwLock<FxHashMap<(Tag, Tag), bool>>,
+ }
+ 
+ impl SkrifaFont {
+@@ -44,6 +51,7 @@ impl SkrifaFont {
+             Self {
+                 font: skrifa::Font::new(source, index)?,
+                 shape_plans: Default::default(),
++                supported_features: Default::default(),
+             }
+             .into(),
+         )
+@@ -73,6 +81,39 @@ impl SkrifaFont {
+         cache.push(plan.clone());
+         plan
+     }
++
++    /// Returns `None` when table data is missing.
++    fn supports_open_type_feature_inner(&self, script_tag: Tag, feature_tag: Tag) -> Option<bool> {
++        let gsub = self.font.tables().gsub().ok()?;
++        let script_list = gsub.script_list().ok()?;
++        let feature_list = gsub.feature_list().ok()?;
++        let script_tags = ScriptTags::from_unicode(script_tag);
++        let selected_script = script_list.select(&script_tags)?;
++        let script = script_list.get(selected_script.index).ok()?;
++        let lang_sys = script.default_lang_sys()?.ok()?;
++
++        Some(
++            lang_sys
++                .feature_index_for_tag(&feature_list, feature_tag)
++                .is_some(),
++        )
++    }
++
++    /// Whether or not the script represented by the given `script_tag` supports the feature
++    /// represented by the given `feature_tag` in this font. For example, whether or not a given
++    /// script supports the `SMCP` small caps feature.
++    pub fn supports_open_type_feature(&self, script_tag: Tag, feature_tag: Tag) -> bool {
++        let key = (script_tag, feature_tag);
++        if let Some(supported) = self.supported_features.read().get(&key) {
++            return *supported;
++        }
++
++        let supported = self
++            .supports_open_type_feature_inner(script_tag, feature_tag)
++            .unwrap_or(false);
++        self.supported_features.write().insert(key, supported);
++        supported
++    }
+ }
+ 
+ impl From<skrifa::Font> for SkrifaFont {
+@@ -80,6 +121,7 @@ impl From<skrifa::Font> for SkrifaFont {
+         Self {
+             font,
+             shape_plans: Default::default(),
++            supported_features: Default::default(),
+         }
+     }
+ }
+diff --git a/components/shared/fonts/tag.rs b/components/shared/fonts/tag.rs
+index 73d9cb8c8553cc0412ad69ef9ca7ee2be3e0f3a5..2adcd759b6f068d77972f179fc4f85d881a7e480 100644
+--- a/components/shared/fonts/tag.rs
++++ b/components/shared/fonts/tag.rs
+@@ -38,6 +38,7 @@ pub const RUBY: Tag = Tag::new(b"ruby");
+ pub const SALT: Tag = Tag::new(b"salt");
+ pub const SBIX: Tag = Tag::new(b"sbix");
+ pub const SLNT: Tag = Tag::new(b"slnt");
++pub const SMCP: Tag = Tag::new(b"smcp");
+ pub const SMPL: Tag = Tag::new(b"smpl");
+ pub const SUBS: Tag = Tag::new(b"subs");
+ pub const SUPS: Tag = Tag::new(b"sups");
