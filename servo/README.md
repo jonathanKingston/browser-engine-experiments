@@ -884,6 +884,7 @@ The [original trees](previous.json) also preserve replay of the first 159 patch 
 821. **Share the editing color override between backColor and hiliteColor.** Keep the selection’s background color available through either command after inserting HTML at the caret.
 822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
+824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1163,6 +1164,27 @@ The [font timing repeat](results/batches/startingstyleexperimentalautospace-stru
 The precommit traversal test involving window.stop lost an assertion in the first frame removal run. Three isolated pairs passed on both builds. A nowrap assertion varied during the button run and kept its prior result in all three repeats.
 
 The [focused table](results/focused.md) uses the standard runner preferences. Script-driven Web Animations remain behind their own preference. Diagnostics that force that preference are excluded from both the focused and full scores.
+
+### Live collections and attribute writes
+
+[Issue #92](https://github.com/jonathanKingston/browser-engine-experiments/issues/92) reported that upstream Servo makes a loop over a live `HTMLCollection` quadratic when each iteration writes an attribute. Every attribute change revved the version of each inclusive ancestor. That cleared the cached length and cursor of every collection rooted above the element. Stage 824 keeps the node version for tree changes and the other existing callers. Attribute writes update three counters on the document instead: `class`, `id` or `name`, and any attribute. Each `CollectionFilter` names the counter it depends on. Tag name, `*`, `children` and `options` collections depend on the tree alone. Class collections compare the `class` counter. The document and window named getters compare the `id` and `name` counter. Form `elements`, `selectedOptions` and the collections built from static functions, such as `links`, keep invalidating on any attribute change. Adopting a node into another document revs its subtree, so a collection never compares counters from two documents. XPath iterators compare the tree version and the any-attribute counter, so attribute changes still invalidate them. Attribute writes on connected SVG elements still rev the tree version for any enclosing SVG image.
+
+The [benchmark](bench/collection-attributes.html) builds 4,000 spans and writes one attribute on each while indexing a collection. A fragment such as `#tag-attr` runs one case. Without one the page runs every case once. First it prints `COLLECTION_CHECK` for 34 checks that collections still update. These cover class changes, named getters, form owners and input types, select options and selectedness, `links`, insertions, removals, adoption and XPath invalidation. Both builds and Chromium pass all 34. Run release builds as `servoshell --headless --exit --temporary-storage --enable-experimental-web-platform-features`. The table gives medians in milliseconds from ten interleaved launches per build on a 4-vCPU Linux x86_64 machine. Chromium 158 ran the same page ten times on the same machine through Playwright.
+
+| Case | Stage 823 | Stage 824 | Chromium 158 |
+| --- | ---: | ---: | ---: |
+| `getElementsByTagName`, `setAttribute` | 1,091.3 | 5.5 | 1.9 |
+| `getElementsByTagName`, `className` | 1,166.3 | 6.5 | 2.1 |
+| `getElementsByTagName`, `style.color` | 1,180.2 | 9.3 | 3.0 |
+| `getElementsByClassName`, `setAttribute` | 1,282.6 | 7.1 | 1.8 |
+| `children`, `setAttribute` | 277.3 | 5.3 | 1.6 |
+| `childNodes`, `setAttribute` | 5.6 | 5.3 | 1.6 |
+| Array, `setAttribute` | 4.7 | 4.4 | 1.2 |
+| `getElementsByTagName`, read only | 1.4 | 1.3 | 0.8 |
+
+Each collection loop now costs about the same as the array control on the same build. The remaining gap to Chromium is the cost of the attribute write itself. The issue's Firefox 162 figures, from a similar page, range from 0.6 to 4.6 ms.
+
+The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
 
 ### Source formatting and measured revisions
 
