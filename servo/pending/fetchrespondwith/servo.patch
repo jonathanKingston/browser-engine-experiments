@@ -1,0 +1,443 @@
+Subject: [PATCH] servo: Dispatch fetch events and accept a response from respondWith()
+
+diff --git a/components/script/dom/serviceworker/extendableevent.rs b/components/script/dom/serviceworker/extendableevent.rs
+index b7bdc4d16181f33b56a82b121db9587defb14e09..eaf0abd1a6ab5b93375778e38506a01949dbb77b 100644
+--- a/components/script/dom/serviceworker/extendableevent.rs
++++ b/components/script/dom/serviceworker/extendableevent.rs
+@@ -170,8 +170,7 @@ impl ExtendableEvent {
+         // Note: the handler below keeps the event alive for as long as the promise can settle.
+ 
+         // Step 4. Increment event’s pending promises count by one.
+-        self.pending_promises_count
+-            .set(self.pending_promises_count.get() + 1);
++        self.increment_pending_promises_count();
+ 
+         // Step 5. Upon fulfillment or rejection of promise, queue a microtask.
+         let handler = PromiseNativeHandler::new(
+@@ -190,8 +189,14 @@ impl ExtendableEvent {
+         Ok(())
+     }
+ 
++    /// Keep this event active until a matching call to [`Self::lifetime_promise_settled`].
++    pub(crate) fn increment_pending_promises_count(&self) {
++        self.pending_promises_count
++            .set(self.pending_promises_count.get() + 1);
++    }
++
+     /// Step 5 of <https://w3c.github.io/ServiceWorker/#extendableevent-add-lifetime-promise>
+-    fn lifetime_promise_settled(&self) {
++    pub(crate) fn lifetime_promise_settled(&self) {
+         // Step 5.1. Decrement event’s pending promises count by one.
+         self.pending_promises_count
+             .set(self.pending_promises_count.get() - 1);
+diff --git a/components/script/dom/serviceworker/fetchevent.rs b/components/script/dom/serviceworker/fetchevent.rs
+index d8db760a4edb9b27b919b82587307f7e02dccf78..4ed34765b31446f7bb4421611cb693c6580f4773 100644
+--- a/components/script/dom/serviceworker/fetchevent.rs
++++ b/components/script/dom/serviceworker/fetchevent.rs
+@@ -2,27 +2,63 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++use std::rc::Rc;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+-use js::rust::HandleObject;
++use js::realm::CurrentRealm;
++use js::rust::{HandleObject, HandleValue};
++use net_traits::service_workers::{ServiceWorkerFetch, ServiceWorkerFetchResponse};
++use script_bindings::cell::DomRefCell;
++use script_bindings::conversions::root_from_handlevalue;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
++use servo_base::generic_channel::GenericCallback;
++use servo_constellation_traits::ExtendableEventKind;
+ use stylo_atoms::Atom;
+ 
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::codegen::Bindings::ExtendableEventBinding::ExtendableEventMethods;
+ use crate::dom::bindings::codegen::Bindings::FetchEventBinding::{
+     FetchEventInit, FetchEventMethods,
+ };
+-use crate::dom::bindings::error::Fallible;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::event::Event;
+ use crate::dom::extendableevent::ExtendableEvent;
++use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::request::Request;
++use crate::dom::response::Response;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ 
++/// The reactions to the promise passed to
++/// <https://w3c.github.io/ServiceWorker/#fetch-event-respondwith>.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct RespondWithHandler {
++    event: Dom<FetchEvent>,
++    rejected: bool,
++}
++
++impl Callback for RespondWithHandler {
++    fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
++        if self.rejected {
++            // Upon rejection of r: Set event’s respond-with error flag.
++            self.event
++                .respond(cx, ServiceWorkerFetchResponse::NetworkError);
++        } else {
++            self.event.respond_with_value(cx, value);
++        }
++    }
++}
++
+ /// <https://w3c.github.io/ServiceWorker/#fetchevent-interface>
+ #[dom_struct]
+ pub(crate) struct FetchEvent {
+@@ -35,6 +71,15 @@ pub(crate) struct FetchEvent {
+     resulting_client_id: TracedDOMString,
+     /// <https://w3c.github.io/ServiceWorker/#fetch-event-handled>
+     handled: TracedPromise,
++    /// <https://w3c.github.io/ServiceWorker/#fetchevent-respond-with-entered-flag>
++    respond_with_entered: Cell<bool>,
++    /// Answers the fetch that this event was dispatched for, unless that has been done.
++    ///
++    /// The fetch fails if this is dropped, so it does not hang when the worker is
++    /// terminated, or when the promise passed to `respondWith()` is never settled and
++    /// gets collected.
++    #[no_trace]
++    response_sender: DomRefCell<Option<GenericCallback<ServiceWorkerFetchResponse>>>,
+ }
+ 
+ impl FetchEvent {
+@@ -50,6 +95,8 @@ impl FetchEvent {
+             client_id: client_id.traced(),
+             resulting_client_id: resulting_client_id.traced(),
+             handled: handled.to_traced(),
++            respond_with_entered: Cell::new(false),
++            response_sender: DomRefCell::new(None),
+         }
+     }
+ 
+@@ -83,6 +130,131 @@ impl FetchEvent {
+         }
+         ev
+     }
++
++    /// The task queued by
++    /// <https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch-algorithm>.
++    pub(crate) fn dispatch(
++        cx: &mut JSContext,
++        worker: &ServiceWorkerGlobalScope,
++        fetch: ServiceWorkerFetch,
++    ) {
++        let global = worker.upcast::<GlobalScope>();
++        let ServiceWorkerFetch {
++            request,
++            client_id,
++            resulting_client_id,
++            response_sender,
++            ..
++        } = fetch;
++
++        // Let e be the result of creating an event with FetchEvent.
++        // Let requestObject be the result of creating a Request object, given request,
++        // a new Headers object’s guard which is "immutable", abortController’s signal,
++        // and workerRealm.
++        // TODO: signal abort when the fetch is terminated.
++        let request = Request::from_cache(cx, global, *request);
++        let handled = Promise::new(cx, global);
++        let client_id = client_id.map(|id| id.to_string()).unwrap_or_default();
++        let resulting_client_id = resulting_client_id
++            .map(|id| id.to_string())
++            .unwrap_or_default();
++        let event = FetchEvent::new_with_proto(
++            cx,
++            worker,
++            None,
++            atom!("fetch"),
++            false,
++            true,
++            &request,
++            client_id.into(),
++            resulting_client_id.into(),
++            &handled,
++        );
++        *event.response_sender.borrow_mut() = Some(response_sender);
++
++        // Dispatch e at activeWorker’s global object.
++        event
++            .upcast::<ExtendableEvent>()
++            .fire_at_worker(cx, worker, ExtendableEventKind::Other);
++
++        // If respondWithEntered is false, then:
++        if !event.respond_with_entered.get() {
++            let response = if event.upcast::<Event>().DefaultPrevented() {
++                // If eventCanceled is true, then return networkError.
++                ServiceWorkerFetchResponse::NetworkError
++            } else {
++                // Return null.
++                ServiceWorkerFetchResponse::Fallback
++            };
++            event.respond(cx, response);
++        }
++    }
++
++    /// Answer the fetch, and settle the promise of the `handled` attribute. The last steps of
++    /// <https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch-algorithm>.
++    fn respond(&self, cx: &mut JSContext, response: ServiceWorkerFetchResponse) {
++        // An event that was created by script cannot get here, since only a trusted
++        // event accepts a response.
++        let Some(response_sender) = self.response_sender.take() else {
++            return;
++        };
++        let handled = self.handled.root(cx);
++        if matches!(response, ServiceWorkerFetchResponse::NetworkError) {
++            // Reject eventHandled with a "NetworkError" DOMException in workerRealm.
++            // Note: few pages look at this promise, so do not report it as unhandled.
++            handled.set_promise_is_handled(cx);
++            handled.reject_error(cx, Error::Network(None));
++        } else {
++            // Resolve eventHandled.
++            handled.resolve_native(cx, &());
++        }
++        if response_sender.send(response).is_err() {
++            warn!("Failed to answer a fetch.");
++        }
++    }
++
++    /// The steps upon fulfillment of the promise passed to
++    /// <https://w3c.github.io/ServiceWorker/#fetch-event-respondwith>.
++    fn respond_with_value(&self, cx: &mut JSContext, value: HandleValue) {
++        // If response is not a Response object, then set the respond-with error flag.
++        let Ok(response) = root_from_handlevalue::<Response>(cx, value) else {
++            self.respond(cx, ServiceWorkerFetchResponse::NetworkError);
++            return;
++        };
++
++        // Let reader be the result of getting a reader from response’s body’s stream.
++        // Note: a body that has been used cannot be sent, even if it is not locked.
++        if response.is_disturbed() {
++            self.respond(cx, ServiceWorkerFetchResponse::NetworkError);
++            return;
++        }
++
++        // Let potentialResponse be a copy of response’s associated response.
++        // Note: this includes the internal response of an opaque response, which only goes to
++        // net. The type goes along with it, so that the page gets the filtered response too.
++        // TODO: this waits for the whole body, instead of streaming it. The event has to
++        // stay active in the meantime, or else the worker could be terminated.
++        self.event.increment_pending_promises_count();
++        let success_event = Trusted::new(self);
++        let failure_event = success_event.clone();
++        let result = response.read_for_cache(
++            cx,
++            Rc::new(move |cx, potential_response| {
++                let event = success_event.root();
++                event.respond(cx, potential_response.into());
++                event.event.lifetime_promise_settled();
++            }),
++            Rc::new(move |cx, _error| {
++                let event = failure_event.root();
++                event.respond(cx, ServiceWorkerFetchResponse::NetworkError);
++                event.event.lifetime_promise_settled();
++            }),
++        );
++        if result.is_err() {
++            self.respond(cx, ServiceWorkerFetchResponse::NetworkError);
++            self.event.lifetime_promise_settled();
++        }
++    }
+ }
+ 
+ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
+@@ -132,6 +304,47 @@ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
+         self.handled.root(cx)
+     }
+ 
++    /// <https://w3c.github.io/ServiceWorker/#fetch-event-respondwith>
++    fn RespondWith(&self, cx: &mut CurrentRealm, promise: &Promise) -> ErrorResult {
++        // Step 1. Let event be this.
++        // Step 2. If event’s dispatch flag is unset, throw an "InvalidStateError" DOMException.
++        // Step 3. If event’s respond-with entered flag is set, throw an "InvalidStateError" DOMException.
++        let event = self.upcast::<Event>();
++        if !event.dispatching() || self.respond_with_entered.get() {
++            return Err(Error::InvalidState(None));
++        }
++
++        // Step 4. Add lifetime promise r to event.
++        // Note: throws if event was not created by the user agent.
++        self.event.add_lifetime_promise(cx, promise)?;
++
++        // Step 5. Set event’s stop propagation flag and stop immediate propagation flag.
++        event.StopImmediatePropagation();
++
++        // Step 6. Set event’s respond-with entered flag.
++        self.respond_with_entered.set(true);
++
++        // Step 7. Set event’s wait to respond flag.
++        // Note: the fetch waits for as long as nothing is sent to it.
++
++        // Step 9. Upon rejection of r:
++        // Step 10. Upon fulfillment of r with response:
++        let handler = PromiseNativeHandler::new(
++            cx,
++            &self.global(),
++            Some(Box::new(RespondWithHandler {
++                event: Dom::from_ref(self),
++                rejected: false,
++            })),
++            Some(Box::new(RespondWithHandler {
++                event: Dom::from_ref(self),
++                rejected: true,
++            })),
++        );
++        promise.append_native_handler(cx, &handler);
++        Ok(())
++    }
++
+     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
+     fn IsTrusted(&self) -> bool {
+         self.event.IsTrusted()
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 2ffba05da287c4ffb6e229d118118873030a22bc..89b089a85bdee5bb3f46ac483266e8c95cb2c849 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -261,7 +261,7 @@ impl ServiceWorkerManager {
+             .chain(&self.unregistered)
+             .find(|registration| registration.id == fetch.registration_id)
+             .and_then(|registration| registration.active_worker)
+-            .and_then(|worker_id| self.workers.get(&worker_id))
++            .and_then(|worker_id| self.workers.get_mut(&worker_id))
+         else {
+             // The registration was cleared in the meantime.
+             let _ = fetch
+@@ -269,7 +269,7 @@ impl ServiceWorkerManager {
+                 .send(ServiceWorkerFetchResponse::Fallback);
+             return true;
+         };
+-        worker.send_message(ServiceWorkerScriptMsg::Fetch(Box::new(fetch)));
++        worker.send_event(ServiceWorkerScriptMsg::Fetch(Box::new(fetch)));
+         true
+     }
+ 
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index 04c2a58343c0539ad77c332748bddf1629dd07e6..e11065eac405d36622dc4677c33ee694409ecb10 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -24,7 +24,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::headers::get_value_from_header_list;
+ use net_traits::image_cache::ImageCache;
+ use net_traits::request::{Destination, InsecureRequestsPolicy, Referrer};
+-use net_traits::service_workers::{ServiceWorkerFetch, ServiceWorkerFetchResponse};
++use net_traits::service_workers::ServiceWorkerFetch;
+ use rand::random;
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+@@ -61,9 +61,9 @@ use crate::dom::client::Client;
+ #[cfg(feature = "devtools")]
+ use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
+ use crate::dom::dedicatedworkerglobalscope::{AutoWorkerReset, fetch_a_classic_worker_script};
+-use crate::dom::eventtarget::EventTarget;
+ use crate::dom::extendableevent::ExtendableEvent;
+ use crate::dom::extendablemessageevent::ExtendableMessageEvent;
++use crate::dom::fetchevent::FetchEvent;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::Promise;
+ use crate::dom::serviceworker::ServiceWorker;
+@@ -685,13 +685,7 @@ impl ServiceWorkerGlobalScope {
+                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
+             },
+             Fetch(fetch) => {
+-                // TODO XXXcreativcoder This will eventually use a FetchEvent interface to fire event
+-                // when we have the Request and Response dom api's implemented
+-                // https://w3c.github.io/ServiceWorker/#fetchevent-interface
+-                self.upcast::<EventTarget>().fire_event(cx, atom!("fetch"));
+-                let _ = fetch
+-                    .response_sender
+-                    .send(ServiceWorkerFetchResponse::Fallback);
++                FetchEvent::dispatch(cx, self, *fetch);
+             },
+             WakeUp => {},
+             SetNetworkOnlineState(online) => {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 96872925cb321f943993b457e7ded12f34a99d52..c384f7cc48b31430d79e874a5cdd82b0e73b0dc1 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -648,6 +648,7 @@ DOMInterfaces = {
+ 
+ 'FetchEvent': {
+     'cx_no_gc': ['Handled'],
++    'realm': ['RespondWith'],
+ },
+ 
+ 'File': {
+diff --git a/components/script_bindings/webidls/FetchEvent.webidl b/components/script_bindings/webidls/FetchEvent.webidl
+index 9ca1cd95f133779cf0936cac331b0a46796c1fef..9004c5147450546dbd51fced69824f3a9e73f0b3 100644
+--- a/components/script_bindings/webidls/FetchEvent.webidl
++++ b/components/script_bindings/webidls/FetchEvent.webidl
+@@ -17,7 +17,7 @@ interface FetchEvent : ExtendableEvent {
+   // readonly attribute DOMString replacesClientId;
+   readonly attribute Promise<undefined> handled;
+ 
+-  // [Throws] undefined respondWith(Promise<Response> r);
++  [Throws] undefined respondWith(Promise<Response> r);
+ };
+ 
+ dictionary FetchEventInit : ExtendableEventInit {
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index 0d3bfddf2a79989d25eb1cf5a6d400f4094e500f..9ed195400a3d19324d094e6a9b13df0ae4c0c827 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -4,6 +4,8 @@
+ 
+ //! The messages with which a fetch is handed to a service worker, and answered by it.
+ 
++use std::mem;
++
+ use http::HeaderMap;
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+@@ -13,7 +15,7 @@ use servo_url::ServoUrl;
+ 
+ use crate::http_status::HttpStatus;
+ use crate::request::RequestBuilder;
+-use crate::response::ResponseType;
++use crate::response::{Response, ResponseBody, ResponseType};
+ 
+ /// The arguments of <https://w3c.github.io/ServiceWorker/#handle-fetch>,
+ /// sent to the service worker manager for the origin of the registration.
+@@ -41,6 +43,27 @@ pub enum ServiceWorkerFetchResponse {
+     Response(Box<ServiceWorkerResponse>),
+ }
+ 
++impl From<Response> for ServiceWorkerFetchResponse {
++    fn from(response: Response) -> Self {
++        let response_type = match response.response_type {
++            ResponseType::Error(_) => return Self::NetworkError,
++            ref response_type => response_type.clone(),
++        };
++        let response = response.to_actual();
++        let body = match mem::replace(&mut *response.body.lock(), ResponseBody::Empty) {
++            ResponseBody::Empty => Vec::new(),
++            ResponseBody::Receiving(body) | ResponseBody::Done(body) => body,
++        };
++        Self::Response(Box::new(ServiceWorkerResponse {
++            response_type,
++            url_list: response.url_list,
++            status: response.status,
++            headers: response.headers,
++            body,
++        }))
++    }
++}
++
+ /// A <https://fetch.spec.whatwg.org/#concept-response> that a service worker responded with.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub struct ServiceWorkerResponse {

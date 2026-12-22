@@ -1,0 +1,785 @@
+Subject: [PATCH] servo: Set the controller of a document that is in the scope of a service worker
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index e14827d76b43d80c79d6577b5e957c9ada98467c..7daca59d03637746589780ca703c437a1136dfcd 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -171,10 +171,11 @@ use servo_constellation_traits::{
+     NavigationTraversalError, NavigationTraversalTarget, PaintMetricEvent, PortMessageTask,
+     PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
+     ScriptToConstellationMessage, ScriptTraversalTarget, ScrollStateUpdate, ServiceWorkerAlgorithm,
+-    ServiceWorkerAlgorithmResult, ServiceWorkerManagerFactory, ServiceWorkerMsg,
+-    SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
+-    SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
+-    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
++    ServiceWorkerAlgorithmResult, ServiceWorkerClientOwner, ServiceWorkerManagerFactory,
++    ServiceWorkerMsg, SessionHistoryTraversalRequest, SharedWorkerClientMessage,
++    SharedWorkerConnect, SharedWorkerManagerMessage, StructuredSerializedData,
++    TargetSnapshotParams, TraversalDirection, UserContentManagerAction, WindowSizeType,
++    WorkerAnimationFrameTick,
+ };
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -2874,7 +2875,9 @@ where
+                 client, promise_id, ..
+             } => Some((client.callback.clone(), *promise_id)),
+             // The ready promise is never rejected.
+-            ServiceWorkerAlgorithm::Ready { .. } => None,
++            ServiceWorkerAlgorithm::Ready { .. } |
++            // The client does not wait for an answer.
++            ServiceWorkerAlgorithm::Use { .. } => None,
+         };
+         if self
+             .forward_serviceworker_algorithm(pipeline_id, algorithm)
+@@ -2899,7 +2902,8 @@ where
+             ServiceWorkerAlgorithm::Update(job) => job.storage_key.clone(),
+             ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } |
+             ServiceWorkerAlgorithm::GetRegistrations { storage_key, .. } |
+-            ServiceWorkerAlgorithm::Ready { storage_key, .. } => storage_key.clone(),
++            ServiceWorkerAlgorithm::Ready { storage_key, .. } |
++            ServiceWorkerAlgorithm::Use { storage_key, .. } => storage_key.clone(),
+         };
+ 
+         if self
+@@ -2912,6 +2916,14 @@ where
+             return Err(());
+         }
+ 
++        // The client uses the registration until its pipeline exits.
++        if let ServiceWorkerAlgorithm::Use { client, .. } = &algorithm &&
++            client.owner != ServiceWorkerClientOwner::Pipeline(pipeline_id)
++        {
++            warn!("Attempt to use a service worker registration for another pipeline.");
++            return Err(());
++        }
++
+         // This match is equivalent to Entry.or_insert_with but allows for early return.
+         let sw_manager = match self.sw_managers.entry(origin.clone()) {
+             Entry::Occupied(entry) => entry.into_mut(),
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index aad834fa442594866212b2a269f641544a746b77..6fb30a0afe0a567f192073eef745914bc0547177 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -912,6 +912,7 @@ pub(crate) async fn http_fetch(
+ 
+     // Step 2. Let response and internalResponse be null.
+     let mut response: Option<Response> = None;
++    let mut controller = None;
+     let mut handled_by_service_worker = false;
+ 
+     // Step 3. If request’s service-workers mode is "all", then
+@@ -922,7 +923,8 @@ pub(crate) async fn http_fetch(
+         // Note: the service worker does not get the body.
+ 
+         // The first steps of handle fetch, which do not have to wait for the worker.
+-        if let Some(controller) = controller_for_request(request, context) &&
++        controller = controller_for_request(request, context);
++        if let Some(controller) = &controller &&
+             controller.worker.handles_fetch
+         {
+             // Step 3.3. Let serviceWorkerStartTime be the coarsened shared current time given
+@@ -933,7 +935,7 @@ pub(crate) async fn http_fetch(
+             // requestForServiceWorker, with fetchParams’s controller and fetchParams’s
+             // cross-origin isolated capability. [HTML] [SW]
+             // Step 3.5. If fetchResponse is a response:
+-            if let Some(fetch_response) = handle_fetch(request, &controller, context).await {
++            if let Some(fetch_response) = handle_fetch(request, controller, context).await {
+                 // Step 3.5.2. Set fetchParams’s timing info’s final service worker start time
+                 // to serviceWorkerStartTime.
+                 fetch_params.timing_info.set_attributes(&[
+@@ -1143,6 +1145,12 @@ pub(crate) async fn http_fetch(
+ 
+     response.resource_timing = fetch_params.timing_info.clone();
+ 
++    // The part of handle fetch that sets the active service worker of the reserved client.
++    // This also applies if the worker did not handle the fetch.
++    if fetch_params.request.is_navigation_request() {
++        response.actual_response_mut().service_worker_controller = controller;
++    }
++
+     // A document gets the URL of the request, even if the service worker responded with
+     // a response from another one: <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
+     // Note: a redirect is relative to the URL of the response, so this comes after step 6.
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index daab55192f183654a72b3532016817139d96d258..9620c47ade559f2eb1250994926783f7c2fda8a3 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -304,6 +304,13 @@ impl Navigator {
+             ));
+     }
+ 
++    /// Forget the service worker client of a document that has been replaced.
++    pub(crate) fn reset_service_worker_client(&self) {
++        if let Some(container) = self.service_worker.get() {
++            container.reset_client();
++        }
++    }
++
+     /// Enable the client message queue of the ServiceWorkerContainer, if there is one.
+     /// One that is created later starts with an enabled queue.
+     pub(crate) fn enable_client_message_queue(&self) {
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 1b9a0dff14030fedd491f372436f7102f080f0a3..d6c809063fb1f2e442546738d294b8b8ae0df896 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -17,7 +17,7 @@ use fonts::{FontContext, SystemFontServiceProxy};
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory};
+ use net_traits::service_workers::{
+     ActiveServiceWorker, PublishRegistrations, PublishedRegistration, RegistrationPublisher,
+-    ServiceWorkerFetch, ServiceWorkerFetchResponse,
++    ServiceWorkerController, ServiceWorkerFetch, ServiceWorkerFetchResponse,
+ };
+ use paint_api::CrossProcessPaintApi;
+ use servo_base::generic_channel::{self, GenericSender, ReceiveError, RoutedReceiver};
+@@ -183,6 +183,9 @@ pub struct ServiceWorkerManager {
+     terminated_workers: Vec<JoinHandle<()>>,
+     /// The clients that may hold objects representing registrations and workers.
+     clients: HashMap<ServiceWorkerClientId, ServiceWorkerClient>,
++    /// The registrations that are used by a client.
++    /// <https://w3c.github.io/ServiceWorker/#dfn-use>
++    used_registrations: HashMap<ServiceWorkerClientId, ServiceWorkerRegistrationId>,
+     /// Clients with a ready promise that is pending, along with the id of that promise.
+     /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-container-ready-promise>
+     pending_ready_promises: Vec<(ServiceWorkerClient, u64)>,
+@@ -223,6 +226,7 @@ impl ServiceWorkerManager {
+             workers: HashMap::new(),
+             terminated_workers: Vec::new(),
+             clients: HashMap::new(),
++            used_registrations: HashMap::new(),
+             pending_ready_promises: Vec::new(),
+             registration_publisher,
+             own_sender,
+@@ -268,10 +272,7 @@ impl ServiceWorkerManager {
+     fn handle_message_from_resource(&mut self, fetch: ServiceWorkerFetch) -> bool {
+         // Let activeWorker be registration’s active worker.
+         let Some(worker) = self
+-            .registrations
+-            .values()
+-            .chain(&self.unregistered)
+-            .find(|registration| registration.id == fetch.registration_id)
++            .registration_by_id(fetch.registration_id)
+             .and_then(|registration| registration.active_worker)
+             .and_then(|worker_id| self.workers.get_mut(&worker_id))
+         else {
+@@ -292,6 +293,29 @@ impl ServiceWorkerManager {
+         true
+     }
+ 
++    /// Find a registration, even if it is unregistered.
++    fn registration_by_id(
++        &self,
++        id: ServiceWorkerRegistrationId,
++    ) -> Option<&ServiceWorkerRegistration> {
++        self.registrations
++            .values()
++            .chain(&self.unregistered)
++            .find(|registration| registration.id == id)
++    }
++
++    fn active_worker(
++        &self,
++        registration: &ServiceWorkerRegistration,
++    ) -> Option<ActiveServiceWorker> {
++        let worker = self.workers.get(&registration.active_worker?)?;
++        Some(ActiveServiceWorker {
++            id: worker.info.id,
++            script_url: worker.info.script_url.clone(),
++            handles_fetch: worker.handles_fetch,
++        })
++    }
++
+     /// Tell net about the registrations. This has to happen before clients can find out
+     /// about a change, so that it applies to every fetch that they start afterwards.
+     fn publish_registrations(&self) {
+@@ -301,14 +325,7 @@ impl ServiceWorkerManager {
+             .map(|registration| PublishedRegistration {
+                 id: registration.id,
+                 scope_url: registration.scope_url.clone(),
+-                active_worker: registration
+-                    .active_worker
+-                    .and_then(|worker_id| self.workers.get(&worker_id))
+-                    .map(|worker| ActiveServiceWorker {
+-                        id: worker.info.id,
+-                        script_url: worker.info.script_url.clone(),
+-                        handles_fetch: worker.handles_fetch,
+-                    }),
++                active_worker: self.active_worker(registration),
+             })
+             .collect();
+         let (done, done_receiver) = generic_channel::channel().unwrap();
+@@ -444,6 +461,14 @@ impl ServiceWorkerManager {
+                     self.pending_ready_promises.push((client, promise_id));
+                     self.resolve_ready_promises();
+                 },
++                ServiceWorkerAlgorithm::Use {
++                    client,
++                    registration,
++                    ..
++                } => {
++                    self.add_client(&client);
++                    self.handle_use(client, registration);
++                },
+                 ServiceWorkerAlgorithm::StartRegister(job) |
+                 ServiceWorkerAlgorithm::Unregister(job) |
+                 ServiceWorkerAlgorithm::Update(job) => {
+@@ -630,9 +655,18 @@ impl ServiceWorkerManager {
+ 
+     /// Forget the clients that are gone along with their owner.
+     fn remove_clients(&mut self, owner: ServiceWorkerClientOwner) {
+-        self.clients.retain(|_, client| client.owner != owner);
+         self.pending_ready_promises
+             .retain(|(client, _)| client.owner != owner);
++        let removed_clients = self
++            .clients
++            .extract_if(|_, client| client.owner == owner)
++            .map(|(client_id, _)| client_id)
++            .collect::<Vec<_>>();
++        for client_id in removed_clients {
++            if let Some(registration_id) = self.used_registrations.remove(&client_id) {
++                self.handle_client_unload(registration_id);
++            }
++        }
+     }
+ 
+     /// Tell all clients and workers about a change. A client that has no object for the
+@@ -742,9 +776,84 @@ impl ServiceWorkerManager {
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dfn-use>
+-    fn is_used_by_client(&self, _registration: &ServiceWorkerRegistration) -> bool {
+-        // TODO: clients do not have a controller yet.
+-        false
++    fn is_used_by_client(&self, registration: &ServiceWorkerRegistration) -> bool {
++        self.used_registrations
++            .values()
++            .any(|registration_id| *registration_id == registration.id)
++    }
++
++    /// A client has started to use a registration, or has stopped using one.
++    fn handle_use(
++        &mut self,
++        client: ServiceWorkerClient,
++        registration: Option<(ServiceWorkerRegistrationId, ServiceWorkerId)>,
++    ) {
++        let Some((registration_id, worker_id)) = registration else {
++            if let Some(registration_id) = self.used_registrations.remove(&client.id) {
++                self.handle_client_unload(registration_id);
++            }
++            return;
++        };
++
++        // The registration can have changed since the client got its active worker from net.
++        let controller = self
++            .registration_by_id(registration_id)
++            .and_then(|registration| self.controller(registration));
++        if controller.is_some() {
++            self.used_registrations.insert(client.id, registration_id);
++        }
++        if controller
++            .as_ref()
++            .is_none_or(|(controller, _)| controller.worker.id != worker_id)
++        {
++            send_to_client(
++                &client,
++                ServiceWorkerAlgorithmResult::ControllerChange(controller),
++            );
++        }
++    }
++
++    /// What the clients that are using a registration know about its active worker.
++    fn controller(
++        &self,
++        registration: &ServiceWorkerRegistration,
++    ) -> Option<(ServiceWorkerController, ServiceWorkerState)> {
++        let worker = self.active_worker(registration)?;
++        let state = self.workers.get(&worker.id)?.info.state;
++        Some((
++            ServiceWorkerController {
++                registration_id: registration.id,
++                scope_url: registration.scope_url.clone(),
++                worker,
++            },
++            state,
++        ))
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#on-client-unload-algorithm>
++    fn handle_client_unload(&mut self, registration_id: ServiceWorkerRegistrationId) {
++        // Step 1: Run the following steps atomically.
++        // Step 2: Let registration be the service worker registration used by client.
++        // Step 3: If registration is null, abort these steps.
++        // Step 4: If any other service worker client is using registration, abort these steps.
++        // Note: checked by the algorithms below.
++        // Step 5: If registration is unregistered, invoke Try Clear Registration with registration.
++        if let Some(index) = self
++            .unregistered
++            .iter()
++            .position(|registration| registration.id == registration_id)
++        {
++            self.try_clear_registration(index);
++            return;
++        }
++
++        // Step 6: Invoke Try Activate with registration.
++        if let Some(scope_url) = self
++            .registration_by_id(registration_id)
++            .map(|registration| registration.scope_url.clone())
++        {
++            self.try_activate(&scope_url);
++        }
+     }
+ 
+     /// The parallel steps of
+@@ -803,7 +912,8 @@ impl ServiceWorkerManager {
+             // Step 7: For each client of matchedClients, resolve its ready promise if it is pending.
+             self.resolve_ready_promises();
+ 
+-            // TODO: Step 8, once a registration can have clients.
++            // Step 8: For each service worker client client who is using registration:
++            self.notify_controller_change(scope_url);
+ 
+             // Step 9: Let activeWorker be registration’s active worker.
+             // Step 10: If the result of running the Should Skip Event algorithm with activeWorker
+@@ -815,6 +925,29 @@ impl ServiceWorkerManager {
+         }
+     }
+ 
++    /// Step 8 of <https://w3c.github.io/ServiceWorker/#activate>
++    fn notify_controller_change(&self, scope_url: &ServoUrl) {
++        let Some(registration) = self.registrations.get(scope_url) else {
++            return;
++        };
++        let controller = self.controller(registration);
++        for (client_id, registration_id) in &self.used_registrations {
++            if *registration_id != registration.id {
++                continue;
++            }
++            let Some(client) = self.clients.get(client_id) else {
++                continue;
++            };
++            // Step 8.1: Set client’s active worker to registration’s active worker.
++            // Step 8.2: Invoke Notify Controller Change algorithm with client as the argument.
++            // Note: the client does both.
++            send_to_client(
++                client,
++                ServiceWorkerAlgorithmResult::ControllerChange(controller.clone()),
++            );
++        }
++    }
++
+     /// Resolve the ready promises of all clients that match a registration with an active worker.
+     /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready>
+     fn resolve_ready_promises(&mut self) {
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index 11c3253c13ae88ed251c535416b4c685e86536ff..9507e8cf4355c2192b6afcc0d74819c7ff63d118 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -11,6 +11,7 @@ use js::context::JSContext;
+ use js::jsval::{JSVal, UndefinedValue};
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
++use net_traits::service_workers::ServiceWorkerController;
+ use rustc_hash::FxHashMap;
+ use script_bindings::callback::RootedCallback;
+ use script_bindings::cell::DomRefCell;
+@@ -21,10 +22,11 @@ use servo_base::id::ServiceWorkerClientId;
+ use servo_constellation_traits::{
+     Job, JobError, JobResult, JobResultValue, JobType, ScriptToConstellationMessage,
+     ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerClient,
+-    ServiceWorkerClientOwner, ServiceWorkerInfo, ServiceWorkerRegistrationInfo,
++    ServiceWorkerClientOwner, ServiceWorkerInfo, ServiceWorkerRegistrationInfo, ServiceWorkerState,
+     StructuredSerializedData, UpdateViaCacheMode,
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
++use stylo_atoms::Atom;
+ 
+ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerContainerBinding::{
+@@ -269,6 +271,9 @@ impl ServiceWorkerContainer {
+                     global.handle_service_worker_update(cx, update);
+                 }
+             },
++            ServiceWorkerAlgorithmResult::ControllerChange(controller) => {
++                self.handle_controller_change(cx, controller);
++            },
+             ServiceWorkerAlgorithmResult::MessageFromWorker {
+                 message,
+                 source,
+@@ -401,6 +406,99 @@ impl ServiceWorkerContainer {
+             .map(|promise| promise.root(cx))
+     }
+ 
++    /// Set the active service worker of the client.
++    fn set_controller(
++        &self,
++        cx: &mut JSContext,
++        controller: ServiceWorkerController,
++        state: ServiceWorkerState,
++    ) {
++        let global = self.global();
++        let worker = global.get_serviceworker(
++            cx,
++            &ServiceWorkerInfo {
++                id: controller.worker.id,
++                script_url: controller.worker.script_url.clone(),
++                scope_url: controller.scope_url.clone(),
++                state,
++            },
++        );
++        self.controller.set(Some(&worker));
++        if let Some(window) = global.downcast::<Window>() {
++            window.set_service_worker_controller(Some(controller));
++        }
++    }
++
++    /// Set up the client of a document that is controlled from the start.
++    pub(crate) fn set_up_controlled_client(
++        &self,
++        cx: &mut JSContext,
++        client_id: ServiceWorkerClientId,
++        controller: ServiceWorkerController,
++    ) {
++        *self.client.borrow_mut() = Some(self.create_client(client_id));
++        // Note: if the worker is still activating, then this gets another
++        // update when it is done.
++        self.set_controller(cx, controller, ServiceWorkerState::Activated);
++        self.update_use(true);
++    }
++
++    /// Tell the service worker manager whether the client is using the registration of its
++    /// controller.
++    pub(crate) fn update_use(&self, is_used: bool) {
++        let global = self.global();
++        let Some(controller) = global
++            .downcast::<Window>()
++            .and_then(|window| window.service_worker_controller())
++        else {
++            return;
++        };
++        let algorithm = ServiceWorkerAlgorithm::Use {
++            storage_key: controller.scope_url.origin(),
++            client: self.client(),
++            registration: is_used.then_some((controller.registration_id, controller.worker.id)),
++        };
++        if self.run_algorithm(algorithm).is_err() {
++            warn!("Failed to send Use algorithm to the constellation.");
++        }
++    }
++
++    /// Step 8 of <https://w3c.github.io/ServiceWorker/#activate>
++    fn handle_controller_change(
++        &self,
++        cx: &mut JSContext,
++        controller: Option<(ServiceWorkerController, ServiceWorkerState)>,
++    ) {
++        let global = self.global();
++        let Some(window) = global.downcast::<Window>() else {
++            return;
++        };
++        let current = window.service_worker_controller();
++        let Some((controller, state)) = controller else {
++            // The registration was cleared before the client could tell that it is using it.
++            self.controller.set(None);
++            window.set_service_worker_controller(None);
++            return;
++        };
++        if current.is_some_and(|current| current.worker.id == controller.worker.id) {
++            return;
++        }
++
++        // Step 8.1: Set client’s active worker to registration’s active worker.
++        self.set_controller(cx, controller, state);
++
++        // Step 8.2: Invoke Notify Controller Change algorithm with client as the argument.
++        // <https://w3c.github.io/ServiceWorker/#notify-controller-change>
++        // Note: we are in the task already.
++        self.upcast::<EventTarget>()
++            .fire_event(cx, Atom::from("controllerchange"));
++    }
++
++    /// Forget the client, since the document that it belongs to has been replaced.
++    pub(crate) fn reset_client(&self) {
++        *self.client.borrow_mut() = None;
++    }
++
+     /// The client this container belongs to.
+     /// Sets up the callback to the backend service, if this hasn't been done already.
+     pub(crate) fn client(&self) -> ServiceWorkerClient {
+@@ -408,6 +506,12 @@ impl ServiceWorkerContainer {
+             return client.clone();
+         }
+ 
++        let client = self.create_client(ServiceWorkerClientId::new());
++        *self.client.borrow_mut() = Some(client.clone());
++        client
++    }
++
++    fn create_client(&self, id: ServiceWorkerClientId) -> ServiceWorkerClient {
+         let global = self.global();
+         let response_listener = Trusted::new(self);
+ 
+@@ -440,14 +544,12 @@ impl ServiceWorkerContainer {
+         } else {
+             ServiceWorkerClientOwner::Pipeline(global.pipeline_id())
+         };
+-        let client = ServiceWorkerClient {
+-            id: ServiceWorkerClientId::new(),
++        ServiceWorkerClient {
++            id,
+             owner,
+             url: global.creation_url(),
+             callback,
+-        };
+-        *self.client.borrow_mut() = Some(client.clone());
+-        client
++        }
+     }
+ 
+     /// Continuation for
+@@ -698,7 +800,15 @@ impl ServiceWorkerContainer {
+ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContainer {
+     /// <https://w3c.github.io/ServiceWorker/#service-worker-container-controller-attribute>
+     fn GetController(&self) -> Option<DomRoot<ServiceWorker>> {
+-        None
++        // Step 1. Let client be this’s service worker client.
++        if self.is_client_gone() {
++            return None;
++        }
++
++        // Step 2. If client’s active service worker is null, then return null.
++        // Step 3. Return the result of getting the service worker object that represents
++        // client’s active service worker in this’s relevant settings object.
++        self.controller.get()
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-register>
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 21d7d4a3a1f61c1b883f180813fcf679a5627845..cd20f470e8ca7696b3c60e8fd8b40cbecea2709d 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -61,6 +61,7 @@ use net_traits::image_cache::{
+     RasterizationSize,
+ };
+ use net_traits::request::{Origin, Referrer, RequestClient, UpgradeInsecureNavigations};
++use net_traits::service_workers::ServiceWorkerController;
+ use net_traits::{ResourceFetchTiming, ResourceThreads};
+ use num_traits::ToPrimitive;
+ use paint_api::display_list::scroll_range_for_scrolling_area_and_scrollport;
+@@ -327,6 +328,9 @@ pub(crate) struct Window {
+     #[ignore_malloc_size_of = "TODO: Add MallocSizeOf support to layout"]
+     layout: RefCell<Box<dyn Layout>>,
+     navigator: MutNullableDom<Navigator>,
++    /// <https://html.spec.whatwg.org/multipage/#concept-environment-active-service-worker>
++    #[no_trace]
++    service_worker_controller: DomRefCell<Option<ServiceWorkerController>>,
+     crypto: MutNullableDom<crate::dom::crypto::Crypto>,
+     #[no_trace]
+     image_cache_sender: Sender<ImageCacheResponseMessage>,
+@@ -3818,7 +3822,30 @@ impl Window {
+         self.unhandled_resize_event.borrow().is_some()
+     }
+ 
++    pub(crate) fn service_worker_controller(&self) -> Option<ServiceWorkerController> {
++        self.service_worker_controller.borrow().clone()
++    }
++
++    pub(crate) fn set_service_worker_controller(
++        &self,
++        controller: Option<ServiceWorkerController>,
++    ) {
++        *self.service_worker_controller.borrow_mut() = controller;
++    }
++
++    /// Tell the service worker manager whether this window is using a registration.
++    /// One that is not active does not, since it would block the activation of new workers.
++    fn update_service_worker_use(&self, cx: &mut JSContext, is_active: bool) {
++        if self.service_worker_controller.borrow().is_some() &&
++            let Some(container) = self.as_global_scope().service_worker_container(cx)
++        {
++            container.update_use(is_active);
++        }
++    }
++
+     pub(crate) fn suspend(&self, cx: &mut JSContext) {
++        self.update_service_worker_use(cx, false);
++
+         // Suspend timer events.
+         self.as_global_scope().suspend();
+ 
+@@ -3835,6 +3862,8 @@ impl Window {
+     }
+ 
+     pub(crate) fn resume(&self, cx: &mut JSContext) {
++        self.update_service_worker_use(cx, true);
++
+         // Resume timer events.
+         self.as_global_scope().resume();
+ 
+@@ -4393,6 +4422,7 @@ impl Window {
+             layout: RefCell::new(layout),
+             image_cache_sender,
+             navigator: Default::default(),
++            service_worker_controller: Default::default(),
+             crypto: Default::default(),
+             location: Default::default(),
+             window_proxy: Default::default(),
+@@ -4521,6 +4551,13 @@ impl Window {
+         global.set_creation_url(creation_url);
+         global.set_top_level_creation_url(top_level_creation_url);
+ 
++        // Step 4. If reservedEnvironment is non-null, then set settings object's id to
++        // reservedEnvironment's id.
++        // Note: the client gets its new id when it is first needed.
++        if let Some(navigator) = self.navigator.get() {
++            navigator.reset_service_worker_client();
++        }
++
+         self.Document().detach_window();
+     }
+ }
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index a3651099a2856fe1eda4400602966df495d54ebf..c3b9b63f3276744a916743ff4503571281f03191 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3945,6 +3945,20 @@ impl ScriptThread {
+             }
+         }
+ 
++        // <https://html.spec.whatwg.org/multipage/#set-up-a-window-environment-settings-object>
++        // Step 4. If reservedEnvironment is non-null, then set settings object's id to
++        // reservedEnvironment's id, and settings object's active service worker to
++        // reservedEnvironment's active service worker.
++        // Note: a document with an opaque origin cannot have an active service worker.
++        if let Some(controller) = &metadata.service_worker_controller &&
++            document.origin().immutable().is_tuple()
++        {
++            window
++                .Navigator(cx)
++                .ServiceWorker(cx)
++                .set_up_controlled_client(cx, incomplete.reserved_client_id, controller.clone());
++        }
++
+         let refresh_header = metadata.headers.as_deref().and_then(|h| h.get(REFRESH));
+         // Step 17. If navigationParams's response has a `Refresh` header:
+         if let Some(refresh_val) = refresh_header {
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 82a33366314a54420cebfc0d314c65d7de0fcecb..b792dbc175f7363bb8bf377520eca13c915decce 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -28,7 +28,9 @@ use net_traits::request::{
+     Destination, InsecureRequestsPolicy, Referrer, RequestBody, RequestClient,
+     UpgradeInsecureNavigations,
+ };
+-use net_traits::service_workers::{RegistrationPublisher, ServiceWorkerFetch};
++use net_traits::service_workers::{
++    RegistrationPublisher, ServiceWorkerController, ServiceWorkerFetch,
++};
+ use net_traits::{ReferrerPolicy, ResourceThreads};
+ use paint_api::CrossProcessPaintApi;
+ use profile_traits::mem::MemoryReportResult;
+@@ -528,6 +530,14 @@ pub enum ServiceWorkerAlgorithm {
+         client: ServiceWorkerClient,
+         promise_id: u64,
+     },
++    /// Tells which registration a client is using, or that it has stopped using one.
++    /// <https://w3c.github.io/ServiceWorker/#dfn-use>
++    Use {
++        storage_key: ImmutableOrigin,
++        client: ServiceWorkerClient,
++        /// The registration, along with the worker that the client has as its active worker.
++        registration: Option<(ServiceWorkerRegistrationId, ServiceWorkerId)>,
++    },
+ }
+ 
+ /// <https://w3c.github.io/ServiceWorker/#algorithms>
+@@ -560,6 +570,11 @@ pub enum ServiceWorkerAlgorithmResult {
+ 
+     /// The state of a registration or of a worker has changed.
+     Update(ServiceWorkerUpdate),
++
++    /// The active worker of the client has changed.
++    /// It is none if the registration that the client was using is gone.
++    /// <https://w3c.github.io/ServiceWorker/#notify-controller-change>
++    ControllerChange(Option<(ServiceWorkerController, ServiceWorkerState)>),
+ }
+ 
+ /// Changes that a client has to apply to its service worker objects, if it has any.
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 5632180070780e2653a130c9ec166cf55e173ade..6ac3b29497c224e2fb57ced4379b9bf000934989 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -51,7 +51,7 @@ use crate::http_status::HttpStatus;
+ use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
+ use crate::request::{Request, RequestBuilder};
+ use crate::response::{Response, ResponseInit};
+-use crate::service_workers::{RegistrationPublisher, ServiceWorkerFetch};
++use crate::service_workers::{RegistrationPublisher, ServiceWorkerController, ServiceWorkerFetch};
+ 
+ pub mod blob_url_store;
+ pub mod fetch;
+@@ -1174,6 +1174,8 @@ pub struct Metadata {
+     pub tls_security_info: Option<TlsSecurityInfo>,
+     /// Redirect taint of response
+     pub redirect_taint: RedirectTaint,
++    /// The service worker that controls the document that a navigation creates.
++    pub service_worker_controller: Option<ServiceWorkerController>,
+ }
+ 
+ impl Metadata {
+@@ -1192,6 +1194,7 @@ impl Metadata {
+             url_list: vec![],
+             tls_security_info: None,
+             redirect_taint: Default::default(),
++            service_worker_controller: None,
+         }
+     }
+ 
+diff --git a/components/shared/net/response.rs b/components/shared/net/response.rs
+index 3c910baf3bb8d805bc49f1f8ec28fc65579b6e69..52e29e89c3baff79519a6737bd873dbaee80c7e2 100644
+--- a/components/shared/net/response.rs
++++ b/components/shared/net/response.rs
+@@ -17,6 +17,7 @@ use servo_url::ServoUrl;
+ use crate::fetch::headers::extract_mime_type_as_mime;
+ use crate::http_status::HttpStatus;
+ use crate::resource_fetch_timing::{ResourceFetchTimingContainer, ResourceTimingType};
++use crate::service_workers::ServiceWorkerController;
+ use crate::{
+     FetchMetadata, FilteredMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
+     TlsSecurityInfo,
+@@ -134,6 +135,10 @@ pub struct Response {
+     /// <https://fetch.spec.whatwg.org/#response-request-includes-credentials>
+     /// A response has an associated request-includes-credentials, which is initially true.
+     pub request_includes_credentials: bool,
++
++    /// The service worker that controls the client that is created from this response,
++    /// if it is the response of a navigation.
++    pub service_worker_controller: Option<ServiceWorkerController>,
+ }
+ 
+ impl Response {
+@@ -166,6 +171,7 @@ impl Response {
+             resource_timing: resource_timing.into(),
+             range_requested: false,
+             request_includes_credentials: true,
++            service_worker_controller: None,
+             redirect_taint: Default::default(),
+         }
+     }
+@@ -200,6 +206,7 @@ impl Response {
+             resource_timing: ResourceFetchTiming::new(ResourceTimingType::Error).into(),
+             range_requested: false,
+             request_includes_credentials: true,
++            service_worker_controller: None,
+             redirect_taint: Default::default(),
+         }
+     }
+@@ -363,6 +370,9 @@ impl Response {
+                 .clone_from(&response.tls_security_info);
+             metadata.redirect_taint = response.redirect_taint;
+             metadata
++                .service_worker_controller
++                .clone_from(&response.service_worker_controller);
++            metadata
+         }
+ 
+         if let Some(error) = self.get_network_error() {
