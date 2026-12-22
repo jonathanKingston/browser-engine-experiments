@@ -1,0 +1,526 @@
+Subject: [PATCH] servo: Commit animated values to inline style
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index bf60039a178629e307e4561e24107e28b9c8e3b0..576c5d2a26c2bce3fce41461e91fd17ca3e7546d 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -55,7 +55,7 @@ use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+ use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
+ use servo_config::pref;
+ use servo_url::ServoUrl;
+-use style::animation::DocumentAnimationSet;
++use style::animation::{AnimationCommit, DocumentAnimationSet};
+ use style::context::{
+     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
+ };
+@@ -68,7 +68,9 @@ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::invalidation::stylesheets::StylesheetInvalidationSet;
+ use style::media_queries::{MediaList, MediaType};
+ use style::properties::style_structs::Font;
+-use style::properties::{ComputedValues, LonghandId, NonCustomPropertyId, PropertyId, ShorthandId};
++use style::properties::{
++    ComputedValues, LonghandId, NonCustomPropertyId, PropertyDeclaration, PropertyId, ShorthandId,
++};
+ use style::queries::values::{
+     PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+ };
+@@ -661,6 +663,35 @@ impl Layout for LayoutThread {
+         )
+     }
+ 
++    #[servo_tracing::instrument(skip_all)]
++    fn query_animation_commit(
++        &self,
++        node: TrustedNodeAddress,
++        animations: DocumentAnimationSet,
++        animation_timeline_value: f64,
++        commit: AnimationCommit,
++    ) -> Vec<PropertyDeclaration> {
++        self.with_style_query(
++            node,
++            animations,
++            animation_timeline_value,
++            |context, node| {
++                let Some(element) = node.as_element().filter(|e| e.style_data().is_some()) else {
++                    return Vec::new();
++                };
++                let style = element.style(context);
++                // SAFETY: A synchronous style query runs on the main thread
++                // after reflow, with no concurrent layout workers. Only Stylo
++                // accesses the style element and it cannot escape this query.
++                commit.resolve(
++                    unsafe { element.dangerous_style_element() },
++                    context,
++                    &style,
++                )
++            },
++        )
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn query_element_style(
+         &self,
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index ae3f816ca6c9c68cc11123eef0e4522e20f5983b..7d0cfc5041fb3f771c1bb5fef14f5669f35aae54 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -21,7 +21,7 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
+ use smallvec::SmallVec;
+-use style::animation::ScriptOrder;
++use style::animation::{AnimationCommit, ScriptOrder};
+ use style::logical_geometry::WritingMode;
+ use style::properties::PropertyDeclarationIdSet;
+ use style::selector_parser::PseudoElement;
+@@ -29,16 +29,19 @@ use stylo_atoms::Atom;
+ use time::Duration;
+ 
+ use crate::dom::NodeFlags;
+-use crate::dom::animationeffect::{AnimationEffect, SpecifiedTimingProperties};
++use crate::dom::animationeffect::{AnimationEffect, IncludedEndpoints, SpecifiedTimingProperties};
+ use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+     AnimationMethods, AnimationPlayState, AnimationReplaceState,
+ };
+ use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
++use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
+     CompositeOperation, KeyframeEffectMethods,
+ };
++use crate::dom::bindings::codegen::Bindings::MathMLElementBinding::MathMLElementMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
++use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::event::Event;
+@@ -50,7 +53,8 @@ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::types::{
+-    AnimationTimeline, CSSAnimation, CSSTransition, Document, Element, KeyframeEffect,
++    AnimationTimeline, CSSAnimation, CSSStyleDeclaration, CSSTransition, Document, Element,
++    HTMLElement, KeyframeEffect, MathMLElement, SVGElement,
+ };
+ use crate::dom::window::Window;
+ use crate::realms::enter_auto_realm;
+@@ -639,18 +643,47 @@ impl Animation {
+         }
+     }
+ 
++    fn effect_order(&self, style: Option<&StyleAssociation>) -> ScriptOrder {
++        match style {
++            Some(style) if self.is::<CSSTransition>() => {
++                ScriptOrder::Transition(style.order, self.sequence)
++            },
++            Some(style) => ScriptOrder::Animation(style.order, self.sequence),
++            None => ScriptOrder::Script(self.sequence),
++        }
++    }
++
+     fn script_order(&self) -> Option<ScriptOrder> {
+         let association = self.style_association.borrow();
+-        let Some(style) = association.as_ref() else {
+-            return Some(ScriptOrder::Script(self.sequence));
+-        };
+-        if !style.script_effect {
++        if association
++            .as_ref()
++            .is_some_and(|style| !style.script_effect)
++        {
+             return None;
+         }
+-        if self.is::<CSSTransition>() {
+-            Some(ScriptOrder::Transition(style.order, self.sequence))
+-        } else {
+-            Some(ScriptOrder::Animation(style.order, self.sequence))
++        Some(self.effect_order(association.as_deref()))
++    }
++
++    fn append_to_commit(
++        &self,
++        no_gc: &NoGC,
++        commit: &mut AnimationCommit,
++        writing_mode: WritingMode,
++    ) {
++        let Some(effect) = self.associated_effect.get_unrooted(no_gc) else {
++            return;
++        };
++        let Some(effect) = effect.downcast::<KeyframeEffect>() else {
++            return;
++        };
++        if let Some(time) = self.current_time() &&
++            let Some(sample) = effect.sample(time, IncludedEndpoints::Both) &&
++            effect.any_target_property(|id| {
++                commit.properties().contains(id.to_physical(writing_mode))
++            })
++        {
++            let order = self.effect_order(self.style_association.borrow().as_deref());
++            commit.push(order, sample, effect.style_keyframes());
+         }
+     }
+ 
+@@ -703,10 +736,12 @@ impl Animation {
+                 .animation_manager()
+                 .request_replacement_check(document.window(), &target);
+         }
+-        let Some(sample) = self
+-            .current_time()
+-            .and_then(|time| effect.sample(time, self.effective_playback_rate()))
+-        else {
++        let Some(sample) = self.current_time().and_then(|time| {
++            effect.sample(
++                time,
++                IncludedEndpoints::for_rate(self.effective_playback_rate()),
++            )
++        }) else {
+             self.remove_script_sample(no_gc);
+             return;
+         };
+@@ -1546,6 +1581,75 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         }
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-1/#commit-computed-styles>
++    fn CommitStyles(&self, cx: &mut JSContext) -> Fallible<()> {
++        let Some(effect) = self.associated_effect.get() else {
++            return Ok(());
++        };
++        let Some(effect) = effect.downcast::<KeyframeEffect>() else {
++            return Ok(());
++        };
++        let Some(target) = effect.GetTarget() else {
++            return Ok(());
++        };
++
++        // Verify the ability to set inline style before checking rendering.
++        if effect.target_pseudo().is_some() {
++            return Err(Error::NoModificationAllowed(None));
++        }
++        let style = if let Some(html) = target.downcast::<HTMLElement>() {
++            html.Style(cx)
++        } else if let Some(svg) = target.downcast::<SVGElement>() {
++            svg.Style(cx)
++        } else if let Some(math) = target.downcast::<MathMLElement>() {
++            math.Style(cx)
++        } else {
++            return Err(Error::NoModificationAllowed(None));
++        };
++        let node = target.upcast::<Node>();
++        let document = node.owner_document();
++        if !document.is_active() || !node.is_connected_with_browsing_context(cx.no_gc()) {
++            return Err(Error::InvalidState(None));
++        }
++
++        // This also applies pending style changes. A display:contents element
++        // delegates rendering but can still receive a committed style.
++        let animations = Self::get_animations(cx, node, false, None);
++        if node.owner_document() != document || !node.is_being_rendered_or_delegates_rendering(None)
++        {
++            return Err(Error::InvalidState(None));
++        }
++        let computed = target
++            .style_without_reflow()
++            .ok_or(Error::InvalidState(None))?;
++        let mut properties = PropertyDeclarationIdSet::default();
++        if !effect.add_target_properties(computed.writing_mode, &mut properties) {
++            return Ok(());
++        }
++
++        // Sample the lower part of the stack in composite order, then this
++        // effect even if it has finished or been removed. Do not change the
++        // live samples or the animation's replacement state.
++        let mut commit = AnimationCommit::new(properties);
++        for animation in animations {
++            if animation.composite_order(cx.no_gc(), self) != Ordering::Less {
++                break;
++            }
++            animation.append_to_commit(cx.no_gc(), &mut commit, computed.writing_mode);
++        }
++        self.append_to_commit(cx.no_gc(), &mut commit, computed.writing_mode);
++
++        let declarations = document.window().layout().query_animation_commit(
++            node.to_trusted_node_address(),
++            document.animation_manager().sets(),
++            document.current_animation_timeline_value(),
++            commit,
++        );
++        style
++            .upcast::<CSSStyleDeclaration>()
++            .commit_animation_styles(cx, declarations)
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#cancel-an-animation>
+     fn Cancel(&self, cx: &mut JSContext) {
+         self.flush_style(cx);
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index 0cf8f85bcbd902fc2f0b1c909184feab5b13816e..1bc8025cbdf306ff621adf8b5af97cbbe864f378 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -114,6 +114,22 @@ pub(crate) struct SpecifiedTimingProperties {
+     easing_function: TimingFunction,
+ }
+ 
++/// Normal playback includes the start or the end depending on direction.
++/// commitStyles() includes both so finish() can be committed without filling.
++/// <https://drafts.csswg.org/web-animations-1/#endpoint-inclusive-active-interval>
++#[derive(Clone, Copy, PartialEq)]
++pub(super) enum IncludedEndpoints {
++    Start,
++    End,
++    Both,
++}
++
++impl IncludedEndpoints {
++    pub(super) fn for_rate(rate: f64) -> Self {
++        if rate < 0. { Self::End } else { Self::Start }
++    }
++}
++
+ #[derive(Clone, Copy, PartialEq)]
+ enum EffectPhase {
+     Before,
+@@ -188,15 +204,17 @@ impl SpecifiedTimingProperties {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+-    fn phase(&self, local_time: f64, backwards: bool) -> EffectPhase {
++    fn phase(&self, local_time: f64, interval: IncludedEndpoints) -> EffectPhase {
+         let end = self.end_time();
+         let before = self.start_delay.min(end).max(0.0);
+         let after = (*self.start_delay + self.active_duration())
+             .min(end)
+             .max(0.0);
+-        if local_time < before || (backwards && local_time == before) {
++        if local_time < before || (interval == IncludedEndpoints::End && local_time == before) {
+             EffectPhase::Before
+-        } else if local_time > after || (!backwards && local_time == after) {
++        } else if local_time > after ||
++            (interval == IncludedEndpoints::Start && local_time == after)
++        {
+             EffectPhase::After
+         } else {
+             EffectPhase::Active
+@@ -231,8 +249,12 @@ impl SpecifiedTimingProperties {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#calculating-progress>
+-    fn iteration_progress(&self, local_time: f64, backwards: bool) -> Option<IterationProgress> {
+-        let phase = self.phase(local_time, backwards);
++    fn iteration_progress(
++        &self,
++        local_time: f64,
++        interval: IncludedEndpoints,
++    ) -> Option<IterationProgress> {
++        let phase = self.phase(local_time, interval);
+         let active_time = self.active_time(local_time, phase)?;
+         let duration = self.iteration_duration.computed_value();
+         let overall = *self.iteration_start +
+@@ -356,14 +378,14 @@ impl AnimationEffect {
+     pub(super) fn is_in_effect(&self, time: f64, rate: f64) -> bool {
+         let timing = self.specified_timing_properties.borrow();
+         timing
+-            .active_time(time, timing.phase(time, rate < 0.0))
++            .active_time(time, timing.phase(time, IncludedEndpoints::for_rate(rate)))
+             .is_some()
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+     pub(super) fn is_current_or_in_effect(&self, time: f64, rate: f64) -> bool {
+         let timing = self.specified_timing_properties.borrow();
+-        let phase = timing.phase(time, rate < 0.0);
++        let phase = timing.phase(time, IncludedEndpoints::for_rate(rate));
+         (phase == EffectPhase::Before && rate > 0.0) ||
+             (phase == EffectPhase::After && rate < 0.0) ||
+             timing.active_time(time, phase).is_some()
+@@ -372,13 +394,13 @@ impl AnimationEffect {
+     pub(super) fn script_sample(
+         &self,
+         time: f64,
+-        rate: f64,
++        interval: IncludedEndpoints,
+         accumulate: bool,
+     ) -> Option<ScriptSample> {
+         let sample = self
+             .specified_timing_properties
+             .borrow()
+-            .iteration_progress(time, rate < 0.)?;
++            .iteration_progress(time, interval)?;
+         Some(ScriptSample {
+             progress: *sample.progress,
+             before: sample.before,
+@@ -561,7 +583,10 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+             .and_then(|animation| animation.current_time())
+             .and_then(Finite::new);
+         let progress = animation.as_ref().and_then(|animation| {
+-            timing.iteration_progress(*local_time?, *animation.PlaybackRate() < 0.0)
++            timing.iteration_progress(
++                *local_time?,
++                IncludedEndpoints::for_rate(*animation.PlaybackRate()),
++            )
+         });
+ 
+         ComputedEffectTiming {
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index c3b1a12edf6757320627cec8e90d703e32ec4196..ec46670db44179688bbacd4328b920634e6b6cb0 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -63,7 +63,7 @@ use stylo_atoms::Atom;
+ 
+ use crate::css::css::parser_context_for_document;
+ use crate::dom::Document;
+-use crate::dom::animationeffect::AnimationEffect;
++use crate::dom::animationeffect::{AnimationEffect, IncludedEndpoints};
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::element::Element;
+@@ -168,7 +168,7 @@ impl KeyframeEffect {
+         self.has_properties.get()
+     }
+ 
+-    pub(super) fn sample(&self, time: f64, rate: f64) -> Option<ScriptSample> {
++    pub(super) fn sample(&self, time: f64, interval: IncludedEndpoints) -> Option<ScriptSample> {
+         if !self.has_properties() ||
+             !matches!(
+                 &*self.target_pseudo.borrow(),
+@@ -181,7 +181,7 @@ impl KeyframeEffect {
+         }
+         self.animationeffect.script_sample(
+             time,
+-            rate,
++            interval,
+             self.iteration_composite.get() == IterationCompositeOperation::Accumulate,
+         )
+     }
+@@ -239,12 +239,19 @@ impl KeyframeEffect {
+     }
+ 
+     pub(super) fn has_logical_properties(&self) -> bool {
++        self.any_target_property(|id| id.is_logical())
++    }
++
++    pub(super) fn any_target_property(
++        &self,
++        mut matches: impl FnMut(PropertyDeclarationId) -> bool,
++    ) -> bool {
+         self.keyframes.borrow().iter().any(|frame| {
+             frame.declarations.iter().any(|property| {
+                 property
+                     .block
+                     .normal_declaration_iter()
+-                    .any(|declaration| declaration.id().is_logical())
++                    .any(|declaration| matches(declaration.id()))
+             })
+         })
+     }
+diff --git a/components/script/dom/css/cssstyledeclaration.rs b/components/script/dom/css/cssstyledeclaration.rs
+index c1ac255e4920be101a26985888080ed6d883c9ec..cbcac9245b969898c277008e1af2e36754922bec 100644
+--- a/components/script/dom/css/cssstyledeclaration.rs
++++ b/components/script/dom/css/cssstyledeclaration.rs
+@@ -16,7 +16,7 @@ use style::attr::AttrValue;
+ use style::context::QuirksMode;
+ use style::font_face::FontFaceRule;
+ use style::properties::{
+-    Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
++    Importance, LonghandId, PropertyDeclaration, PropertyDeclarationBlock, PropertyId, ShorthandId,
+     SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
+ };
+ use style::selector_parser::PseudoElement;
+@@ -448,6 +448,32 @@ impl CSSStyleDeclaration {
+         Ok(())
+     }
+ 
++    /// Set computed longhands with CSSOM's usual priority and equality
++    /// checks, updating the style attribute at most once for the whole effect.
++    pub(crate) fn commit_animation_styles(
++        &self,
++        cx: &mut JSContext,
++        declarations: Vec<PropertyDeclaration>,
++    ) -> ErrorResult {
++        if self.readonly {
++            return Err(Error::NoModificationAllowed(None));
++        }
++        self.owner.mutate_associated_block(cx, |block, changed| {
++            *changed = false;
++            for declaration in declarations {
++                // A CSS animation can originate in a non-author stylesheet.
++                if let Some(id) = declaration.id().as_longhand() &&
++                    !PropertyId::NonCustom(id.into()).enabled_for_all_content()
++                {
++                    continue;
++                }
++                let mut source = SourcePropertyDeclaration::with_one(declaration);
++                *changed |= Self::update_declarations(block, &mut source, Importance::Normal);
++            }
++        });
++        Ok(())
++    }
++
+     fn update_declarations(
+         block: &mut PropertyDeclarationBlock,
+         declarations: &mut SourcePropertyDeclaration,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index b274b59ef121bc92a286ca188bfc6f6860dd74c4..1dc10fa0a204b57d3e86b81ae63972f5fdb93c89 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -37,7 +37,7 @@ DOMInterfaces = {
+ 
+ 'Animation': {
+     'no_gc': ['Persist'],
+-    'cx': ['SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse'],
++    'cx': ['SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse', 'CommitStyles'],
+ },
+ 
+ 'AnimationEffect': {
+diff --git a/components/script_bindings/webidls/Animation.webidl b/components/script_bindings/webidls/Animation.webidl
+index d65b26cc3b732c557d6f56da78b1f6b5a38f7636..b1681196ecda87c6c117b9b229b1b1ac6f4ee480 100644
+--- a/components/script_bindings/webidls/Animation.webidl
++++ b/components/script_bindings/webidls/Animation.webidl
+@@ -30,8 +30,7 @@ interface Animation : EventTarget {
+   undefined updatePlaybackRate(double playbackRate);
+   [Throws] undefined reverse();
+   undefined persist();
+-  // [CEReactions]
+-  // undefined commitStyles();
++  [CEReactions, Throws] undefined commitStyles();
+ };
+ 
+ enum AnimationPlayState { "idle", "running", "paused", "finished" };
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index aeb9ee0b2e6d8694176445f562c27bf3de5d01c8..497687b8afda84380bc2109d96c5564ab2f226a0 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -71,7 +71,7 @@ use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+ use servo_constellation_traits::SharedWorkerManagerSenders;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use style::Atom;
+-use style::animation::DocumentAnimationSet;
++use style::animation::{AnimationCommit, DocumentAnimationSet};
+ use style::attr::AttrValue;
+ use style::context::QuirksMode;
+ use style::data::ElementDataWrapper;
+@@ -80,7 +80,7 @@ use style::dom::OpaqueNode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::logical_geometry::WritingMode;
+ use style::properties::style_structs::Font;
+-use style::properties::{ComputedValues, PropertyId};
++use style::properties::{ComputedValues, PropertyDeclaration, PropertyId};
+ use style::selector_parser::{PseudoElement, RestyleDamage, Snapshot};
+ use style::stylesheets::{DocumentStyleSheet, Stylesheet};
+ use style::stylist::Stylist;
+@@ -409,6 +409,15 @@ pub trait Layout {
+         node: Option<TrustedNodeAddress>,
+         flags: ScrollContainerQueryFlags,
+     ) -> Option<ScrollContainerResponse>;
++    /// Compute an animation's partial effect stack without changing live samples.
++    fn query_animation_commit(
++        &self,
++        node: TrustedNodeAddress,
++        animations: DocumentAnimationSet,
++        animation_timeline_value: f64,
++        commit: AnimationCommit,
++    ) -> Vec<PropertyDeclaration>;
++
+     /// Resolve a pseudo-element or a node with no primary computed style.
+     fn query_element_style(
+         &self,

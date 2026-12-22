@@ -1,0 +1,283 @@
+Subject: [PATCH] servo: Queue SVG timing events during playback
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index e03ce4ca8f0c728d6f6d92acc8da25e0ef52fe52..2b099a23eb18009d76f3020a282c6ff84d565599 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
+ mod events;
+ mod length;
+ 
+-use self::events::AnimationState;
++use self::events::{AnimationState, PendingEvents};
+ use self::length::LengthAnimation;
+ use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+@@ -311,21 +311,30 @@ impl AnimationSet {
+         }
+     }
+ 
+-    fn sample(&mut self, no_gc: &NoGC, time: f64) {
+-        if self.sampled_at == Some(time) {
++    fn sample(&mut self, no_gc: &NoGC, time: f64, mut events: Option<&mut PendingEvents>) {
++        let resample = self.sampled_at != Some(time);
++        if resample {
++            self.clear_samples();
++            self.sampled_at = Some(time);
++            self.needs_tick = false;
++        } else if events.is_none() {
+             return;
+         }
+-        self.clear_samples();
+-        self.sampled_at = Some(time);
+-        self.needs_tick = false;
+         self.update_tree(no_gc);
+         let mut active = Vec::new();
+-        for (animation, state) in &self.animations {
++        for (animation, state) in &mut self.animations {
+             if !state.enabled {
+                 continue;
+             }
+             if let Some(progress) = animation.with_timing(|timing| {
+-                timing.effect.as_ref()?;
++                if let Some(events) = events.as_deref_mut() {
++                    state.advance(animation, timing, time, events);
++                }
++                if !resample {
++                    return None;
++                }
++                // Timing, including events, still applies if the target
++                // or its presentation value is invalid.
+                 if let Some(last) = timing.intervals.last() {
+                     // A static set with an indefinite duration needs no further ticks
+                     // once its last interval starts.
+@@ -333,6 +342,7 @@ impl AnimationSet {
+                         (last.end > time &&
+                             (last.end.is_finite() || timing.duration.is_finite()));
+                 }
++                timing.effect.as_ref()?;
+                 timing.progress(time)
+             }) {
+                 active.push((animation, progress));
+@@ -386,8 +396,10 @@ impl SVGSVGElement {
+         let first = {
+             let mut slot = self.animations().borrow_mut();
+             let set = slot.get_or_insert_with(Default::default);
+-            set.animations
+-                .insert(Dom::from_ref(animation), AnimationState::default());
++            set.animations.insert(
++                Dom::from_ref(animation),
++                AnimationState::new(self.animation_time()),
++            );
+             set.tree_changed = true;
+             set.clear_samples();
+             set.animations.len() == 1
+@@ -422,18 +434,20 @@ impl SVGSVGElement {
+     /// stationary samples keep the decoded image and its raster sizes.
+     pub(crate) fn advance_svg_animations(&self, no_gc: &NoGC) -> bool {
+         let time = self.animation_time();
++        let mut events = PendingEvents::default();
+         let (changed, needs_tick) = {
+             let mut slot = self.animations().borrow_mut();
+             let Some(set) = slot.as_mut() else {
+                 return false;
+             };
+-            if set.sampled_at == Some(time) {
+-                return set.needs_tick;
+-            }
+-            let previous = std::mem::take(&mut set.lengths);
+-            set.sample(no_gc, time);
+-            (previous != set.lengths, set.needs_tick)
++            let previous = (set.sampled_at != Some(time)).then(|| std::mem::take(&mut set.lengths));
++            set.sample(no_gc, time, Some(&mut events));
++            (
++                previous.is_some_and(|values| values != set.lengths),
++                set.needs_tick,
++            )
+         };
++        events.queue(self);
+         if changed {
+             self.invalidate_animated_image(no_gc);
+         }
+@@ -453,7 +467,7 @@ impl SVGSVGElement {
+             let mut slot = self.animations().borrow_mut();
+             let Some(set) = slot.as_mut() else { return };
+             if set.sampled_at.is_none() {
+-                set.sample(cx.no_gc(), self.animation_time());
++                set.sample(cx.no_gc(), self.animation_time(), None);
+             }
+             let Some(values) = set.lengths.get(&Dom::from_ref(target)) else {
+                 return;
+@@ -478,7 +492,7 @@ impl SVGSVGElement {
+     ) -> Option<Length> {
+         let mut slot = self.animations().borrow_mut();
+         let set = slot.as_mut()?;
+-        set.sample(no_gc, self.animation_time());
++        set.sample(no_gc, self.animation_time(), None);
+         set.lengths
+             .get(&Dom::from_ref(target))?
+             .iter()
+diff --git a/components/script/dom/svg/animation/events.rs b/components/script/dom/svg/animation/events.rs
+index ce90dd4db561132c9bd867f114c54e60fa9efcf0..6499c059527670f5150abb92b0c5fb9c73c54004 100644
+--- a/components/script/dom/svg/animation/events.rs
++++ b/components/script/dom/svg/animation/events.rs
+@@ -9,6 +9,7 @@ use js::context::NoGC;
+ use script_bindings::refcounted::Trusted;
+ use stylo_atoms::Atom;
+ 
++use super::Timing;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::event::Event;
+ use crate::dom::node::{Node, NodeTraits};
+@@ -16,38 +17,58 @@ use crate::dom::svg::svganimationelement::SVGAnimationElement;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::timeevent::TimeEvent;
+ 
+-#[derive(Default, JSTraceable, MallocSizeOf)]
++#[derive(JSTraceable, MallocSizeOf)]
+ pub(super) struct AnimationState {
+     /// Cached ancestor conditional processing result.
+     pub(super) enabled: bool,
+     active_begin: Option<f64>,
++    previous: f64,
++}
++
++struct PendingEvent {
++    time: f64,
++    target: Trusted<SVGAnimationElement>,
++    name: &'static str,
++    detail: i32,
+ }
+ 
+ #[derive(Default)]
+-struct PendingEvents(Vec<(Trusted<SVGAnimationElement>, &'static str)>);
++pub(super) struct PendingEvents(Vec<PendingEvent>);
+ 
+ impl PendingEvents {
++    fn push(&mut self, time: f64, target: &SVGAnimationElement, name: &'static str, detail: i32) {
++        self.0.push(PendingEvent {
++            time,
++            target: Trusted::new(target),
++            name,
++            detail,
++        });
++    }
++
+     /// A script can register listeners after setCurrentTime returns.
+     /// Dispatch asynchronously, with no outstanding timeline borrows.
+-    fn queue(self, root: &SVGSVGElement) {
++    pub(super) fn queue(mut self, root: &SVGSVGElement) {
+         if self.0.is_empty() {
+             return;
+         }
++        // Preserve tree order for simultaneous events, and end before
++        // begin when an interval restarts at the same instant.
++        self.0.sort_by(|a, b| a.time.total_cmp(&b.time));
+         let document = Trusted::new(&*root.owner_document());
+         root.owner_global()
+             .task_manager()
+             .dom_manipulation_task_source()
+             .queue(task!(svg_time_events: move |cx| {
+                 let document = document.root();
+-                for (target, name) in self.0 {
+-                    let animation = target.root();
++                for pending in self.0 {
++                    let animation = pending.target.root();
+                     if !document.is_fully_active() ||
+                         !animation.upcast::<Node>().is_connected() ||
+                         animation.owner_document() != document
+                     {
+                         continue;
+                     }
+-                    let event = TimeEvent::new(cx, document.window(), Atom::from(name), 0);
++                    let event = TimeEvent::new(cx, document.window(), Atom::from(pending.name), pending.detail);
+                     event.upcast::<Event>().fire(cx, animation.upcast());
+                 }
+             }));
+@@ -55,9 +76,18 @@ impl PendingEvents {
+ }
+ 
+ impl AnimationState {
++    pub(super) fn new(time: f64) -> Self {
++        Self {
++            enabled: false,
++            active_begin: None,
++            previous: time,
++        }
++    }
++
+     fn transition(
+         &mut self,
+         animation: &SVGAnimationElement,
++        time: f64,
+         begin: Option<f64>,
+         events: &mut PendingEvents,
+     ) {
+@@ -65,13 +95,55 @@ impl AnimationState {
+             return;
+         }
+         if self.active_begin.is_some() {
+-            events.0.push((Trusted::new(animation), "endEvent"));
++            events.push(time, animation, "endEvent", 0);
+         }
+         if begin.is_some() {
+-            events.0.push((Trusted::new(animation), "beginEvent"));
++            events.push(time, animation, "beginEvent", 0);
+         }
+         self.active_begin = begin;
+     }
++
++    /// Follow interval boundaries even for animations shorter than one
++    /// frame. Jump directly to the last repeat crossed per interval so tiny
++    /// durations cannot generate unbounded work in one tick.
++    pub(super) fn advance(
++        &mut self,
++        animation: &SVGAnimationElement,
++        timing: &Timing,
++        time: f64,
++        events: &mut PendingEvents,
++    ) {
++        let previous = self.previous.min(time);
++        self.previous = time;
++        let first = timing
++            .intervals
++            .partition_point(|interval| interval.end <= previous);
++        let intervals = &timing.intervals[first..];
++        if intervals
++            .first()
++            .is_none_or(|interval| interval.begin > previous)
++        {
++            self.transition(animation, previous, None, events);
++        }
++        for interval in intervals.iter().take_while(|i| i.begin <= time) {
++            let start = interval.begin.max(previous);
++            self.transition(animation, start, Some(interval.begin), events);
++            if timing.duration.is_finite() {
++                let iteration = if time < interval.end {
++                    ((time - interval.begin) / timing.duration).floor()
++                } else {
++                    ((interval.end - interval.begin) / timing.duration).ceil() - 1.
++                };
++                let repeat = interval.begin + iteration * timing.duration;
++                if iteration > 0. && repeat > start && repeat < interval.end && repeat <= time {
++                    events.push(repeat, animation, "repeatEvent", iteration as i32);
++                }
++            }
++            if interval.end <= time {
++                self.transition(animation, interval.end, None, events);
++            }
++        }
++    }
+ }
+ 
+ impl SVGSVGElement {
+@@ -97,7 +169,8 @@ impl SVGSVGElement {
+                         .filter(|interval| time < interval.end)
+                         .map(|interval| interval.begin)
+                 });
+-                state.transition(animation, begin, &mut events);
++                state.previous = time;
++                state.transition(animation, time, begin, &mut events);
+             }
+         }
+         events.queue(self);

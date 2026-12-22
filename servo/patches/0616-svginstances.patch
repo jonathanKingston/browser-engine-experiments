@@ -1,0 +1,197 @@
+Subject: [PATCH] servo: Record script-created SVG animation intervals
+
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 38f98d157222e3864aab3a452eadd3cbc7fd7133..a8f3c87a94c850369fb1873bd9e8bf3d55d0ee1b 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -80,7 +80,34 @@ fn clock_value(input: &str) -> Option<f64> {
+     (seconds <= f64::from(f32::MAX)).then_some(seconds)
+ }
+ 
+-fn offsets(input: &str) -> Vec<f64> {
++pub(super) enum InstanceKind {
++    Begin,
++    End,
++}
++
++/// Keep script-created times separate from declarative offsets so attribute
++/// mutation can reparse one without losing the other.
++#[derive(Default, MallocSizeOf)]
++pub(super) struct InstanceTimes {
++    begins: Vec<f64>,
++    ends: Vec<f64>,
++}
++
++impl InstanceTimes {
++    pub(super) fn insert(&mut self, kind: InstanceKind, time: f64) -> bool {
++        let entries = match kind {
++            InstanceKind::Begin => &mut self.begins,
++            InstanceKind::End => &mut self.ends,
++        };
++        let Err(index) = entries.binary_search_by(|value| value.total_cmp(&time)) else {
++            return false;
++        };
++        entries.insert(index, time);
++        true
++    }
++}
++
++fn offsets(input: &str, instances: &[f64]) -> Vec<f64> {
+     let mut offsets: Vec<_> = input
+         .split(';')
+         .filter_map(|item| {
+@@ -91,6 +118,7 @@ fn offsets(input: &str) -> Vec<f64> {
+                 clock_value(item.strip_prefix('+').unwrap_or(item).trim_start())
+             }
+         })
++        .chain(instances.iter().copied())
+         .collect();
+     offsets.sort_unstable_by(f64::total_cmp);
+     offsets.dedup();
+@@ -115,13 +143,17 @@ pub(super) struct Timing {
+ 
+ impl Timing {
+     /// <https://svgwg.org/specs/animations/#TimingAttributes>
+-    pub(super) fn parse(element: &Element) -> Self {
++    pub(super) fn parse(element: &Element, instances: Option<&InstanceTimes>) -> Self {
+         let duration = attribute(element, "dur", clock_value)
+             .flatten()
+             .filter(|v| *v > 0.)
+             .unwrap_or(f64::INFINITY);
+-        let begins = attribute(element, "begin", offsets).unwrap_or_else(|| vec![0.]);
+-        let ends = attribute(element, "end", offsets).unwrap_or_default();
++        let begin_times = instances.map_or(&[][..], |times| times.begins.as_slice());
++        let end_times = instances.map_or(&[][..], |times| times.ends.as_slice());
++        let begins = attribute(element, "begin", |s| offsets(s, begin_times))
++            .unwrap_or_else(|| offsets("0", begin_times));
++        let ends = attribute(element, "end", |s| offsets(s, end_times))
++            .unwrap_or_else(|| end_times.to_vec());
+         let count = attribute(element, "repeatCount", |text| {
+             if text == "indefinite" {
+                 Some(f64::INFINITY)
+diff --git a/components/script/dom/svg/svganimationelement.rs b/components/script/dom/svg/svganimationelement.rs
+index 6c8a75acbde3726131831054dc0d3ab8527b48c2..1f1f75c490198c3084d5d3584a0978c3bac785f2 100644
+--- a/components/script/dom/svg/svganimationelement.rs
++++ b/components/script/dom/svg/svganimationelement.rs
+@@ -19,7 +19,7 @@ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element};
+ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{BindContext, MoveContext, Node, UnbindContext};
+-use crate::dom::svg::animation::Timing;
++use crate::dom::svg::animation::{InstanceKind, InstanceTimes, Timing};
+ use crate::dom::svg::svgelement::SVGElement;
+ use crate::dom::svg::svgstringlist::{SVGStringList, svg_tests_getters};
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+@@ -30,6 +30,8 @@ pub(crate) struct SVGAnimationElement {
+     conditional_lists: MutNullableDom<SVGStringList>,
+     #[no_trace]
+     timing: DomRefCell<Option<Timing>>,
++    #[no_trace]
++    instances: DomRefCell<Option<Box<InstanceTimes>>>,
+     timeline: MutNullableDom<SVGSVGElement>,
+ }
+ 
+@@ -42,6 +44,7 @@ impl SVGAnimationElement {
+         Self {
+             svgelement: SVGElement::new_inherited(local_name, prefix, document),
+             timing: Default::default(),
++            instances: Default::default(),
+             timeline: Default::default(),
+             conditional_lists: Default::default(),
+         }
+@@ -64,7 +67,38 @@ impl SVGAnimationElement {
+ 
+     pub(super) fn with_timing<T>(&self, callback: impl FnOnce(&Timing) -> T) -> T {
+         let mut timing = self.timing.borrow_mut();
+-        callback(timing.get_or_insert_with(|| Timing::parse(self.upcast())))
++        callback(timing.get_or_insert_with(|| {
++            Timing::parse(self.upcast(), self.instances.borrow().as_deref())
++        }))
++    }
++
++    fn add_instance(&self, no_gc: &NoGC, kind: InstanceKind, offset: f32) {
++        let Some(root) = self.timeline.get() else {
++            return;
++        };
++        let now = root.animation_time();
++        if matches!(kind, InstanceKind::End) &&
++            !self.with_timing(|timing| {
++                timing
++                    .current_or_next_start(now)
++                    .is_some_and(|begin| begin <= now)
++            })
++        {
++            // Ending an inactive element must not end its next interval.
++            return;
++        }
++        let time = now + f64::from(offset);
++        if !self
++            .instances
++            .borrow_mut()
++            .get_or_insert_with(Default::default)
++            .insert(kind, time)
++        {
++            return;
++        }
++        self.timing.borrow_mut().take();
++        root.invalidate_serialized_subtree(no_gc);
++        root.update_animation_schedule();
+     }
+ }
+ 
+@@ -149,6 +183,26 @@ impl SVGAnimationElementMethods<crate::DomTypeHolder> for SVGAnimationElement {
+         Finite::new(duration as f32).ok_or(Error::NotSupported(None))
+     }
+ 
++    /// <https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__beginElement>
++    fn BeginElement(&self, no_gc: &NoGC) {
++        self.add_instance(no_gc, InstanceKind::Begin, 0.);
++    }
++
++    /// <https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__beginElementAt>
++    fn BeginElementAt(&self, no_gc: &NoGC, offset: Finite<f32>) {
++        self.add_instance(no_gc, InstanceKind::Begin, *offset);
++    }
++
++    /// <https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__endElement>
++    fn EndElement(&self, no_gc: &NoGC) {
++        self.add_instance(no_gc, InstanceKind::End, 0.);
++    }
++
++    /// <https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__endElementAt>
++    fn EndElementAt(&self, no_gc: &NoGC, offset: Finite<f32>) {
++        self.add_instance(no_gc, InstanceKind::End, *offset);
++    }
++
+     /// <https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__getCurrentTime>
+     fn GetCurrentTime(&self) -> Finite<f32> {
+         self.svgelement
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 249b355530e2dc8564fc5183eb4857215d5b7115..baa7d237a557b41ae656b6cd9d1d4093893c5db9 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1376,7 +1376,7 @@ DOMInterfaces = {
+ 'SVGAnimationElement': {
+     'weakReferenceable': True,
+     'cx': ['RequiredExtensions', 'SystemLanguage'],
+-    'no_gc': ['GetTargetElement'],
++    'no_gc': ['GetTargetElement', 'BeginElement', 'BeginElementAt', 'EndElement', 'EndElementAt'],
+ },
+ 
+ 'SVGCircleElement': {
+diff --git a/components/script_bindings/webidls/SVGAnimationElement.webidl b/components/script_bindings/webidls/SVGAnimationElement.webidl
+index 587fae7c89d2574d92e6f2e87df6b550950bcbec..4d4e4c172ebb931ebd41b8cefe714fcf104cd20a 100644
+--- a/components/script_bindings/webidls/SVGAnimationElement.webidl
++++ b/components/script_bindings/webidls/SVGAnimationElement.webidl
+@@ -9,6 +9,11 @@ interface SVGAnimationElement : SVGElement {
+   [Throws] float getStartTime();
+   float getCurrentTime();
+   [Throws] float getSimpleDuration();
++
++  undefined beginElement();
++  undefined beginElementAt(float offset);
++  undefined endElement();
++  undefined endElementAt(float offset);
+ };
+ 
+ SVGAnimationElement includes SVGTests;

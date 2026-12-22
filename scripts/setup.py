@@ -80,9 +80,15 @@ def cached(name, url, revision):
     return target
 
 
-def check_wpt(wpt, revision, full=False):
-    if git(wpt, "rev-parse", "HEAD") != revision or git(wpt, "status", "--porcelain"):
+def check_wpt(wpt, revision, full=False, tree=None):
+    if git(wpt, "rev-parse", "HEAD") != revision:
         raise SystemExit(f"Expected a clean WPT checkout at {revision}")
+    if tree is None:
+        if git(wpt, "status", "--porcelain"):
+            raise SystemExit(f"Expected a clean WPT checkout at {revision}")
+    elif (git(wpt, "write-tree") != tree or git(wpt, "diff", "--name-only") or
+          git(wpt, "ls-files", "--others", "--exclude-standard")):
+        raise SystemExit(f"Expected WPT staged tree {tree} with no other changes")
     if full and git(wpt, "config", "--bool", "--default", "false", "core.sparseCheckout") == "true":
         raise SystemExit("The wpt suite needs a full checkout for cross-directory resources")
     for directory in TABLES + RESOURCES + (WPT_PATHS if full else []):
