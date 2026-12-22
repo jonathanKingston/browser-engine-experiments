@@ -1,0 +1,1 @@
+**Keep new navigation history entries rooted until they are stored.** Mark the history as traced and build each item inside the list. An unrooted item was briefly the only holder of its new entry. Nothing allocates in that window today.

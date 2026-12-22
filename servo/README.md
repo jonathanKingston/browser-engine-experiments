@@ -1337,6 +1337,25 @@ For a full run, replace `--urls` and its argument with `--shard N` for each N fr
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
+## Check rooting
+
+Servo's `crown` lint finds JavaScript-managed values that are held without a root. Run it on the last stage when a patch touches `components/script`, and before recording a new pair.
+
+```sh
+rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
+python3 scripts/replay_servo.py --out "$out" --lint
+```
+
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
+
+Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
+
+| Where | Why it is safe |
+|---|---|
+| `Document::append_constructed_stylesheet` | The caller already roots the stylesheet's owner. The neighboring upstream function has the same exception. |
+| `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
+| `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
+| `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
 ### Park and land stages
 
 Pull requests that append to `pins.json`, this list and `focused.md` conflict with each other. Build and measure a stage as above, then park it:
