@@ -1,1 +1,0 @@
-**Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
