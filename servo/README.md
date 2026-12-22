@@ -933,10 +933,24 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 850. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
 851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
 852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
-853. **Release the connections of cancelled fetches.** Stop waiting for a silent server when a fetch is aborted, both before the headers and during the body.
-854. **Limit connections to six per origin.** Requests queue for a connection, as in other browsers. Hyper’s setting only limits idle connections.
-855. **Set `redirectEnd` when following a redirect.** It was copied from the end of the response after the redirected fetch. A failed timing check also hides `redirectEnd` and `secureConnectionStart`.
-856. **Run overlapping IndexedDB readers in request order.** Start the next read-only batch after the previous one that shares an object store. Readers of separate stores still run together.
+853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
+854. **Stop XML parsing at mismatched end tags.** Preserve partial navigation content, report malformed XML through `DOMParser` and return null for failed `responseXML` parses. Keep quoted system identifiers intact.
+855. **Count SVG text characters.** Expose `getNumberOfChars()` on text, tspan and textPath elements. Include text in resource containers and collapse carriage returns under pre-line whitespace handling.
+856. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
+857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
+858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
+859. **Slice decorations across columns.** Position backgrounds and shadows in the joined box and clip them to each fragment. Keep cloned decorations local to each piece.
+860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root.
+861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
+862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
+863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
+864. **Select the clicked option with WebDriver.** Recheck the control after the input event and toggle the option only for multiple selection.
+865. **Reflect the object name.** Connect `HTMLObjectElement.name` to the content attribute and preserve custom element reactions.
+866. **Hide boxes with invisible default anchors.** Exclude the positioned subtree from painting and hit testing when `anchor-visible` requires it.
+867. **Release the connections of cancelled fetches.** Stop waiting for a silent server when a fetch is aborted, both before the headers and during the body. Finish sending a request such as POST first, as other browsers have normally done by then.
+868. **Limit connections to six per origin.** Requests queue for a connection, as in other browsers. Hyper’s setting only limits idle connections.
+869. **Set `redirectEnd` when following a redirect.** It was copied from the end of the response after the redirected fetch. A failed timing check also hides `redirectEnd` and `secureConnectionStart`.
+870. **Run overlapping IndexedDB readers in request order.** Start the next read-only batch after the previous one that shares an object store. Readers of separate stores still run together.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1432,3 +1446,24 @@ All six shards used macOS arm64, experimental features and dummy media. Stage 81
 WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
 
 The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
+
+## Full run through stage 846
+
+The [mapcontext report](results/full/mapcontext.json.xz) covers all 128,648 URLs. Servo passed 100,999 (78.51%), up 140 from stage 825. Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media. The comparison ends at stage 846.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 100,999 | 148 | 8 | 27,649 |
+| Both Firefox and Safari | 94,029 | 86,319 | 87 | 4 | 7,710 |
+| Either Firefox or Safari | 112,894 | 99,004 | 144 | 7 | 13,890 |
+| Firefox | 109,281 | 97,305 | 102 | 6 | 11,976 |
+| Safari | 97,642 | 88,018 | 129 | 5 | 9,624 |
+| Both Chrome and Safari | 95,184 | 86,487 | 99 | 4 | 8,697 |
+
+Of the 87 gains on URLs that both Firefox and Safari pass, 29 came from `css/css-cascade` and 12 from `compression`. Across the full suite, 977 assertions gained a pass and 101 lost one. WPT recorded 1,605 timeouts, 2,545 errors, 319 skips and five `CRASH` results.
+
+Two URLs retained `CRASH` and six left it. The three new entries were `nav-cancelation-1.html`, `credentialless-cross-origin-isolated.tentative.window.html` and `swap-continues-when-skipping-preview.tentative.https.html`. Their runs ended after about 22, 22 and 72 seconds respectively. The runner logs showed no panic. All five count against the score.
+
+We repeated the 29 URLs with a lost page, a lost assertion or a new severe result. The [first pair](results/batches/containershorthand-mapcontext.json.gz) passed four pages at stage 825 and five at stage 846. The [second pair](results/batches/containershorthand-mapcontext-repeat2.json.gz) ran in reverse order and passed four and three respectively. Neither pair recorded a crash. Only `textpath-shape-001.svg` lost a page pass in the first pair and only `space-like-002.html` in the second. Both builds have passed and failed each of these tests in isolated runs. The picture-in-picture navigation test changed from `ERROR` to `TIMEOUT` in both pairs. Its first subtest timed out on both builds and the other five did not run.
+
+Nine of the original 101 assertion losses repeated in the first pair and 13 in the second. Only the non-modal dialog assertion in `css/selectors/user-action-pseudo-top-layer.html` repeated in both. At stage 825 the preceding modal test stops at a failed focus check. At 846 it passes and clicks a button before the non-modal dialog replaces it at the same point. A separate test that clicked the first button on both builds reproduced missing hover on both. Moving one pixel away from the origin during cleanup or reusing the pointer source restored hover. All losses remain in the score.

@@ -1,9 +1,51 @@
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index bba9a4b7850974e6e3efdb7387d1a48c4069943d..c0ecedf3d1ef7c646e24556ed72dfd8d63844c5d 100644
+index 8e019b1ba34c092c2089ebf1b8c8a990be3fef0c..f9ccdf70798c1d448690ae405b4b0d291127fa32 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
-@@ -2303,8 +2303,17 @@ async fn http_network_fetch(
+@@ -549,6 +549,7 @@ async fn obtain_response(
+     request_id: Option<&Uuid>,
+     context: &FetchContext,
+     fetch_terminated: UnboundedSender<bool>,
++    request_sent: oneshot::Sender<()>,
+ ) -> Result<(HyperResponse<Decoder>, DevtoolsResponse), NetworkError> {
+     #[cfg(feature = "devtools")]
+     let (destination, pipeline_id, browsing_context_id) = {
+@@ -660,7 +661,14 @@ async fn obtain_response(
+     }
+ 
+     let mut request = match request {
+-        Ok(request) => request,
++        // Hyper drops the body, and the sender with it, once it has written the request.
++        Ok(request) => request.map(|body| {
++            body.map_err(move |error| {
++                let _ = &request_sent;
++                error
++            })
++            .boxed()
++        }),
+         Err(error) => return Err(NetworkError::HttpError(error.to_string())),
+     };
+     *request.headers_mut() = headers.clone();
+@@ -2293,6 +2301,14 @@ async fn http_network_fetch(
+         // Let connection be the result of obtaining a connection, given networkPartitionKey,
+         // request’s current URL, includeCredentials, and newConnection.
+         _ => {
++            // A page can send data and then navigate, which aborts its fetches. Other browsers
++            // have normally written the request by then, so don't drop it before that.
++            let finish_sending = !request.method.is_safe() &&
++                !request
++                    .body
++                    .as_ref()
++                    .is_some_and(|body| body.source_is_null());
++            let (request_sent_sender, request_sent) = oneshot::channel();
+             let response_future = obtain_response(
+                 fetch_params,
+                 &context.state.client,
+@@ -2301,10 +2317,26 @@ async fn http_network_fetch(
+                 Some(&request_id),
+                 context,
                  fetch_terminated_sender,
++                request_sent_sender,
              );
  
 -            // This will only get the headers, the body is read later
@@ -14,15 +56,21 @@ index bba9a4b7850974e6e3efdb7387d1a48c4069943d..c0ecedf3d1ef7c646e24556ed72dfd8d
 +                .cancellation_listener
 +                .clone()
 +                .cancellation_notified();
++            let cancelled = async {
++                cancellation_notified.await;
++                if finish_sending {
++                    let _ = request_sent.await;
++                }
++            };
 +            let result = tokio::select! {
 +                result = response_future => result,
-+                _ = cancellation_notified => Err(NetworkError::LoadCancelled),
++                _ = cancelled => Err(NetworkError::LoadCancelled),
 +            };
 +            let (response_stream, msg) = match result {
                  Ok(wrapped_response) => wrapped_response,
                  Err(error) => return Response::network_error(error),
              };
-@@ -2518,7 +2527,15 @@ async fn handle_response_stream(
+@@ -2517,7 +2549,15 @@ async fn handle_response_stream(
      let response_body2 = response_body.clone();
      let done_sender2 = done_sender.clone();
      let _ = async move {
@@ -39,7 +87,7 @@ index bba9a4b7850974e6e3efdb7387d1a48c4069943d..c0ecedf3d1ef7c646e24556ed72dfd8d
              if cancellation_listener.cancelled() {
                  *response_body2.lock() = ResponseBody::Done(vec![]);
                  let _ = done_sender2.send(Data::Cancelled);
-@@ -2527,6 +2544,9 @@ async fn handle_response_stream(
+@@ -2526,6 +2566,9 @@ async fn handle_response_stream(
                      "Fetch aborted",
                  ));
              }
@@ -50,7 +98,7 @@ index bba9a4b7850974e6e3efdb7387d1a48c4069943d..c0ecedf3d1ef7c646e24556ed72dfd8d
              if let Some(backpressure) = backpressure_state.as_mut() {
                  backpressure.bytes_received += chunk.len() as u64;
 diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
-index 5eb4050b69a1db4319ce6c1ae3e6d6fe4fce3bf7..1949f60f00255d851d33fdcce81e58137a5463a4 100644
+index 5eb4050b69a1db4319ce6c1ae3e6d6fe4fce3bf7..ec8b6a72a0e9cb5179a2c5810c0e5288018dd3bb 100644
 --- a/components/net/tests/http_loader.rs
 +++ b/components/net/tests/http_loader.rs
 @@ -3,7 +3,8 @@
@@ -63,7 +111,7 @@ index 5eb4050b69a1db4319ce6c1ae3e6d6fe4fce3bf7..1949f60f00255d851d33fdcce81e5813
  use std::sync::Arc;
  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
  use std::time::{Duration, Instant};
-@@ -2466,3 +2467,41 @@ fn test_backpressure_following_redirect() {
+@@ -2466,3 +2467,72 @@ fn test_backpressure_following_redirect() {
          methods::fetch(request, &mut target, &mut context).await;
      });
  }
@@ -104,4 +152,35 @@ index 5eb4050b69a1db4319ce6c1ae3e6d6fe4fce3bf7..1949f60f00255d851d33fdcce81e5813
 +        assert!(response.is_network_error() || response.aborted.load(Ordering::Acquire));
 +        assert!(server.join().unwrap(), "The connection is still open");
 +    }
++}
++
++#[test]
++fn test_cancellation_sends_started_post() {
++    let mut context = new_fetch_context(None, None, None);
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let url = format!("http://{}", listener.local_addr().unwrap());
++    let url = UrlWithBlobClaim::new(ServoUrl::parse(&url).unwrap(), None);
++    let server = std::thread::spawn(move || {
++        let (mut stream, _) = listener.accept().unwrap();
++        stream
++            .set_read_timeout(Some(Duration::from_secs(5)))
++            .unwrap();
++        // Never respond. The client closes the connection after sending the request.
++        let mut received = Vec::new();
++        stream.read_to_end(&mut received).unwrap();
++        String::from_utf8(received).unwrap()
++    });
++
++    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
++        .method(Method::POST)
++        .body(Some(create_request_body_with_content("last words")))
++        .destination(Destination::Document)
++        .origin(url.clone().origin())
++        .pipeline_id(Some(TEST_PIPELINE_ID))
++        .policy_container(Default::default())
++        .build();
++    context.cancellation_listener.cancel();
++    let response = fetch_with_context(request, &mut context);
++    assert!(response.is_network_error());
++    assert!(server.join().unwrap().ends_with("last words"));
 +}
