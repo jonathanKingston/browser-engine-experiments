@@ -929,14 +929,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
-849. **Scale the motion path tolerance with the path.** The arc length solver never finishes when the requested error is smaller than the path’s floating point resolution.
-850. **Record the box of an anonymous inline table.** Later changes to its cells and captions reach the table’s cached layout and fragments, as they already do for block-level tables.
-851. **Pass content size changes through `display: contents`.** An element without a box forwards the invalidation from its children to the closest ancestor with a box.
-852. **Rebuild table cells with the table cell formatting context.** Rebuilding in place chose an ordinary block formatting context, so column and MathML styles took effect on the cell.
-853. **Clear the boxes of contents that stop being rendered.** Replaced elements and table columns can keep descendants whose boxes still refer to an earlier fragment tree.
-854. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
-855. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
-856. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1237,12 +1229,6 @@ The [benchmark](bench/collection-attributes.html) builds 4,000 spans and writes 
 Each collection loop now costs about the same as the array control on the same build. The remaining gap to Chromium is the cost of the attribute write itself. The issue's Firefox 162 figures, from a similar page, range from 0.6 to 4.6 ms.
 
 The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
-
-### Stale layout found by fuzzing
-
-Stages 849–856 fix bugs that the [fuzzer](results/fuzz/README.md) found by comparing the layout after script changes with a fresh one. They were first built one at a time on stage 566. The 13 reduced pages and seven smaller ones went from three passing after the first patch to all 20 after the last, and no page that passed at one stage failed at a later one. The patches are unchanged since. On stage 848, 13 of the 15 saved pages still fail. All 15 pass at stage 856.
-
-On 4,130 WPT pages for tables, sizing, columns, MathML, canvas, iframes and other areas the patches touch, stage 848 passes 3,371 and stage 856 passes 3,372. This pair was measured on Linux x86-64. We also repeated pages that changed, eight times on each of several nearby stages. `contain-intrinsic-size/auto-007` is a real gain: it passed none of 32 runs without the patches and all 32 with them. Four other pages change between runs with or without the patches: `caption-orthogonal-margin-in-table-block-axis`, `form-control-in-inline-content-intrinsic-size-001`, `mo-lspace-rspace-with-positive-scriptlevel` and `document-write/iframe_005`.
 
 ### Source formatting and measured revisions
 
