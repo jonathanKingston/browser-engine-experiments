@@ -399,3 +399,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [keyframesappend](focused/keyframesappend.json.gz) | 420 / 529 (79.40%) | 420 / 529 (79.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [fontfeaturerule](focused/fontfeaturerule.json.gz) | 617 / 888 (69.48%) | 617 / 888 (69.48%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
 | [toggleattribute](focused/toggleattribute.json.gz) | 789 / 942 (83.76%) | 790 / 942 (83.86%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [formvalidity – firstlegend](focused/firstlegend.json.gz) | 1,189 / 1,876 (63.38%) | 1,189 / 1,876 (63.38%) | 3 | 3 | 2 | 1 | 26 | 0 | 0 | 0 |
+| [formorder](focused/formorder.json.gz) | 1,189 / 1,876 (63.38%) | 1,192 / 1,876 (63.54%) | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
