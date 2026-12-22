@@ -73,6 +73,25 @@ class PendingTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
                 list(entries(INVENTORY))
 
+    def test_batch_ending_without_a_batch_field(self):
+        path, _ = self.comparison()
+        final = path.with_name("stage.json")
+        entry = json.loads(final.read_bytes())
+        start = path.parent.parent / "start"
+        start.mkdir()
+        intermediate = {**entry["before"], "servo": "e" * 40}
+        (start / "stage.json").write_text(json.dumps({
+            "after": entry["after"], "before": entry["before"], "trees": intermediate, "batch": "one",
+        }))
+        entry["after"] = "start"
+        entry["before"] = intermediate
+        final.write_text(json.dumps(entry))
+        self.assertEqual(list(entries(INVENTORY)), [("one", {"a"}, {"b"}, True)])
+        entry["before"] = entry["trees"]
+        final.write_text(json.dumps(entry))
+        with self.assertRaisesRegex(ValueError, "Unexpected predecessor"):
+            list(entries(INVENTORY))
+
     def test_comparison_replaces_the_list(self):
         path, raw = self.comparison()
         self.assertEqual(list(entries(INVENTORY)), [("one", {"a"}, {"b"}, True)])

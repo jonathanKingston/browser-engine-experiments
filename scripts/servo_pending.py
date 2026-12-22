@@ -50,7 +50,8 @@ def pending_pair(directory, entry, inventory):
     """Check the recorded chain back to the first member of the measured batch."""
     first = entry
     seen = {entry["name"]}
-    while first.get("batch") == entry["name"]:
+    # The final stage can omit its own name. Earlier stages identify the batch.
+    while True:
         parent = first["after"]
         if parent in seen:
             raise ValueError(f"Circular pending dependency at {parent}")
