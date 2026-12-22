@@ -197,7 +197,7 @@ def build():
     patch_rows = []
     for number, (title, note) in sorted(notes().items()):
         stage = PINS["patches"][number - 1]
-        files = stage["files"]
+        files = stage["files"] or stage["superseded_files"]
         patch_rows.append({
             "stage": number, "name": stage["name"], "title": title, "note": note,
             "file": REPOSITORY + "servo/" + files.get("servo", next(iter(files.values()))),
@@ -243,7 +243,9 @@ def build():
                                 for product, urls in browsers.items()}},
         "nightly": nightly, "runs": runs, "public": public,
         "combinations": combinations, "alone": sorted(latest - groups["any"]),
+        "integration": any(stage.get("integration_origin") for stage in PINS["patches"]),
         "pending": {"pairs": len(pending), "first": last_full["stage"] + 1,
+                    "can_project": not any(stage.get("integration_origin") for stage in PINS["patches"]),
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
                     **{key: sum(row[key] for row in pending)
                        for key in ("gains", "losses", "priority_gains", "priority_losses")}},

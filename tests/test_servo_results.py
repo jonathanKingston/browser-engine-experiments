@@ -86,6 +86,22 @@ class ServoResultsTests(unittest.TestCase):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     pair(name)
 
+    def test_imported_reports_keep_their_measured_parent(self):
+        stages = [
+            {"name": "combined-parent"},
+            {"name": "unmeasured", "integration_origin": {"pr": 1}},
+            {"name": "imported", "integration_origin": {"pr": 2},
+             "focused_sha256": "report-digest",
+             "recorded_sources": {"stages": ["original-parent", "imported"],
+                                  "sha256": "report-digest"}},
+        ]
+        self.assertEqual(list(comparisons(stages)), [
+            ("base", stages[:1]), ("original-parent", stages[2:]),
+        ])
+        stages[-1]["recorded_sources"]["sha256"] = "changed"
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            list(comparisons(stages))
+
     def test_crash_counts_are_distinct_from_passing_urls(self):
         before = {"a": ["CRASH", []], "b": ["CRASH", []], "c": ["FAIL", []]}
         after = {"a": ["TIMEOUT", []], "b": ["FAIL", []], "c": ["CRASH", []]}
@@ -102,7 +118,13 @@ class ServoResultsTests(unittest.TestCase):
             seen.add(stage["name"])
             sources.update(CRATES.keys() & stage["files"].keys())
             self.assertEqual(set(stage["trees"]), sources)
-            self.assertTrue(stage["files"])
+            if not stage["files"]:
+                self.assertTrue(stage["integration_origin"])
+                self.assertIn(stage["superseded_by"], seen - {stage["name"]})
+                self.assertEqual(stage["trees"], previous["trees"])
+                self.assertTrue(stage["superseded_files"])
+                for patch in stage["superseded_files"].values():
+                    self.assertTrue((DATA / patch).is_file())
             for repo, tree in stage["trees"].items():
                 self.assertRegex(tree, r"^[0-9a-f]{40}$")
                 if previous:

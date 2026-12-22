@@ -2,6 +2,8 @@
 
 These patches correct earlier ones in this series. Apply them after the [vertical](../vertical/README.md) batch in [manifest order](stages.csv). They have focused results only, so the [run list](../runs.csv) and the overall score do not include them.
 
+On the all-open-PR integration branch, apply them after `panics` instead. Run `python3 scripts/replay_blitz_integration.py --out .runs/blitz-integration` from the repository root. The separate [integration tree manifest](integration-stages.csv) verifies that combination; the measurements below still describe the original pair after `vertical`.
+
 ## What changed
 
 Each patch cites the specification text it follows. Tests marked with a file name are in `tests/blitz-tests/tests/` or beside the changed code.

@@ -55,9 +55,13 @@ class DashboardTests(unittest.TestCase):
             self.assertGreaterEqual(run["firefox_safari_misses"], run["three_misses"])
             for product in ("firefox", "safari"):
                 self.assertLessEqual(run["firefox_safari_misses"], run["against"][product][0])
-        # Every pinned patch has its note and a focused pair, in order.
+        # Every pinned patch has its note; unmeasured imports keep an empty pair.
         self.assertEqual([p["name"] for p in data["patch_list"]], [p["name"] for p in PINS["patches"]])
-        self.assertNotIn(None, [p["pair"] for p in data["patch_list"]])
+        unmeasured = {stage["name"] for stage in PINS["patches"]
+                      if stage.get("integration_origin") and "focused_sha256" not in stage
+                      and "batch" not in stage}
+        self.assertEqual({p["name"] for p in data["patch_list"] if p["pair"] is None}, unmeasured)
+        self.assertEqual(data["pending"]["can_project"], not data["integration"])
         pending = [row for row in data["focused"] if row["from"] > latest["stage"]]
         self.assertEqual(data["pending"]["gains"], sum(row["gains"] for row in pending))
 

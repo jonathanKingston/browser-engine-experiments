@@ -111,6 +111,12 @@ def comparisons(stages):
     pending = []
     for stage in stages:
         name = stage["name"]
+        if (stage.get("integration_origin") and "focused_sha256" not in stage
+                and "batch" not in stage):
+            if pending:
+                raise ValueError(f"Unmeasured integration stage interrupts batch at {name}")
+            previous = name
+            continue
         end = stage.get("batch", name)
         if pending and end != pending[0]["batch"]:
             raise ValueError(f"Discontinuous batch at {name}")
@@ -119,7 +125,13 @@ def comparisons(stages):
             if "focused_sha256" in stage:
                 raise ValueError(f"Unexpected intermediate report for {name}")
             continue
-        yield previous, pending
+        measured_previous = previous
+        if stage.get("integration_origin"):
+            record = stage["recorded_sources"]
+            if record["stages"][1] != name or record["sha256"] != stage["focused_sha256"]:
+                raise ValueError(f"Unexpected integration report provenance at {name}")
+            measured_previous = record["stages"][0]
+        yield measured_previous, pending
         previous = name
         pending = []
     if pending:
@@ -144,6 +156,18 @@ def render():
         "See the [separate upstream comparison](progress.md#focused-rebase-comparison).", "",
         *HEADER,
     ]
+    imported = [stage for stage in PINS["patches"] if stage.get("integration_origin")]
+    if imported:
+        lines[-2:-2] = [
+            "Imported PR reports below retain their original measured parents and source trees "
+            "in `recorded_sources`. They do not validate the combined integration build. "
+            "See [integration validation](../integration/README.md).", "",
+        ]
+        unmeasured = [stage["name"] for stage in imported
+                      if "focused_sha256" not in stage and "batch" not in stage]
+        if unmeasured:
+            lines[-2:-2] = ["No focused measurement is available for: " +
+                            ", ".join(f"`{name}`" for name in unmeasured) + ".", ""]
     for previous, stages in comparisons(focused_stages()):
         before, after = load_pair(previous, stages[-1], inventory)
         name = stages[-1]["name"]

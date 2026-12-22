@@ -4,6 +4,10 @@ Each row compares two builds on identical URLs. Ranges cover all patches from th
 
 Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `collectionattributes` use `d7997db411`. Current replay uses `875075355c`. See the [separate upstream comparison](progress.md#focused-rebase-comparison).
 
+Imported PR reports below retain their original measured parents and source trees in `recorded_sources`. They do not validate the combined integration build. See [integration validation](../integration/README.md).
+
+No focused measurement is available for: `touchactions`, `opaqueorigins`.
+
 | Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − | Left CRASH | New CRASH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | [selectors](focused/selectors.json.gz) | 689 / 968 (71.18%) | 774 / 968 (79.96%) | 85 | 0 | 75 | 0 | 1,522 | 0 | 0 | 0 |
