@@ -353,3 +353,6 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [streamiterator – areaedges](focused/areaedges.json.gz) | 2,506 / 3,763 (66.60%) | 2,629 / 3,763 (69.86%) | 124 | 1 | 84 | 1 | 884 | 0 | 0 | 0 |
 | [mapcontext](focused/mapcontext.json.gz) | 39 / 48 (81.25%) | 39 / 48 (81.25%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [screenmedia](focused/screenmedia.json.gz) | 24 / 43 (55.81%) | 30 / 43 (69.77%) | 6 | 0 | 6 | 0 | 36 | 6 | 0 | 0 |
+| [webrtcbackend](focused/webrtcbackend.json.gz) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcnegotiation](focused/rtcnegotiation.json.gz) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcdatachannels](focused/rtcdatachannels.json.gz) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |

@@ -928,6 +928,9 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
+848. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
+849. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
+850. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1394,6 +1397,36 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
+
+### WebRTC data channels, stages 848–850
+
+WebRTC stays off by default. The three focused pairs run the same 430 WebRTC, media capture and related pages with the standard preferences. All 6 page passes and 135 assertion passes stayed the same at every stage.
+
+With `--pref=dom_webrtc_enabled=true` on both sides, the [stage 847 to 850 comparison](results/controls/screenmedia-rtcdatachannels-pref.json.gz) gained 26 pages and 559 assertions. No page lost a pass and three assertions did. These runs are excluded from both the focused and full scores.
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| 847 | 23 / 430 | 463 / 2,962 | 71 | 1 |
+| [848](results/controls/screenmedia-webrtcbackend-pref.json.gz) | 26 / 430 | 716 / 3,520 | 7 | 0 |
+| [849](results/controls/webrtcbackend-rtcnegotiation-pref.json.gz) | 37 / 430 | 912 / 3,520 | 17 | 0 |
+| [850](results/controls/rtcnegotiation-rtcdatachannels-pref.json.gz) | 49 / 430 | 1,019 / 3,520 | 15 | 0 |
+
+* All three lost assertions are in `webrtc/RTCPeerConnection-onnegotiationneeded.html`. The page now stops at the missing `addTrack` and `addTransceiver` before they finish. Two of them pass on their own at stage 850. The third needs `addTransceiver`.
+* Four pages that failed at once now time out. `RTCPeerConnection-setRemoteDescription-nomsid.html` and `protocol/msid-parse.html` wait for tracks, `getStats-remote-candidate-ufrag.html` needs statistics, and `protocol/dtls-fingerprint-validation.html` waits for a failure that `rtc` does not report.
+* The rest of `RTCDataChannel-close.html` passes, but its negotiated case closes the connection after 100 ms, before it has opened, and times out. The same steps pass with a one second wait.
+
+Both sides of each pair ran on Ubuntu 24.04 x86_64 with the dummy media backend. The runner recorded Servo’s commit as the WPT revision because it reads Git from the working directory. The saved reports use the pinned WPT revision that the tests came from.
+
+Do not enable WebRTC by default with these stages. Known gaps:
+
+* Pages can read the local IPv4 addresses of the machine from the candidates. Browsers replace them with mDNS names. Fix this first.
+* There are no tracks, transceivers, statistics, ICE restarts or STUN and TURN servers. Remote `.local` candidates are ignored.
+* `rtc` rejects an offer whose media sections have different ICE credentials. This accounts for 34 failures in `RTCPeerConnection-addIceCandidate.html`.
+* `rtc` counts data as sent when the peer acknowledges it, so `bufferedAmount` falls late. Messages over 64 KiB fail.
+* The comments cite steps of the WebRTC specification that have not been checked against its current text.
+* The GStreamer backend only follows the interface change. It has been compiled but not tested. macOS and Windows have not been tested.
+
+The same script code also ran on libwebrtc through `webrtc-sys` 0.3.42, once on each backend at stage 825. libwebrtc passed 48 pages and 1,078 assertions, against 49 and 1,019 for `rtc`. It accepts offers with separate ICE credentials, updates `bufferedAmount` sooner and reports the fingerprint failure. It reported errors in the six pages that close a channel straight after sending. The release build grew by 25 MB instead of 5 MB. A channel label that is not UTF-8 aborted the process in a test outside the browser, and the build downloads a prebuilt library. The stages here use `rtc` alone. Reconsider libwebrtc before adding audio or video.
 
 ## Full run through stage 819
 
