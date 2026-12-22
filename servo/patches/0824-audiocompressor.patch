@@ -1,0 +1,907 @@
+Subject: [PATCH] servo: Add DynamicsCompressorNode
+
+diff --git a/components/media/audio/audio_node.rs b/components/media/audio/audio_node.rs
+index bbc376ccf9e57f3a1be6fc59f2c731a184f6cbf4..25594c8ddd07ffb70cacae42a7e670640aea77cb 100644
+--- a/components/media/audio/audio_node.rs
++++ b/components/media/audio/audio_node.rs
+@@ -18,6 +18,9 @@ use crate::channel_node::ChannelNodeOptions;
+ use crate::constant_source_node::ConstantSourceNodeOptions;
+ use crate::convolver_node::{ConvolverNodeMessage, ConvolverNodeOptions};
+ use crate::delay_node::DelayNodeOptions;
++use crate::dynamics_compressor_node::{
++    DynamicsCompressorNodeMessage, DynamicsCompressorNodeOptions,
++};
+ use crate::gain_node::GainNodeOptions;
+ use crate::iir_filter_node::IIRFilterNodeOptions;
+ use crate::media_element_source_node::MediaElementSourceNodeMessage;
+@@ -39,7 +42,7 @@ pub enum AudioNodeInit {
+     ConstantSourceNode(ConstantSourceNodeOptions),
+     ConvolverNode(ConvolverNodeOptions),
+     DelayNode(DelayNodeOptions),
+-    DynamicsCompressionNode,
++    DynamicsCompressorNode(DynamicsCompressorNodeOptions),
+     GainNode(GainNodeOptions),
+     IIRFilterNode(IIRFilterNodeOptions),
+     MediaElementSourceNode,
+@@ -70,7 +73,7 @@ pub enum AudioNodeType {
+     DelayReader, // Only constructed internally by the DelayNode
+     DelayWriter, // Only constructed internally by the DelayNode
+     DestinationNode,
+-    DynamicsCompressionNode,
++    DynamicsCompressorNode,
+     GainNode,
+     IIRFilterNode,
+     MediaElementSourceNode,
+@@ -247,6 +250,7 @@ pub enum AudioNodeMessage {
+     AudioScheduledSourceNode(AudioScheduledSourceNodeMessage),
+     BiquadFilterNode(BiquadFilterNodeMessage),
+     ConvolverNode(ConvolverNodeMessage),
++    DynamicsCompressorNode(DynamicsCompressorNodeMessage),
+     GetParamValue(ParamType, Sender<f32>),
+     MediaElementSourceNode(MediaElementSourceNodeMessage),
+     OscillatorNode(OscillatorNodeMessage),
+diff --git a/components/media/audio/dynamics_compressor_node.rs b/components/media/audio/dynamics_compressor_node.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d1c4b13c22ff04ff959ed40def91c433413af7d
+--- /dev/null
++++ b/components/media/audio/dynamics_compressor_node.rs
+@@ -0,0 +1,190 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::any::Any;
++use std::sync::mpsc::Sender;
++
++use malloc_size_of_derive::MallocSizeOf;
++
++use crate::audio_node::{AudioNodeEngine, AudioNodeType, BlockInfo, ChannelInfo};
++use crate::block::{Chunk, FRAMES_PER_BLOCK_USIZE, Tick};
++use crate::delay_node::{DelayNode, DelayNodeOptions};
++use crate::param::{Param, ParamType};
++
++// <https://webaudio.github.io/web-audio-api/#DynamicsCompressorOptions-processing>
++// > const delay = new DelayNode(context, {delayTime: 0.006});
++const DELAY_TIME: f64 = 0.006;
++
++#[derive(Clone, Debug, MallocSizeOf)]
++pub enum DynamicsCompressorNodeMessage {
++    GetAutomaticMakeupGain(Sender<bool>),
++    GetReduction(Sender<f32>),
++}
++
++#[derive(Copy, Clone, MallocSizeOf)]
++pub enum MakeupGainOptions {
++    Automatic,
++    F32(f32),
++}
++
++#[derive(Copy, Clone, MallocSizeOf)]
++pub struct DynamicsCompressorNodeOptions {
++    pub attack: f32,
++    pub knee: f32,
++    pub makeup_gain: MakeupGainOptions,
++    pub ratio: f32,
++    pub release: f32,
++    pub threshold: f32,
++}
++
++#[derive(AudioNodeCommon)]
++pub(crate) struct DynamicsCompressorNode {
++    channel_info: ChannelInfo,
++    threshold: Param,
++    knee: Param,
++    ratio: Param,
++    // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-internal-reduction-slot>
++    reduction: f32,
++    attack: Param,
++    makeup_gain: Param,
++    // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-automatic-makeup-gain-slot>
++    automatic_makeup_gain: bool,
++    release: Param,
++    delay_node: DelayNode,
++}
++
++impl DynamicsCompressorNode {
++    pub fn new(options: DynamicsCompressorNodeOptions, channel_info: ChannelInfo) -> Self {
++        let makeup_gain = match options.makeup_gain {
++            MakeupGainOptions::Automatic => Param::new_krate(0.),
++            MakeupGainOptions::F32(makeup_gain) => Param::new_krate(makeup_gain),
++        };
++        let automatic_makeup_gain = matches!(options.makeup_gain, MakeupGainOptions::Automatic);
++        let delay_node = DelayNode::new(
++            DelayNodeOptions {
++                max_delay_time: 1.,
++                delay_time: DELAY_TIME,
++            },
++            channel_info,
++        );
++        DynamicsCompressorNode {
++            channel_info,
++            threshold: Param::new_krate(options.threshold),
++            knee: Param::new_krate(options.knee),
++            ratio: Param::new_krate(options.ratio),
++            reduction: 0.,
++            attack: Param::new_krate(options.attack),
++            makeup_gain,
++            automatic_makeup_gain,
++            release: Param::new_krate(options.release),
++            delay_node,
++        }
++    }
++
++    pub fn update_parameters(&mut self, info: &BlockInfo, tick: Tick) -> bool {
++        let (
++            threshold_updated,
++            knee_updated,
++            ratio_updated,
++            attack_updated,
++            makeup_gain_updated,
++            release_updated,
++        ) = (
++            self.threshold.update(info, tick),
++            self.knee.update(info, tick),
++            self.ratio.update(info, tick),
++            self.attack.update(info, tick),
++            if !self.automatic_makeup_gain {
++                self.makeup_gain.update(info, tick)
++            } else {
++                false
++            },
++            self.release.update(info, tick),
++        );
++        threshold_updated ||
++            knee_updated ||
++            ratio_updated ||
++            attack_updated ||
++            makeup_gain_updated ||
++            release_updated
++    }
++
++    fn handle_dynamics_compressor_message(
++        &self,
++        message: DynamicsCompressorNodeMessage,
++        _sample_rate: f32,
++    ) {
++        match message {
++            DynamicsCompressorNodeMessage::GetAutomaticMakeupGain(tx) => {
++                let _ = tx.send(self.automatic_makeup_gain);
++            },
++            DynamicsCompressorNodeMessage::GetReduction(tx) => {
++                let _ = tx.send(self.reduction);
++            },
++        }
++    }
++}
++
++impl AudioNodeEngine for DynamicsCompressorNode {
++    fn node_type(&self) -> AudioNodeType {
++        AudioNodeType::DynamicsCompressorNode
++    }
++
++    // TODO: This is not doing any compression.
++    // Due to lack of WPT tests for the DynamicsCompressorNode, this PR will be focused on
++    // implementing the API.
++    // The dynamic compression processing will be implemented in a subsequent PR,
++    // with more robust testing included.
++    fn process(&mut self, inputs: Chunk, info: &BlockInfo) -> Chunk {
++        debug_assert!(inputs.len() == 1);
++
++        // Parameters are constrained to be k-rate, so we only need to update at beginning of block.
++        self.update_parameters(info, Tick(0));
++
++        // Now process the signal with the internal delay node.
++        let mut delay_output = self.delay_node.process(inputs, info);
++
++        // TODO: Gain reduction per frame will be calculated based on Chromium implementation.
++        // https://chromium.googlesource.com/chromium/src/+/HEAD/third_party/blink/renderer/platform/audio/dynamics_compressor.cc
++        // See https://github.com/WebAudio/web-audio-api/issues/2670 for a discussion where the
++        // Chromium implementation is considered the source of truth for web audio dynamic compression.
++        let gain_reduction = Vec::with_capacity(FRAMES_PER_BLOCK_USIZE);
++
++        // Now apply gain reduction to the output from the delay node.
++        if delay_output.blocks[0].is_silence() {
++            return delay_output;
++        }
++
++        {
++            let mut iter = delay_output.blocks[0].iter();
++            let mut gain_iter = gain_reduction.into_iter();
++
++            while let Some(mut frame) = iter.next() {
++                let gain = gain_iter.next().unwrap_or(1.);
++                frame.mutate_with(|sample, _| *sample *= gain as f32);
++            }
++        }
++        delay_output
++    }
++
++    fn get_param(&mut self, id: ParamType) -> &mut Param {
++        match id {
++            ParamType::Threshold => &mut self.threshold,
++            ParamType::Knee => &mut self.knee,
++            ParamType::Ratio => &mut self.ratio,
++            ParamType::Attack => &mut self.attack,
++            ParamType::MakeupGain => &mut self.makeup_gain,
++            ParamType::Release => &mut self.release,
++            _ => panic!("Unknown param {:?} for DynamicsCompressorNode", id),
++        }
++    }
++
++    fn into_any(self: Box<Self>) -> Box<dyn Any> {
++        self
++    }
++
++    make_message_handler!(
++        DynamicsCompressorNode: handle_dynamics_compressor_message
++    );
++}
+diff --git a/components/media/audio/lib.rs b/components/media/audio/lib.rs
+index c28519b0d62230dabd24ecf0abf7a0dc4dbda380..21b0b51979b2d654db331ed1477647c680c7537a 100644
+--- a/components/media/audio/lib.rs
++++ b/components/media/audio/lib.rs
+@@ -32,6 +32,7 @@ pub mod convolver_node;
+ pub mod decoder;
+ pub mod delay_node;
+ pub mod destination_node;
++pub mod dynamics_compressor_node;
+ pub mod gain_node;
+ pub mod graph;
+ pub mod iir_filter_node;
+diff --git a/components/media/audio/param.rs b/components/media/audio/param.rs
+index 5e37982c835ce0fa9986711325e86599bcd0b94c..29c084b7485d49a7c579e3253c57b4fd815f2233 100644
+--- a/components/media/audio/param.rs
++++ b/components/media/audio/param.rs
+@@ -23,6 +23,12 @@ pub enum ParamType {
+     Up(ParamDir),
+     Orientation(ParamDir),
+     Offset,
++    Threshold,
++    Knee,
++    Ratio,
++    Attack,
++    Release,
++    MakeupGain,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, MallocSizeOf)]
+diff --git a/components/media/audio/render_thread.rs b/components/media/audio/render_thread.rs
+index 603c0c75180994f5bfa07414c4666e9ea009444f..cc572073d892d7292b535b14afc217531acd3532 100644
+--- a/components/media/audio/render_thread.rs
++++ b/components/media/audio/render_thread.rs
+@@ -17,6 +17,7 @@ use crate::constant_source_node::ConstantSourceNode;
+ use crate::context::{AudioContextOptions, ProcessingState, StateChangeResult};
+ use crate::convolver_node::ConvolverNode;
+ use crate::delay_node::DelayNode;
++use crate::dynamics_compressor_node::DynamicsCompressorNode;
+ use crate::gain_node::GainNode;
+ use crate::graph::{AudioGraph, InputPort, NodeId, OutputPort, PortId};
+ use crate::iir_filter_node::IIRFilterNode;
+@@ -218,6 +219,9 @@ impl AudioRenderThread {
+                 Box::new(BiquadFilterNode::new(options, ch, self.sample_rate))
+             },
+             AudioNodeInit::DelayNode(options) => Box::new(DelayNode::new(options, ch)),
++            AudioNodeInit::DynamicsCompressorNode(options) => {
++                Box::new(DynamicsCompressorNode::new(options, ch))
++            },
+             AudioNodeInit::GainNode(options) => Box::new(GainNode::new(options, ch)),
+             AudioNodeInit::StereoPannerNode(options) => {
+                 Box::new(StereoPannerNode::new(options, ch))
+diff --git a/components/script/dom/audio/audiolistener.rs b/components/script/dom/audio/audiolistener.rs
+index a8c8593334184529063f4cc1ec9199288ece9539..66c2add683abd1da9056e3e291bb675d1e35dc44 100644
+--- a/components/script/dom/audio/audiolistener.rs
++++ b/components/script/dom/audio/audiolistener.rs
+@@ -235,12 +235,12 @@ impl AudioListenerMethods<crate::DomTypeHolder> for AudioListener {
+         yUp: Finite<f32>,
+         zUp: Finite<f32>,
+     ) -> Fallible<DomRoot<AudioListener>> {
+-        self.forward_x.SetValue(x);
+-        self.forward_y.SetValue(y);
+-        self.forward_z.SetValue(z);
+-        self.up_x.SetValue(xUp);
+-        self.up_y.SetValue(yUp);
+-        self.up_z.SetValue(zUp);
++        let _ = self.forward_x.SetValue(x);
++        let _ = self.forward_y.SetValue(y);
++        let _ = self.forward_z.SetValue(z);
++        let _ = self.up_x.SetValue(xUp);
++        let _ = self.up_y.SetValue(yUp);
++        let _ = self.up_z.SetValue(zUp);
+         Ok(DomRoot::from_ref(self))
+     }
+ 
+@@ -251,9 +251,9 @@ impl AudioListenerMethods<crate::DomTypeHolder> for AudioListener {
+         y: Finite<f32>,
+         z: Finite<f32>,
+     ) -> Fallible<DomRoot<AudioListener>> {
+-        self.position_x.SetValue(x);
+-        self.position_y.SetValue(y);
+-        self.position_z.SetValue(z);
++        let _ = self.position_x.SetValue(x);
++        let _ = self.position_y.SetValue(y);
++        let _ = self.position_z.SetValue(z);
+         Ok(DomRoot::from_ref(self))
+     }
+ }
+diff --git a/components/script/dom/audio/audionode.rs b/components/script/dom/audio/audionode.rs
+index 853ceffc75a2becb4e7c25a27f9e41d6fecee0a4..ed80e4e22517669461f85efdce58e9770d961f99 100644
+--- a/components/script/dom/audio/audionode.rs
++++ b/components/script/dom/audio/audionode.rs
+@@ -177,6 +177,8 @@ impl AudioNodeMethods<crate::DomTypeHolder> for AudioNode {
+             return Ok(());
+         };
+ 
++        dest.check_automatic_makeup_gain()?;
++
+         self.context
+             .audio_context_impl()
+             .lock()
+diff --git a/components/script/dom/audio/audioparam.rs b/components/script/dom/audio/audioparam.rs
+index 5a4918c30c55c1ffe2025b2bfa77a931779389d4..6409f078cc768ec7b63ffd0175ce89e38421306e 100644
+--- a/components/script/dom/audio/audioparam.rs
++++ b/components/script/dom/audio/audioparam.rs
+@@ -10,6 +10,7 @@ use js::context::JSContext;
+ use script_bindings::cformat;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use servo_media::audio::audio_node::{AudioNodeMessage, AudioNodeType};
++use servo_media::audio::dynamics_compressor_node::DynamicsCompressorNodeMessage;
+ use servo_media::audio::graph::NodeId;
+ use servo_media::audio::param::{ParamRate, ParamType, RampKind, UserAutomationEvent};
+ 
+@@ -109,6 +110,28 @@ impl AudioParam {
+         }
+     }
+ 
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-makeupgain>
++    /// > If [[automatic makeup gain]] is true, this AudioParam cannot be modified;
++    /// > an InvalidStateError MUST be thrown if its value attribute is set,
++    /// > if any automation method, cancelScheduledValues(), or cancelAndHoldAtTime() is called on it,
++    /// > or if an AudioNode is connected to it.
++    pub(crate) fn check_automatic_makeup_gain(&self) -> Fallible<()> {
++        if self.node_type == AudioNodeType::DynamicsCompressorNode &&
++            self.param == ParamType::MakeupGain
++        {
++            let (tx, rx) = mpsc::channel();
++            self.message_node(AudioNodeMessage::DynamicsCompressorNode(
++                DynamicsCompressorNodeMessage::GetAutomaticMakeupGain(tx),
++            ));
++            if rx.recv().unwrap() {
++                return Err(Error::InvalidState(Some(
++                    "makeupGain cannot be modified if automatic makeup gain is true".into(),
++                )));
++            }
++        }
++        Ok(())
++    }
++
+     pub(crate) fn context(&self) -> &BaseAudioContext {
+         &self.context
+     }
+@@ -133,9 +156,20 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+         // > AudioBufferSourceNode
+         // > The AudioParams playbackRate and detune MUST be "k-rate". An InvalidStateError must be
+         // > thrown if the rate is changed to "a-rate".
++        //
++        // > DynamicsCompressorNode
++        // > The AudioParams threshold, knee, ratio, attack, release, and makeupGain MUST be "k-rate".
++        // > An InvalidStateError must be thrown if the rate is changed to "a-rate".
+         if automation_rate == AutomationRate::A_rate &&
+-            self.node_type == AudioNodeType::AudioBufferSourceNode &&
+-            (self.param == ParamType::Detune || self.param == ParamType::PlaybackRate)
++            ((self.node_type == AudioNodeType::AudioBufferSourceNode &&
++                (self.param == ParamType::Detune || self.param == ParamType::PlaybackRate)) ||
++                (self.node_type == AudioNodeType::DynamicsCompressorNode &&
++                    (self.param == ParamType::Threshold ||
++                        self.param == ParamType::Knee ||
++                        self.param == ParamType::Ratio ||
++                        self.param == ParamType::Attack ||
++                        self.param == ParamType::Release ||
++                        self.param == ParamType::MakeupGain)))
+         {
+             return Err(Error::InvalidState(Some(
+                 "This AudioParam must be \"k-rate\"".into(),
+@@ -167,11 +201,13 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-value>
+-    fn SetValue(&self, value: Finite<f32>) {
++    fn SetValue(&self, value: Finite<f32>) -> Fallible<()> {
++        self.check_automatic_makeup_gain()?;
+         self.message_node(AudioNodeMessage::SetParam(
+             self.param,
+             UserAutomationEvent::SetValue(*value),
+         ));
++        Ok(())
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-defaultvalue>
+@@ -195,6 +231,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+         value: Finite<f32>,
+         start_time: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
++        self.check_automatic_makeup_gain()?;
+         if *start_time < 0. {
+             return Err(Error::Range(cformat!(
+                 "start time {} should not be negative",
+@@ -214,6 +251,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+         value: Finite<f32>,
+         end_time: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
++        self.check_automatic_makeup_gain()?;
+         if *end_time < 0. {
+             return Err(Error::Range(cformat!(
+                 "end time {} should not be negative",
+@@ -233,6 +271,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+         value: Finite<f32>,
+         end_time: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
++        self.check_automatic_makeup_gain()?;
+         if *end_time < 0. {
+             return Err(Error::Range(cformat!(
+                 "end time {} should not be negative",
+@@ -259,6 +298,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+         start_time: Finite<f64>,
+         time_constant: Finite<f32>,
+     ) -> Fallible<DomRoot<AudioParam>> {
++        self.check_automatic_makeup_gain()?;
+         if *start_time < 0. {
+             return Err(Error::Range(cformat!(
+                 "start time {} should not be negative",
+@@ -285,6 +325,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+         start_time: Finite<f64>,
+         end_time: Finite<f64>,
+     ) -> Fallible<DomRoot<AudioParam>> {
++        self.check_automatic_makeup_gain()?;
+         if *start_time < 0. {
+             return Err(Error::Range(cformat!(
+                 "start time {} should not be negative",
+@@ -316,6 +357,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelscheduledvalues>
+     fn CancelScheduledValues(&self, cancel_time: Finite<f64>) -> Fallible<DomRoot<AudioParam>> {
++        self.check_automatic_makeup_gain()?;
+         if *cancel_time < 0. {
+             return Err(Error::Range(cformat!(
+                 "cancel time {} should not be negative",
+@@ -331,6 +373,7 @@ impl AudioParamMethods<crate::DomTypeHolder> for AudioParam {
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-audioparam-cancelandholdattime>
+     fn CancelAndHoldAtTime(&self, cancel_time: Finite<f64>) -> Fallible<DomRoot<AudioParam>> {
++        self.check_automatic_makeup_gain()?;
+         if *cancel_time < 0. {
+             return Err(Error::Range(cformat!(
+                 "cancel time {} should not be negative",
+diff --git a/components/script/dom/audio/baseaudiocontext.rs b/components/script/dom/audio/baseaudiocontext.rs
+index 5c2f3b4d74869a6fce7aca2b13f7e2b5564a8858..c0b28e84c8f3a6821e3a002d39d28d20e17e04ee 100644
+--- a/components/script/dom/audio/baseaudiocontext.rs
++++ b/components/script/dom/audio/baseaudiocontext.rs
+@@ -24,6 +24,9 @@ use script_bindings::codegen::GenericBindings::ConvolverNodeBinding::{
+     ConvolverNodeMethods, ConvolverOptions,
+ };
+ use script_bindings::codegen::GenericBindings::DelayNodeBinding::{DelayNodeMethods, DelayOptions};
++use script_bindings::codegen::GenericBindings::DynamicsCompressorNodeBinding::{
++    DynamicsCompressorNodeMethods, DynamicsCompressorOptions,
++};
+ use script_bindings::codegen::GenericBindings::GainNodeBinding::GainNodeMethods;
+ use script_bindings::codegen::GenericBindings::IIRFilterNodeBinding::IIRFilterNodeMethods;
+ use script_bindings::codegen::GenericBindings::OscillatorNodeBinding::OscillatorNodeMethods;
+@@ -53,6 +56,7 @@ use crate::dom::audio::channelsplitternode::ChannelSplitterNode;
+ use crate::dom::audio::constantsourcenode::ConstantSourceNode;
+ use crate::dom::audio::convolvernode::ConvolverNode;
+ use crate::dom::audio::delaynode::DelayNode;
++use crate::dom::audio::dynamicscompressornode::DynamicsCompressorNode;
+ use crate::dom::audio::gainnode::GainNode;
+ use crate::dom::audio::iirfilternode::IIRFilterNode;
+ use crate::dom::audio::oscillatornode::OscillatorNode;
+@@ -463,6 +467,20 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
+         DelayNode::Constructor(cx, self.global().as_window(), None, self, &options)
+     }
+ 
++    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createdynamicscompressor>
++    fn CreateDynamicsCompressor(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<DomRoot<DynamicsCompressorNode>> {
++        DynamicsCompressorNode::Constructor(
++            cx,
++            self.global().as_window(),
++            None,
++            self,
++            &DynamicsCompressorOptions::empty(),
++        )
++    }
++
+     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createpanner>
+     fn CreatePanner(&self, cx: &mut JSContext) -> Fallible<DomRoot<PannerNode>> {
+         PannerNode::Constructor(
+diff --git a/components/script/dom/audio/dynamicscompressornode.rs b/components/script/dom/audio/dynamicscompressornode.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2125c489be044c7ac57d0c705f479bc1f5837706
+--- /dev/null
++++ b/components/script/dom/audio/dynamicscompressornode.rs
+@@ -0,0 +1,268 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++use std::sync::mpsc;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::gc::HandleObject;
++use script_bindings::codegen::GenericBindings::AudioNodeBinding::{
++    ChannelCountMode, ChannelInterpretation,
++};
++use script_bindings::codegen::GenericBindings::AudioParamBinding::AutomationRate;
++use script_bindings::codegen::GenericBindings::DynamicsCompressorNodeBinding::{
++    DynamicsCompressorNodeMethods, DynamicsCompressorOptions, MakeupGainOptions,
++};
++use script_bindings::codegen::GenericUnionTypes::FloatOrMakeupGainOptions;
++use script_bindings::num::Finite;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeMessage, AudioNodeType};
++use servo_media::audio::dynamics_compressor_node::{
++    DynamicsCompressorNodeMessage, DynamicsCompressorNodeOptions,
++    MakeupGainOptions as ServoMakeupGainOptions,
++};
++use servo_media::audio::graph::NodeId;
++use servo_media::audio::param::ParamType;
++
++use crate::conversions::Convert;
++use crate::dom::audio::audioparam::AudioParam;
++use crate::dom::audio::baseaudiocontext::BaseAudioContext;
++use crate::dom::audionode::{AudioNode, AudioNodeOptionsHelper, UnwrappedAudioNodeOptions};
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::window::Window;
++
++#[dom_struct]
++pub(crate) struct DynamicsCompressorNode {
++    source_node: AudioNode,
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-threshold>
++    threshold: Dom<AudioParam>,
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-knee>
++    knee: Dom<AudioParam>,
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-ratio>
++    ratio: Dom<AudioParam>,
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-attack>
++    attack: Dom<AudioParam>,
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-makeupgain>
++    makeup_gain: Dom<AudioParam>,
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-release>
++    release: Dom<AudioParam>,
++}
++
++impl DynamicsCompressorNode {
++    fn new_inherited(
++        node_id: Option<NodeId>,
++        context: &BaseAudioContext,
++        node_options: UnwrappedAudioNodeOptions,
++        audio_params: [&AudioParam; 6],
++    ) -> Self {
++        DynamicsCompressorNode {
++            source_node: AudioNode::new_inherited(
++                node_id,
++                context,
++                node_options,
++                1, // inputs
++                1, // outputs
++            ),
++            threshold: Dom::from_ref(audio_params[0]),
++            knee: Dom::from_ref(audio_params[1]),
++            ratio: Dom::from_ref(audio_params[2]),
++            attack: Dom::from_ref(audio_params[3]),
++            release: Dom::from_ref(audio_params[4]),
++            makeup_gain: Dom::from_ref(audio_params[5]),
++        }
++    }
++}
++
++impl DynamicsCompressorNodeMethods<crate::DomTypeHolder> for DynamicsCompressorNode {
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        context: &BaseAudioContext,
++        options: &DynamicsCompressorOptions,
++    ) -> Fallible<DomRoot<DynamicsCompressorNode>> {
++        let node_options = options.parent.unwrap_or(
++            2,
++            ChannelCountMode::Clamped_max,
++            ChannelInterpretation::Speakers,
++        );
++        if AudioNode::channel_count_check(node_options.count) {
++            return Err(Error::NotSupported(Some(String::from(
++                "Channel count not supported",
++            ))));
++        }
++
++        // <https://webaudio.github.io/web-audio-api/#audionode-channelcountmode-constraints>
++        // > The channel count mode cannot be set to "max", and a NotSupportedError exception
++        // > MUST be thrown for any attempt to set it to "max".
++        if node_options.mode == ChannelCountMode::Max {
++            return Err(Error::NotSupported(Some(
++                "Channel count mode cannot be \"max\"".into(),
++            )));
++        }
++
++        // <https://webaudio.github.io/web-audio-api/#audionode-channelcount-constraints>
++        // > The channel count cannot be greater than two, and a NotSupportedError exception
++        // > MUST be thrown for any attempt to change it to a value greater than two.
++        if node_options.count > 2 {
++            return Err(Error::NotSupported(Some(String::from(
++                "Channel count greater than 2 is not supported",
++            ))));
++        }
++
++        let options = options.convert();
++        let audio_node_init = AudioNodeInit::DynamicsCompressorNode(options);
++        let node_id =
++            AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context);
++
++        // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-threshold>
++        let threshold = AudioParam::new(
++            cx,
++            window,
++            context,
++            node_id,
++            AudioNodeType::DynamicsCompressorNode,
++            ParamType::Threshold,
++            AutomationRate::K_rate,
++            -24.,
++            -100.,
++            0.,
++        );
++        // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-knee>
++        let knee = AudioParam::new(
++            cx,
++            window,
++            context,
++            node_id,
++            AudioNodeType::DynamicsCompressorNode,
++            ParamType::Knee,
++            AutomationRate::K_rate,
++            30.,
++            0.,
++            40.,
++        );
++        // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-ratio>
++        let ratio = AudioParam::new(
++            cx,
++            window,
++            context,
++            node_id,
++            AudioNodeType::DynamicsCompressorNode,
++            ParamType::Ratio,
++            AutomationRate::K_rate,
++            12.,
++            1.,
++            20.,
++        );
++        // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-attack>
++        let attack = AudioParam::new(
++            cx,
++            window,
++            context,
++            node_id,
++            AudioNodeType::DynamicsCompressorNode,
++            ParamType::Attack,
++            AutomationRate::K_rate,
++            0.003,
++            0.,
++            1.,
++        );
++        // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-release>
++        let release = AudioParam::new(
++            cx,
++            window,
++            context,
++            node_id,
++            AudioNodeType::DynamicsCompressorNode,
++            ParamType::Release,
++            AutomationRate::K_rate,
++            0.25,
++            0.,
++            1.,
++        );
++        // <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-makeupgain>
++        let makeup_gain = AudioParam::new(
++            cx,
++            window,
++            context,
++            node_id,
++            AudioNodeType::DynamicsCompressorNode,
++            ParamType::MakeupGain,
++            AutomationRate::K_rate,
++            0.,
++            f32::MIN,
++            20. * f32::MAX.log10(),
++        );
++
++        Ok(reflect_dom_object_with_proto(
++            cx,
++            Box::new(DynamicsCompressorNode::new_inherited(
++                node_id,
++                context,
++                node_options,
++                [&threshold, &knee, &ratio, &attack, &release, &makeup_gain],
++            )),
++            window,
++            proto,
++        ))
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-threshold>
++    fn Threshold(&self) -> DomRoot<AudioParam> {
++        DomRoot::from_ref(&self.threshold)
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-knee>
++    fn Knee(&self) -> DomRoot<AudioParam> {
++        DomRoot::from_ref(&self.knee)
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-ratio>
++    fn Ratio(&self) -> DomRoot<AudioParam> {
++        DomRoot::from_ref(&self.ratio)
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-reduction>
++    fn Reduction(&self) -> Finite<f32> {
++        let (tx, rx) = mpsc::channel();
++        self.source_node
++            .message(AudioNodeMessage::DynamicsCompressorNode(
++                DynamicsCompressorNodeMessage::GetReduction(tx),
++            ));
++        Finite::wrap(rx.recv().unwrap())
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-attack>
++    fn Attack(&self) -> DomRoot<AudioParam> {
++        DomRoot::from_ref(&self.attack)
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-makeupgain>
++    fn MakeupGain(&self) -> DomRoot<AudioParam> {
++        DomRoot::from_ref(&self.makeup_gain)
++    }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-dynamicscompressornode-release>
++    fn Release(&self) -> DomRoot<AudioParam> {
++        DomRoot::from_ref(&self.release)
++    }
++}
++
++impl Convert<DynamicsCompressorNodeOptions> for &DynamicsCompressorOptions {
++    fn convert(self) -> DynamicsCompressorNodeOptions {
++        DynamicsCompressorNodeOptions {
++            attack: *self.attack,
++            knee: *self.knee,
++            makeup_gain: match self.makeupGain {
++                FloatOrMakeupGainOptions::Float(float) => ServoMakeupGainOptions::F32(*float),
++                FloatOrMakeupGainOptions::MakeupGainOptions(options) => match options {
++                    MakeupGainOptions::Automatic => ServoMakeupGainOptions::Automatic,
++                },
++            },
++            ratio: *self.ratio,
++            release: *self.release,
++            threshold: *self.threshold,
++        }
++    }
++}
+diff --git a/components/script/dom/audio/mod.rs b/components/script/dom/audio/mod.rs
+index c07099eb2e4f99aca53d8562ae7f04f5faa654df..dae9c95366eac855784058059a5d86f8a8513cee 100644
+--- a/components/script/dom/audio/mod.rs
++++ b/components/script/dom/audio/mod.rs
+@@ -20,6 +20,7 @@ pub(crate) mod channelsplitternode;
+ pub(crate) mod constantsourcenode;
+ pub(crate) mod convolvernode;
+ pub(crate) mod delaynode;
++pub(crate) mod dynamicscompressornode;
+ pub(crate) mod gainnode;
+ pub(crate) mod iirfilternode;
+ pub(crate) mod mediaelementaudiosourcenode;
+diff --git a/components/script/dom/audio/pannernode.rs b/components/script/dom/audio/pannernode.rs
+index 9f68359f08412bde2a22ecfdb83e9217e2f034a0..597b8dd2e598d7d410f0e4d2f180ed2042190bfa 100644
+--- a/components/script/dom/audio/pannernode.rs
++++ b/components/script/dom/audio/pannernode.rs
+@@ -379,16 +379,16 @@ impl PannerNodeMethods<crate::DomTypeHolder> for PannerNode {
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-pannernode-setposition>
+     fn SetPosition(&self, x: Finite<f32>, y: Finite<f32>, z: Finite<f32>) {
+-        self.position_x.SetValue(x);
+-        self.position_y.SetValue(y);
+-        self.position_z.SetValue(z);
++        let _ = self.position_x.SetValue(x);
++        let _ = self.position_y.SetValue(y);
++        let _ = self.position_z.SetValue(z);
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-pannernode-setorientation>
+     fn SetOrientation(&self, x: Finite<f32>, y: Finite<f32>, z: Finite<f32>) {
+-        self.orientation_x.SetValue(x);
+-        self.orientation_y.SetValue(y);
+-        self.orientation_z.SetValue(z);
++        let _ = self.orientation_x.SetValue(x);
++        let _ = self.orientation_y.SetValue(y);
++        let _ = self.orientation_z.SetValue(z);
+     }
+ }
+ 
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index fca3b9bcf491182084233ef9e2b726b1126ff379..9db7c517671de6fadedfa81c0dcefec8ad531ce3 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -62,7 +62,7 @@ DOMInterfaces = {
+ },
+ 
+ 'BaseAudioContext': {
+-    'cx': ['CreateBuffer', 'CreateConvolver', 'CreateDelay', 'CreateGain', 'CreateOscillator', 'CreatePanner', 'CreatePeriodicWave', 'CreateStereoPanner', 'CreateBiquadFilter', 'CreateIIRFilter', 'CreateAnalyser', 'CreateConstantSource', 'CreateChannelMerger', 'CreateChannelSplitter', 'CreateBufferSource', 'Destination', 'Listener'],
++    'cx': ['CreateBuffer', 'CreateConvolver', 'CreateDelay', 'CreateDynamicsCompressor', 'CreateGain', 'CreateOscillator', 'CreatePanner', 'CreatePeriodicWave', 'CreateStereoPanner', 'CreateBiquadFilter', 'CreateIIRFilter', 'CreateAnalyser', 'CreateConstantSource', 'CreateChannelMerger', 'CreateChannelSplitter', 'CreateBufferSource', 'Destination', 'Listener'],
+     'realm': ['DecodeAudioData', 'Resume'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/AudioParam.webidl b/components/script_bindings/webidls/AudioParam.webidl
+index 4f44d54224cbe8b67637968c263fcd1eb74e15ac..489cd6f00d8a55db1d8c631cb615efd8bc7cf316 100644
+--- a/components/script_bindings/webidls/AudioParam.webidl
++++ b/components/script_bindings/webidls/AudioParam.webidl
+@@ -13,7 +13,7 @@ enum AutomationRate {
+ 
+ [Exposed=Window]
+ interface AudioParam {
+-             attribute float value;
++             [SetterThrows] attribute float value;
+              [SetterThrows] attribute AutomationRate automationRate;
+     readonly attribute float defaultValue;
+     readonly attribute float minValue;
+diff --git a/components/script_bindings/webidls/BaseAudioContext.webidl b/components/script_bindings/webidls/BaseAudioContext.webidl
+index ba102f8d4cb57b33fcc818b6e36b833160f03c0d..fea725d864982427f1da665de252e270073c2c6a 100644
+--- a/components/script_bindings/webidls/BaseAudioContext.webidl
++++ b/components/script_bindings/webidls/BaseAudioContext.webidl
+@@ -47,7 +47,7 @@ interface BaseAudioContext : EventTarget {
+   [Throws] ConvolverNode createConvolver();
+   [Throws] ChannelSplitterNode createChannelSplitter(optional unsigned long numberOfOutputs = 6);
+   [Throws] ChannelMergerNode createChannelMerger(optional unsigned long numberOfInputs = 6);
+-  // DynamicsCompressorNode createDynamicsCompressor();
++  [Throws] DynamicsCompressorNode createDynamicsCompressor();
+   [Throws] OscillatorNode createOscillator();
+   [Throws] PeriodicWave createPeriodicWave(sequence<float> real,
+                                    sequence<float> imag,
+diff --git a/components/script_bindings/webidls/DynamicsCompressorNode.webidl b/components/script_bindings/webidls/DynamicsCompressorNode.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..68bce6148b49de296a8d43d1e1421a0107705636
+--- /dev/null
++++ b/components/script_bindings/webidls/DynamicsCompressorNode.webidl
+@@ -0,0 +1,33 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++/*
++ * The origin of this IDL file is
++ * https://webaudio.github.io/web-audio-api/#DynamicsCompressorNode
++ */
++
++enum MakeupGainOptions {
++    "automatic"
++};
++
++dictionary DynamicsCompressorOptions : AudioNodeOptions {
++    float attack = 0.003;
++    float knee = 30;
++    (float or MakeupGainOptions) makeupGain = "automatic";
++    float ratio = 12;
++    float release = 0.25;
++    float threshold = -24;
++};
++
++[Exposed=Window]
++interface DynamicsCompressorNode : AudioNode {
++    [Throws] constructor (BaseAudioContext context,
++                 optional DynamicsCompressorOptions options = {});
++    readonly attribute AudioParam threshold;
++    readonly attribute AudioParam knee;
++    readonly attribute AudioParam ratio;
++    readonly attribute float reduction;
++    readonly attribute AudioParam attack;
++    readonly attribute AudioParam release;
++    readonly attribute AudioParam makeupGain;
++};
