@@ -962,7 +962,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 879. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
 880. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
 881. **Place the WebDriver caret in editable content.** Preserve a caret or range that a script already placed inside the editing host before focus. Start at the end only when the host gains focus without such a selection.
-882. **Reject conflicting WebDriver input sources.** Check the stored device type and pointer subtype before dispatch. A source ID can change type after Release Actions clears the input state.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1429,16 +1428,6 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
-
-### WebDriver input sources at stage 882
-
-Reusing a mouse ID for keyboard input could stop the WebDriver dispatcher. The corrected macOS build rejects the request with HTTP 400 and `invalid argument`. The mouse remains usable, and the same ID accepts key actions after release. A native Rust test covers all 36 combinations of source and action types, including the three pointer subtypes.
-
-After the editing selection correction in stage 881, the [325-page Mac pair](results/focused/actionsource.json.gz) rose from 108 to 109 passes. Releasing actions in a same-origin iframe passed. Closing the context on pointer down gained the variant without a pointer up and lost the variant with one. In [six isolated pairs](results/batches/wdcaret-actionsource-repeat.json.gz), both builds consistently passed the former and failed the latter. Each of the six reports records both sides.
-
-The [3,185-page pair](results/batches/wdcaret-actionsource.json.gz) kept all 1,805 page passes and gained one pointer assertion. The anchor download test crashed on both sides. Across the [series from stage 846](results/batches/mapcontext-actionsource.json.gz), passes rose from 1,685 to 1,805 with no lost pages or new crashes. Both Firefox and Safari pass 83 of the gains, and at least one passes 107. Six old media-query assertion names disappeared when the test switched branches with color support.
-
-The [earlier Linux and Mac measurements](https://github.com/jonathanKingston/browser-engine-experiments/tree/3b49ca3e7a5a875300ba59364cc9288000e09a09/servo) preceded the editing correction. On that revision, Linux kept all 325 page and assertion outcomes and gained 119 pages over stage 846. Focused comparisons leave the full score unchanged.
 
 ## Full run through stage 819
 
