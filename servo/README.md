@@ -1003,6 +1003,14 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 849. **Use fontconfig's substitutes for missing font families.** A family that is not installed takes the first installed family that fontconfig's configuration puts before a sentinel family, as Gecko does, so Arial uses the metric-compatible Liberation Sans. Families that fontconfig only appends as defaults are ignored, so an unknown family still falls through to the page's own fallbacks. `local()` sources share this lookup, which already matches family names rather than full font names. Other platforms report no substitutes. This pair ran on Linux x86_64 rather than macOS. Its `standard-font-family-19` and `-20` gains and its `BlinkMacSystemFont` subtest loss come from that machine's own rule aliasing system UI names to Inter, which Chrome follows too. The three SVG `text-shadow` losses and `word-break-break-all-005` were false passes that drew no text before.
 850. **Alias Arial and Helvetica, Courier and Courier New, and Times and Times New Roman.** Blink and WebKit try the other family of each pair when neither the family nor its substitutes are installed, so Helvetica also reaches Liberation Sans on Linux. Fontconfig appends these partners only as defaults, which stage 849 ignores. This pair ran on Linux x86_64 rather than macOS.
 849. **Add up min-content contributions in single-line flex rows.** An item that cannot flex towards its contribution and has a definite flex basis keeps its hypothetical main size, as in Blink. Drop this when the specification's single-line algorithm becomes web compatible or Servo's upstream sizing matches the other engines.
+849. **Expose encoded audio and video chunks.** Add `EncodedAudioChunk` and `EncodedVideoChunk` behind `dom_webcodecs_enabled`, which is off by default and part of servoshell's experimental set. Chunks can be cloned to other contexts but not stored. IndexedDB records written before the new clone fields still load.
+850. **Expose raw audio.** Add `AudioData` with conversion between sample formats, cloning and transfer.
+851. **Describe video color spaces.** Add `VideoColorSpace`.
+852. **Expose raw video frames.** Add `VideoFrame` from a buffer, with plane copies, RGB conversion, cloning and transfer. Clones share the pixels.
+853. **Construct frames from images, videos and canvases.** Follow the image source rules for size, orientation and origin.
+854. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
+855. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
+856. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1342,6 +1350,26 @@ Stage 824 enables the zoom support already in the pinned Servo and Stylo. The up
 All 22 lost pages use zoom. They repeated the same results twice on each build. Most compare values which should not change with zoom, such as `offsetWidth`, `clientWidth`, resize observer sizes and computed border, outline and column rule widths. They passed while Servo ignored the property and now read the scaled value. Four check the viewport inside a zoomed iframe. Upstream expects 14 of the 22 to fail. Its CI enables zoom only for `css-viewport/zoom`, so its expectations don't cover seven of the other eight. The `path-zoom.html` and `scrollTo-zoom.html` reference mismatches have not been traced.
 
 Three more pages lost assertions. `all-length-properties.html` skips a property when its setup checks fail. With zoom enabled it runs 55 of its 118 assertions. Those 55 pass, but the 63 it skips count as lost, and the failing setup check has not been traced. This pair ran on Linux x86_64, not macOS.
+### WebCodecs
+
+Stages 849–856 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+
+The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
+
+The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records the loss of `idbtransaction-oncomplete.any.worker.html`, which passes again in the next pair.
+
+Some pages in this selection are intermittent. In 12 repeated runs of each build on stage 846, `the-history-interface/001.html` failed 7 of 12 without these patches and 17 of 36 with them. The `idbtransaction-oncomplete` pages failed 8 of 36 without them and 14 of 108 with them. The first pair counts one history page and two of these IndexedDB pages as gains, which these patches did not cause. The `createImageBitmap` pages under `canvas/element/manual/imagebitmap` are intermittent for another reason. Their shared script loads a video, which fails with the dummy media backend, and the unhandled rejection sometimes ends the page before its results arrive. This happens without these patches too.
+
+These pairs ran on Linux x86_64 with the dummy media backend, not macOS.
+
+Known gaps:
+
+- `VideoFrame.metadata()` is always empty. Frames cannot be made from SVG images, from `SharedArrayBuffer` or by WebGPU. PQ and HLG content converts to RGB without tone mapping.
+- `copyTo` converts to Display P3 correctly, but the canvas its test compares with ignores that color space.
+- `AudioDecoder` decodes on the script thread. A chunk that ends inside a frame fails with an `EncodingError`.
+- IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written before these stages load after them, and the reverse.
+
+Drop each interface when upstream Servo ships it. Stage 855 does not depend on WebCodecs and can go upstream alone.
 
 ### Source formatting and measured revisions
 

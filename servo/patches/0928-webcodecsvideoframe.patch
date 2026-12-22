@@ -1,0 +1,2132 @@
+Subject: [PATCH] servo: Add VideoFrame
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 492dcc7a68f6c79846d5349b59aa12f3c6d004c1..35a8f98536c7a4485e64992025c625ebb4a96c70 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9378,6 +9378,7 @@ dependencies = [
+  "servo-base",
+  "servo-malloc-size-of",
+  "webrender_api",
++ "yuv",
+ ]
+ 
+ [[package]]
+diff --git a/components/pixels/Cargo.toml b/components/pixels/Cargo.toml
+index e78df1073900a8118f1ae4ab77d90f3e4f685796..1ebc280a48ed799761853fa8bd3fb65247b7d988 100644
+--- a/components/pixels/Cargo.toml
++++ b/components/pixels/Cargo.toml
+@@ -23,6 +23,7 @@ malloc_size_of_derive = { workspace = true }
+ serde = { workspace = true, features = ["derive"] }
+ servo-base = { workspace = true }
+ webrender_api = { workspace = true }
++yuv = { workspace = true }
+ 
+ [dev-dependencies]
+ criterion = { workspace = true, features = ["html_reports"] }
+diff --git a/components/pixels/lib.rs b/components/pixels/lib.rs
+index adb061286ba06e46ba7432d6e472917d5dbe80e9..d46eaf5bf75e703c187d62205197a3cd1104c5c1 100644
+--- a/components/pixels/lib.rs
++++ b/components/pixels/lib.rs
+@@ -6,6 +6,7 @@ mod cur_decoder;
+ mod default_image_codec;
+ mod snapshot;
+ mod traits;
++mod video_frame;
+ 
+ use std::borrow::Cow;
+ use std::fmt;
+@@ -31,6 +32,7 @@ use webrender_api::{
+ pub use crate::default_image_codec::DefaultImageCodec;
+ use crate::default_image_codec::ImageFormat;
+ pub use crate::traits::ImageCodec;
++pub use crate::video_frame::*;
+ 
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+ pub enum FilterQuality {
+diff --git a/components/pixels/video_frame.rs b/components/pixels/video_frame.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4aa99449081e5659210f43f737a25c2cb82486c
+--- /dev/null
++++ b/components/pixels/video_frame.rs
+@@ -0,0 +1,756 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The pixel data of the [WebCodecs](https://www.w3.org/TR/webcodecs/) `VideoFrame` interface. It
++//! is separate from the DOM object, so that frames can share it, and so that it can be produced
++//! and consumed outside of the script thread.
++
++use euclid::default::{Rect, Size2D};
++use malloc_size_of_derive::MallocSizeOf;
++use serde::{Deserialize, Serialize};
++use servo_base::generic_channel::GenericSharedMemory;
++use yuv::{
++    YuvBiPlanarImage, YuvConversionMode, YuvError, YuvPlanarImage, YuvPlanarImageWithAlpha,
++    YuvRange, YuvStandardMatrix,
++};
++
++use crate::{Multiply, compute_rgba8_byte_length_if_within_limit, transform_inplace};
++
++/// <https://www.w3.org/TR/webcodecs/#enumdef-videopixelformat>
++#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub enum VideoPixelFormat {
++    I420,
++    I420P10,
++    I420P12,
++    I420A,
++    I420AP10,
++    I420AP12,
++    I422,
++    I422P10,
++    I422P12,
++    I422A,
++    I422AP10,
++    I422AP12,
++    I444,
++    I444P10,
++    I444P12,
++    I444A,
++    I444AP10,
++    I444AP12,
++    NV12,
++    RGBA,
++    RGBX,
++    BGRA,
++    BGRX,
++}
++
++/// Describes how the samples of a plane of a [`VideoPixelFormat`] are stored.
++#[derive(Clone, Copy, Debug)]
++pub struct VideoPlane {
++    /// How many pixels each sample covers, horizontally and vertically.
++    /// <https://www.w3.org/TR/webcodecs/#sub-sampling-factor>
++    pub subsampling: Size2D<u32>,
++    /// The number of bytes stored at each position of the plane.
++    pub sample_bytes: u32,
++}
++
++impl VideoPlane {
++    const fn new(
++        horizontal_subsampling: u32,
++        vertical_subsampling: u32,
++        sample_bytes: u32,
++    ) -> Self {
++        Self {
++            subsampling: Size2D::new(horizontal_subsampling, vertical_subsampling),
++            sample_bytes,
++        }
++    }
++
++    /// The Y, U, V and A planes of the planar formats.
++    const fn planar(
++        horizontal_subsampling: u32,
++        vertical_subsampling: u32,
++        sample_bytes: u32,
++    ) -> [Self; 4] {
++        let full = Self::new(1, 1, sample_bytes);
++        let subsampled = Self::new(horizontal_subsampling, vertical_subsampling, sample_bytes);
++        [full, subsampled, subsampled, full]
++    }
++}
++
++impl VideoPixelFormat {
++    pub fn planes(self) -> &'static [VideoPlane] {
++        let planes: &[VideoPlane; 4] = match self {
++            Self::I420 | Self::I420A => const { &VideoPlane::planar(2, 2, 1) },
++            Self::I420P10 | Self::I420P12 | Self::I420AP10 | Self::I420AP12 => {
++                const { &VideoPlane::planar(2, 2, 2) }
++            },
++            Self::I422 | Self::I422A => const { &VideoPlane::planar(2, 1, 1) },
++            Self::I422P10 | Self::I422P12 | Self::I422AP10 | Self::I422AP12 => {
++                const { &VideoPlane::planar(2, 1, 2) }
++            },
++            Self::I444 | Self::I444A => const { &VideoPlane::planar(1, 1, 1) },
++            Self::I444P10 | Self::I444P12 | Self::I444AP10 | Self::I444AP12 => {
++                const { &VideoPlane::planar(1, 1, 2) }
++            },
++            Self::NV12 => return const { &[VideoPlane::new(1, 1, 1), VideoPlane::new(2, 2, 2)] },
++            Self::RGBA | Self::RGBX | Self::BGRA | Self::BGRX => {
++                return const { &[VideoPlane::new(1, 1, 4)] };
++            },
++        };
++        &planes[..if self.has_alpha() { 4 } else { 3 }]
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#rgb-format>
++    pub fn is_rgb(self) -> bool {
++        matches!(self, Self::RGBA | Self::RGBX | Self::BGRA | Self::BGRX)
++    }
++
++    pub fn has_alpha(self) -> bool {
++        self.opaque() != self
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#equivalent-opaque-format>
++    pub fn opaque(self) -> Self {
++        match self {
++            Self::I420A => Self::I420,
++            Self::I420AP10 => Self::I420P10,
++            Self::I420AP12 => Self::I420P12,
++            Self::I422A => Self::I422,
++            Self::I422AP10 => Self::I422P10,
++            Self::I422AP12 => Self::I422P12,
++            Self::I444A => Self::I444,
++            Self::I444AP10 => Self::I444P10,
++            Self::I444AP12 => Self::I444P12,
++            Self::RGBA => Self::RGBX,
++            Self::BGRA => Self::BGRX,
++            _ => self,
++        }
++    }
++
++    /// The number of significant bits in each sample.
++    fn bit_depth(self) -> u32 {
++        match self {
++            Self::I420P10 |
++            Self::I420AP10 |
++            Self::I422P10 |
++            Self::I422AP10 |
++            Self::I444P10 |
++            Self::I444AP10 => 10,
++            Self::I420P12 |
++            Self::I420AP12 |
++            Self::I422P12 |
++            Self::I422AP12 |
++            Self::I444P12 |
++            Self::I444AP12 => 12,
++            _ => 8,
++        }
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#enumdef-videocolorprimaries>
++#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub enum VideoColorPrimaries {
++    Bt709,
++    Bt470bg,
++    Smpte170m,
++    Bt2020,
++    Smpte432,
++}
++
++impl VideoColorPrimaries {
++    /// The matrix converting linear colors with these primaries to linear colors with the BT.709
++    /// primaries, by rows. All of the primaries have the same white point.
++    fn to_bt709(self) -> [[f32; 3]; 3] {
++        match self {
++            Self::Bt709 => [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
++            Self::Bt470bg => [
++                [1.044_043_2, -0.044_043_21, 0.],
++                [0., 1., 0.],
++                [0., 0.011_793_378, 0.988_206_6],
++            ],
++            Self::Smpte170m => [
++                [0.939_542_06, 0.050_181_357, 0.010_276_579],
++                [0.017_772_223, 0.965_792_86, 0.016_434_914],
++                [-0.001_621_599_9, -0.004_369_749_7, 1.005_991_3],
++            ],
++            Self::Bt2020 => [
++                [1.660_491, -0.587_641_1, -0.072_849_86],
++                [-0.124_550_47, 1.132_899_9, -0.008_349_422],
++                [-0.018_150_763, -0.100_578_9, 1.118_729_7],
++            ],
++            Self::Smpte432 => [
++                [1.224_940_2, -0.224_940_18, 0.],
++                [-0.042_056_955, 1.042_057, 0.],
++                [-0.019_637_555, -0.078_636_05, 1.098_273_6],
++            ],
++        }
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#enumdef-videotransfercharacteristics>
++#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub enum VideoTransferCharacteristics {
++    Bt709,
++    Smpte170m,
++    Iec6196621,
++    Linear,
++    Pq,
++    Hlg,
++}
++
++/// <https://www.w3.org/TR/webcodecs/#enumdef-videomatrixcoefficients>
++#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub enum VideoMatrixCoefficients {
++    Rgb,
++    Bt709,
++    Bt470bg,
++    Smpte170m,
++    Bt2020Ncl,
++}
++
++/// <https://www.w3.org/TR/webcodecs/#video-color-space>
++#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub struct VideoColorSpace {
++    pub primaries: Option<VideoColorPrimaries>,
++    pub transfer: Option<VideoTransferCharacteristics>,
++    pub matrix: Option<VideoMatrixCoefficients>,
++    pub full_range: Option<bool>,
++}
++
++impl VideoColorSpace {
++    /// <https://www.w3.org/TR/webcodecs/#srgb-color-space>
++    pub const SRGB: Self = Self {
++        primaries: Some(VideoColorPrimaries::Bt709),
++        transfer: Some(VideoTransferCharacteristics::Iec6196621),
++        matrix: Some(VideoMatrixCoefficients::Rgb),
++        full_range: Some(true),
++    };
++
++    /// <https://www.w3.org/TR/webcodecs/#display-p3-color-space>
++    pub const DISPLAY_P3: Self = Self {
++        primaries: Some(VideoColorPrimaries::Smpte432),
++        ..Self::SRGB
++    };
++
++    /// <https://www.w3.org/TR/webcodecs/#rec709-color-space>
++    pub const REC709: Self = Self {
++        primaries: Some(VideoColorPrimaries::Bt709),
++        transfer: Some(VideoTransferCharacteristics::Bt709),
++        matrix: Some(VideoMatrixCoefficients::Bt709),
++        full_range: Some(false),
++    };
++
++    fn is_linear(&self) -> bool {
++        self.transfer == Some(VideoTransferCharacteristics::Linear)
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#dictdef-planelayout>
++#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub struct VideoPlaneLayout {
++    pub offset: u32,
++    pub stride: u32,
++}
++
++/// <https://www.w3.org/TR/webcodecs/#computed-plane-layout>
++#[derive(Clone, Copy, Debug)]
++struct ComputedPlaneLayout {
++    destination: VideoPlaneLayout,
++    source_top: usize,
++    source_height: usize,
++    source_left_bytes: usize,
++    source_width_bytes: usize,
++}
++
++/// <https://www.w3.org/TR/webcodecs/#combined-buffer-layout>
++#[derive(Clone, Debug)]
++pub struct CombinedBufferLayout {
++    computed_layouts: Vec<ComputedPlaneLayout>,
++    allocation_size: u32,
++}
++
++impl CombinedBufferLayout {
++    /// <https://www.w3.org/TR/webcodecs/#videoframe-compute-layout-and-allocation-size>
++    ///
++    /// Returns `None` when the specification returns a `TypeError`.
++    pub fn new(
++        format: VideoPixelFormat,
++        rect: Rect<u32>,
++        layout: Option<&[VideoPlaneLayout]>,
++    ) -> Option<Self> {
++        // Step 1. Let numPlanes be the number of planes as defined by format.
++        let planes = format.planes();
++
++        // Step 2. If layout is not undefined and its length does not equal numPlanes, throw a
++        // TypeError.
++        if layout.is_some_and(|layout| layout.len() != planes.len()) {
++            return None;
++        }
++
++        // Step 3. Let minAllocationSize be 0.
++        let mut allocation_size = 0;
++
++        // Step 4. Let computedLayouts be a new list.
++        // Step 5. Let endOffsets be a new list.
++        // Step 6. Let planeIndex be 0.
++        let mut computed_layouts: Vec<ComputedPlaneLayout> = Vec::with_capacity(planes.len());
++        let mut end_offsets: Vec<u32> = Vec::with_capacity(planes.len());
++
++        // Step 7. While planeIndex < numPlanes:
++        for (plane_index, plane) in planes.iter().enumerate() {
++            // Steps 7.1 - 7.9.
++            let sample_bytes = plane.sample_bytes as u64;
++            let source_top = rect.origin.y.div_ceil(plane.subsampling.height);
++            let source_height = rect.size.height.div_ceil(plane.subsampling.height);
++            let source_left_bytes = (rect.origin.x / plane.subsampling.width) as u64 * sample_bytes;
++            let source_width_bytes =
++                rect.size.width.div_ceil(plane.subsampling.width) as u64 * sample_bytes;
++
++            let destination = match layout {
++                // Step 7.10. If layout is not undefined:
++                Some(layout) => {
++                    let plane_layout = layout[plane_index];
++                    if (plane_layout.stride as u64) < source_width_bytes {
++                        return None;
++                    }
++                    plane_layout
++                },
++                // Step 7.11. Otherwise:
++                None => VideoPlaneLayout {
++                    offset: allocation_size,
++                    stride: source_width_bytes.try_into().ok()?,
++                },
++            };
++
++            // Step 7.12. Let planeSize be the product of multiplying computedLayout's
++            // destinationStride and sourceHeight.
++            // Step 7.13. Let planeEnd be the sum of planeSize and computedLayout's
++            // destinationOffset.
++            // Step 7.14. If planeSize or planeEnd is greater than maximum range of unsigned long,
++            // return a TypeError.
++            let plane_end = destination
++                .stride
++                .checked_mul(source_height)?
++                .checked_add(destination.offset)?;
++
++            // Step 7.16. Assign the maximum of minAllocationSize and planeEnd to
++            // minAllocationSize.
++            allocation_size = allocation_size.max(plane_end);
++
++            // Steps 7.17 - 7.18. Return a TypeError if this plane overlaps an earlier one.
++            if computed_layouts
++                .iter()
++                .zip(&end_offsets)
++                .any(|(earlier_layout, earlier_end)| {
++                    plane_end > earlier_layout.destination.offset &&
++                        *earlier_end > destination.offset
++                })
++            {
++                return None;
++            }
++
++            // Step 7.15. Append planeEnd to endOffsets.
++            // Step 7.19. Append computedLayout to computedLayouts.
++            end_offsets.push(plane_end);
++            computed_layouts.push(ComputedPlaneLayout {
++                destination,
++                source_top: source_top as usize,
++                source_height: source_height as usize,
++                source_left_bytes: source_left_bytes.try_into().ok()?,
++                source_width_bytes: source_width_bytes.try_into().ok()?,
++            });
++        }
++
++        // Step 8. Let combinedLayout be a new combined buffer layout.
++        // Step 9. Return combinedLayout.
++        Some(Self {
++            computed_layouts,
++            allocation_size,
++        })
++    }
++
++    /// The minimum length in bytes of a buffer with this layout.
++    pub fn allocation_size(&self) -> u32 {
++        self.allocation_size
++    }
++
++    /// Where each of the planes is in the buffer.
++    pub fn planes(&self) -> impl Iterator<Item = VideoPlaneLayout> {
++        self.computed_layouts.iter().map(|plane| plane.destination)
++    }
++
++    /// Copies the rectangle that this layout was computed for from `source`, a buffer containing a
++    /// whole frame with the given planes, to `destination`. Padding is left untouched.
++    fn copy(&self, source: &[u8], source_planes: &[VideoPlaneLayout], destination: &mut [u8]) {
++        for (plane, source_plane) in self.computed_layouts.iter().zip(source_planes) {
++            let source_stride = source_plane.stride as usize;
++            let source_offset = source_plane.offset as usize +
++                plane.source_top * source_stride +
++                plane.source_left_bytes;
++            let destination_stride = plane.destination.stride as usize;
++            let destination_offset = plane.destination.offset as usize;
++            for row in 0..plane.source_height {
++                destination[destination_offset + row * destination_stride..]
++                    [..plane.source_width_bytes]
++                    .copy_from_slice(
++                        &source[source_offset + row * source_stride..][..plane.source_width_bytes],
++                    );
++            }
++        }
++    }
++}
++
++/// The internal slots of a `VideoFrame` that describe its picture.
++///
++/// Cloning this does not copy the pixels.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct VideoFrameData {
++    pub format: VideoPixelFormat,
++    pub coded_size: Size2D<u32>,
++    pub visible_rect: Rect<u32>,
++    /// The clockwise rotation in degrees: 0, 90, 180 or 270.
++    pub rotation: u16,
++    /// Whether to flip the picture horizontally, after rotating it.
++    pub flip: bool,
++    pub display_size: Size2D<u32>,
++    pub color_space: VideoColorSpace,
++    /// Where each plane is in `pixels`. If the alpha of the frame was discarded, this can still
++    /// contain its alpha plane.
++    planes: Vec<VideoPlaneLayout>,
++    pixels: GenericSharedMemory,
++}
++
++impl VideoFrameData {
++    /// Creates a frame from a copy of the pixels of `buffer` that are inside of `rect`.
++    ///
++    /// `layout` describes the whole of `buffer`, which must be at least as long as its allocation
++    /// size, and must contain `rect`. The origin of `rect` must be aligned to the subsampling of
++    /// `format`.
++    pub fn from_buffer(
++        buffer: &[u8],
++        format: VideoPixelFormat,
++        layout: &CombinedBufferLayout,
++        rect: Rect<u32>,
++        color_space: VideoColorSpace,
++    ) -> Option<Self> {
++        let rect_layout = CombinedBufferLayout::new(format, rect, None)?;
++        let mut pixels = vec![0; rect_layout.allocation_size as usize];
++        rect_layout.copy(
++            buffer,
++            &layout.planes().collect::<Vec<_>>(),
++            pixels.as_mut_slice(),
++        );
++        Some(Self {
++            format,
++            coded_size: rect.size,
++            visible_rect: Rect::from_size(rect.size),
++            rotation: 0,
++            flip: false,
++            display_size: rect.size,
++            color_space,
++            planes: rect_layout.planes().collect(),
++            pixels: GenericSharedMemory::from_vec(pixels),
++        })
++    }
++
++    /// Copies pixels to `destination`, without converting them. `layout` must have been computed
++    /// with the format of this frame.
++    pub fn copy_to(&self, layout: &CombinedBufferLayout, destination: &mut [u8]) {
++        layout.copy(&self.pixels, &self.planes, destination);
++    }
++
++    /// Converts the pixels inside of `rect` to `format`, which must be an RGB format, and to
++    /// `color_space`, then copies them to `destination`. `layout` must have been computed with
++    /// `format` and `rect`.
++    ///
++    /// Returns `None` when there are too many pixels to convert.
++    pub fn copy_to_rgb(
++        &self,
++        rect: Rect<u32>,
++        format: VideoPixelFormat,
++        color_space: &VideoColorSpace,
++        layout: &CombinedBufferLayout,
++        destination: &mut [u8],
++    ) -> Option<()> {
++        let mut pixels = self.to_rgba(rect, color_space)?;
++        transform_inplace(
++            &mut pixels,
++            Multiply::None,
++            matches!(format, VideoPixelFormat::BGRA | VideoPixelFormat::BGRX),
++            !format.has_alpha(),
++        );
++        let plane = &layout.computed_layouts[0];
++        let rows = destination[plane.destination.offset as usize..]
++            .chunks_mut(plane.destination.stride as usize);
++        for (source, destination) in pixels.chunks_exact(plane.source_width_bytes).zip(rows) {
++            destination[..plane.source_width_bytes].copy_from_slice(source);
++        }
++        Some(())
++    }
++
++    /// Converts the pixels inside of `rect` to tightly packed RGBA with 8 bits per component, not
++    /// premultiplied.
++    fn to_rgba(&self, rect: Rect<u32>, color_space: &VideoColorSpace) -> Option<Vec<u8>> {
++        let length = compute_rgba8_byte_length_if_within_limit(
++            rect.size.width as usize,
++            rect.size.height as usize,
++        )?;
++        let layout = CombinedBufferLayout::new(self.format, rect, None)?;
++        let mut samples = vec![0; layout.allocation_size as usize];
++        self.copy_to(&layout, &mut samples);
++
++        let mut rgba = if self.format.is_rgb() {
++            transform_inplace(
++                &mut samples,
++                Multiply::None,
++                matches!(self.format, VideoPixelFormat::BGRA | VideoPixelFormat::BGRX),
++                !self.format.has_alpha(),
++            );
++            samples
++        } else {
++            let mut rgba = vec![0; length];
++            self.convert_yuv(&samples, &layout, rect.size, &mut rgba)
++                .inspect_err(|error| log::warn!("Failed to convert a video frame: {error}"))
++                .ok()?;
++            rgba
++        };
++        convert_color_space(&mut rgba, &self.color_space, color_space);
++        Some(rgba)
++    }
++
++    /// Converts `samples`, whose planes are described by `layout`, from Y'CbCr to RGBA.
++    fn convert_yuv(
++        &self,
++        samples: &[u8],
++        layout: &CombinedBufferLayout,
++        size: Size2D<u32>,
++        rgba: &mut [u8],
++    ) -> Result<(), YuvError> {
++        let stride = size.width * 4;
++        let range = match self.color_space.full_range {
++            Some(true) => YuvRange::Full,
++            _ => YuvRange::Limited,
++        };
++        let matrix = match self.color_space.matrix {
++            Some(VideoMatrixCoefficients::Bt470bg | VideoMatrixCoefficients::Smpte170m) => {
++                YuvStandardMatrix::Bt601
++            },
++            Some(VideoMatrixCoefficients::Bt2020Ncl) => YuvStandardMatrix::Bt2020,
++            Some(VideoMatrixCoefficients::Rgb | VideoMatrixCoefficients::Bt709) | None => {
++                YuvStandardMatrix::Bt709
++            },
++        };
++
++        if self.format == VideoPixelFormat::NV12 {
++            let (y, uv) = (
++                layout.computed_layouts[0].destination,
++                layout.computed_layouts[1].destination,
++            );
++            let image = YuvBiPlanarImage {
++                y_plane: &samples[y.offset as usize..],
++                y_stride: y.stride,
++                uv_plane: &samples[uv.offset as usize..],
++                uv_stride: uv.stride,
++                width: size.width,
++                height: size.height,
++            };
++            return yuv::yuv_nv12_to_rgba(
++                &image,
++                rgba,
++                stride,
++                range,
++                matrix,
++                YuvConversionMode::Balanced,
++            );
++        }
++
++        let sample_bytes = self.format.planes()[0].sample_bytes;
++        // Subsampled planes cannot contain RGB.
++        let is_identity = self.color_space.matrix == Some(VideoMatrixCoefficients::Rgb) &&
++            self.format.planes()[1].subsampling == Size2D::new(1, 1);
++        let convert_identity = |samples: &[u8], rgba: &mut [u8]| {
++            let image = planar_image(samples, layout, sample_bytes, size);
++            if self.format.has_alpha() {
++                yuv::gbr_with_alpha_to_rgba(&image, rgba, stride, range)
++            } else {
++                yuv::gbr_to_rgba(&without_alpha(&image), rgba, stride, range)
++            }
++        };
++
++        if sample_bytes == 1 {
++            if is_identity {
++                return convert_identity(samples, rgba);
++            }
++            let image = planar_image(samples, layout, sample_bytes, size);
++            if self.format.has_alpha() {
++                let convert = match self.format {
++                    VideoPixelFormat::I420A => yuv::yuv420_alpha_to_rgba,
++                    VideoPixelFormat::I422A => yuv::yuv422_alpha_to_rgba,
++                    _ => yuv::yuv444_alpha_to_rgba,
++                };
++                return convert(&image, rgba, stride, range, matrix, false);
++            }
++            let convert = match self.format {
++                VideoPixelFormat::I420 => yuv::yuv420_to_rgba,
++                VideoPixelFormat::I422 => yuv::yuv422_to_rgba,
++                _ => yuv::yuv444_to_rgba,
++            };
++            return convert(&without_alpha(&image), rgba, stride, range, matrix);
++        }
++
++        // The bits above the bit depth should be zero, but nothing enforces it.
++        let bit_depth = self.format.bit_depth();
++        let max = (1 << bit_depth) - 1;
++        let samples = samples
++            .as_chunks::<2>()
++            .0
++            .iter()
++            .map(|sample| u16::from_le_bytes(*sample).min(max));
++
++        if is_identity {
++            let samples = samples
++                .map(|sample| (sample >> (bit_depth - 8)) as u8)
++                .collect::<Vec<_>>();
++            return convert_identity(&samples, rgba);
++        }
++
++        let samples = samples.collect::<Vec<_>>();
++        let image = planar_image(&samples, layout, sample_bytes, size);
++        if self.format.has_alpha() {
++            let convert = match self.format {
++                VideoPixelFormat::I420AP10 => yuv::i010_alpha_to_rgba,
++                VideoPixelFormat::I420AP12 => yuv::i012_alpha_to_rgba,
++                VideoPixelFormat::I422AP10 => yuv::i210_alpha_to_rgba,
++                VideoPixelFormat::I422AP12 => yuv::i212_alpha_to_rgba,
++                VideoPixelFormat::I444AP10 => yuv::i410_alpha_to_rgba,
++                _ => yuv::i412_alpha_to_rgba,
++            };
++            return convert(&image, rgba, stride, range, matrix);
++        }
++        let convert = match self.format {
++            VideoPixelFormat::I420P10 => yuv::i010_to_rgba,
++            VideoPixelFormat::I420P12 => yuv::i012_to_rgba,
++            VideoPixelFormat::I422P10 => yuv::i210_to_rgba,
++            VideoPixelFormat::I422P12 => yuv::i212_to_rgba,
++            VideoPixelFormat::I444P10 => yuv::i410_to_rgba,
++            _ => yuv::i412_to_rgba,
++        };
++        convert(&without_alpha(&image), rgba, stride, range, matrix)
++    }
++}
++
++/// Describes `samples` to the `yuv` crate, whose strides are in samples. `sample_bytes` is the
++/// size of the samples that `layout` was computed for. The alpha plane is empty if there is none.
++fn planar_image<'a, T: Copy + std::fmt::Debug>(
++    samples: &'a [T],
++    layout: &CombinedBufferLayout,
++    sample_bytes: u32,
++    size: Size2D<u32>,
++) -> YuvPlanarImageWithAlpha<'a, T> {
++    let plane = |index: usize| match layout.computed_layouts.get(index) {
++        Some(plane) => (
++            &samples[(plane.destination.offset / sample_bytes) as usize..],
++            plane.destination.stride / sample_bytes,
++        ),
++        None => (&[][..], 0),
++    };
++    let (y_plane, y_stride) = plane(0);
++    let (u_plane, u_stride) = plane(1);
++    let (v_plane, v_stride) = plane(2);
++    let (a_plane, a_stride) = plane(3);
++    YuvPlanarImageWithAlpha {
++        y_plane,
++        y_stride,
++        u_plane,
++        u_stride,
++        v_plane,
++        v_stride,
++        a_plane,
++        a_stride,
++        width: size.width,
++        height: size.height,
++    }
++}
++
++fn without_alpha<'a, T: Copy + std::fmt::Debug>(
++    image: &YuvPlanarImageWithAlpha<'a, T>,
++) -> YuvPlanarImage<'a, T> {
++    YuvPlanarImage {
++        y_plane: image.y_plane,
++        y_stride: image.y_stride,
++        u_plane: image.u_plane,
++        u_stride: image.u_stride,
++        v_plane: image.v_plane,
++        v_stride: image.v_stride,
++        width: image.width,
++        height: image.height,
++    }
++}
++
++/// Converts RGBA pixels that are not premultiplied from `source` to `target`, which must have the
++/// BT.709 or the SMPTE 432 (Display P3) primaries.
++///
++/// The transfer functions of BT.709 and SMPTE 170M are handled as if they were the one of sRGB,
++/// which is close to how these videos are meant to be displayed.
++/// TODO: Handle the PQ and HLG transfer functions, which need tone mapping.
++fn convert_color_space(rgba: &mut [u8], source: &VideoColorSpace, target: &VideoColorSpace) {
++    // <https://drafts.csswg.org/css-color-4/#predefined-sRGB>
++    fn to_linear(value: f32) -> f32 {
++        if value <= 0.04045 {
++            value / 12.92
++        } else {
++            ((value + 0.055) / 1.055).powf(2.4)
++        }
++    }
++    fn from_linear(value: f32) -> f32 {
++        if value <= 0.003_130_8 {
++            value * 12.92
++        } else {
++            1.055 * value.powf(1. / 2.4) - 0.055
++        }
++    }
++    fn multiply(matrix: &[[f32; 3]; 3], vector: [f32; 3]) -> [f32; 3] {
++        matrix.map(|row| row[0] * vector[0] + row[1] * vector[1] + row[2] * vector[2])
++    }
++    const BT709_TO_SMPTE432: [[f32; 3]; 3] = [
++        [0.822_461_96, 0.177_538_04, 0.],
++        [0.033_194_2, 0.966_805_8, 0.],
++        [0.017_082_63, 0.072_397_44, 0.910_519_9],
++    ];
++
++    let source_primaries = source.primaries.unwrap_or(VideoColorPrimaries::Bt709);
++    let target_primaries = target.primaries.unwrap_or(VideoColorPrimaries::Bt709);
++    let same_primaries = source_primaries == target_primaries;
++    if same_primaries && source.is_linear() == target.is_linear() {
++        return;
++    }
++
++    let source_to_bt709 = source_primaries.to_bt709();
++    let linear_values: [f32; 256] = std::array::from_fn(|value| {
++        let value = value as f32 / 255.;
++        if source.is_linear() {
++            value
++        } else {
++            to_linear(value)
++        }
++    });
++    for pixel in rgba.as_chunks_mut::<4>().0 {
++        let mut color = [pixel[0], pixel[1], pixel[2]].map(|value| linear_values[value as usize]);
++        if !same_primaries {
++            color = multiply(&source_to_bt709, color);
++            if target_primaries == VideoColorPrimaries::Smpte432 {
++                color = multiply(&BT709_TO_SMPTE432, color);
++            }
++        }
++        for (value, linear) in pixel.iter_mut().zip(color) {
++            let converted = if target.is_linear() {
++                linear
++            } else {
++                from_linear(linear)
++            };
++            *value = (converted * 255.).round() as u8;
++        }
++    }
++}
+diff --git a/components/script/dom/bindings/structuredclone.rs b/components/script/dom/bindings/structuredclone.rs
+index 54c872b33521a64d8226dc58968c45a05dc91276..54e1b523d2f2257641f50117ee19647f73370e83 100644
+--- a/components/script/dom/bindings/structuredclone.rs
++++ b/components/script/dom/bindings/structuredclone.rs
+@@ -65,7 +65,7 @@ use crate::dom::stream::readablestream::ReadableStream;
+ use crate::dom::stream::writablestream::WritableStream;
+ use crate::dom::types::{
+     DOMException, DOMMatrix, DOMMatrixReadOnly, DOMQuad, DOMRect, DOMRectReadOnly,
+-    QuotaExceededError, TransformStream,
++    QuotaExceededError, TransformStream, VideoFrame,
+ };
+ use crate::realms::enter_auto_realm;
+ 
+@@ -102,6 +102,7 @@ pub(super) enum StructuredCloneTags {
+     EncodedAudioChunk = 0xFFFF8016,
+     EncodedVideoChunk = 0xFFFF8017,
+     AudioData = 0xFFFF8018,
++    VideoFrame = 0xFFFF8019,
+     Max = 0xFFFFFFFF,
+ }
+ 
+@@ -127,6 +128,7 @@ impl From<SerializableInterface> for StructuredCloneTags {
+             SerializableInterface::EncodedAudioChunk => StructuredCloneTags::EncodedAudioChunk,
+             SerializableInterface::EncodedVideoChunk => StructuredCloneTags::EncodedVideoChunk,
+             SerializableInterface::AudioData => StructuredCloneTags::AudioData,
++            SerializableInterface::VideoFrame => StructuredCloneTags::VideoFrame,
+         }
+     }
+ }
+@@ -141,6 +143,7 @@ impl From<TransferrableInterface> for StructuredCloneTags {
+             TransferrableInterface::ReadableStream => StructuredCloneTags::ReadableStream,
+             TransferrableInterface::WritableStream => StructuredCloneTags::WritableStream,
+             TransferrableInterface::TransformStream => StructuredCloneTags::TransformStream,
++            TransferrableInterface::VideoFrame => StructuredCloneTags::VideoFrame,
+         }
+     }
+ }
+@@ -173,6 +176,7 @@ fn reader_for_type(
+         SerializableInterface::EncodedAudioChunk => read_object::<EncodedAudioChunk>,
+         SerializableInterface::EncodedVideoChunk => read_object::<EncodedVideoChunk>,
+         SerializableInterface::AudioData => read_object::<AudioData>,
++        SerializableInterface::VideoFrame => read_object::<VideoFrame>,
+     }
+ }
+ 
+@@ -336,6 +340,7 @@ fn serialize_for_type(val: SerializableInterface) -> SerializeOperation {
+         SerializableInterface::EncodedAudioChunk => try_serialize::<EncodedAudioChunk>,
+         SerializableInterface::EncodedVideoChunk => try_serialize::<EncodedVideoChunk>,
+         SerializableInterface::AudioData => try_serialize::<AudioData>,
++        SerializableInterface::VideoFrame => try_serialize::<VideoFrame>,
+     }
+ }
+ 
+@@ -381,6 +386,7 @@ fn receiver_for_type(
+         TransferrableInterface::ReadableStream => receive_object::<ReadableStream>,
+         TransferrableInterface::WritableStream => receive_object::<WritableStream>,
+         TransferrableInterface::TransformStream => receive_object::<TransformStream>,
++        TransferrableInterface::VideoFrame => receive_object::<VideoFrame>,
+     }
+ }
+ 
+@@ -520,6 +526,7 @@ fn transfer_for_type(val: TransferrableInterface) -> TransferOperation {
+         TransferrableInterface::ReadableStream => try_transfer::<ReadableStream>,
+         TransferrableInterface::WritableStream => try_transfer::<WritableStream>,
+         TransferrableInterface::TransformStream => try_transfer::<TransformStream>,
++        TransferrableInterface::VideoFrame => try_transfer::<VideoFrame>,
+     }
+ }
+ 
+@@ -599,6 +606,7 @@ unsafe fn can_transfer_for_type(
+             TransferrableInterface::ReadableStream => can_transfer::<ReadableStream>(cx, obj),
+             TransferrableInterface::WritableStream => can_transfer::<WritableStream>(cx, obj),
+             TransferrableInterface::TransformStream => can_transfer::<TransformStream>(cx, obj),
++            TransferrableInterface::VideoFrame => can_transfer::<VideoFrame>(cx, obj),
+         }
+     }
+ }
+@@ -747,6 +755,8 @@ fn write_internal(
+             encoded_chunks: sc_writer.encoded_chunks.take(),
+             audio_data: sc_writer.audio_data.take(),
+             transferred_audio_data: sc_writer.transferred_audio_data.take(),
++            video_frames: sc_writer.video_frames.take(),
++            transferred_video_frames: sc_writer.transferred_video_frames.take(),
+         };
+ 
+         Ok(data)
+@@ -787,6 +797,8 @@ pub(crate) fn read(
+         encoded_chunks: data.encoded_chunks.take(),
+         audio_data: data.audio_data.take(),
+         transferred_audio_data: data.transferred_audio_data.take(),
++        video_frames: data.video_frames.take(),
++        transferred_video_frames: data.transferred_video_frames.take(),
+     };
+     let sc_reader_ptr = &mut sc_reader as *mut _;
+     unsafe {
+diff --git a/components/script/dom/indexeddb/idbcursor.rs b/components/script/dom/indexeddb/idbcursor.rs
+index 36cb05230a958f9cecf748445643969143b68e27..fbb8942602de5083762734df7fd475e60259caa2 100644
+--- a/components/script/dom/indexeddb/idbcursor.rs
++++ b/components/script/dom/indexeddb/idbcursor.rs
+@@ -680,7 +680,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
+         }
+ 
+         let index_keys = effective_object_store.extract_index_keys(cx, cloned_js_value.handle())?;
+-        let cloned_value = structuredclone::write(cx, cloned_js_value.handle(), None)?;
++        let cloned_value = structuredclone::write_for_storage(cx, cloned_js_value.handle())?;
+         let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
+             return Err(Error::InvalidState(Some(
+                 "Failed to serialize cloned value".to_owned(),
+diff --git a/components/script/dom/indexeddb/idbobjectstore.rs b/components/script/dom/indexeddb/idbobjectstore.rs
+index 9f95e7029667718064377bd1fd77dfad2d8d2fa7..7d626fd2174d7fbf676edf5d3c860dd2fb0ec969 100644
+--- a/components/script/dom/indexeddb/idbobjectstore.rs
++++ b/components/script/dom/indexeddb/idbobjectstore.rs
+@@ -397,7 +397,7 @@ impl IDBObjectStore {
+                     keys,
+                 });
+             }
+-            let clone = structuredclone::write(cx, value.handle(), None)?;
++            let clone = structuredclone::write_for_storage(cx, value.handle())?;
+             Ok(UpdatedRecord {
+                 value: postcard::to_stdvec(&clone).map_err(|_| Error::Data(None))?,
+                 index_keys,
+@@ -524,9 +524,9 @@ impl IDBObjectStore {
+                     },
+                 }
+ 
+-                structuredclone::write(cx, cloned_js_value.handle(), None)?
++                structuredclone::write_for_storage(cx, cloned_js_value.handle())?
+             },
+-            None => structuredclone::write(cx, cloned_js_value.handle(), None)?,
++            None => structuredclone::write_for_storage(cx, cloned_js_value.handle())?,
+         };
+         let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
+             return Err(Error::InvalidState(None));
+diff --git a/components/script/dom/webcodecs/mod.rs b/components/script/dom/webcodecs/mod.rs
+index c74298ae06db918540b412f544f505098e142646..4c3fdb667e17876b3f06325962b2ddc272787a83 100644
+--- a/components/script/dom/webcodecs/mod.rs
++++ b/components/script/dom/webcodecs/mod.rs
+@@ -6,6 +6,7 @@ pub(crate) mod audiodata;
+ pub(crate) mod encodedaudiochunk;
+ pub(crate) mod encodedvideochunk;
+ pub(crate) mod videocolorspace;
++pub(crate) mod videoframe;
+ 
+ use js::context::{JSContext, NoGC};
+ use js::jsapi::{Heap, JSObject};
+diff --git a/components/script/dom/webcodecs/videocolorspace.rs b/components/script/dom/webcodecs/videocolorspace.rs
+index e8428b43609c94a8abe8cd2b3914a9753652333e..8150813310aa0087923d3e28c7fd30753cd56b5c 100644
+--- a/components/script/dom/webcodecs/videocolorspace.rs
++++ b/components/script/dom/webcodecs/videocolorspace.rs
+@@ -7,6 +7,7 @@ use js::context::JSContext;
+ use js::rust::HandleObject;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ 
++use crate::conversions::Convert;
+ use crate::dom::bindings::codegen::Bindings::VideoColorSpaceBinding::{
+     VideoColorPrimaries, VideoColorSpaceInit, VideoColorSpaceMethods, VideoMatrixCoefficients,
+     VideoTransferCharacteristics,
+@@ -90,3 +91,73 @@ impl VideoColorSpaceMethods<crate::DomTypeHolder> for VideoColorSpace {
+         self.full_range
+     }
+ }
++
++impl Convert<pixels::VideoColorSpace> for &VideoColorSpaceInit {
++    fn convert(self) -> pixels::VideoColorSpace {
++        pixels::VideoColorSpace {
++            primaries: self.primaries.map(Convert::convert),
++            transfer: self.transfer.map(Convert::convert),
++            matrix: self.matrix.map(Convert::convert),
++            full_range: self.fullRange,
++        }
++    }
++}
++
++impl Convert<VideoColorSpaceInit> for pixels::VideoColorSpace {
++    fn convert(self) -> VideoColorSpaceInit {
++        VideoColorSpaceInit {
++            primaries: self.primaries.map(Convert::convert),
++            transfer: self.transfer.map(Convert::convert),
++            matrix: self.matrix.map(Convert::convert),
++            fullRange: self.full_range,
++        }
++    }
++}
++
++/// Implements the conversions, in both directions, between a WebIDL enum and the enum of the same
++/// name in the `pixels` crate.
++macro_rules! convert_pixels_enum {
++    ($name:ident { $($idl:ident => $pixels:ident),* $(,)? }) => {
++        impl Convert<pixels::$name> for $name {
++            fn convert(self) -> pixels::$name {
++                match self {
++                    $($name::$idl => pixels::$name::$pixels,)*
++                }
++            }
++        }
++
++        impl Convert<$name> for pixels::$name {
++            fn convert(self) -> $name {
++                match self {
++                    $(pixels::$name::$pixels => $name::$idl,)*
++                }
++            }
++        }
++    };
++}
++pub(super) use convert_pixels_enum;
++
++convert_pixels_enum!(VideoColorPrimaries {
++    Bt709 => Bt709,
++    Bt470bg => Bt470bg,
++    Smpte170m => Smpte170m,
++    Bt2020 => Bt2020,
++    Smpte432 => Smpte432,
++});
++
++convert_pixels_enum!(VideoTransferCharacteristics {
++    Bt709 => Bt709,
++    Smpte170m => Smpte170m,
++    Iec61966_2_1 => Iec6196621,
++    Linear => Linear,
++    Pq => Pq,
++    Hlg => Hlg,
++});
++
++convert_pixels_enum!(VideoMatrixCoefficients {
++    Rgb => Rgb,
++    Bt709 => Bt709,
++    Bt470bg => Bt470bg,
++    Smpte170m => Smpte170m,
++    Bt2020_ncl => Bt2020Ncl,
++});
+diff --git a/components/script/dom/webcodecs/videoframe.rs b/components/script/dom/webcodecs/videoframe.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4cf74760f7d8b57c89262a6261ab997a33d53da
+--- /dev/null
++++ b/components/script/dom/webcodecs/videoframe.rs
+@@ -0,0 +1,765 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use euclid::default::{Point2D, Rect, Size2D};
++use js::context::{JSContext, NoGC};
++use js::realm::CurrentRealm;
++use js::rust::HandleObject;
++use pixels::{CombinedBufferLayout, VideoFrameData, VideoPlaneLayout};
++use rustc_hash::FxHashMap;
++use script_bindings::cell::DomRefCell;
++use script_bindings::num::Finite;
++use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
++use script_bindings::serializable::Serializable;
++use script_bindings::structuredclone::StructuredData;
++use servo_base::id::{VideoFrameId, VideoFrameIndex};
++use servo_constellation_traits::SerializableVideoFrame;
++
++use crate::conversions::Convert;
++use crate::dom::bindings::buffer_source::get_buffer_source_slice;
++use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::PredefinedColorSpace;
++use crate::dom::bindings::codegen::Bindings::DOMRectReadOnlyBinding::DOMRectInit;
++use crate::dom::bindings::codegen::Bindings::VideoFrameBinding::{
++    PlaneLayout, VideoFrameBufferInit, VideoFrameCopyToOptions, VideoFrameMetadata,
++    VideoFrameMethods, VideoPixelFormat,
++};
++use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::TrustedPromise;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{DomRoot, MutNullableDom};
++use crate::dom::bindings::transferable::Transferable;
++use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
++use crate::dom::domrectreadonly::DOMRectReadOnly;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::videocolorspace::{VideoColorSpace, convert_pixels_enum};
++use crate::dom::webcodecs::TransferList;
++use crate::dom::window::Window;
++
++/// <https://www.w3.org/TR/webcodecs/#videoframe-interface>
++#[dom_struct]
++pub(crate) struct VideoFrame {
++    reflector_: Reflector,
++
++    /// The [`[[resource reference]]`](https://www.w3.org/TR/webcodecs/#dom-videoframe-resource-reference-slot)
++    /// of this frame, and the internal slots that are reset by
++    /// [`close`](https://www.w3.org/TR/webcodecs/#dom-videoframe-close).
++    ///
++    /// If this is `None`, then the [`[[Detached]]`](https://html.spec.whatwg.org/multipage/#detached)
++    /// internal slot is true.
++    #[no_trace]
++    data: DomRefCell<Option<VideoFrameData>>,
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-timestamp-slot>
++    timestamp: i64,
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-duration-slot>
++    duration: Option<u64>,
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-color-space-slot>
++    color_space: MutNullableDom<VideoColorSpace>,
++}
++
++impl VideoFrame {
++    fn new_inherited(data: VideoFrameData, timestamp: i64, duration: Option<u64>) -> VideoFrame {
++        VideoFrame {
++            reflector_: Reflector::new(),
++            data: DomRefCell::new(Some(data)),
++            timestamp,
++            duration,
++            color_space: MutNullableDom::new(None),
++        }
++    }
++
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        data: VideoFrameData,
++        timestamp: i64,
++        duration: Option<u64>,
++    ) -> DomRoot<VideoFrame> {
++        reflect_dom_object_with_proto(
++            cx,
++            Box::new(VideoFrame::new_inherited(data, timestamp, duration)),
++            global,
++            proto,
++        )
++    }
++
++    /// The data to serialize or to transfer, or `None` if this frame is closed.
++    fn to_serializable(&self) -> Option<SerializableVideoFrame> {
++        Some(SerializableVideoFrame {
++            data: self.data.borrow().clone()?,
++            timestamp: self.timestamp,
++            duration: self.duration,
++        })
++    }
++
++    fn from_serializable(
++        cx: &mut JSContext,
++        owner: &GlobalScope,
++        serialized: SerializableVideoFrame,
++    ) -> Result<DomRoot<VideoFrame>, ()> {
++        // <https://html.spec.whatwg.org/multipage/#structureddeserialize>
++        // If the interface identified by interfaceName is not exposed in targetRealm, then throw a
++        // "DataCloneError" DOMException.
++        if !owner.is::<Window>() && !owner.is::<DedicatedWorkerGlobalScope>() {
++            return Err(());
++        }
++        Ok(VideoFrame::new(
++            cx,
++            owner,
++            None,
++            serialized.data,
++            serialized.timestamp,
++            serialized.duration,
++        ))
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#videoframe-parse-videoframecopytooptions>
++    fn parse_copy_to_options(
++        data: &VideoFrameData,
++        options: &VideoFrameCopyToOptions,
++    ) -> Fallible<(Rect<u32>, CombinedBufferLayout)> {
++        // Step 1. Let defaultRect be the result of performing the getter steps for visibleRect.
++        // Step 2. Let overrideRect be undefined.
++        // Step 3. If options.rect exists, assign the value of options.rect to overrideRect.
++        // Step 4. Let parsedRect be the result of running the Parse Visible Rect algorithm.
++        // Step 5. If parsedRect is an exception, return parsedRect.
++        let rect = parse_visible_rect(
++            data.visible_rect,
++            options.rect.as_ref(),
++            data.coded_size,
++            data.format,
++        )?;
++
++        // Step 6. Let optLayout be undefined.
++        // Step 7. If options.layout exists, assign its value to optLayout.
++        // Step 8. Let format be undefined.
++        // Step 9. If options.format does not exist, assign [[format]] to format.
++        // Step 10. Otherwise, if options.format is equal to one of RGBA, RGBX, BGRA, BGRX, then
++        // assign options.format to format, otherwise return NotSupportedError.
++        let format = match options.format {
++            Some(format) => Some(format.convert())
++                .filter(|format: &pixels::VideoPixelFormat| format.is_rgb())
++                .ok_or(Error::NotSupported(Some(
++                    "The format is not an RGB format".to_owned(),
++                )))?,
++            None => data.format,
++        };
++
++        // Step 11. Let combinedLayout be the result of running the Compute Layout and Allocation
++        // Size algorithm with parsedRect, format, and optLayout.
++        // Step 12. Return combinedLayout.
++        let layout = compute_layout(format, rect, options.layout.as_deref())?;
++        Ok((rect, layout))
++    }
++
++    /// The synchronous part of <https://www.w3.org/TR/webcodecs/#dom-videoframe-copyto>, returning
++    /// the layout of the planes in `destination`.
++    fn copy_to_buffer_source(
++        &self,
++        no_gc: &NoGC,
++        destination: &mut ArrayBufferViewOrArrayBuffer,
++        options: &VideoFrameCopyToOptions,
++    ) -> Fallible<Vec<VideoPlaneLayout>> {
++        // Step 1. If [[Detached]] is true, return a promise rejected with an InvalidStateError.
++        let data = self.data.borrow();
++        let Some(data) = data.as_ref() else {
++            return Err(Error::InvalidState(Some("The frame is closed".to_owned())));
++        };
++
++        // Step 3. Let combinedLayout be the result of running the Parse VideoFrameCopyToOptions
++        // algorithm with options.
++        // Step 4. If combinedLayout is an exception, return a promise rejected with combinedLayout.
++        let (rect, layout) = Self::parse_copy_to_options(data, options)?;
++
++        // Step 5. If destination.byteLength is less than combinedLayout's allocationSize, return a
++        // promise rejected with a TypeError.
++        let destination = match destination {
++            ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.as_mut_slice_safe(no_gc),
++            ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.as_mut_slice_safe(no_gc),
++        }
++        .unwrap_or(&mut []);
++        if destination.len() < layout.allocation_size() as usize {
++            return Err(Error::Type(c"The destination is too small".to_owned()));
++        }
++
++        match options.format {
++            // Step 6. If options.format is equal to one of RGBA, RGBX, BGRA, BGRX then convert the
++            // frame to that format before copying it.
++            Some(format) => {
++                let color_space = options.colorSpace.unwrap_or(PredefinedColorSpace::Srgb);
++                data.copy_to_rgb(
++                    rect,
++                    format.convert(),
++                    &color_space.convert(),
++                    &layout,
++                    destination,
++                )
++                .ok_or(Error::Operation(Some(
++                    "The frame could not be converted".to_owned(),
++                )))?;
++            },
++            // Steps 10.1 - 10.4. Copy the planes.
++            None => data.copy_to(&layout, destination),
++        }
++        Ok(layout.planes().collect())
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#videoframe-parse-visible-rect>
++fn parse_visible_rect(
++    default_rect: Rect<u32>,
++    override_rect: Option<&DOMRectInit>,
++    coded_size: Size2D<u32>,
++    format: pixels::VideoPixelFormat,
++) -> Fallible<Rect<u32>> {
++    // Step 1. Let sourceRect be defaultRect.
++    let mut source_rect = default_rect;
++
++    // Step 2. If overrideRect is not undefined:
++    if let Some(rect) = override_rect {
++        // Step 2.1. If any attribute of overrideRect is negative or not finite, return a TypeError.
++        if [rect.x, rect.y, rect.width, rect.height]
++            .iter()
++            .any(|value| !value.is_finite() || *value < 0.)
++        {
++            return Err(Error::Type(
++                c"The rectangle must be finite and not negative".to_owned(),
++            ));
++        }
++
++        // Step 2.3. If the sum of overrideRect.x and overrideRect.width is greater than codedWidth,
++        // return a TypeError.
++        // Step 2.4. If the sum of overrideRect.y and overrideRect.height is greater than
++        // codedHeight, return a TypeError.
++        if rect.x + rect.width > coded_size.width as f64 ||
++            rect.y + rect.height > coded_size.height as f64
++        {
++            return Err(Error::Type(
++                c"The rectangle must be inside of the coded size".to_owned(),
++            ));
++        }
++
++        // Step 2.5. Assign overrideRect to sourceRect.
++        // Note: All floating point values provided to DOMRectInit will be truncated.
++        // <https://www.w3.org/TR/webcodecs/#videoframe-domrect>
++        source_rect = Rect::new(
++            Point2D::new(rect.x as u32, rect.y as u32),
++            Size2D::new(rect.width as u32, rect.height as u32),
++        );
++
++        // Step 2.2. If either of overrideRect.width or height is 0, return a TypeError.
++        if source_rect.is_empty() {
++            return Err(Error::Type(c"The rectangle must not be empty".to_owned()));
++        }
++    }
++
++    // Step 3. Let validAlignment be the result of running the Verify Rect Offset Alignment
++    // algorithm with format and sourceRect.
++    // Step 4. If validAlignment is false, throw a TypeError.
++    // <https://www.w3.org/TR/webcodecs/#videoframe-verify-rect-offset-alignment>
++    if format.planes().iter().any(|plane| {
++        !source_rect.origin.x.is_multiple_of(plane.subsampling.width) ||
++            !source_rect
++                .origin
++                .y
++                .is_multiple_of(plane.subsampling.height)
++    }) {
++        return Err(Error::Type(
++            c"The origin of the rectangle must be aligned to the samples".to_owned(),
++        ));
++    }
++
++    // Step 5. Return sourceRect.
++    Ok(source_rect)
++}
++
++/// <https://www.w3.org/TR/webcodecs/#videoframe-compute-layout-and-allocation-size>
++fn compute_layout(
++    format: pixels::VideoPixelFormat,
++    rect: Rect<u32>,
++    layout: Option<&[PlaneLayout]>,
++) -> Fallible<CombinedBufferLayout> {
++    let layout = layout.map(|layout| {
++        layout
++            .iter()
++            .map(|plane| VideoPlaneLayout {
++                offset: plane.offset,
++                stride: plane.stride,
++            })
++            .collect::<Vec<_>>()
++    });
++    CombinedBufferLayout::new(format, rect, layout.as_deref())
++        .ok_or_else(|| Error::Type(c"The layout is not valid for the format".to_owned()))
++}
++
++/// Returns the display size given to a constructor, if any.
++///
++/// Fails if only one of the dimensions exists or if one is 0.
++fn parse_display_size(width: Option<u32>, height: Option<u32>) -> Fallible<Option<Size2D<u32>>> {
++    match (width, height) {
++        (None, None) => Ok(None),
++        (Some(width), Some(height)) if width != 0 && height != 0 => {
++            Ok(Some(Size2D::new(width, height)))
++        },
++        _ => Err(Error::Type(
++            c"displayWidth and displayHeight must be both present and not 0".to_owned(),
++        )),
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#videoframe-parse-rotation>
++fn parse_rotation(rotation: f64) -> u16 {
++    // Step 1. Let alignedRotation be the nearest multiple of 90 to rotation, rounding ties towards
++    // positive infinity.
++    // Step 2. Let fullTurns be the greatest multiple of 360 less than or equal to alignedRotation.
++    // Step 3. Return alignedRotation - fullTurns.
++    //
++    // Remove the full turns first: large values cannot represent every multiple of 90.
++    let rotation = rotation % 360.;
++    let mut quarter_turns = rotation.div_euclid(90.);
++    if rotation.rem_euclid(90.) >= 45. {
++        quarter_turns += 1.;
++    }
++    quarter_turns.rem_euclid(4.) as u16 * 90
++}
++
++/// Swaps the dimensions of `size` if `rotation` is 90 or 270.
++fn rotate_size(size: Size2D<u32>, rotation: u16) -> Size2D<u32> {
++    match rotation {
++        90 | 270 => Size2D::new(size.height, size.width),
++        _ => size,
++    }
++}
++
++impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-videoframe-data-init>
++    fn Constructor(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        data: ArrayBufferViewOrArrayBuffer,
++        init: &VideoFrameBufferInit,
++    ) -> Fallible<DomRoot<VideoFrame>> {
++        let transfer = TransferList::new(cx, &init.transfer)?;
++
++        // Step 1. If init is not a valid VideoFrameBufferInit, throw a TypeError.
++        let coded_size = Size2D::new(init.codedWidth, init.codedHeight);
++        if coded_size.is_empty() {
++            return Err(Error::Type(c"The coded size must not be 0".to_owned()));
++        }
++        let display_size = parse_display_size(init.displayWidth, init.displayHeight)?;
++
++        // Step 2. Let defaultRect be «[ "x:" → 0, "y" → 0, "width" → init.codedWidth,
++        // "height" → init.codedHeight ]».
++        // Step 3. Let overrideRect be undefined.
++        // Step 4. If init.visibleRect exists, assign its value to overrideRect.
++        // Step 5. Let parsedRect be the result of running the Parse Visible Rect algorithm.
++        // Step 6. If parsedRect is an exception, throw parsedRect.
++        let coded_rect = Rect::from_size(coded_size);
++        let format = init.format.convert();
++        let visible_rect =
++            parse_visible_rect(coded_rect, init.visibleRect.as_ref(), coded_size, format)?;
++
++        // Step 7. Let optLayout be undefined.
++        // Step 8. If init.layout exists, assign its value to optLayout.
++        // Step 9. Let combinedLayout be the result of running the Compute Layout and Allocation
++        // Size algorithm.
++        // Step 10. If combinedLayout is an exception, throw combinedLayout.
++        let layout = compute_layout(format, coded_rect, init.layout.as_deref())?;
++
++        // Step 11. If data.byteLength is less than combinedLayout's allocationSize, throw a
++        // TypeError.
++        let buffer_too_small =
++            get_buffer_source_slice(&data, cx.no_gc()).len() < layout.allocation_size() as usize;
++        if buffer_too_small {
++            return Err(Error::Type(c"The data is too small".to_owned()));
++        }
++
++        // Steps 12 - 13. Check init.transfer.
++        transfer.validate(cx)?;
++
++        // Step 15. Let resource be a new media resource containing a copy of data. Use visibleRect
++        // and layout to determine where in data the pixels for each plane reside.
++        // Note: The specification allows copying only the visible rectangle.
++        // Step 21.11. Assign init's format to [[format]].
++        // Step 21.12. Assign the result of running the Pick Color Space algorithm to
++        // [[color space]].
++        // <https://www.w3.org/TR/webcodecs/#videoframe-pick-color-space>
++        let color_space = match &init.colorSpace {
++            Some(color_space) => color_space.convert(),
++            None if format.is_rgb() => pixels::VideoColorSpace::SRGB,
++            None => pixels::VideoColorSpace::REC709,
++        };
++        let mut frame_data = VideoFrameData::from_buffer(
++            get_buffer_source_slice(&data, cx.no_gc()),
++            format,
++            &layout,
++            visible_rect,
++            color_space,
++        )
++        .ok_or(Error::Operation(Some(
++            "The frame could not be created".to_owned(),
++        )))?;
++
++        // Step 16. For each transferable in init.transfer: Perform DetachArrayBuffer on
++        // transferable.
++        transfer.detach(cx)?;
++
++        // Step 21.4. Assign the result of running the Parse Rotation algorithm, with init.rotation,
++        // to [[rotation]].
++        // Step 21.5. Assign init.flip to [[flip]].
++        frame_data.rotation = parse_rotation(*init.rotation);
++        frame_data.flip = init.flip;
++
++        // Step 21.6. If displayWidth and displayHeight exist in init, assign them to
++        // [[display width]] and [[display height]] respectively.
++        // Step 21.7. Otherwise, use the visible size, rotated by [[rotation]].
++        frame_data.display_size =
++            display_size.unwrap_or_else(|| rotate_size(visible_rect.size, frame_data.rotation));
++
++        // Step 21.8. Assign init's timestamp and duration to [[timestamp]] and [[duration]]
++        // respectively.
++        // Step 22. Return frame.
++        Ok(VideoFrame::new(
++            cx,
++            global,
++            proto,
++            frame_data,
++            init.timestamp,
++            init.duration,
++        ))
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-format>
++    fn GetFormat(&self) -> Option<VideoPixelFormat> {
++        self.data
++            .borrow()
++            .as_ref()
++            .map(|data| data.format.convert())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-codedwidth>
++    fn CodedWidth(&self) -> u32 {
++        self.data
++            .borrow()
++            .as_ref()
++            .map_or(0, |data| data.coded_size.width)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-codedheight>
++    fn CodedHeight(&self) -> u32 {
++        self.data
++            .borrow()
++            .as_ref()
++            .map_or(0, |data| data.coded_size.height)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-codedrect>
++    fn GetCodedRect(&self, cx: &mut JSContext) -> Option<DomRoot<DOMRectReadOnly>> {
++        // Step 1. If [[Detached]] is true, return null.
++        let coded_size = self.data.borrow().as_ref()?.coded_size.to_f64();
++
++        // Step 2. Let rect be a new DOMRectReadOnly.
++        // Step 3. Return rect.
++        Some(DOMRectReadOnly::new(
++            cx,
++            &self.global(),
++            None,
++            0.,
++            0.,
++            coded_size.width,
++            coded_size.height,
++        ))
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-visiblerect>
++    fn GetVisibleRect(&self, cx: &mut JSContext) -> Option<DomRoot<DOMRectReadOnly>> {
++        // Step 1. If [[Detached]] is true, return null.
++        let visible_rect = self.data.borrow().as_ref()?.visible_rect.to_f64();
++
++        // Step 2. Let rect be a new DOMRectReadOnly.
++        // Step 3. Return rect.
++        Some(DOMRectReadOnly::new(
++            cx,
++            &self.global(),
++            None,
++            visible_rect.origin.x,
++            visible_rect.origin.y,
++            visible_rect.size.width,
++            visible_rect.size.height,
++        ))
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-rotation>
++    fn Rotation(&self) -> Finite<f64> {
++        Finite::wrap(
++            self.data
++                .borrow()
++                .as_ref()
++                .map_or(0., |data| data.rotation.into()),
++        )
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-flip>
++    fn Flip(&self) -> bool {
++        self.data.borrow().as_ref().is_some_and(|data| data.flip)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-displaywidth>
++    fn DisplayWidth(&self) -> u32 {
++        self.data
++            .borrow()
++            .as_ref()
++            .map_or(0, |data| data.display_size.width)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-displayheight>
++    fn DisplayHeight(&self) -> u32 {
++        self.data
++            .borrow()
++            .as_ref()
++            .map_or(0, |data| data.display_size.height)
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-duration>
++    fn GetDuration(&self) -> Option<u64> {
++        self.duration
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-timestamp>
++    fn Timestamp(&self) -> i64 {
++        self.timestamp
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-colorspace>
++    fn ColorSpace(&self, cx: &mut JSContext) -> DomRoot<VideoColorSpace> {
++        self.color_space.or_init(|| {
++            let color_space = self
++                .data
++                .borrow()
++                .as_ref()
++                .map(|data| data.color_space)
++                .unwrap_or_default();
++            VideoColorSpace::new(cx, &self.global(), None, &color_space.convert())
++        })
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-metadata>
++    fn Metadata(&self) -> Fallible<VideoFrameMetadata> {
++        // Step 1. If [[Detached]] is true, throw an InvalidStateError DOMException.
++        if self.data.borrow().is_none() {
++            return Err(Error::InvalidState(Some("The frame is closed".to_owned())));
++        }
++
++        // Step 2. Return the result of calling Copy VideoFrame metadata with [[metadata]].
++        // TODO: Support the members of the VideoFrame Metadata Registry.
++        // <https://www.w3.org/TR/webcodecs/video_frame_metadata_registry.html>
++        Ok(VideoFrameMetadata::empty())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-allocationsize>
++    fn AllocationSize(&self, options: &VideoFrameCopyToOptions) -> Fallible<u32> {
++        // Step 1. If [[Detached]] is true, throw an InvalidStateError DOMException.
++        let data = self.data.borrow();
++        let Some(data) = data.as_ref() else {
++            return Err(Error::InvalidState(Some("The frame is closed".to_owned())));
++        };
++
++        // Step 3. Let combinedLayout be the result of running the Parse VideoFrameCopyToOptions
++        // algorithm with options.
++        // Step 4. If combinedLayout is an exception, throw combinedLayout.
++        // Step 5. Return combinedLayout's allocationSize.
++        let (_, layout) = Self::parse_copy_to_options(data, options)?;
++        Ok(layout.allocation_size())
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-copyto>
++    fn CopyTo(
++        &self,
++        realm: &mut CurrentRealm,
++        mut destination: ArrayBufferViewOrArrayBuffer,
++        options: &VideoFrameCopyToOptions,
++    ) -> RootedPromise {
++        // Step 7. Let p be a new Promise.
++        let promise = Promise::new_in_realm(realm);
++
++        // Steps 1 - 6, and 10.1 - 10.4.
++        // Note: The copy is not done in parallel, because destination can only be accessed from
++        // this thread.
++        let planes = match self.copy_to_buffer_source(realm.no_gc(), &mut destination, options) {
++            Ok(planes) => planes,
++            Err(error) => {
++                promise.reject_error(realm, error);
++                return promise;
++            },
++        };
++
++        // Step 10.5. Queue a task to resolve p with planeLayouts.
++        let trusted_promise = TrustedPromise::from(&promise);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(resolve_video_frame_copy_to: move |cx| {
++                let plane_layouts = planes
++                    .into_iter()
++                    .map(|plane| PlaneLayout {
++                        offset: plane.offset,
++                        stride: plane.stride,
++                    })
++                    .collect::<Vec<_>>();
++                trusted_promise.root(cx).resolve_native(cx, &plane_layouts);
++            }));
++
++        // Step 11. Return p.
++        promise
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-clone>
++    fn Clone(&self, cx: &mut JSContext) -> Fallible<DomRoot<VideoFrame>> {
++        // Step 1. If the value of frame's [[Detached]] internal slot is true, throw an
++        // InvalidStateError DOMException.
++        let Some(data) = self.data.borrow().clone() else {
++            return Err(Error::InvalidState(Some("The frame is closed".to_owned())));
++        };
++
++        // Step 2. Return the result of running the Clone VideoFrame algorithm with this.
++        // <https://www.w3.org/TR/webcodecs/#clone-videoframe>
++        Ok(VideoFrame::new(
++            cx,
++            &self.global(),
++            None,
++            data,
++            self.timestamp,
++            self.duration,
++        ))
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#close-videoframe>
++    fn Close(&self, no_gc: &NoGC) {
++        *self.data.safe_borrow_mut(no_gc) = None;
++        self.color_space.clear();
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#videoframe-transfer-serialization>
++impl Serializable<crate::DomTypeHolder> for VideoFrame {
++    type Index = VideoFrameIndex;
++    type Data = SerializableVideoFrame;
++
++    // Serialization step 2. If forStorage is true, throw a DataCloneError.
++    const STORABLE: bool = false;
++
++    fn serialize(&self, _no_gc: &NoGC) -> Result<(VideoFrameId, Self::Data), ()> {
++        // Step 1. If value's [[Detached]] is true, throw a DataCloneError DOMException.
++        // Steps 3 - 6. Assign a new reference to the media resource, and all of the remaining
++        // internal slots, to serialized.
++        Ok((VideoFrameId::new(), self.to_serializable().ok_or(())?))
++    }
++
++    fn deserialize(
++        cx: &mut JSContext,
++        owner: &GlobalScope,
++        serialized: Self::Data,
++    ) -> Result<DomRoot<Self>, ()> {
++        VideoFrame::from_serializable(cx, owner, serialized)
++    }
++
++    fn serialized_storage<'a>(
++        data: StructuredData<'a, '_>,
++    ) -> &'a mut Option<FxHashMap<VideoFrameId, Self::Data>> {
++        match data {
++            StructuredData::Reader(reader) => &mut reader.video_frames,
++            StructuredData::Writer(writer) => &mut writer.video_frames,
++        }
++    }
++}
++
++/// <https://www.w3.org/TR/webcodecs/#videoframe-transfer-serialization>
++impl Transferable for VideoFrame {
++    type Index = VideoFrameIndex;
++    type Data = SerializableVideoFrame;
++
++    fn transfer(&self, cx: &mut JSContext) -> Fallible<(VideoFrameId, SerializableVideoFrame)> {
++        // Step 1. If value's [[Detached]] is true, throw a DataCloneError DOMException.
++        // Step 2. For all VideoFrame internal slots in value, assign the value of each internal
++        // slot to a field in dataHolder with the same name as the internal slot.
++        let transferred = self
++            .to_serializable()
++            .ok_or(Error::DataClone(Some("The frame is closed".to_owned())))?;
++
++        // Step 3. Run the Close VideoFrame algorithm with value.
++        self.Close(cx.no_gc());
++
++        Ok((VideoFrameId::new(), transferred))
++    }
++
++    fn transfer_receive(
++        cx: &mut JSContext,
++        owner: &GlobalScope,
++        _: VideoFrameId,
++        transferred: SerializableVideoFrame,
++    ) -> Result<DomRoot<Self>, ()> {
++        VideoFrame::from_serializable(cx, owner, transferred)
++    }
++
++    fn serialized_storage<'a>(
++        data: StructuredData<'a, '_>,
++    ) -> &'a mut Option<FxHashMap<VideoFrameId, Self::Data>> {
++        match data {
++            StructuredData::Reader(reader) => &mut reader.transferred_video_frames,
++            StructuredData::Writer(writer) => &mut writer.transferred_video_frames,
++        }
++    }
++}
++
++impl Convert<pixels::VideoColorSpace> for PredefinedColorSpace {
++    /// <https://www.w3.org/TR/webcodecs/#convert-predefinedcolorspace-to-videocolorspace>
++    fn convert(self) -> pixels::VideoColorSpace {
++        match self {
++            PredefinedColorSpace::Srgb => pixels::VideoColorSpace::SRGB,
++            PredefinedColorSpace::Srgb_linear => pixels::VideoColorSpace {
++                transfer: Some(pixels::VideoTransferCharacteristics::Linear),
++                ..pixels::VideoColorSpace::SRGB
++            },
++            PredefinedColorSpace::Display_p3 => pixels::VideoColorSpace::DISPLAY_P3,
++            PredefinedColorSpace::Display_p3_linear => pixels::VideoColorSpace {
++                transfer: Some(pixels::VideoTransferCharacteristics::Linear),
++                ..pixels::VideoColorSpace::DISPLAY_P3
++            },
++        }
++    }
++}
++
++convert_pixels_enum!(VideoPixelFormat {
++    I420 => I420,
++    I420P10 => I420P10,
++    I420P12 => I420P12,
++    I420A => I420A,
++    I420AP10 => I420AP10,
++    I420AP12 => I420AP12,
++    I422 => I422,
++    I422P10 => I422P10,
++    I422P12 => I422P12,
++    I422A => I422A,
++    I422AP10 => I422AP10,
++    I422AP12 => I422AP12,
++    I444 => I444,
++    I444P10 => I444P10,
++    I444P12 => I444P12,
++    I444A => I444A,
++    I444AP10 => I444AP10,
++    I444AP12 => I444AP12,
++    NV12 => NV12,
++    RGBA => RGBA,
++    RGBX => RGBX,
++    BGRA => BGRA,
++    BGRX => BGRX,
++});
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 768017ae9ebe41960cc22822050111135b3c11d5..c7db9861ad74abddac6431c60e5ab37fdf7bb0b7 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2530,6 +2530,12 @@ DOMInterfaces = {
+     'cx': ['StartTime', 'Duration'],
+ },
+ 
++'VideoFrame': {
++    'cx': ['Clone', 'ColorSpace', 'GetCodedRect', 'GetVisibleRect'],
++    'realm': ['CopyTo'],
++    'no_gc': ['Close'],
++},
++
+ 'VisualViewport': {
+     'cx': ['PageLeft', 'PageTop', 'ScrollX', 'ScrollY']
+ },
+diff --git a/components/script_bindings/structuredclone.rs b/components/script_bindings/structuredclone.rs
+index ad2689c6c3ebe91fcaf1b1b497a4e79034099401..d0ceb757e5bf3d70cd5334872b640990efca8d1b 100644
+--- a/components/script_bindings/structuredclone.rs
++++ b/components/script_bindings/structuredclone.rs
+@@ -8,13 +8,14 @@ use rustc_hash::FxHashMap;
+ use servo_base::id::{
+     AudioDataId, BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId,
+     DomRectId, EncodedChunkId, FileId, FileListId, ImageBitmapId, ImageDataId, MessagePortId,
+-    OffscreenCanvasId, QuotaExceededErrorId,
++    OffscreenCanvasId, QuotaExceededErrorId, VideoFrameId,
+ };
+ use servo_constellation_traits::{
+     BlobImpl, DomException, DomMatrix, DomPoint, DomQuad, DomRect, MessagePortImpl,
+     SerializableAudioData, SerializableCryptoKey, SerializableEncodedChunk, SerializableFile,
+     SerializableFileList, SerializableImageBitmap, SerializableImageData,
+-    SerializableQuotaExceededError, TransferableOffscreenCanvas, TransformStreamData,
++    SerializableQuotaExceededError, SerializableVideoFrame, TransferableOffscreenCanvas,
++    TransformStreamData,
+ };
+ 
+ use crate::error::Error;
+@@ -75,6 +76,10 @@ pub struct StructuredDataReader<'a> {
+     pub audio_data: Option<FxHashMap<AudioDataId, SerializableAudioData>>,
+     /// A map of transferred audio data.
+     pub transferred_audio_data: Option<FxHashMap<AudioDataId, SerializableAudioData>>,
++    /// A map of serialized video frames.
++    pub video_frames: Option<FxHashMap<VideoFrameId, SerializableVideoFrame>>,
++    /// A map of transferred video frames.
++    pub transferred_video_frames: Option<FxHashMap<VideoFrameId, SerializableVideoFrame>>,
+ }
+ 
+ /// A data holder for transferred and serialized objects.
+@@ -124,6 +129,10 @@ pub struct StructuredDataWriter {
+     pub audio_data: Option<FxHashMap<AudioDataId, SerializableAudioData>>,
+     /// Transferred audio data.
+     pub transferred_audio_data: Option<FxHashMap<AudioDataId, SerializableAudioData>>,
++    /// Serialized video frames.
++    pub video_frames: Option<FxHashMap<VideoFrameId, SerializableVideoFrame>>,
++    /// Transferred video frames.
++    pub transferred_video_frames: Option<FxHashMap<VideoFrameId, SerializableVideoFrame>>,
+ }
+ 
+ /// A marker to ensure that the `[Serializable]` attribute is present on
+diff --git a/components/script_bindings/webidls/VideoFrame.webidl b/components/script_bindings/webidls/VideoFrame.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..f43d74e5f1a56f68e2063e7d1be68fa82657e71f
+--- /dev/null
++++ b/components/script_bindings/webidls/VideoFrame.webidl
+@@ -0,0 +1,121 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://www.w3.org/TR/webcodecs/#videoframe-interface
++
++[Exposed=(Window,DedicatedWorker), Serializable, Transferable, Pref="dom_webcodecs_enabled"]
++interface VideoFrame {
++  // data is an AllowSharedBufferSource in the spec.
++  [Throws] constructor(BufferSource data, VideoFrameBufferInit init);
++
++  readonly attribute VideoPixelFormat? format;
++  readonly attribute unsigned long codedWidth;
++  readonly attribute unsigned long codedHeight;
++  readonly attribute DOMRectReadOnly? codedRect;
++  readonly attribute DOMRectReadOnly? visibleRect;
++  readonly attribute double rotation;
++  readonly attribute boolean flip;
++  readonly attribute unsigned long displayWidth;
++  readonly attribute unsigned long displayHeight;
++  readonly attribute unsigned long long? duration;  // microseconds
++  readonly attribute long long timestamp;           // microseconds
++  readonly attribute VideoColorSpace colorSpace;
++
++  [Throws] VideoFrameMetadata metadata();
++
++  [Throws] unsigned long allocationSize(
++      optional VideoFrameCopyToOptions options = {});
++  // destination is an AllowSharedBufferSource in the spec.
++  Promise<sequence<PlaneLayout>> copyTo(
++      BufferSource destination,
++      optional VideoFrameCopyToOptions options = {});
++  [Throws] VideoFrame clone();
++  undefined close();
++};
++
++// https://www.w3.org/TR/webcodecs/#dictdef-videoframebufferinit
++dictionary VideoFrameBufferInit {
++  required VideoPixelFormat format;
++  required [EnforceRange] unsigned long codedWidth;
++  required [EnforceRange] unsigned long codedHeight;
++  required [EnforceRange] long long timestamp;  // microseconds
++  [EnforceRange] unsigned long long duration;  // microseconds
++
++  // Default layout is tightly-packed.
++  sequence<PlaneLayout> layout;
++
++  // Default visible rect is coded size positioned at (0,0)
++  DOMRectInit visibleRect;
++
++  double rotation = 0;
++  boolean flip = false;
++
++  // Default display dimensions match visibleRect.
++  [EnforceRange] unsigned long displayWidth;
++  [EnforceRange] unsigned long displayHeight;
++
++  VideoColorSpaceInit colorSpace;
++
++  // This is a sequence<ArrayBuffer> in the spec.
++  sequence<object> transfer = [];
++
++  VideoFrameMetadata metadata;
++};
++
++// https://www.w3.org/TR/webcodecs/#dictdef-videoframemetadata
++dictionary VideoFrameMetadata {
++  // Possible members are recorded in the VideoFrame Metadata Registry.
++};
++
++// https://www.w3.org/TR/webcodecs/#dictdef-videoframecopytooptions
++dictionary VideoFrameCopyToOptions {
++  DOMRectInit rect;
++  sequence<PlaneLayout> layout;
++  VideoPixelFormat format;
++  PredefinedColorSpace colorSpace;
++};
++
++// https://www.w3.org/TR/webcodecs/#dictdef-planelayout
++dictionary PlaneLayout {
++  required [EnforceRange] unsigned long offset;
++  required [EnforceRange] unsigned long stride;
++};
++
++// https://www.w3.org/TR/webcodecs/#enumdef-videopixelformat
++enum VideoPixelFormat {
++  // 4:2:0 Y, U, V
++  "I420",
++  "I420P10",
++  "I420P12",
++  // 4:2:0 Y, U, V, A
++  "I420A",
++  "I420AP10",
++  "I420AP12",
++  // 4:2:2 Y, U, V
++  "I422",
++  "I422P10",
++  "I422P12",
++  // 4:2:2 Y, U, V, A
++  "I422A",
++  "I422AP10",
++  "I422AP12",
++  // 4:4:4 Y, U, V
++  "I444",
++  "I444P10",
++  "I444P12",
++  // 4:4:4 Y, U, V, A
++  "I444A",
++  "I444AP10",
++  "I444AP12",
++  // 4:2:0 Y, UV
++  "NV12",
++  // 4:4:4 RGBA
++  "RGBA",
++  // 4:4:4 RGBX (opaque)
++  "RGBX",
++  // 4:4:4 BGRA
++  "BGRA",
++  // 4:4:4 BGRX (opaque)
++  "BGRX"
++};
+diff --git a/components/shared/base/id.rs b/components/shared/base/id.rs
+index bdba69de1ed6f1508b53ecb24cfe79a594032314..3d43aea4fbaf5741d91d55e1569c78033f4837d2 100644
+--- a/components/shared/base/id.rs
++++ b/components/shared/base/id.rs
+@@ -461,6 +461,8 @@ namespace_id! {EncodedChunkId, EncodedChunkIndex, "EncodedChunk"}
+ 
+ namespace_id! {AudioDataId, AudioDataIndex, "AudioData"}
+ 
++namespace_id! {VideoFrameId, VideoFrameIndex, "VideoFrame"}
++
+ namespace_id! {CursorId, CursorIndex, "Cursor"}
+ 
+ // We provide ids just for unit testing.
+diff --git a/components/shared/constellation/structured_data/mod.rs b/components/shared/constellation/structured_data/mod.rs
+index 49bd592ccafcaf3163fcfe17b8d225724830d6ac..753eadcd2ceb235e702980c55930d85797ce17df 100644
+--- a/components/shared/constellation/structured_data/mod.rs
++++ b/components/shared/constellation/structured_data/mod.rs
+@@ -16,7 +16,7 @@ pub use serializable::*;
+ use servo_base::id::{
+     AudioDataId, BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId,
+     DomRectId, EncodedChunkId, FileId, FileListId, ImageBitmapId, ImageDataId, MessagePortId,
+-    OffscreenCanvasId, QuotaExceededErrorId,
++    OffscreenCanvasId, QuotaExceededErrorId, VideoFrameId,
+ };
+ use strum::IntoEnumIterator;
+ pub use transferable::*;
+@@ -66,6 +66,10 @@ pub struct StructuredSerializedData {
+     pub audio_data: Option<FxHashMap<AudioDataId, SerializableAudioData>>,
+     /// Transferred audio data objects.
+     pub transferred_audio_data: Option<FxHashMap<AudioDataId, SerializableAudioData>>,
++    /// Serialized video frame objects.
++    pub video_frames: Option<FxHashMap<VideoFrameId, SerializableVideoFrame>>,
++    /// Transferred video frame objects.
++    pub transferred_video_frames: Option<FxHashMap<VideoFrameId, SerializableVideoFrame>>,
+ }
+ 
+ impl StructuredSerializedData {
+@@ -85,7 +89,8 @@ impl StructuredSerializedData {
+             self.image_data.is_some() ||
+             self.crypto_keys.is_some() ||
+             self.encoded_chunks.is_some() ||
+-            self.audio_data.is_some()
++            self.audio_data.is_some() ||
++            self.video_frames.is_some()
+     }
+ 
+     fn is_empty(&self, val: Transferrable) -> bool {
+@@ -100,6 +105,7 @@ impl StructuredSerializedData {
+             Transferrable::ReadableStream => is_field_empty(&self.ports),
+             Transferrable::WritableStream => is_field_empty(&self.ports),
+             Transferrable::TransformStream => is_field_empty(&self.ports),
++            Transferrable::VideoFrame => is_field_empty(&self.transferred_video_frames),
+         }
+     }
+ 
+diff --git a/components/shared/constellation/structured_data/serializable.rs b/components/shared/constellation/structured_data/serializable.rs
+index c220e52245bcc00b9de02d5b42c653115172c15d..f12c07faa4a0260b1d77981930e67697c8fce8f8 100644
+--- a/components/shared/constellation/structured_data/serializable.rs
++++ b/components/shared/constellation/structured_data/serializable.rs
+@@ -14,13 +14,13 @@ use bytes::Bytes;
+ use euclid::default::Transform3D;
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::filemanager_thread::RelativePos;
+-use pixels::SharedSnapshot;
++use pixels::{SharedSnapshot, VideoFrameData};
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+ use servo_base::id::{
+     AudioDataId, BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId,
+     DomRectId, EncodedChunkId, FileId, FileListId, ImageBitmapId, ImageDataId,
+-    QuotaExceededErrorId,
++    QuotaExceededErrorId, VideoFrameId,
+ };
+ use servo_url::ImmutableOrigin;
+ use strum::EnumIter;
+@@ -87,6 +87,8 @@ pub enum Serializable {
+     EncodedVideoChunk,
+     /// The `AudioData` interface.
+     AudioData,
++    /// The `VideoFrame` interface.
++    VideoFrame,
+ }
+ 
+ impl Serializable {
+@@ -132,6 +134,9 @@ impl Serializable {
+             Serializable::AudioData => {
+                 StructuredSerializedData::clone_all_of_type::<SerializableAudioData>
+             },
++            Serializable::VideoFrame => {
++                StructuredSerializedData::clone_all_of_type::<SerializableVideoFrame>
++            },
+         }
+     }
+ }
+@@ -828,3 +833,27 @@ impl BroadcastClone for SerializableAudioData {
+         Some(self.clone())
+     }
+ }
++
++/// A serializable version of the `VideoFrame` interface.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct SerializableVideoFrame {
++    pub data: VideoFrameData,
++    pub timestamp: i64,
++    pub duration: Option<u64>,
++}
++
++impl BroadcastClone for SerializableVideoFrame {
++    type Id = VideoFrameId;
++
++    fn source(data: &StructuredSerializedData) -> &Option<FxHashMap<Self::Id, Self>> {
++        &data.video_frames
++    }
++
++    fn destination(data: &mut StructuredSerializedData) -> &mut Option<FxHashMap<Self::Id, Self>> {
++        &mut data.video_frames
++    }
++
++    fn clone_for_broadcast(&self) -> Option<Self> {
++        Some(self.clone())
++    }
++}
+diff --git a/components/shared/constellation/structured_data/transferable.rs b/components/shared/constellation/structured_data/transferable.rs
+index 1a50d0ad05efee6d2b8b245c43efc84f1f59ff6d..49f18a88b8ff80884cdf6c010830d385b3e22c16 100644
+--- a/components/shared/constellation/structured_data/transferable.rs
++++ b/components/shared/constellation/structured_data/transferable.rs
+@@ -38,6 +38,8 @@ pub enum Transferrable {
+     WritableStream,
+     /// The `TransformStream` interface.
+     TransformStream,
++    /// The `VideoFrame` interface.
++    VideoFrame,
+ }
+ 
+ #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
