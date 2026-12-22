@@ -1,0 +1,3815 @@
+Subject: [PATCH] servo: Break nested boxes, floats and positioned boxes across columns
+
+diff --git a/components/layout/display_list/background.rs b/components/layout/display_list/background.rs
+index 0aa0035fd86b98f77b8e51b61560d3f84745bd06..9557abcef2f1998262084e9b4434b5b94f293f2f 100644
+--- a/components/layout/display_list/background.rs
++++ b/components/layout/display_list/background.rs
+@@ -17,7 +17,7 @@ use style::values::specified::background::{
+ use webrender_api::{self as wr, units};
+ use wr::ClipChainId;
+ 
+-use crate::display_list::{DisplayListBuilder, TraversalState};
++use crate::display_list::{DisplayListBuilder, ToWebRender, TraversalState};
+ use crate::replaced::NaturalSizes;
+ 
+ pub(super) struct BackgroundLayer {
+@@ -161,6 +161,18 @@ impl<'a> BackgroundPainter<'a> {
+                 &self.style.get_background().background_origin.0,
+                 layer_index,
+             ) {
++                origin if let Some(unbroken) = fragment_builder.fragment.unbroken() => {
++                    let sides = &unbroken.sides;
++                    let rect = match origin {
++                        Origin::ContentBox => unbroken
++                            .border_rect
++                            .inner_rect(sides.border + sides.padding),
++                        Origin::PaddingBox => unbroken.border_rect.inner_rect(sides.border),
++                        Origin::BorderBox => unbroken.border_rect,
++                    };
++                    rect.to_webrender()
++                        .translate(fragment_builder.border_rect.min.to_vector())
++                },
+                 Origin::ContentBox => *fragment_builder.content_rect(),
+                 Origin::PaddingBox => *fragment_builder.padding_rect(),
+                 Origin::BorderBox => fragment_builder.border_rect,
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index a8b2a3200dac9723f1a421460f5640e025a056f8..d22dd2e168b07c228ac46e1800b5684c3b0b1c0e 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -675,6 +675,19 @@ impl Fragment {
+                     return;
+                 }
+ 
++                if box_fragment
++                    .base
++                    .flags
++                    .contains(FragmentFlags::IS_COLUMN_FRAGMENT) &&
++                    let Some(tag) = box_fragment.base.tag
++                {
++                    stacking_context_tree
++                        .column_fragments
++                        .entry(tag)
++                        .or_default()
++                        .push(Fragment::Box(box_fragment.clone()));
++                }
++
+                 box_fragment.build_stacking_context_tree(
+                     stacking_context_tree,
+                     containing_block_info,
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 5fb0559799f441c7a13adc0ab64c90909eee87bd..95969d7048432b4422ea019d5d42c70aae760374 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -4,23 +4,16 @@
+ 
+ //! Multi-column layout for block formatting contexts.
+ 
+-use std::sync::Arc;
+-
+ use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+ use smallvec::SmallVec;
+ use style::Zero;
+-use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
+-use style::computed_values::position::T as Position;
+-use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+-use style::values::computed::{
+-    BreakBetween, BreakWithin, ColumnCount, ColumnFill, ColumnSpan, ColumnWrap,
+-};
++use style::values::computed::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
+ use style::values::generics::length::LengthPercentageOrNormal;
+-use style::values::specified::{Contain, Overflow};
+ 
+ use super::float::{Clear, SequentialLayoutState};
++use super::fragmentation::{BreakTree, MAX_COLUMNS};
+ use super::{
+     BlockContainer, BlockLevelBox, CollapsibleWithParentStartMargin, layout_block_level_children,
+ };
+@@ -29,15 +22,13 @@ use crate::containing_block::ContainingBlock;
+ use crate::context::LayoutContext;
+ use crate::formatting_contexts::Baselines;
+ use crate::fragment_tree::{
+-    BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, CollapsedMargin, Fragment,
+-    FragmentAndLogicalRect, FragmentChildren, FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
++    CollapsedBlockMargins, CollapsedMargin, FragmentChildren, FragmentFlags,
+ };
+-use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
++use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
+ use crate::layout_box_base::IndependentFormattingContextLayoutResult;
+ use crate::positioned::PositioningContext;
+ use crate::sizing::{ContentSizes, SizeConstraint};
+ use crate::style_ext::ComputedValuesExt;
+-use crate::taffy::SpecificTaffyGridInfo;
+ 
+ /// <https://drafts.csswg.org/css-multicol-1/#spanning-columns>
+ /// A spanner may be wrapped by blocks that participate in the same
+@@ -196,16 +187,18 @@ impl Columns {
+     }
+ 
+     /// <https://drafts.csswg.org/css-multicol-1/#filling-columns>
+-    fn block_size(&self, cb: &ContainingBlock, preferred: Au, fill: ColumnFill) -> Au {
++    /// Earlier rows and spanners already `used` a part of the available size.
++    fn block_size(&self, cb: &ContainingBlock, preferred: Au, fill: ColumnFill, used: Au) -> Au {
+         if let Some(height) = self.height {
+             // The fragmentainer must make progress even when the row
+             // itself has zero height.
+             return height.max(Au::from_px(1));
+         }
++        let rest = |limit: Au| (limit - used).max(Au::zero());
+         match cb.maybe_quirky_block_size() {
+-            SizeConstraint::Definite(limit) if fill == ColumnFill::Auto => limit,
+-            SizeConstraint::Definite(limit) => limit.min(preferred),
+-            SizeConstraint::MinMax(min, Some(max)) => preferred.min(max.max(min)),
++            SizeConstraint::Definite(limit) if fill == ColumnFill::Auto => rest(limit),
++            SizeConstraint::Definite(limit) => rest(limit).min(preferred),
++            SizeConstraint::MinMax(min, Some(max)) => preferred.min(rest(max.max(min))),
+             SizeConstraint::MinMax(_, None) => preferred,
+         }
+     }
+@@ -288,8 +281,16 @@ impl Columns {
+                 } else {
+                     ColumnFill::Balance
+                 };
+-                let (height, gaps) = self.place_blocks(cb, &mut result, content, fill);
+-                self.record_rows(offset, height, gaps, last)
++                self.place(
++                    cb,
++                    &mut result,
++                    content,
++                    fill,
++                    false,
++                    offset,
++                    last,
++                    positioning,
++                )
+             };
+             let rect = LogicalRect {
+                 start_corner: LogicalVec2 {
+@@ -368,839 +369,72 @@ impl Columns {
+         row_height + (row_height + self.row_gap) * last_row
+     }
+ 
+-    /// Place complete line boxes in flow-relative coordinates, before
+-    /// their parent converts them to physical coordinates. No storage
+-    /// is allocated for empty columns.
+-    pub(super) fn place_lines(
+-        &self,
+-        cb: &ContainingBlock,
+-        layout: &mut IndependentFormattingContextLayoutResult,
+-        content_size: Au,
+-    ) -> (Au, i32) {
+-        let lines = &mut layout.fragments.0;
+-        // There is no line break opportunity before the first line or
+-        // after the last. Preserve the clearance of any attached floats.
+-        if lines.len() < 2 {
+-            return (content_size, 0);
+-        }
+-        layout.depends_on_block_constraints = true;
+-        let end = |line: &FragmentAndLogicalRect| {
+-            line.logical_rect.start_corner.block + line.logical_rect.size.block
+-        };
+-        let per_column = lines.len().div_ceil(self.count as usize);
+-        let fill = cb.style.get_column().column_fill;
+-        let preferred = if self.count == 1 || fill == ColumnFill::Auto {
+-            content_size
+-        } else {
+-            end(&lines[per_column - 1])
+-        };
+-        let height = self.block_size(cb, preferred, fill);
+-        let text = cb.style.get_inherited_text();
+-        let orphans = text.orphans.0 as usize;
+-        let widows = text.widows.0 as usize;
+-        let mut remaining = lines.as_mut_slice();
+-        let mut offset = Au::zero();
+-        let mut column = 0;
+-        while !remaining.is_empty() {
+-            // A column must always make progress, even with zero height
+-            // or a single line taller than the fragmentainer.
+-            let mut count = remaining
+-                .iter()
+-                .take_while(|line| end(line) <= offset + height)
+-                .count()
+-                .max(1);
+-            if count < remaining.len() && remaining.len() - count < widows {
+-                let reduced = remaining.len().saturating_sub(widows);
+-                if reduced >= orphans {
+-                    count = reduced;
+-                }
+-            }
+-            let (current, rest) = remaining.split_at_mut(count);
+-            let position = self.offset(column, height);
+-            for line in current {
+-                line.logical_rect.start_corner += position;
+-                line.logical_rect.start_corner.block -= offset;
+-            }
+-            remaining = rest;
+-            if let Some(first) = remaining.first() {
+-                offset = first.logical_rect.start_corner.block;
+-                column += 1;
+-            }
+-        }
+-        layout.baselines.last = layout
+-            .baselines
+-            .last
+-            .map(|last| last - offset + self.offset(column, height).block);
+-        (height, column)
+-    }
+-}
+-
+-/// Border edges in the unfragmented flow. Keep these separate from the
+-/// logical content rectangles, which must retain padding and border offsets.
+-#[derive(Clone, Copy)]
+-struct Block {
+-    index: usize,
+-    child_index: usize,
+-    start: Au,
+-    end: Au,
+-    /// How far in-flow descendants extend past this box's border end.
+-    parallel_overflow: Au,
+-    forced: bool,
+-    margin: Au,
+-    breakable: bool,
+-    decoration: LogicalSides1D<Au>,
+-    repeated_decoration: Au,
+-    avoid_inside: bool,
+-    keep_end: Option<Au>,
+-}
+-
+-impl Block {
+-    /// <https://drafts.csswg.org/css-break-3/#widows-orphans>
+-    /// Group the first and last lines of a paragraph before balancing.
+-    /// Each remaining boundary is a break opportunity. The lines
+-    /// themselves stay in their original layout until the final pass.
+-    fn add_lines(
+-        self,
+-        fragment: &BoxFragment,
+-        size: LogicalVec2<Au>,
+-        mode: WritingMode,
+-        blocks: &mut Vec<Block>,
+-    ) -> bool {
+-        let lines = &fragment.children;
+-        let style = fragment.style();
+-        let text = style.get_inherited_text();
+-        let first = text.orphans.0 as usize;
+-        let last = lines.len().saturating_sub(text.widows.0 as usize);
+-        if first > last ||
+-            style.writing_mode != mode ||
+-            !lines
+-                .iter()
+-                .all(|child| matches!(child, Fragment::Positioning(line) if line.is_line_box()))
+-        {
+-            return false;
+-        }
+-        let saved = blocks.len();
+-        let mut current = self;
+-        for (index, line) in lines.iter().enumerate().take(last + 1).skip(first) {
+-            let rect = LogicalRect::from_physical(
+-                line.base().expect("A line has a base fragment").rect(),
+-                mode,
+-                size,
+-            );
+-            let boundary = self.start + rect.start_corner.block;
+-            if boundary < current.start || boundary > self.end {
+-                // Overflow needs a parallel flow of its own.
+-                blocks.truncate(saved);
+-                return false;
+-            }
+-            blocks.push(Self {
+-                end: boundary,
+-                ..current
+-            });
+-            current = Self {
+-                start: boundary,
+-                child_index: index,
+-                forced: false,
+-                margin: Au::zero(),
+-                ..self
+-            };
+-        }
+-        blocks.push(current);
+-        true
+-    }
+-}
+-
+-#[derive(Clone, Copy, Default)]
+-struct Cursor {
+-    column: i32,
+-    origin: Au,
+-    has_content: bool,
+-}
+-
+-impl Cursor {
+-    /// <https://drafts.csswg.org/css-break-3/#break-margins>
+-    /// Discard adjoining margins at a soft break. After a forced break,
+-    /// keep the start margin of the following box.
+-    fn place(&mut self, block: &Block, height: Au) {
+-        let boundary = self.origin + height;
+-        let keep_together = block
+-            .keep_end
+-            .is_some_and(|end| end > boundary && end - block.start <= height);
+-        if block.forced ||
+-            (self.has_content &&
+-                (keep_together ||
+-                    (block.end > boundary &&
+-                        (!block.breakable ||
+-                            block.avoid_inside ||
+-                            block.start +
+-                                block
+-                                    .decoration
+-                                    .start
+-                                    .max(block.repeated_decoration) >=
+-                                boundary))))
+-        {
+-            self.column = self.column.saturating_add(1);
+-            self.origin = block.start -
+-                if block.forced {
+-                    block.margin
+-                } else {
+-                    Au::zero()
+-                };
+-        }
+-        self.has_content = true;
+-    }
+-
+-    /// Count continuations of the box and of its whole fragmented flow.
+-    /// Only the former advance the cursor for subsequent siblings.
+-    fn continuations(&self, block: &Block, height: Au) -> (i32, i32) {
+-        let step = height - block.repeated_decoration;
+-        if !block.breakable || step <= Au::zero() {
+-            return (0, 0);
+-        }
+-        // Cloned edges take up room in each column without consuming any
+-        // of the unfragmented content. Count only the space between them.
+-        let count = |overflow: Au| {
+-            if overflow <= Au::zero() {
+-                0
+-            } else {
+-                1 + (overflow - Au(1)).0 / step.0
+-            }
+-        };
+-        let overflow = block.end - self.origin - height;
+-        (count(overflow), count(overflow + block.parallel_overflow))
+-    }
+-
+-    fn advance(&mut self, block: &Block, count: i32, height: Au) {
+-        self.origin += (height - block.repeated_decoration) * count;
+-        self.column = self.column.saturating_add(count);
+-    }
+-}
+-
+-impl Columns {
+-    /// Determine how tall columns must be. The search only visits border
+-    /// edges, never reflows children, and is bounded by app unit precision.
+-    fn balance_blocks(&self, blocks: &[Block], content_size: Au) -> Au {
+-        let mut low = Au::zero();
+-        let mut high = content_size;
+-        let mut forced = 1;
+-        let mut continuous_end = Some(Au::zero());
+-        for (index, block) in blocks.iter().enumerate() {
+-            // Preserve break-inside when balancing. With a tighter size
+-            // constraint, start a fresh column before dropping avoidance.
+-            if !block.breakable || block.avoid_inside {
+-                // A leading margin cannot be discarded before the first
+-                // block, since there is no preceding break opportunity.
+-                let start = if index == 0 { Au::zero() } else { block.start };
+-                low = low.max(block.end - start);
+-            } else if block.end + block.parallel_overflow > block.start {
+-                // A column break may not cut through a border or its padding.
+-                low = low
+-                    .max(Au(1))
+-                    .max(block.decoration.start)
+-                    .max(block.decoration.end)
+-                    .max(block.repeated_decoration + Au(1));
+-            }
+-            if let Some(end) = block.keep_end {
+-                low = low.max(end - block.start);
+-            }
+-            high = high.max(block.end + block.parallel_overflow);
+-            forced += i32::from(block.forced);
+-            if continuous_end.is_some() {
+-                continuous_end = (block.breakable &&
+-                    block.parallel_overflow.is_zero() &&
+-                    block.decoration.start.is_zero() &&
+-                    block.decoration.end.is_zero() &&
+-                    !block.avoid_inside &&
+-                    block.keep_end.is_none() &&
+-                    !block.forced &&
+-                    Some(block.start) == continuous_end &&
+-                    block.end >= block.start)
+-                    .then_some(block.end);
+-            }
+-        }
+-        // A single column without forced breaks keeps the full height
+-        // of its formatting context, including clearance for floats.
+-        // No search for a shorter column can improve the balance.
+-        if self.count == 1 && forced == 1 {
+-            return high;
+-        }
+-        // With no gaps or prohibited breaks the exact answer is known.
+-        if let Some(end) = continuous_end {
+-            return Au(end.0 / self.count + i32::from(end.0 % self.count != 0));
+-        }
+-        let limit = self.count.max(forced);
+-        while low < high {
+-            let height = low + (high - low) / 2;
+-            let mut cursor = Cursor::default();
+-            let fits = blocks.iter().all(|block| {
+-                cursor.place(block, height);
+-                let (additional, flow) = cursor.continuations(block, height);
+-                let fits = cursor.column.saturating_add(flow) < limit;
+-                cursor.advance(block, additional, height);
+-                fits
+-            });
+-            if fits {
+-                high = height;
+-            } else {
+-                low = height + Au(1);
+-            }
+-        }
+-        low
+-    }
+-
+-    /// Nested fragmentation contexts, table parts and monolithic boxes
+-    /// require their own layout algorithm.
+-    fn can_split(fragment: &BoxFragment) -> bool {
+-        let style = fragment.style();
+-        let flags = fragment.base.flags;
+-        !fragment.is_replaced() &&
+-            matches!(
+-                fragment.specific_layout_info().as_deref(),
+-                None | Some(SpecificLayoutInfo::Grid(_))
+-            ) &&
+-            !style.has_containment(flags, Contain::BLOCK_SIZE) &&
+-            !style.establishes_scroll_container(flags) &&
+-            !style.establishes_containing_block_for_all_descendants(flags)
+-    }
+-
+-    /// <https://drafts.csswg.org/css-break-3/#parallel-flows>
+-    /// Split nested tracks at the same column edges. Bound both this
+-    /// walk and the subsequent split_items recursion for deep trees.
+-    /// Leave forced and prohibited breaks to the child layout algorithm.
+-    fn can_split_children(
+-        fragment: &BoxFragment,
+-        mode: WritingMode,
+-        depth: u8,
+-        grid_breaks_propagated: bool,
+-    ) -> bool {
+-        fragment.children.is_empty() ||
+-            (depth > 0 &&
+-                fragment.style().writing_mode == mode &&
+-                fragment.children.iter().all(|child| {
+-                    let Fragment::Box(item) = child else {
+-                        return false;
+-                    };
+-                    let style = item.style();
+-                    let box_style = style.get_box();
+-                    let sides =
+-                        LogicalSides::from_physical(&(item.padding() + item.border()), mode);
+-                    sides.block_sum().is_zero() &&
+-                        (grid_breaks_propagated ||
+-                            (box_style.break_before == BreakBetween::Auto &&
+-                                box_style.break_after == BreakBetween::Auto)) &&
+-                        box_style.break_inside == BreakWithin::Auto &&
+-                        !box_style.position.is_absolutely_positioned() &&
+-                        Self::can_split(item) &&
+-                        // A nested item's trailing margin is discarded at a
+-                        // soft break. It must not create a continuation on
+-                        // its own. Leave these boxes to block placement.
+-                        (item.children.is_empty() ||
+-                            (LogicalSides::from_physical(&item.margin(), mode)
+-                                .block_end
+-                                .is_zero() &&
+-                                Self::can_split_children(item, mode, depth - 1, false)))
+-                }))
+-    }
+-
+-    /// <https://drafts.csswg.org/css-break-3/#parallel-flows>
+-    /// Measure the unfragmented flow before applying visual effects. This
+-    /// walk is limited to the shallow, splittable trees checked above.
+-    fn flow_extent(fragment: &BoxFragment, size: LogicalVec2<Au>, mode: WritingMode) -> Au {
+-        if fragment.children.is_empty() {
+-            return size.block;
+-        }
+-        let overflow = fragment.style().effective_overflow(fragment.base.flags);
+-        let block_overflow = if mode.is_horizontal() {
+-            overflow.y
+-        } else {
+-            overflow.x
+-        };
+-        if block_overflow != Overflow::Visible {
+-            return size.block;
+-        }
+-        let mut extent = size.block;
+-        for child in &fragment.children {
+-            let Fragment::Box(item) = child else {
+-                unreachable!()
+-            };
+-            let rect = LogicalRect::from_physical(item.base.rect(), mode, size);
+-            let start = rect.start_corner.block;
+-            extent = extent.max(start + Self::flow_extent(item, rect.size, mode));
+-        }
+-        extent
+-    }
+-
+-    pub(super) fn place_blocks(
+-        &self,
++    /// Break the content of one row at the column edges, and place the
++    /// pieces in flow-relative coordinates. Their parent converts them to
++    /// physical coordinates. Empty columns do not allocate anything.
++    /// Returns the block size of the row.
++    #[expect(clippy::too_many_arguments)]
++    pub(super) fn place(
++        &mut self,
+         cb: &ContainingBlock,
+         layout: &mut IndependentFormattingContextLayoutResult,
+         content_size: Au,
+         fill: ColumnFill,
+-    ) -> (Au, i32) {
+-        let mode = cb.style.writing_mode;
+-        let forced = |value| matches!(value, BreakBetween::Column | BreakBetween::Always);
+-        let avoid = |value| matches!(value, BreakBetween::Avoid | BreakBetween::AvoidColumn);
+-        let mut after = BreakBetween::Auto;
+-        let mut keep_start = None;
++        lines: bool,
++        used: Au,
++        last: bool,
++        positioning: &mut PositioningContext,
++    ) -> Au {
++        let tree = BreakTree::new(cb.style, &layout.fragments, content_size, lines);
++        layout.depends_on_block_constraints |= tree.can_break();
+         let balance = self.height.is_none() && fill != ColumnFill::Auto;
+-        let mut blocks: Vec<Block> = Vec::with_capacity(layout.fragments.0.len());
+-        for (index, child) in layout.fragments.0.iter().enumerate() {
+-            if matches!(child.fragment, Fragment::Float(..)) {
+-                continue;
+-            }
+-            let Some(fragment) = child.fragment.retrieve_box_fragment() else {
+-                continue;
+-            };
+-            if fragment
+-                .base
+-                .flags
+-                .contains(FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER)
+-            {
+-                continue;
+-            }
+-            let edges =
+-                LogicalSides::from_physical(&(fragment.padding() + fragment.border()), mode);
+-            let style = fragment.style();
+-            let position = child.logical_rect.start_corner.block;
+-            let mut end = position + child.logical_rect.size.block + edges.block_end;
+-            // <https://drafts.csswg.org/css-position-3/#abspos-breaking>
+-            // A positioned descendant can extend past its containing block
+-            // and require a taller balanced column. Only examine boxes
+-            // already hoisted here. Viewport-fixed descendants don't count.
+-            // When filling sequentially, use only the in-flow border edge.
+-            // An overflowing positioned child must not push its parent into
+-            // the next column.
+-            if balance &&
+-                !fragment.children.is_empty() &&
+-                style.establishes_containing_block_for_absolute_descendants(fragment.base.flags) &&
+-                !style.establishes_scroll_container(fragment.base.flags)
+-            {
+-                for descendant in &fragment.children {
+-                    let Some(positioned) = descendant.retrieve_box_fragment() else {
+-                        continue;
+-                    };
+-                    if positioned.style().get_box().position == Position::Absolute {
+-                        let rect = LogicalRect::from_physical(
+-                            positioned.border_rect(),
+-                            mode,
+-                            child.logical_rect.size,
+-                        );
+-                        end = end.max(position + rect.start_corner.block + rect.size.block);
+-                        drop(positioned);
+-                        if let Fragment::LayoutRoot(root) = descendant {
+-                            root.fragment.borrow_mut().affects_column_balance = true;
+-                        }
+-                    }
+-                }
+-            }
+-            // <https://drafts.csswg.org/css-grid-2/#pagination>
+-            // Propagate breaks from the outer grid rows to the container.
+-            // Use resolved row lines, since a row can contain multiple items
+-            // and placement need not follow source order.
+-            let mut before = style.get_box().break_before;
+-            let mut next_after = style.get_box().break_after;
+-            let mut grid_breaks_propagated = false;
+-            if let Some(SpecificTaffyGridInfo::Grid(grid)) = fragment.grid_info().as_deref() &&
+-                style.writing_mode.block_start_physical_side() ==
+-                    mode.block_start_physical_side()
+-            {
+-                let propagate = |edge: &mut BreakBetween, value, outer: bool| {
+-                    if value == BreakBetween::Auto {
+-                        return true;
+-                    }
+-                    if !outer || !(forced(value) || avoid(value)) {
+-                        return false;
+-                    }
+-                    if !forced(*edge) {
+-                        *edge = value;
+-                    }
+-                    true
+-                };
+-                // Taffy records placements in the order of in-flow items.
+-                // Out-of-flow placeholders do not consume a placement.
+-                let items = fragment.children.iter().filter_map(|child| match child {
+-                    Fragment::Box(item)
+-                        if item
+-                            .base
+-                            .flags
+-                            .contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM) =>
+-                    {
+-                        Some(item)
+-                    },
+-                    _ => None,
+-                });
+-                grid_breaks_propagated = fragment.children.len() == grid.items.len();
+-                for (item, placement) in items.zip(&grid.items) {
+-                    let item = item.style();
+-                    grid_breaks_propagated &= propagate(
+-                        &mut before,
+-                        item.get_box().break_before,
+-                        placement.row_start == 1,
+-                    );
+-                    grid_breaks_propagated &= propagate(
+-                        &mut next_after,
+-                        item.get_box().break_after,
+-                        usize::from(placement.row_end) == grid.rows.positions.len() + 1,
+-                    );
+-                }
+-            }
+-            let undecorated = edges.block_start.is_zero() && edges.block_end.is_zero();
+-            let may_split = Self::can_split(&fragment);
+-            let breakable =
+-                may_split && Self::can_split_children(&fragment, mode, 16, grid_breaks_propagated);
+-            let repeated_decoration =
+-                if style.get_border().box_decoration_break == BoxDecorationBreak::Clone {
+-                    edges.block_sum()
+-                } else {
+-                    Au::zero()
+-                };
+-            // Overflow-only fragments do not repeat cloned decorations.
+-            // Leave varying fragmentainer capacities to the layout algorithm.
+-            let parallel_overflow = if breakable && repeated_decoration.is_zero() {
+-                let extent = Self::flow_extent(&fragment, child.logical_rect.size, mode);
+-                (position + extent - end).max(Au::zero())
+-            } else {
+-                Au::zero()
+-            };
+-            let block = Block {
+-                index,
+-                child_index: 0,
+-                start: position - edges.block_start,
+-                end,
+-                forced: !blocks.is_empty() && (forced(after) || forced(before)),
+-                keep_end: None,
+-                margin: LogicalSides::from_physical(&fragment.margin(), mode).block_start,
+-                breakable,
+-                parallel_overflow,
+-                decoration: LogicalSides1D::new(edges.block_start, edges.block_end),
+-                repeated_decoration,
+-                avoid_inside: matches!(
+-                    style.get_box().break_inside,
+-                    BreakWithin::Avoid | BreakWithin::AvoidColumn
+-                ),
+-            };
+-            // Preserve a run of prohibited sibling breaks while it can
+-            // fit in a fresh column. A forced break always takes precedence.
+-            // <https://drafts.csswg.org/css-break-3/#unforced-breaks>
+-            let join = !blocks.is_empty() && !block.forced && (avoid(after) || avoid(before));
+-            let previous = blocks.len();
+-            if !may_split ||
+-                !undecorated ||
+-                block.breakable ||
+-                block.avoid_inside ||
+-                fragment.children.len() < 2 ||
+-                !block.add_lines(&fragment, child.logical_rect.size, mode, &mut blocks)
+-            {
+-                blocks.push(block);
+-            }
+-            if join {
+-                let start = *keep_start.get_or_insert_with(|| previous - 1);
+-                blocks[start].keep_end = Some(blocks[previous].end);
+-            } else {
+-                keep_start = None;
+-            }
+-            after = next_after;
+-        }
+-        if blocks.is_empty() || (blocks.len() == 1 && !blocks[0].breakable) {
+-            return (content_size, 0);
+-        }
+-        layout.depends_on_block_constraints = true;
++        let forced = self.height.is_none() && tree.is_forced();
+         let preferred = if balance {
+-            self.balance_blocks(&blocks, content_size)
++            tree.balance(self.count.min(MAX_COLUMNS))
++        } else if forced {
++            // Only forced breaks end these columns.
++            tree.balance(1)
+         } else {
+             content_size
+         };
+-        let height = self.block_size(cb, preferred, fill);
+-        let mut cursor = Cursor::default();
+-        // Bound additional storage for extremely tall boxes in tiny
+-        // fragmentainers. Keep the remaining content in the last piece.
+-        let mut budget = 1000;
+-        let mut last_column = 0;
+-        let mut output = Vec::new();
+-        let mut start = 0;
+-        for group in blocks.chunk_by(|a, b| a.index == b.index) {
+-            let block = &group[0];
+-            cursor.place(block, height);
+-            let child = &mut layout.fragments.0[block.index];
+-            if group.len() > 1 && group.last().unwrap().end > cursor.origin + height {
+-                output.extend_from_slice(&layout.fragments.0[start..block.index]);
+-                self.split_lines(
+-                    &layout.fragments.0[block.index],
+-                    group,
+-                    height,
+-                    &mut cursor,
+-                    mode,
+-                    &mut output,
+-                );
+-                start = block.index + 1;
+-                continue;
+-            }
+-            let (additional, flow) = cursor.continuations(block, height);
+-            let additional = additional.min(budget);
+-            let flow = flow.min(budget);
+-            child.logical_rect.start_corner.block -= cursor.origin;
+-            if flow == 0 {
+-                child.logical_rect.start_corner += self.offset(cursor.column, height);
+-                continue;
+-            }
+-            budget -= flow;
+-            last_column = last_column.max(cursor.column.saturating_add(flow));
+-            output.extend_from_slice(&layout.fragments.0[start..block.index]);
+-            self.split_box(
+-                &layout.fragments.0[block.index],
+-                height,
+-                cursor.column..=cursor.column.saturating_add(additional),
+-                flow - additional,
+-                &mut budget,
+-                mode,
+-                &mut output,
++        let height = if tree.can_break() {
++            self.block_size(cb, preferred, fill, used)
++        } else {
++            content_size
++        };
++        let limited = self.height.is_some() ||
++            matches!(
++                cb.maybe_quirky_block_size(),
++                SizeConstraint::Definite(_) | SizeConstraint::MinMax(_, Some(_))
+             );
+-            cursor.advance(block, additional, height);
+-            start = block.index + 1;
+-        }
+-        if start > 0 {
+-            output.extend_from_slice(&layout.fragments.0[start..]);
+-            layout.fragments.0 = output;
+-        }
+-        layout.baselines.last = layout
+-            .baselines
+-            .last
+-            .map(|last| last - cursor.origin + self.offset(cursor.column, height).block);
+-        (height, cursor.column.max(last_column))
+-    }
+-
+-    /// Split only at the break opportunities used during balancing.
+-    fn split_lines(
+-        &self,
+-        child: &FragmentAndLogicalRect,
+-        group: &[Block],
+-        height: Au,
+-        cursor: &mut Cursor,
+-        mode: WritingMode,
+-        output: &mut Vec<FragmentAndLogicalRect>,
+-    ) {
+-        let original = child
+-            .fragment
+-            .retrieve_box_fragment()
+-            .expect("A paragraph has a box fragment");
+-        let mut first = 0;
+-        let mut start = group[0].start;
+-        let last = group.last().unwrap().end;
+-        let mut place = |end: Au, until: usize, column: Cursor| {
+-            let mut lines = FragmentChildren::default();
+-            for line in &original.children[first..until] {
+-                let Fragment::Positioning(line) = line else {
+-                    unreachable!()
+-                };
+-                let mut rect =
+-                    LogicalRect::from_physical(line.base.rect(), mode, child.logical_rect.size);
+-                rect.start_corner.block -= start - group[0].start;
+-                lines.0.push(FragmentAndLogicalRect::new(
+-                    Fragment::Positioning(line.clone_line_box()),
+-                    rect,
+-                ));
+-            }
+-            let mut rect = child.logical_rect;
+-            rect.start_corner.block = start - column.origin;
+-            rect.start_corner += self.offset(column.column, height);
+-            rect.size.block = end - start;
+-            output.push(Self::continuation(
+-                &original,
+-                rect,
+-                lines,
+-                first == 0,
+-                end == last,
+-                mode,
+-            ));
+-            start = end;
+-            first = until;
++        // Positioned boxes that reach further do not add to the size.
++        let column_height = if balance || forced || limited {
++            height
++        } else {
++            height.max(tree.extent())
+         };
+-        for next in &group[1..] {
+-            let previous = *cursor;
+-            cursor.place(next, height);
+-            if previous.column != cursor.column {
+-                place(next.start, next.child_index, previous);
+-            }
++        let fragments = std::mem::take(&mut layout.fragments.0);
++        let broken = tree.split(&fragments, column_height);
++        for moved in &broken.moved {
++            let position = self.offset(moved.column, height) + moved.position;
++            positioning.move_static_position(&moved.hoisted, position - moved.original);
+         }
+-        place(last, original.children.len(), *cursor);
+-    }
+-
+-    /// <https://drafts.csswg.org/css-break-3/#break-decoration>
+-    /// Each continuation needs a distinct box and fragment identity, but
+-    /// shares the element tag and style with its siblings.
+-    fn continuation(
+-        original: &BoxFragment,
+-        rect: LogicalRect<Au>,
+-        children: FragmentChildren,
+-        first: bool,
+-        last: bool,
+-        mode: WritingMode,
+-    ) -> FragmentAndLogicalRect {
+-        let slice = |mut sides: LogicalSides<Au>| {
+-            if !first {
+-                sides.block_start = Au::zero();
+-            }
+-            if !last {
+-                sides.block_end = Au::zero();
+-            }
+-            sides
++        layout.fragments.0 = broken
++            .fragments
++            .into_iter()
++            .map(|(column, mut child)| {
++                child.logical_rect.start_corner += self.offset(column, height);
++                child
++            })
++            .collect();
++        let locate = |baseline: Option<Au>| {
++            baseline.map(|baseline| {
++                let (column, offset) = tree.locate(column_height, baseline);
++                offset + self.offset(column, height).block
++            })
+         };
+-        let margin = slice(LogicalSides::from_physical(&original.margin(), mode));
+-        let mut padding = LogicalSides::from_physical(&original.padding(), mode);
+-        let mut border = LogicalSides::from_physical(&original.border(), mode);
+-        if original.style().get_border().box_decoration_break == BoxDecorationBreak::Slice {
+-            padding = slice(padding);
+-            border = slice(border);
+-        }
+-        let fragment = BoxFragment::new(
+-            BaseFragmentInfo {
+-                tag: original.base.tag,
+-                flags: original.base.flags | FragmentFlags::IS_COLUMN_FRAGMENT,
+-            },
+-            original.style().clone(),
+-            children,
+-            rect.size.to_physical_size(mode),
+-            PhysicalBoxSides::from_logical(padding, border, margin, mode),
+-            // CSSOM queries use the track sizes of the unfragmented grid.
+-            // Retain those once, on its first fragment.
+-            if first {
+-                original.specific_layout_info().as_deref().cloned()
+-            } else {
+-                None
+-            },
+-        );
+-        FragmentAndLogicalRect::new(Fragment::Box(Arc::new(fragment)), rect)
+-    }
+-
+-    /// Never scan a large grid for every column. Only construct new fragments
+-    /// after balancing, so the cached child rectangles remain untouched.
+-    fn split_items(
+-        parent: &BoxFragment,
+-        size: LogicalVec2<Au>,
+-        mode: WritingMode,
+-        offset: Au,
+-        step: Au,
+-        last: i32,
+-        budget: &mut i32,
+-    ) -> Vec<FragmentChildren> {
+-        if parent.children.is_empty() {
+-            return Vec::new();
+-        }
+-        debug_assert!(step > Au::zero());
+-        let mut pieces = vec![FragmentChildren::default(); last as usize + 1];
+-        let column = |position: Au| ((offset + position).0 / step.0).clamp(0, last);
+-        for child in &parent.children {
+-            let Fragment::Box(item) = child else {
+-                unreachable!()
+-            };
+-            let mut rect = LogicalRect::from_physical(item.base.rect(), mode, size);
+-            let start = rect.start_corner.block;
+-            let end = start + rect.size.block;
+-            let first = column(start);
+-            let box_end = column(end - Au(1)).clamp(first, first + *budget);
+-            let final_column = if box_end < last && !item.children.is_empty() {
+-                let extent = Self::flow_extent(item, rect.size, mode);
+-                column(start + extent - Au(1)).clamp(box_end, first + *budget)
+-            } else {
+-                box_end
+-            };
+-            *budget -= final_column - first;
+-            // Child positions are relative to the item's original content
+-            // box. Its first piece starts partway down its first column.
+-            let mut children = Self::split_items(
+-                item,
+-                rect.size,
+-                mode,
+-                offset + start - step * first,
+-                step,
+-                final_column - first,
+-                budget,
+-            )
+-            .into_iter();
+-            for index in first..=final_column {
+-                let origin = if index == 0 {
+-                    Au::zero()
+-                } else {
+-                    step * index - offset
+-                };
+-                let from = if index == first { start } else { origin };
+-                // After the item's border end, only its descendants
+-                // continue. Give them a zero-height containing box.
+-                let to = if index >= box_end {
+-                    end
+-                } else {
+-                    step * (index + 1) - offset
+-                };
+-                rect.start_corner.block = from - origin;
+-                rect.size.block = (to - from).max(Au::zero());
+-                pieces[index as usize].0.push(Self::continuation(
+-                    item,
+-                    rect,
+-                    children.next().unwrap_or_default(),
+-                    index == first,
+-                    index == box_end,
+-                    mode,
+-                ));
+-            }
+-        }
+-        pieces
+-    }
+-
+-    fn split_box(
+-        &self,
+-        child: &FragmentAndLogicalRect,
+-        height: Au,
+-        columns: std::ops::RangeInclusive<i32>,
+-        overflow_columns: i32,
+-        budget: &mut i32,
+-        mode: WritingMode,
+-        output: &mut Vec<FragmentAndLogicalRect>,
+-    ) {
+-        let original = child
+-            .fragment
+-            .retrieve_box_fragment()
+-            .expect("A block has a box fragment");
+-        let mut rect = child.logical_rect;
+-        let mut remaining = rect.size.block;
+-        let repeated =
+-            if original.style().get_border().box_decoration_break == BoxDecorationBreak::Clone {
+-                LogicalSides::from_physical(&(original.padding() + original.border()), mode)
+-            } else {
+-                LogicalSides::default()
+-            };
+-        let first = *columns.start();
+-        let last = *columns.end();
+-        let flow_end = last.saturating_add(overflow_columns);
+-        let mut children = Self::split_items(
+-            &original,
+-            rect.size,
+-            mode,
+-            rect.start_corner.block - repeated.block_start,
+-            height - repeated.block_sum(),
+-            flow_end - first,
+-            budget,
+-        )
+-        .into_iter();
+-        for index in first..=flow_end {
+-            rect.size.block = if index >= last {
+-                remaining
+-            } else {
+-                (height - rect.start_corner.block - repeated.block_end)
+-                    .max(Au::zero())
+-                    .min(remaining)
+-            };
+-            rect.start_corner += self.offset(index, height);
+-            output.push(Self::continuation(
+-                &original,
+-                rect,
+-                children.next().unwrap_or_default(),
+-                index == first,
+-                index == last,
+-                mode,
+-            ));
+-            remaining -= rect.size.block;
+-            rect.start_corner.inline = child.logical_rect.start_corner.inline;
+-            rect.start_corner.block = repeated.block_start;
+-        }
++        layout.baselines.first = locate(layout.baselines.first);
++        layout.baselines.last = locate(layout.baselines.last);
++        self.record_rows(used, height, broken.last, last)
+     }
+ }
+diff --git a/components/layout/flow/fragmentation.rs b/components/layout/flow/fragmentation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5863f633f690352d29a1bccfa010823844a191b7
+--- /dev/null
++++ b/components/layout/flow/fragmentation.rs
+@@ -0,0 +1,2492 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Splitting laid out content across columns.
++//!
++//! The content of a multicol container is first laid out as if its columns
++//! were infinitely tall. Every column of a row has the same inline size, so
++//! breaking the result does not change any line or track. That takes three
++//! passes:
++//!
++//! 1. [`Builder`] turns the fragments into a tree of [`Node`]s, keeping
++//!    just the block positions and the rules about where breaks may happen.
++//! 2. [`place`] finds the column and offset of every node for a given column
++//!    height. Balancing repeats this pass and touches no fragments.
++//! 3. [`Slicer`] creates the pieces of each box, once.
++//!
++//! <https://drafts.csswg.org/css-break-3/>
++
++use std::ops::Range;
++use std::ptr;
++use std::sync::Arc;
++
++use app_units::Au;
++use rustc_hash::FxHashMap;
++use smallvec::SmallVec;
++use style::Zero;
++use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
++use style::computed_values::box_sizing::T as BoxSizing;
++use style::computed_values::position::T as Position;
++use style::logical_geometry::WritingMode;
++use style::properties::ComputedValues;
++use style::selector_parser::PseudoElement;
++use style::values::computed::{BreakBetween, BreakWithin};
++use style::values::generics::length::{GenericMaxSize, GenericSize};
++use style::values::specified::box_::DisplayInside;
++use style::values::specified::{Contain, Overflow};
++
++use crate::cell::ArcRefCell;
++use crate::fragment_tree::{
++    BoxFragment, Fragment, FragmentAndLogicalRect, FragmentChildren, FragmentFlags,
++    HoistedSharedFragment, PhysicalBoxSides, PositioningFragment,
++};
++use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
++use crate::style_ext::ComputedValuesExt;
++
++/// Bound the number of columns that very tall content in a tiny
++/// fragmentainer can create. The last one keeps the remaining content.
++pub(super) const MAX_COLUMNS: i32 = 1000;
++
++/// Many boxes next to each other can all continue in every column.
++/// Use fewer columns when that would create more pieces than this.
++const MAX_PIECES: usize = 20_000;
++
++/// <https://drafts.csswg.org/css-break-3/#break-between>
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++enum Break {
++    #[default]
++    Auto,
++    Avoid,
++    Forced,
++}
++
++impl Break {
++    fn new(value: BreakBetween) -> Self {
++        match value {
++            BreakBetween::Column | BreakBetween::Always => Self::Forced,
++            BreakBetween::Avoid | BreakBetween::AvoidColumn => Self::Avoid,
++            _ => Self::Auto,
++        }
++    }
++
++    /// A forced break wins over any value that avoids one.
++    fn and(self, other: Self) -> Self {
++        match (self, other) {
++            (Self::Forced, _) | (_, Self::Forced) => Self::Forced,
++            (Self::Avoid, _) | (_, Self::Avoid) => Self::Avoid,
++            _ => Self::Auto,
++        }
++    }
++}
++
++/// How the end of a box follows the content that breaks push down.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Growth {
++    /// An automatic block size encloses the content.
++    Content,
++    /// The box is taller than its content, and absorbs what it can.
++    AtLeast,
++    /// A definite block size includes the space skipped at breaks.
++    Fixed,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Flow {
++    Normal,
++    /// Floats leave the position of the next sibling alone.
++    Float,
++    /// A box positioned against its parent.
++    Positioned,
++    /// The tree position of a box that was hoisted to its containing block.
++    Placeholder,
++    /// An outside marker sits next to the first line.
++    Marker,
++}
++
++/// What the position of an out-of-flow box follows when breaks insert space.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Anchor {
++    /// The content before a placeholder, or the start of the containing block.
++    Flow,
++    End,
++}
++
++/// How the in-flow children of a box follow each other.
++#[derive(Debug)]
++enum Arrangement {
++    /// Independent sequences, side by side. Block layout has a single one.
++    /// <https://drafts.csswg.org/css-break-3/#parallel-flows>
++    Lanes(usize),
++}
++
++/// Block positions are relative to the start of the whole flow, before
++/// any breaks. Edges are border edges.
++#[derive(Debug)]
++struct Node {
++    /// The index in the children of the parent fragment.
++    index: usize,
++    flow: Flow,
++    start: Au,
++    end: Au,
++    /// The furthest edge of this box and its visible overflow.
++    extent: Au,
++    /// How far positioned descendants reach above this box.
++    rise: Au,
++    /// A line that wraps a block starts at the border edge of that block.
++    inset: Au,
++    /// Relative positioning moves the box without moving its breaks.
++    relative: Au,
++    margin: LogicalSides1D<Au>,
++    decoration: LogicalSides1D<Au>,
++    /// Whether the padding and border repeat in each piece.
++    clone: bool,
++    /// Whether a definite block size includes the padding and border.
++    border_box: bool,
++    before: Break,
++    after: Break,
++    avoid_inside: bool,
++    forced_inside: bool,
++    clears: bool,
++    /// An empty line does not separate its siblings.
++    phantom: bool,
++    has_placeholder: bool,
++    /// Whether the box has its own floats, apart from those of its parent.
++    independent: bool,
++    has_float: bool,
++    /// Layout containment stops breaks from propagating.
++    contained: bool,
++    clips: bool,
++    growth: Growth,
++    /// The largest size of the border box.
++    limit: Au,
++    /// Whether the children are next to each other, on a line that contains
++    /// a float or a positioned box.
++    is_line: bool,
++    anchor: Anchor,
++    /// Whether an out-of-flow box extends to the end of its containing block.
++    fills: bool,
++    /// Whether the block insets are automatic.
++    is_static: bool,
++    monolithic: bool,
++    /// The height that no break can reduce.
++    unbreakable: Au,
++    /// The last sibling that should stay in the same column.
++    keep: usize,
++    /// The lanes of the parent that this box occupies.
++    tracks: Range<usize>,
++    arrangement: Arrangement,
++    children: Vec<Node>,
++}
++
++impl Node {
++    fn new(index: usize, start: Au, size: Au) -> Self {
++        Self {
++            index,
++            flow: Flow::Normal,
++            start,
++            end: start + size,
++            extent: start + size,
++            rise: Au::zero(),
++            inset: Au::zero(),
++            relative: Au::zero(),
++            margin: LogicalSides1D::new(Au::zero(), Au::zero()),
++            decoration: LogicalSides1D::new(Au::zero(), Au::zero()),
++            clone: false,
++            border_box: false,
++            before: Break::Auto,
++            after: Break::Auto,
++            avoid_inside: false,
++            forced_inside: false,
++            clears: false,
++            phantom: false,
++            has_placeholder: false,
++            independent: false,
++            has_float: false,
++            contained: false,
++            clips: false,
++            growth: Growth::Content,
++            limit: MAX_HEIGHT,
++            is_line: false,
++            anchor: Anchor::Flow,
++            fills: false,
++            is_static: false,
++            monolithic: true,
++            unbreakable: size,
++            keep: index,
++            tracks: 0..1,
++            arrangement: Arrangement::Lanes(1),
++            children: Vec::new(),
++        }
++    }
++
++    fn size(&self) -> Au {
++        self.end - self.start
++    }
++
++    fn content_start(&self) -> Au {
++        self.start + self.decoration.start
++    }
++
++    fn content_end(&self) -> Au {
++        self.end - self.decoration.end
++    }
++
++    fn in_flow(&self) -> bool {
++        self.flow == Flow::Normal
++    }
++
++    /// Whether the position of an out-of-flow box depends on where its
++    /// containing block ends.
++    fn follows_end(&self) -> bool {
++        !self.in_flow() && self.anchor == Anchor::End
++    }
++
++    /// Whether a break before or after this box can separate its siblings.
++    fn is_content(&self) -> bool {
++        self.in_flow() && !self.phantom
++    }
++
++    /// The space needed before the first break opportunity. A box moves to
++    /// the next column if this much does not fit at the current position.
++    fn head(&self, capacity: Au) -> Au {
++        let size = self.size();
++        if self.monolithic || (self.avoid_inside && !self.forced_inside && size <= capacity) {
++            // The margin box of a float has to fit.
++            return if self.flow == Flow::Float {
++                size + self.margin.end.max(Au::zero())
++            } else {
++                size
++            };
++        }
++        if self.avoid_inside && !self.forced_inside && self.flow != Flow::Float {
++            // Break inside as late as possible.
++            return capacity;
++        }
++        let decoration = if self.clone {
++            self.decoration.start + self.decoration.end
++        } else {
++            self.decoration.start
++        };
++        let Some((gap, needed)) = self.first_needed(capacity - decoration) else {
++            let head = if self.content_end() > self.content_start() {
++                decoration + Au(1)
++            } else {
++                size
++            };
++            return head.max(self.positioned_head(capacity));
++        };
++        let head = decoration + gap.max(Au::zero()) + needed;
++        if self.growth == Growth::Fixed {
++            // Overflow does not push a box that fits, unless it would
++            // separate content that should stay together.
++            let first = self.children.iter().position(|child| child.is_content());
++            if first.is_some_and(|index| self.children[index].keep > index) {
++                head
++            } else {
++                head.min(size)
++            }
++        } else {
++            head
++        }
++        .max(self.positioned_head(capacity))
++    }
++
++    /// The space for monolithic positioned boxes at the start of this box.
++    /// There is no break opportunity between the two.
++    fn positioned_head(&self, capacity: Au) -> Au {
++        self.children
++            .iter()
++            .filter(|child| {
++                child.flow == Flow::Positioned &&
++                    child.monolithic &&
++                    child.start == self.content_start()
++            })
++            .map(|child| child.end - self.start)
++            .filter(|head| *head <= capacity)
++            .max()
++            .unwrap_or_default()
++    }
++
++    /// Whether just a margin separates this child from the end of the content.
++    fn ends_with(&self, child: &Self) -> bool {
++        self.growth == Growth::Content &&
++            self.content_end() - child.end <= child.margin.end.max(Au::zero())
++    }
++
++    /// The space after the last break opportunity.
++    fn tail(&self, capacity: Au) -> Au {
++        let size = self.size();
++        if self.monolithic || (self.avoid_inside && !self.forced_inside && size <= capacity) {
++            return size;
++        }
++        let end = self.decoration.end;
++        let last = self.children.iter().rfind(|child| child.is_content());
++        let Arrangement::Lanes(1) = &self.arrangement else {
++            return end;
++        };
++        match last {
++            Some(child) if self.ends_with(child) => {
++                child.tail(capacity) + (self.end - child.end).max(Au::zero())
++            },
++            _ => end,
++        }
++    }
++
++    /// The space after the last opportunity to separate two children.
++    /// This is the whole size if there is none.
++    fn ending(&self, capacity: Au) -> Au {
++        let size = self.size();
++        if self.monolithic || (self.avoid_inside && !self.forced_inside) {
++            return size;
++        }
++        match &self.arrangement {
++            Arrangement::Lanes(1) => {
++                let Some(last) = self.children.iter().rposition(|child| child.is_content()) else {
++                    return size;
++                };
++                let kept = self.children[..=last]
++                    .iter()
++                    .position(|child| child.is_content() && child.keep >= last)
++                    .unwrap_or(last);
++                let child = &self.children[kept];
++                let inside = child.ending(capacity);
++                if kept == last && inside < child.size() {
++                    return inside + self.end - child.end;
++                }
++                let first = !self.children[..kept].iter().any(|child| child.is_content());
++                if first && child.start - self.content_start() <= child.margin.start.max(Au::zero())
++                {
++                    size
++                } else {
++                    self.end - child.start
++                }
++            },
++            _ => size,
++        }
++    }
++
++    /// The offset of the first child, and the space that it needs.
++    fn first_needed(&self, capacity: Au) -> Option<(Au, Au)> {
++        match &self.arrangement {
++            Arrangement::Lanes(count) => {
++                let mut seen = SmallVec::<[bool; 1]>::from_elem(false, *count);
++                let mut result: Option<(Au, Au)> = None;
++                for (index, child) in self.children.iter().enumerate() {
++                    if !child.is_content() || seen[child.tracks.clone()].contains(&true) {
++                        continue;
++                    }
++                    seen[child.tracks.clone()].fill(true);
++                    let gap = child.start - self.content_start();
++                    // <https://drafts.csswg.org/css-break-3/#possible-breaks>
++                    // Class C: a gap other than a margin before the first child.
++                    let margin = child.margin.start.max(Au::zero());
++                    let first = if gap > margin {
++                        (Au::zero(), Au(1))
++                    } else {
++                        let mut needed = needed(&self.children, index, capacity);
++                        let last = !self.children[index + 1..]
++                            .iter()
++                            .any(|child| child.is_content());
++                        if last && self.ends_with(child) && needed >= child.size() {
++                            // The end padding and border stay with an only child.
++                            let end = self.end - child.end;
++                            if gap + needed + end <= capacity {
++                                needed += end.max(Au::zero());
++                            }
++                        }
++                        (gap, needed)
++                    };
++                    if result.is_none_or(|(gap, needed)| gap + needed < first.0 + first.1) {
++                        result = Some(first);
++                    }
++                    if !seen.contains(&false) {
++                        break;
++                    }
++                }
++                result
++            },
++        }
++    }
++}
++
++fn together(siblings: &[Node], index: usize, capacity: Au) -> Option<Au> {
++    let node = &siblings[index];
++    if node.keep == index {
++        return None;
++    }
++    // A break inside the first box is better than one that is not wanted.
++    if node.ending(capacity) < node.size() {
++        return None;
++    }
++    let last = &siblings[node.keep];
++    let mut head = last.head(capacity);
++    if last.children.is_empty() && last.size() <= capacity {
++        // There is no better break opportunity inside an empty box.
++        head = last.size();
++    }
++    let together = last.start - node.start + head;
++    (together <= capacity).then_some(together)
++}
++
++/// The space needed at a sibling, including any that must not be separated
++/// from it. Only observe those rules when they can be satisfied.
++fn needed(siblings: &[Node], index: usize, capacity: Au) -> Au {
++    let node = &siblings[index];
++    together(siblings, index, capacity).unwrap_or_else(|| node.head(capacity))
++}
++
++/// Find the smallest height that fits, by trying the likely ones first.
++/// `used` returns the height that the tallest column needs, unless the
++/// content does not fit. The highest value always fits.
++fn smallest_height(
++    mut low: Au,
++    mut high: Au,
++    guess: Au,
++    mut used: impl FnMut(Au) -> Option<Au>,
++) -> Au {
++    let (lowest, highest) = (low, high);
++    let guess = guess.max(low);
++    let mut step = (guess / 32).max(Au(1));
++    let mut height = guess;
++    while low < high {
++        height = height.max(low).min(high - Au(1));
++        if let Some(used) = used(height) {
++            // The breaks usually stay the same until the tallest column is
++            // full, so that nothing less than its height fits.
++            let was_last = height == high - Au(1);
++            high = height;
++            height = if !was_last {
++                used
++            } else if low == lowest {
++                step = step * 2;
++                high - step / 8
++            } else {
++                low + (high - low) / 2
++            };
++        } else {
++            low = height + Au(1);
++            height = if high == highest {
++                step = step * 2;
++                low + step / 2
++            } else {
++                low + (high - low) / 2
++            };
++        }
++    }
++    low
++}
++
++/// The block range that content can occupy within each column.
++/// Repeated borders and padding leave less room for the content.
++#[derive(Clone, Copy, Debug)]
++struct Region {
++    start: Au,
++    end: Au,
++    /// The last column that content can continue in.
++    last: i32,
++    /// The columns from here on can be shorter.
++    last_row: Option<(i32, Au)>,
++}
++
++impl Region {
++    fn new(height: Au) -> Self {
++        Self {
++            start: Au::zero(),
++            end: height,
++            last: MAX_COLUMNS,
++            last_row: None,
++        }
++    }
++
++    fn end(&self, column: i32) -> Au {
++        match self.last_row {
++            Some((start, end)) if column >= start => end,
++            _ => self.end,
++        }
++    }
++
++    fn capacity(&self) -> Au {
++        // Always make progress, even in a column without any height.
++        (self.end - self.start).max(Au(1))
++    }
++
++    fn without(&self, edges: LogicalSides1D<Au>) -> Self {
++        let shorten = |(column, end)| (column, end - edges.end);
++        Self {
++            start: self.start + edges.start,
++            end: self.end - edges.end,
++            last: self.last,
++            last_row: self.last_row.map(shorten),
++        }
++    }
++
++    fn inside(&self, node: &Node) -> Self {
++        if node.clone {
++            self.without(node.decoration)
++        } else {
++            *self
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
++struct Point {
++    column: i32,
++    offset: Au,
++}
++
++impl Point {
++    fn max(self, other: Self) -> Self {
++        if other > self { other } else { self }
++    }
++
++    fn next_column(self, region: Region) -> Self {
++        if self.column >= region.last {
++            return self;
++        }
++        Self {
++            column: self.column + 1,
++            offset: region.start,
++        }
++    }
++
++    fn fits(&self, size: Au, region: Region) -> bool {
++        self.offset + size <= region.end(self.column)
++    }
++
++    /// Move to a column with enough space for content that does not break
++    /// here, unless it already is at the start of the tallest one.
++    fn make_room(self, size: Au, region: Region) -> Self {
++        if self.fits(size, region) {
++            return self;
++        }
++        if self.offset > region.start {
++            self.next_column(region)
++        } else {
++            self
++        }
++    }
++
++    /// Move to a position before this one, possibly in an earlier column.
++    fn retreat(self, mut distance: Au, region: Region) -> Self {
++        let mut position = self;
++        while position.offset - distance < region.start && position.column > 0 {
++            distance -= position.offset - region.start;
++            position.column -= 1;
++            position.offset = region.end(position.column);
++        }
++        position.offset -= distance;
++        position
++    }
++
++    /// Move through content that can break anywhere.
++    fn advance(self, mut distance: Au, region: Region) -> Self {
++        let mut position = self;
++        loop {
++            let room = (region.end(position.column) - position.offset).max(Au::zero());
++            if distance <= room || position.column >= region.last {
++                position.offset += distance;
++                return position;
++            }
++            distance -= room;
++            position = position.next_column(region);
++            // Skip full columns at once.
++            let last = region.last_row.map_or(region.last, |(column, _)| column);
++            let capacity = region.capacity();
++            let full = ((distance.0 - 1) / capacity.0)
++                .min(last - position.column)
++                .max(0);
++            position.column += full;
++            distance -= capacity * full;
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-break-3/#break-margins>
++    /// Move past a margin. A break truncates the rest of it.
++    fn skip(self, margin: Au, region: Region) -> Self {
++        if margin > Au::zero() && !self.fits(margin, region) && self.offset > region.start {
++            self.next_column(region)
++        } else {
++            Self {
++                offset: self.offset + margin,
++                ..self
++            }
++        }
++    }
++
++    /// Move past a margin at the end of a box. The end of the column
++    /// truncates it, but the box does not continue in the next one.
++    fn truncate(self, margin: Au, region: Region) -> Self {
++        let mut offset = self.offset + margin;
++        if margin > Au::zero() && self.fits(Au::zero(), region) {
++            offset = offset.min(region.end(self.column));
++        }
++        Self { offset, ..self }
++    }
++
++    /// Monolithic content can stick out of its column. That stretches the
++    /// piece of its container, which has less left for the next columns.
++    fn advance_past(self, mut distance: Au, region: Region, overflow: &[(i32, Au)]) -> Self {
++        let mut position = self;
++        for &(column, end) in overflow {
++            if column < position.column {
++                continue;
++            }
++            let before = position.advance(distance, region);
++            if before.column < column {
++                return before;
++            }
++            while position.column < column {
++                distance -= (region.end(position.column) - position.offset).max(Au::zero());
++                position = position.next_column(region);
++            }
++            if position.offset + distance <= end {
++                position.offset += distance;
++                return position;
++            }
++            distance -= (end - position.offset).max(Au::zero());
++            position = position.next_column(region);
++        }
++        position.advance(distance, region)
++    }
++}
++
++#[derive(Debug)]
++struct Placed {
++    start: Point,
++    end: Point,
++    /// The columns with a piece of this box or its overflow.
++    first: i32,
++    last: i32,
++    /// Whether the box is in one piece, and its content only moves with it.
++    whole: bool,
++    /// The columns that monolithic content sticks out of, and how far.
++    overflow: Vec<(i32, Au)>,
++    children: Vec<Placed>,
++}
++
++impl Placed {
++    /// How many fragments it takes to continue in other columns.
++    fn extra_pieces(&self) -> usize {
++        let own = (self.end.column - self.start.column).max(0) as usize;
++        let children = self.children.iter().map(Self::extra_pieces);
++        own + children.sum::<usize>()
++    }
++
++    /// The height of the tallest of the columns, without any unused space.
++    fn used(&self, columns: &Range<i32>, height: Au) -> Au {
++        // Margins only fill the rest of a column.
++        let is_rest = |end| !self.children.is_empty() && end == height;
++        let end = |column, end| {
++            if columns.contains(&column) && !is_rest(end) {
++                end
++            } else {
++                Au::zero()
++            }
++        };
++        let own = end(self.end.column, self.end.offset);
++        let overflow = self
++            .overflow
++            .iter()
++            .map(|&(column, size)| end(column, size));
++        let children = self
++            .children
++            .iter()
++            .map(|child| child.used(columns, height));
++        overflow.chain(children).fold(own, Au::max)
++    }
++
++    /// A box that fits in one column.
++    fn whole(start: Point, end: Point) -> Self {
++        Self {
++            start,
++            end,
++            first: start.column,
++            last: start.column,
++            whole: true,
++            overflow: Vec::new(),
++            children: Vec::new(),
++        }
++    }
++
++    /// Note monolithic overflow for the box that contains this one.
++    fn stretch(&self, region: Region, overflow: &mut Vec<(i32, Au)>) {
++        let own =
++            (!self.end.fits(Au::zero(), region)).then_some((self.end.column, self.end.offset));
++        for (column, end) in self.overflow.iter().copied().chain(own) {
++            match overflow.iter_mut().find(|(other, _)| *other == column) {
++                Some((_, other)) => *other = end.max(*other),
++                None => overflow.push((column, end)),
++            }
++        }
++        overflow.sort_unstable();
++    }
++}
++
++/// The space that has to follow a box in the same column.
++#[derive(Clone, Copy)]
++struct Trailing {
++    size: Au,
++    /// Whether it includes a sibling that should not be separated.
++    kept: bool,
++}
++
++impl Trailing {
++    const NONE: Self = Self {
++        size: Au(0),
++        kept: false,
++    };
++}
++
++/// The floats of a block formatting context, once they have a position.
++#[derive(Default)]
++struct Floats {
++    /// The end margin edge of each float in the unbroken flow, and the
++    /// place it ended up in.
++    ends: Vec<(Au, Point)>,
++    /// The furthest of the edges in the unbroken flow.
++    furthest: Au,
++}
++
++impl Floats {
++    fn push(&mut self, node: &Node, end: Point) {
++        let margin = node.margin.end;
++        self.furthest = self.furthest.max(node.end + margin);
++        self.ends.push((
++            node.end + margin,
++            Point {
++                offset: end.offset + margin,
++                ..end
++            },
++        ));
++    }
++
++    /// Record the floats of a box that did not break.
++    fn push_all(&mut self, node: &Node, start: Point) {
++        if !node.has_float {
++            return;
++        }
++        for child in &node.children {
++            let position = |edge: Au| Point {
++                offset: start.offset + edge - node.start,
++                ..start
++            };
++            if child.flow == Flow::Float {
++                self.push(child, position(child.end));
++            } else if !child.independent {
++                self.push_all(child, position(child.start));
++            }
++        }
++    }
++
++    /// Whether earlier floats no longer are next to the same content.
++    fn move_content_of(&self, node: &Node, start: Point) -> bool {
++        node.start < self.furthest &&
++            self.ends.iter().any(|&(end, placed)| {
++                let expected = Point {
++                    offset: start.offset + end - node.start,
++                    ..start
++                };
++                end > node.start && end <= node.end && placed != expected
++            })
++    }
++
++    /// <https://drafts.csswg.org/css2/#flow-control>
++    /// Content that had to move below a float follows it.
++    fn below(&self, position: Au) -> Option<Point> {
++        if position > self.furthest {
++            return None;
++        }
++        let ends = self.ends.iter().filter(|(end, _)| *end == position);
++        ends.map(|&(_, placed)| placed).reduce(Point::max)
++    }
++}
++
++/// Compute positions for a node, given the position of its border edge.
++/// The caller already moved it to the next column if necessary.
++/// Unless a break is allowed after the node, `trailing` space has to
++/// follow it in the same column.
++fn place(node: &Node, start: Point, region: Region, trailing: Trailing) -> Placed {
++    place_beside(node, start, region, trailing, &mut Floats::default())
++}
++
++fn place_beside(
++    node: &Node,
++    start: Point,
++    region: Region,
++    trailing: Trailing,
++    floats: &mut Floats,
++) -> Placed {
++    let mut own = Floats::default();
++    let floats = if node.independent { &mut own } else { floats };
++    let end = start.offset + node.size();
++    if node.monolithic ||
++        (!node.forced_inside &&
++            start.fits(node.extent - node.start, region) &&
++            (start.column == 0 || start.offset - node.rise >= region.start) &&
++            start.fits(node.size() + trailing.size, region) &&
++            !floats.move_content_of(node, start))
++    {
++        if !node.monolithic {
++            floats.push_all(node, start);
++        }
++        return Placed::whole(
++            start,
++            Point {
++                offset: end,
++                ..start
++            },
++        );
++    }
++    place_split(node, start, region, trailing, floats)
++}
++
++/// Clones of the padding and border take space in each column.
++fn content_region(node: &Node, start: Point, region: Region) -> Region {
++    // Only a box that continues repeats its edges.
++    if node.growth == Growth::Fixed && start.fits(node.size(), region) {
++        return region;
++    }
++    let mut inner = region.inside(node);
++    if node.clone && node.border_box {
++        let last = start.advance(node.size(), region).column;
++        inner.last_row = Some((last, region.end(last)));
++    } else if node.clone && node.growth == Growth::Fixed {
++        // Content that overflows the last piece can use the whole column.
++        let content_start = Point {
++            offset: start.offset + node.decoration.start,
++            ..start
++        };
++        let size = node.content_end() - node.content_start();
++        let last = content_start.advance(size, inner).column;
++        if inner.last_row.is_none_or(|(column, _)| column > last) {
++            inner.last_row = Some((last, region.end(last)));
++        }
++    }
++    inner
++}
++
++fn place_split(
++    node: &Node,
++    start: Point,
++    region: Region,
++    trailing: Trailing,
++    floats: &mut Floats,
++) -> Placed {
++    let continues = node.growth != Growth::Fixed || !start.fits(node.size(), region);
++    let inner = content_region(node, start, region);
++    let content_start = Point {
++        offset: start.offset + node.decoration.start,
++        ..start
++    };
++    // <https://drafts.csswg.org/css-break-3/#break-decoration>
++    // The border and padding at the end stay with the last child.
++    let trailing = if node.clone {
++        trailing
++    } else {
++        Trailing {
++            size: trailing.size + node.decoration.end,
++            ..trailing
++        }
++    };
++    let (mut children, mut content_end, overflow) =
++        place_children(node, content_start, inner, trailing, floats);
++    if node.limit < MAX_HEIGHT {
++        let limit = node.limit - node.decoration.start - node.decoration.end;
++        let most = content_start.advance_past(limit, inner, &overflow);
++        if most < content_end {
++            content_end = most;
++        }
++    }
++    let decoration = node.decoration.end;
++    if continues &&
++        !node.clone &&
++        decoration > Au::zero() &&
++        content_end.fits(Au::zero(), region) &&
++        !content_end.fits(decoration, region) &&
++        content_end.offset > region.start
++    {
++        content_end = content_end.next_column(region);
++    }
++    let mut end = Point {
++        offset: content_end.offset + decoration,
++        ..content_end
++    };
++    if node.clone && node.border_box {
++        // The size includes all clones.
++        end = start.advance(node.size(), region);
++    }
++    for (child, placed) in node.children.iter().zip(&mut children) {
++        let position = match child.anchor {
++            Anchor::End => end
++                .retreat(node.end - child.end, inner)
++                .retreat(child.size(), inner),
++            Anchor::Flow => {
++                if child.fills {
++                    let end = end.retreat(node.end - child.end, inner);
++                    stretch(child, placed, end, inner);
++                }
++                continue;
++            },
++        };
++        *placed = place(child, position, inner, Trailing::NONE);
++    }
++    let mut last = children.iter().map(|child| child.last).max().unwrap_or(0);
++    let mut first = children.iter().map(|child| child.first).min();
++    if node.clips {
++        first = None;
++        last = end.column;
++    }
++    Placed {
++        start,
++        end,
++        first: first.map_or(start.column, |first| first.min(start.column)),
++        last: last.max(end.column),
++        whole: false,
++        overflow,
++        children,
++    }
++}
++
++/// Extend a box without a definite block size.
++fn stretch(node: &Node, placed: &mut Placed, mut end: Point, region: Region) {
++    if end <= placed.end || node.monolithic {
++        return;
++    }
++    if !end.fits(Au::zero(), region) {
++        // Only the content of another box sticks out of this column.
++        end = end.next_column(region);
++    }
++    if placed.whole {
++        let floats = &mut Floats::default();
++        *placed = place_split(node, placed.start, region, Trailing::NONE, floats);
++    }
++    placed.end = end;
++    placed.last = placed.last.max(end.column);
++}
++
++/// <https://drafts.csswg.org/css-position-3/#abspos-breaking>
++/// Offsets from the containing block include the skipped space.
++fn positioned(
++    child: &Node,
++    node: &Node,
++    start: Point,
++    region: Region,
++    siblings: &[Placed],
++) -> Point {
++    let offset = child.start - node.content_start();
++    if offset < Au::zero() {
++        return start.retreat(-offset, region);
++    }
++    let found = if child.is_static {
++        static_position(node, siblings, child.start, region)
++    } else {
++        None
++    };
++    let position = found.unwrap_or_else(|| start.advance(offset, region));
++    // Other rules for unforced breaks do not apply to positioned boxes.
++    let needed = if child.monolithic {
++        child.size()
++    } else {
++        child.size().min(Au(1))
++    };
++    position.make_room(needed, region)
++}
++
++/// Where a position between or inside of the in-flow boxes ended up.
++fn static_position(node: &Node, placed: &[Placed], position: Au, region: Region) -> Option<Point> {
++    if !matches!(node.arrangement, Arrangement::Lanes(1)) {
++        return None;
++    }
++    // Positioned siblings are last. The other ones follow each other.
++    let before = |child: &Node| child.flow != Flow::Positioned && child.start < position;
++    let count = node.children.partition_point(before).min(placed.len());
++    let index = node.children[..count]
++        .iter()
++        .rposition(|child| child.is_content())?;
++    let (child, placed) = (&node.children[index], &placed[index]);
++    if position >= child.end {
++        return Some(placed.end.advance(position - child.end, region));
++    }
++    if placed.whole {
++        return Some(Point {
++            offset: placed.start.offset + position - child.start,
++            ..placed.start
++        });
++    }
++    static_position(child, &placed.children, position, region)
++        .or_else(|| Some(placed.start.advance(position - child.start, region)))
++}
++
++type PlacedChildren = (Vec<Placed>, Point, Vec<(i32, Au)>);
++
++fn place_children(
++    node: &Node,
++    start: Point,
++    region: Region,
++    trailing: Trailing,
++    floats: &mut Floats,
++) -> PlacedChildren {
++    match &node.arrangement {
++        Arrangement::Lanes(count) => place_lanes(node, *count, start, region, trailing, floats),
++    }
++}
++
++/// The end of the previous in-flow sibling, before and after breaking.
++#[derive(Clone)]
++struct Edge<'a> {
++    flow: Au,
++    placed: Point,
++    previous: Option<&'a Node>,
++}
++
++fn place_lanes(
++    node: &Node,
++    count: usize,
++    start: Point,
++    region: Region,
++    trailing: Trailing,
++    floats: &mut Floats,
++) -> PlacedChildren {
++    let capacity = region.capacity();
++    let mut overflow = Vec::new();
++    let mut children: Vec<Placed> = Vec::with_capacity(node.children.len());
++    let mut lanes: SmallVec<[Edge; 1]> = SmallVec::from_elem(
++        Edge {
++            flow: node.content_start(),
++            placed: start,
++            previous: None,
++        },
++        count,
++    );
++    // The last box in each lane has to leave room for what follows it.
++    let mut following: SmallVec<[Option<usize>; 8]> =
++        SmallVec::from_elem(None, node.children.len());
++    let mut next: SmallVec<[Option<usize>; 1]> = SmallVec::from_elem(None, count);
++    for (index, child) in node.children.iter().enumerate().rev() {
++        if child.is_content() {
++            following[index] = next[child.tracks.clone()].iter().flatten().next().copied();
++            next[child.tracks.clone()].fill(Some(index));
++        }
++    }
++
++    for (index, child) in node.children.iter().enumerate() {
++        // An item in several lanes comes after the content of all of them.
++        let occupied = &lanes[child.tracks.clone()];
++        let flow = occupied
++            .iter()
++            .map(|edge| edge.flow)
++            .max()
++            .unwrap_or(start.offset);
++        let edge = occupied.iter().fold(occupied[0].placed, |position, edge| {
++            position.max(edge.placed)
++        });
++        if child.follows_end() {
++            children.push(Placed::whole(edge, edge));
++            continue;
++        }
++        let mut position = match child.flow {
++            Flow::Positioned => positioned(child, node, start, region, &children),
++            Flow::Placeholder | Flow::Marker => Point {
++                offset: edge.offset + (child.start - flow),
++                ..edge
++            },
++            Flow::Normal if node.is_line => Point {
++                offset: edge.offset + (child.start - flow),
++                ..edge
++            },
++            Flow::Normal | Flow::Float => edge.skip(child.start - flow, region),
++        };
++        if child.flow == Flow::Float {
++            // <https://drafts.csswg.org/css2/#float-rules>
++            // A float does not start above an earlier one.
++            for (end, placed) in &floats.ends {
++                if *end <= child.start {
++                    position = position.max(placed.skip(child.start - *end, region));
++                }
++            }
++        } else if child.in_flow() &&
++            (child.clears || child.start - flow > child.margin.start.max(Au::zero())) &&
++            let Some(below) = floats.below(child.start)
++        {
++            position = edge.max(below);
++        }
++        let forced = child.is_content() &&
++            occupied.iter().any(|edge| {
++                edge.previous
++                    .is_some_and(|previous| previous.after.and(child.before) == Break::Forced)
++            });
++        if forced {
++            // <https://drafts.csswg.org/css-break-3/#break-margins>
++            // Keep the margin after a forced break.
++            position = edge.next_column(region);
++            position.offset += child.margin.start;
++        }
++        let mut trailing = if !child.in_flow() {
++            Trailing::NONE
++        } else if child.keep > index {
++            let last = &node.children[child.keep];
++            let head = last.head(capacity);
++            let mut size = last.start - child.end + head;
++            if following[child.keep].is_none() &&
++                head >= last.size() &&
++                size + trailing.size + child.unbreakable.min(child.size()) <= capacity
++            {
++                size += trailing.size;
++            }
++            Trailing { size, kept: true }
++        } else if following[index].is_none() {
++            trailing
++        } else {
++            Trailing::NONE
++        };
++        // Drop requirements that no column can satisfy.
++        if trailing.size <= Au::zero() ||
++            trailing.size + child.unbreakable.min(child.size()) > capacity
++        {
++            trailing = Trailing::NONE;
++        }
++        // <https://drafts.csswg.org/css-break-3/#possible-breaks>
++        // There is no break opportunity before the first child, unless
++        // there is a gap other than its margin.
++        let first = occupied.iter().all(|edge| edge.previous.is_none());
++        let can_break = !first ||
++            child.flow == Flow::Float ||
++            child.start - flow > child.margin.start.max(Au::zero());
++        if !forced &&
++            matches!(child.flow, Flow::Normal | Flow::Float) &&
++            !child.phantom &&
++            !(node.is_line && child.in_flow()) &&
++            can_break
++        {
++            let mut needed = needed(&node.children, index, capacity);
++            let size = child.size() + trailing.size;
++            if needed >= child.size() ||
++                (trailing.kept && size <= capacity && child.ending(capacity) >= child.size())
++            {
++                needed = needed.max(size);
++            }
++            position = position.make_room(needed, region);
++        }
++
++        let placed = place_beside(child, position, region, trailing, floats);
++        if child.in_flow() {
++            placed.stretch(region, &mut overflow);
++        }
++        match child.flow {
++            Flow::Normal if child.phantom => {
++                for edge in &mut lanes[child.tracks.clone()] {
++                    edge.flow = child.end;
++                    edge.placed = placed.end;
++                }
++            },
++            Flow::Normal => lanes[child.tracks.clone()].fill(Edge {
++                flow: child.end,
++                placed: placed.end,
++                previous: Some(child),
++            }),
++            Flow::Float => floats.push(child, placed.end),
++            _ => {},
++        }
++        children.push(placed);
++    }
++
++    let content_end = node.content_end();
++    let consumed = || start.advance_past(content_end - node.content_start(), region, &overflow);
++    if node.growth == Growth::Fixed {
++        let end = consumed();
++        return (children, end, overflow);
++    }
++    let mut end = start;
++    for edge in &lanes {
++        // Truncate the margin after the last child like any other.
++        let gap = content_end - edge.flow;
++        let margin = edge.previous.map_or(Au::zero(), |previous| {
++            gap.min(previous.margin.end.max(Au::zero()))
++        });
++        let after_margin = edge.placed.truncate(margin, region);
++        if node.growth == Growth::AtLeast {
++            end = end.max(after_margin);
++        } else {
++            end = end.max(after_margin.advance(gap - margin, region));
++        }
++    }
++    if node.growth == Growth::AtLeast {
++        end = end.max(consumed());
++    }
++    // A formatting context also encloses its floats.
++    if node.independent {
++        for &(float_end, placed) in &floats.ends {
++            if float_end <= content_end {
++                end = end.max(placed);
++            }
++        }
++    }
++    (children, end, overflow)
++}
++
++/// Creates the nodes for a fragment tree.
++struct Builder {
++    mode: WritingMode,
++}
++
++struct BoxInfo {
++    margin: LogicalSides<Au>,
++    decoration: LogicalSides<Au>,
++}
++
++impl BoxInfo {
++    fn new(fragment: &BoxFragment, mode: WritingMode) -> Self {
++        Self {
++            margin: LogicalSides::from_physical(&fragment.margin(), mode),
++            decoration: LogicalSides::from_physical(
++                &(fragment.padding() + fragment.border()),
++                mode,
++            ),
++        }
++    }
++}
++
++impl Builder {
++    fn same_block_direction(&self, mode: WritingMode) -> bool {
++        mode.block_start_physical_side() == self.mode.block_start_physical_side()
++    }
++
++    /// <https://drafts.csswg.org/css-break-3/#monolithic>
++    fn is_monolithic(&self, fragment: &BoxFragment) -> bool {
++        let style = fragment.style();
++        let flags = fragment.base.flags;
++        fragment.is_replaced() ||
++            !self.same_block_direction(style.writing_mode) ||
++            flags.intersects(
++                FragmentFlags::IS_WIDGET |
++                    FragmentFlags::IS_BUTTON |
++                    FragmentFlags::IS_SELECT_ELEMENT,
++            ) ||
++            fragment.specific_layout_info().is_some() ||
++            matches!(
++                style.get_box().display.inside(),
++                DisplayInside::Flex | DisplayInside::Grid
++            ) ||
++            style.has_containment(flags, Contain::BLOCK_SIZE) ||
++            style.establishes_scroll_container(flags)
++    }
++
++    /// How the size follows the content, and the largest border box.
++    fn growth(&self, style: &ComputedValues, node: &Node) -> (Growth, Au) {
++        let position = style.get_position();
++        let (size, min, max) = if self.mode.is_horizontal() {
++            (&position.height, &position.min_height, &position.max_height)
++        } else {
++            (&position.width, &position.min_width, &position.max_width)
++        };
++        if position_is_definite(size) {
++            return (Growth::Fixed, MAX_HEIGHT);
++        }
++        let (growth, min) = match min {
++            GenericSize::Auto => (Growth::Content, Some(Au::zero())),
++            GenericSize::LengthPercentage(min) => {
++                (Growth::AtLeast, min.0.to_length().map(Au::from))
++            },
++            _ => (Growth::AtLeast, None),
++        };
++        let max = match max {
++            GenericMaxSize::None => return (growth, MAX_HEIGHT),
++            GenericMaxSize::LengthPercentage(max) => max.0.to_length(),
++            _ => None,
++        };
++        let (Some(min), Some(max)) = (min, max.map(Au::from)) else {
++            return (Growth::AtLeast, MAX_HEIGHT);
++        };
++        let max = max.max(min);
++        let decoration = node.decoration.start + node.decoration.end;
++        let limit = if position.box_sizing == BoxSizing::BorderBox {
++            max.max(decoration)
++        } else {
++            max + decoration
++        };
++        (growth, limit)
++    }
++
++    fn children(&self, fragments: &[Fragment], size: LogicalVec2<Au>, origin: Au) -> Vec<Node> {
++        let mut nodes: Vec<Node> = fragments
++            .iter()
++            .enumerate()
++            .filter_map(|(index, fragment)| {
++                let rect = fragment
++                    .base()
++                    .map(|base| LogicalRect::from_physical(base.rect(), self.mode, size))
++                    .unwrap_or_else(LogicalRect::zero);
++                self.node(index, fragment, rect, origin)
++            })
++            .collect();
++        Self::keep_siblings(&mut nodes);
++        nodes
++    }
++
++    /// <https://drafts.csswg.org/css-break-3/#unforced-breaks>
++    /// Note which siblings to keep together.
++    fn keep_siblings(nodes: &mut [Node]) {
++        let mut lanes: SmallVec<[Option<usize>; 1]> = SmallVec::new();
++        for index in (0..nodes.len()).rev() {
++            nodes[index].keep = index;
++            if !nodes[index].in_flow() {
++                continue;
++            }
++            let tracks = nodes[index].tracks.clone();
++            if lanes.len() < tracks.end {
++                lanes.resize(tracks.end, None);
++            }
++            for lane in &mut lanes[tracks] {
++                if let Some(sibling) = lane.replace(index) &&
++                    nodes[index].after.and(nodes[sibling].before) == Break::Avoid
++                {
++                    nodes[index].keep = nodes[index].keep.max(nodes[sibling].keep);
++                }
++            }
++        }
++    }
++
++    fn node(
++        &self,
++        index: usize,
++        fragment: &Fragment,
++        rect: LogicalRect<Au>,
++        origin: Au,
++    ) -> Option<Node> {
++        let start = origin + rect.start_corner.block;
++        let node = Node::new(index, start, rect.size.block);
++        match fragment {
++            Fragment::Box(..) | Fragment::Float(..) | Fragment::LayoutRoot(..) => {
++                balance_with(fragment);
++                let inner = fragment.retrieve_box_fragment()?;
++                Some(self.box_node(node, matches!(fragment, Fragment::Float(..)), &inner, rect))
++            },
++            Fragment::Positioning(inner) => Some(self.positioning_node(node, inner, rect)),
++            Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted) => {
++                let hoisted = hoisted.borrow();
++                let position = &hoisted.original_static_position_rect;
++                let start = origin + position.rect.start_corner.block;
++                Some(Node {
++                    flow: Flow::Placeholder,
++                    has_placeholder: true,
++                    start,
++                    end: start,
++                    extent: start,
++                    ..node
++                })
++            },
++            Fragment::Text(..) | Fragment::Image(..) | Fragment::IFrame(..) => Some(Node {
++                monolithic: true,
++                unbreakable: node.size(),
++                ..node
++            }),
++        }
++    }
++
++    fn box_node(
++        &self,
++        mut node: Node,
++        float: bool,
++        fragment: &BoxFragment,
++        rect: LogicalRect<Au>,
++    ) -> Node {
++        let style = fragment.style();
++        let flags = fragment.base.flags;
++        let box_style = style.get_box();
++        let info = BoxInfo::new(fragment, self.mode);
++        if box_style.position.is_absolutely_positioned() {
++            node.flow = Flow::Positioned;
++        } else if float {
++            node.flow = Flow::Float;
++        } else if flags.contains(FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER) {
++            node.flow = Flow::Marker;
++        }
++        if box_style.position == Position::Relative {
++            node.relative = self.relative_offset(&style).block;
++        }
++        let content = node.start - node.relative;
++        node.start = content - info.decoration.block_start;
++        node.end = content + rect.size.block + info.decoration.block_end;
++        node.margin = LogicalSides1D::new(info.margin.block_start, info.margin.block_end);
++        node.decoration =
++            LogicalSides1D::new(info.decoration.block_start, info.decoration.block_end);
++        node.extent = node.end;
++        node.unbreakable = node.size();
++        node.clone = style.get_border().box_decoration_break == BoxDecorationBreak::Clone;
++        node.before = Break::new(box_style.break_before);
++        node.after = Break::new(box_style.break_after);
++        node.avoid_inside = matches!(
++            box_style.break_inside,
++            BreakWithin::Avoid | BreakWithin::AvoidColumn
++        );
++        node.clears = fragment
++            .block_level_layout_info
++            .as_ref()
++            .is_some_and(|info| info.clearance.is_some());
++        node.independent = matches!(node.flow, Flow::Positioned | Flow::Float) ||
++            flags.contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM) ||
++            !matches!(
++                box_style.display.inside(),
++                DisplayInside::Flow | DisplayInside::None
++            ) ||
++            style.establishes_block_formatting_context(flags, &style);
++        node.contained = style.has_containment(flags, Contain::LAYOUT);
++        (node.growth, node.limit) = self.growth(&style, &node);
++        node.border_box =
++            node.growth == Growth::Fixed && style.get_position().box_sizing == BoxSizing::BorderBox;
++        if node.flow == Flow::Positioned {
++            let insets = style.box_offsets(self.mode);
++            match (insets.block_start.is_auto(), insets.block_end.is_auto()) {
++                (true, false) => node.anchor = Anchor::End,
++                (false, false) => node.fills = node.growth != Growth::Fixed,
++                (true, true) => node.is_static = true,
++                _ => {},
++            }
++        }
++        let overflow = style.effective_overflow(flags);
++        let block_overflow = if self.mode.is_horizontal() {
++            overflow.y
++        } else {
++            overflow.x
++        };
++        node.clips = block_overflow != Overflow::Visible;
++        node.monolithic = node.flow == Flow::Marker || self.is_monolithic(fragment);
++        if node.monolithic {
++            node.has_placeholder = has_placeholder(&fragment.children);
++            return node;
++        }
++        node.children = self.children(&fragment.children, rect.size, content);
++        // A box does not grow for content that already sticks out of it.
++        let overflows = node
++            .children
++            .iter()
++            .any(|child| child.in_flow() && child.end > node.content_end() + Au(1));
++        if overflows {
++            node.growth = Growth::Fixed;
++        }
++        if is_inline_box(fragment) {
++            return self.line_node(node, &fragment.children);
++        }
++        if fragment
++            .children
++            .iter()
++            .any(|child| matches!(child, Fragment::Positioning(line) if line.is_line_box()))
++        {
++            self.keep_lines(&mut node.children, &style);
++        }
++        self.finish(node)
++    }
++
++    /// Part of a line that contains a block or a float.
++    fn line_node(&self, mut node: Node, fragments: &[Fragment]) -> Node {
++        if wraps_block(fragments) {
++            node.phantom = false;
++            node.growth = Growth::Content;
++            // The margin before the block can be truncated like any other.
++            if let Some(first) = node.children.iter().find(|child| child.is_content()) &&
++                first.margin.start > Au::zero() &&
++                first.start - node.start == first.margin.start
++            {
++                node.margin.start = first.margin.start;
++                node.inset = first.margin.start;
++                node.start = first.start;
++            }
++            // The line has the size of a strut. The next line follows the block.
++            let children = || node.children.iter().filter(|child| child.in_flow());
++            node.end = children().map(|child| child.end).max().unwrap_or(node.end);
++            node.end += node.decoration.end;
++            node.extent = node.end;
++        } else {
++            // Its floats and positioned boxes can break, but the line cannot.
++            node.avoid_inside = true;
++            node.is_line = true;
++        }
++        // Without floats and positioned boxes nothing in the line can break.
++        let monolithic = node.is_line &&
++            node.children.iter().all(|child| match child.flow {
++                Flow::Placeholder => true,
++                _ => child.in_flow() && child.monolithic,
++            });
++        Node {
++            monolithic,
++            ..self.finish(node)
++        }
++    }
++
++    /// Summarize the children for the passes that follow.
++    fn finish(&self, mut node: Node) -> Node {
++        node.has_placeholder = node.children.iter().any(|child| child.has_placeholder);
++        node.has_float = node
++            .children
++            .iter()
++            .any(|child| child.flow == Flow::Float || (child.has_float && !child.independent));
++        let own = (node.before, node.after);
++        let mut extent = node.end;
++        let mut rise = Au::zero();
++        let mut unbreakable = Au::zero();
++        let mut forced = false;
++        for child in &node.children {
++            extent = extent.max(child.extent + child.relative.max(Au::zero()));
++            let top = match child.flow {
++                Flow::Positioned => child.start - child.rise,
++                _ if child.rise > Au::zero() => child.start - child.rise,
++                _ => node.start,
++            };
++            rise = rise.max(node.start - top);
++            if !matches!(child.flow, Flow::Placeholder | Flow::Marker) {
++                forced |= child.forced_inside;
++                let mut height = child.unbreakable;
++                if child.flow == Flow::Float && height >= child.size() {
++                    // The margins of a float do not collapse or go away.
++                    height += child.margin.start + child.margin.end;
++                }
++                unbreakable = unbreakable.max(height);
++            }
++        }
++        // <https://drafts.csswg.org/css-break-3/#break-between>
++        // Propagate breaks at the edges of the content to this box.
++        match &node.arrangement {
++            Arrangement::Lanes(count) => {
++                let mut lanes: SmallVec<[Option<&Node>; 1]> = SmallVec::from_elem(None, *count);
++                for (index, child) in node.children.iter().enumerate() {
++                    if !child.in_flow() {
++                        continue;
++                    }
++                    for previous in &mut lanes[child.tracks.clone()] {
++                        match previous {
++                            Some(previous) => {
++                                forced |= previous.after.and(child.before) == Break::Forced
++                            },
++                            None => node.before = node.before.and(child.before),
++                        }
++                        *previous = Some(child);
++                    }
++                    if child.keep > index {
++                        let last = &node.children[child.keep];
++                        unbreakable = unbreakable.max(
++                            last.start - child.end +
++                                child.ending(MAX_HEIGHT) +
++                                last.head(MAX_HEIGHT),
++                        );
++                    }
++                }
++                for last in lanes.iter().flatten() {
++                    node.after = node.after.and(last.after);
++                }
++            },
++        }
++        if !node.clips {
++            node.extent = extent;
++            node.rise = rise;
++        }
++        node.forced_inside = forced;
++        if node.contained {
++            (node.before, node.after) = own;
++        }
++        node.monolithic = false;
++        let decoration = if node.clone {
++            node.decoration.start + node.decoration.end
++        } else {
++            Au::zero()
++        };
++        node.unbreakable = if node.avoid_inside && !forced {
++            node.size().max(unbreakable)
++        } else {
++            (unbreakable + decoration)
++                .max(node.tail(MAX_HEIGHT))
++                .max(node.head(MAX_HEIGHT))
++        };
++        node
++    }
++
++    fn positioning_node(
++        &self,
++        mut node: Node,
++        fragment: &PositioningFragment,
++        rect: LogicalRect<Au>,
++    ) -> Node {
++        node.has_placeholder = has_placeholder(&fragment.children);
++        node.phantom = fragment.is_line_box() && node.size().is_zero();
++        // A line is monolithic unless it only wraps a block.
++        // Floats in a line are part of a parallel flow.
++        if fragment.is_line_box() && !wraps_flow(&fragment.children) {
++            return node;
++        }
++        node.children = self.children(&fragment.children, rect.size, node.start);
++        if fragment.is_line_box() {
++            return self.line_node(node, &fragment.children);
++        }
++        self.finish(node)
++    }
++
++    /// <https://drafts.csswg.org/css-position-3/#relpos-insets>
++    /// The offset is already part of the position in the fragment tree.
++    fn relative_offset(&self, style: &ComputedValues) -> LogicalVec2<Au> {
++        let insets = style.box_offsets(self.mode);
++        let length = |value: crate::geom::LengthPercentageOrAuto<'_>| {
++            value.non_auto().and_then(|value| value.to_length())
++        };
++        let offset = |start, end| {
++            if let Some(start) = length(start) {
++                start.into()
++            } else if let Some(end) = length(end) {
++                -Au::from(end)
++            } else {
++                Au::zero()
++            }
++        };
++        LogicalVec2 {
++            inline: offset(insets.inline_start, insets.inline_end),
++            block: offset(insets.block_start, insets.block_end),
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-break-3/#widows-orphans>
++    /// Keep the first and last lines of a paragraph together.
++    fn keep_lines(&self, nodes: &mut [Node], style: &ComputedValues) {
++        let text = style.get_inherited_text();
++        let orphans = text.orphans.0 as usize;
++        let widows = text.widows.0 as usize;
++        let lines: Vec<usize> = (0..nodes.len())
++            // Phantom lines do not count.
++            .filter(|&index| nodes[index].in_flow() && nodes[index].size() > Au::zero())
++            .collect();
++        for (position, pair) in lines.windows(2).enumerate() {
++            let before = position + 1;
++            let after = lines.len() - before;
++            if before < orphans || after < widows {
++                nodes[pair[0]].after = nodes[pair[0]].after.and(Break::Avoid);
++            }
++        }
++        Self::keep_siblings(nodes);
++    }
++}
++
++const MAX_HEIGHT: Au = Au(app_units::MAX_AU.0 / 2);
++
++fn position_is_definite(size: &style::values::computed::Size) -> bool {
++    matches!(size, GenericSize::LengthPercentage(_))
++}
++
++/// The position of the breaks depends on this box, and only the original can
++/// be laid out on its own.
++fn balance_with(fragment: &Fragment) {
++    if let Fragment::LayoutRoot(root) = fragment {
++        root.fragment.borrow_mut().affects_column_balance = true;
++    }
++}
++
++fn has_placeholder(children: &[Fragment]) -> bool {
++    children.iter().any(|child| match child {
++        Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => true,
++        _ => child
++            .children()
++            .is_some_and(|children| has_placeholder(&children)),
++    })
++}
++
++/// Whether a line contains a block, a float or a positioned box, directly
++/// or in inline boxes.
++fn wraps_flow(children: &[Fragment]) -> bool {
++    children.iter().any(|child| {
++        matches!(child, Fragment::Float(_) | Fragment::LayoutRoot(_)) ||
++            matches!(child, Fragment::Box(inner)
++                if inner.style().get_box().position.is_absolutely_positioned()) ||
++            has_inner(child, wraps_flow)
++    }) || wraps_block(children)
++}
++
++/// Anonymous blocks have the initial `display`.
++fn is_inline_box(fragment: &BoxFragment) -> bool {
++    let style = fragment.style();
++    style.is_inline_box(fragment.base.flags) &&
++        style.pseudo() != Some(PseudoElement::ServoAnonymousBox)
++}
++
++fn has_inner(fragment: &Fragment, test: fn(&[Fragment]) -> bool) -> bool {
++    matches!(fragment, Fragment::Box(inner)
++        if is_inline_box(inner) && test(&inner.children))
++}
++
++fn wraps_block(children: &[Fragment]) -> bool {
++    children.iter().any(|child| match child {
++        Fragment::Box(inner) => {
++            let style = inner.style();
++            if is_inline_box(inner) {
++                wraps_block(&inner.children)
++            } else {
++                !style.is_atomic_inline_level(inner.base.flags) &&
++                    !style.get_box().position.is_absolutely_positioned()
++            }
++        },
++        _ => false,
++    })
++}
++
++/// A fragment in a column. The block position is relative to the column.
++struct Piece {
++    column: i32,
++    child: FragmentAndLogicalRect,
++}
++
++/// Turns positions into fragments.
++struct Slicer {
++    mode: WritingMode,
++    /// The pieces of each positioned box, for use by its placeholder.
++    positioned: FxHashMap<*const BoxFragment, Vec<(i32, ArcRefCell<HoistedSharedFragment>)>>,
++    /// The last column of the positioned box that is being split.
++    last_piece: Option<i32>,
++    /// How far each unresolved static position moved.
++    moved: Vec<Moved>,
++}
++
++/// The static position of a box that is not laid out yet.
++#[derive(Clone)]
++pub(super) struct Moved {
++    pub hoisted: ArcRefCell<HoistedSharedFragment>,
++    pub column: i32,
++    /// The position relative to the column, and before breaking.
++    pub position: LogicalVec2<Au>,
++    pub original: LogicalVec2<Au>,
++}
++
++impl Slicer {
++    fn logical_rect(&self, fragment: &Fragment, size: LogicalVec2<Au>) -> LogicalRect<Au> {
++        fragment
++            .base()
++            .map(|base| LogicalRect::from_physical(base.rect(), self.mode, size))
++            .unwrap_or_else(LogicalRect::zero)
++    }
++
++    /// Append the pieces of a fragment, in the order of their columns.
++    fn slice(
++        &mut self,
++        fragment: &Fragment,
++        node: &Node,
++        placed: &Placed,
++        rect: LogicalRect<Au>,
++        region: Region,
++        output: &mut Vec<Piece>,
++    ) {
++        if let Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted) = fragment {
++            self.placeholder(hoisted, placed.start, node.start, output);
++            return;
++        }
++        if node.flow == Flow::Positioned {
++            self.positioned_box(fragment, node, placed, rect, region, None, output);
++            return;
++        }
++        if placed.whole {
++            // Nothing inside has moved relative to this fragment.
++            let mut rect = rect;
++            let moved = placed.start.offset - node.start;
++            rect.start_corner.block =
++                placed.start.offset + node.decoration.start + node.relative - node.inset;
++            let mut fragment = fragment.clone();
++            if node.has_placeholder {
++                fragment = self.substitute(&fragment, placed.start.column, moved, node, output);
++            }
++            output.push(Piece {
++                column: placed.start.column,
++                child: FragmentAndLogicalRect::new(fragment, rect),
++            });
++            return;
++        }
++        match fragment {
++            Fragment::Box(inner) => {
++                for (column, piece, rect) in
++                    self.box_pieces(inner, node, placed, rect, region, output)
++                {
++                    output.push(Piece {
++                        column,
++                        child: FragmentAndLogicalRect::new(Fragment::Box(piece), rect),
++                    });
++                }
++            },
++            Fragment::Float(inner) => {
++                for (column, piece, rect) in
++                    self.box_pieces(inner, node, placed, rect, region, output)
++                {
++                    output.push(Piece {
++                        column,
++                        child: FragmentAndLogicalRect::new(Fragment::Float(piece), rect),
++                    });
++                }
++            },
++            Fragment::Positioning(inner) => {
++                let mut columns = Columns::new(node, placed, region);
++                self.children(
++                    &inner.children,
++                    node,
++                    placed,
++                    rect.size,
++                    region,
++                    &mut columns,
++                );
++                output.append(&mut columns.outside);
++                for column in columns.range() {
++                    let edges = columns.edges.get(column);
++                    let children = columns.take(column, edges.start);
++                    let mut rect = rect;
++                    rect.start_corner.block = edges.start + node.relative;
++                    rect.size.block = edges.end - edges.start;
++                    let children = self.settle(children, rect.size);
++                    let piece = inner.piece(rect.size.to_physical_size(self.mode), children);
++                    output.push(Piece {
++                        column,
++                        child: FragmentAndLogicalRect::new(Fragment::Positioning(piece), rect),
++                    });
++                }
++            },
++            _ => unreachable!("Only boxes and lines are split"),
++        }
++    }
++
++    fn children(
++        &mut self,
++        fragments: &[Fragment],
++        node: &Node,
++        placed: &Placed,
++        size: LogicalVec2<Au>,
++        region: Region,
++        columns: &mut Columns,
++    ) {
++        let mut pieces = Vec::new();
++        // Split positioned boxes first. Their placeholders come later in
++        // the tree order of the descendants, or inside of a positioned
++        // sibling that was laid out before them.
++        let mut positioned = Vec::new();
++        for (child, position) in node.children.iter().zip(&placed.children).rev() {
++            if child.flow == Flow::Positioned {
++                let fragment = &fragments[child.index];
++                let rect = self.logical_rect(fragment, size);
++                // Clipped content does not continue past the end of the box.
++                let clip = node.clips.then(|| columns.range());
++                let output = &mut positioned;
++                self.positioned_box(fragment, child, position, rect, region, clip, output);
++            }
++        }
++        let mut in_order: Vec<_> = node.children.iter().zip(&placed.children).collect();
++        in_order.sort_by_key(|(child, _)| child.index);
++        for (child, position) in in_order {
++            if child.flow != Flow::Positioned {
++                let fragment = &fragments[child.index];
++                let rect = self.logical_rect(fragment, size);
++                self.slice(fragment, child, position, rect, region, &mut pieces);
++            }
++        }
++        pieces.extend(positioned.into_iter().rev());
++        columns.fill(pieces);
++    }
++
++    /// <https://drafts.csswg.org/css-break-3/#break-decoration>
++    fn box_pieces(
++        &mut self,
++        original: &Arc<BoxFragment>,
++        node: &Node,
++        placed: &Placed,
++        rect: LogicalRect<Au>,
++        region: Region,
++        output: &mut Vec<Piece>,
++    ) -> Vec<(i32, Arc<BoxFragment>, LogicalRect<Au>)> {
++        let mut columns = Columns::new(node, placed, region);
++        let content = content_region(node, placed.start, region);
++        self.children(
++            &original.children,
++            node,
++            placed,
++            rect.size,
++            content,
++            &mut columns,
++        );
++        output.append(&mut columns.outside);
++        let margin = LogicalSides::from_physical(&original.margin(), self.mode);
++        let padding = LogicalSides::from_physical(&original.padding(), self.mode);
++        let border = LogicalSides::from_physical(&original.border(), self.mode);
++        let consumed = columns.edges.consumed();
++        let size = consumed.last().copied().unwrap_or_default();
++        let mut pieces = Vec::with_capacity(columns.pieces.len());
++        for column in columns.range() {
++            let first = column == placed.start.column;
++            let last = column == placed.end.column;
++            let overflow = column > placed.end.column || column < placed.start.column;
++            let slice = |mut sides: LogicalSides<Au>, clone: bool| {
++                if overflow || !(first || clone) {
++                    sides.block_start = Au::zero();
++                }
++                if overflow || !(last || clone) {
++                    sides.block_end = Au::zero();
++                }
++                sides
++            };
++            let margin = slice(margin, false);
++            let padding = slice(padding, node.clone);
++            let border = slice(border, node.clone);
++            let edges = columns.edges.get(column);
++            let start = edges.start + padding.block_start + border.block_start;
++            let end = edges.end - padding.block_end - border.block_end;
++            let children = columns.take(column, start);
++            let mut rect = rect;
++            rect.start_corner.block = start + node.relative;
++            rect.size.block = (end - start).max(Au::zero());
++            let children = self.settle(children, rect.size);
++            let piece = original.piece(
++                rect.size.to_physical_size(self.mode),
++                PhysicalBoxSides::from_logical(padding, border, margin, self.mode),
++                children,
++                None,
++            );
++            if !node.clone && !overflow && !(first && last) {
++                let before = consumed[(column - placed.start.column) as usize];
++                piece.set_unbroken(original, before, size, self.mode);
++            }
++            pieces.push((column, Arc::new(piece), rect));
++        }
++        pieces
++    }
++
++    /// Fragments are shared with the layout cache. Only replace the ones
++    /// that have a new position in their parent.
++    fn settle(&self, children: FragmentChildren, size: LogicalVec2<Au>) -> Vec<Fragment> {
++        children
++            .0
++            .into_iter()
++            .map(|child| {
++                let rect = child.logical_rect.to_physical(self.mode, size);
++                let fragment = child.fragment;
++                if fragment.base().is_none_or(|base| base.rect() == rect) {
++                    return fragment;
++                }
++                let fragment = match fragment {
++                    Fragment::Box(inner) if !is_new(&inner) => {
++                        Fragment::Box(Arc::new(inner.moved_piece()))
++                    },
++                    Fragment::Float(inner) if !is_new(&inner) => {
++                        Fragment::Float(Arc::new(inner.moved_piece()))
++                    },
++                    Fragment::Positioning(inner) => {
++                        let size = inner.base.rect().size;
++                        Fragment::Positioning(inner.piece(size, inner.children.clone()))
++                    },
++                    Fragment::Box(..) | Fragment::Float(..) => fragment,
++                    // Text and images only move with the line around them.
++                    fragment => return fragment,
++                };
++                if let Some(base) = fragment.base() {
++                    base.set_rect(rect);
++                }
++                fragment
++            })
++            .collect()
++    }
++
++    /// Paint each piece of a positioned box inside the matching
++    /// piece of its containing block.
++    fn positioned_box(
++        &mut self,
++        fragment: &Fragment,
++        node: &Node,
++        placed: &Placed,
++        rect: LogicalRect<Au>,
++        region: Region,
++        clip: Option<Range<i32>>,
++        output: &mut Vec<Piece>,
++    ) {
++        let Some(original) = fragment.retrieve_box_fragment().map(|inner| inner.clone()) else {
++            return;
++        };
++        let pieces = if placed.whole {
++            let mut rect = rect;
++            rect.start_corner.block = placed.start.offset + node.decoration.start;
++            let column = placed.start.column;
++            let moved = placed.start.offset - node.start;
++            let piece = if node.has_placeholder &&
++                let Fragment::Box(piece) = self.substitute(
++                    &Fragment::Box(original.clone()),
++                    column,
++                    moved,
++                    node,
++                    output,
++                ) &&
++                is_new(&piece)
++            {
++                piece
++            } else {
++                Arc::new(original.moved_piece())
++            };
++            vec![(column, piece, rect)]
++        } else {
++            let last = if node.clips {
++                placed.end.column
++            } else {
++                placed.last
++            };
++            let outer = self.last_piece.replace(last);
++            let pieces = self.box_pieces(&original, node, placed, rect, region, output);
++            self.last_piece = outer;
++            pieces
++        };
++        let mut hoisted = Vec::with_capacity(pieces.len());
++        for (column, piece, rect) in pieces {
++            if clip.as_ref().is_some_and(|clip| !clip.contains(&column)) {
++                continue;
++            }
++            let mut shared = HoistedSharedFragment::new(Default::default());
++            shared.fragment = Some(Fragment::Box(piece.clone()));
++            hoisted.push((column, ArcRefCell::new(shared)));
++            output.push(Piece {
++                column,
++                child: FragmentAndLogicalRect::new(Fragment::Box(piece), rect),
++            });
++        }
++        self.positioned.insert(Arc::as_ptr(&original), hoisted);
++    }
++
++    fn placeholder(
++        &mut self,
++        hoisted: &ArcRefCell<HoistedSharedFragment>,
++        position: Point,
++        start: Au,
++        output: &mut Vec<Piece>,
++    ) {
++        let piece = |column, hoisted| Piece {
++            column,
++            child: FragmentAndLogicalRect::new(
++                Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted),
++                LogicalRect::zero(),
++            ),
++        };
++        let shared = hoisted.borrow();
++        let original = match &shared.fragment {
++            Some(Fragment::Box(original)) => Arc::as_ptr(original),
++            _ => ptr::null(),
++        };
++        if let Some(positioned) = self.positioned.get(&original) {
++            output.extend(
++                positioned
++                    .iter()
++                    .map(|(column, shared)| piece(*column, shared.clone())),
++            );
++            return;
++        }
++        if shared.fragment.is_none() {
++            let at = |block| LogicalVec2 {
++                inline: Au::zero(),
++                block,
++            };
++            self.moved.push(Moved {
++                hoisted: hoisted.clone(),
++                column: position.column,
++                position: at(position.offset),
++                original: at(start),
++            });
++        }
++        // Paint all pieces of a positioned box before its descendants. This
++        // does not affect the containing block, which is further out.
++        let column = match self.last_piece {
++            Some(last) if shared.fragment.is_none() => last,
++            _ => position.column,
++        };
++        output.push(piece(column, hoisted.clone()));
++    }
++
++    /// Replace the placeholders inside a fragment that stays in one piece.
++    fn substitute(
++        &mut self,
++        fragment: &Fragment,
++        column: i32,
++        moved: Au,
++        node: &Node,
++        output: &mut Vec<Piece>,
++    ) -> Fragment {
++        // The position of the content box in the unbroken flow.
++        let origin = node.content_start() + node.relative - node.inset;
++        self.substitute_in(fragment, column, moved, origin, output)
++            .unwrap_or_else(|| fragment.clone())
++    }
++
++    fn substitute_in(
++        &mut self,
++        fragment: &Fragment,
++        column: i32,
++        moved: Au,
++        origin: Au,
++        output: &mut Vec<Piece>,
++    ) -> Option<Fragment> {
++        let children = fragment.children()?;
++        if !has_placeholder(&children) {
++            return None;
++        }
++        let parent_size = LogicalVec2::from_physical_size(&fragment.base()?.rect().size, self.mode);
++        let mut replaced = false;
++        let mut new = Vec::with_capacity(children.len());
++        for child in children.iter() {
++            if let Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted) = child {
++                let start = origin +
++                    hoisted
++                        .borrow()
++                        .original_static_position_rect
++                        .rect
++                        .start_corner
++                        .block;
++                let position = Point {
++                    column,
++                    offset: start + moved,
++                };
++                let mut pieces = Vec::new();
++                self.placeholder(hoisted, position, start, &mut pieces);
++                for piece in pieces {
++                    replaced |= !matches!(
++                        &piece.child.fragment,
++                        Fragment::AbsoluteOrFixedPositionedPlaceholder(other)
++                            if ArcRefCell::ptr_eq(other, hoisted)
++                    );
++                    if piece.column == column {
++                        new.push(piece.child.fragment);
++                    } else {
++                        output.push(piece);
++                    }
++                }
++                continue;
++            }
++            let start = child.base().map_or(Au::zero(), |base| {
++                LogicalRect::from_physical(base.rect(), self.mode, parent_size)
++                    .start_corner
++                    .block
++            });
++            match self.substitute_in(child, column, moved, origin + start, output) {
++                Some(child) => {
++                    replaced = true;
++                    new.push(child);
++                },
++                None => new.push(child.clone()),
++            }
++        }
++        drop(children);
++        if !replaced {
++            return None;
++        }
++        Some(match fragment {
++            Fragment::Box(inner) => Fragment::Box(Arc::new(inner.with_new_children(new))),
++            Fragment::Float(inner) => Fragment::Float(Arc::new(inner.with_new_children(new))),
++            Fragment::Positioning(inner) => {
++                let piece = inner.piece(inner.base.rect().size, new);
++                piece.base.set_rect(inner.base.rect());
++                Fragment::Positioning(piece)
++            },
++            _ => return None,
++        })
++    }
++}
++
++/// Whether this slicer made the fragment. Nothing else uses it, unlike the
++/// ones in the layout cache. Older pieces stay inside a monolithic box.
++fn is_new(fragment: &BoxFragment) -> bool {
++    fragment
++        .base
++        .flags
++        .contains(FragmentFlags::IS_COLUMN_FRAGMENT)
++}
++
++/// Where the pieces of a box start and end.
++struct PieceEdges {
++    overflow: Vec<(i32, Au)>,
++    start: Point,
++    end: Point,
++    region: Region,
++}
++
++impl PieceEdges {
++    fn new(placed: &Placed, region: Region) -> Self {
++        Self {
++            overflow: placed.overflow.clone(),
++            start: placed.start,
++            end: placed.end,
++            region,
++        }
++    }
++
++    /// The border edges of the piece in a column.
++    fn get(&self, column: i32) -> LogicalSides1D<Au> {
++        let start = if column <= self.start.column {
++            self.start.offset
++        } else {
++            self.region.start
++        };
++        let end = if column > self.end.column || column < self.start.column {
++            // Only the overflow continues, in an empty box.
++            start
++        } else if column == self.end.column {
++            self.end.offset
++        } else {
++            self.overflow
++                .iter()
++                .find(|(other, _)| *other == column)
++                .map_or(self.region.end(column), |(_, end)| {
++                    self.region.end(column).max(*end)
++                })
++        };
++        LogicalSides1D::new(start, end.max(start))
++    }
++
++    /// The size of the pieces before each column, and then of all of them.
++    fn consumed(&self) -> Vec<Au> {
++        let mut consumed = vec![Au::zero()];
++        let mut size = Au::zero();
++        for column in self.start.column..=self.end.column {
++            let edges = self.get(column);
++            size += edges.end - edges.start;
++            consumed.push(size);
++        }
++        consumed
++    }
++}
++
++/// The children of each piece of a box.
++struct Columns {
++    edges: PieceEdges,
++    /// The first column with a piece.
++    first: i32,
++    pieces: Vec<FragmentChildren>,
++    /// Placeholders for columns that this box does not reach.
++    outside: Vec<Piece>,
++}
++
++impl Columns {
++    fn new(node: &Node, placed: &Placed, region: Region) -> Self {
++        let mut first = placed.start.column;
++        let mut last = placed.end.column;
++        for (child, placed) in node.children.iter().zip(&placed.children) {
++            if !node.clips && !matches!(child.flow, Flow::Placeholder) {
++                first = first.min(placed.first);
++                last = last.max(placed.last);
++            }
++        }
++        Self {
++            edges: PieceEdges::new(placed, region),
++            first,
++            pieces: vec![FragmentChildren::default(); (last - first).max(0) as usize + 1],
++            outside: Vec::new(),
++        }
++    }
++
++    fn range(&self) -> std::ops::Range<i32> {
++        self.first..self.first + self.pieces.len() as i32
++    }
++
++    fn fill(&mut self, pieces: Vec<Piece>) {
++        for piece in pieces {
++            if self.range().contains(&piece.column) {
++                self.pieces[(piece.column - self.first) as usize]
++                    .0
++                    .push(piece.child);
++            } else if matches!(
++                piece.child.fragment,
++                Fragment::AbsoluteOrFixedPositionedPlaceholder(_)
++            ) {
++                self.outside.push(piece);
++            }
++        }
++    }
++
++    /// Make positions relative to the content box of the piece.
++    fn take(&mut self, column: i32, content_start: Au) -> FragmentChildren {
++        let mut children = std::mem::take(&mut self.pieces[(column - self.first) as usize]);
++        for child in &mut children.0 {
++            child.logical_rect.start_corner.block -= content_start;
++        }
++        children
++    }
++}
++
++/// The content of a multicol row, ready to break at any height.
++#[derive(Debug)]
++pub(super) struct BreakTree {
++    mode: WritingMode,
++    root: Node,
++}
++
++pub(super) struct BrokenContent {
++    /// The last column with content.
++    pub last: i32,
++    /// Fragments and the column of each, relative to the column.
++    pub fragments: Vec<(i32, FragmentAndLogicalRect)>,
++    pub moved: Vec<Moved>,
++}
++
++impl BreakTree {
++    /// A single box or line that cannot break stays where it is.
++    pub(super) fn can_break(&self) -> bool {
++        let children = &self.root.children;
++        self.root.has_placeholder ||
++            children.len() > 1 ||
++            children.iter().any(|child| !child.monolithic)
++    }
++
++    pub(super) fn is_forced(&self) -> bool {
++        self.root.forced_inside
++    }
++
++    pub(super) fn new(
++        style: &ComputedValues,
++        fragments: &FragmentChildren,
++        content_size: Au,
++        lines: bool,
++    ) -> Self {
++        let mode = style.writing_mode;
++        let builder = Builder { mode };
++        let mut children: Vec<Node> = fragments
++            .0
++            .iter()
++            .enumerate()
++            .filter_map(|(index, child)| {
++                builder.node(index, &child.fragment, child.logical_rect, Au::zero())
++            })
++            .collect();
++        if lines {
++            builder.keep_lines(&mut children, style);
++        } else {
++            Builder::keep_siblings(&mut children);
++        }
++        let mut root = Node::new(0, Au::zero(), content_size);
++        root.independent = true;
++        root.children = children;
++        let root = builder.finish(root);
++        Self { mode, root }
++    }
++
++    fn place(&self, region: Region) -> Placed {
++        let start = Point {
++            column: 0,
++            offset: region.start,
++        };
++        let floats = &mut Floats::default();
++        let (children, end, overflow) =
++            place_children(&self.root, start, region, Trailing::NONE, floats);
++        let last = children.iter().map(|child| child.last).max().unwrap_or(0);
++        Placed {
++            start,
++            end,
++            first: 0,
++            last,
++            whole: false,
++            overflow,
++            children,
++        }
++    }
++
++    /// The final position of the content, in a reasonable number of pieces.
++    fn place_final(&self, height: Au) -> (Region, Placed) {
++        let mut region = Region::new(height);
++        let placed = self.place(region);
++        let extra = placed.extra_pieces();
++        if extra <= MAX_PIECES {
++            return (region, placed);
++        }
++        region.last = (placed.last as usize * MAX_PIECES / extra) as i32;
++        (region, self.place(region))
++    }
++
++    /// <https://drafts.csswg.org/css-multicol-1/#cf>
++    /// The height of columns that nothing limits.
++    pub(super) fn extent(&self) -> Au {
++        self.root.extent
++    }
++
++    /// Find the smallest height that fits the content in the columns.
++    pub(super) fn balance(&self, count: i32) -> Au {
++        let high = self.root.extent;
++        if count == 1 && !self.root.forced_inside {
++            return high;
++        }
++        // Forced breaks can require more columns than specified.
++        let limit = count.max(self.place(Region::new(high.max(Au(1)))).last + 1);
++        // The margin of the first box cannot be discarded.
++        let first = self.root.head(MAX_HEIGHT);
++        let low = self.root.unbreakable.max(first).max(Au(1)).min(high);
++        // No break truncates the margin after the last box.
++        let margin = self
++            .root
++            .children
++            .iter()
++            .rposition(|child| child.is_content())
++            .map(|index| {
++                let last = &self.root.children[index];
++                let gap = self.root.content_end() - last.end;
++                (index, gap.min(last.margin.end))
++            })
++            .filter(|(_, margin)| *margin > Au::zero());
++        smallest_height(low, high, high / limit, |height| {
++            let region = Region::new(height);
++            let placed = self.place(region);
++            if placed.last >= limit {
++                return None;
++            }
++            let used = placed.used(&(0..limit), height);
++            let Some((index, margin)) = margin else {
++                return Some(used);
++            };
++            let end = placed.children[index].end;
++            if end.column + 1 < limit {
++                return Some(used);
++            }
++            end.fits(margin, region)
++                .then(|| used.max(end.offset + margin))
++        })
++    }
++
++    pub(super) fn split(&self, fragments: &[FragmentAndLogicalRect], height: Au) -> BrokenContent {
++        let (region, placed) = self.place_final(height);
++        let mut slicer = Slicer {
++            mode: self.mode,
++            positioned: Default::default(),
++            last_piece: None,
++            moved: Vec::new(),
++        };
++        let mut pieces = Vec::with_capacity(fragments.len());
++        for (node, position) in self.root.children.iter().zip(&placed.children) {
++            let child = &fragments[node.index];
++            slicer.slice(
++                &child.fragment,
++                node,
++                position,
++                child.logical_rect,
++                region,
++                &mut pieces,
++            );
++        }
++        BrokenContent {
++            last: placed.last,
++            fragments: pieces
++                .into_iter()
++                .map(|piece| (piece.column, piece.child))
++                .collect(),
++            moved: slicer.moved,
++        }
++    }
++
++    /// Where a block position in the unbroken flow ends up.
++    pub(super) fn locate(&self, height: Au, position: Au) -> (i32, Au) {
++        let (_, placed) = self.place_final(height);
++        let mut nodes = &self.root.children;
++        let mut children = &placed.children;
++        let mut found = (Au::zero(), placed.start);
++        loop {
++            let Some(index) = nodes
++                .iter()
++                .rposition(|node| node.in_flow() && node.start <= position)
++            else {
++                break;
++            };
++            found = (nodes[index].start, children[index].start);
++            nodes = &nodes[index].children;
++            children = &children[index].children;
++            if children.is_empty() {
++                break;
++            }
++        }
++        (found.1.column, found.1.offset + position - found.0)
++    }
++}
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index 5ace7b6bb0021c5097ec71244e3ad87fcd8a4679..e661dc9a09fe48bb1de539e8de8f597c97029fac 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -62,6 +62,7 @@ use crate::style_ext::{
+ mod columns;
+ mod construct;
+ pub mod float;
++mod fragmentation;
+ pub mod inline;
+ mod root;
+ mod same_formatting_context_block;
+@@ -661,18 +662,16 @@ impl BlockFormattingContext {
+             clearance.unwrap_or_default();
+ 
+         let content_block_size = if let Some(columns) = columns.as_mut().filter(|_| !has_spanners) {
+-            let (height, gaps) = match self.contents {
+-                BlockContainer::InlineFormattingContext(_) => {
+-                    columns.place_lines(containing_block, &mut flow_layout, content_block_size)
+-                },
+-                BlockContainer::BlockLevelBoxes(_) => columns.place_blocks(
+-                    containing_block,
+-                    &mut flow_layout,
+-                    content_block_size,
+-                    containing_block.style.get_column().column_fill,
+-                ),
+-            };
+-            columns.record_rows(Au::zero(), height, gaps, true)
++            columns.place(
++                containing_block,
++                &mut flow_layout,
++                content_block_size,
++                containing_block.style.get_column().column_fill,
++                matches!(self.contents, BlockContainer::InlineFormattingContext(_)),
++                Au::zero(),
++                true,
++                positioning_context,
++            )
+         } else {
+             content_block_size
+         };
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index 85f41fc0e7127cf771ead3c599bf38c067137eb3..61011734776df44891d3be851516196104022d9b 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -114,6 +114,9 @@ pub(crate) struct BoxFragmentRareData {
+     /// Information that is specific to a layout system (e.g., grid, table, etc.).
+     pub specific_layout_info: Option<SpecificLayoutInfo>,
+ 
++    /// Set on the pieces of a box that was split into columns.
++    pub unbroken: Option<Box<UnbrokenBox>>,
++
+     /// If the associated [`BoxFragment`] establishes a clip via CSS this holds the
+     /// [`ClipId`] for the generated clip set during stacking context tree construction.
+     pub generated_clip_id: Option<ClipId>,
+@@ -132,6 +135,7 @@ impl BoxFragmentRareData {
+                 OnceBox::with_value(Box::new(AtomicRefCell::new(BoxFragmentRareData {
+                     resolved_sticky_insets: None,
+                     specific_layout_info: Some(info),
++                    unbroken: None,
+                     generated_clip_id: None,
+                     generated_scroll_tree_node_id: None,
+                 })))
+@@ -140,6 +144,15 @@ impl BoxFragmentRareData {
+     }
+ }
+ 
++/// <https://drafts.csswg.org/css-break-3/#break-decoration>
++/// Backgrounds are positioned as if the pieces of a box were joined together.
++#[derive(Clone, Copy, MallocSizeOf)]
++pub(crate) struct UnbrokenBox {
++    /// The border box, relative to the border box of this piece.
++    pub border_rect: PhysicalRect<Au>,
++    pub sides: PhysicalBoxSides,
++}
++
+ /// Physical padding, border, and margin expressed in [`Au`].
+ #[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
+ pub(crate) struct PhysicalBoxSides {
+@@ -298,6 +311,85 @@ impl BoxFragment {
+         }
+     }
+ 
++    /// A copy for use in a column. Queries prefer it over the original
++    /// fragment, which stays in the layout cache.
++    pub(crate) fn piece(
++        &self,
++        size: PhysicalSize<Au>,
++        sides: PhysicalBoxSides,
++        children: Vec<Fragment>,
++        specific_layout_info: Option<SpecificLayoutInfo>,
++    ) -> Self {
++        Self {
++            base: BaseFragment::new(
++                BaseFragmentInfo {
++                    tag: self.base.tag,
++                    flags: self.base.flags | FragmentFlags::IS_COLUMN_FRAGMENT,
++                },
++                size,
++            ),
++            // A restyle without a layout repairs the original fragment.
++            style: self.style.clone(),
++            children,
++            cumulative_parent_content_rect: Default::default(),
++            sides,
++            baselines: self.baselines,
++            scrollable_overflow: Default::default(),
++            scrollable_overflow_is_up_to_date: AtomicBool::new(false),
++            background_mode: self.background_mode.clone(),
++            rare_data: BoxFragmentRareData::new(specific_layout_info),
++            block_level_layout_info: self.block_level_layout_info.clone(),
++            spatial_tree_node: Default::default(),
++        }
++    }
++
++    /// The same box with other children.
++    pub(crate) fn with_new_children(&self, children: Vec<Fragment>) -> Self {
++        let rect = self.base.rect();
++        let info = self.specific_layout_info().as_deref().cloned();
++        let copy = self.piece(rect.size, self.sides, children, info);
++        if let Some(unbroken) = self.unbroken() {
++            copy.ensure_rare_data().unbroken = Some(Box::new(unbroken));
++        }
++        copy.base.set_rect(rect);
++        copy
++    }
++
++    /// The same box, free to move without changing the cached original.
++    pub(crate) fn moved_piece(&self) -> Self {
++        self.with_new_children(self.children.clone())
++    }
++
++    pub(crate) fn unbroken(&self) -> Option<UnbrokenBox> {
++        let rare_data = self.rare_data.get()?.borrow();
++        rare_data.unbroken.as_deref().copied()
++    }
++
++    /// Note how much of the box comes before this piece, and in all of them.
++    pub(crate) fn set_unbroken(
++        &self,
++        original: &Self,
++        consumed: Au,
++        size: Au,
++        writing_mode: WritingMode,
++    ) {
++        let piece = LogicalVec2::from_physical_size(&self.border_rect().size, writing_mode);
++        let rect = LogicalRect {
++            start_corner: LogicalVec2 {
++                inline: Au::zero(),
++                block: -consumed,
++            },
++            size: LogicalVec2 {
++                inline: piece.inline,
++                block: size,
++            },
++        };
++        self.ensure_rare_data().unbroken = Some(Box::new(UnbrokenBox {
++            border_rect: rect.to_physical(writing_mode, piece),
++            sides: original.sides,
++        }));
++    }
++
+     pub(crate) fn style<'a>(&'a self) -> AtomicRef<'a, ServoArc<ComputedValues>> {
+         self.style.borrow()
+     }
+@@ -452,6 +544,32 @@ impl BoxFragment {
+     pub(crate) fn clear_scrollable_overflow(&self) {
+         self.scrollable_overflow_is_up_to_date
+             .store(false, Ordering::Release);
++
++        // The box tree only knows the originals of the pieces in columns.
++        let is_piece = |flags: FragmentFlags| flags.contains(FragmentFlags::IS_COLUMN_FRAGMENT);
++        if !is_piece(self.base.flags) &&
++            !matches!(
++                self.specific_layout_info().as_deref(),
++                Some(SpecificLayoutInfo::Columns(_))
++            )
++        {
++            return;
++        }
++        fn clear_pieces(children: &[Fragment], is_piece: fn(FragmentFlags) -> bool) {
++            for child in children {
++                match child {
++                    Fragment::Box(child) | Fragment::Float(child) if is_piece(child.base.flags) => {
++                        child.clear_scrollable_overflow()
++                    },
++                    Fragment::Positioning(child) => {
++                        child.clear_scrollable_overflow();
++                        clear_pieces(&child.children, is_piece);
++                    },
++                    _ => {},
++                }
++            }
++        }
++        clear_pieces(&self.children, is_piece);
+     }
+ 
+     #[inline]
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index af56b4631c38f8d28895aea3feec4ec3c97e7429..aa2803ad51e8a966c8ac827eded05d266ec456c5 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -13,7 +13,7 @@ use servo_base::print_tree::PrintTree;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ 
+-use super::{BaseFragment, BaseFragmentInfo, Fragment};
++use super::{BaseFragment, BaseFragmentInfo, Fragment, FragmentFlags};
+ use crate::SharedStyle;
+ use crate::fragment_tree::debug::PrintableRect;
+ use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
+@@ -84,19 +84,18 @@ impl PositioningFragment {
+         )
+     }
+ 
+-    /// A line moved to a continuation needs its own rectangle. Keep the
+-    /// inline contents, whose coordinates relative to the line are unchanged.
+-    pub(crate) fn clone_line_box(&self) -> Arc<Self> {
+-        debug_assert!(self.is_line_box);
++    /// A copy for use in a column, since the layout cache keeps the
++    /// original fragment.
++    pub(crate) fn piece(&self, size: PhysicalSize<Au>, children: Vec<Fragment>) -> Arc<Self> {
+         Self::new_with_base_fragment_info(
+             BaseFragmentInfo {
+                 tag: self.base.tag,
+-                flags: self.base.flags,
++                flags: self.base.flags | FragmentFlags::IS_COLUMN_FRAGMENT,
+             },
+             self.style.borrow().clone(),
+-            self.base.rect().size,
+-            self.children.clone(),
+-            true,
++            size,
++            children,
++            self.is_line_box,
+         )
+     }
+ 
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index cba0ae00feb57f1c24c62226d033bf12270d1c11..b38eb8a000e36fa77dc7db7c938022966154e0bf 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -51,7 +51,7 @@ pub(crate) struct AbsolutelyPositionedBox {
+ 
+ #[derive(Clone, Copy, MallocSizeOf)]
+ pub(crate) struct StaticPositionRect {
+-    rect: LogicalRect<Au>,
++    pub(crate) rect: LogicalRect<Au>,
+     writing_mode: WritingMode,
+ }
+ 
+@@ -263,6 +263,23 @@ impl PositioningContext {
+         )
+     }
+ 
++    /// A break moved the tree position of a hoisted box to another column.
++    pub(crate) fn move_static_position(
++        &mut self,
++        fragment: &ArcRefCell<HoistedSharedFragment>,
++        offset: LogicalVec2<Au>,
++    ) {
++        if let Some(hoisted_box) = self
++            .absolutes
++            .iter_mut()
++            .find(|hoisted_box| ArcRefCell::ptr_eq(&hoisted_box.fragment, fragment))
++        {
++            let mut position = hoisted_box.static_position_rect();
++            position.rect.start_corner += offset;
++            hoisted_box.adjusted_static_position_rect = Some(position);
++        }
++    }
++
+     /// See documentation for [PositioningContext::adjust_static_position_of_hoisted_fragments].
+     pub(crate) fn adjust_static_position_of_hoisted_fragments_in_range(
+         &mut self,

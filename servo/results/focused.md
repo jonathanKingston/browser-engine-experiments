@@ -352,3 +352,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [containershorthand](focused/containershorthand.json.gz) | 228 / 353 (64.59%) | 238 / 353 (67.42%) | 10 | 0 | 3 | 0 | 63 | 0 | 0 | 0 |
 | [streamiterator – areaedges](focused/areaedges.json.gz) | 2,506 / 3,763 (66.60%) | 2,629 / 3,763 (69.86%) | 124 | 1 | 84 | 1 | 884 | 0 | 0 | 0 |
 | [mapcontext](focused/mapcontext.json.gz) | 39 / 48 (81.25%) | 39 / 48 (81.25%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [columnbreaks – columnspanners](focused/columnspanners.json.gz) | 1,368 / 3,141 (43.55%) | 2,270 / 3,141 (72.27%) | 906 | 4 | 410 | 0 | 220 | 0 | 0 | 0 |
