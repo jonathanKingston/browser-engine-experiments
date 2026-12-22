@@ -1015,6 +1015,11 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 850. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
 851. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
 852. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
+849. **Break nested boxes, floats and positioned boxes across columns.** Lay out the content of a column row once at full height. Turn it into a tree of block positions, place that tree for a column height, then create the pieces of each box. Balancing repeats only the placement. This replaces the placement of whole children and the later slicing from stages 119 to 180, 489 and 490. Flex, grid and table containers stay whole until the next stages. Drop when upstream fragments block layout.
+850. **Break flex, grid and grid lanes containers across columns.** Flex lines and grid rows break between their items or inside them. Columns of flex items and grid lanes continue independently. Tracks and flexible sizes are not computed again after a break.
+851. **Break tables across columns.** Keep captions, rows and row groups together where possible, and repeat headers and footers when they fit. Cells of a row are parallel flows.
+852. **Continue nested multicol containers in the next outer column.** Balance the remaining content again in each outer column. A nested container with a spanner stays whole.
+853. **Span columns from inside of other blocks.** A spanner can be a descendant of blocks in the same formatting context. The pieces of its ancestors before and after it are balanced separately.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1125,6 +1130,48 @@ The [column resize check](bench/column-resize.html) measures eight synchronous r
 | `#wrap` | 1.52 | 1.71 | 1.69 |
 
 A dedicated repeat of 200 samples per build for ordinary blocks measured 1.34 ms both before and after, with identical checksums. The continuous-block shortcut saved time in the balancing case. The fixed-height result deserves further measurement. These checks cover layout on a single host and do not measure paint throughput.
+
+The stages from `columnbreaks` to `columnspanners` replace most of the earlier column placement. The [combined comparison](results/focused/columnspanners.json.gz) covers 3,141 URLs from CSS Break, CSS Multicolumn and tests elsewhere that use columns or break properties. Passes rose from 1,368 to 2,270 (43.55% to 72.27%), with 906 gains and four losses. Chrome and Safari both pass 410 of the gains and none of the losses. There were 220 new passing assertions, no lost assertions, and no new errors, timeouts or crashes. This pair ran on Linux x86_64 rather than macOS.
+
+Before stages 826 to 848 landed, each of the five was also built on stage 825 and run on the same URLs. All five together gave the same result there.
+
+| Stage | Passes | Gained | Lost |
+| --- | ---: | ---: | ---: |
+| `columnbreaks` | 1,496 | 286 | 158 |
+| `columnflexgrid` | 2,037 | 541 | 0 |
+| `columntables` | 2,158 | 121 | 0 |
+| `columnnested` | 2,235 | 77 | 0 |
+| `columnspanners` | 2,270 | 35 | 0 |
+
+Apply the five together. The first stage removes the old slicing of flex, grid and table containers. Later stages recover 154 of its 158 lost pages.
+
+`align-content-block-overflow-000.html` passed when its columns were outside the screenshot, and still has a small offset that was there before. `text-box-trim-multicol-009`, `-010` and `-012` need trimming at each column edge, which neither build has.
+
+On the same base, a wider check of 16,606 pages outside these areas gained four and lost two. Both losses were intermittent. In five repeats per build, `background-size-042.html` always passed and `caption-orthogonal-margin-in-table-block-axis.html` failed twice on each build.
+
+The [column resize check](bench/column-resize.html) and the [column fragment check](bench/column-fragments.html) measure eight synchronous resizes. These are medians in milliseconds of 80 interleaved samples per build on Linux with nothing else running, with the five stages on top of stage 825. Block layout outside columns is unchanged within noise. Column layout costs 1.2 to 2.1 times as much. The totals of `#deep`, `#floats`, `#flex`, `#table` and `#nested` heights differ, so those builds don't do the same work.
+
+| Fragment | Stage 825 | After `columnspanners` |
+| --- | ---: | ---: |
+| `#plain` | 5.21 | 5.47 |
+| `#balanced` | 5.72 | 7.86 |
+| `#fixed` | 5.82 | 7.03 |
+| `#lines` | 13.11 | 15.82 |
+| `#wrap` | 5.89 | 7.27 |
+| `#text` | 23.06 | 29.40 |
+| `#deep` | 8.12 | 14.16 |
+| `#floats` | 25.09 | 48.78 |
+| `#flex` | 30.64 | 42.39 |
+| `#table` | 34.70 | 53.06 |
+| `#nested` | 18.34 | 39.04 |
+
+Remaining gaps:
+
+* Columns all have the same width, so nothing is laid out again after a break. Grid tracks and flexible sizes that depend on the break stay as they were.
+* Containing blocks of positioned boxes don't follow columns in vertical writing modes, inline boxes or nested multicol containers.
+* Nested multicol containers with spanners or wrapped rows stay whole.
+* Collapsed table borders don't join at column edges, and collapsed cells that are themselves multicol containers stay whole.
+* Gap decorations, ruby and `text-box-trim` ignore breaks.
 
 ### Editing, SVG, storage and layout checks
 
