@@ -1,0 +1,161 @@
+Subject: [PATCH] servo: Remember the parent of a removed WebDriver frame
+
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 5c99031da31f9afe05b125ad357a587d4a0c49d0..dab1507398e2cabfb7b6d28a56b62f6479b919dd 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2769,9 +2769,6 @@ impl ScriptThread {
+                     reply,
+                 )
+             },
+-            WebDriverScriptCommand::GetParentFrameId(reply) => {
+-                webdriver_handlers::handle_get_parent_frame_id(&documents, pipeline_id, reply)
+-            },
+             WebDriverScriptCommand::GetBrowsingContextId(webdriver_frame_id, reply) => {
+                 webdriver_handlers::handle_get_browsing_context_id(
+                     &documents,
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 76f66128d402702306358708d60730495280ffe5..f62c38473dd03e58b453d24db5b040dc9596aa78 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -692,29 +692,6 @@ pub(crate) fn handle_execute_script(
+     promise.append_native_handler(cx, &handler);
+ }
+ 
+-/// Get BrowsingContextId for <https://w3c.github.io/webdriver/#switch-to-parent-frame>
+-pub(crate) fn handle_get_parent_frame_id(
+-    documents: &DocumentCollection,
+-    pipeline: PipelineId,
+-    reply: GenericSender<Result<BrowsingContextId, ErrorStatus>>,
+-) {
+-    // Step 2. If session's current parent browsing context is no longer open,
+-    // return error with error code no such window.
+-    reply
+-        .send(
+-            documents
+-                .find_window(pipeline)
+-                .and_then(|window| {
+-                    window
+-                        .window_proxy()
+-                        .parent()
+-                        .map(|parent| parent.browsing_context_id())
+-                })
+-                .ok_or(ErrorStatus::NoSuchWindow),
+-        )
+-        .unwrap();
+-}
+-
+ /// Get the BrowsingContextId for <https://w3c.github.io/webdriver/#dfn-switch-to-frame>
+ pub(crate) fn handle_get_browsing_context_id(
+     documents: &DocumentCollection,
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index 12c1821dbe9b5b12c8072457cfdf23b365b9b19d..aa78233f464ef42826c9667fba2c86a8fc940b2e 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -262,7 +262,6 @@ pub enum WebDriverScriptCommand {
+         WebDriverFrameId,
+         GenericSender<Result<BrowsingContextId, ErrorStatus>>,
+     ),
+-    GetParentFrameId(GenericSender<Result<BrowsingContextId, ErrorStatus>>),
+     GetUrl(GenericSender<String>),
+     GetPageSource(GenericSender<Result<String, ErrorStatus>>),
+     IsEnabled(String, GenericSender<Result<bool, ErrorStatus>>),
+diff --git a/components/webdriver_server/lib.rs b/components/webdriver_server/lib.rs
+index 87b95f2685060c5f6ba398f9b58e1866163bf1a4..38e9ec24f7e671d191346d97160dbd36ff73749c 100644
+--- a/components/webdriver_server/lib.rs
++++ b/components/webdriver_server/lib.rs
+@@ -1341,18 +1341,18 @@ impl Handler {
+ 
+         // Step 2. If session's current parent browsing context is no longer open,
+         // return error with error code no such window.
+-        let (sender, receiver) = generic_channel::channel().unwrap();
+-        let cmd = WebDriverScriptCommand::GetParentFrameId(sender);
+-        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::Yes)?;
++        let browsing_context_id = self
++            .session()?
++            .current_parent_browsing_context_id()
++            .ok_or_else(|| WebDriverError::new(ErrorStatus::NoSuchWindow, ""))?;
++        self.verify_browsing_context_is_open(browsing_context_id)?;
+ 
+         // Step 3. Handle any user prompt.
+         self.handle_any_user_prompts(webview_id)?;
+ 
+         // Step 4. If session's current parent browsing context is not null,
+         // set the current browsing context with session and current parent browsing context.
+-        let browsing_context_id = wait_for_ipc_response_flatten(receiver)?;
+-        self.session_mut()?
+-            .set_browsing_context_id(browsing_context_id);
++        self.session_mut()?.leave_frame();
+         // Step 5. Update any implementation-specific state that would result from
+         // the user selecting session's current browsing context for interaction,
+         // without altering OS-level focus.
+@@ -1415,8 +1415,7 @@ impl Handler {
+         self.handle_any_user_prompts(self.webview_id()?)?;
+ 
+         let browsing_context_id = wait_for_ipc_response_flatten(receiver)?;
+-        self.session_mut()?
+-            .set_browsing_context_id(browsing_context_id);
++        self.session_mut()?.enter_frame(browsing_context_id);
+         // Step 4. Update any implementation-specific state that would result from
+         // the user selecting session's current browsing context for interaction,
+         // without altering OS-level focus.
+diff --git a/components/webdriver_server/session.rs b/components/webdriver_server/session.rs
+index ec3a10e9f439789115adac217792250f3383ad36..541d91c8682edd2ba5773ba35fbcdb5f122e12cf 100644
+--- a/components/webdriver_server/session.rs
++++ b/components/webdriver_server/session.rs
+@@ -54,6 +54,12 @@ pub(crate) struct WebDriverSession {
+     /// The id of the current browsing context
+     browsing_context_id: Option<BrowsingContextId>,
+ 
++    /// The ancestors of the current browsing context, ending with the
++    /// [current parent browsing context]. They are still needed after a frame is removed.
++    ///
++    /// [current parent browsing context]: https://w3c.github.io/webdriver/#dfn-current-parent-browsing-context
++    parent_browsing_context_ids: Vec<BrowsingContextId>,
++
+     timeouts: TimeoutsConfiguration,
+ 
+     page_loading_strategy: PageLoadStrategy,
+@@ -76,6 +82,7 @@ impl WebDriverSession {
+             id: Uuid::new_v4(),
+             webview_id: None,
+             browsing_context_id: None,
++            parent_browsing_context_ids: Default::default(),
+             timeouts: TimeoutsConfiguration::default(),
+             page_loading_strategy: PageLoadStrategy::Normal,
+             strict_file_interactability: false,
+@@ -89,8 +96,23 @@ impl WebDriverSession {
+         self.webview_id = Some(webview_id);
+     }
+ 
++    /// Make a top-level browsing context the current browsing context.
+     pub(crate) fn set_browsing_context_id(&mut self, browsing_context_id: BrowsingContextId) {
+         self.browsing_context_id = Some(browsing_context_id);
++        self.parent_browsing_context_ids.clear();
++    }
++
++    /// Make a child of the current browsing context the current browsing context.
++    pub(crate) fn enter_frame(&mut self, browsing_context_id: BrowsingContextId) {
++        self.parent_browsing_context_ids
++            .extend(self.browsing_context_id.replace(browsing_context_id));
++    }
++
++    /// Make the current parent browsing context, if any, the current browsing context.
++    pub(crate) fn leave_frame(&mut self) {
++        if let Some(parent) = self.parent_browsing_context_ids.pop() {
++            self.browsing_context_id = Some(parent);
++        }
+     }
+ 
+     pub(crate) fn current_webview_id(&self) -> Option<WebViewId> {
+@@ -101,6 +123,10 @@ impl WebDriverSession {
+         self.browsing_context_id
+     }
+ 
++    pub(crate) fn current_parent_browsing_context_id(&self) -> Option<BrowsingContextId> {
++        self.parent_browsing_context_ids.last().copied()
++    }
++
+     pub(crate) fn session_timeouts(&self) -> &TimeoutsConfiguration {
+         &self.timeouts
+     }
