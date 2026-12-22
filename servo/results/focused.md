@@ -395,3 +395,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [objectcrop](focused/objectcrop.json.gz) | 274 / 472 (58.05%) | 312 / 472 (66.10%) | 38 | 0 | 0 | 0 | 30 | 0 | 0 | 0 |
 | [objectcycle](focused/objectcycle.json.gz) | 312 / 472 (66.10%) | 313 / 472 (66.31%) | 1 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
 | [hoverretarget](focused/hoverretarget.json.gz) | 60 / 148 (40.54%) | 62 / 148 (41.89%) | 3 | 1 | 2 | 0 | 7 | 3 | 0 | 0 |
+| [anchorside](focused/anchorside.json.gz) | 395 / 706 (55.95%) | 395 / 706 (55.95%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [keyframesappend](focused/keyframesappend.json.gz) | 420 / 529 (79.40%) | 420 / 529 (79.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [fontfeaturerule](focused/fontfeaturerule.json.gz) | 617 / 888 (69.48%) | 617 / 888 (69.48%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [toggleattribute](focused/toggleattribute.json.gz) | 789 / 942 (83.76%) | 790 / 942 (83.86%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
