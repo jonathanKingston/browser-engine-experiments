@@ -1,0 +1,1 @@
+**Update service workers after a navigation.** Each redirect counts, and so do failed loads and workers without a fetch handler. The update starts a second later, so that it does not compete with the page. The check for workers older than a day is still missing.

@@ -1,0 +1,290 @@
+Subject: [PATCH] servo: Drop pages from the session history when a service worker claims or messages them
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index eb3e2cd5a9055763f3baf0df19b4da6f7cc7323e..8ddb660d828256094edfadcc46e8490efc4d19b8 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -157,7 +157,8 @@ use servo_base::generic_channel::{
+ use servo_base::id::{
+     BrowsingContextId, CONSTELLATION_PIPELINE_NAMESPACE_ID, FIRST_CONTENT_PIPELINE_NAMESPACE_ID,
+     HistoryStateId, MessagePortId, MessagePortRouterId, PainterId, PipelineId, PipelineNamespace,
+-    PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, WebViewId, WorkerId,
++    PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerClientId,
++    WebViewId, WorkerId,
+ };
+ use servo_base::threadboost::{BoostAffinity, ThreadPriority};
+ #[cfg(feature = "bluetooth")]
+@@ -2929,8 +2930,26 @@ where
+     fn handle_service_worker_client_query(
+         &mut self,
+         origin: ImmutableOrigin,
+-        query: ServiceWorkerClientQuery,
++        mut query: ServiceWorkerClientQuery,
+     ) {
++        match &mut query {
++            ServiceWorkerClientQuery::EvictInactive(client_id) => {
++                return self.evict_inactive_service_worker_client(&origin, *client_id);
++            },
++            ServiceWorkerClientQuery::Claim {
++                inactive_clients, ..
++            } => {
++                *inactive_clients = self
++                    .pipelines_of_service_worker_clients(&origin)
++                    .filter(|pipeline| {
++                        self.get_activity(pipeline.id) != DocumentActivity::FullyActive
++                    })
++                    .filter_map(|pipeline| pipeline.service_worker_client.clone())
++                    .collect();
++            },
++            _ => {},
++        }
++
+         // Step 2.1.2 of <https://w3c.github.io/ServiceWorker/#clients-get>:
+         // Wait for either client’s execution ready flag to be set or for client’s discarded
+         // flag to be set.
+@@ -2969,19 +2988,67 @@ where
+         }
+     }
+ 
++    /// The pipelines of an origin that have a service worker client, even if they are not active.
++    fn pipelines_of_service_worker_clients(
++        &self,
++        origin: &ImmutableOrigin,
++    ) -> impl Iterator<Item = &Pipeline> {
++        self.pipelines.values().filter(move |pipeline| {
++            pipeline
++                .service_worker_client
++                .as_ref()
++                .is_some_and(|client| client.url.origin() == *origin)
++        })
++    }
++
++    /// Discard the page of a client from the session history, if it is not active.
++    fn evict_inactive_service_worker_client(
++        &mut self,
++        origin: &ImmutableOrigin,
++        client_id: ServiceWorkerClientId,
++    ) {
++        let Some(mut pipeline) =
++            self.pipelines_of_service_worker_clients(origin)
++                .find(|pipeline| {
++                    pipeline
++                        .service_worker_client
++                        .as_ref()
++                        .is_some_and(|client| client.id == client_id)
++                })
++        else {
++            return;
++        };
++        // Find the document that is in the session history. It can be an ancestor.
++        loop {
++            let Some(browsing_context) = self.browsing_contexts.get(&pipeline.browsing_context_id)
++            else {
++                return;
++            };
++            if browsing_context.pipeline_id != pipeline.id {
++                // Note: this does not contain a pipeline that has been closed already.
++                if !browsing_context.pipelines.contains(&pipeline.id) {
++                    return;
++                }
++                break;
++            }
++            let Some(parent) = browsing_context
++                .parent_pipeline_id
++                .and_then(|parent_id| self.pipelines.get(&parent_id))
++            else {
++                // The client is fully active.
++                return;
++            };
++            pipeline = parent;
++        }
++        self.handle_discard_document(pipeline.webview_id, pipeline.id);
++    }
++
+     /// The window clients of an origin that are fully active, in the order of
+     /// <https://w3c.github.io/ServiceWorker/#clients-matchall>.
+     fn service_worker_clients(&self, origin: &ImmutableOrigin) -> Vec<ServiceWorkerClientInfo> {
+         let mut pipelines: Vec<_> = self
+-            .pipelines
+-            .values()
+-            .filter(|pipeline| {
+-                pipeline
+-                    .service_worker_client
+-                    .as_ref()
+-                    .is_some_and(|client| client.url.origin() == *origin) &&
+-                    self.get_activity(pipeline.id) == DocumentActivity::FullyActive
+-            })
++            .pipelines_of_service_worker_clients(origin)
++            .filter(|pipeline| self.get_activity(pipeline.id) == DocumentActivity::FullyActive)
+             .collect();
+         // Step 2.6: Sort matchedClients such that:
+         // WindowClient objects whose browsing context has been focused are placed first,
+diff --git a/components/script/dom/serviceworker/clients.rs b/components/script/dom/serviceworker/clients.rs
+index 29bffeded4d96334969e51219de05b2b0e1b9a9b..6beddb2e2beaaf6150770ab7b912ec1f0a13da84 100644
+--- a/components/script/dom/serviceworker/clients.rs
++++ b/components/script/dom/serviceworker/clients.rs
+@@ -220,6 +220,7 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
+             ServiceWorkerClientQuery::Claim {
+                 worker_id,
+                 promise_id,
++                inactive_clients: Vec::new(),
+             }
+         });
+ 
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 834300eda0c13f802327f26f3a9796865b68ba7c..57c5a7dc25839815e872927fa27477b974d88894 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -216,6 +216,9 @@ pub struct ServiceWorkerManager {
+     registration_publisher: RegistrationPublisher,
+     // own sender to send messages here
+     own_sender: GenericSender<ServiceWorkerMsg>,
++    // The registration that each client was using until its document became inactive.
++    // Such a client does not keep the registration alive, or a new worker waiting.
++    suspended_registrations: HashMap<ServiceWorkerClientId, ServiceWorkerRegistrationId>,
+     // The clients of navigations that were sent to a worker, and the pipeline of each.
+     reserved_clients: HashMap<ServiceWorkerClientId, PipelineId>,
+     // Asks the constellation for the clients of the origin of this manager.
+@@ -256,6 +259,7 @@ impl ServiceWorkerManager {
+             clients: HashMap::new(),
+             used_registrations: HashMap::new(),
+             pending_ready_promises: Vec::new(),
++            suspended_registrations: HashMap::new(),
+             reserved_clients: HashMap::new(),
+             registration_publisher,
+             own_sender,
+@@ -457,6 +461,7 @@ impl ServiceWorkerManager {
+                         origin,
+                     },
+                 );
++                self.evict_if_inactive(client.id);
+             },
+             ServiceWorkerMsg::ScriptEvaluated(worker_id, result) => {
+                 self.continue_update(worker_id, result);
+@@ -754,6 +759,7 @@ impl ServiceWorkerManager {
+             .map(|(client_id, _)| client_id)
+             .collect::<Vec<_>>();
+         for client_id in removed_clients {
++            self.suspended_registrations.remove(&client_id);
+             if let Some(registration_id) = self.used_registrations.remove(&client_id) {
+                 self.handle_client_unload(registration_id);
+             }
+@@ -873,6 +879,7 @@ impl ServiceWorkerManager {
+         clients: Vec<ServiceWorkerClientInfo>,
+     ) {
+         match query {
++            ServiceWorkerClientQuery::EvictInactive(_) => {},
+             // <https://w3c.github.io/ServiceWorker/#clients-get>
+             ServiceWorkerClientQuery::Get {
+                 worker_id,
+@@ -918,8 +925,9 @@ impl ServiceWorkerManager {
+             ServiceWorkerClientQuery::Claim {
+                 worker_id,
+                 promise_id,
++                inactive_clients,
+             } => {
+-                let claimed = self.claim_clients(worker_id, clients);
++                let claimed = self.claim_clients(worker_id, clients, inactive_clients);
+                 if let Some(worker) = self.workers.get(&worker_id) {
+                     worker
+                         .send_message(ServiceWorkerScriptMsg::ClaimedClients(promise_id, claimed));
+@@ -928,12 +936,21 @@ impl ServiceWorkerManager {
+         }
+     }
+ 
++    /// Make sure that a client is not restored from the session history as it was.
++    fn evict_if_inactive(&self, client_id: ServiceWorkerClientId) {
++        let query = ServiceWorkerClientQuery::EvictInactive(client_id);
++        if self.client_query_sender.send(query).is_err() {
++            warn!("Failed to ask the constellation to evict a service worker client.");
++        }
++    }
++
+     /// The substeps of <https://w3c.github.io/ServiceWorker/#clients-claim>
+     /// Returns false if the worker is not an active worker.
+     fn claim_clients(
+         &mut self,
+         worker_id: ServiceWorkerId,
+         clients: Vec<ServiceWorkerClientInfo>,
++        inactive_clients: Vec<ServiceWorkerClient>,
+     ) -> bool {
+         // Step 1: If the service worker is not an active worker, return a promise rejected with an
+         // "InvalidStateError" DOMException.
+@@ -947,22 +964,33 @@ impl ServiceWorkerManager {
+             return false;
+         };
+ 
+-        // Step 3.1: For each service worker client client whose origin is the same as the
+-        // service worker’s origin:
+-        for ServiceWorkerClientInfo { client, .. } in clients {
+-            // Step 3.1.3: Let registration be the result of running Match Service Worker
+-            // Registration given storage key and client’s creation URL.
+-            // Step 3.1.4: If registration is not the service worker’s containing service worker
+-            // registration, continue.
+-            if self
++        // Step 3.1.3: Let registration be the result of running Match Service Worker
++        // Registration given storage key and client’s creation URL.
++        // Step 3.1.4: If registration is not the service worker’s containing service worker
++        // registration, continue.
++        let matches_registration = |manager: &Self, client: &ServiceWorkerClient| {
++            manager
+                 .match_registration(client.url.origin(), client.url.clone())
+-                .is_none_or(|registration| registration.id != registration_id)
++                .is_some_and(|registration| registration.id == registration_id)
++        };
++
++        // A page in the session history cannot react to a change of its controller,
++        // so it is loaded again when the user goes back to it.
++        for client in inactive_clients {
++            if matches_registration(self, &client) &&
++                self.suspended_registrations.get(&client.id) != Some(&registration_id)
+             {
+-                continue;
++                self.evict_if_inactive(client.id);
+             }
++        }
+ 
++        // Step 3.1: For each service worker client client whose origin is the same as the
++        // service worker’s origin:
++        for ServiceWorkerClientInfo { client, .. } in clients {
+             // Step 3.1.5: If client’s active service worker is not the service worker, then:
+-            if self.active_worker_of_client(client.id) == Some(worker_id) {
++            if !matches_registration(self, &client) ||
++                self.active_worker_of_client(client.id) == Some(worker_id)
++            {
+                 continue;
+             }
+             self.add_client(&client);
+@@ -1007,12 +1035,15 @@ impl ServiceWorkerManager {
+     ) {
+         let Some((registration_id, worker_id)) = registration else {
+             if let Some(registration_id) = self.used_registrations.remove(&client.id) {
++                self.suspended_registrations
++                    .insert(client.id, registration_id);
+                 self.handle_client_unload(registration_id);
+             }
+             return;
+         };
+ 
+         // The registration can have changed since the client got its active worker from net.
++        self.suspended_registrations.remove(&client.id);
+         let controller = self
+             .registration_by_id(registration_id)
+             .and_then(|registration| self.controller(registration));
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index eb7a1b324708ec66c90615f6acd536a519f64e2c..fdd1d113991e8765719934325c9c552d98f2356b 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -357,7 +357,12 @@ pub enum ServiceWorkerClientQuery {
+         worker_id: ServiceWorkerId,
+         /// Identifies the promise in the global of the worker.
+         promise_id: u64,
++        /// The clients that are not fully active, set by the constellation.
++        inactive_clients: Vec<ServiceWorkerClient>,
+     },
++    /// Discard the document of a client if it is only kept for the session history.
++    /// This has no answer.
++    EvictInactive(ServiceWorkerClientId),
+ }
+ 
+ /// Messages sent to Service Worker Manager thread
