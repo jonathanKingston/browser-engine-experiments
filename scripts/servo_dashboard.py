@@ -14,7 +14,10 @@ import subprocess
 
 from parity import area, changes
 from servo_results import comparisons, load_pair
-from servo_score import BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, local_runs, reference, targets
+from servo_score import (
+    BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
+    reference, targets,
+)
 from setup import ROOT
 
 TEMPLATE = Path(__file__).with_name("servo_dashboard.html")
@@ -100,7 +103,7 @@ def run_summary(name, results, browsers, groups, previous=None):
 def focused(index, priority, inventory):
     """Count URL, assertion and crash changes for each measured build."""
     rows = []
-    for previous, measured in comparisons(PINS["patches"]):
+    for previous, measured in comparisons(focused_stages()):
         before, after = load_pair(previous, measured[-1], inventory)
         delta = Counter()
         for test, _, occurrence, left, right in changes(before, after):
@@ -144,6 +147,7 @@ def build():
         statuses = {test: row[0] for test, row in rows.items()}
         summary, passed = run_summary(name, statuses, browsers, groups, previous)
         summary["stage"] = index[name]
+        summary["servo"] = full_revision(name)
         summary["file"] = f"{REPOSITORY}servo/results/full/{name}.json.xz"
         runs.append(summary)
         passes[name] = passed

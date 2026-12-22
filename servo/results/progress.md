@@ -40,6 +40,19 @@ Both patched builds stop at `columnlegend`. [Old Servo](https://github.com/servo
 
 The first two rows use benchmark settings. WebRTC uses an extra preference. The Khronos suite is outside the shared inventory. Selections overlap.
 
+## Focused rebase comparison: d7997db411 → 875075355c
+
+Both patched builds stop at `argumentobjectroot`. [Old Servo](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) and [new Servo](https://github.com/servo/servo/tree/875075355c13ed501ee9018ed0ba992d526addb6) use the same WPT pin. Each change cell shows URL gains/losses, then assertion gains/losses. These [focused results](rebase-875075355.json.gz) do not update the full score.
+
+| Selection | Old base | Old patched | New base | New patched | Upstream alone | Local on old | Local on new | Patched change |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Changed upstream areas | 51 / 104 (49.04%) | 53 / 104 (50.96%) | 53 / 104 (50.96%) | 55 / 104 (52.88%) | +2/−0, +33/−0 | +2/−0, +13/−9 | +2/−0, +13/−9 | +2/−0, +33/−0 |
+| Parser controls | 42 / 132 (31.82%) | 88 / 132 (66.67%) | 43 / 132 (32.58%) | 89 / 132 (67.42%) | +1/−0, +31/−0 | +46/−0, +466/−0 | +46/−0, +466/−0 | +1/−0, +31/−0 |
+
+All four builds use macOS arm64, the same release settings, dummy media and experimental WPT options. Selections overlap and are not a full-suite score.
+
+In the changed-area selection, both local comparisons include nine passing CORS assertions whose names change from server port 18000 to 38000. The raw +13/−9 assertion counts retain these nine name changes and four additional passes. The upstream and patched-change comparisons use matching names.
+
 ## Local runs
 
 Local runs use macOS arm64 with Servo’s experimental WPT options and dummy media. The full runs from base through tryorder use the original Servo revision. Later full runs include upstream changes. The public runs use different platforms and builds. The [run index](full/runs.json) pins each compressed report by its uncompressed SHA-256. Each report preserves assertion names, order and duplicates.
