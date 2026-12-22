@@ -1,0 +1,171 @@
+diff --git a/components/script/dom/stream/readablestream.rs b/components/script/dom/stream/readablestream.rs
+index d072e57b0c1175c45bb0d9bc1c0657c40d9d4d6b..f2c1ae4377034154faedff48c1311113b4a67c21 100644
+--- a/components/script/dom/stream/readablestream.rs
++++ b/components/script/dom/stream/readablestream.rs
+@@ -127,6 +127,11 @@ pub(crate) struct PipeTo {
+     /// <https://streams.spec.whatwg.org/#ref-for-acquire-writable-stream-default-writer>
+     writer: Dom<WritableStreamDefaultWriter>,
+ 
++    /// The pipe issues one read at a time. Share its rooted result with the
++    /// read request without exposing a thenable JS dictionary to the page.
++    #[ignore_malloc_size_of = "mozjs"]
++    pending_chunk: Rc<Heap<JSVal>>,
++
+     /// Pending writes are needed when shutting down(with an action),
+     /// because we can only finalize when all writes are finished.
+     #[ignore_malloc_size_of = "nested Rc"]
+@@ -250,19 +255,15 @@ impl Callback for PipeTo {
+                 // If dest.[[state]] is "writable",
+                 // and ! WritableStreamCloseQueuedOrInFlight(dest) is false,
+                 if dest.is_writable() && !dest.close_queued_or_in_flight() {
+-                    let Ok(done) = get_read_promise_done(cx, &result) else {
+-                        // This is the case that the microtask ran in reaction
+-                        // to the closed promise of the reader,
+-                        // so we should wait for subsequent chunks,
+-                        // and skip the shutdown below
+-                        // (reader is closed, but there are still pending reads).
+-                        // Shutdown will happen when the last chunk has been received.
++                    // The reader's closed promise can settle before the
++                    // final read. Only the read reports a boolean done flag.
++                    if !result.is_boolean() {
+                         return;
+-                    };
++                    }
+ 
+-                    if !done {
++                    if !result.to_boolean() {
+                         // If any chunks have been read but not yet written, write them to dest.
+-                        self.write_chunk(cx, &global, result);
++                        self.write_chunk(cx, &global);
+                     }
+                 }
+             }
+@@ -290,8 +291,11 @@ impl Callback for PipeTo {
+                 self.read_chunk(cx, &global);
+             },
+             PipeToState::PendingRead => {
++                if !result.is_boolean() || result.to_boolean() {
++                    return;
++                }
+                 // Write the chunk.
+-                self.write_chunk(cx, &global, result);
++                self.write_chunk(cx, &global);
+ 
+                 // An early return is necessary if the write algorithm aborted the pipe.
+                 if self.shutting_down.get() {
+@@ -399,7 +403,12 @@ impl PipeTo {
+     /// Read a chunk
+     fn read_chunk(&self, cx: &mut CurrentRealm, global: &GlobalScope) {
+         *self.state.borrow_mut() = PipeToState::PendingRead;
+-        let chunk_promise = self.reader.Read(cx);
++        let chunk_promise = Promise::new(cx, global);
++        rooted!(&in(cx) let request = ReadRequest::Pipe {
++            promise: chunk_promise.to_traced(),
++            pending_chunk: self.pending_chunk.clone(),
++        });
++        self.reader.read(cx, &request);
+         let handler = PromiseNativeHandler::new(
+             cx,
+             global,
+@@ -414,28 +423,13 @@ impl PipeTo {
+         ready_promise.append_native_handler(cx, &handler);
+     }
+ 
+-    /// Try to write a chunk using the jsval, and returns wether it succeeded
+-    // It will fail if it is the last `done` chunk, or if it is not a chunk at all.
+-    fn write_chunk(
+-        &self,
+-        cx: &mut JSContext,
+-        global: &GlobalScope,
+-        chunk: SafeHandleValue,
+-    ) -> bool {
+-        if chunk.is_object() {
+-            rooted!(&in(cx) let object = chunk.to_object());
+-            rooted!(&in(cx) let mut bytes = UndefinedValue());
+-            get_property_jsval(cx, object.handle(), c"value", bytes.handle_mut())
+-                .expect("Chunk should have a value.");
+-
+-            // Write the chunk.
+-            let write_promise = self.writer.write(cx, global, bytes.handle());
+-            self.pending_writes
+-                .borrow_mut()
+-                .push_back(write_promise.to_traced());
+-            return true;
+-        }
+-        false
++    fn write_chunk(&self, cx: &mut JSContext, global: &GlobalScope) {
++        rooted!(&in(cx) let chunk = self.pending_chunk.get());
++        self.pending_chunk.set(UndefinedValue());
++        let write_promise = self.writer.write(cx, global, chunk.handle());
++        self.pending_writes
++            .borrow_mut()
++            .push_back(write_promise.to_traced());
+     }
+ 
+     /// Only as part of shutting-down do we wait on pending writes
+@@ -718,6 +712,7 @@ impl PipeTo {
+     /// <https://streams.spec.whatwg.org/#rs-pipeTo-finalize>
+     fn finalize(&self, cx: &mut JSContext, global: &GlobalScope) {
+         *self.state.borrow_mut() = PipeToState::Finalized;
++        self.pending_chunk.set(UndefinedValue());
+ 
+         // Perform ! WritableStreamDefaultWriterRelease(writer).
+         self.writer.release(cx, global);
+@@ -1959,6 +1954,7 @@ impl ReadableStream {
+         rooted!(&in(cx) let pipe_to = PipeTo {
+             reader: Dom::from_ref(&reader),
+             writer: Dom::from_ref(&writer),
++            pending_chunk: Default::default(),
+             pending_writes: Default::default(),
+             state: Default::default(),
+             prevent_abort,
+diff --git a/components/script/dom/stream/readablestreamdefaultreader.rs b/components/script/dom/stream/readablestreamdefaultreader.rs
+index 7cd72f82bba4c29b6c0401ff393319c8e9f76cca..a78801ad8c1950b7eebe770db4cd4aa62f047e44 100644
+--- a/components/script/dom/stream/readablestreamdefaultreader.rs
++++ b/components/script/dom/stream/readablestreamdefaultreader.rs
+@@ -89,6 +89,14 @@ fn read_loop(
+ pub(crate) enum ReadRequest {
+     /// <https://streams.spec.whatwg.org/#default-reader-read>
+     Read(TracedPromise),
++    /// An internal pipe read. Only the done flag goes through promise
++    /// resolution, so the chunk cannot be observed as a JS read result.
++    /// <https://streams.spec.whatwg.org/#readable-stream-pipe-to>
++    Pipe {
++        promise: TracedPromise,
++        #[ignore_malloc_size_of = "mozjs"]
++        pending_chunk: Rc<Heap<JSVal>>,
++    },
+     /// <https://streams.spec.whatwg.org/#ref-for-read-request%E2%91%A2>
+     DefaultTee {
+         tee_read_request: Dom<DefaultTeeReadRequest>,
+@@ -133,6 +141,13 @@ impl ReadRequest {
+                     },
+                 );
+             },
++            ReadRequest::Pipe {
++                promise,
++                pending_chunk,
++            } => {
++                pending_chunk.set(chunk.get());
++                promise.resolve_native(cx, &false);
++            },
+             ReadRequest::DefaultTee { tee_read_request } => {
+                 tee_read_request.enqueue_chunk_steps(cx, chunk);
+             },
+@@ -225,6 +240,7 @@ impl ReadRequest {
+                     },
+                 );
+             },
++            ReadRequest::Pipe { promise, .. } => promise.resolve_native(cx, &true),
+             ReadRequest::DefaultTee { tee_read_request } => {
+                 tee_read_request.close_steps(cx);
+             },
+@@ -253,7 +269,7 @@ impl ReadRequest {
+     /// <https://streams.spec.whatwg.org/#read-request-error-steps>
+     pub(crate) fn error_steps(&self, cx: &mut js::context::JSContext, e: SafeHandleValue) {
+         match self {
+-            ReadRequest::Read(promise) => {
++            ReadRequest::Read(promise) | ReadRequest::Pipe { promise, .. } => {
+                 // error steps, given e
+                 // Reject promise with e.
+                 promise.reject_native(cx, &e)

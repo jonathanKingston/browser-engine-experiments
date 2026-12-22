@@ -950,13 +950,33 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 867. **Check default anchor references.** Apply `anchor-valid` when a box refers to a missing default anchor, including references with fallback lengths.
 868. **Continue nested floats across columns.** Preserve the containing block’s height and the float’s paint order at column boundaries.
 869. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
-870. **Let the rooting lint accept the remaining borrowed map iterators.** Servo's lint already trusts most iterators that borrow a traced collection. Add `IterMut` and `Keys` for the standard maps and the matching indexmap iterators. Drop this when Servo's list includes them.
-871. **Root the return value of an asynchronous stream iterator.** `return(value)` allocated a promise while the value sat in an untraced heap cell, so a moving collection could leave a stale pointer behind.
-872. **Keep an object's load blocker rooted while canceling its request.** Canceling can run a collection. The document's own root already kept the blocker valid.
-873. **Root the object store state restored by an aborted upgrade.** Mark the saved indexes as traced and keep them rooted until the store owns them again. Nothing allocates while they are held today.
-874. **Keep new navigation history entries rooted until they are stored.** Mark the history as traced and build each item inside the list. An unrooted item was briefly the only holder of its new entry. Nothing allocates in that window today.
-875. **Mark the remaining types that hold traced pointers.** These marks let the lint follow style blocks, coalesced events and SVG lists. The embedded image context holds only a `Trusted` element, so it is marked as safe to hold.
-876. **Avoid unrooted temporaries reported by the rooting lint.** Nothing could run a collection while these values were held. Three functions keep a local exception with its reason beside it.
+870. **Break single flex items between lines.** Use the paragraph’s line boundaries in auto-sized flex containers and preserve wrapper offsets across columns.
+871. **Expose SVG filter properties in the cascade.** Support flood color and opacity, lighting color and filter color interpolation in CSS and presentation attributes.
+872. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
+873. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
+874. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
+875. **Reflect the embed name.** Connect `HTMLEmbedElement.name` to the element’s name attribute.
+876. **Include embedded elements in document named access.** Use the same eligibility rules for property lookup and enumeration, with an element’s ID before its name.
+877. **Keep a weak reference to the last indexed collection element.** Preserve live collection identity while allowing detached nodes to be collected.
+878. **Reuse live collections for document names.** Preserve collection identity across repeated lookups with multiple matches while handling single matches separately.
+879. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
+880. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
+881. **Place the WebDriver caret in editable content.** Preserve a caret or range that a script already placed inside the editing host before focus. Start at the end only when the host gains focus without such a selection.
+882. **Expose encoded audio and video chunks.** Add `EncodedAudioChunk` and `EncodedVideoChunk` behind `dom_webcodecs_enabled`, which is off by default and part of servoshell's experimental set. Chunks can be cloned to other contexts but not stored. IndexedDB records written before the new clone fields still load.
+883. **Expose raw audio.** Add `AudioData` with conversion between sample formats, cloning and transfer.
+884. **Describe video color spaces.** Add `VideoColorSpace`.
+885. **Expose raw video frames.** Add `VideoFrame` from a buffer, with plane copies, RGB conversion, cloning and transfer. Clones share the pixels.
+886. **Construct frames from images, videos and canvases.** Follow the image source rules for size, orientation and origin.
+887. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
+888. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
+889. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
+890. **Let the rooting lint accept the remaining borrowed map iterators.** Servo's lint already trusts most iterators that borrow a traced collection. Add `IterMut` and `Keys` for the standard maps and the matching indexmap iterators. Drop this when Servo's list includes them.
+891. **Root the return value of an asynchronous stream iterator.** `return(value)` allocated a promise while the value sat in an untraced heap cell, so a moving collection could leave a stale pointer behind.
+892. **Keep an object's load blocker rooted while canceling its request.** Canceling can run a collection. The document's own root already kept the blocker valid.
+893. **Root the object store state restored by an aborted upgrade.** Mark the saved indexes as traced and keep them rooted until the store owns them again. Nothing allocates while they are held today.
+894. **Keep new navigation history entries rooted until they are stored.** Mark the history as traced and build each item inside the list. An unrooted item was briefly the only holder of its new entry. Nothing allocates in that window today.
+895. **Mark the remaining types that hold traced pointers.** These marks let the lint follow style blocks, coalesced events and SVG lists. The embedded image context holds only a `Trusted` element, so it is marked as safe to hold.
+896. **Avoid unrooted temporaries reported by the rooting lint.** Nothing could run a collection while these values were held. Three functions keep a local exception with its reason beside it.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1258,6 +1278,27 @@ Each collection loop now costs about the same as the array control on the same b
 
 The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
 
+### WebCodecs
+
+Stages 882–889 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+
+Stage 881 changed how WebDriver sends keys after these pairs were measured. They are being repeated. The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no WebCodecs URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
+
+The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records the loss of `the-history-interface/001.html`, which passes again in the next pair.
+
+Some pages in this selection are intermittent. In 12 repeated runs of each build, made when `main` had 846 stages, `the-history-interface/001.html` failed 7 of 12 without these patches and 17 of 36 with them. The `idbtransaction-oncomplete` pages failed 8 of 36 without them and 14 of 108 with them. The third pair records the loss of two of these IndexedDB pages. The `createImageBitmap` pages under `canvas/element/manual/imagebitmap` are intermittent for another reason. Their shared script loads a video, which fails with the dummy media backend, and the unhandled rejection sometimes ends the page before its results arrive. This happens without these patches too.
+
+These pairs ran on Linux x86_64 with the dummy media backend, not macOS.
+
+Known gaps:
+
+- `VideoFrame.metadata()` is always empty. Frames cannot be made from SVG images, from `SharedArrayBuffer` or by WebGPU. PQ and HLG content converts to RGB without tone mapping.
+- `copyTo` converts to Display P3 correctly, but the canvas its test compares with ignores that color space.
+- `AudioDecoder` decodes on the script thread. A chunk that ends inside a frame fails with an `EncodingError`.
+- IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written before these stages load after them, and the reverse.
+
+Drop each interface when upstream Servo ships it. Stage 888 does not depend on WebCodecs and can go upstream alone.
+
 ### Source formatting and measured revisions
 
 For stages 266–390 the [original measured trees](https://github.com/jonathanKingston/browser-engine-experiments/blob/e242b38ab7cf44a15243501cd7175ff96f8f4e67/servo/pins.json) identify the builds behind the focused reports. A formatting pass updated the replay trees starting with stage 282 for Servo and stage 337 for Taffy. Each changed Rust file has identical output when both versions are formatted using the project's options. The recorded WPT outcomes and benchmark samples are unchanged.
@@ -1312,9 +1353,9 @@ rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
 python3 scripts/replay_servo.py --out "$out" --lint
 ```
 
-`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. Stage 869 had 65 errors that no build had shown.
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. Stage 889 had 65 errors that no build had shown.
 
-Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The series adds these exceptions:
+Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. Stages 890–896 add these exceptions:
 
 | Where | Why it is safe |
 |---|---|
