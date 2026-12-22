@@ -1,0 +1,59 @@
+# Known crashes in Servo and Blitz
+
+We ran every crash recorded in this repository against the end of each series: the panics described in issues and open pull requests, the `CRASH` rows in the saved WPT runs, and the tests the Blitz runner skips. Each panic below has a small page in [servo](servo) or [blitz](blitz). Seven candidate fixes sit in [fixes](fixes). They are not part of either series.
+
+All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on the earlier base `d7997db411`. We have not yet repeated the pages on the current base, `875075355c`, or run Servo with the fixes. Blitz is `vertical/text-input-min-content`.
+
+## Servo panics
+
+| Page | Reported in | Where it panics | Fix |
+|---|---|---|---|
+| [scroll-tree](servo/scroll-tree.html) | [Issue 96](https://github.com/jonathanKingston/browser-engine-experiments/issues/96) | `layout/display_list.rs`, index out of bounds | `unrenderedboxes` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
+| [canvas-range](servo/canvas-range.html) | [Issue 102](https://github.com/jonathanKingston/browser-engine-experiments/issues/102) | `vello_common`, `util.rs:442` | `canvasrange` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
+| [srcdoc-attribute](servo/srcdoc-attribute.html) | [Issue 108](https://github.com/jonathanKingston/browser-engine-experiments/issues/108) | `attr.rs`, value already borrowed | `attrborrow` in [pull request 167](https://github.com/jonathanKingston/browser-engine-experiments/pull/167) |
+| [anchor-length](servo/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Stylo `length_percentage.rs` | [stylo-anchor-side](fixes/stylo-anchor-side.patch) |
+| [keyframes-append](servo/keyframes-append.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189) | `cssstylesheet.rs`, rules already borrowed | [servo-keyframes-append](fixes/servo-keyframes-append.patch) |
+| [font-feature-values](servo/font-feature-values.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189), under “Related” | `cssrule.rs`, not implemented | [servo-font-feature-values](fixes/servo-font-feature-values.patch) |
+| [toggle-attribute](servo/toggle-attribute.html) | [servo#49527](https://github.com/servo/servo/issues/49527) | Stylo `attr.rs`, tokens not found | [servo-toggle-attribute](fixes/servo-toggle-attribute.patch) |
+| [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | None yet |
+| [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | None yet |
+
+Pages for issue 188 and the two issue 189 rows confirm panics that had only been traced through Servo's source. The `canvas-range` panic also happens in Servo without our patches.
+
+[animation-sort](servo/animation-sort.html), from item 1 of [issue 114](https://github.com/jonathanKingston/browser-engine-experiments/issues/114), finished nine runs without a panic. The comparator now groups animations by tree before sorting.
+
+`toggleAttribute()` panics on any attribute that Servo stores parsed. `class`, `id`, `width`, `colspan`, `rows`, `size`, `start` and `bgcolor` all fail, because it stores an unparsed string.
+
+Four more upstream reports listed in [pull request 218](https://github.com/jonathanKingston/browser-engine-experiments/pull/218) did not panic in our attempts: [46202](https://github.com/servo/servo/issues/46202), [47335](https://github.com/servo/servo/issues/47335), [49322](https://github.com/servo/servo/issues/49322) and [49528](https://github.com/servo/servo/issues/49528). We wrote those pages from the titles alone and tried nothing for 47335, so treat all four as open.
+
+## Servo CRASH rows
+
+wptrunner records `CRASH` whenever WebDriver stops answering, so the status alone does not show a panic. We reran the 387 URLs that crashed in any saved full run, in nightly, or in Servo's own expectations. None panicked and four recorded `CRASH`. The other 383 gave 238 OK, 17 PASS, 5 FAIL, 51 ERROR and 72 TIMEOUT.
+
+| Test | Repeats | Cause |
+|---|---|---|
+| `dom/nodes/crashtests/multiple-append-mutated-in-unload.https.html` | `CRASH` in 5 of 5 | The test reloads its iframe forever. Servo stays responsive but never fires the page's `load` event. |
+| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` in 4 of 5, `ERROR` in 1 | `NavigateEvent.downloadRequest` is never set, so the test throws before `preventDefault()` and the page navigates away. |
+| `content-security-policy/inheritance/blob-url-in-main-window-self-navigate-inherits.sub.html` | `CRASH` in 3 of 4, `TIMEOUT` in 1 | A blob document does not inherit the page's policy, so its `alert()` runs and blocks WebDriver. |
+| `html/cross-origin-opener-policy/reporting/navigation-reporting/report-only-four-reports.https.html` | OK in 4 of 4 | Did not repeat. |
+
+The latest full run, `scrollsettle`, has ten `CRASH` rows. The first two tests above are among them. The other eight finished in all five repeats.
+
+## Blitz panics
+
+| Page | Reported in | Upstream | Where it panics | Fix |
+|---|---|---|---|---|
+| [hidden-lazy-image](blitz/hidden-lazy-image.html) | [Issue 187](https://github.com/jonathanKingston/browser-engine-experiments/issues/187) | Passes | `writing_mode.rs:544` | [blitz-hidden-parent](fixes/blitz-hidden-parent.patch) |
+| [hidden-focus](blitz/hidden-focus.html) | Issue 187 | Passes | `node.rs:1459` | Same patch |
+| [hidden-anchor-size](blitz/hidden-anchor-size.html) | Issue 187 | Passes | `document.rs:3614` | Same patch |
+| [hidden-rect](blitz/hidden-rect.html) | Issue 187 | Panics | `writing_mode.rs:544` | Same patch |
+| [subnormal-shadow](blitz/subnormal-shadow.html), [subnormal-filter](blitz/subnormal-filter.html) | [Issue 191](https://github.com/jonathanKingston/browser-engine-experiments/issues/191) | Passes | `image`, `sample.rs:1199` | [blitz-subnormal-blur](fixes/blitz-subnormal-blur.patch) |
+| [anchor-length](blitz/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Passes | Stylo `length_percentage.rs:649` | [stylo-anchor-side](fixes/stylo-anchor-side.patch) |
+| [colspan-columns](blitz/colspan-columns.html), [colspan-rowspan-zero](blitz/colspan-rowspan-zero.html) | A note in [issue 197](https://github.com/jonathanKingston/browser-engine-experiments/issues/197) | Panics | `table.rs:179` | [blitz-colspan](fixes/blitz-colspan.patch) |
+
+All nine pages pass with the fixes. On 3,889 related URLs, every status and subtest matched with and without them: 2,479 PASS, 1,130 FAIL, 266 SKIP and 14 TIMEOUT.
+
+The latest full Blitz run has no `CRASH` rows. The runner also skips some tests outright:
+
+- **Blocked tests:** `zero-or-infinity-006`, `009` and `010` and `clip-path-recursion-001.svg` no longer crash with Vello CPU, patched or not. Those entries may be stale. We did not run `flexbox-paint-ordering-002.xhtml`, which needs wgpu.
+- **Quarantined tests:** 221 tests ran without a panic. `svg/embedded/image-referrerpolicy.html` hangs the runner, and `atomics-wait-async.https.any.js` gave no result.
