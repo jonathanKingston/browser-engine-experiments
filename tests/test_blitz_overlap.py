@@ -95,5 +95,5 @@ class BlitzOverlapTests(unittest.TestCase):
         self.assertEqual(sum("?" in url for url in after), 17)
         report = overlap.render(count, before, after, browsers, nightly)
         self.assertIn("| `gridaxes` | 2,267 | 75 | 0 | 1,133 / 2,267 (49.98%) |", report)
-        self.assertIn("Ladybird passed **2,037 / 2,267 (89.85%)**", report)
+        self.assertIn("Servo passed **1,552 / 2,267 (68.46%)** at `scrollsettle`", report)
         self.assertEqual(overlap.REPORT.read_text(), report)

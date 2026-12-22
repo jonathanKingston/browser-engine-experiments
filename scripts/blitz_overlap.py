@@ -15,7 +15,7 @@ REPORT = DATA / "results/servo.md"
 OVERLAP = RESULTS / "blitz-overlap.csv"
 BASE = "tryorder"
 STAGE = "sanitizerdeclarative"
-REPORT_THROUGH = "gridaxes"
+REPORT_THROUGH = "scrollsettle"
 
 
 def select(report, nightly, browsers):
@@ -122,7 +122,6 @@ def render(gaps, before, results, browsers, nightly, through=REPORT_THROUGH):
         f"Chrome Stable and Safari Stable both passed {len(urls):,} of these. "
         "Each query variant counts separately. This selection favors Blitz by design.", "",
         f"Servo passed **{complete_score}** at `{complete}`, the latest build to test the whole selection. "
-        f"Ladybird passed **{score(urls, browsers['ladybird'])}** on those URLs. "
         "The [run history](../../servo/README.md#blitz-overlap) "
         "covers changes to the Servo revision, workers and test order. "
         "See [full-suite scores](../../servo/results/progress.md) for overall support.", "",
@@ -141,14 +140,14 @@ def render(gaps, before, results, browsers, nightly, through=REPORT_THROUGH):
         "", "## Remaining by area", "",
         f"The last observation of each URL leaves **{len(urls - new):,} remaining**. "
         "The last column counts those where Firefox Stable also passes.", "",
-        f"| Area | `{BASE}` | `{STAGE}` | Last observed | Ladybird | Remaining | Also Firefox |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        f"| Area | `{BASE}` | `{STAGE}` | Last observed | Remaining | Also Firefox |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     ordered = sorted(areas.items(), key=lambda item: (-len(item[1] - new), item[0]))
     for name, tests in [("All", urls), *ordered]:
         pending = tests - new
         lines.append(f"| {name} | {score(tests, old)} | {score(tests, verified)} | {score(tests, new)} | "
-                     f"{score(tests, browsers['ladybird'])} | {len(pending):,} | "
+                     f"{len(pending):,} | "
                      f"{len(pending & browsers['firefox']):,} |")
     lines += ["", "## Reproduce", "",
               "Run `python3 scripts/blitz_overlap.py --check` to verify this table against the "
