@@ -394,3 +394,8 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [clippathshape](focused/clippathshape.json.gz) | 350 / 606 (57.76%) | 342 / 606 (56.44%) | 4 | 12 | 2 | 12 | 0 | 0 | 0 | 0 |
 | [maskimage](focused/maskimage.json.gz) | 502 / 845 (59.41%) | 579 / 845 (68.52%) | 82 | 5 | 78 | 1 | 1,037 | 0 | 0 | 0 |
 | [focusvisible](focused/focusvisible.json.gz) | 260 / 587 (44.29%) | 261 / 587 (44.46%) | 2 | 1 | 2 | 0 | 5 | 4 | 0 | 0 |
+| [smallcaps](focused/smallcaps.json.gz) | 314 / 428 (73.36%) | 323 / 428 (75.47%) | 9 | 0 | 7 | 0 | 2 | 0 | 0 | 0 |
+| [mutationorder](focused/mutationorder.json.gz) | 485 / 748 (64.84%) | 488 / 748 (65.24%) | 3 | 0 | 2 | 0 | 14 | 0 | 0 | 0 |
+| [locationvalueof](focused/locationvalueof.json.gz) | 201 / 297 (67.68%) | 204 / 297 (68.69%) | 3 | 0 | 3 | 0 | 3 | 0 | 0 | 0 |
+| [audiocompressor](focused/audiocompressor.json.gz) | 224 / 423 (52.96%) | 229 / 423 (54.14%) | 5 | 0 | 4 | 0 | 115 | 0 | 0 | 0 |
+| [backdroproot](focused/backdroproot.json.gz) | 445 / 667 (66.72%) | 452 / 667 (67.77%) | 8 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
