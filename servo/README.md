@@ -936,9 +936,15 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
 854. **Stop XML parsing at mismatched end tags.** Preserve partial navigation content, report malformed XML through `DOMParser` and return null for failed `responseXML` parses. Keep quoted system identifiers intact.
 855. **Count SVG text characters.** Expose `getNumberOfChars()` on text, tspan and textPath elements. Include text in resource containers and collapse carriage returns under pre-line whitespace handling.
-856. **Start a refresh after the load event of its iframe.** The event reaches the parent through the constellation, so a zero-second refresh could navigate the frame first.
-857. **Update parent frames before their children on traversal.** An event in a child frame now sees the history entry its ancestors moved to. The order used to depend on a hash map.
-858. **Check sandboxing when a frame traverses other frames.** An iframe can move its parent and siblings through the Navigation API unless its sandbox flags forbid it.
+856. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
+857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
+858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
+859. **Slice decorations across columns.** Position backgrounds and shadows in the joined box and clip them to each fragment. Keep cloned decorations local to each piece.
+860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root.
+861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
+862. **Start a refresh after the load event of its iframe.** The event reaches the parent through the constellation, so a zero-second refresh could navigate the frame first.
+863. **Update parent frames before their children on traversal.** An event in a child frame now sees the history entry its ancestors moved to. The order used to depend on a hash map.
+864. **Check sandboxing when a frame traverses other frames.** An iframe can move its parent and siblings through the Navigation API unless its sandbox flags forbid it.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1405,15 +1411,6 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
-
-### Stages 856–858
-
-The [matched pair](results/focused/framesandbox.json.gz) compares stages 855 and 858 on 1,352 pages covering navigation, history, iframes, objects and user activation, on Ubuntu 24.04 x86_64. Three pages gained a pass and two lost one. The three gains are `back-forward-multiple-frames.html` and two Navigation API tests of `dispose` events in child frames. Each passed five of five repeats with these stages and none without.
-
-* `html/browsers/history/the-history-interface/001.html` lost its pass in the pair. It then failed two of five repeats on both builds.
-* `html/browsers/windows/consume-user-activation/window-open.html` recorded a `CRASH` after 22 seconds, with no panic in the log. It then passed 20 of 20 repeats on both builds.
-* `same-document-refresh.html` passed on both sides of the pair, so it shows no gain there. On the 852-stage series it failed 10 of 25 runs without stage 856 and none of 29 with it.
-* `window-open-multi-global.html` and `consumption-sameorigin.html` still time out now and then. WebDriver can click before the target has painted, and the click is lost.
 
 ## Full run through stage 819
 

@@ -361,4 +361,9 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [objectdocs](focused/objectdocs.json.gz) | 9 / 21 (42.86%) | 13 / 21 (61.90%) | 4 | 0 | 3 | 0 | 10 | 0 | 0 | 0 |
 | [xmlmatch](focused/xmlmatch.json.gz) | 51 / 66 (77.27%) | 52 / 66 (78.79%) | 1 | 0 | 0 | 0 | 15 | 0 | 0 | 0 |
 | [textcount](focused/textcount.json.gz) | 0 / 25 (0.00%) | 2 / 25 (8.00%) | 2 | 0 | 1 | 0 | 19 | 0 | 0 | 0 |
-| [refreshload – framesandbox](focused/framesandbox.json.gz) | 1,006 / 1,352 (74.41%) | 1,007 / 1,352 (74.48%) | 3 | 2 | 1 | 1 | 4 | 26 | 0 | 1 |
+| [zerometrics](focused/zerometrics.json.gz) | 34 / 43 (79.07%) | 34 / 43 (79.07%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [flexbreaks](focused/flexbreaks.json.gz) | 508 / 1,335 (38.05%) | 524 / 1,335 (39.25%) | 16 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
+| [columnrepaint](focused/columnrepaint.json.gz) | 524 / 1,335 (39.25%) | 525 / 1,335 (39.33%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [columnslice](focused/columnslice.json.gz) | 525 / 1,335 (39.33%) | 532 / 1,335 (39.85%) | 7 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [rootgroup](focused/rootgroup.json.gz) | 352 / 560 (62.86%) | 360 / 560 (64.29%) | 8 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| [areainset](focused/areainset.json.gz) | 71 / 103 (68.93%) | 74 / 103 (71.84%) | 3 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
