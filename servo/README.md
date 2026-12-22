@@ -1028,6 +1028,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 851. **Compare sibling order from the nearest end.** Walk outwards from both siblings at once. Appending a control to a form no longer walks back through all earlier siblings.
 852. **Update the default button from the control that changed.** Remember the form’s default button. Refresh only the controls whose `:default` state can change, instead of every control in the form.
 853. **Look for the first legend among appended children only.** Appending to a fieldset no longer scans its earlier children.
+849. **Expose service workers in secure contexts.** Turn on the existing `dom_serviceworker_enabled` preference in the experimental configuration, and add the missing `[SecureContext]` to `navigator.serviceWorker` and its container. Workers register and run their scripts, but `waitUntil` ignores its promise, `Cache` has only `keys()` and nothing intercepts fetches yet. Drop this once upstream enables the preference by default.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
