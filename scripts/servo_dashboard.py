@@ -14,6 +14,7 @@ import subprocess
 
 from parity import area, changes
 from servo_peers import firefox_safari
+from servo_pending import combine, entries
 from servo_results import comparisons, load_pair
 from servo_score import (
     BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
@@ -220,8 +221,12 @@ def build():
         run["focused_losses"] = sum(row["losses"] for row in within)
 
     # Patches can affect each other and URLs outside their pairs. This is not a score.
-    expected = estimate(latest_rows, last_full["stage"], len(PINS["patches"]), measured, changed)
-    expected, _ = run_summary(PINS["patches"][-1]["name"], expected, browsers, groups, latest)
+    landed = estimate(latest_rows, last_full["stage"], len(PINS["patches"]), measured, changed)
+    expected, landed_passed = run_summary(PINS["patches"][-1]["name"], landed, browsers, groups, latest)
+    waiting = list(entries(servo))
+    gained, lost = combine(waiting)
+    landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
+    claimed, _ = run_summary("pending", landed, browsers, groups, landed_passed)
 
     by_stage = {}
     for number, row in enumerate(measured):
@@ -280,7 +285,11 @@ def build():
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
                     **{key: sum(row[key] for row in pending)
                        for key in ("gains", "losses", "priority_gains", "priority_losses")}},
-        "estimate": expected, "modules": module_rows,
+        "estimate": expected,
+        "waiting": {**claimed, "entries": [
+            {"name": name, "gains": len(plus), "losses": len(minus), "measured": paired}
+            for name, plus, minus, paired in waiting]},
+        "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
         "focused": measured, "patch_list": patch_rows,

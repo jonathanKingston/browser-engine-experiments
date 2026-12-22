@@ -155,6 +155,18 @@ class LandTests(unittest.TestCase):
             land(self.out(), ["later"], self.sources)
         self.assertEqual(self.files(), before)
 
+    def test_claimed_urls_are_checked_and_dropped_on_landing(self):
+        self.append("draft", "servo", "one", "draft")
+        park("draft")
+        urls = self.data / "pending/draft/urls.txt"
+        urls.write_text("+/unknown\n")
+        with self.assertRaisesRegex(ValueError, "draft/urls.txt:1 names a URL outside"):
+            check(self.out(), ["draft"], self.sources)
+        urls.write_text("+/case\n")
+        check(self.out(), ["draft"], self.sources)
+        land(self.out(), ["draft"], self.sources)
+        self.assertFalse(urls.parent.exists())
+
     def test_unexpected_files_and_notes_are_reported(self):
         self.append("draft", "servo", "one", "draft")
         park("draft")

@@ -1353,6 +1353,15 @@ Pending entries can merge in any order, before they are measured. The Servo work
 python3 scripts/land_servo.py --check --out .runs/servo STAGE
 ```
 
+Until an entry has a comparison, it can list the pages it should change in `urls.txt`, one signed WPT URL per line:
+
+```
++/css/css-flexbox/gap-015.html
+-/css/css-flexbox/row-005.html?variant
+```
+
+The check rejects a URL that is repeated or missing from the pinned WPT inventory. It cannot tell whether the claim is true. `python3 scripts/servo_pending.py` adds up every pending entry, and the workflow shows the result in its run summary. A URL in several entries counts once, and as lost if any of them loses it. The dashboard adds these changes to its estimate and marks each entry as measured or claimed. A saved comparison replaces the list. Landing still needs that comparison.
+
 To land entries, name them on an up-to-date `main` and commit the result:
 
 ```sh

@@ -11,11 +11,11 @@ import tempfile
 from check_patch_format import check_series
 from replay_servo import SOURCES, prepare
 from servo_dashboard import NOTE
+from servo_pending import FOCUSED, PENDING, URLS, read_urls
 from servo_results import comparisons, load_pair, render
 from servo_score import DATA, PINS, reference
 
-PENDING = "pending"
-STAGE, FOCUSED, TEXT = "stage.json", "focused.json.gz", "note.md"
+STAGE, TEXT = "stage.json", "note.md"
 
 
 def notes(lines):
@@ -76,13 +76,14 @@ def load(name):
     files = {path.name for path in directory.iterdir()}
     patches = {repo: directory / (repo + ".patch") for repo in entry["trees"]
                if repo + ".patch" in files}
-    if extra := files - {STAGE, TEXT, FOCUSED, *(path.name for path in patches.values())}:
+    if extra := files - {STAGE, TEXT, FOCUSED, URLS, *(path.name for path in patches.values())}:
         raise ValueError(f"Unexpected files in {name}: {', '.join(sorted(extra))}")
     note = (directory / TEXT).read_text()
     if not patches or not NOTE.match("1. " + note) or len(note.splitlines()) != 1:
         raise ValueError(f"{name} needs a patch and a note on one line, starting with a **title**")
     return {**entry, "name": name, "patches": patches, "note": note.strip(),
-            "focused": directory / FOCUSED if FOCUSED in files else None}
+            "focused": directory / FOCUSED if FOCUSED in files else None,
+            "urls": directory / URLS if URLS in files else None}
 
 
 def ordered(entries, landed):
@@ -138,6 +139,9 @@ def plan(out, entries, measured=True):
     trees = stages[-1]["trees"]
     base, group = stages[-1], []
     inventory, _ = reference()
+    for entry in entries:
+        if entry["urls"]:
+            read_urls(entry["urls"], inventory)
     with tempfile.TemporaryDirectory() as indexes:
         for entry in entries:
             name = entry["name"]
@@ -216,6 +220,7 @@ def land(out, names, sources=None):
         directory = DATA / PENDING / entry["name"]
         (directory / STAGE).unlink()
         (directory / TEXT).unlink()
+        (directory / URLS).unlink(missing_ok=True)
         directory.rmdir()
     readme.write_text("".join(lines))
     PINS["patches"][:] = stages
