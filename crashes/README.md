@@ -1,6 +1,6 @@
 # Known crashes in Servo and Blitz
 
-We ran every crash recorded in this repository against the end of each series: the panics described in issues and open pull requests, the `CRASH` rows in the saved WPT runs, and the tests the Blitz runner skips. Each panic below has a small page in [servo](servo) or [blitz](blitz). Seven candidate fixes sit in [fixes](fixes). They are not part of either series.
+We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Seven candidate fixes sit in [fixes](fixes). They are not part of either series.
 
 All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on `875075355c` unless noted. Blitz is `vertical/text-input-min-content`.
 
@@ -30,7 +30,7 @@ Pages for issue 188 and the two issue 189 rows confirm panics that had only been
 
 `toggleAttribute()` panics on any attribute that Servo stores parsed. `class`, `id`, `width`, `colspan`, `rows`, `size`, `start` and `bgcolor` all fail, because it stores an unparsed string.
 
-Four more upstream reports listed in [pull request 218](https://github.com/jonathanKingston/browser-engine-experiments/pull/218) did not panic in our attempts: [46202](https://github.com/servo/servo/issues/46202), [47335](https://github.com/servo/servo/issues/47335), [49322](https://github.com/servo/servo/issues/49322) and [49528](https://github.com/servo/servo/issues/49528). We wrote those pages from the titles alone and tried nothing for 47335, so treat all four as open.
+We tried pages based only on the titles of [46202](https://github.com/servo/servo/issues/46202), [49322](https://github.com/servo/servo/issues/49322) and [49528](https://github.com/servo/servo/issues/49528) from [pull request 218](https://github.com/jonathanKingston/browser-engine-experiments/pull/218). None panicked. We did not test [47335](https://github.com/servo/servo/issues/47335). All four remain open for investigation.
 
 ## Servo CRASH rows
 
@@ -43,7 +43,7 @@ wptrunner records `CRASH` whenever WebDriver stops answering, so the status alon
 | `content-security-policy/inheritance/blob-url-in-main-window-self-navigate-inherits.sub.html` | `CRASH` in 3 of 4, `TIMEOUT` in 1 | A blob document does not inherit the page's policy, so its `alert()` runs and blocks WebDriver. |
 | `html/cross-origin-opener-policy/reporting/navigation-reporting/report-only-four-reports.https.html` | OK in 4 of 4 | Did not repeat. |
 
-The latest full run, `scrollsettle`, has ten `CRASH` rows. The first two tests above are among them. The other eight finished in all five repeats.
+The full run at `scrollsettle` has ten `CRASH` rows. The first two tests above are among them. The other eight finished in all five repeats.
 
 ## Blitz panics
 
