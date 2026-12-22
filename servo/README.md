@@ -1364,11 +1364,11 @@ Pull requests that append to `pins.json`, this list and `focused.md` conflict wi
 python3 scripts/land_servo.py --park STAGE
 ```
 
-This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note, its comparison if it has one and the source trees that were built. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet.
+This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note and the source trees that were built. For a measured entry, parking also checks the saved comparison and keeps its `focused_sha256` in `stage.json`. Older entries without that field still use the checks inside their saved comparison and gain a digest on landing. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet.
 
 A stage can add a source, such as another crate. List the crate in `CRATES` in `scripts/replay_servo.py`. Parking moves its revision from `pins.json` to the entry, and landing puts it back. If the series has gained the same source in the meantime, both must use the same revision.
 
-Pending entries can merge in any order, before they are measured. The Servo workflow checks that the ones a pull request changes apply to the end of the series and are formatted. To run the same check:
+Pending entries can merge in any order, before they are measured. The Servo workflow checks that the entries a pull request changes apply to the end of the series and are formatted. Checking one member includes its pending dependencies and the rest of its batch. To run the same check:
 
 ```sh
 python3 scripts/land_servo.py --check --out .runs/servo STAGE
@@ -1389,9 +1389,11 @@ To land entries, name them on an up-to-date `main` and commit the result:
 python3 scripts/land_servo.py --out .runs/servo STAGE...
 ```
 
-Each entry needs a comparison, or a batch that ends in one. It goes to the end of the series after the stages it was built on, takes the next number and is replayed. Nothing changes if any of them fails to apply. Rebase that entry alone.
+Each entry needs a comparison or a batch that ends in one. Landing checks the destination filenames, appends the stages in dependency order and replays them. If a move, table update or replay fails, the script restores the original files.
 
-An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds, and the focused table names the base. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
+An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds. The focused table and dashboard identify the saved base. `python3 scripts/servo_results.py --measured-pair STAGE` prints the saved stage names. The build workflow uses `--pair STAGE` for the current replay instead. Both commands warn when the sources differ, even if the names agree. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
+
+Checking and landing report lost passes, missing assertions and new error outcomes for review. If a patch produces different trees on the same input trees, remeasure the affected pair. Keep runs with extra browser preferences in separate controls.
 
 To convert a branch that already appended stages, borrow the current scripts, park its first new stage, put the branch's own scripts back, commit, then merge:
 

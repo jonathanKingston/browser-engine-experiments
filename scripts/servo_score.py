@@ -207,6 +207,19 @@ def full_revision(stage):
     return PINS["servo"]
 
 
+def measured_base(previous, stage):
+    """Check the link from a saved comparison to the sources it measured."""
+    if "recorded_sources" not in stage:
+        return previous
+    record = stage["recorded_sources"]
+    names = record.get("stages", [])
+    if (len(names) != 2 or names[1] != stage["name"] or
+            record.get("sha256") != stage["focused_sha256"] or
+            not record.get("before") or not record.get("after")):
+        raise ValueError("Unexpected focused source record")
+    return names[0]
+
+
 def focused_sources(previous, stage):
     """Original focused pairs keep their measured base across subsequent rebases."""
     pins = PINS
@@ -221,8 +234,16 @@ def focused_sources(previous, stage):
     sources = source_pins(pins)
     item = next(item for item in pins["patches"] if item["name"] == stage)
     if record := item.get("recorded_sources"):
-        if record["stages"] != [previous, stage] or record["sha256"] != item["focused_sha256"]:
-            raise ValueError("Unexpected focused source record")
+        if previous != measured_base(previous, item):
+            # A caller iterating today's series sees the replay predecessor.
+            replay = "base"
+            for current in PINS["patches"]:
+                if current["name"] == stage:
+                    break
+                if current.get("batch") != stage:
+                    replay = current["name"]
+            if previous != replay or record != current.get("recorded_sources"):
+                raise ValueError("Unexpected focused source record")
         return record["before"].copy(), record["after"].copy()
     return sources[previous], sources[stage]
 

@@ -1,0 +1,1 @@
+**Focus elements with the autofocus attribute.** Queue them as they are inserted and focus the first focusable one before the next rendering, unless the page already has a focused element or a fragment target. Dialogs and popovers end this processing.
