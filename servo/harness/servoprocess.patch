@@ -1,0 +1,231 @@
+Subject: [PATCH] wptrunner: Reap Servo processes before retrying startup
+
+diff --git a/tools/wptrunner/wptrunner/browsers/servo.py b/tools/wptrunner/wptrunner/browsers/servo.py
+index 343fead65fdcdae8848837812e0295e69686b0d1..02338695a3b97eb17077aec56086d2559ca5c00e 100644
+--- a/tools/wptrunner/wptrunner/browsers/servo.py
++++ b/tools/wptrunner/wptrunner/browsers/servo.py
+@@ -7,7 +7,8 @@ import time
+ 
+ from tools.serve.serve import make_hosts_file
+ 
+-from .base import (WebDriverBrowser,
++from .base import (BrowserError,
++                   WebDriverBrowser,
+                    require_arg)
+ from .base import get_timeout_multiplier   # noqa: F401
+ from ..executors import executor_kwargs as base_executor_kwargs
+@@ -130,7 +131,15 @@ class ServoBrowser(WebDriverBrowser):
+     def make_command(self):
+         return [self.webdriver_binary, f"--webdriver={self.port}"] + self.webdriver_args
+ 
++    def start(self, group_metadata, **kwargs):
++        # A failed startup may leave a process without a reachable HTTP server.
++        # Keep its handle until it has exited, before _run_server replaces it.
++        if super().is_alive() and not super().stop(force=True):
++            raise BrowserError("Previous Servo process is still running")
++        super().start(group_metadata=group_metadata, **kwargs)
++
+     def cleanup(self):
++        self.stop(force=True)
+         os.remove(self.hosts_path)
+ 
+     def is_alive(self):
+@@ -152,9 +161,16 @@ class ServoBrowser(WebDriverBrowser):
+         return True
+ 
+     def stop(self, force=False):
++        if self._proc is not None and not hasattr(self._proc, "proc"):
++            # Spawning failed before a child or its output handler could start.
++            self._output_handler = None
++            return True
++        if force:
++            return super().stop(force=True)
++
+         for _ in range(self.shutdown_retry_attempts):
+             if not self.is_alive():
+-                return
++                break
+ 
+             self.logger.info("Trying to shut down gracefully by extension command")
+             try:
+@@ -164,8 +180,8 @@ class ServoBrowser(WebDriverBrowser):
+                     timeout=3
+                 )
+             except requests.exceptions.ConnectionError:
+-                self.logger.debug("Browser already shut down (connection refused)")
+-                return
++                self.logger.debug("WebDriver connection closed during shutdown")
++                break
+             except requests.exceptions.RequestException as exception:
+                 self.logger.debug(
+                     f"Request exception: {exception}. "
+@@ -180,7 +196,7 @@ class ServoBrowser(WebDriverBrowser):
+         else:
+             self.logger.warning("Max retry exceeded to normally shut down. Killing instead.")
+ 
+-        super().stop(force)
++        return super().stop(force)
+ 
+     def find_wpt_prefs(self, logger):
+         default_path = os.path.join("resources", "wpt-prefs.json")
+diff --git a/tools/wptrunner/wptrunner/tests/browsers/test_servo.py b/tools/wptrunner/wptrunner/tests/browsers/test_servo.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b80732b7273d77642b341d532d33ce8b6aa6c38b
+--- /dev/null
++++ b/tools/wptrunner/wptrunner/tests/browsers/test_servo.py
+@@ -0,0 +1,155 @@
++# mypy: allow-untyped-defs
++
++from unittest import mock
++
++import pytest
++import requests
++
++from wptrunner.browsers import base, servo
++
++
++@pytest.fixture
++def browser(monkeypatch, tmp_path):
++    browser = servo.ServoBrowser.__new__(servo.ServoBrowser)
++    base.WebDriverBrowser.__init__(browser, mock.Mock(), manager_number=0,
++                                   webdriver_binary="servo", port=50691)
++    browser.hosts_path = tmp_path / "hosts"
++    browser.hosts_path.write_text("127.0.0.1 web-platform.test\n")
++    process = mock.Mock(spec=["proc", "pid", "poll", "kill"])
++    process.proc = object()
++    process.pid = 123
++    process.poll.return_value = None
++
++    def kill(*args, **kwargs):
++        process.poll.return_value = 0
++        return 0
++
++    process.kill.side_effect = kill
++    browser._proc = process
++    browser._output_handler = mock.Mock(spec=base.OutputHandler)
++    monkeypatch.setattr(servo.requests, "get", mock.Mock())
++    monkeypatch.setattr(servo.requests, "delete", mock.Mock())
++    monkeypatch.setattr(servo.time, "sleep", mock.Mock())
++    return browser
++
++
++def test_force_stop_does_not_wait_for_http(browser):
++    process = browser._proc
++    handler = browser._output_handler
++    browser.stop(force=True)
++    servo.requests.get.assert_not_called()
++    servo.requests.delete.assert_not_called()
++    process.kill.assert_called_once_with(timeout=5)
++    assert not base.WebDriverBrowser.is_alive(browser)
++    handler.after_process_stop.assert_called_once_with(True)
++
++
++def test_force_stop_escalates_when_termination_does_not_finish(browser):
++    process = browser._proc
++    handler = browser._output_handler
++    terminate = process.kill.side_effect
++
++    def kill(signal=None, **kwargs):
++        if signal == 9:
++            return terminate()
++        return None
++
++    process.kill.side_effect = kill
++    browser.stop(force=True)
++    servo.requests.get.assert_not_called()
++    assert process.kill.call_args_list == [mock.call(timeout=5), mock.call(9, timeout=5)]
++    assert not base.WebDriverBrowser.is_alive(browser)
++    handler.after_process_stop.assert_called_once_with(False)
++
++
++def test_inaccessible_http_server_does_not_mean_process_exited(browser):
++    process = browser._proc
++    servo.requests.get.side_effect = requests.ConnectionError("connection refused")
++    browser.stop()
++    process.kill.assert_called_once_with(timeout=5)
++    assert not base.WebDriverBrowser.is_alive(browser)
++
++
++def test_shutdown_connection_error_still_reaps_process(browser):
++    process = browser._proc
++    servo.requests.delete.side_effect = requests.ConnectionError("connection reset")
++    browser.stop()
++    process.kill.assert_called_once_with(timeout=5)
++    assert not base.WebDriverBrowser.is_alive(browser)
++
++
++def test_http_timeout_uses_process_fallback(browser):
++    process = browser._proc
++    servo.requests.get.side_effect = requests.Timeout()
++    servo.requests.delete.side_effect = requests.Timeout()
++    browser.stop()
++    process.kill.assert_called_once_with(timeout=5)
++    assert not base.WebDriverBrowser.is_alive(browser)
++
++
++def test_graceful_shutdown_finalizes_output_without_signals(browser):
++    process = browser._proc
++    handler = browser._output_handler
++
++    def shutdown(*args, **kwargs):
++        process.poll.return_value = 0
++
++    servo.requests.delete.side_effect = shutdown
++    browser.stop()
++    process.kill.assert_not_called()
++    handler.after_process_stop.assert_called_once_with(True)
++    assert browser._output_handler is None
++
++
++def test_cleanup_reaps_process_and_removes_hosts_file(browser):
++    process = browser._proc
++    servo.requests.get.side_effect = requests.ConnectionError("connection refused")
++    browser.cleanup()
++    process.kill.assert_called_once_with(timeout=5)
++    assert not base.WebDriverBrowser.is_alive(browser)
++    assert not browser.hosts_path.exists()
++
++
++def test_restart_reaps_previous_process_before_launch(browser):
++    process = browser._proc
++
++    def start(group_metadata, **kwargs):
++        assert not base.WebDriverBrowser.is_alive(browser)
++        assert browser._proc is process
++
++    with mock.patch.object(base.WebDriverBrowser, "start", side_effect=start) as launch:
++        browser.start(group_metadata={})
++    process.kill.assert_called_once_with(timeout=5)
++    launch.assert_called_once_with(group_metadata={})
++
++
++def test_restart_retains_unstoppable_process_handle(browser):
++    process = browser._proc
++    process.kill.side_effect = None
++    process.kill.return_value = None
++    handler = browser._output_handler
++    with mock.patch.object(base.WebDriverBrowser, "start") as launch:
++        with pytest.raises(base.BrowserError, match="still running"):
++            browser.start(group_metadata={})
++    launch.assert_not_called()
++    assert browser._proc is process
++    assert browser._output_handler is handler
++
++
++def test_initial_start_without_previous_process(browser):
++    browser._proc = None
++    browser._output_handler = None
++    with mock.patch.object(base.WebDriverBrowser, "start") as launch:
++        browser.start(group_metadata={})
++    launch.assert_called_once_with(group_metadata={})
++    servo.requests.get.assert_not_called()
++
++
++def test_cleanup_after_spawn_failure_has_no_child_to_reap(browser):
++    # ProcessHandler.run() can fail before assigning its subprocess object.
++    browser._proc = mock.Mock(spec=["kill"])
++    browser._output_handler = base.OutputHandler(browser.logger, ["servo"])
++    browser.cleanup()
++    browser._proc.kill.assert_not_called()
++    servo.requests.get.assert_not_called()
++    assert not browser.hosts_path.exists()
