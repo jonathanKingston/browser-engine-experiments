@@ -1,0 +1,455 @@
+Subject: [PATCH] servo: Connect service worker managers to net
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index af50698c0b5f80bd656ece2028907395ca07be86..f7c66bc42b9adeaf2a91ebc8d06fad5ac0aad3e5 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -129,7 +129,9 @@ use media::WindowGLContext;
+ use net::image_cache::ImageCacheFactoryImpl;
+ use net_traits::pub_domains::registered_domain_name;
+ use net_traits::request::UpgradeInsecureNavigations;
+-use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
++use net_traits::{
++    self, AsyncRuntime, CoreResourceMsg, CoreResourceThread, FetchThread, ResourceThreads,
++};
+ use paint_api::{
+     PaintMessage, PaintProxy, PinchZoomInfos, PipelineExitSource, SendableFrameTree,
+     WebRenderExternalImageIdManager,
+@@ -385,6 +387,11 @@ pub struct Constellation<STF, SWF> {
+     /// browsing.
+     pub(crate) private_resource_threads: ResourceThreads,
+ 
++    /// A channel for the constellation to connect service worker managers to the
++    /// resource thread. Content processes do not have it, so that they cannot
++    /// pass for the manager of any origin.
++    service_worker_managers: CoreResourceThread,
++
+     /// Channels for the constellation to send messages to the public
+     /// storage-related threads. There are two groups of storage threads: one
+     /// for public browsing, and one for private browsing.
+@@ -591,6 +598,9 @@ pub struct InitialConstellationState {
+     /// A channel to the resource thread.
+     pub private_resource_threads: ResourceThreads,
+ 
++    /// A channel to the resource thread that connects service worker managers.
++    pub service_worker_managers: CoreResourceThread,
++
+     /// A channel to the storage thread.
+     pub public_storage_threads: StorageThreads,
+ 
+@@ -731,6 +741,7 @@ where
+                     bluetooth_ipc_sender: state.bluetooth_thread,
+                     public_resource_threads: state.public_resource_threads,
+                     private_resource_threads: state.private_resource_threads,
++                    service_worker_managers: state.service_worker_managers,
+                     public_storage_threads: state.public_storage_threads,
+                     private_storage_threads: state.private_storage_threads,
+                     system_font_service: state.system_font_service,
+@@ -2907,11 +2918,14 @@ where
+             Entry::Vacant(entry) => {
+                 let (own_sender, receiver) =
+                     generic_channel::channel().expect("Failed to create IPC channel!");
++                let (fetch_sender, fetch_receiver) =
++                    generic_channel::channel().expect("Failed to create IPC channel!");
+ 
+                 let sw_senders = SWManagerSenders {
+                     resource_threads: self.public_resource_threads.clone(),
+                     own_sender: own_sender.clone(),
+                     receiver,
++                    fetch_receiver,
+                     paint_api: self.paint_proxy.cross_process_paint_api.clone(),
+                     system_font_service_sender: self.system_font_service.to_sender(),
+                     namespace_request_sender: self.namespace_ipc_sender.clone(),
+@@ -2921,8 +2935,7 @@ where
+                 if opts::get().multiprocess {
+                     let (sender, receiver) = generic_channel::channel()
+                         .expect("Failed to create lifeline channel for sw");
+-                    let content =
+-                        ServiceWorkerUnprivilegedContent::new(sw_senders, origin, Some(sender));
++                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, Some(sender));
+ 
+                     if let Ok(process) = content.spawn_multiprocess() {
+                         let crossbeam_receiver = receiver.route_preserving_errors();
+@@ -2932,15 +2945,22 @@ where
+                         return Err(());
+                     }
+                 } else {
+-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
++                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, None);
+                     content.start::<SWF>(self.image_cache_factory.clone());
+                 }
+                 #[cfg(not(feature = "multiprocess"))]
+                 {
+-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
++                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, None);
+                     content.start::<SWF>(self.image_cache_factory.clone());
+                 }
+ 
++                if let Err(error) = self
++                    .service_worker_managers
++                    .send(CoreResourceMsg::NetworkMediator(fetch_sender, origin))
++                {
++                    warn!("Failed to connect SW manager to the resource thread: {error}");
++                }
++
+                 entry.insert(own_sender)
+             },
+         };
+diff --git a/components/constellation/serviceworker.rs b/components/constellation/serviceworker.rs
+index 0307d12e0c1b79568121a7080e2fd180453e28b0..5227304864ed6c97515363822ffbce63a572b61c 100644
+--- a/components/constellation/serviceworker.rs
++++ b/components/constellation/serviceworker.rs
+@@ -14,7 +14,6 @@ use servo_config::opts::{self, Opts};
+ #[cfg(feature = "multiprocess")]
+ use servo_config::{prefs, prefs::Preferences};
+ use servo_constellation_traits::{SWManagerSenders, ServiceWorkerManagerFactory};
+-use servo_url::ImmutableOrigin;
+ 
+ #[cfg(feature = "multiprocess")]
+ use crate::process_manager::Process;
+@@ -32,14 +31,12 @@ pub struct ServiceWorkerUnprivilegedContent {
+     #[cfg(feature = "multiprocess")]
+     pub prefs: Box<Preferences>,
+     senders: SWManagerSenders,
+-    origin: ImmutableOrigin,
+     lifeline_sender: Option<GenericSender<()>>,
+ }
+ 
+ impl ServiceWorkerUnprivilegedContent {
+     pub fn new(
+         senders: SWManagerSenders,
+-        origin: ImmutableOrigin,
+         lifeline_sender: Option<GenericSender<()>>,
+     ) -> ServiceWorkerUnprivilegedContent {
+         ServiceWorkerUnprivilegedContent {
+@@ -48,7 +45,6 @@ impl ServiceWorkerUnprivilegedContent {
+             #[cfg(feature = "multiprocess")]
+             prefs: Box::new(prefs::get().clone()),
+             senders,
+-            origin,
+             lifeline_sender,
+         }
+     }
+@@ -58,7 +54,7 @@ impl ServiceWorkerUnprivilegedContent {
+     where
+         SWF: ServiceWorkerManagerFactory,
+     {
+-        SWF::create(self.senders, self.origin, image_cache_factory);
++        SWF::create(self.senders, image_cache_factory);
+     }
+ 
+     /// Run the agent-cluster in the current process, until its manager exits.
+@@ -69,7 +65,7 @@ impl ServiceWorkerUnprivilegedContent {
+     {
+         // The constellation waits for this process as soon as the lifeline is closed.
+         let _lifeline_sender = self.lifeline_sender;
+-        if let Some(join_handle) = SWF::create(self.senders, self.origin, image_cache_factory) {
++        if let Some(join_handle) = SWF::create(self.senders, image_cache_factory) {
+             join_handle
+                 .join()
+                 .expect("Failed to join on the service worker manager thread.");
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 76c67e9dd317640c3d827d926e4458e22197921c..de2cd37b5e896daac1d8331c308cdd8b862b81c9 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -85,7 +85,8 @@ fn load_root_cert_store_from_file(file_path: String) -> io::Result<Vec<Certifica
+     Ok(certs)
+ }
+ 
+-/// Returns a tuple of (public, private) senders to the new threads.
++/// Returns a tuple of (public, private) senders to the new threads, and the sender
++/// that connects service worker managers.
+ #[expect(clippy::too_many_arguments)]
+ pub fn new_resource_threads(
+     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+@@ -97,7 +98,12 @@ pub fn new_resource_threads(
+     certificate_path: Option<String>,
+     ignore_certificate_errors: bool,
+     protocols: Arc<ProtocolRegistry>,
+-) -> (ResourceThreads, ResourceThreads, Box<dyn AsyncRuntime>) {
++) -> (
++    ResourceThreads,
++    ResourceThreads,
++    CoreResourceThread,
++    Box<dyn AsyncRuntime>,
++) {
+     // Initialize the async runtime, and get a handle to it for use in clean shutdown.
+     let async_runtime = init_async_runtime();
+ 
+@@ -109,7 +115,7 @@ pub fn new_resource_threads(
+         })
+         .unwrap_or_default();
+ 
+-    let (public_core, private_core) = new_core_resource_thread(
++    let (public_core, private_core, service_worker_managers) = new_core_resource_thread(
+         devtools_sender,
+         time_profiler_chan,
+         mem_profiler_chan,
+@@ -123,11 +129,15 @@ pub fn new_resource_threads(
+     (
+         ResourceThreads::new(public_core),
+         ResourceThreads::new(private_core),
++        service_worker_managers,
+         async_runtime,
+     )
+ }
+ 
+ /// Create a CoreResourceThread
++///
++/// Returns the public and the private sender, and one that only accepts
++/// [`CoreResourceMsg::NetworkMediator`]. The last one must not be given to content processes.
+ #[expect(clippy::too_many_arguments)]
+ pub fn new_core_resource_thread(
+     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
+@@ -139,9 +149,10 @@ pub fn new_core_resource_thread(
+     ca_certificates: CACertificates<'static>,
+     ignore_certificate_errors: bool,
+     protocols: Arc<ProtocolRegistry>,
+-) -> (CoreResourceThread, CoreResourceThread) {
++) -> (CoreResourceThread, CoreResourceThread, CoreResourceThread) {
+     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
+     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
++    let (service_worker_sender, service_worker_receiver) = generic_channel::channel().unwrap();
+     let (report_chan, report_port) = generic_channel::channel().unwrap();
+     let (revoke_sender, revoke_receiver) = generic_channel::channel().unwrap();
+     let (refresh_sender, refresh_receiver) = generic_channel::channel().unwrap();
+@@ -176,6 +187,7 @@ pub fn new_core_resource_thread(
+                     channel_manager.start(
+                         public_setup_port,
+                         private_setup_port,
++                        service_worker_receiver,
+                         report_port,
+                         revoke_receiver,
+                         refresh_receiver,
+@@ -190,7 +202,7 @@ pub fn new_core_resource_thread(
+             );
+         })
+         .expect("Thread spawning failed");
+-    (public_setup_chan, private_setup_chan)
++    (public_setup_chan, private_setup_chan, service_worker_sender)
+ }
+ 
+ struct ResourceChannelManager {
+@@ -260,6 +272,7 @@ impl ResourceChannelManager {
+         &mut self,
+         public_receiver: GenericReceiver<CoreResourceMsg>,
+         private_receiver: GenericReceiver<CoreResourceMsg>,
++        service_worker_receiver: GenericReceiver<CoreResourceMsg>,
+         memory_reporter: GenericReceiver<CoreResourceMsg>,
+         revoke_receiver: GenericReceiver<CoreResourceMsg>,
+         refresh_receiver: GenericReceiver<CoreResourceMsg>,
+@@ -278,6 +291,7 @@ impl ResourceChannelManager {
+         let mut rx_set = GenericReceiverSet::new();
+         let private_id = rx_set.add(private_receiver);
+         let public_id = rx_set.add(public_receiver);
++        let service_worker_id = rx_set.add(service_worker_receiver);
+         let reporter_id = rx_set.add(memory_reporter);
+         let revoker_id = rx_set.add(revoke_receiver);
+         let refresh_id = rx_set.add(refresh_receiver);
+@@ -317,6 +331,15 @@ impl ResourceChannelManager {
+                                 unreachable!();
+                             };
+                             let _ = refresh_request.new_token_sender.send(refreshed_token);
++                        } else if id == service_worker_id {
++                            let CoreResourceMsg::NetworkMediator(mediator_chan, origin) = msg
++                            else {
++                                log::error!("Service worker channel received unexpected message");
++                                continue;
++                            };
++                            self.resource_manager
++                                .sw_managers
++                                .insert(origin, mediator_chan);
+                         } else if id == reporter_id {
+                             if let CoreResourceMsg::CollectMemoryReport(report_chan) = msg {
+                                 self.process_report(
+@@ -656,10 +679,8 @@ impl ResourceChannelManager {
+                     .write()
+                     .remove_listener(cookie_store_id);
+             },
+-            CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
+-                self.resource_manager
+-                    .sw_managers
+-                    .insert(origin, mediator_chan);
++            CoreResourceMsg::NetworkMediator(..) => {
++                log::error!("Only the constellation can connect a service worker manager");
+             },
+             CoreResourceMsg::ListCookies(sender) => {
+                 let mut cookie_jar = http_state.cookie_jar.write();
+diff --git a/components/net/tests/resource_thread.rs b/components/net/tests/resource_thread.rs
+index 2ae7b42f2cd1358ae915d23402141cd9c56e755d..1fad471c4aa667d98f2a1a009a9580d220f892ac 100644
+--- a/components/net/tests/resource_thread.rs
++++ b/components/net/tests/resource_thread.rs
+@@ -37,7 +37,7 @@ fn test_exit() {
+     let (mtx, _mrx) = generic_channel::channel().unwrap();
+     let (sender, receiver) = generic_channel::oneshot().unwrap();
+     let temporary_directory = TempDir::new().unwrap();
+-    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
++    let (resource_thread, _private_resource_thread, _) = new_core_resource_thread(
+         None,
+         ProfilerChan(Some(tx)),
+         MemProfilerChan(mtx),
+@@ -202,7 +202,7 @@ fn test_backpressure_end_to_end() {
+     let temporary_directory = TempDir::new().unwrap();
+     let temporary_directory_path = temporary_directory.path().to_path_buf();
+ 
+-    let (resource_thread, _private_resource_thread) = new_core_resource_thread(
++    let (resource_thread, _private_resource_thread, _) = new_core_resource_thread(
+         None,
+         ProfilerChan(Some(tx)),
+         MemProfilerChan(mtx),
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 89b089a85bdee5bb3f46ac483266e8c95cb2c849..4f023c80049d2a7048086b2bb63ec00a442e1315 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -14,7 +14,6 @@ use std::thread::{self, JoinHandle};
+ 
+ use crossbeam_channel::{Sender, never, select, unbounded};
+ use fonts::{FontContext, SystemFontServiceProxy};
+-use net_traits::CoreResourceMsg;
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory};
+ use net_traits::service_workers::{ServiceWorkerFetch, ServiceWorkerFetchResponse};
+ use paint_api::CrossProcessPaintApi;
+@@ -1317,25 +1316,20 @@ fn update_serviceworker(
+ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+     fn create(
+         sw_senders: SWManagerSenders,
+-        origin: ImmutableOrigin,
+         image_cache_factory: Arc<dyn ImageCacheFactory>,
+     ) -> Option<JoinHandle<()>> {
+-        let (resource_chan, resource_port) = generic_channel::channel().unwrap();
+-
+         let SWManagerSenders {
+             resource_threads,
+             own_sender,
+             receiver,
++            fetch_receiver,
+             system_font_service_sender,
+             namespace_request_sender,
+             paint_api,
+         } = sw_senders;
+ 
+         let from_constellation = receiver.route_preserving_errors();
+-        let resource_port = resource_port.route_preserving_errors();
+-        let _ = resource_threads
+-            .core_thread
+-            .send(CoreResourceMsg::NetworkMediator(resource_chan, origin));
++        let resource_port = fetch_receiver.route_preserving_errors();
+ 
+         let font_context = Arc::new(FontContext::new(
+             SystemFontServiceProxy::new(&system_font_service_sender),
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 481d6b0f9d36cab86a12d54117a4c7701b5de98d..859d639d9d2c6704a3bc2ee61152d618b08123a6 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -40,7 +40,7 @@ use net::protocols::ProtocolRegistry;
+ use net::resource_thread::new_resource_threads;
+ #[cfg(feature = "multiprocess")]
+ use net_traits::FetchThread;
+-use net_traits::ResourceThreads;
++use net_traits::{CoreResourceThread, ResourceThreads};
+ use paint::{InitialPaintState, Paint};
+ pub use paint_api::rendering_context::RenderingContext;
+ use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
+@@ -1131,18 +1131,22 @@ impl Servo {
+         let private_storage_directory =
+             DataDirectory::temporary_with_fallback(opts.cache_directory.as_deref());
+ 
+-        let (public_resource_threads, private_resource_threads, async_runtime) =
+-            new_resource_threads(
+-                devtools_sender.clone(),
+-                time_profiler_chan.clone(),
+-                mem_profiler_chan.clone(),
+-                net_embedder_proxy,
+-                storage_directory.path(),
+-                cache_directory.path(),
+-                opts.certificate_path.clone(),
+-                opts.ignore_certificate_errors,
+-                protocols.clone(),
+-            );
++        let (
++            public_resource_threads,
++            private_resource_threads,
++            service_worker_managers,
++            async_runtime,
++        ) = new_resource_threads(
++            devtools_sender.clone(),
++            time_profiler_chan.clone(),
++            mem_profiler_chan.clone(),
++            net_embedder_proxy,
++            storage_directory.path(),
++            cache_directory.path(),
++            opts.certificate_path.clone(),
++            opts.ignore_certificate_errors,
++            protocols.clone(),
++        );
+ 
+         let (private_storage_threads, public_storage_threads) = new_storage_threads(
+             mem_profiler_chan.clone(),
+@@ -1163,6 +1167,7 @@ impl Servo {
+             protocols,
+             public_resource_threads.clone(),
+             private_resource_threads.clone(),
++            service_worker_managers,
+             async_runtime,
+             public_storage_threads.clone(),
+             private_storage_threads.clone(),
+@@ -1411,6 +1416,7 @@ fn create_constellation(
+     protocols: Arc<ProtocolRegistry>,
+     public_resource_threads: ResourceThreads,
+     private_resource_threads: ResourceThreads,
++    service_worker_managers: CoreResourceThread,
+     async_runtime: Box<dyn net_traits::AsyncRuntime>,
+     public_storage_threads: StorageThreads,
+     private_storage_threads: StorageThreads,
+@@ -1441,6 +1447,7 @@ fn create_constellation(
+         system_font_service,
+         public_resource_threads,
+         private_resource_threads,
++        service_worker_managers,
+         public_storage_threads,
+         private_storage_threads,
+         time_profiler_chan,
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 223325fbe825b7f64b467b4f2df89d25d2c4231f..113ce27f248720a452d5dcdfbaa936584fbf9938 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -28,6 +28,7 @@ use net_traits::request::{
+     Destination, InsecureRequestsPolicy, Referrer, RequestBody, RequestClient,
+     UpgradeInsecureNavigations,
+ };
++use net_traits::service_workers::ServiceWorkerFetch;
+ use net_traits::{ReferrerPolicy, ResourceThreads};
+ use paint_api::CrossProcessPaintApi;
+ use profile_traits::mem::MemoryReportResult;
+@@ -314,6 +315,8 @@ pub struct SWManagerSenders {
+     pub own_sender: GenericSender<ServiceWorkerMsg>,
+     /// Receiver of messages from the constellation.
+     pub receiver: GenericReceiver<ServiceWorkerMsg>,
++    /// Receiver of the fetches that the service workers have to handle.
++    pub fetch_receiver: GenericReceiver<ServiceWorkerFetch>,
+ }
+ 
+ /// Messages sent to Service Worker Manager thread
+@@ -644,7 +647,6 @@ pub trait ServiceWorkerManagerFactory {
+     /// started.
+     fn create(
+         sw_senders: SWManagerSenders,
+-        origin: ImmutableOrigin,
+         image_cache_factory: Arc<dyn ImageCacheFactory>,
+     ) -> Option<JoinHandle<()>>;
+ }
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index a9143e202732cedd98c128f271a48d74f45bbd3d..3280e8f23c05dc716abb9996a4fb253f6d904d83 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -861,7 +861,9 @@ pub enum CoreResourceMsg {
+     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
+     /// Clear the network cache.
+     ClearCache(Option<GenericSender<()>>),
+-    /// Send the service worker network mediator for an origin to CoreResourceThread
++    /// Send the service worker network mediator for an origin to CoreResourceThread.
++    /// It gets the fetches of that origin, so this is only accepted from the constellation,
++    /// which has a channel of its own for this.
+     NetworkMediator(GenericSender<ServiceWorkerFetch>, ImmutableOrigin),
+     /// Message forwarded to file manager's handler
+     ToFileManager(FileManagerThreadMsg),
