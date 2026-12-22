@@ -1172,7 +1172,7 @@ The [geometry check](bench/column-geometry.html) exercises column placement, the
 
 On the same 3,335 URLs, the final layout batch gained 86 passes and lost one, with 20 additional passing assertions and no assertion losses. The one loss was `shape-outside-ellipse-031.html`. Both versions passed it on four paired repeats of 32 pages and ten further pairs on four pages. Its neighbor `shape-outside-ellipse-030.html` failed once in the larger repeats with the same pair of image hashes. The [repeat results](results/column-repetitions.csv) are separate from the original score. The cause of the intermittent image difference remains open.
 
-A separate zoom change was left out after regressions in the preliminary batch. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
+A separate zoom change was left out after regressions in the preliminary batch. The `csszoom` patch revisits it on its own. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
 
 ### CSS Typed OM
 
