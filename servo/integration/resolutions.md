@@ -13,6 +13,7 @@ All original PR commits remain ancestors of the integration branch. Imported pat
 - `anchorcalcscroll` reuses the `Cell` import already present for position visibility.
 - `unevenlines` targets `place_lines`, removed by `columnbreaks`. The new `BreakTree::balance` searches actual fragment heights with `smallest_height` and applies widow/orphan constraints when constructing its tree. The old patch is [archived](superseded/0960-unevenlines.patch), and its stage records `superseded_by` with no source delta. This avoids reintroducing the obsolete column algorithm. Its historical reports remain historical; combined WPT validation is still pending.
 - `pseudosibling` retains both the existing separately styled pseudo-element flag and the new temporary originating-element flag when recording structural selector dependencies. Both matching contexts still trigger invalidation.
+- `focusvisible` (PR #164) uses the navigable-container guard already introduced by `objectchild`, matching the other focus-ring paths. Its old iframe-only type check no longer compiled after that API change. The adapted guard also preserves the existing treatment of embedded objects. The original focused report keeps its historical source identity.
 
 These resolutions still require builds and matched tests. This document is not a validation result.
 
