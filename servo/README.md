@@ -1402,18 +1402,17 @@ At stage 845 the native context menu lost the image and link on mapped areas. St
 
 ### Stages 849–852
 
-Each stage fixes one page from the [crash report](../crashes/README.md#servo-panics). The page panics on the stage before and loads on the stage itself. No page or assertion pass changed for a reason we could tie to a patch. These pairs ran on Linux x86_64.
-
-The results below predate stages 847 and 848, so `anchorside` was compared with `mapcontext`. The pairs are being rerun on the current order.
+Each stage fixes one page from the [crash report](../crashes/README.md#servo-panics). The page panics on the stage before and loads on the stage itself. We found no lost pass that came from a patch. These pairs ran on Linux x86_64.
 
 | Stage | Compared with | URLs | Changed |
 |---|---|---:|---|
-| `anchorside` | `mapcontext` | 706 | `anchor-inline-box-vrl.html` lost five assertions |
+| `anchorside` | `iteratorremoval` | 706 | `anchor-inline-box-vrl.html` lost five assertions |
 | `keyframesappend` | `anchorside` | 529 | `getComputedStyle-inset-inline-containing-block-vertical.html` lost one |
-| `fontfeaturerule` | `keyframesappend` | 888 | `at-font-face-font-matching.html` lost one and gained two |
-| `toggleattribute` | `fontfeaturerule` | 942 | `iframe-document-preserve.window.html` gained two and `moveBefore-range-iframe-crash.html` timed out |
+| `fontfeaturerule` | `keyframesappend` | 888 | `at-font-face-font-matching.html` lost five and gained five. `font-feature-settings-descriptor-01.html` failed. |
+| `toggleattribute` | `fontfeaturerule` | 942 | `iframe-document-preserve.window.html` gained one |
 
-We repeated these pages six times on both builds. The anchor and range pages passed every time. The other three varied. The computed style page failed once without its patch, and the font page passed 96 to 100 of its 107 assertions on both sides. The iframe page dropped an assertion in four of six runs with `toggleattribute` and two in one of six without it. It never calls `toggleAttribute()`.
+* The anchor page depends on the rest of the directory. In three more runs of all 564 anchor position URLs, it lost all five assertions once on each build.
+* We repeated the other pages six times on each build. The computed style, font matching and iframe pages varied on both. The descriptor page passed every time.
 
 ## Full run through stage 819
 
