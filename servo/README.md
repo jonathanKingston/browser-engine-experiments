@@ -1,6 +1,6 @@
 # Servo WPT experiments
 
-[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
+[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Upstream issues](upstream.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
 
 Each full run scores Servo on the shared WPT inventory. The priority score counts the URLs that Chrome Stable and Safari Stable both pass. Start with those URLs. Within this group, try the ones Firefox Stable also passes first. The work queue uses the same ordering and scoring as Blitz.
 
@@ -905,7 +905,8 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
 824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
-825. **Shape small caps with font features.** Use the font’s own small capitals when it has them, synthesize them otherwise and honor `font-synthesis-small-caps`. Adapted from [servo/servo#50869](https://github.com/servo/servo/pull/50869) and [servo/stylo#559](https://github.com/servo/stylo/pull/559) by Martin Robinson.
+825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
+826. **Shape small caps with font features.** Use the font’s own small capitals when it has them, synthesize them otherwise and honor `font-synthesis-small-caps`. Adapted from [servo/servo#50869](https://github.com/servo/servo/pull/50869) and [servo/stylo#559](https://github.com/servo/stylo/pull/559) by Martin Robinson.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1211,7 +1212,7 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 These stages adapt upstream pull requests which had not merged at the current pin. Each focused pair ran on Linux x86_64, with URLs and 60 controls chosen before measuring. Every page whose result changed ran twice more on both builds. Drop a stage once its upstream change reaches the pin.
 
-[Stage 825](results/focused/smallcaps.json.gz) covers 428 URLs. Nine pages gained a pass, seven of them passed by both Chrome and Safari, with no page or assertion losses. All nine repeated.
+[Stage 826](results/focused/smallcaps.json.gz) covers 428 URLs. Nine pages gained a pass, seven of them passed by both Chrome and Safari, with no page or assertion losses. All nine repeated.
 
 ### Source formatting and measured revisions
 
@@ -1251,6 +1252,8 @@ Starting at stage 171, a group of patches can share a single pair. For example, 
 Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Each patch file is named after its stage's position and name, as in `0001-selectors.patch` and `0001-selectors-stylo.patch`. Rename the files when a rebase moves a stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
+
+The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes in the run summary and keeps both reports for a week. A lost pass doesn't fail the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
