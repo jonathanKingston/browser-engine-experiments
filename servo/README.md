@@ -933,6 +933,8 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 850. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
 851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
 852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
+853. **Finish loading when a navigation aborts the page.** Report that the old page has stopped loading, so a navigation answered with 204 or 205 no longer leaves the window loading forever.
+854. **Set `downloadRequest` for download links.** Reflect the `download` attribute on `a` and `area` and pass its value to the navigate event. Servo has no downloads yet, so an uncancelled click still navigates.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1399,6 +1401,32 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
+
+### WebDriver hangs reported as crashes
+
+The full run through stage 846 in [#235](https://github.com/jonathankingston/browser-engine-experiments/pull/235) records eight severe outcomes that these stages examine. They were checked on Ubuntu 24.04 x86_64, starting from stage 852. None was traced to stages 826–846, though two of the crashes did not reproduce.
+
+wptrunner records `CRASH` when Servo does not answer a window list request within two seconds of an external timeout. A blocked WebDriver command therefore looks like a crash after about 22 seconds, or 72 seconds for a long test. wptrunner closes leftover windows at the start of the next test, so the hang is charged to the page after the one that caused it. Tests are assigned to workers by a randomised hash, so a focused repeat does not run them in the same order.
+
+[webdriver-hangs.py](bench/webdriver-hangs.py) reproduces two such hangs:
+
+* `no-content`: starting a navigation aborts the old document, so its `load` event never fires. If the response is 204 or 205, the constellation still treats the window as loading and every later command for it waits up to 300 seconds. Stage 853 fixes this.
+* `close-race`: a popup closes itself while the client switches to it. Stage 853 does not fix this. Stage `webdriverclosed` in [#167](https://github.com/jonathankingston/browser-engine-experiments/pull/167) does. On stage 852 all four processes hung within 124 rounds. With `webdriverclosed` applied, 1,000 rounds passed.
+
+| Page | Result | Cause |
+| --- | --- | --- |
+| `css/css-view-transitions/navigation/two-phase/swap-continues-when-skipping-preview.tentative.https.html` | `CRASH` to `TIMEOUT` at 853 | Run straight after `reveal-after-aborted-navigation.html`, it inherits a window stuck on a 204 navigation. The remaining timeout is a missing feature that no browser passes. |
+| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` to `OK` at 854 | `downloadRequest` was never set. All four assertions now pass. |
+| `html/browsers/browsing-the-web/overlapping-navigations-and-traversals/nav-cancelation-1.html` | Crash not reproduced in about 200 runs | It opens no popup. The recorded 22 seconds match a blocked command, probably from the previous page. |
+| `html/document-isolation-policy/credentialless-cross-origin-isolated.tentative.window.html` | Crash not reproduced in about 210 runs | It opens and closes four popups. The recorded 22 seconds match a blocked command, probably the close race. |
+| `dom/nodes/crashtests/multiple-append-mutated-in-unload.https.html` | Still `CRASH` | It reloads an iframe forever and never fires `load`. |
+| `html/anonymous-iframe/hasStorageAccess.tentative.https.window.html` | Still `ERROR` | `document.hasStorageAccess` is missing. |
+| `html/cross-origin-opener-policy/reporting/access-reporting/property-location-set.https.html` | Still `TIMEOUT` | Opener policy access reporting is missing. |
+| `html/document-isolation-policy/data-document-history.tentative.https.html` | Still `TIMEOUT` | Servo restores the iframe document from history without running its script again. Chromium loads it again. |
+
+The [stage 853 pair](results/focused/navigationabort.json.gz) covers 386 pages. Three left `CRASH`. It records one page gain, and losses in `navigation-unload-same-origin-fragment.html` and `same-document-refresh.html`. Both are intermittent on each build. Over 160 more runs per build, the first passed 59 times before the change and 57 after. Over 20 runs, the second passed six and eight times. The page gain, `navigate-child-function-parent.html`, passed all 20 repeats on both builds, so it is not credited to the stage.
+
+The [stage 854 pair](results/focused/downloadrequest.json.gz) covers 247 pages. The one lost assertion, in `intercept-cross-origin-focus-without-user-activation.html`, passed 19 of 20 repeats on both builds. Two pages that never reported a result swapped between `TIMEOUT` and `ERROR`. They were not repeated. These focused results do not change the full score.
 
 ## Full run through stage 819
 
