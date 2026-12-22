@@ -938,6 +938,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 855. **Count SVG text characters.** Expose `getNumberOfChars()` on text, tspan and textPath elements. Include text in resource containers and collapse carriage returns under pre-line whitespace handling.
 856. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
 857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
+858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
