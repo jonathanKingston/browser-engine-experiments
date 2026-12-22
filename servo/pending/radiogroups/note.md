@@ -1,0 +1,1 @@
+**Track the members of each radio button group.** Index radio buttons by name under their form owner, or under the root of their tree. Update the other members only when the group gains or loses its checked or required state. This replaces a walk of the whole tree for each change.
