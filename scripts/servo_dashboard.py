@@ -280,7 +280,7 @@ def build():
                     **{key: sum(row[key] for row in pending)
                        for key in ("gains", "losses", "priority_gains", "priority_losses")}},
         "estimate": expected,
-        "waiting": {**claimed, "patches": batches.total(),
+        "waiting": {**claimed, "patches": sum(batches.values()),
                     "unknown": sorted(batches.keys() - {entry[0] for entry in waiting}), "entries": [
             {"name": name, "patches": batches[name], "gains": len(plus), "losses": len(minus), "measured": paired}
             for name, plus, minus, paired in waiting]},
