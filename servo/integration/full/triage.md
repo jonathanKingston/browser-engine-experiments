@@ -126,3 +126,23 @@ WebDriver panic line. The 3,167-URL screen against the earlier four-process
 baseline had 83 gains, two losses, 260 assertion gains, 36 assertion losses
 and 34 missing assertions. These are provisional. They are independent of
 both the original focused comparison and the paired full-run totals.
+
+## Matched shard 1
+
+This 12-worker pair has 21 gains and four lost URLs. All 423 flags on
+13 URLs are in [the matched ledger](regressions.tsv). Keep each failure
+open for the three paired repeats.
+
+| Lost URL | Evidence |
+|---|---|
+| CSS2 replaced-intrinsic-002 | Reftest mismatch at integrated log lines 672251–672253. The unsized SVG object follows #83's shared iframe path. See the [separate reduction](../investigations/intrinsic.html). |
+| Subgrid baseline 011 | The first item is one pixel too low, 13 instead of 12. See lines 542695–542698. Repeat with Ahem and the same font setup. |
+| Credentialless shared worker | The exact cross-origin variant passed on stage 564 and returned CRASH on the integrated build. Seven neighboring variants passed. |
+| Test262 regress-610026 | The single assertion became NOTRUN at timeout. The source builds a very large script. Check resource sensitivity on both binaries. |
+
+The window properties test changed from OK with failed subtests to CRASH,
+losing 173 passing assertions. The remote legacy frame control changed
+from TIMEOUT to CRASH. The three stage 564 crashes occurred on different
+URLs. Four additional lost assertions involved resource popups. The
+remainder includes missing and newly skipped assertions on already failing
+pages. No change is dismissed based on the net gain.

@@ -123,7 +123,7 @@ on the document root in a nested SVG browsing context. It leaves the DOM
 attributes and author style priority intact. It applied cleanly in a private
 index and passed the repository rustfmt check for both files. **No build
 or WPT verification yet.** The [queue entry](queue.json) records both trees
-and the [43 controls](controls.txt). Use one separate build after the frozen
+and the [51 controls](controls.txt). Use one separate build after the frozen
 run, then compare against the same integrated executable. Check intrinsic
 sizing, inline and standalone SVG, author CSS, percentage dimensions, nested
 frames and all lost assertions before considering adoption.
@@ -156,3 +156,31 @@ was added for earlier binaries. Neither is counted in the 45 completed
 sessions. From the repository root, run
 `python3 -m unittest discover -s tests -p test_servo_investigations.py`
 to verify the archived results.
+
+## Auto-sized SVG object after the first matched shard
+
+The integrated build lost the
+[CSS2 replaced-intrinsic-002 reftest](https://github.com/web-platform-tests/wpt/blob/c154e12b61df783fb65da501f1b414c4a35db3bb/css/CSS2/normal-flow/replaced-intrinsic-002.xht)
+against stage 564. The page covers the SVG with a 150 × 150 green block.
+An oversized object can leave its red image visible outside that block.
+
+A separate [layout probe](intrinsic.html) produced [nine additional sessions](intrinsic.json.gz).
+Run the driver above with the probe name `intrinsic`. The reduction measures
+the object box and child in an HTML block layout. The WPT is an inline XHTML
+reftest, so the geometry by itself cannot establish an exact pixel match.
+
+* Both earlier binaries displayed fallback in all three sessions each. Their
+  object boxes were 150 × 22 and 180 × 22 in the two containers.
+* In all three integrated sessions an unsized SVG produced a 300 × 150 object
+  in **both** containers. A fixed 100 × 50 SVG produced a 300 × 150 outer box
+  as well. An explicit 100% object width gave a 150 × 150 box. The iframe
+  control remained 300 × 150 on all builds.
+
+[#83's layout plumbing](../patches/14-objectchild.patch#L1886-L1905) forwards
+both child identifiers to `as_iframe`. Servo's `components/layout/replaced.rs`
+lines 258–263 supply empty natural sizes, so lines 771–795 use the
+[default replaced size](https://www.w3.org/TR/CSS22/visudet.html#inline-replaced-width).
+The earlier pass may have masked missing SVG support. Keep this URL loss
+open. Review how embedded SVG supplies natural sizing independently of the
+child-root presentation hint draft. The pending controls now include all
+five replaced-intrinsic tests and three subgrid baseline neighbors.

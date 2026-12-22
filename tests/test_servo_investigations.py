@@ -110,3 +110,20 @@ class InvestigationTests(unittest.TestCase):
                             self.assertLess(timing["fetch"], timing["redirectEnd"])
                         else:
                             self.assertLess(timing["start"], timing["fetch"])
+
+    def test_auto_sized_objects(self):
+        archive = json.loads(gzip.decompress((HERE / "intrinsic.json.gz").read_bytes()))
+        self.assertEqual(len(archive), 9)
+        for build in self.builds:
+            for n in range(1, 4):
+                data = archive[f"{build['stage']}-intrinsic{n}.json"]
+                self.assertEqual(data["sha256"], build["binary_sha256"])
+                rows = data["observations"]
+                self.assertEqual(rows[4]["box"], [300, 150])
+                if build["stage"] == "zerometrics":
+                    self.assertEqual([r["box"] for r in rows[:4]],
+                                     [[300, 150], [300, 150], [150, 150], [300, 150]])
+                    self.assertEqual(rows[3]["root"], [100, 50])
+                else:
+                    self.assertEqual([r["box"] for r in rows[:2]], [[150, 22], [180, 22]])
+                    self.assertTrue(all(r["fallback"] == 40 for r in rows[:4]))

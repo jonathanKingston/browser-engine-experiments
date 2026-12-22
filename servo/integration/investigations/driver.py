@@ -50,8 +50,8 @@ class Pages(BaseHTTPRequestHandler):
             body = b"" if mode in ("empty", "policy", "rel") else b"<!doctype html><title>Destination</title>"
             if mode == "no-content":
                 code = 204
-        elif path == "/objects":
-            body = (HERE / "objects.html").read_bytes()
+        elif path in ("/objects", "/intrinsic"):
+            body = (HERE / (path[1:] + ".html")).read_bytes()
         elif path == "/child":
             body = b"<!doctype html><title>Active child</title>"
         elif path == "/broken.png":
@@ -59,6 +59,7 @@ class Pages(BaseHTTPRequestHandler):
         elif path == "/child.svg":
             mime = "image/svg+xml"
             attrs = {
+                "unsized": "",
                 "fixed": 'width="100" height="50"',
                 "viewbox": 'viewBox="0 0 100 50"',
                 "percent": 'width="100%" height="100%"',
@@ -230,7 +231,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("servo", type=Path)
     parser.add_argument("binary", choices=["clampbutton", "iframesvg", "zerometrics"])
-    parser.add_argument("probe", choices=["download", "objects", "timing", "resume", "anchor"])
+    parser.add_argument("probe", choices=["download", "objects", "timing", "resume", "anchor", "intrinsic"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--wpt", type=Path)
     args = parser.parse_args()
