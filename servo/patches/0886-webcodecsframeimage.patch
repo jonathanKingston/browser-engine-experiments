@@ -1,0 +1,333 @@
+Subject: [PATCH] servo: Construct VideoFrame from images, video and canvases
+
+diff --git a/components/pixels/video_frame.rs b/components/pixels/video_frame.rs
+index a4aa99449081e5659210f43f737a25c2cb82486c..5471de3e42cabfadaf3730a8adf99c4fb8487e4c 100644
+--- a/components/pixels/video_frame.rs
++++ b/components/pixels/video_frame.rs
+@@ -15,7 +15,10 @@ use yuv::{
+     YuvRange, YuvStandardMatrix,
+ };
+ 
+-use crate::{Multiply, compute_rgba8_byte_length_if_within_limit, transform_inplace};
++use crate::{
++    Multiply, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat,
++    compute_rgba8_byte_length_if_within_limit, transform_inplace,
++};
+ 
+ /// <https://www.w3.org/TR/webcodecs/#enumdef-videopixelformat>
+ #[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+@@ -455,6 +458,39 @@ impl VideoFrameData {
+         })
+     }
+ 
++    /// Creates a frame from an image in the sRGB color space.
++    pub fn from_snapshot(mut snapshot: Snapshot) -> Self {
++        let is_opaque = !matches!(snapshot.alpha_mode(), SnapshotAlphaMode::Transparent { .. });
++        let alpha_mode = if is_opaque {
++            SnapshotAlphaMode::Opaque
++        } else {
++            SnapshotAlphaMode::Transparent {
++                premultiplied: false,
++            }
++        };
++        snapshot.transform(alpha_mode, snapshot.format());
++
++        let format = match snapshot.format() {
++            SnapshotPixelFormat::RGBA => VideoPixelFormat::RGBA,
++            SnapshotPixelFormat::BGRA => VideoPixelFormat::BGRA,
++        };
++        let size = snapshot.size();
++        Self {
++            format: if is_opaque { format.opaque() } else { format },
++            coded_size: size,
++            visible_rect: Rect::from_size(size),
++            rotation: 0,
++            flip: false,
++            display_size: size,
++            color_space: VideoColorSpace::SRGB,
++            planes: vec![VideoPlaneLayout {
++                offset: 0,
++                stride: size.width * 4,
++            }],
++            pixels: GenericSharedMemory::from_vec(snapshot.into()),
++        }
++    }
++
+     /// Copies pixels to `destination`, without converting them. `layout` must have been computed
+     /// with the format of this frame.
+     pub fn copy_to(&self, layout: &CombinedBufferLayout, destination: &mut [u8]) {
+diff --git a/components/script/dom/webcodecs/videoframe.rs b/components/script/dom/webcodecs/videoframe.rs
+index c4cf74760f7d8b57c89262a6261ab997a33d53da..841ba3657cc60e7957103f7a3b960bc928e6228e 100644
+--- a/components/script/dom/webcodecs/videoframe.rs
++++ b/components/script/dom/webcodecs/videoframe.rs
+@@ -21,9 +21,10 @@ use crate::conversions::Convert;
+ use crate::dom::bindings::buffer_source::get_buffer_source_slice;
+ use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::PredefinedColorSpace;
+ use crate::dom::bindings::codegen::Bindings::DOMRectReadOnlyBinding::DOMRectInit;
++use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
+ use crate::dom::bindings::codegen::Bindings::VideoFrameBinding::{
+-    PlaneLayout, VideoFrameBufferInit, VideoFrameCopyToOptions, VideoFrameMetadata,
+-    VideoFrameMethods, VideoPixelFormat,
++    AlphaOption, PlaneLayout, VideoFrameBufferInit, VideoFrameCopyToOptions, VideoFrameInit,
++    VideoFrameMetadata, VideoFrameMethods, VideoFrameSource, VideoPixelFormat,
+ };
+ use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+ use crate::dom::bindings::error::{Error, Fallible};
+@@ -35,6 +36,7 @@ use crate::dom::bindings::transferable::Transferable;
+ use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
+ use crate::dom::domrectreadonly::DOMRectReadOnly;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+ use crate::dom::promise::{Promise, RootedPromise};
+ use crate::dom::videocolorspace::{VideoColorSpace, convert_pixels_enum};
+ use crate::dom::webcodecs::TransferList;
+@@ -339,9 +341,195 @@ fn rotate_size(size: Size2D<u32>, rotation: u16) -> Size2D<u32> {
+     }
+ }
+ 
++/// Checks the usability of `image` and whether it is origin-clean, then returns its picture and its
++/// timestamp and duration, if it has them.
++///
++/// This implements the parts of <https://www.w3.org/TR/webcodecs/#dom-videoframe-videoframe> that
++/// depend on the type of `image`.
++fn get_image_data(
++    image: VideoFrameSource,
++    init: &VideoFrameInit,
++) -> Fallible<(VideoFrameData, Option<i64>, Option<u64>)> {
++    // Step 1. Check the usability of the image argument. If this throws an exception or returns
++    // bad, then throw an InvalidStateError DOMException.
++    let is_usable = match &image {
++        VideoFrameSource::HTMLImageElement(image) => image.is_usable()?,
++        // Step 5, for HTMLVideoElement: If image's networkState attribute is NETWORK_EMPTY, then
++        // throw an InvalidStateError DOMException.
++        VideoFrameSource::HTMLVideoElement(video) => {
++            video.is_usable() && !video.is_network_state_empty()
++        },
++        VideoFrameSource::HTMLCanvasElement(canvas) => !canvas.get_size().is_empty(),
++        VideoFrameSource::ImageBitmap(bitmap) => !bitmap.is_detached(),
++        VideoFrameSource::OffscreenCanvas(canvas) => !canvas.get_size().is_empty(),
++        VideoFrameSource::CSSStyleValue(_) => true,
++        VideoFrameSource::VideoFrame(frame) => frame.data.borrow().is_some(),
++    };
++    if !is_usable {
++        return Err(Error::InvalidState(Some("The image is not usable".into())));
++    }
++
++    // Step 2. If image is not origin-clean, then throw a SecurityError DOMException.
++    let is_origin_clean = match &image {
++        VideoFrameSource::HTMLImageElement(image) => {
++            image.same_origin(&GlobalScope::entry().origin())
++        },
++        VideoFrameSource::HTMLVideoElement(video) => video.origin_is_clean(),
++        VideoFrameSource::HTMLCanvasElement(canvas) => canvas.origin_is_clean(),
++        VideoFrameSource::ImageBitmap(bitmap) => bitmap.origin_is_clean(),
++        VideoFrameSource::OffscreenCanvas(canvas) => canvas.origin_is_clean(),
++        // The specification does not say how to create a frame from a CSSImageValue. The web platform
++        // tests expect it to be never origin-clean.
++        VideoFrameSource::CSSStyleValue(_) => false,
++        VideoFrameSource::VideoFrame(_) => true,
++    };
++    if !is_origin_clean {
++        return Err(Error::Security(Some(
++            "The image is not origin-clean".into(),
++        )));
++    }
++
++    // Step 5. Switch on image.
++    // For all of the other types: If timestamp does not exist in init, throw a TypeError.
++    if init.timestamp.is_none() &&
++        !matches!(
++            image,
++            VideoFrameSource::HTMLVideoElement(_) | VideoFrameSource::VideoFrame(_)
++        )
++    {
++        return Err(Error::Type(c"The timestamp is missing".to_owned()));
++    }
++
++    let mut timestamp = None;
++    let snapshot = match &image {
++        VideoFrameSource::VideoFrame(frame) => {
++            let data = frame.data.borrow().clone();
++            return data
++                .map(|data| (data, Some(frame.timestamp), frame.duration))
++                .ok_or(Error::InvalidState(Some("The frame is closed".to_owned())));
++        },
++        VideoFrameSource::HTMLImageElement(image) => image.get_raster_image_data(),
++        VideoFrameSource::HTMLVideoElement(video) => {
++            let current_time = *video.upcast::<HTMLMediaElement>().CurrentTime();
++            timestamp = Some((current_time * 1_000_000.).round() as i64);
++            video.get_current_frame_data()
++        },
++        VideoFrameSource::HTMLCanvasElement(canvas) => canvas.get_image_data(),
++        VideoFrameSource::ImageBitmap(bitmap) => bitmap.bitmap_data().clone(),
++        VideoFrameSource::OffscreenCanvas(canvas) => canvas.get_image_data(),
++        VideoFrameSource::CSSStyleValue(_) => None,
++    };
++    let snapshot = snapshot
++        .filter(|snapshot| !snapshot.size().is_empty())
++        .ok_or_else(|| Error::InvalidState(Some("The image has no pixels".into())))?;
++    Ok((VideoFrameData::from_snapshot(snapshot), timestamp, None))
++}
++
++/// Applies `init` to `data`, the picture of the image that a frame is constructed from. This is the
++/// common part of
++/// <https://www.w3.org/TR/webcodecs/#videoframe-initialize-frame-from-other-frame> and of
++/// <https://www.w3.org/TR/webcodecs/#videoframe-initialize-frame-with-resource>.
++fn initialize_frame(init: &VideoFrameInit, data: &mut VideoFrameData) -> Fallible<()> {
++    // If init.alpha is discard, assign the equivalent opaque format to format.
++    if init.alpha == AlphaOption::Discard {
++        data.format = data.format.opaque();
++    }
++
++    // Let validInit be the result of running the Validate VideoFrameInit algorithm.
++    // If validInit is false, throw a TypeError.
++    // <https://www.w3.org/TR/webcodecs/#validate-videoframeinit>
++    let default_visible_rect = data.visible_rect;
++    let visible_rect = parse_visible_rect(
++        default_visible_rect,
++        init.visibleRect.as_ref(),
++        data.coded_size,
++        data.format,
++    )?;
++    let display_size = parse_display_size(init.displayWidth, init.displayHeight)?;
++
++    // <https://www.w3.org/TR/webcodecs/#videoframe-initialize-visible-rect-orientation-and-display-size>
++    // Step 1. Let visibleRect be defaultVisibleRect.
++    // Step 2. If init.visibleRect exists, assign it to visibleRect.
++    // Step 3. Assign visibleRect's x, y, width, and height to [[visible left]], [[visible top]],
++    // [[visible width]], and [[visible height]] respectively.
++    data.visible_rect = visible_rect;
++
++    // Step 4. Let rotation be the result of running the Parse Rotation algorithm.
++    let rotation = parse_rotation(*init.rotation);
++
++    // Step 5. Assign the result of running the Add Rotations algorithm, with baseRotation, baseFlip,
++    // and rotation, to [[rotation]].
++    // <https://www.w3.org/TR/webcodecs/#videoframe-add-rotations>
++    let base_rotation = data.rotation;
++    data.rotation = if data.flip {
++        base_rotation + 360 - rotation
++    } else {
++        base_rotation + rotation
++    } % 360;
++
++    // Step 6. If baseFlip is equal to init.flip, assign false to [[flip]]. Otherwise, assign true.
++    data.flip ^= init.flip;
++
++    // Step 7. If displayWidth and displayHeight exist in init, assign them to [[display width]] and
++    // [[display height]] respectively.
++    if let Some(display_size) = display_size {
++        data.display_size = display_size;
++        return Ok(());
++    }
++
++    // Steps 8.1 - 8.2. Let widthScale and heightScale be the ratios between the default display
++    // size, before baseRotation, and the size of defaultVisibleRect.
++    let base_display_size = rotate_size(data.display_size, base_rotation).to_f64();
++    let base_visible_size = default_visible_rect.size.to_f64();
++    let width_scale = base_display_size.width / base_visible_size.width;
++    let height_scale = base_display_size.height / base_visible_size.height;
++
++    // Step 8.3. Let displayWidth be [[visible width]] * widthScale, rounded to the nearest integer.
++    // Step 8.4. Let displayHeight be [[visible height]] * heightScale, rounded to the nearest
++    // integer.
++    let display_size = Size2D::new(
++        (visible_rect.size.width as f64 * width_scale).round() as u32,
++        (visible_rect.size.height as f64 * height_scale).round() as u32,
++    );
++
++    // Step 8.5. If displayWidth is equal to 0 or displayHeight is equal to 0, throw a TypeError.
++    if display_size.is_empty() {
++        return Err(Error::Type(c"The display size must not be 0".to_owned()));
++    }
++
++    // Steps 8.6 - 8.7. Assign displayWidth and displayHeight, swapped if the frame is on its side.
++    // Note: The specification checks the rotation of init here, which ignores baseRotation. The web
++    // platform tests expect the display size to follow the rotation of the frame.
++    data.display_size = rotate_size(display_size, data.rotation);
++    Ok(())
++}
++
+ impl VideoFrameMethods<crate::DomTypeHolder> for VideoFrame {
+-    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-videoframe-data-init>
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-videoframe>
+     fn Constructor(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        proto: Option<HandleObject>,
++        image: VideoFrameSource,
++        init: &VideoFrameInit,
++    ) -> Fallible<DomRoot<VideoFrame>> {
++        // Steps 1 - 5.
++        let (mut data, timestamp, duration) = get_image_data(image, init)?;
++        initialize_frame(init, &mut data)?;
++
++        // Step 6. Return frame.
++        Ok(VideoFrame::new(
++            cx,
++            global,
++            proto,
++            data,
++            init.timestamp.or(timestamp).unwrap_or_default(),
++            init.duration.or(duration),
++        ))
++    }
++
++    /// <https://www.w3.org/TR/webcodecs/#dom-videoframe-videoframe-data-init>
++    fn Constructor_(
+         cx: &mut JSContext,
+         global: &GlobalScope,
+         proto: Option<HandleObject>,
+diff --git a/components/script_bindings/webidls/VideoFrame.webidl b/components/script_bindings/webidls/VideoFrame.webidl
+index f43d74e5f1a56f68e2063e7d1be68fa82657e71f..9a4caa198a5ddc51a815c6f263da31a62d7889eb 100644
+--- a/components/script_bindings/webidls/VideoFrame.webidl
++++ b/components/script_bindings/webidls/VideoFrame.webidl
+@@ -2,10 +2,14 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++// VideoFrame is part of CanvasImageSource in the HTML spec.
++typedef (CanvasImageSource or VideoFrame) VideoFrameSource;
++
+ // https://www.w3.org/TR/webcodecs/#videoframe-interface
+ 
+ [Exposed=(Window,DedicatedWorker), Serializable, Transferable, Pref="dom_webcodecs_enabled"]
+ interface VideoFrame {
++  [Throws] constructor(VideoFrameSource image, optional VideoFrameInit init = {});
+   // data is an AllowSharedBufferSource in the spec.
+   [Throws] constructor(BufferSource data, VideoFrameBufferInit init);
+ 
+@@ -34,6 +38,33 @@ interface VideoFrame {
+   undefined close();
+ };
+ 
++// https://www.w3.org/TR/webcodecs/#enumdef-alphaoption
++enum AlphaOption {
++  "keep",
++  "discard",
++};
++
++// https://www.w3.org/TR/webcodecs/#dictdef-videoframeinit
++dictionary VideoFrameInit {
++  unsigned long long duration;  // microseconds
++  long long timestamp;          // microseconds
++  AlphaOption alpha = "keep";
++
++  // Default matches image. May be used to efficiently crop. Will trigger
++  // new computation of displayWidth and displayHeight using image's pixel
++  // aspect ratio unless an explicit displayWidth and displayHeight are given.
++  DOMRectInit visibleRect;
++
++  double rotation = 0;
++  boolean flip = false;
++
++  // Default matches image unless visibleRect is provided.
++  [EnforceRange] unsigned long displayWidth;
++  [EnforceRange] unsigned long displayHeight;
++
++  VideoFrameMetadata metadata;
++};
++
+ // https://www.w3.org/TR/webcodecs/#dictdef-videoframebufferinit
+ dictionary VideoFrameBufferInit {
+   required VideoPixelFormat format;
