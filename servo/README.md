@@ -1380,7 +1380,11 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 
 ### Stages 825–844
 
-No matched pair is recorded yet.
+The [matched pair](results/focused/areaedges.json.gz) compares stages 824 and 844 on 3,763 pages at Servo `875075355c`. It gained 123 page passes and 883 assertions and lost none. Safari passes 109 of the new pages, and Chrome or Firefox fails 62 of those. Stages 825–844 were built and measured together. Both builds ran on Linux x86_64 with Ubuntu 24.04, not on the macOS setup used for the full runs. No full WPT run has been made.
+
+* `streams/readable-byte-streams/crashtests/cross-realm-read.html` passes on both sides of this pair but times out intermittently. Ten repeats of 194 crash tests on each build at the previous Servo pin timed out on it twice without these stages and twice with them.
+* `@scope` and the tree counting functions are enabled only in the experimental configuration.
+* A right click on an image map area now targets the `<area>`. The context menu finds its link but no longer the image.
 
 ## Full run through stage 819
 
