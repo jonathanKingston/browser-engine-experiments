@@ -386,8 +386,8 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [namedidentity](focused/namedidentity.json.gz) | 7 / 9 (77.78%) | 9 / 9 (100.00%) | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 |
 | [pipechunks](focused/pipechunks.json.gz) | 10 / 17 (58.82%) | 16 / 17 (94.12%) | 6 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
 | [wdactive](focused/wdactive.json.gz) | 6 / 9 (66.67%) | 8 / 9 (88.89%) | 2 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
-| [wdcaret](focused/wdcaret.json.gz) | 4 / 7 (57.14%) | 5 / 7 (71.43%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
-| [actionsource](focused/actionsource.json.gz) | 109 / 325 (33.54%) | 108 / 325 (33.23%) | 0 | 1 | 0 | 0 | 0 | 2 | 0 | 0 |
+| [wdcaret](focused/wdcaret.json.gz) | 571 / 785 (72.74%) | 572 / 785 (72.87%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [actionsource](focused/actionsource.json.gz) | 108 / 325 (33.23%) | 109 / 325 (33.54%) | 1 | 0 | 0 | 0 | 2 | 1 | 0 | 0 |
 | [anchorside](focused/anchorside.json.gz) | 395 / 706 (55.95%) | 395 / 706 (55.95%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [keyframesappend](focused/keyframesappend.json.gz) | 420 / 529 (79.40%) | 420 / 529 (79.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [fontfeaturerule](focused/fontfeaturerule.json.gz) | 616 / 888 (69.37%) | 617 / 888 (69.48%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
