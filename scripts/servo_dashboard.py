@@ -98,9 +98,10 @@ def run_summary(name, results, browsers, groups, previous=None):
         gained, lost = passed - previous, previous - passed
         net = Counter(area(test) for test in gained)
         net.subtract(area(test) for test in lost)
+        areas = sorted(net.items(), key=lambda item: (-item[1], item[0]))[:4]
         summary.update(gains=len(gained), losses=len(lost), priority_gains=len(gained & priority),
-                   priority_losses=len(lost & priority),
-                       areas=[[name, count] for name, count in net.most_common(4) if count > 0])
+                       priority_losses=len(lost & priority),
+                       areas=[[name, count] for name, count in areas if count > 0])
     return summary, passed
 
 

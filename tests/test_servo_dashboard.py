@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_dashboard import build, estimate, write
-from servo_score import DATA, PINS, RESULTS
+from servo_dashboard import build, estimate, run_summary, write
+from servo_score import DATA, PINS, PRODUCTS, RESULTS
 
 
 def table(name, start):
@@ -25,6 +25,14 @@ def count(cell):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_top_areas_break_ties_by_name(self):
+        results = {f"css/{name}/test.html": "PASS" for name in "fedcba"}
+        results["css/e/other.html"] = "PASS"
+        groups = dict.fromkeys(("priority", "broader", "firefox_safari", "two", "three", "any", "every"), set())
+        browsers = dict.fromkeys(PRODUCTS, set())
+        summary, _ = run_summary("current", results, browsers, groups, previous=set())
+        self.assertEqual(summary["areas"], [["css/e", 2], ["css/a", 1], ["css/b", 1], ["css/c", 1]])
+
     def test_estimate_counts_each_url_once_and_only_after_the_full_run(self):
         results = {"a": "FAIL", "b": "PASS", "c": "PASS", "d": "FAIL"}
         measured = [{"from": n, "to": n} for n in (1, 2, 3, 4)]
