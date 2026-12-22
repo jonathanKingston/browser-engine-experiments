@@ -67,3 +67,40 @@ root, inspect the integrated file first, then its matched baseline. For example
 python3 scripts/servo_linux_shard.py zerometrics 1 --run "$run"
 python3 scripts/servo_linux_shard.py clampbutton 1 --run "$run"
 ```
+
+## Normalized Linux reports
+
+Each completed build has a JSON summary and a separate XZ archive. The
+archive holds one row per pinned URL with the URL status and the ordered
+assertion names and outcomes, including duplicates. It also records the
+platform, WPT pin, input commit, series hash and binary digest. The raw
+shard logs and reports stay in the run directory, with their hashes in
+[the checked inventory](checked.json). No historical full-score index
+was modified.
+
+For a completed build, verify the archive and all URLs from the repository
+root. Set the stage to `clampbutton` for the completed baseline.
+
+```sh
+PYTHONPATH=scripts python3 - <<'PY'
+from collections import Counter
+import hashlib, json, lzma
+from pathlib import Path
+from servo_score import check_inventory
+
+stage = "zerometrics"
+path = Path("servo/integration/full")
+summary = json.loads((path / (stage + ".json")).read_bytes())
+packed = (path / (stage + ".json.xz")).read_bytes()
+assert hashlib.sha256(packed).hexdigest() == summary["archive_sha256"]
+raw = lzma.decompress(packed)
+assert hashlib.sha256(raw).hexdigest() == summary["json_sha256"]
+data = json.loads(raw)
+rows = data.pop("rows")
+assert all(value == summary[key] for key, value in data.items())
+check_inventory(rows)
+counts = Counter(row[0] for row in rows.values())
+assert counts == summary["counts"]
+print(stage, len(rows), counts)
+PY
+```

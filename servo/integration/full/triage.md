@@ -103,3 +103,26 @@ nodes previously crashed on all three builds in every focused attempt.
 Location reporting and local storage quota have no such paired evidence
 in this selection. Each crash was followed by forced runner termination.
 There was no panic trace.
+
+## Integrated shard 6
+
+The invalid PNG case fired the error handler and failed the expected
+`pagehide` check at line 468953. The redirect timing test failed
+`fetchStart >= redirectEnd` at line 512760. Both are consistent with the
+[isolated object controls](../investigations/README.md#83-document-loader).
+
+The scripted anchor download again returned CRASH (line 499699), following
+a 22-second wait and subsequent runner shutdown warnings. The earlier
+focused series recorded the same outcome in 4/4 trials on each binary.
+The scoped view-transition and redirect-reporting cases also ended in
+CRASH. These three URLs remain in the repeat queue. No new panic was logged.
+
+## Integrated run complete
+
+All 128,648 URLs were distinct and matched the pinned inventory, including
+query strings. The original binary passed 99,673 URLs, including 16,353
+on this last shard. The six reports contained 16 crash outcomes and one
+WebDriver panic line. The 3,167-URL screen against the earlier four-process
+baseline had 83 gains, two losses, 260 assertion gains, 36 assertion losses
+and 34 missing assertions. These are provisional. They are independent of
+both the original focused comparison and the paired full-run totals.
