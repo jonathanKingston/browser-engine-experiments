@@ -393,3 +393,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [clippolygon](focused/clippolygon.json.gz) | 330 / 606 (54.46%) | 350 / 606 (57.76%) | 20 | 0 | 20 | 0 | 1 | 0 | 0 | 0 |
 | [clippathshape](focused/clippathshape.json.gz) | 350 / 606 (57.76%) | 342 / 606 (56.44%) | 4 | 12 | 2 | 12 | 0 | 0 | 0 | 0 |
 | [maskimage](focused/maskimage.json.gz) | 502 / 845 (59.41%) | 579 / 845 (68.52%) | 82 | 5 | 78 | 1 | 1,037 | 0 | 0 | 0 |
+| [focusvisible](focused/focusvisible.json.gz) | 260 / 587 (44.29%) | 261 / 587 (44.46%) | 2 | 1 | 2 | 0 | 5 | 4 | 0 | 0 |
