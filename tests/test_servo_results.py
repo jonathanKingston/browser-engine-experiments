@@ -1,4 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
+import gzip
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -10,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
 from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, prepare, verify
-from servo_results import comparisons, main, read, render, save_pair, summary
+from servo_results import comparisons, encode, load_pair, main, read, render, save_pair, summary
 from servo_score import DATA, PINS, RESULTS
 from setup import git
 
@@ -85,6 +87,18 @@ class ServoResultsTests(unittest.TestCase):
             for name in ("first", "unknown"):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     pair(name)
+
+    def test_pair_can_name_an_earlier_base_than_the_series(self):
+        rows = [{"test": "/case?x", "status": "PASS"}]
+        raw = encode(save_pair(self.report("a", rows), self.report("c", rows), ["a", "c"]))
+        path = self.directory / "pair.json.gz"
+        path.write_bytes(gzip.compress(raw))
+        stage = {"name": "c", "focused_sha256": hashlib.sha256(raw).hexdigest()}
+        with self.assertRaisesRegex(ValueError, "stage order"):
+            load_pair("b", stage, {"case?x": "PASS"}, path)
+        stage["recorded_sources"] = {"stages": ["a", "c"]}
+        before, after = load_pair("b", stage, {"case?x": "PASS"}, path)
+        self.assertEqual(before, after)
 
     def test_crash_counts_are_distinct_from_passing_urls(self):
         before = {"a": ["CRASH", []], "b": ["CRASH", []], "c": ["FAIL", []]}
