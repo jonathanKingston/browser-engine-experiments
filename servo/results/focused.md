@@ -390,3 +390,8 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,070 / 1,706 (62.72%) | 58 | 0 | 23 | 0 | 1,813 | 19 | 0 | 0 |
 | [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 20 | 53 | 0 | 0 |
 | [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,107 / 1,706 (64.89%) | 39 | 2 | 23 | 2 | 306 | 2 | 0 | 0 |
+| [actionsource](focused/actionsource.json.gz) | 108 / 325 (33.23%) | 109 / 325 (33.54%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [svgfitwidth](focused/svgfitwidth.json.gz) | 273 / 472 (57.84%) | 274 / 472 (58.05%) | 2 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [objectcrop](focused/objectcrop.json.gz) | 274 / 472 (58.05%) | 312 / 472 (66.10%) | 38 | 0 | 0 | 0 | 30 | 0 | 0 | 0 |
+| [objectcycle](focused/objectcycle.json.gz) | 312 / 472 (66.10%) | 313 / 472 (66.31%) | 1 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |
+| [hoverretarget](focused/hoverretarget.json.gz) | 60 / 148 (40.54%) | 62 / 148 (41.89%) | 3 | 1 | 2 | 0 | 7 | 3 | 0 | 0 |
