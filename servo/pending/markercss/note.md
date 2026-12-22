@@ -1,1 +1,0 @@
-**Expose SVG marker properties in the cascade.** Support `marker-start`, `marker-mid`, `marker-end` and the `marker` shorthand in CSS and as presentation attributes. The SVG renderer still reads markers from the serialized elements and their style sheets.

@@ -1,1 +1,0 @@
-**Set `downloadRequest` for download links.** Reflect the `download` attribute on `a` and `area` and pass its value to the navigate event. Servo has no downloads yet, so an uncancelled click still navigates.

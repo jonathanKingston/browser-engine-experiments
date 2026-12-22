@@ -1,1 +1,0 @@
-**Release attribute values before running change steps.** Clone the value when an attribute is appended, replaced or removed, as changing it already does. A `navigate` handler that writes the same `srcdoc` node no longer stops the script thread.
