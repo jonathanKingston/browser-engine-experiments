@@ -1,5 +1,6 @@
 """Apply a prefix of the pinned Servo experiment to dedicated clean checkouts."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,10 +8,11 @@ import shutil
 import subprocess
 from typing import NamedTuple
 
-from servo_score import DATA, PINS, previous_pins, source_pins
-from setup import checkout, git
+from servo_score import DATA, PINS, REBASES, pins_for_revision, previous_pins, source_pins
+from setup import ROOT, checkout, git
 
 SOURCES = {name: f"https://github.com/servo/{name}.git" for name in ("servo", "stylo")}
+HISTORY = "https://github.com/jonathanKingston/browser-engine-experiments.git"
 
 
 class Crate(NamedTuple):
@@ -37,6 +39,9 @@ CRATES = {
     "keyboard-types": Crate("https://github.com/rust-windowing/keyboard-types.git",
                             "keyboard-types", "0.8.3",
                             "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"),
+    "html5ever": Crate("https://github.com/servo/html5ever.git", "html5ever", "0.40.1",
+                       "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
+                       "html5ever"),
     "xml5ever": Crate("https://github.com/servo/html5ever.git", "xml5ever", "0.40.0",
                       "73290529dc9bc6c6155bf77fdd70ce0061f98ad387586aa3104cddab29206961",
                       "xml5ever"),
@@ -68,11 +73,40 @@ def verify(repo, revision, tree):
         raise ValueError(f"Unstaged changes in {repo}")
 
 
-def prepare(out, sources=None, through=None, pins=PINS):
+def patch_bytes(pins, file, fetch_history=False):
+    """Use current bytes only on a digest match; otherwise read the pinned Git history."""
+    expected = pins["patch_sha256"][file]
+    path = DATA / file
+    if path.exists():
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == expected:
+            return raw
+    commit = pins.get("patch_commits", {}).get(file, pins["patch_commit"])
+    fetch = ["git", "fetch", "--depth=1", HISTORY, commit]
+    try:
+        subprocess.check_output(["git", "cat-file", "-e", commit + "^{commit}"],
+                                cwd=ROOT, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        if not fetch_history:
+            raise ValueError(f"Missing historical commit {commit}. Run `{' '.join(fetch)}` "
+                             "or pass --fetch-history explicitly.") from None
+        subprocess.run(fetch, cwd=ROOT, check=True)
+    raw = subprocess.check_output(["git", "show", f"{commit}:servo/{file}"], cwd=ROOT)
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError(f"Unexpected archived patch hash for {file}")
+    return raw
+
+
+def prepare(out, sources=None, through=None, pins=PINS, fetch_history=False):
     """Resume only from known Git trees. Never reset a checkout."""
     stages = pins["patches"]
     names = ["base"] + [stage["name"] for stage in stages]
     end = names.index(through) if through else len(stages)
+    historical = {}
+    if "patch_sha256" in pins:
+        for stage in stages[:end]:
+            for file in stage["files"].values():
+                historical[file] = patch_bytes(pins, file, fetch_history)
     repos = SOURCES.copy()
     active = source_pins(pins)[names[end]]
     repos.update({key: crate.repo for key, crate in CRATES.items() if key in active})
@@ -96,7 +130,11 @@ def prepare(out, sources=None, through=None, pins=PINS):
         # whitespace against its parent and the complete set of tree IDs at
         # every step, without rescanning all the other working directories.
         for name, patch in stage["files"].items():
-            git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
+            if patch in historical:
+                subprocess.run(["git", "apply", "--index", "--whitespace=error-all", "-"],
+                               cwd=out / name, input=historical[patch], check=True)
+            else:
+                git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
             git(out / name, "diff", "--cached", "--check", trees[name])
             trees[name] = git(out / name, "write-tree")
         if trees != expected[index]:
@@ -109,10 +147,10 @@ def prepare(out, sources=None, through=None, pins=PINS):
     return names[end]
 
 
-def local_lock(lock, crates=()):
+def local_lock(lock, crates=(), pins=PINS):
     # Cargo path dependencies have no source line. Leave every version and
     # all other sources alone, then ask Cargo to enforce the resulting lock.
-    rev = PINS["stylo"]
+    rev = pins["stylo"]
     source = f'source = "git+https://github.com/servo/stylo?rev={rev}#{rev}"\n'.encode()
     if lock.count(source) != len(STYLO):
         raise ValueError("Unexpected locked Stylo crates")
@@ -125,14 +163,14 @@ def local_lock(lock, crates=()):
     return lock.replace(source, b"")
 
 
-def build(out, name, jobs):
+def build(out, name, jobs, pins=PINS):
     engine = out / "servo"
     config = out / "stylo.toml"
     lines = ['[patch."https://github.com/servo/stylo"]']
     for crate, directory in STYLO.items():
         path = json.dumps(str(out / "stylo" / directory))
         lines.append(f"{crate} = {{ path = {path} }}")
-    active = source_pins()[name]
+    active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
     if crates:
         lines.append("[patch.crates-io]")
@@ -145,7 +183,7 @@ def build(out, name, jobs):
     env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
     try:
-        lock.write_bytes(local_lock(original, crates))
+        lock.write_bytes(local_lock(original, crates, pins))
         subprocess.run(["./mach", "build", "-r", "--media-stack", "dummy", "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     finally:
@@ -159,17 +197,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sources", type=Path, help="read pins from local source clones")
-    parser.add_argument("--through", choices=["base", *(s["name"] for s in PINS["patches"])])
-    parser.add_argument("--previous", action="store_true", help="use the original Servo pin and trees")
+    parser.add_argument("--through", help="stop at a stage from the selected source pin")
+    revision = parser.add_mutually_exclusive_group()
+    revision.add_argument("--previous", action="store_true", help="use the original Servo pin and trees")
+    revision.add_argument("--pin", choices=[PINS["servo"], *(r["from"] for r in REBASES)],
+                          help="replay current or archived Servo pins and patch bytes")
+    parser.add_argument("--fetch-history", action="store_true",
+                        help="explicitly fetch a missing experiments commit for historical patch bytes")
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--jobs", type=int, default=12)
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    pins = previous_pins() if args.previous else PINS
-    stage = prepare(out, args.sources.resolve() if args.sources else None, args.through, pins)
+    pins = previous_pins() if args.previous else pins_for_revision(args.pin or PINS["servo"])
+    if args.through and args.through not in ["base", *(s["name"] for s in pins["patches"])]:
+        parser.error(f"No stage {args.through} on the selected Servo pin")
+    stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
+                    pins, args.fetch_history)
     if args.build:
-        build(out, stage, args.jobs)
+        build(out, stage, args.jobs, pins)
 
 
 if __name__ == "__main__":
