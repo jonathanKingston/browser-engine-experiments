@@ -1,0 +1,1 @@
+**Do not report skipped contents to `ResizeObserver`.** Elements inside `content-visibility: hidden` never change size for an observer. Hold back their observations until the contents are shown, then report the size if it differs from the last one reported. The ancestor walk only runs for an element whose size has changed. Drop when Servo's observer follows skipped contents.
