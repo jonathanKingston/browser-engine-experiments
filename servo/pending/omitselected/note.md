@@ -1,0 +1,1 @@
+**Skip omitted subtrees when cloning an option into selectedcontent.** Skip HTML script, frame, iframe, embed and object elements and SVG scripts before their descendants can trigger custom element reactions. The same rule applies inside clonable shadow roots and templates.
