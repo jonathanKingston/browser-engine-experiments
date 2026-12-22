@@ -1279,9 +1279,9 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### WebCodecs
 
-Stages 882–889 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. Stages 890–895 add [video codecs](#webcodecs-video). `AudioEncoder`, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+Stages 882–889 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported. [Pending stages](notes/webcodecs-video.md) add `VideoDecoder` and `VideoEncoder`.
 
-Stage 881 changed how WebDriver sends keys after these pairs were measured. They are being repeated. The three focused pairs for stages 882–889 share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no WebCodecs URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
+Stage 881 changed how WebDriver sends keys after these pairs were measured. They are being repeated. The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no WebCodecs URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
 
 The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records the loss of `the-history-interface/001.html`, which passes again in the next pair.
 
@@ -1297,35 +1297,6 @@ Known gaps:
 - IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written before these stages load after them, and the reverse.
 
 Drop each interface when upstream Servo ships it. Stage 888 does not depend on WebCodecs and can go upstream alone.
-
-#### WebCodecs video
-
-Stages 890–895 add `VideoDecoder` and `VideoEncoder` for VP8, VP9, AV1 and H.264. They use the GStreamer elements that are installed, and no new crates.
-
-These counts come from the same patches when `main` had 848 stages. The pairs on the current stages are still being measured.
-
-The four focused pairs use the same 1,706 URLs as above, on Linux x86_64 with GStreamer 1.24.2. Both builds of each pair have the GStreamer media backend, because the dummy one has no codecs. Do not compare them with the pairs above: stage 889 passes 100 WebCodecs URLs with GStreamer and 99 without.
-
-| Through stage | WebCodecs URLs passing, of 375 | Priority URLs, of 123 | Passing assertions |
-|---|---:|---:|---:|
-| 889 | 100 | 48 | 2,109 |
-| [891](results/focused/webcodecsvideodecoder.json.gz) | 118 | 48 | 2,403 |
-| [892](results/focused/webcodecsh264decoder.json.gz) | 136 | 50 | 2,527 |
-| [894](results/focused/webcodecsvideoencoder.json.gz) | 259 | 94 | 3,315 |
-| [895](results/focused/webcodecsvideocolors.json.gz) | 267 | 96 | 3,323 |
-
-No WebCodecs URL is lost and none crashes. The three lost URLs are the intermittent `idbtransaction-oncomplete` pages described above. The 213 video codec pages gave the same outcomes in four runs of stage 895. With `dom_webcodecs_h264_enabled` off, 651 pages, including all of `webcodecs`, had the same outcomes at stage 892 as at stage 891.
-
-To replay a pair, pass `--media-stack gstreamer` to `replay_servo.py --build`. The results depend on the installed plugins. These had `vpx`, `aom`, `libav`, `openh264` and `x264`. The H.264 encoders and decoders may need patent licences, and `x264` is GPL, so `openh264enc` is preferred to it.
-
-Known gaps:
-
-- H.265, `alpha: "keep"`, spatial layers, temporal layers for AV1 and H.264, and quantizers for H.264 report as unsupported. AV1 encoding is 8-bit only.
-- H.264 decoding cannot start at a recovery point without an IDR picture. GStreamer's `avdec_h264` loses that frame and reports an error. The four `videoDecoder-h264-sei` URLs fail.
-- `av1enc` and `openh264enc` do not write colors into the stream. A decoder without `decoderConfig.colorSpace` guesses them, which fails the last check of `full-cycle-test` for AV1 and H.264.
-- `VideoEncoder` rejects H.264 above the size, rate or bitrate of the level in the codec string. The levels of VP9 and AV1 do not limit anything.
-- Configuring a `VideoEncoder` again starts a new encoder, so the next frame is a key frame.
-- Hardware codecs are selected if they are installed, for decoding only. None were available to test.
 
 ### Source formatting and measured revisions
 
