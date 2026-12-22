@@ -1,0 +1,154 @@
+Subject: [PATCH] servo: Send the chunks of a streamed request body in order
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 7433364bf1b9a42a05a87b1a8d9a2013d5d04c9d..2335ff0f8d967653ffde64837b3bb88db505d43f 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -74,12 +74,9 @@ use servo_config::pref;
+ use servo_url::origin::Scheme;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::futures::OwnedNotified;
+-use tokio::sync::mpsc::{
+-    Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
+-    unbounded_channel,
+-};
++use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+ use tokio::sync::oneshot;
+-use tokio_stream::wrappers::ReceiverStream;
++use tokio_stream::wrappers::UnboundedReceiverStream;
+ #[cfg(feature = "tracing")]
+ use tracing::Instrument;
+ use uuid::Uuid;
+@@ -474,7 +471,7 @@ enum BodyChunk {
+ enum BodyStream {
+     /// A receiver that can be used in Body::wrap_stream,
+     /// for streaming the request over the network.
+-    Chunked(TokioReceiver<Result<Frame<Bytes>, hyper::Error>>),
++    Chunked(UnboundedReceiver<Result<Frame<Bytes>, hyper::Error>>),
+     /// A body whose bytes are buffered
+     /// and sent in one chunk over the network.
+     Buffered(UnboundedReceiver<BodyChunk>),
+@@ -484,7 +481,7 @@ enum BodyStream {
+ /// used to enqueue chunks.
+ enum BodySink {
+     /// A Tokio sender used to feed chunks to the network stream.
+-    Chunked(TokioSender<Result<Frame<Bytes>, hyper::Error>>),
++    Chunked(UnboundedSender<Result<Frame<Bytes>, hyper::Error>>),
+     /// A Crossbeam sender used to send chunks to the fetch worker,
+     /// where they will be buffered
+     /// in order to ensure they are not streamed them over the network.
+@@ -495,12 +492,7 @@ impl BodySink {
+     fn transmit_bytes(&self, bytes: GenericSharedMemory) {
+         match self {
+             BodySink::Chunked(sender) => {
+-                let sender = sender.clone();
+-                spawn_task(async move {
+-                    let _ = sender
+-                        .send(Ok(Frame::data(Bytes::copy_from_slice(&bytes))))
+-                        .await;
+-                });
++                let _ = sender.send(Ok(Frame::data(Bytes::copy_from_slice(&bytes))));
+             },
+             BodySink::Buffered(sender) => {
+                 let _ = sender.send(BodyChunk::Chunk(bytes));
+@@ -584,7 +576,7 @@ async fn obtain_response(
+             // TODO: this should not be set for HTTP/2(currently not supported?).
+             headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+ 
+-            let (sender, receiver) = channel(1);
++            let (sender, receiver) = unbounded_channel();
+             (BodySink::Chunked(sender), BodyStream::Chunked(receiver))
+         } else {
+             // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
+@@ -610,7 +602,7 @@ async fn obtain_response(
+ 
+         let body = match stream {
+             BodyStream::Chunked(receiver) => {
+-                let stream = ReceiverStream::new(receiver);
++                let stream = UnboundedReceiverStream::new(receiver);
+                 BoxBody::new(http_body_util::StreamBody::new(stream))
+             },
+             BodyStream::Buffered(mut receiver) => {
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index 59a219b78be80d5a8080931e93a6244503ec078e..ddd99f89bba492dab5adf0b90bacbd2a3a7db65f 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -30,6 +30,7 @@ use http::{HeaderName, Method, StatusCode};
+ use http_body_util::combinators::BoxBody;
+ use hyper::body::{Body, Bytes, Incoming};
+ use hyper::{Request as HyperRequest, Response as HyperResponse};
++use ipc_channel::ipc::{self, IpcSender};
+ use itertools::Itertools;
+ use net::async_runtime::spawn_task;
+ use net::cookie::ServoCookie;
+@@ -42,12 +43,14 @@ use net::test_util::make_frame_body;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::http_status::HttpStatus;
+ use net_traits::request::{
+-    BackpressureMode, CredentialsMode, Destination, Referrer, Request, RequestBuilder, RequestMode,
++    BackpressureMode, BodyChunkRequest, BodyChunkResponse, BodySource, CredentialsMode,
++    Destination, Referrer, Request, RequestBody, RequestBuilder, RequestMode,
+     TraversableForUserPrompts, create_request_body_with_content,
+ };
+ use net_traits::response::{Response, ResponseBody};
+ use net_traits::{CookieSource, FetchTaskTarget, NetworkError, ReferrerPolicy, get_current_locale};
+ use parking_lot::{Mutex, RwLock};
++use servo_base::generic_channel::GenericSharedMemory;
+ use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::watch;
+@@ -318,6 +321,54 @@ fn test_load_when_request_is_not_get_or_head_and_there_is_no_body_content_length
+     let _ = server.close();
+ }
+ 
++#[test]
++fn test_streamed_request_body_keeps_the_order_of_its_chunks() {
++    let handler =
++        move |request: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            *response.body_mut() = BoxBody::new(request.into_body());
++        };
++    const CHUNKS: usize = 2000;
++    let (server, url) = make_server(handler);
++
++    let (sender, receiver) = ipc::channel().unwrap();
++    std::thread::spawn(move || {
++        let mut chunks = (0..CHUNKS).map(|index| format!("{index},").into_bytes());
++        let mut response_sender: Option<IpcSender<BodyChunkResponse>> = None;
++        while let Ok(request) = receiver.recv() {
++            match request {
++                BodyChunkRequest::Connect(sender) => response_sender = Some(sender),
++                BodyChunkRequest::Chunk => {
++                    let response = match chunks.next() {
++                        Some(chunk) => {
++                            BodyChunkResponse::Chunk(GenericSharedMemory::from_bytes(&chunk))
++                        },
++                        None => BodyChunkResponse::Done,
++                    };
++                    let _ = response_sender.as_ref().unwrap().send(response);
++                },
++                _ => unreachable!("Nothing redirects or clones the request."),
++            }
++        }
++    });
++
++    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
++        .method(Method::POST)
++        .body(Some(RequestBody::new(sender, BodySource::Null, None)))
++        .origin(url.origin())
++        .policy_container(Default::default())
++        .build();
++    let response = fetch(request, None);
++
++    let expected: String = (0..CHUNKS).map(|index| format!("{index},")).collect();
++    match &*response.internal_response.unwrap().body.lock() {
++        ResponseBody::Done(body) => assert_eq!(std::str::from_utf8(body), Ok(&*expected)),
++        _ => panic!("The response should be complete"),
++    }
++
++    let _ = server.close();
++}
++
+ #[test]
+ fn test_request_and_response_data_with_network_messages() {
+     let handler =
