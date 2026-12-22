@@ -1,0 +1,176 @@
+Subject: [PATCH] stylo: Refresh implicit animation endpoints
+
+diff --git a/style/matching.rs b/style/matching.rs
+index edca6357fb2122b5ca381bae66117a767a42adc4..bb7b19b57c8b55e2167e388416dde85fe521a94f 100644
+--- a/style/matching.rs
++++ b/style/matching.rs
+@@ -715,6 +715,7 @@ trait PrivateMatchMethods: TElement {
+         if needs_animations_update
+             || animation_set.has_script_animations()
+             || animation_set.tracks_animated_display()
++            || animation_set.has_implicit_endpoints()
+         {
+             let mut resolver = StyleResolverForElement::new(
+                 *self,
+diff --git a/style/servo/animation.rs b/style/servo/animation.rs
+index c77065f0dcf2d6f29b18afc9fda296e5ae2d6f28..1c942f12597ba7d601963a465275716930418044 100644
+--- a/style/servo/animation.rs
++++ b/style/servo/animation.rs
+@@ -326,6 +326,8 @@ struct PropertyDeclarationOffsets {
+ enum AnimationValueOrReference {
+     /// This keyframe declares the property with the given value.
+     AnimationValue(AnimationValue),
++    /// A missing 0% or 100% declaration takes its value from the underlying style.
++    Underlying(AnimationValue),
+     /// Only additive keyframes have a distinct value before composition.
+     Composited(Box<CompositedValue>),
+     /// This keyframe does not declare the property.
+@@ -341,7 +343,7 @@ struct CompositedValue {
+ impl AnimationValueOrReference {
+     fn value(&self) -> Option<&AnimationValue> {
+         match self {
+-            Self::AnimationValue(value) => Some(value),
++            Self::AnimationValue(value) | Self::Underlying(value) => Some(value),
+             Self::Composited(value) => Some(&value.result),
+             Self::NotDefinedHere(_) => None,
+         }
+@@ -467,6 +469,30 @@ impl Animation {
+         })
+     }
+ 
++    /// A full restyle can change the endpoints even when the animation
++    /// shorthand and @keyframes rule are unchanged. Only the first and last
++    /// steps can contain implicit declarations.
++    fn refresh_implicit_endpoints(&mut self, base: &ComputedValues) -> bool {
++        let Some((first, rest)) = self.computed_steps.split_first_mut() else {
++            return false;
++        };
++        let mut changed = false;
++        for frame in std::iter::once(first).chain(rest.last_mut()) {
++            for value in frame.values.iter_mut() {
++                if let AnimationValueOrReference::Underlying(old) = value
++                    && let Some(new) = AnimationValue::from_computed_values(old.id(), base)
++                    && *old != new
++                {
++                    *old = new;
++                    changed = true;
++                }
++            }
++        }
++        // Refresh any reflected CSSAnimation without restarting its clock.
++        self.is_new |= changed;
++        changed
++    }
++
+     /// The resolved CSS keyframes in offset order.
+     pub fn computed_keyframes(&self) -> &[ComputedKeyframe] {
+         &self.computed_steps
+@@ -492,7 +518,7 @@ impl ComputedKeyframe {
+         resolver: &mut StyleResolverForElement<E>,
+         animating_properties: PropertyDeclarationIdSet,
+         number_of_animating_properties: usize,
+-    ) -> Box<[Self]>
++    ) -> (Box<[Self]>, bool)
+     where
+         E: TElement,
+     {
+@@ -513,6 +539,7 @@ impl ComputedKeyframe {
+         let mut keyframe_offset_caches: Vec<KeyframeOffsetCacheForProperty> =
+             vec![Default::default(); number_of_animating_properties];
+ 
++        let mut has_implicit_endpoints = false;
+         let mut computed_steps: Vec<Self> = Vec::with_capacity(intermediate_steps.len());
+         let mut remaining_steps = intermediate_steps.into_iter();
+         let mut step_index = 0;
+@@ -569,7 +596,8 @@ impl ComputedKeyframe {
+                         // > not specified, then the user agent constructs a 100% keyframe using the computed values
+                         // > of the properties being animated.
+                         if step_index == 0 || remaining_steps.as_slice().is_empty() {
+-                            return AnimationValueOrReference::AnimationValue(
++                            has_implicit_endpoints = true;
++                            return AnimationValueOrReference::Underlying(
+                                 animation_values_from_style[property_index].clone(),
+                             );
+                         }
+@@ -634,7 +662,7 @@ impl ComputedKeyframe {
+                 .all(|value| value.value().is_some())
+         }));
+ 
+-        computed_steps.into_boxed_slice()
++        (computed_steps.into_boxed_slice(), has_implicit_endpoints)
+     }
+ }
+ 
+@@ -661,6 +689,9 @@ pub struct Animation {
+     /// Whether the previous sample requires an animationcancel event.
+     cancel_event_pending: bool,
+ 
++    /// Whether a full restyle needs to refresh implicit keyframe values.
++    has_implicit_endpoints: bool,
++
+     /// The name of this animation as defined by the style.
+     pub name: Atom,
+ 
+@@ -1624,6 +1655,12 @@ impl ElementAnimationSet {
+             && self.script_animations.is_none()
+     }
+ 
++    pub(crate) fn has_implicit_endpoints(&self) -> bool {
++        self.animations
++            .iter()
++            .any(|animation| animation.has_implicit_endpoints && !animation.script_effect)
++    }
++
+     /// Whether or not this state needs animation ticks for its transitions
+     /// or animations.
+     pub fn needs_animation_ticks(&self) -> bool {
+@@ -2391,7 +2428,7 @@ pub fn maybe_start_animations<E>(
+         }
+ 
+         let composition = style.animation_composition_mod(i);
+-        let computed_steps = ComputedKeyframe::generate_for_keyframes(
++        let (computed_steps, has_implicit_endpoints) = ComputedKeyframe::generate_for_keyframes(
+             element,
+             &keyframe_animation,
+             context,
+@@ -2410,6 +2447,7 @@ pub fn maybe_start_animations<E>(
+             script_play_state: false,
+             has_started: false,
+             cancel_event_pending: false,
++            has_implicit_endpoints,
+             name: name.clone(),
+             properties_changed: keyframe_animation.properties_changed.clone(),
+             computed_steps,
+diff --git a/style/servo/animation/script.rs b/style/servo/animation/script.rs
+index 1ed7961181b1f80bfd984e6067d0c4ca7d281ff5..08ab620b6aa573204ba9952b5b9b09cfb2ddc14d 100644
+--- a/style/servo/animation/script.rs
++++ b/style/servo/animation/script.rs
+@@ -262,7 +262,7 @@ impl ElementAnimationSet {
+         false
+     }
+ 
+-    /// Resolve script effects and the underlying display only on full restyles.
++    /// Resolve script effects and underlying CSS values only on full restyles.
+     pub(crate) fn resolve_animation_context<E: TElement>(
+         &mut self,
+         element: E,
+@@ -284,13 +284,18 @@ impl ElementAnimationSet {
+                     )
+                 })
+             });
+-        if self.script_animations.is_none() && !affects_display {
++        if self.script_animations.is_none() && !affects_display && !self.has_implicit_endpoints() {
+             self.dirty |= self.unanimated_display_is_none.take().is_some();
+             return;
+         }
+ 
+         let base = underlying_style(context, style, resolver, pseudo);
+         let base = base.as_ref().unwrap_or(style);
++        for animation in &mut self.animations {
++            if animation.has_implicit_endpoints && !animation.script_effect {
++                self.dirty |= animation.refresh_implicit_endpoints(base);
++            }
++        }
+         if let Some(script) = self.script_animations.as_mut() {
+             script.writing_mode = Some(base.writing_mode);
+             for effect in &mut script.effects {

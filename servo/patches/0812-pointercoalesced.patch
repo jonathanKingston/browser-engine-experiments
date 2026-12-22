@@ -1,0 +1,333 @@
+Subject: [PATCH] servo: Expose coalesced pointer samples on demand
+
+diff --git a/components/script/dom/event/event.rs b/components/script/dom/event/event.rs
+index 160452e81124c8727a1ace82db2e2edab878e58c..bda7147bd79258b7a2be04da5607ae979d01d74c 100644
+--- a/components/script/dom/event/event.rs
++++ b/components/script/dom/event/event.rs
+@@ -90,7 +90,7 @@ pub(crate) struct Event {
+ 
+     /// <https://dom.spec.whatwg.org/#dom-event-timestamp>
+     #[no_trace]
+-    time_stamp: CrossProcessInstant,
++    time_stamp: Cell<CrossProcessInstant>,
+ 
+     /// <https://dom.spec.whatwg.org/#event-path>
+     #[custom_trace]
+@@ -135,7 +135,7 @@ impl Event {
+             cancelable: Cell::new(false),
+             bubbles: Cell::new(false),
+             is_trusted: Cell::new(false),
+-            time_stamp: CrossProcessInstant::now(),
++            time_stamp: Cell::new(CrossProcessInstant::now()),
+             path: DomRefCell::default(),
+             related_target: Default::default(),
+         }
+@@ -228,8 +228,22 @@ impl Event {
+         self.flags.get().contains(flag)
+     }
+ 
++    /// A lazily exposed coalesced sample must keep the time of the input,
++    /// not the time at which script first reads it.
++    pub(crate) fn inherit_time_stamp(&self, source: &Event) {
++        self.time_stamp.set(source.time_stamp.get());
++    }
++
+     pub(crate) fn set_target(&self, target_: Option<&EventTarget>) {
++        if self.target == target_ {
++            return;
++        }
+         self.target.set(target_);
++        if self.is_trusted.get() &&
++            let Some(pointer) = self.downcast::<PointerEvent>()
++        {
++            pointer.retarget_samples(target_);
++        }
+     }
+ 
+     pub(crate) fn set_related_target(&self, related_target: Option<&EventTarget>) {
+@@ -724,7 +738,7 @@ impl Event {
+         // Step 11. If clearTargets is true:
+         if clear_targets {
+             // Step 11.1. Set event’s target to null.
+-            self.target.set(None);
++            self.set_target(None);
+ 
+             // Step 11.2. Set event’s relatedTarget to null.
+             self.related_target.set(None);
+@@ -1164,7 +1178,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
+     fn TimeStamp(&self, cx: &mut JSContext) -> DOMHighResTimeStamp {
+         self.global()
+             .performance(cx)
+-            .to_dom_high_res_time_stamp(self.time_stamp)
++            .to_dom_high_res_time_stamp(self.time_stamp.get())
+     }
+ 
+     /// <https://dom.spec.whatwg.org/#dom-event-initevent>
+@@ -1350,7 +1364,7 @@ fn invoke(
+ ) {
+     // Step 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
+     // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
+-    event.target.set(
++    event.set_target(
+         event.path.borrow()[resolved_target_index]
+             .shadow_adjusted_target
+             .as_deref(),
+diff --git a/components/script/dom/event/mouseevent.rs b/components/script/dom/event/mouseevent.rs
+index 8915427c2a57d41662b2375fdac6d0cc3dd57691..29f9052517046c1960aef215eaa7a616a57712e1 100644
+--- a/components/script/dom/event/mouseevent.rs
++++ b/components/script/dom/event/mouseevent.rs
+@@ -460,6 +460,18 @@ impl MouseEvent {
+         self.button.get()
+     }
+ 
++    pub(crate) fn screen_point(&self) -> Point2D<i32, CSSPixel> {
++        self.screen_point.get()
++    }
++
++    pub(crate) fn page_point(&self) -> Point2D<i32, CSSPixel> {
++        self.page_point.get()
++    }
++
++    pub(crate) fn modifiers(&self) -> Modifiers {
++        self.modifiers.get()
++    }
++
+     pub(crate) fn client_point(&self) -> Point2D<i32, CSSPixel> {
+         self.client_point.get()
+     }
+@@ -674,6 +686,9 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
+             return;
+         }
+ 
++        if let Some(pointer) = self.downcast::<PointerEvent>() {
++            pointer.preserve_motion_samples(cx);
++        }
+         self.upcast::<UIEvent>().InitUIEvent(
+             type_arg,
+             can_bubble_arg,
+diff --git a/components/script/dom/event/pointerevent.rs b/components/script/dom/event/pointerevent.rs
+index e2551c97c6d63880d22be5e742abfd9dcf02bb14..2b0c4447f1a1ec33d08fbfd564fbeafda388b17f 100644
+--- a/components/script/dom/event/pointerevent.rs
++++ b/components/script/dom/event/pointerevent.rs
+@@ -22,10 +22,12 @@ use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethod
+ use crate::dom::bindings::codegen::Bindings::PointerEventBinding::{
+     PointerEventInit, PointerEventMethods,
+ };
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+-use crate::dom::event::{EventBubbles, EventCancelable};
++use crate::dom::event::{Event, EventBubbles, EventCancelable};
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::mouseevent::MouseEvent;
+ use crate::dom::window::Window;
+@@ -37,6 +39,19 @@ pub(crate) enum PointerId {
+     Mouse,
+ }
+ 
++/// <https://w3c.github.io/pointerevents/#coalesced-events>
++/// A native move has at least its own sample. Only create the wrapper if
++/// script asks for it. Keep the original target across untrusted redispatch.
++#[derive(JSTraceable, MallocSizeOf)]
++enum CoalescedEvents {
++    Pending {
++        #[no_trace]
++        event_type: Atom,
++        target: Option<Dom<EventTarget>>,
++    },
++    Events(Vec<Dom<PointerEvent>>),
++}
++
+ #[dom_struct]
+ pub(crate) struct PointerEvent {
+     mouseevent: MouseEvent,
+@@ -52,7 +67,7 @@ pub(crate) struct PointerEvent {
+     azimuth_angle: Cell<f64>,
+     pointer_type: DomRefCell<TracedDOMString>,
+     is_primary: Cell<bool>,
+-    coalesced_events: DomRefCell<Vec<Dom<PointerEvent>>>,
++    coalesced_events: DomRefCell<CoalescedEvents>,
+     predicted_events: DomRefCell<Vec<Dom<PointerEvent>>>,
+ }
+ 
+@@ -72,7 +87,7 @@ impl PointerEvent {
+             azimuth_angle: Cell::new(0.),
+             pointer_type: DomRefCell::new(DOMString::new().traced()),
+             is_primary: Cell::new(false),
+-            coalesced_events: DomRefCell::new(Vec::new()),
++            coalesced_events: DomRefCell::new(CoalescedEvents::Events(Vec::new())),
+             predicted_events: DomRefCell::new(Vec::new()),
+         }
+     }
+@@ -117,7 +132,9 @@ impl PointerEvent {
+         coalesced_events: &[&PointerEvent],
+         predicted_events: &[&PointerEvent],
+     ) -> DomRoot<PointerEvent> {
+-        Self::new_with_proto(
++        let native_move = matches!(&*event_type, "pointermove" | "pointerrawupdate") &&
++            coalesced_events.is_empty();
++        let event = Self::new_with_proto(
+             cx,
+             window,
+             None,
+@@ -148,7 +165,14 @@ impl PointerEvent {
+             is_primary,
+             coalesced_events,
+             predicted_events,
+-        )
++        );
++        if native_move {
++            *event.coalesced_events.safe_borrow_mut(cx.no_gc()) = CoalescedEvents::Pending {
++                event_type: event.upcast::<Event>().type_(),
++                target: None,
++            };
++        }
++        event
+     }
+ 
+     #[expect(clippy::too_many_arguments)]
+@@ -212,16 +236,96 @@ impl PointerEvent {
+         ev.azimuth_angle.set(azimuth_angle);
+         *ev.pointer_type.safe_borrow_mut(cx.no_gc()) = pointer_type.traced();
+         ev.is_primary.set(is_primary);
+-        *ev.coalesced_events.safe_borrow_mut(cx.no_gc()) = coalesced_events
+-            .iter()
+-            .map(|&event| Dom::from_ref(event))
+-            .collect();
++        if !coalesced_events.is_empty() {
++            *ev.coalesced_events.safe_borrow_mut(cx.no_gc()) = CoalescedEvents::Events(
++                coalesced_events
++                    .iter()
++                    .map(|&event| Dom::from_ref(event))
++                    .collect(),
++            );
++        }
+         *ev.predicted_events.safe_borrow_mut(cx.no_gc()) = predicted_events
+             .iter()
+             .map(|&event| Dom::from_ref(event))
+             .collect();
+         ev
+     }
++
++    /// <https://w3c.github.io/pointerevents/#coalesced-and-predicted-events>
++    pub(crate) fn retarget_samples(&self, target: Option<&EventTarget>) {
++        match &mut *self.coalesced_events.borrow_mut() {
++            CoalescedEvents::Pending {
++                target: original, ..
++            } => *original = target.map(Dom::from_ref),
++            CoalescedEvents::Events(events) => {
++                for sample in events {
++                    sample.upcast::<Event>().set_target(target);
++                }
++            },
++        }
++        for sample in self.predicted_events.borrow().iter() {
++            sample.upcast::<Event>().set_target(target);
++        }
++    }
++
++    /// Legacy initializers can overwrite an event's type, coordinates and
++    /// button state. Keep trusted samples independent of those later edits.
++    pub(crate) fn preserve_motion_samples(&self, cx: &mut JSContext) {
++        if matches!(
++            &*self.coalesced_events.borrow(),
++            CoalescedEvents::Pending { .. }
++        ) {
++            let _ = self.GetCoalescedEvents(cx);
++        }
++    }
++
++    fn motion_sample(
++        &self,
++        cx: &mut JSContext,
++        event_type: Atom,
++        target: Option<&EventTarget>,
++    ) -> DomRoot<Self> {
++        let global = self.global();
++        let window = global.as_window();
++        let event = self.upcast::<Event>();
++        let sample = Self::new_with_proto(
++            cx,
++            window,
++            None,
++            event_type,
++            EventBubbles::DoesNotBubble,
++            EventCancelable::NotCancelable,
++            Some(window),
++            0,
++            self.mouseevent.screen_point(),
++            self.mouseevent.client_point(),
++            self.mouseevent.page_point(),
++            self.mouseevent.modifiers(),
++            self.mouseevent.button(),
++            self.mouseevent.buttons(),
++            None,
++            None,
++            self.pointer_id.get(),
++            self.width.get(),
++            self.height.get(),
++            self.pressure.get(),
++            self.tangential_pressure.get(),
++            self.tilt_x.get(),
++            self.tilt_y.get(),
++            self.twist.get(),
++            self.altitude_angle.get(),
++            self.azimuth_angle.get(),
++            self.PointerType(),
++            self.is_primary.get(),
++            &[],
++            &[],
++        );
++        let child = sample.upcast::<Event>();
++        child.inherit_time_stamp(event);
++        child.set_target(target);
++        child.set_trusted(true);
++        sample
++    }
+ }
+ 
+ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
+@@ -335,12 +439,20 @@ impl PointerEventMethods<crate::DomTypeHolder> for PointerEvent {
+     }
+ 
+     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-getcoalescedevents>
+-    fn GetCoalescedEvents(&self) -> Vec<DomRoot<PointerEvent>> {
+-        self.coalesced_events
+-            .borrow()
+-            .iter()
+-            .map(|event| event.as_rooted())
+-            .collect()
++    fn GetCoalescedEvents(&self, cx: &mut JSContext) -> Vec<DomRoot<PointerEvent>> {
++        let (event_type, target) = match &*self.coalesced_events.borrow() {
++            CoalescedEvents::Events(events) => {
++                return events.iter().map(|event| event.as_rooted()).collect();
++            },
++            CoalescedEvents::Pending { event_type, target } => (
++                event_type.clone(),
++                target.as_ref().map(|target| target.as_rooted()),
++            ),
++        };
++        let sample = self.motion_sample(cx, event_type, target.as_deref());
++        *self.coalesced_events.safe_borrow_mut(cx.no_gc()) =
++            CoalescedEvents::Events(vec![Dom::from_ref(&*sample)]);
++        vec![sample]
+     }
+ 
+     /// <https://w3c.github.io/pointerevents/#dom-pointerevent-getpredictedevents>
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index df2dffed0c1da127d3e16cea91de77a90c4a09e1..bb7ef4c552de286b5356259c44011552becb429d 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1856,6 +1856,10 @@ DOMInterfaces = {
+     'realm': ['Query', 'Request', 'Revoke'],
+ },
+ 
++'PointerEvent': {
++    'cx': ['GetCoalescedEvents'],
++},
++
+ 'Promise': {
+     'spiderMonkeyInterface': True,
+     'additionalTraits': ["crate::interfaces::PromiseHelpers<Self>", "PartialEq"],

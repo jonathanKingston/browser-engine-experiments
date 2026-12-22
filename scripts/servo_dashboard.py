@@ -14,12 +14,14 @@ import subprocess
 
 from parity import area, changes
 from servo_results import comparisons, load_pair
-from servo_score import BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, local_runs, reference, targets
+from servo_score import (
+    BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
+    reference, targets,
+)
 from setup import ROOT
 
 TEMPLATE = Path(__file__).with_name("servo_dashboard.html")
-COUNTS = ("urls", "nightly", "base", "latest", *PRODUCTS, "servo_only", "ladybird_only", "both",
-          "priority", "priority_pass", "priority_ladybird_gaps",
+COUNTS = ("urls", "nightly", "base", "latest", *PRODUCTS, "priority", "priority_pass",
           "two", "two_misses", "three", "three_misses", "alone_pass", "alone_fail")
 MAJOR = ("chrome", "firefox", "safari")
 REPOSITORY = "https://github.com/jonathanKingston/browser-engine-experiments/blob/main/"
@@ -61,7 +63,7 @@ def updated():
         return None
     if not stamp:
         return None
-    return datetime.fromisoformat(stamp).astimezone(timezone.utc).strftime("%-d %b %Y, %H:%M UTC")
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%-d %b %Y, %H:%M UTC")
 
 
 def agreement(browsers):
@@ -82,7 +84,6 @@ def run_summary(name, results, browsers, groups, previous=None):
         "name": name, "passed": len(passed), "priority": len(passed & priority),
         "broader": len(passed & groups["broader"]), "timeouts": status["TIMEOUT"],
         "crashes": status["CRASH"], "skips": status["SKIP"],
-        "gap": len(passed) - len(browsers["ladybird"]),
         # What each browser passes that Servo fails, then the reverse.
         "against": {product: [len(browsers[product] - passed), len(passed - browsers[product])]
                     for product in PRODUCTS},
@@ -102,7 +103,7 @@ def run_summary(name, results, browsers, groups, previous=None):
 def focused(index, priority, inventory):
     """Count URL, assertion and crash changes for each measured build."""
     rows = []
-    for previous, measured in comparisons(PINS["patches"]):
+    for previous, measured in comparisons(focused_stages()):
         before, after = load_pair(previous, measured[-1], inventory)
         delta = Counter()
         for test, _, occurrence, left, right in changes(before, after):
@@ -134,7 +135,6 @@ def build():
     two, three = agreement(browsers)
     groups = {"priority": priority, "broader": broader, "two": two, "three": three,
               "any": set().union(*browsers.values()), "every": set.intersection(*browsers.values())}
-    ladybird = browsers["ladybird"]
     tests = set(servo)
 
     nightly, nightly_passed = run_summary("nightly", servo, browsers, groups)
@@ -147,6 +147,7 @@ def build():
         statuses = {test: row[0] for test, row in rows.items()}
         summary, passed = run_summary(name, statuses, browsers, groups, previous)
         summary["stage"] = index[name]
+        summary["servo"] = full_revision(name)
         summary["file"] = f"{REPOSITORY}servo/results/full/{name}.json.xz"
         runs.append(summary)
         passes[name] = passed
@@ -166,13 +167,9 @@ def build():
             counts["latest"] += test in latest
             for product in PRODUCTS:
                 counts[product] += test in browsers[product]
-            counts["servo_only"] += test in latest and test not in ladybird
-            counts["ladybird_only"] += test in ladybird and test not in latest
-            counts["both"] += test in latest and test in ladybird
             if test in priority:
                 counts["priority"] += 1
                 counts["priority_pass"] += test in latest
-                counts["priority_ladybird_gaps"] += test in ladybird and test not in latest
             for key, agreed in (("two", two), ("three", three)):
                 if test in agreed:
                     counts[key] += 1
