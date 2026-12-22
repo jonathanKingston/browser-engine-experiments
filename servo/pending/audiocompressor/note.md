@@ -1,0 +1,1 @@
+**Add `DynamicsCompressorNode`.** Compress audio during rendering and reject the automation rates its parameters do not allow. Adapted from [servo/servo#50921](https://github.com/servo/servo/pull/50921) by Kevin Lu.
