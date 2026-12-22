@@ -1,0 +1,302 @@
+Subject: [PATCH] servo: Resolve a same-document SVG path clip on a CSS box
+
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+index bd2f612b4afb0fe6b1bb060b0647509e24d6a5df..7793f0c704bb43e189fad92b274850873db5d0c3 100644
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -175,6 +175,7 @@ impl StackingContextTreeClipStore {
+     pub(super) fn add_for_clip_path(
+         &mut self,
+         clip_path: &ClipPath,
++        svg_path_clips: &layout_api::SVGPathClips,
+         parent_scroll_node_id: ScrollTreeNodeId,
+         parent_clip_chain_id: ClipId,
+         box_fragment: &BoxFragmentWithStyle<'_>,
+@@ -191,7 +192,8 @@ impl StackingContextTreeClipStore {
+                 ShapeGeometryBox::ViewBox |
+                 ShapeGeometryBox::ElementDependent => ShapeBox::BorderBox,
+             },
+-            _ => return None,
++            ClipPath::Url(_) => ShapeBox::BorderBox,
++            ClipPath::None => return None,
+         };
+         let fragment_builder = BuilderForBoxFragment::new(box_fragment, containing_block_origin);
+         let layout_rect = match geometry_box {
+@@ -205,6 +207,34 @@ impl StackingContextTreeClipStore {
+             ShapeBox::PaddingBox => *fragment_builder.padding_rect(),
+             ShapeBox::MarginBox => *fragment_builder.margin_rect(),
+         };
++        if let ClipPath::Url(url) = clip_path {
++            let clip = svg_path_clips.get(url.url()?.as_str())?;
++            let mut path = BezPath::from_svg(&clip.data).ok()?;
++            let scale = if clip.object_bounding_box {
++                Affine::scale_non_uniform(layout_rect.width().into(), layout_rect.height().into())
++            } else {
++                Affine::scale(box_fragment.style.effective_zoom.value().into())
++            };
++            path.apply_affine(
++                Affine::translate((layout_rect.min.x.into(), layout_rect.min.y.into())) * scale,
++            );
++            if !path.is_finite() {
++                return None;
++            }
++            let rule = if clip.even_odd {
++                FillRule::Evenodd
++            } else {
++                FillRule::Nonzero
++            };
++            return Some(self.add_mask(
++                box_fragment.base.tag?.node,
++                layout_rect.min,
++                path,
++                rule,
++                parent_scroll_node_id,
++                parent_clip_chain_id,
++            ));
++        }
+         if let ClipPath::Shape(shape, _) = clip_path {
+             match **shape {
+                 BasicShape::Circle(_) | BasicShape::Ellipse(_) | BasicShape::Rect(_) => self
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 95a85accf1fae9491177fe1350c3e79614a1802e..c1dbc749b74937fc127d367c33b56e06dd991de8 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -232,6 +232,9 @@ pub(crate) struct StackingContextTree {
+     /// display list construction, but they are never added here.
+     pub clip_store: StackingContextTreeClipStore,
+ 
++    #[conditional_malloc_size_of]
++    svg_path_clips: Arc<layout_api::SVGPathClips>,
++
+     /// Column layout splits cached boxes into pieces. Record the pieces in content
+     /// order as we assign their spatial nodes. The original cached box has none.
+     pub column_fragments: FxHashMap<Tag, ColumnFragments>,
+@@ -252,6 +255,7 @@ impl StackingContextTree {
+         viewport_details: ViewportDetails,
+         pipeline_id: wr::PipelineId,
+         top_layer_contents: TopLayerContents<'_>,
++        svg_path_clips: Arc<layout_api::SVGPathClips>,
+         first_reflow: bool,
+         debug: &DiagnosticsLogging,
+     ) -> Self {
+@@ -306,6 +310,7 @@ impl StackingContextTree {
+             root_stacking_context: StackingContext::root(root_scroll_node_id),
+             paint_info,
+             clip_store: Default::default(),
++            svg_path_clips,
+             column_fragments: Default::default(),
+         };
+ 
+@@ -963,6 +968,7 @@ impl BoxFragment {
+             .clip_store
+             .add_for_clip_path(
+                 &style.get_svg().clip_path,
++                &stacking_context_tree.svg_path_clips,
+                 spatial_id.unwrap_or(containing_block.scroll_node_id),
+                 clip_id.unwrap_or(containing_block.clip_id),
+                 with_style,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 418c33559e79e54ad4247f732ef6ff3c544b7acf..92cc991cb72fa5ddcaaffcf7cd22bae895f3b707 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -339,6 +339,9 @@ pub struct LayoutThread {
+     /// If this changed, then we need to create a new stacking context tree and display list.
+     top_layer: RefCell<Vec<OpaqueNode>>,
+ 
++    /// Same-document paths may change independently of the boxes that reference them.
++    svg_path_clips: Arc<layout_api::SVGPathClips>,
++
+     /// Handler for all Paint Timings
+     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
+ 
+@@ -1121,6 +1124,7 @@ impl LayoutThread {
+             debug: opts::get().debug.clone(),
+             previously_highlighted_dom_node: Cell::new(None),
+             top_layer: Default::default(),
++            svg_path_clips: Default::default(),
+             paint_timing_handler: Default::default(),
+             pending_container_timing_records: Default::default(),
+             user_stylesheets: config.user_stylesheets,
+@@ -1336,6 +1340,12 @@ impl LayoutThread {
+     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
+         self.maybe_print_reflow_event(&reflow_request);
+ 
++        if *self.svg_path_clips != reflow_request.svg_path_clips {
++            self.svg_path_clips = Arc::new(std::mem::take(&mut reflow_request.svg_path_clips));
++            self.need_new_stacking_context_tree.set(true);
++            self.need_new_display_list.set(true);
++        }
++
+         if self.can_skip_reflow_request_entirely(&reflow_request) {
+             // We can skip layout, but we might need to update a scroll node.
+             return self
+@@ -1887,6 +1897,7 @@ impl LayoutThread {
+             viewport_details,
+             self.id.into(),
+             TopLayerContents::new(&self.top_layer.borrow()),
++            self.svg_path_clips.clone(),
+             !self.have_ever_generated_display_list.get(),
+             &self.debug,
+         );
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index fd2f1ed08db067074419827616d893204e1e4805..0079a5313f00e25ad967e1cc975a92b34407c4df 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -659,6 +659,9 @@ pub(crate) struct Document {
+     /// Whether connected object and embed elements were rendered at the last reflow.
+     connected_embeds: DomRefCell<FxHashMap<Dom<Element>, bool>>,
+ 
++    /// Only visit potential local clip resources when preparing a reflow.
++    connected_clip_paths: DomRefCell<FxHashSet<Dom<Element>>>,
++
+     /// [`NavigationTiming`] information for this [`Document`].
+     /// <https://html.spec.whatwg.org/multipage/#load-timing-info>
+     #[no_trace]
+@@ -3750,6 +3753,65 @@ impl Document {
+         }
+     }
+ 
++    pub(crate) fn register_clip_path(&self, clip: &Element) {
++        self.connected_clip_paths
++            .borrow_mut()
++            .insert(Dom::from_ref(clip));
++    }
++
++    pub(crate) fn unregister_clip_path(&self, clip: &Element) {
++        self.connected_clip_paths
++            .borrow_mut()
++            .remove(&Dom::from_ref(clip));
++    }
++
++    /// <https://drafts.fxtf.org/css-masking-1/#ClipPathElement>
++    pub(crate) fn svg_path_clips(&self, no_gc: &NoGC) -> layout_api::SVGPathClips {
++        let mut clips = layout_api::SVGPathClips::default();
++        for clip in self.connected_clip_paths.borrow().iter() {
++            let Some(id) = clip.get_id() else { continue };
++            // Only the first element with this id in the document tree is a target.
++            if id.is_empty() || self.get_element_by_id(no_gc, &id).as_deref() != Some(&**clip) {
++                continue;
++            }
++
++            // Multiple children need a union, not a single winding calculation.
++            let mut children = clip.upcast::<Node>().child_elements();
++            let Some(child) = children.next() else {
++                continue;
++            };
++            if children.next().is_some() ||
++                child.namespace() != &ns!(svg) ||
++                child.local_name() != &local_name!("path") ||
++                [&**clip, &*child].iter().any(|element| {
++                    element.has_attribute(&local_name!("transform")) ||
++                        element.has_attribute(&local_name!("clip-path"))
++                })
++            {
++                continue;
++            }
++            let Some(data) = child.get_attribute_string_value(&local_name!("d")) else {
++                continue;
++            };
++            let rule = child
++                .get_attribute_string_value(&local_name!("clip-rule"))
++                .or_else(|| clip.get_attribute_string_value(&local_name!("clip-rule")));
++            let units = clip
++                .get_attribute_string_value_with_namespace(&ns!(), &local_name!("clipPathUnits"));
++            let mut url = self.url();
++            url.set_fragment(Some(&id));
++            clips.insert(
++                url.as_str().to_owned(),
++                layout_api::SVGPathClip {
++                    data,
++                    even_odd: rule.as_deref().map(str::trim) == Some("evenodd"),
++                    object_bounding_box: units.as_deref() == Some("objectBoundingBox"),
++                },
++            );
++        }
++        clips
++    }
++
+     pub(crate) fn register_embed(&self, embed: &Element) {
+         self.connected_embeds
+             .borrow_mut()
+@@ -4961,6 +5023,7 @@ impl Document {
+             fired_unload: Cell::new(false),
+             responsive_images: Default::default(),
+             connected_embeds: Default::default(),
++            connected_clip_paths: Default::default(),
+             navigation_timing: Default::default(),
+             resource_fetch_timing: RefCell::new(None),
+             completely_loaded: Cell::new(false),
+diff --git a/components/script/dom/svg/svgclippathelement.rs b/components/script/dom/svg/svgclippathelement.rs
+index d533e23ad939039bea11f757f8155aacbd6b9366..c1865fbb17477290083b6ab45269392bd19d11b5 100644
+--- a/components/script/dom/svg/svgclippathelement.rs
++++ b/components/script/dom/svg/svgclippathelement.rs
+@@ -12,8 +12,8 @@ use crate::dom::bindings::codegen::Bindings::SVGClipPathElementBinding::SVGClipP
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::document::Document;
+-use crate::dom::node::Node;
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
+ use crate::dom::svg::svganimatedenumeration::{
+     SVGAnimatedEnumeration, animated_enumeration_getter,
+ };
+@@ -63,4 +63,16 @@ impl VirtualMethods for SVGClipPathElement {
+     fn super_type(&self) -> Option<&dyn VirtualMethods> {
+         Some(self.upcast::<SVGElement>() as &dyn VirtualMethods)
+     }
++
++    fn bind_to_tree(&self, cx: &mut js::context::JSContext, context: &BindContext) {
++        self.super_type().unwrap().bind_to_tree(cx, context);
++        if context.tree_connected {
++            self.owner_document().register_clip_path(self.upcast());
++        }
++    }
++
++    fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
++        self.super_type().unwrap().unbind_from_tree(cx, context);
++        self.owner_document().unregister_clip_path(self.upcast());
++    }
+ }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 21d7d4a3a1f61c1b883f180813fcf679a5627845..65379ad0f675501e947ab111c35803bfef13f2fd 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2961,6 +2961,7 @@ impl Window {
+             document_context,
+             accessibility,
+             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
++            svg_path_clips: document.svg_path_clips(cx.no_gc()),
+         };
+ 
+         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 4877bcbe8f6f7f3f4c6793c1d914b7c86d9dcfd3..cabef0e5d4d4d104dfefb8ba1ad3bec9717d5487 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -225,6 +225,17 @@ pub fn svg_intrinsic_size_from_attributes(
+     }
+ }
+ 
++/// A single SVG path that can clip CSS boxes in the same document.
++/// Layout may need the geometry after the reflow's DOM borrow ends.
++#[derive(Debug, Eq, MallocSizeOf, PartialEq)]
++pub struct SVGPathClip {
++    pub data: String,
++    pub even_odd: bool,
++    pub object_bounding_box: bool,
++}
++
++pub type SVGPathClips = FxHashMap<String, SVGPathClip>;
++
+ pub struct SVGElementData<'dom> {
+     /// The SVG's XML source represented as a base64 encoded `data:` url.
+     pub source: Option<Result<ServoUrl, ()>>,
+@@ -911,6 +922,8 @@ pub struct ReflowRequest {
+     pub accessibility: Option<ReflowRequestAccessibility>,
+     /// The nodes in the top layer in painting order.
+     pub new_top_layer: Vec<OpaqueNode>,
++    /// Local SVG clip paths indexed by their resolved URLs.
++    pub svg_path_clips: SVGPathClips,
+ }
+ 
+ impl ReflowRequest {

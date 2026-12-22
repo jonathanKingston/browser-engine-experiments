@@ -1,0 +1,1 @@
+**Accept only a single query in the MediaList methods.** `appendMedium()` and `deleteMedium()` ignore a list of queries, treat an invalid query as `not all`, and `deleteMedium()` throws `NotFoundError` when nothing was removed.

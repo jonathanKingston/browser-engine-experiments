@@ -1,0 +1,1 @@
+**Clip a CSS box to one SVG path in the same document.** Resolve a local `<clipPath>` with one `<path>` and reuse the image mask. The [Mac comparisons](notes/svgclip.md) recovered all 12 pages lost at `clippathshape` on an experimental stack.

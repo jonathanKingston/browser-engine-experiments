@@ -27,7 +27,8 @@ TEMPLATE = Path(__file__).with_name("servo_dashboard.html")
 COUNTS = ("urls", "nightly", "base", "latest", *PRODUCTS, "priority", "priority_pass",
           "two", "two_misses", "three", "three_misses", "alone_pass", "alone_fail",
           # The same after the estimate: passes, then what Servo would still fail.
-          "expected", "priority_left", "two_left", "three_left", "alone_left")
+          "expected", "priority_left", "priority_fixed", "priority_lost",
+          "two_left", "three_left", "alone_left")
 MAJOR = ("chrome", "firefox", "safari")
 REPOSITORY = "https://github.com/jonathanKingston/browser-engine-experiments/blob/main/"
 MODULES = 10
@@ -75,6 +76,11 @@ def agreement(browsers):
     """URLs that at least two, and all three, of Chrome, Firefox and Safari pass."""
     chrome, firefox, safari = (browsers[product] for product in MAJOR)
     return (chrome & firefox) | (chrome & safari) | (firefox & safari), chrome & firefox & safari
+
+
+def priority_changes(priority, latest, ahead):
+    """Separate estimated fixes from new losses even when the pass count is unchanged."""
+    return (priority & ahead) - latest, (priority & latest) - ahead
 
 
 def counted(name, counts):
@@ -189,6 +195,7 @@ def build():
     landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
     claimed, ahead = run_summary("pending", landed, browsers, groups, landed_passed)
 
+    fixed, dropped = priority_changes(priority, latest, ahead)
     modules = defaultdict(Counter)
     areas = defaultdict(Counter)
     for test in tests:
@@ -205,6 +212,8 @@ def build():
                 counts["priority"] += 1
                 counts["priority_pass"] += test in latest
                 counts["priority_left"] += test not in ahead
+                counts["priority_fixed"] += test in fixed
+                counts["priority_lost"] += test in dropped
             for key, agreed in (("two", two), ("three", three)):
                 if test in agreed:
                     counts[key] += 1
