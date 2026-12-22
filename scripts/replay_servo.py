@@ -92,12 +92,20 @@ def prepare(out, sources=None, through=None, pins=PINS):
     for name in repos:
         verify(out / name, pins[name], trees[name])
     for index, stage in enumerate(stages[start:end], start + 1):
+        # apply --index updates only the named repositories. Check this patch's
+        # whitespace against its parent and the complete set of tree IDs at
+        # every step, without rescanning all the other working directories.
         for name, patch in stage["files"].items():
             git(out / name, "apply", "--index", "--whitespace=error-all", DATA / patch)
-            git(out / name, "diff", "--cached", "--check")
+            git(out / name, "diff", "--cached", "--check", trees[name])
+            trees[name] = git(out / name, "write-tree")
+        if trees != expected[index]:
+            raise ValueError(f"Wrong staged tree after {stage['name']}")
+        print("Verified", stage["name"], flush=True)
+    if start != end:
         for name in repos:
-            verify(out / name, pins[name], expected[index][name])
-        print("Verified", stage["name"])
+            verify(out / name, pins[name], trees[name])
+            git(out / name, "diff", "--cached", "--check")
     return names[end]
 
 

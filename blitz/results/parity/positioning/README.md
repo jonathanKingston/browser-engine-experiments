@@ -13,7 +13,7 @@ The rows below are overlapping subsets of `css/css-anchor-position/` on the [sam
 | Chrome, Safari and Firefox | 434 | 69 (15.90%) | 327 (75.35%) | 359 (82.72%) |
 | Any stable browser | 556 | 80 (14.39%) | 375 (67.45%) | 387 (69.60%) |
 
-The 11-URL gap includes 84 passes unique to Ladybird and 73 unique to Blitz in this pair. Outside this directory, four scroll anchoring tests, two alignment tests and one each in containment, overflow and CSS values also began passing.
+Blitz still fails 134 of the 487 anchor URLs that Chrome and Safari both pass. Outside this directory, four scroll anchoring tests, two alignment tests and one each in containment, overflow and CSS values also began passing.
 
 ## Why keep these patches
 

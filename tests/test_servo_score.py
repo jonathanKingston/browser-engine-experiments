@@ -33,12 +33,10 @@ class ServoScoreTests(unittest.TestCase):
     def test_public_results(self):
         priority, broader = targets(self.browsers)
         servo = passing(self.servo)
-        ladybird = self.browsers["ladybird"]
         self.assertEqual((len(priority), len(broader)), (95184, 120442))
-        self.assertEqual((len(servo), len(ladybird)), (92788, 106005))
-        self.assertEqual((len(servo & priority), len(ladybird & priority)), (80728, 89992))
-        self.assertEqual(len((priority - servo) & ladybird), 10505)
-        self.assertEqual(len(ladybird - servo) - len(servo - ladybird) + 1, 13218)
+        self.assertEqual((len(servo), len(servo & priority)), (92788, 80728))
+        self.assertEqual({product: len(passes) for product, passes in self.browsers.items()},
+                         {"chrome": 115904, "safari": 97642, "firefox": 109281, "ladybird": 106005})
 
     def test_saved_tables(self):
         runs = full_scores(self.servo)
@@ -51,7 +49,7 @@ class ServoScoreTests(unittest.TestCase):
         areas = list(csv.DictReader(io.StringIO(tables["areas.csv"])))
         for field, expected in [("urls", 128648), ("servo", len(current)),
                                 ("priority_gaps", len(priority - current)),
-                                ("gap", len(current) - 106005), ("ladybird", 106005)]:
+                                *((product, len(passes)) for product, passes in self.browsers.items())]:
             self.assertEqual(sum(int(row[field]) for row in areas), expected)
 
     def test_partial_run_cannot_enter_full_table(self):

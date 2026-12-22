@@ -13,7 +13,7 @@ Rows overlap. These counts include the element and offscreen tests in `html/canv
 | Chrome, Safari and Firefox | 2,093 | 118 (5.64%) | 1,519 (72.58%) | 2,072 (99.00%) |
 | Any of the three | 2,669 | 196 (7.34%) | 1,629 (61.03%) | 2,283 (85.54%) |
 
-Ladybird still passes 693 individual canvas URLs that Blitz misses. Text, patterns, image sources, shadows and compositing account for many of the remaining gaps in the shared Chrome and Safari set.
+Blitz still fails 609 of the 2,145 canvas URLs that Chrome and Safari both pass. Text, patterns, image sources, shadows and compositing account for many of them.
 
 ## Patch boundaries
 

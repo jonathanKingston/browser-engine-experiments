@@ -6,11 +6,13 @@ We test small patches to [Servo](servo/patches) and [Blitz](blitz/patches) again
 
 | What to compare | Servo | Blitz |
 |---|---|---|
-| Full runs against Ladybird | [128,648 URLs](servo/results/progress.md) | [68,026 reported URLs](blitz/results/parity/progress.md) |
+| Full WPT runs | [128,648 URLs](servo/results/progress.md) | [68,026 reported URLs](blitz/results/parity/progress.md) |
 | Support by feature | [Servo by area](servo/results/areas.csv) | [Blitz by area](blitz/results/parity/areas.csv) |
 | Patches and regressions | [Patch notes](servo/README.md#patch-series) · [Focused comparisons](servo/results/focused.md) | [Patch batches](blitz/results/parity/README.md#patch-batches) · [Individual losses](blitz/results/parity/losses.csv) |
 
-Servo and Blitz run different sets of tests. Each full run compares one engine with Ladybird on the same URLs and highlights the ones Chrome and Safari both pass. Focused runs track individual assertions and leave the full scores unchanged.
+The [Servo dashboard](https://jonathankingston.github.io/browser-engine-experiments/) charts the full runs, the focused comparisons and every browser’s pass rate by area.
+
+Servo and Blitz run different sets of tests. Each full run scores one engine on a fixed set of URLs and highlights the ones Chrome and Safari both pass. Chrome, Safari, Firefox and Ladybird results on the same URLs appear alongside. Focused runs track individual assertions and leave the full scores unchanged.
 
 The [shared comparison](blitz/results/servo.md) tracks Servo’s progress on 2,267 URLs that Blitz, Chrome and Safari passed and Servo nightly missed.
 
@@ -35,3 +37,17 @@ To build and test a change, follow the [Servo replay](servo/README.md#replay-a-p
 By default, `python3 scripts/run.py` tests the [Blitz table series](blitz/results/tables/README.md) on affected files and regression controls.
 
 Run the same tests before and after each patch. Check for lost assertions even in files that still fail. Shrink or drop a patch when upstream covers its behavior.
+
+## License
+
+The scripts, documentation and results in this repository use the [MIT License](LICENSE). Each patch keeps the license of the files it changes. A notice inside a patch takes precedence.
+
+* Patches to Servo and [Stylo](stylo/patches), including the `*-stylo.patch` files in the [Servo series](servo/patches), change files under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). The [ready-made counter styles](servo/patches/0023-international.patch) keep their W3C license.
+* Patches to [Taffy](taffy/patches), including the `*-taffy.patch` files in the Servo series, use Taffy’s MIT License.
+* The `*-csp.patch`, `*-keyboard-types.patch`, `*-usvg.patch` and `*-xml5ever.patch` files in the Servo series use MIT OR Apache-2.0, like the crates they change.
+* [Blitz patches](blitz/patches) use MIT OR Apache-2.0, like most of Blitz, with these exceptions under MPL 2.0:
+  * Changes to Blitz’s `default.css`, which is an MPL 2.0 file.
+  * The table files `servo_columns.rs`, `collapsed.rs`, `servo_rows.rs` and `anonymous.rs`. They are derived from Servo and keep their MPL 2.0 notices. Later patches to them are also under MPL 2.0.
+  * Changes elsewhere that cite Servo’s source in a comment. Treat these as MPL 2.0 too, even though the files around them use Blitz’s license.
+
+Blitz takes contributions under MIT and Apache-2.0, so [its maintainers can’t accept code adapted from Servo](https://github.com/DioxusLabs/blitz/pull/2036). Keep the Servo-derived changes out of patches sent to Blitz.

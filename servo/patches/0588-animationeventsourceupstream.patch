@@ -1,0 +1,906 @@
+Subject: [PATCH] servo: Expose CSS animation objects to event observers
+
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index 9b4971d0f85516966e3332b3500019cdfab0e630..5f479e49a106ac3e0a662ce6c612f1758a68fd33 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1571,6 +1571,7 @@ malloc_size_of_is_stylo_malloc_size_of!(style::properties::PropertyId);
+ malloc_size_of_is_stylo_malloc_size_of!(style::animation::AnimationSetKey);
+ malloc_size_of_is_stylo_malloc_size_of!(style::animation::DocumentAnimationSet);
+ malloc_size_of_is_stylo_malloc_size_of!(style::animation::ScriptOrder);
++malloc_size_of_is_stylo_malloc_size_of!(style::animation::Transition);
+ malloc_size_of_is_stylo_malloc_size_of!(style::attr::AttrIdentifier);
+ malloc_size_of_is_stylo_malloc_size_of!(style::attr::AttrValue);
+ malloc_size_of_is_stylo_malloc_size_of!(style::color::AbsoluteColor);
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index afcc6e5706b9478fae642a5f4a35df458de86863..e5d5cf91e6ac0f6796fa6bab4e51559ab517c4ed 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -96,6 +96,7 @@ pub(crate) enum StylePlayback {
+     },
+ }
+ 
++#[derive(MallocSizeOf)]
+ pub(crate) enum StyleAnimationKind {
+     Animation(Atom),
+     Transition(Atom),
+@@ -156,12 +157,16 @@ impl StyleCompositeOrder<'_> {
+ }
+ 
+ /// A snapshot taken under the style lock, before reflecting any DOM objects.
++#[derive(JSTraceable, MallocSizeOf)]
+ pub(crate) struct StyleAnimation {
+     pub(crate) id: u64,
++    pub(crate) canceled: bool,
++    #[no_trace]
+     pub(crate) kind: StyleAnimationKind,
+     pub(crate) order: usize,
+     pub(crate) start: f64,
+     pub(crate) paused_at: Option<f64>,
++    #[no_trace]
+     pub(crate) event_phase: StyleEventPhase,
+     pub(crate) timing: SpecifiedTimingProperties,
+     pub(crate) composite: CompositeOperation,
+@@ -313,6 +318,12 @@ impl Animation {
+         animation.associated_effect.set(Some(effect));
+         let timeline = owner.owner_document().Timeline();
+         animation.timeline.set(Some(timeline.upcast()));
++        if style.canceled {
++            // A listener can be the first observer, after style has already
++            // dropped the effect. It is idle and no longer has an owner.
++            animation.sequence.set(0);
++            return animation;
++        }
+         *animation.style_association.safe_borrow_mut(cx.no_gc()) =
+             Some(Box::new(StyleAssociation {
+                 id: style.id,
+@@ -340,6 +351,11 @@ impl Animation {
+                 animation.pending_task.set(Some(PendingTask::Play(None)));
+             }
+         }
++        // Reflecting an already finished native effect must not enqueue a
++        // new finish event for a boundary that passed before observation.
++        if style.event_phase == StyleEventPhase::After {
++            animation.finished_notified.set(true);
++        }
+         animation.update_finished_state(cx, false);
+         animation
+     }
+@@ -1125,6 +1141,8 @@ impl Animation {
+             };
+             style.document.animation_manager().queue_style_event(
+                 style.document.window(),
++                self,
++                style.id,
+                 self.style_order(style),
+                 action,
+                 name,
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 63b1d03f226c33bbb70f315289e957bb45ab4d0f..d796f1f70f96653176b413921ba2bdd552fd1dbe 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -19,7 +19,7 @@ use layout_api::AnimatingImages;
+ use libc::c_void;
+ use paint_api::ImageUpdate;
+ use parking_lot::RwLock;
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
+     CompositeOperation, CompositeOperationOrAuto,
+@@ -27,9 +27,10 @@ use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::refcounted::Trusted;
+-use script_bindings::trace::CustomTraceable;
++use script_bindings::trace::{CustomTraceable, RootedTraceableBox};
+ use serde::{Deserialize, Serialize};
+ use servo_base::id::PipelineId;
++use servo_config::pref;
+ use servo_constellation_traits::ScriptToConstellationMessage;
+ use smallvec::SmallVec;
+ use style::animation::{
+@@ -62,11 +63,14 @@ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::trace::NoTrace;
+ use crate::dom::event::Event;
++use crate::dom::eventtarget::EventTarget;
+ use crate::dom::keyframeeffect::Keyframe;
+ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+ use crate::dom::transitionevent::TransitionEvent;
+-use crate::dom::types::{Animation as WebAnimation, Document, Element, KeyframeEffect};
++use crate::dom::types::{
++    Animation as WebAnimation, CSSAnimation, CSSTransition, Document, Element, KeyframeEffect,
++};
+ use crate::dom::window::Window;
+ use crate::event_loop::script_thread::with_script_thread;
+ 
+@@ -107,6 +111,9 @@ pub(crate) struct AnimationManager {
+     /// A list of pending animation-related events.
+     pending_events: DomRefCell<Vec<TransitionOrAnimationEvent>>,
+ 
++    /// Sources removed by style before their CSS events are dispatched.
++    pending_sources: DomRefCell<Option<Box<PendingStyleSources>>>,
++
+     /// Playback events may outlive the association with the target element.
+     pending_playback_events: DomRefCell<Vec<PendingPlaybackEvent>>,
+ 
+@@ -128,6 +135,14 @@ struct PendingPlaybackEvent {
+     scheduled_time: Option<Finite<f64>>,
+ }
+ 
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct PendingStyleSources {
++    reflected: FxHashMap<u64, Dom<WebAnimation>>,
++    removed: FxHashMap<u64, StyleAnimation>,
++    transitions: FxHashMap<u64, NoTrace<Transition>>,
++}
++
+ impl StyleAnimation {
+     fn from_animation(animation: &Animation, index: usize) -> Self {
+         let iteration = match animation.iteration_state {
+@@ -142,6 +157,7 @@ impl StyleAnimation {
+         };
+         Self {
+             id: animation.script_id,
++            canceled: animation.state == AnimationState::Canceled,
+             kind: StyleAnimationKind::Animation(animation.name.clone()),
+             order: index,
+             start: animation.started_at - animation.delay - iteration * animation.duration,
+@@ -190,6 +206,7 @@ impl StyleAnimation {
+     fn from_transition(transition: &Transition) -> Self {
+         Self {
+             id: transition.script_id,
++            canceled: transition.state == AnimationState::Canceled,
+             kind: StyleAnimationKind::Transition(
+                 transition.property_animation.property_id().name().into(),
+             ),
+@@ -236,6 +253,7 @@ impl AnimationManager {
+             rooted_animation_nodes: Default::default(),
+             rooted_image_nodes: Default::default(),
+             pending_events: Default::default(),
++            pending_sources: Default::default(),
+             pending_playback_events: Default::default(),
+             timeline_value_at_last_dirty: Cell::new(0.0),
+             image_callback_timer_id: Default::default(),
+@@ -259,6 +277,7 @@ impl AnimationManager {
+         self.rooted_animation_nodes.borrow_mut().clear();
+         self.rooted_image_nodes.borrow_mut().clear();
+         self.pending_events.borrow_mut().clear();
++        *self.pending_sources.borrow_mut() = None;
+         self.pending_playback_events.borrow_mut().clear();
+     }
+ 
+@@ -444,7 +463,7 @@ impl AnimationManager {
+         changes: &mut Vec<(DomRoot<WebAnimation>, Option<StyleAnimation>)>,
+     ) {
+         for (index, animation) in set.animations.iter().enumerate() {
+-            if animation.script_id == 0 {
++            if !animation.script_exposed {
+                 continue;
+             }
+             if animation.state == AnimationState::Canceled {
+@@ -465,7 +484,8 @@ impl AnimationManager {
+             }
+         }
+         for transition in &set.transitions {
+-            if transition.state == AnimationState::Canceled &&
++            if transition.script_exposed &&
++                transition.state == AnimationState::Canceled &&
+                 let Some(object) = self.forget_style_animation(transition.script_id)
+             {
+                 changes.push((object, None));
+@@ -587,6 +607,79 @@ impl AnimationManager {
+         id
+     }
+ 
++    fn exposes_animations(pseudo: Option<PseudoElement>) -> bool {
++        pseudo.is_none_or(|pseudo| {
++            !pseudo.is_anon_box() &&
++                !matches!(
++                    pseudo,
++                    PseudoElement::ServoTextControlInnerContainer |
++                        PseudoElement::ServoTextControlInnerEditor
++                )
++        })
++    }
++
++    fn ensure_style_id(&self, id: &mut u64) {
++        if *id == 0 {
++            *id = self.allocate_style_id();
++        }
++    }
++
++    /// For getAnimations() collect the relevant effects. A queued event can
++    /// also expose an effect that is no longer in effect or playing.
++    fn collect_style_animations(
++        &self,
++        target: &Element,
++        pseudo: Option<PseudoElement>,
++        set: &mut ElementAnimationSet,
++        requested: Option<&FxHashSet<u64>>,
++        pending: &mut Vec<(DomRoot<Element>, Option<PseudoElement>, StyleAnimation)>,
++    ) {
++        for transition in &mut set.transitions {
++            let relevant = match requested {
++                Some(ids) => ids.contains(&transition.script_id),
++                None => !matches!(
++                    transition.state,
++                    AnimationState::Canceled | AnimationState::Finished
++                ),
++            };
++            if transition.script_exposed || !relevant {
++                continue;
++            }
++            self.ensure_style_id(&mut transition.script_id);
++            // A microtask can detach the target between sampling and
++            // dispatch. Native cancellation is still due at the next restyle.
++            transition.script_exposed = transition.state != AnimationState::Canceled;
++            pending.push((
++                DomRoot::from_ref(target),
++                pseudo,
++                StyleAnimation::from_transition(transition),
++            ));
++        }
++        for (index, animation) in set.animations.iter_mut().enumerate() {
++            let relevant = match requested {
++                Some(ids) => ids.contains(&animation.script_id),
++                None => {
++                    animation.state != AnimationState::Canceled &&
++                        (animation.state != AnimationState::Finished ||
++                            matches!(
++                                animation.fill_mode,
++                                AnimationFillMode::Forwards | AnimationFillMode::Both
++                            ))
++                },
++            };
++            if animation.script_exposed || !relevant {
++                continue;
++            }
++            self.ensure_style_id(&mut animation.script_id);
++            animation.script_exposed = animation.state != AnimationState::Canceled;
++            pending.push((
++                DomRoot::from_ref(target),
++                pseudo,
++                StyleAnimation::from_animation(animation, index),
++            ));
++        }
++    }
++
+     /// Reflect CSS animations on demand, resolving every target through the
+     /// document's existing set of rooted nodes. Never run JS under the style lock.
+     pub(crate) fn expose_style_animations(
+@@ -607,14 +700,7 @@ impl AnimationManager {
+                 let Some(node) = nodes.get(&NoTrace(key.clone())) else {
+                     return;
+                 };
+-                if key.pseudo_element.is_some_and(|pseudo| {
+-                    pseudo.is_anon_box() ||
+-                        matches!(
+-                            pseudo,
+-                            PseudoElement::ServoTextControlInnerContainer |
+-                                PseudoElement::ServoTextControlInnerEditor
+-                        )
+-                }) {
++                if !Self::exposes_animations(key.pseudo_element) {
+                     return;
+                 }
+                 if subtree && !root.is_inclusive_ancestor_of(cx.no_gc(), node) {
+@@ -623,41 +709,7 @@ impl AnimationManager {
+                 let Some(element) = node.downcast::<Element>() else {
+                     return;
+                 };
+-                for transition in &mut set.transitions {
+-                    if transition.script_id != 0 ||
+-                        matches!(
+-                            transition.state,
+-                            AnimationState::Canceled | AnimationState::Finished
+-                        )
+-                    {
+-                        continue;
+-                    }
+-                    transition.script_id = self.allocate_style_id();
+-                    pending.push((
+-                        DomRoot::from_ref(element),
+-                        key.pseudo_element,
+-                        StyleAnimation::from_transition(transition),
+-                    ));
+-                }
+-                for (index, animation) in set.animations.iter_mut().enumerate() {
+-                    if animation.script_id != 0 || animation.state == AnimationState::Canceled {
+-                        continue;
+-                    }
+-                    if animation.state == AnimationState::Finished &&
+-                        !matches!(
+-                            animation.fill_mode,
+-                            AnimationFillMode::Forwards | AnimationFillMode::Both
+-                        )
+-                    {
+-                        continue;
+-                    }
+-                    animation.script_id = self.allocate_style_id();
+-                    pending.push((
+-                        DomRoot::from_ref(element),
+-                        key.pseudo_element,
+-                        StyleAnimation::from_animation(animation, index),
+-                    ));
+-                }
++                self.collect_style_animations(element, key.pseudo_element, set, None, &mut pending);
+             };
+             if subtree {
+                 for (key, set) in sets.iter_mut() {
+@@ -671,13 +723,56 @@ impl AnimationManager {
+             }
+         }
+         for (target, pseudo, style) in pending {
+-            let id = style.id;
+-            let animation = WebAnimation::from_style(cx, &target, pseudo, style);
++            self.reflect_style_animation(cx, &target, pseudo, style);
++        }
++    }
++
++    fn reflect_style_animation(
++        &self,
++        cx: &mut JSContext,
++        target: &Element,
++        pseudo: Option<PseudoElement>,
++        style: StyleAnimation,
++    ) -> DomRoot<WebAnimation> {
++        let id = style.id;
++        let retain = !(matches!(&style.kind, StyleAnimationKind::Transition(_)) &&
++            style.event_phase == StyleEventPhase::After);
++        let animation = WebAnimation::from_style(cx, target, pseudo, style);
++        if retain {
+             self.style_objects
+                 .safe_borrow_mut(cx.no_gc())
+                 .get_or_insert_with(Default::default)
+                 .insert(id, Dom::from_ref(&*animation));
+         }
++        animation
++    }
++
++    fn retain_event_source(&self, source_id: u64, source: &WebAnimation) {
++        self.pending_sources
++            .borrow_mut()
++            .get_or_insert_with(Default::default)
++            .reflected
++            .entry(source_id)
++            .or_insert_with(|| Dom::from_ref(source));
++    }
++
++    /// Finished transitions can be discarded by a restyle during the
++    /// microtask checkpoint. Keep their endpoints, deferring keyframe
++    /// conversion until a listener can actually observe the source.
++    fn retain_removed_transition(&self, transition: &Transition) {
++        self.pending_sources
++            .borrow_mut()
++            .get_or_insert_with(Default::default)
++            .transitions
++            .insert(transition.script_id, NoTrace(transition.clone()));
++    }
++
++    fn retain_removed_style(&self, style: StyleAnimation) {
++        self.pending_sources
++            .borrow_mut()
++            .get_or_insert_with(Default::default)
++            .removed
++            .insert(style.id, style);
+     }
+ 
+     fn forget_style_animation(&self, id: u64) -> Option<DomRoot<WebAnimation>> {
+@@ -690,6 +785,9 @@ impl AnimationManager {
+         if map.is_empty() {
+             *objects = None;
+         }
++        if !self.pending_events.borrow().is_empty() {
++            self.retain_event_source(id, &object);
++        }
+         Some(object)
+     }
+ 
+@@ -1020,6 +1118,9 @@ impl AnimationManager {
+                     now,
+                     pipeline_id,
+                 );
++                if !transition.script_exposed && transition.script_id != 0 {
++                    self.retain_removed_transition(transition);
++                }
+             }
+         }
+     }
+@@ -1032,7 +1133,7 @@ impl AnimationManager {
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
+-        for transition in &set.transitions {
++        for transition in &mut set.transitions {
+             if transition.state == AnimationState::Canceled {
+                 self.add_transition_event(
+                     key,
+@@ -1041,6 +1142,12 @@ impl AnimationManager {
+                     now,
+                     pipeline_id,
+                 );
++                if !transition.script_exposed &&
++                    transition.script_id != 0 &&
++                    self.forget_style_animation(transition.script_id).is_none()
++                {
++                    self.retain_removed_transition(transition);
++                }
+             }
+         }
+ 
+@@ -1055,6 +1162,14 @@ impl AnimationManager {
+                     pipeline_id,
+                 );
+             }
++            if animation.state == AnimationState::Canceled &&
++                !animation.script_exposed &&
++                animation.script_id != 0 &&
++                self.forget_style_animation(animation.script_id).is_none() &&
++                !self.pending_events.borrow().is_empty()
++            {
++                self.retain_removed_style(StyleAnimation::from_animation(animation, index));
++            }
+         }
+ 
+         set.clear_canceled_animations();
+@@ -1069,6 +1184,16 @@ impl AnimationManager {
+     ) {
+         for animation in set.animations.iter_mut() {
+             animation.is_new = false;
++            // A provisional ID keeps a finished effect available through a
++            // restyle at the pre-dispatch microtask checkpoint. Let style
++            // discard it normally after an unobserved event.
++            if animation.script_id != 0 &&
++                !animation.script_exposed &&
++                animation.state == AnimationState::Finished &&
++                self.pending_events.borrow().is_empty()
++            {
++                animation.script_id = 0;
++            }
+         }
+ 
+         for transition in set.transitions.iter_mut() {
+@@ -1099,6 +1224,8 @@ impl AnimationManager {
+     pub(crate) fn queue_style_event(
+         &self,
+         window: &Window,
++        source: &WebAnimation,
++        source_id: u64,
+         order: StyleCompositeOrder,
+         action: StyleEventAction,
+         name: Atom,
+@@ -1116,6 +1243,14 @@ impl AnimationManager {
+             (true, StyleEventAction::Cancel) => EventType::TransitionCancel,
+             (true, StyleEventAction::Iteration) => return,
+         };
++        if self
++            .style_objects
++            .borrow()
++            .as_ref()
++            .is_none_or(|objects| !objects.contains_key(&source_id))
++        {
++            self.retain_event_source(source_id, source);
++        }
+         let node = order.owner.to_opaque();
+         let key = AnimationSetKey::new(node, order.pseudo);
+         self.rooted_animation_nodes
+@@ -1126,6 +1261,7 @@ impl AnimationManager {
+         let was_empty = events.is_empty();
+         events.push(TransitionOrAnimationEvent {
+             pipeline_id: window.pipeline_id(),
++            source_id,
+             event_type,
+             node,
+             scheduled_time,
+@@ -1147,12 +1283,12 @@ impl AnimationManager {
+     fn add_transition_event(
+         &self,
+         key: &AnimationSetKey,
+-        transition: &Transition,
++        transition: &mut Transition,
+         event_type: TransitionOrAnimationEventType,
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
+-        if transition.script_id != 0 &&
++        if transition.script_exposed &&
+             !matches!(event_type, TransitionOrAnimationEventType::TransitionRun)
+         {
+             return;
+@@ -1180,10 +1316,14 @@ impl AnimationManager {
+             _ if matches!(transition.state, AnimationState::Paused(_)) => None,
+             _ => scheduled_css_time(origin, transition.delay + elapsed_time),
+         };
++        if pref!(dom_web_animations_enabled) && Self::exposes_animations(key.pseudo_element) {
++            self.ensure_style_id(&mut transition.script_id);
++        }
+         self.pending_events
+             .borrow_mut()
+             .push(TransitionOrAnimationEvent {
+                 pipeline_id,
++                source_id: transition.script_id,
+                 event_type,
+                 node: key.node,
+                 scheduled_time,
+@@ -1202,12 +1342,12 @@ impl AnimationManager {
+         &self,
+         key: &AnimationSetKey,
+         index: usize,
+-        animation: &Animation,
++        animation: &mut Animation,
+         event_type: TransitionOrAnimationEventType,
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
+-        if animation.script_id != 0 {
++        if animation.script_exposed {
+             return;
+         }
+         let iteration_index = match animation.iteration_state {
+@@ -1249,10 +1389,14 @@ impl AnimationManager {
+                     animation.started_at - animation.delay - iteration_index * animation.duration;
+                 scheduled_css_time(origin, animation.delay + elapsed_time)
+             };
++        if pref!(dom_web_animations_enabled) && Self::exposes_animations(key.pseudo_element) {
++            self.ensure_style_id(&mut animation.script_id);
++        }
+         self.pending_events
+             .borrow_mut()
+             .push(TransitionOrAnimationEvent {
+                 pipeline_id,
++                source_id: animation.script_id,
+                 event_type,
+                 node: key.node,
+                 scheduled_time,
+@@ -1263,6 +1407,114 @@ impl AnimationManager {
+             });
+     }
+ 
++    /// Resolve event sources before the first callback can detach another
++    /// target or replace its animations. Only observe the queued effects, and
++    /// visit each target at most once, even with multiple CSS properties.
++    fn event_sources(
++        &self,
++        cx: &mut JSContext,
++        queue: &[DispatchEvent],
++    ) -> FxHashMap<u64, DomRoot<WebAnimation>> {
++        let mut sources = FxHashMap::default();
++        if !pref!(dom_web_animations_enabled) ||
++            !queue
++                .iter()
++                .any(|event| matches!(event, DispatchEvent::Css(_, css) if css.source_id != 0)) ||
++            !queue
++                .iter()
++                .any(|event| event.may_invoke_script(cx.no_gc()))
++        {
++            *self.pending_sources.borrow_mut() = None;
++            return sources;
++        }
++
++        let mut snapshots = Vec::new();
++        let mut removed = Vec::new();
++        {
++            let mut pending = self.pending_sources.safe_borrow_mut(cx.no_gc());
++            let objects = self.style_objects.borrow();
++            let mut requested = FxHashSet::default();
++            let mut targets = FxHashMap::default();
++            for event in queue {
++                let DispatchEvent::Css(node, event) = event else {
++                    continue;
++                };
++                let id = event.source_id;
++                if id == 0 || requested.contains(&id) || sources.contains_key(&id) {
++                    continue;
++                }
++                if let Some(source) = objects.as_ref().and_then(|objects| objects.get(&id)) {
++                    sources.insert(id, source.as_rooted());
++                    continue;
++                }
++                if let Some(source) = pending
++                    .as_ref()
++                    .and_then(|sources| sources.reflected.get(&id))
++                {
++                    sources.insert(id, source.as_rooted());
++                    continue;
++                }
++                // An adopted element's new document has a different timeline
++                // and an independent namespace of style identities.
++                if node.owner_window().pipeline_id() != event.pipeline_id {
++                    continue;
++                }
++                let Some(target) = node.downcast::<Element>() else {
++                    continue;
++                };
++                requested.insert(id);
++                if let Some(style) = pending.as_mut().and_then(|sources| {
++                    sources.removed.remove(&id).or_else(|| {
++                        sources
++                            .transitions
++                            .get(&id)
++                            .map(|transition| StyleAnimation::from_transition(&transition.0))
++                    })
++                }) {
++                    removed.push((target, event.pseudo_element, style));
++                } else {
++                    targets.insert(
++                        AnimationSetKey::new(event.node, event.pseudo_element),
++                        target,
++                    );
++                }
++            }
++            *pending = None;
++            if !targets.is_empty() {
++                // A finished transition can still be in its native set when
++                // another property on the same target is observed.
++                for (_, _, style) in &removed {
++                    requested.remove(&style.id);
++                }
++                let mut sets = self.sets.sets.write();
++                for (key, target) in targets {
++                    if let Some(set) = sets.get_mut(&key) {
++                        self.collect_style_animations(
++                            target,
++                            key.pseudo_element,
++                            set,
++                            Some(&requested),
++                            &mut snapshots,
++                        );
++                    }
++                }
++            }
++        }
++        // No style lock or DOM borrow may span reflection. Removed
++        // effects are only kept alive by their queued events.
++        for (target, pseudo, style) in removed {
++            sources.insert(
++                style.id,
++                WebAnimation::from_style(cx, target, pseudo, style),
++            );
++        }
++        for (target, pseudo, style) in snapshots {
++            let id = style.id;
++            sources.insert(id, self.reflect_style_animation(cx, &target, pseudo, style));
++        }
++        sources
++    }
++
+     /// An implementation of the final steps of
+     /// <https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events>.
+     pub(crate) fn send_pending_events(&self, window: &Window, cx: &mut js::context::JSContext) {
+@@ -1313,6 +1565,7 @@ impl AnimationManager {
+         // >       order.
+         queue.sort_by(|left, right| left.compare(cx.no_gc(), right));
+ 
++        let sources = self.event_sources(cx, &queue);
+         // 7. Dispatch each event at its target in the established order.
+         for event in queue {
+             let (node, event) = match event {
+@@ -1323,16 +1576,7 @@ impl AnimationManager {
+                 },
+             };
+ 
+-            let event_atom = match event.event_type {
+-                TransitionOrAnimationEventType::AnimationEnd => atom!("animationend"),
+-                TransitionOrAnimationEventType::AnimationStart => atom!("animationstart"),
+-                TransitionOrAnimationEventType::AnimationCancel => atom!("animationcancel"),
+-                TransitionOrAnimationEventType::AnimationIteration => atom!("animationiteration"),
+-                TransitionOrAnimationEventType::TransitionCancel => atom!("transitioncancel"),
+-                TransitionOrAnimationEventType::TransitionEnd => atom!("transitionend"),
+-                TransitionOrAnimationEventType::TransitionRun => atom!("transitionrun"),
+-                TransitionOrAnimationEventType::TransitionStart => atom!("transitionstart"),
+-            };
++            let event_atom = event.event_type.atom();
+             let parent = EventInit {
+                 bubbles: true,
+                 cancelable: false,
+@@ -1361,23 +1605,30 @@ impl AnimationManager {
+             let elapsed_time = Finite::new(elapsed_time).unwrap_or_default();
+             let window = node.owner_window();
+ 
++            let source = sources.get(&event.source_id);
+             if event.event_type.is_transition_event() {
+-                let event_init = TransitionEventInit {
++                let event_init = RootedTraceableBox::new(TransitionEventInit {
+                     parent,
++                    animation: source
++                        .and_then(|animation| animation.downcast::<CSSTransition>())
++                        .map(Dom::from_ref),
+                     propertyName: property_or_animation_name,
+                     elapsedTime: elapsed_time,
+                     pseudoElement: pseudo_element,
+-                };
++                });
+                 TransitionEvent::new(cx, &window, event_atom, &event_init)
+                     .upcast::<Event>()
+                     .fire(cx, node.upcast());
+             } else {
+-                let event_init = AnimationEventInit {
++                let event_init = RootedTraceableBox::new(AnimationEventInit {
+                     parent,
++                    animation: source
++                        .and_then(|animation| animation.downcast::<CSSAnimation>())
++                        .map(Dom::from_ref),
+                     animationName: property_or_animation_name,
+                     elapsedTime: elapsed_time,
+                     pseudoElement: pseudo_element,
+-                };
++                });
+                 AnimationEvent::new(cx, &window, event_atom, &event_init)
+                     .upcast::<Event>()
+                     .fire(cx, node.upcast());
+@@ -1421,6 +1672,19 @@ pub(crate) enum TransitionOrAnimationEventType {
+ }
+ 
+ impl TransitionOrAnimationEventType {
++    fn atom(&self) -> Atom {
++        match self {
++            Self::AnimationEnd => atom!("animationend"),
++            Self::AnimationStart => atom!("animationstart"),
++            Self::AnimationCancel => atom!("animationcancel"),
++            Self::AnimationIteration => atom!("animationiteration"),
++            Self::TransitionCancel => atom!("transitioncancel"),
++            Self::TransitionEnd => atom!("transitionend"),
++            Self::TransitionRun => atom!("transitionrun"),
++            Self::TransitionStart => atom!("transitionstart"),
++        }
++    }
++
+     /// Whether or not this event is a transition-related event.
+     pub(crate) fn is_transition_event(&self) -> bool {
+         match *self {
+@@ -1439,6 +1703,8 @@ impl TransitionOrAnimationEventType {
+ #[derive(Deserialize, JSTraceable, MallocSizeOf, Serialize)]
+ /// A transition or animation event.
+ pub(crate) struct TransitionOrAnimationEvent {
++    /// Per-document identity shared with getAnimations(), or zero when disabled.
++    source_id: u64,
+     /// The pipeline id of the layout task that sent this message.
+     #[no_trace]
+     pub(crate) pipeline_id: PipelineId,
+@@ -1496,6 +1762,20 @@ enum DispatchEvent {
+ }
+ 
+ impl DispatchEvent {
++    /// If this entire batch is unobserved, keep the native animation clock
++    /// and avoid allocating script objects. A listener can install another
++    /// one for a later event, so the decision is made for the batch.
++    fn may_invoke_script(&self, no_gc: &NoGC) -> bool {
++        match self {
++            Self::Playback(_, target, event) => target
++                .upcast::<EventTarget>()
++                .has_listeners_for(&event.type_()),
++            Self::Css(node, event) => {
++                EventTarget::has_observer_on_path(no_gc, node, &event.event_type.atom())
++            },
++        }
++    }
++
+     fn scheduled_time(&self) -> f64 {
+         match self {
+             Self::Css(_, event) => event.scheduled_time,
+diff --git a/components/script/dom/event/animationevent.rs b/components/script/dom/event/animationevent.rs
+index 538158361fe6013b8e7d6495ec7ebd6eab9be281..fb875748dd93d47c6a7a490146e481427cebe4ed 100644
+--- a/components/script/dom/event/animationevent.rs
++++ b/components/script/dom/event/animationevent.rs
+@@ -15,9 +15,10 @@ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::{
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::event::Event;
++use crate::dom::types::CSSAnimation;
+ use crate::dom::window::Window;
+ 
+ #[dom_struct]
+@@ -27,6 +28,7 @@ pub(crate) struct AnimationEvent {
+     animation_name: Atom,
+     elapsed_time: Finite<f64>,
+     pseudo_element: TracedDOMString,
++    animation: Option<Dom<CSSAnimation>>,
+ }
+ 
+ impl AnimationEvent {
+@@ -36,6 +38,7 @@ impl AnimationEvent {
+             animation_name: Atom::from(init.animationName.clone()),
+             elapsed_time: init.elapsedTime,
+             pseudo_element: init.pseudoElement.clone().traced(),
++            animation: init.animation.clone(),
+         }
+     }
+ 
+@@ -96,6 +99,11 @@ impl AnimationEventMethods<crate::DomTypeHolder> for AnimationEvent {
+         self.pseudo_element.clone().root()
+     }
+ 
++    /// <https://drafts.csswg.org/css-animations-2/#dom-animationevent-animation>
++    fn GetAnimation(&self) -> Option<DomRoot<CSSAnimation>> {
++        self.animation.as_ref().map(Dom::as_rooted)
++    }
++
+     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
+     fn IsTrusted(&self) -> bool {
+         self.upcast::<Event>().IsTrusted()
+diff --git a/components/script/dom/event/transitionevent.rs b/components/script/dom/event/transitionevent.rs
+index 4a56211292714b4b6d5fcd2125851d246fdb131c..5010316a774d19cbabee753e17061aa5f4c0a1fe 100644
+--- a/components/script/dom/event/transitionevent.rs
++++ b/components/script/dom/event/transitionevent.rs
+@@ -16,9 +16,10 @@ use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::{
+ use crate::dom::bindings::error::Fallible;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+-use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::event::Event;
++use crate::dom::types::CSSTransition;
+ use crate::dom::window::Window;
+ 
+ #[dom_struct]
+@@ -28,6 +29,7 @@ pub(crate) struct TransitionEvent {
+     property_name: Atom,
+     elapsed_time: Finite<f64>,
+     pseudo_element: TracedDOMString,
++    animation: Option<Dom<CSSTransition>>,
+ }
+ 
+ impl TransitionEvent {
+@@ -37,6 +39,7 @@ impl TransitionEvent {
+             property_name: Atom::from(init.propertyName.clone()),
+             elapsed_time: init.elapsedTime,
+             pseudo_element: init.pseudoElement.clone().traced(),
++            animation: init.animation.clone(),
+         }
+     }
+ 
+@@ -103,6 +106,11 @@ impl TransitionEventMethods<crate::DomTypeHolder> for TransitionEvent {
+         self.pseudo_element.clone().root()
+     }
+ 
++    /// <https://drafts.csswg.org/css-transitions-2/#dom-transitionevent-animation>
++    fn GetAnimation(&self) -> Option<DomRoot<CSSTransition>> {
++        self.animation.as_ref().map(Dom::as_rooted)
++    }
++
+     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
+     fn IsTrusted(&self) -> bool {
+         self.upcast::<Event>().IsTrusted()
+diff --git a/components/script_bindings/webidls/AnimationEvent.webidl b/components/script_bindings/webidls/AnimationEvent.webidl
+index 7f70acb550677690c2284bd8c664f971085a22f5..4ec2c53d65a0a888fc489901bc3403f9ef628069 100644
+--- a/components/script_bindings/webidls/AnimationEvent.webidl
++++ b/components/script_bindings/webidls/AnimationEvent.webidl
+@@ -17,10 +17,12 @@ interface AnimationEvent : Event {
+   readonly attribute DOMString animationName;
+   readonly attribute double    elapsedTime;
+   readonly attribute DOMString pseudoElement;
++  [Pref="dom_web_animations_enabled"] readonly attribute CSSAnimation? animation;
+ };
+ 
+ dictionary AnimationEventInit : EventInit {
+   DOMString animationName = "";
+   double elapsedTime = 0.0;
+   DOMString pseudoElement = "";
++  [Pref="dom_web_animations_enabled"] CSSAnimation? animation = null;
+ };
+diff --git a/components/script_bindings/webidls/TransitionEvent.webidl b/components/script_bindings/webidls/TransitionEvent.webidl
+index 66cccf36987e3616d30f0340ff2278b050eb1678..bbda13c86b5b42ae4258434946986626e3525820 100644
+--- a/components/script_bindings/webidls/TransitionEvent.webidl
++++ b/components/script_bindings/webidls/TransitionEvent.webidl
+@@ -12,10 +12,12 @@ interface TransitionEvent : Event {
+   readonly attribute DOMString          propertyName;
+   readonly attribute double             elapsedTime;
+   readonly attribute DOMString          pseudoElement;
++  [Pref="dom_web_animations_enabled"] readonly attribute CSSTransition? animation;
+ };
+ 
+ dictionary TransitionEventInit : EventInit {
+   DOMString propertyName = "";
+   double elapsedTime = 0.0;
+   DOMString pseudoElement = "";
++  [Pref="dom_web_animations_enabled"] CSSTransition? animation = null;
+ };
