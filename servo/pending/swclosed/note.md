@@ -1,0 +1,1 @@
+**Reject registration on a closed window.** A retained container may outlive the window that handles its registration replies. Drop this patch when upstream rejects this case without waiting for the closing window.

@@ -1,0 +1,1 @@
+**Return failed service worker registrations to the client.** Settle the promise when the constellation rejects a registration before sending it to the manager. Drop this patch when upstream reports that error to the client.
