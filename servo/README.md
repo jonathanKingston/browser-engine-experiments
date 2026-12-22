@@ -944,6 +944,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
 862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
 863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
+864. **Select the clicked option with WebDriver.** Recheck the control after the input event and toggle the option only for multiple selection.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
