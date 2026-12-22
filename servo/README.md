@@ -999,6 +999,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 916. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
 917. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
 918. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
+919. **Expose service workers in secure contexts.** Turn on the existing `dom_serviceworker_enabled` preference in the experimental configuration, and add the missing `[SecureContext]` to `navigator.serviceWorker` and its container. Workers register and run their scripts, but `waitUntil` ignores its promise, `Cache` has only `keys()` and nothing intercepts fetches yet. Drop this once upstream enables the preference by default.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
