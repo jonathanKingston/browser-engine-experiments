@@ -928,11 +928,12 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
-848. **Break nested boxes, floats and positioned boxes across columns.** Lay out the content of a column row once at full height. Turn it into a tree of block positions, place that tree for a column height, then create the pieces of each box. Balancing repeats only the placement. This replaces the placement of whole children and the later slicing from stages 119 to 180, 489 and 490. Flex, grid and table containers stay whole until the next stages. Drop when upstream fragments block layout.
-849. **Break flex, grid and grid lanes containers across columns.** Flex lines and grid rows break between their items or inside them. Columns of flex items and grid lanes continue independently. Tracks and flexible sizes are not computed again after a break.
-850. **Break tables across columns.** Keep captions, rows and row groups together where possible, and repeat headers and footers when they fit. Cells of a row are parallel flows.
-851. **Continue nested multicol containers in the next outer column.** Balance the remaining content again in each outer column. A nested container with a spanner stays whole.
-852. **Span columns from inside of other blocks.** A spanner can be a descendant of blocks in the same formatting context. The pieces of its ancestors before and after it are balanced separately.
+848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+849. **Break nested boxes, floats and positioned boxes across columns.** Lay out the content of a column row once at full height. Turn it into a tree of block positions, place that tree for a column height, then create the pieces of each box. Balancing repeats only the placement. This replaces the placement of whole children and the later slicing from stages 119 to 180, 489 and 490. Flex, grid and table containers stay whole until the next stages. Drop when upstream fragments block layout.
+850. **Break flex, grid and grid lanes containers across columns.** Flex lines and grid rows break between their items or inside them. Columns of flex items and grid lanes continue independently. Tracks and flexible sizes are not computed again after a break.
+851. **Break tables across columns.** Keep captions, rows and row groups together where possible, and repeat headers and footers when they fit. Cells of a row are parallel flows.
+852. **Continue nested multicol containers in the next outer column.** Balance the remaining content again in each outer column. A nested container with a spanner stays whole.
+853. **Span columns from inside of other blocks.** A spanner can be a descendant of blocks in the same formatting context. The pieces of its ancestors before and after it are balanced separately.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1046,7 +1047,7 @@ A dedicated repeat of 200 samples per build for ordinary blocks measured 1.34 ms
 
 The stages from `columnbreaks` to `columnspanners` replace most of the earlier column placement. The [combined comparison](results/focused/columnspanners.json.gz) covers 3,141 URLs from CSS Break, CSS Multicolumn and tests elsewhere that use columns or break properties. Passes rose from 1,368 to 2,270 (43.55% to 72.27%), with 906 gains and four losses. Chrome and Safari both pass 410 of the gains and none of the losses. There were 220 new passing assertions, no lost assertions, and no new errors, timeouts or crashes. This pair ran on Linux x86_64 rather than macOS.
 
-Before stages 826 to 847 landed, each of the five was also built on stage 825 and run on the same URLs. All five together gave the same result there.
+Before stages 826 to 848 landed, each of the five was also built on stage 825 and run on the same URLs. All five together gave the same result there.
 
 | Stage | Passes | Gained | Lost |
 | --- | ---: | ---: | ---: |
