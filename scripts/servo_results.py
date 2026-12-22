@@ -8,7 +8,7 @@ from pathlib import Path
 
 from parity import changes, same_urls, score
 from replay_interop import status_digest
-from servo_score import PINS, PREVIOUS, RESULTS, reference, url_status
+from servo_score import PINS, PREVIOUS, REBASES, RESULTS, focused_stages, reference, url_status
 
 FOCUS = RESULTS / "focused"
 HEADER = (
@@ -61,12 +61,18 @@ def encode(data):
     return json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
 
 
-def load_pair(previous, stage, inventory):
-    raw = gzip.decompress((FOCUS / (stage["name"] + ".json.gz")).read_bytes())
+def measured_base(previous, stage):
+    """A stage can land behind others that its comparison did not include."""
+    return stage["recorded_sources"]["stages"][0] if "recorded_sources" in stage else previous
+
+
+def load_pair(previous, stage, inventory, path=None):
+    raw = gzip.decompress((path or FOCUS / (stage["name"] + ".json.gz")).read_bytes())
     if hashlib.sha256(raw).hexdigest() != stage["focused_sha256"]:
         raise ValueError("Unexpected focused report hash")
     data = json.loads(raw)
-    if data["wpt"] != PINS["wpt"] or data["stages"] != [previous, stage["name"]]:
+    if data["wpt"] != PINS["wpt"] or data["stages"] != [
+            measured_base(previous, stage), stage["name"]]:
         raise ValueError("Unexpected WPT revision or stage order")
     before = data["before"]
     after = {**before, **data["changed"]}
@@ -131,16 +137,21 @@ def render():
         "Use the [full support table](progress.md) for the browser comparison. "
         "Priority counts URLs that Chrome Stable and Safari Stable both pass. "
         "A page leaving CRASH can still fail or time out.", "",
-        f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. "
-        f"Later pairs use `{PINS['servo'][:10]}`. "
+        f"Pairs through `{PREVIOUS['through']}` were measured on `{PREVIOUS['servo'][:10]}`. " +
+        " ".join(f"Later pairs through `{r['through']}` use `{r['from'][:10]}`."
+                 for r in REBASES) + " " +
+        f"Current replay uses `{PINS['servo'][:10]}`. "
         "See the [separate upstream comparison](progress.md#focused-rebase-comparison).", "",
         *HEADER,
     ]
-    for previous, stages in comparisons(PINS["patches"]):
+    for previous, stages in comparisons(focused_stages()):
         before, after = load_pair(previous, stages[-1], inventory)
         name = stages[-1]["name"]
         label = name if len(stages) == 1 else f"{stages[0]['name']} – {name}"
-        lines.append(summary(f"[{label}](focused/{name}.json.gz)", before, after, priority))
+        label = f"[{label}](focused/{name}.json.gz)"
+        if (base := measured_base(previous, stages[-1])) != previous:
+            label += f" on `{base}`"
+        lines.append(summary(label, before, after, priority))
     return "\n".join(lines) + "\n"
 
 
@@ -150,13 +161,15 @@ def main():
     group.add_argument("--check", action="store_true")
     group.add_argument("--changes", metavar="STAGE")
     group.add_argument("--urls", metavar="STAGE")
+    group.add_argument("--pair", metavar="STAGE", nargs="?", const=PINS["patches"][-1]["name"],
+                       help="print the two builds of a comparison, by default the last")
     group.add_argument("--save", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     group.add_argument("--compare", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     args = parser.parse_args()
     pair = args.save or args.compare
-    selected = args.urls or args.changes or (pair and pair[0])
+    selected = args.urls or args.changes or args.pair or (pair and pair[0])
     if selected:
-        for previous, stages in comparisons(PINS["patches"]):
+        for previous, stages in comparisons(focused_stages()):
             stage = stages[-1]
             if stage["name"] == selected:
                 break
@@ -164,6 +177,9 @@ def main():
                 parser.error(f"{selected} was measured in the batch ending at {stage['name']}")
         else:
             parser.error(f"Unknown stage {selected}")
+        if args.pair:
+            print(previous, selected)
+            return
         inventory, browsers = reference()
         if pair:
             data = save_pair(Path(pair[1]), Path(pair[2]), [previous, selected])
