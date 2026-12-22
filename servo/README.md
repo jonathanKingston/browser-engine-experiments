@@ -1372,12 +1372,13 @@ Each entry needs a comparison, or a batch that ends in one. It goes to the end o
 
 An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds, and the focused table names the base. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
 
-To convert a branch that already appended stages, take the current scripts first, park its first new stage, commit, then merge:
+To convert a branch that already appended stages, borrow the current scripts, park its first new stage, put the branch's own scripts back, commit, then merge:
 
 ```sh
-git checkout origin/main -- scripts tests
+git checkout origin/main -- scripts
 python3 scripts/land_servo.py --park STAGE
-git add -A servo scripts tests
+git restore --source=HEAD --staged --worktree scripts
+git add -A servo
 git commit -m "Park STAGE"
 git merge origin/main
 ```
