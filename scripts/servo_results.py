@@ -150,11 +150,13 @@ def main():
     group.add_argument("--check", action="store_true")
     group.add_argument("--changes", metavar="STAGE")
     group.add_argument("--urls", metavar="STAGE")
+    group.add_argument("--pair", metavar="STAGE", nargs="?", const=PINS["patches"][-1]["name"],
+                       help="print the two builds of a comparison, by default the last")
     group.add_argument("--save", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     group.add_argument("--compare", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     args = parser.parse_args()
     pair = args.save or args.compare
-    selected = args.urls or args.changes or (pair and pair[0])
+    selected = args.urls or args.changes or args.pair or (pair and pair[0])
     if selected:
         for previous, stages in comparisons(PINS["patches"]):
             stage = stages[-1]
@@ -164,6 +166,9 @@ def main():
                 parser.error(f"{selected} was measured in the batch ending at {stage['name']}")
         else:
             parser.error(f"Unknown stage {selected}")
+        if args.pair:
+            print(previous, selected)
+            return
         inventory, browsers = reference()
         if pair:
             data = save_pair(Path(pair[1]), Path(pair[2]), [previous, selected])

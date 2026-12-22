@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 from pathlib import Path
 import sys
@@ -8,7 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from parity import changes
 from replay_servo import CRATES, SOURCES, STYLO, build, local_lock, prepare, verify
-from servo_results import comparisons, read, render, save_pair, summary
+from servo_results import comparisons, main, read, render, save_pair, summary
 from servo_score import DATA, PINS, RESULTS
 from setup import git
 
@@ -66,6 +68,22 @@ class ServoResultsTests(unittest.TestCase):
         stages[1]["focused_sha256"] = "unexpected"
         with self.assertRaisesRegex(ValueError, "intermediate"):
             list(comparisons(stages))
+
+    def test_pair_names_the_two_measured_builds(self):
+        def pair(*args):
+            out = io.StringIO()
+            with patch("sys.argv", ["servo_results.py", "--pair", *args]), redirect_stdout(out):
+                main()
+            return out.getvalue()
+
+        stages = [{"name": "solo"}, {"name": "first", "batch": "last"},
+                  {"name": "last", "batch": "last"}]
+        with patch.dict(PINS, patches=stages):
+            self.assertEqual(pair(), "solo last\n")
+            self.assertEqual(pair("solo"), "base solo\n")
+            for name in ("first", "unknown"):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    pair(name)
 
     def test_crash_counts_are_distinct_from_passing_urls(self):
         before = {"a": ["CRASH", []], "b": ["CRASH", []], "c": ["FAIL", []]}

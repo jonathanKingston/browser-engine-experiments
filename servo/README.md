@@ -942,6 +942,8 @@ Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
 
+The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner for the newest pair. To check another pair, start it by hand with the last stage of its comparison. It lists lost passes in the run summary and keeps both reports for a week. A lost pass doesn't fail the run. The saved pairs come from macOS, so compare the two Linux builds with each other and not with the saved counts.
+
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
 ## Record full runs
