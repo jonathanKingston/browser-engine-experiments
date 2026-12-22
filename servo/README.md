@@ -936,6 +936,9 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
 854. **Stop XML parsing at mismatched end tags.** Preserve partial navigation content, report malformed XML through `DOMParser` and return null for failed `responseXML` parses. Keep quoted system identifiers intact.
 855. **Count SVG text characters.** Expose `getNumberOfChars()` on text, tspan and textPath elements. Include text in resource containers and collapse carriage returns under pre-line whitespace handling.
+856. **Start a refresh after the load event of its iframe.** The event reaches the parent through the constellation, so a zero-second refresh could navigate the frame first.
+857. **Update parent frames before their children on traversal.** An event in a child frame now sees the history entry its ancestors moved to. The order used to depend on a hash map.
+858. **Check sandboxing when a frame traverses other frames.** An iframe can move its parent and siblings through the Navigation API unless its sandbox flags forbid it.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
