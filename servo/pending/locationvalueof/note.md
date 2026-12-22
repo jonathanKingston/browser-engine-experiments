@@ -1,0 +1,1 @@
+**Define the unforgeable Location conversion methods.** Give each `Location` its own fixed `toString`, `valueOf` and undefined `Symbol.toPrimitive`. Adapted from [servo/servo#49061](https://github.com/servo/servo/pull/49061) by Josh Matthews.

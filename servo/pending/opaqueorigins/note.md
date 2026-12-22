@@ -1,0 +1,1 @@
+**Check messages against the origin of the document.** Follow inherited origins for srcdoc and about:blank documents, and let BroadcastChannel work between globals that share an opaque origin. Adapted from [servo/servo#50681](https://github.com/servo/servo/pull/50681) by Jan Varga. Drop this when the change reaches the pin.
