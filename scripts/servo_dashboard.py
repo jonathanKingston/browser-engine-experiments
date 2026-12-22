@@ -14,6 +14,7 @@ import subprocess
 
 from blitz_overlap import STAGE
 from parity import area, changes
+import servo_combined
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
@@ -151,6 +152,21 @@ def estimate(results, start, end, measured, statuses):
     return results
 
 
+def combined_run(found, browsers, groups):
+    """Summarize the matched full pair that applied every pending entry together."""
+    index, data, before, after = found
+    statuses = [{test: row[0] for test, row in rows.items()} for rows in (before, after)]
+    left, passed = run_summary(data["stages"][0], statuses[0], browsers, groups)
+    right, _ = run_summary(data["stages"][1], statuses[1], browsers, groups, passed)
+    gained, lost = servo_combined.repeated(data, before, after)
+    return {"before": left, "after": right, "entries": len(index["entries"]), "main": index["main"],
+            "os": data["platform"]["os"], "repeats": len(data["repeats"]),
+            "gains": len(gained), "losses": len(lost),
+            "priority_gains": len(gained & groups["priority"]),
+            "priority_losses": len(lost & groups["priority"]),
+            "file": f"{REPOSITORY}servo/results/combined/{servo_combined.REPORT}"}, gained, lost
+
+
 def build():
     servo, browsers = reference()
     index = stages()
@@ -168,7 +184,8 @@ def build():
     passes = {}
     previous = None
     latest_rows = None
-    for entry, platform, rows in local_runs():
+    full = list(local_runs())
+    for entry, platform, rows in full:
         name = entry["stage"]
         statuses = {test: row[0] for test, row in rows.items()}
         summary, passed = run_summary(name, statuses, browsers, groups, previous)
@@ -191,7 +208,15 @@ def build():
     expected, landed_passed = run_summary(PINS["patches"][-1]["name"], landed, browsers, groups, latest)
     waiting = list(entries(servo))
     batches = Counter(measured_with().values())
-    gained, lost = combine(waiting)
+    found = servo_combined.load(runs=full)
+    together = None
+    covered = servo_combined.coverage(found[0]) if found else None
+    if covered:
+        # One run of everything replaces the separate results of the entries it covers.
+        together, gained, lost = combined_run(found, browsers, groups)
+        together["covered"] = len(covered[0])
+        landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
+    gained, lost = combine(entry for entry in waiting if not covered or entry[0] in covered[1])
     landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
     claimed, ahead = run_summary("pending", landed, browsers, groups, landed_passed)
 
@@ -299,7 +324,7 @@ def build():
                     **{key: sum(row[key] for row in pending)
                        for key in ("gains", "losses", "priority_gains", "priority_losses")}},
         "estimate": expected,
-        "waiting": {**claimed, "patches": sum(batches.values()),
+        "waiting": {**claimed, "together": together, "patches": sum(batches.values()),
                     "unknown": sorted(batches.keys() - {entry[0] for entry in waiting}), "entries": [
             {"name": name, "patches": batches[name], "gains": len(plus), "losses": len(minus), "measured": paired,
              "areas": sorted(Counter(map(area, plus)).items(), key=lambda item: (-item[1], item[0]))[:3]}
