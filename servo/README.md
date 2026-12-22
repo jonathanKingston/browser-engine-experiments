@@ -1308,3 +1308,18 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * [Stage 821](results/focused/coloroverride.json.gz) restored an editing assertion after inserting HTML at a collapsed selection. All 13 pages still have failures, with 33 more passing assertions and no losses.
 * A shadow-root animation test in the 819 full run recorded a native signal while starting iterator conversion. [Stage 822](results/focused/animationkeyframeroot.json.gz) roots the keyframe input across effect allocation. [Stage 823](results/focused/argumentobjectroot.json.gz) also roots WebIDL object arguments while later conversions can run script. The same 61 URLs and all 602 assertions had identical outcomes at 821, 822 and 823. Two reversed repeats of 14 pages passed on both endpoints. The signal did not reproduce before the changes, so these checks give no measured crash reduction.
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
+
+
+## Full run through stage 819
+
+The [scrollsettle report](results/full/scrollsettle.json.xz) covers the same 128,648 URLs as stage 638, with no missing or extra URLs. Servo passes 100,847 pages, or 78.39%. Of the 95,184 pages both stable Chrome and Safari pass, Servo passes 86,389, or 90.76%.
+
+Against stage 638, the full run gained 1,243 page passes and lost 14, a net gain of 1,229. The Chrome and Safari intersection gained 961 and lost nine. Assertions gained 21,484 and lost 100. The runner recorded 1,616 timeouts and 10 crashes, compared with 1,875 and eight at stage 638. The 319 skips remain in the denominator.
+
+The [48-page matched repeat](results/batches/svgsubpixels-scrollsettle.json.gz) includes every lost page or assertion and every new severe outcome. Eight original page losses repeated, one additional page loss appeared and six original losses did not repeat. At assertion level, 36 original losses repeated and 23 additional losses appeared. These selected checks leave the full score unchanged.
+
+Stages 820–823 were tested after this cutoff. They recover stalled script navigation and an editing failure, and add rooting across keyframe and WebIDL conversions. The native animation signal observed in the full run did not reproduce before those changes, so its cause and any reduction in crashes remain unconfirmed. Five editing assertion losses on a contenteditable span between block siblings remain under investigation.
+
+The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
+
+All six shards used the existing d7997db4 Servo pin, c154e12b61 WPT pin, macOS build, dummy media backend and experimental settings. Upstream rebase checks are recorded separately.
