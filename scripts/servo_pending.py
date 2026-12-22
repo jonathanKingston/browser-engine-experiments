@@ -41,6 +41,15 @@ def entries(inventory):
             yield directory.name, *read_urls(directory / URLS, inventory), False
 
 
+def measured_with():
+    """Map each entry to the one that holds its results: the end of a measured batch, or itself."""
+    result = {}
+    for directory in sorted((DATA / PENDING).glob("*/")):
+        batch = json.loads((directory / "stage.json").read_text()).get("batch", directory.name)
+        result[directory.name] = batch if (directory.parent / batch / FOCUSED).exists() else directory.name
+    return result
+
+
 def combine(changes):
     """Count each URL once. One that any entry loses is lost, whichever lands first."""
     changes = list(changes)
