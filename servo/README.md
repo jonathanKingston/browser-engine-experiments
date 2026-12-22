@@ -1219,7 +1219,11 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 Stages 826–833 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
 
-Results for stages 832 and 833 are not recorded yet.
+The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
+
+The [exposure check](results/focused/structuredcloneexposed.json.gz) gains `postMessage_CryptoKey_insecure.sub.html`. Its pair also records two losses, `the-history-interface/001.html` and `idbtransaction-oncomplete.any.worker.html`. Repeated runs of stage 825 fail both as well, so they are intermittent without these patches. The `createImageBitmap` pages under `canvas/element/manual/imagebitmap` are intermittent for another reason. Their shared script loads a video, which fails with the dummy media backend, and the unhandled rejection sometimes ends the page before its results arrive. Stage 825 does this too.
+
+These pairs ran on Linux x86_64 with the dummy media backend, not macOS.
 
 Known gaps:
 
