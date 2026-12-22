@@ -33,6 +33,11 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(latest["passed"] + misses - extra, totals["browsers"][product]["passed"])
         self.assertEqual(sum(row["urls"] for row in data["combinations"]), totals["two"])
         self.assertEqual(sum(row["misses"] for row in data["combinations"]), latest["two_misses"])
+        self.assertEqual(totals["firefox_safari"], 94029)
+        for run in [data["nightly"], *data["runs"]]:
+            self.assertGreaterEqual(run["firefox_safari_misses"], run["three_misses"])
+            for product in ("firefox", "safari"):
+                self.assertLessEqual(run["firefox_safari_misses"], run["against"][product][0])
         # Every pinned patch has its note and a focused pair, in order.
         self.assertEqual([p["name"] for p in data["patch_list"]], [p["name"] for p in PINS["patches"]])
         self.assertNotIn(None, [p["pair"] for p in data["patch_list"]])

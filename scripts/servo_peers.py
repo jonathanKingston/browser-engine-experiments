@@ -30,6 +30,18 @@ def only(browsers, peers, tests):
     return chosen & tests
 
 
+def firefox_safari(browsers):
+    """Include URLs regardless of the Chrome result."""
+    firefox, safari = browsers["firefox"], browsers["safari"]
+    return firefox & safari, firefox | safari
+
+
+def missing_urls(browsers, statuses, selection):
+    both, either = firefox_safari(browsers)
+    missing = (both if selection == "both" else either) - passing(statuses)
+    return sorted(missing, key=lambda url: (url not in both, url))
+
+
 def render(servo, browsers, runs):
     tests = set(servo)
     agreed, everyone = peer_sets(browsers)
@@ -50,13 +62,29 @@ def render(servo, browsers, runs):
         "|---|---:|---:|---:|",
     ]
     products = [(NAMES[peer], browsers[peer]) for peer in PEERS]
-    products.append(("Servo nightly", passing(servo)))
-    products += [(f"Local [{stage}](../full/{stage}.json.xz)", passing(rows)) for stage, rows in runs]
-    for label, engine in products:
+    builds = [("Servo nightly", passing(servo))]
+    builds += [(f"Local [{stage}](../full/{stage}.json.xz)", passing(rows)) for stage, rows in runs]
+    for label, engine in products + builds:
         lines.append(f"| {label} | {score(tests, engine)} | {score(agreed, engine)} | "
                      f"{score(everyone, engine)} |")
 
+    both, either = firefox_safari(browsers)
     lines += [
+        "", "## Firefox and Safari", "",
+        "The first set contains URLs that both Firefox and Safari pass, regardless of Chrome. "
+        "The second contains every URL that at least one of the two passes. "
+        "The last two columns count the URLs each build misses in those sets.", "",
+        "| Build | Both pass | At least one passes | Missed from both | Missed from either |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for label, engine in builds:
+        lines.append(f"| {label} | {score(both, engine)} | {score(either, engine)} | "
+                     f"{len(both - engine):,} | {len(either - engine):,} |")
+    lines += [
+        "", "To replay the latest local gaps, use "
+        "`python3 scripts/servo_peers.py --missing both > urls.txt` from the repository root. "
+        "Use `--missing either` for the larger set, with the common gaps first. "
+        "Pass the resulting file to [the focused runner](../../README.md#replay-a-patch).",
         "", "## Peer combinations", "",
         "Each row is disjoint. For example, the Chrome and Firefox row excludes Safari passes.", "",
         "| Only these peers pass | URLs | Local Servo passes | Local Servo misses |",
@@ -113,11 +141,18 @@ def render(servo, browsers, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="fail if the saved files are stale")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--missing", choices=["both", "either"],
+                       help="print missing URLs passed by both or either of Firefox and Safari")
+    group.add_argument("--check", action="store_true", help="fail if the saved files are stale")
     args = parser.parse_args()
     servo, browsers = reference()
     runs = [(entry["stage"], {test: row[0] for test, row in rows.items()})
             for entry, _, rows in local_runs()]
+    if args.missing:
+        for test in missing_urls(browsers, runs[-1][1], args.missing):
+            print("/" + test)
+        return
     files = render(servo, browsers, runs)
     if not args.check:
         OUT.mkdir(exist_ok=True)
