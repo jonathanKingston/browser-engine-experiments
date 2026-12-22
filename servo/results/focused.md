@@ -6,7 +6,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 
 Imported PR reports below retain their original measured parents and source trees in `recorded_sources`. They do not validate the combined integration build. See [integration validation](../integration/README.md).
 
-No focused measurement is available for: `touchactions`, `opaqueorigins`.
+No focused measurement is available for: `touchactions`, `opaqueorigins`, `columnrefresh`.
 
 | Patch or batch | Before | After | URLs + | URLs − | Priority + | Priority − | Subtests + | Subtests − | Left CRASH | New CRASH |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -424,3 +424,4 @@ No focused measurement is available for: `touchactions`, `opaqueorigins`.
 | [georgiandigit – querytransition](focused/querytransition.json.gz) | 10,631 / 13,596 (78.19%) | 10,677 / 13,596 (78.53%) | 49 | 3 | 45 | 3 | 72 | 3 | 0 | 0 |
 | [actionsource](focused/actionsource.json.gz) | 109 / 325 (33.54%) | 108 / 325 (33.23%) | 0 | 1 | 0 | 0 | 0 | 2 | 0 | 0 |
 | [hoverretarget](focused/hoverretarget.json.gz) | 58 / 148 (39.19%) | 62 / 148 (41.89%) | 4 | 0 | 1 | 0 | 7 | 2 | 0 | 0 |
+| [floatceiling – columnedges](focused/columnedges.json.gz) | 1,412 / 3,141 (44.95%) | 2,286 / 3,141 (72.78%) | 874 | 0 | 382 | 0 | 215 | 0 | 0 | 0 |

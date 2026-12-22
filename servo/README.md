@@ -1052,8 +1052,11 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 967. **Look up custom elements in the registry of the parser's insertion parent.** Tell the tree sink where the next element goes before creating it. Scoped constructors now run during parsing, before the attributes are added.
 968. **Decide what new objects represent before firing load.** Lay out newly connected objects once when nothing else delays the load event, so that a rendered image can delay it.
 969. **Start transitions from the style before container size queries.** Rounds of style and layout for size queries belong to one style change. Restore the transitions and the earlier style before each repeated round.
-882. **Reject conflicting WebDriver input sources.** Check the stored device type and pointer subtype before dispatch. A source ID can change type after Release Actions clears the input state.
-883. **Refresh hover when the hit target changes at the same point.** Keep the hovered parent when its child is removed, then process boundary events before suppressing duplicate mouse movement. Drop this patch when upstream handles a replacement under the pointer without an extra move event.
+970. **Reject conflicting WebDriver input sources.** Check the stored device type and pointer subtype before dispatch. A source ID can change type after Release Actions clears the input state.
+971. **Refresh hover when the hit target changes at the same point.** Keep the hovered parent when its child is removed, then process boundary events before suppressing duplicate mouse movement. Drop this patch when upstream handles a replacement under the pointer without an extra move event.
+972. **Collect continued column fragments with their writing mode.** Integrate the refreshed splitter while retaining float painting, backdrop filtering and physical-side cache validation from the other PRs. This integration delta has no focused measurement.
+973. **Position the first float relative to its containing block.** A negative margin can move that block above the formatting context’s origin. Use the position of an earlier float as a constraint only after placing one.
+974. **Trim lines at column boundaries.** Use the shaped line’s remaining leading when fitting groups of lines and placing the first line of each column. Honor the nearer block’s trim edges and whether its decorations repeat.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 

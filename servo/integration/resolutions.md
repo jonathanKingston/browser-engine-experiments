@@ -15,3 +15,11 @@ All original PR commits remain ancestors of the integration branch. Imported pat
 - `pseudosibling` retains both the existing separately styled pseudo-element flag and the new temporary originating-element flag when recording structural selector dependencies. Both matching contexts still trigger invalidation.
 
 These resolutions still require builds and matched tests. This document is not a validation result.
+
+## One-time refresh before full WPT
+
+- Main advanced to `7329cfdb2813e205107695fc82f3e3758c0e3a02` (`textcount`, stage 855). Its entire source prefix matches the integrated series. Its new historical full-run data is retained by the main merge.
+- PRs #234 and #236 add `actionsource` and `hoverretarget` at integration stages 970 and 971.
+- Updated PRs #226 and #228 have identical added/removed source patch lines for every shared stage. Their rebased commits are parents of this branch; the earlier complete, verified measurements and their original provenance remain in the working tree. In particular, #226 says its rebased measurements are not yet complete.
+- PR #229 was reconstructed on both its original and updated bases, checking each original source tree. The refreshed splitter retains the separately integrated float painting, backdrop-filter assignment and physical-side cache guard. `columnrefresh` records its remaining fragment-collection update, followed by the new `floatceiling` and `columnedges` patches. The latter keeps the motion-coordinate import while adding line-edge geometry.
+- The new column measurements retain the author's original sources. They do not replace a fresh full comparison of this branch.
