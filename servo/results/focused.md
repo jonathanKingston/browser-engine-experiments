@@ -349,6 +349,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [animationkeyframeroot](focused/animationkeyframeroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [argumentobjectroot](focused/argumentobjectroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [collectionattributes](focused/collectionattributes.json.gz) | 232 / 457 (50.77%) | 232 / 457 (50.77%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| [stylenonce](focused/stylenonce.json.gz) | 132 / 233 (56.65%) | 134 / 233 (57.51%) | 2 | 0 | 2 | 0 | 1 | 0 | 0 | 0 |
+| [containershorthand](focused/containershorthand.json.gz) | 228 / 353 (64.59%) | 238 / 353 (67.42%) | 10 | 0 | 3 | 0 | 63 | 0 | 0 | 0 |
+| [stylenonce](focused/stylenonce.json.gz) | 133 / 233 (57.08%) | 134 / 233 (57.51%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | [clippolygon](focused/clippolygon.json.gz) | 330 / 606 (54.46%) | 350 / 606 (57.76%) | 20 | 0 | 20 | 0 | 1 | 0 | 0 | 0 |
 | [clippathshape](focused/clippathshape.json.gz) | 350 / 606 (57.76%) | 342 / 606 (56.44%) | 4 | 12 | 2 | 12 | 0 | 0 | 0 | 0 |
