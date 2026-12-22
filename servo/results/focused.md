@@ -403,3 +403,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [attrborrow – supersedeload](focused/supersedeload.json.gz) | 1,296 / 1,856 (69.83%) | 1,306 / 1,856 (70.37%) | 11 | 1 | 6 | 1 | 6 | 2 | 1 | 0 |
 | [fontconfigaliases](focused/fontconfigaliases.json.gz) | 491 / 707 (69.45%) | 491 / 707 (69.45%) | 4 | 4 | 1 | 3 | 2 | 1 | 0 | 0 |
 | [alternatefamilies](focused/alternatefamilies.json.gz) | 491 / 707 (69.45%) | 491 / 707 (69.45%) | 0 | 0 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [flexmincontent](focused/flexmincontent.json.gz) | 1,944 / 2,339 (83.11%) | 1,946 / 2,339 (83.20%) | 3 | 1 | 3 | 0 | 11 | 12 | 0 | 0 |
