@@ -1,0 +1,1 @@
+**Trim lines at column boundaries.** Use the shaped line’s remaining leading when fitting groups of lines and placing the first line of each column. Honor the nearer block’s trim edges and whether its decorations repeat.

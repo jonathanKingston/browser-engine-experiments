@@ -123,6 +123,13 @@ def runs():
             yield name, current
 
 
+def batches():
+    """Patch batches in replay order. Those in pending.csv have only focused runs."""
+    for manifest in ("runs.csv", "pending.csv"):
+        with (RESULTS / manifest).open() as stream:
+            yield from (row for row in csv.DictReader(stream) if row["stage"] != "fixes")
+
+
 def changes(previous, current):
     same_urls(previous, current)
     for test in sorted(current):

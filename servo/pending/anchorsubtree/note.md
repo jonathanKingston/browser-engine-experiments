@@ -1,0 +1,1 @@
+**Let positioned boxes use anchors nested in earlier ones.** Lay the boxes out in order whenever one has an anchor query. Repeat the full layout when a positioned box with a nested anchor changes, since its siblings may depend on that anchor.

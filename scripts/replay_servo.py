@@ -45,6 +45,9 @@ CRATES = {
     "xml5ever": Crate("https://github.com/servo/html5ever.git", "xml5ever", "0.40.0",
                       "73290529dc9bc6c6155bf77fdd70ce0061f98ad387586aa3104cddab29206961",
                       "xml5ever"),
+    "markup5ever": Crate("https://github.com/servo/html5ever.git", "markup5ever", "0.40.0",
+                         "0ab3dc68ac4a0f5719e560136778c1ee716e296030d75dbd4484e37e39e3a842",
+                         "markup5ever"),
     "usvg": Crate("https://github.com/linebender/resvg.git", "usvg", "0.50.0",
                   "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802",
                   "crates/usvg"),
@@ -163,7 +166,7 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
-def build(out, name, jobs, pins=PINS):
+def build(out, name, jobs, pins=PINS, lint=False):
     engine = out / "servo"
     config = out / "stylo.toml"
     lines = ['[patch."https://github.com/servo/stylo"]']
@@ -182,8 +185,19 @@ def build(out, name, jobs, pins=PINS):
     original = lock.read_bytes()
     env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
+    if lint:
+        # The series patches crown, so use the version from this stage.
+        crown = out / "crown"
+        subprocess.run(["cargo", "install", "--path", "support/crown", "--locked", "--force",
+                        "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
+        env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
+                   PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
     try:
         lock.write_bytes(local_lock(original, crates, pins))
+        if lint:
+            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", "dummy",
+                            "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
+            return
         subprocess.run(["./mach", "build", "-r", "--media-stack", "dummy", "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     finally:
@@ -205,6 +219,8 @@ def main():
     parser.add_argument("--fetch-history", action="store_true",
                         help="explicitly fetch a missing experiments commit for historical patch bytes")
     parser.add_argument("--build", action="store_true")
+    parser.add_argument("--lint", action="store_true",
+                        help="check the stage with crown, Servo's rooting lint")
     parser.add_argument("--jobs", type=int, default=12)
     args = parser.parse_args()
     out = args.out.resolve()
@@ -214,6 +230,8 @@ def main():
         parser.error(f"No stage {args.through} on the selected Servo pin")
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history)
+    if args.lint:
+        build(out, stage, args.jobs, pins, lint=True)
     if args.build:
         build(out, stage, args.jobs, pins)
 

@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 
+from parity import batches
 from replay_servo import SOURCES
 from servo_score import DATA, PINS
 from setup import DATA as BLITZ, PINS as TABLES, ROOT, cached
@@ -116,7 +117,7 @@ def parity_patches():
         for row in rows("coverage/" + filename):
             if row["stylo_patch"]:
                 yield row["stylo_patch"]
-    for batch in rows("parity/runs.csv")[1:]:
+    for batch in batches():
         for row in rows("parity/" + batch["stage"] + "/stages.csv"):
             for item in row["patches"].split():
                 if item.startswith("stylo/"):

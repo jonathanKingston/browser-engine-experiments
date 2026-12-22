@@ -1,0 +1,165 @@
+Subject: Don’t start transitions while a new query container gets its size
+Reference: https://drafts.csswg.org/css-transitions-1/#starting
+The styling passes of one frame are one style change event.
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index d83dd92..637a194 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -331,6 +331,8 @@ pub struct BaseDocument {
+     pub(crate) sticky: crate::sticky::StickyPositions,
+     /// Last physical content box seen by size queries on each query container.
+     pub(crate) query_containers: HashMap<NodeId, euclid::default::Size2D<Option<app_units::Au>>>,
++    /// Size query containers that got their first style in this frame.
++    pub(crate) new_query_containers: Vec<NodeId>,
+ 
+     /// Stylo invalidation map. We insert into this map prior to mutating nodes.
+     pub(crate) snapshots: SnapshotMap,
+@@ -655,6 +657,7 @@ impl BaseDocument {
+             animations: DocumentAnimationSet::default(),
+             sticky: Default::default(),
+             query_containers: HashMap::new(),
++            new_query_containers: Vec::new(),
+             snapshots,
+             relative_sibling_changes: HashMap::new(),
+             nodes_to_id,
+diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.rs
+index 2077e54..27d0a13 100644
+--- a/packages/blitz-dom/src/resolve.rs
++++ b/packages/blitz-dom/src/resolve.rs
+@@ -194,6 +194,7 @@ impl BaseDocument {
+                 break;
+             }
+         }
++        self.new_query_containers.clear();
+         self.clamp_viewport_scroll();
+         self.clamp_scroll_animation();
+         self.queue_scrollend_events();
+diff --git a/packages/blitz-dom/src/stylo/traversal.rs b/packages/blitz-dom/src/stylo/traversal.rs
+index 53ac795..e598707 100644
+--- a/packages/blitz-dom/src/stylo/traversal.rs
++++ b/packages/blitz-dom/src/stylo/traversal.rs
+@@ -85,8 +85,11 @@ impl crate::document::BaseDocument {
+         let mut nodes_needing_style_image_flush = Vec::new();
+         if token.should_traverse() {
+             // Style the elements, resolving their data
+-            let mut traverser =
+-                RecalcStyle::new(context, self.flags.contains(DocumentFlags::HAS_COUNTERS));
++            let mut traverser = RecalcStyle::new(
++                context,
++                self.flags.contains(DocumentFlags::HAS_COUNTERS),
++                &self.new_query_containers,
++            );
+             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
+             let parallel = matches!(self.style_threading, StyleThreading::Parallel);
+             let _traversal_lock = parallel.then(|| {
+@@ -103,6 +106,7 @@ impl crate::document::BaseDocument {
+             }
+             nodes_needing_style_image_flush =
+                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
++            let new_containers = traverser.new_containers.into_inner().unwrap();
+             // A subtree that becomes `display: none` skips the out-of-flow pass.
+             // Clear its hoisted lists so rounding won't visit boxes from the
+             // last visible layout that have lost their styles or been removed.
+@@ -113,6 +117,7 @@ impl crate::document::BaseDocument {
+                     children.clear();
+                 }
+             }
++            self.new_query_containers.extend(new_containers);
+         }
+         self.pending_style_image_nodes
+             .extend(nodes_needing_style_image_flush);
+@@ -244,15 +249,25 @@ pub struct RecalcStyle<'a> {
+     /// because their style changed during this traversal.
+     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
+     newly_hidden_nodes: Mutex<Vec<NodeId>>,
++    /// Size query containers without an earlier style, from this traversal and
++    /// from the preceding passes of this frame.
++    new_containers: Mutex<Vec<NodeId>>,
++    unsized_containers: &'a [NodeId],
+     has_counter_styles: AtomicBool,
+ }
+ 
+ impl<'a> RecalcStyle<'a> {
+-    pub fn new(context: SharedStyleContext<'a>, doc_has_counters: bool) -> Self {
++    pub fn new(
++        context: SharedStyleContext<'a>,
++        doc_has_counters: bool,
++        unsized_containers: &'a [NodeId],
++    ) -> Self {
+         RecalcStyle {
+             context,
+             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
+             newly_hidden_nodes: Mutex::new(Vec::new()),
++            new_containers: Mutex::new(Vec::new()),
++            unsized_containers,
+             has_counter_styles: AtomicBool::new(doc_has_counters),
+         }
+     }
+@@ -271,7 +286,28 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+             let mut data = unsafe { el.ensure_data() };
+             let was_displayed =
+                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
++            // The first pass styled these before the container had a size. The
++            // passes are one style change event, so there is no earlier style
++            // to start a transition from.
++            // https://drafts.csswg.org/css-transitions-1/#starting
++            if !self.unsized_containers.is_empty()
++                && data.styles.get_primary().is_some()
++                && std::iter::successors(el.parent, |&id| el.with(id).parent)
++                    .any(|id| self.unsized_containers.contains(&id))
++            {
++                data.styles = Default::default();
++                data.damage.insert(crate::layout::damage::ALL_DAMAGE);
++            }
++            let is_new = data.styles.get_primary().is_none();
+             recalc_style_at(self, context, el, &mut data, note_child);
++            if is_new
++                && data
++                    .styles
++                    .get_primary()
++                    .is_some_and(|style| style.get_box().container_type.is_size_container_type())
++            {
++                self.new_containers.lock().unwrap().push(el.id);
++            }
+ 
+             if was_displayed && data.styles.is_display_none() {
+                 self.newly_hidden_nodes.lock().unwrap().push(el.id);
+diff --git a/tests/blitz-tests/tests/animations.rs b/tests/blitz-tests/tests/animations.rs
+index 7052990..2440e94 100644
+--- a/tests/blitz-tests/tests/animations.rs
++++ b/tests/blitz-tests/tests/animations.rs
+@@ -265,3 +265,33 @@ fn display_none_cancels_animations() {
+     .map(|(id, name)| (id, name.to_string()));
+     assert_eq!(*recorder.0.borrow(), expected);
+ }
++
++/// Sizing a new container and answering its queries is one style change event.
++#[test]
++fn first_container_query_does_not_start_a_transition() {
++    let mut doc = HtmlDocument::from_html(
++        r#"<style>
++          #container { container-type: inline-size; width: 300px; }
++          #target { opacity: 0; transition: opacity 1s; }
++          @container (min-width: 200px) { #target { opacity: 1; } }
++        </style>
++        <div id="container"><div id="target"></div></div>"#,
++        DocumentConfig::default(),
++    );
++    let container = doc.get_element_by_id("container").unwrap();
++    let target = doc.get_element_by_id("target").unwrap();
++    let opacity = |doc: &HtmlDocument| {
++        let node = doc.get_node(target).unwrap();
++        node.primary_styles().unwrap().clone_opacity()
++    };
++
++    doc.resolve_at_time_origin();
++    assert!(!doc.has_active_animations(target));
++    assert_eq!(opacity(&doc), 1.0);
++
++    // A later size change does transition.
++    doc.mutate().set_style_property(container, "width", "100px");
++    doc.resolve_frame(Timestamp::from_duration(Duration::from_secs_f64(1.0)));
++    assert!(doc.has_active_animations(target));
++    assert_eq!(opacity(&doc), 1.0);
++}

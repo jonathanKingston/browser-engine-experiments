@@ -1,0 +1,59 @@
+# Fixes to earlier patches
+
+These patches correct earlier ones in this series. Apply them after the [vertical](../vertical/README.md) batch in [manifest order](stages.csv). They have focused results only, so the [run list](../runs.csv) and the overall score do not include them.
+
+## What changed
+
+Each patch cites the specification text it follows. Tests marked with a file name are in `tests/blitz-tests/tests/` or beside the changed code.
+
+| Patches | Change | Checked by |
+|---|---|---|
+| [Taffy 13](../../../../taffy/patches/0013-fit-tolerance.patch) | Allow for rounding when a positioned box exactly fits | Unit test |
+| 1–2 | Increment counters before setting them. Keep the author’s prefix and suffix on a fallback counter | Unit test, 3 WPT pages |
+| 3–4 | Close unrelated auto and hint popovers. Drop the layout children of hidden boxes first, which this exposes | Unit test, 3 WPT pages |
+| 5 | Follow links and submit forms from `click()`. Respect disabled fieldsets | Unit test, 1 WPT page |
+| 6 | Scroll the page to a focused element | 3 WPT pages |
+| 7 | Send events on a backdrop to its dialog | Unit test |
+| 8 | Compare anchor order only between boxes with the same containing block | 2 WPT pages |
+| 9 | Ignore `position: sticky` on columns | Unit test |
+| 10 | Write SVG paint that overrides an attribute with the parent’s value | Unit test |
+| 11 | Place boxes and lines in vertical text by the same central baseline | Unit test, 7 WPT pages |
+| 12 | Apply the containment that `content-visibility` adds | 9 WPT pages |
+| 13 | Start no transitions while a new query container gets its size | Unit test |
+| 14 | Size an embedded SVG without dimensions as 300 by 150 | Unit test |
+| 15–16 | Invalidate `:has()` for each new sibling and at each state change | Unit tests, 1 WPT page |
+| 17 | Add whole virtual clock jumps to `Date` | Unit test |
+| 18 | Style every nested `::first-letter` | Unit test, 1 WPT page |
+
+Drop a patch when the one it corrects is dropped or upstream handles the same case.
+
+## Results
+
+Each step ran on the same [9,531 URLs](../focus/followups.txt.gz). Passes went from 5,769 to 5,797. Thirty URLs gained a pass and two lost one. Thirty-six assertions gained a pass and none lost one. There were no new timeouts or crashes. These ran on Linux x86-64, so compare them only with each other.
+
+The final build also ran 20,007 URLs from the other CSS directories. It gained three pages and lost none, and no assertion changed. An earlier version of patch 11 lost three pages and 28 assertions here, because lines still exported their alphabetic baseline.
+
+Patch 14 loses `replaced-intrinsic-001.xht` and `replaced-intrinsic-002.xht` in `css/CSS2/normal-flow/`. They expect an SVG without dimensions to fill its container. CSS 2 gives it 300 by 150. Chromium does the same, and none of the four [pinned browser lists](../README.md#scope) pass either test.
+
+## Still open
+
+* Cells with different heights in an anonymous table row do not share the row’s height. Stretching every cell lost three `css/css-tables/` pages that all four browsers pass.
+* `document.getAnimations()` returns snapshots without the rest of the [Animation interface](https://drafts.csswg.org/web-animations-1/#the-animation-interface).
+* Modal dialogs and light dismiss leave popovers open.
+* `content-visibility` does not clip overflow until `overflow-clip-margin` applies.
+
+## Reproduce
+
+Replay the series through `vertical`, then apply the patches in manifest order. `apply_step` in the replay script checks the Blitz, Stylo and Taffy trees of each step.
+
+```sh
+python3 scripts/replay_parity.py --out .runs/followups --through vertical
+python3 - <<'EOF'
+import csv, sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+from replay_parity import RESULTS, apply_step
+for step in csv.DictReader((RESULTS / "followups/stages.csv").open()):
+    apply_step(Path(".runs/followups/blitz").resolve(), step)
+EOF
+```
