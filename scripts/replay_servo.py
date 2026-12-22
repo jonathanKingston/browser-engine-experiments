@@ -163,7 +163,7 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy"):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
     engine = out / "servo"
     config = out / "stylo.toml"
     lines = ['[patch."https://github.com/servo/stylo"]']
@@ -182,8 +182,19 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy"):
     original = lock.read_bytes()
     env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
                CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
+    if lint:
+        # The series patches crown, so use the version from this stage.
+        crown = out / "crown"
+        subprocess.run(["cargo", "install", "--path", "support/crown", "--locked", "--force",
+                        "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
+        env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
+                   PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
     try:
         lock.write_bytes(local_lock(original, crates, pins))
+        if lint:
+            subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
+                            "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
+            return
         subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     finally:
@@ -205,6 +216,8 @@ def main():
     parser.add_argument("--fetch-history", action="store_true",
                         help="explicitly fetch a missing experiments commit for historical patch bytes")
     parser.add_argument("--build", action="store_true")
+    parser.add_argument("--lint", action="store_true",
+                        help="check the stage with crown, Servo's rooting lint")
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
@@ -216,6 +229,8 @@ def main():
         parser.error(f"No stage {args.through} on the selected Servo pin")
     stage = prepare(out, args.sources.resolve() if args.sources else None, args.through,
                     pins, args.fetch_history)
+    if args.lint:
+        build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
         build(out, stage, args.jobs, pins, args.media_stack)
 

@@ -1,0 +1,449 @@
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 38ee38aa826ab3da03ee842d8ef3e82cbf6d790b..301835c858030be270888de4eb9a538f357db892 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -198,6 +198,7 @@ use crate::dom::html::htmlheadelement::HTMLHeadElement;
+ use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
+ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+ use crate::dom::html::htmlimageelement::HTMLImageElement;
++use crate::dom::html::htmllinkelement::HTMLLinkElement;
+ use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+ use crate::dom::html::htmlscriptelement::{
+@@ -565,6 +566,10 @@ pub(crate) struct Document {
+     /// Number of elements that block the rendering of the page.
+     /// <https://html.spec.whatwg.org/multipage/#implicitly-potentially-render-blocking>
+     render_blocking_element_count: Cell<u32>,
++    /// The `expect` links in the document's render-blocking element set. These are kept
++    /// apart from the count above because they have to be processed again while parsing.
++    /// <https://html.spec.whatwg.org/multipage/#process-internal-resource-links>
++    render_blocking_expect_links: DomRefCell<Vec<Dom<HTMLLinkElement>>>,
+     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing>
+     deferred_scripts: PendingInOrderScriptVec,
+     /// <https://html.spec.whatwg.org/multipage/#list-of-scripts-that-will-execute-in-order-as-soon-as-possible>
+@@ -1636,7 +1641,11 @@ impl Document {
+ 
+     /// Attempt to find a named element in this page's document.
+     /// <https://html.spec.whatwg.org/multipage/#the-indicated-part-of-the-document>
+-    fn select_indicated_part(&self, cx: &mut JSContext, fragment: &str) -> Option<DomRoot<Node>> {
++    pub(crate) fn select_indicated_part(
++        &self,
++        cx: &mut JSContext,
++        fragment: &str,
++    ) -> Option<DomRoot<Node>> {
+         // Step 1. If document's URL does not equal url with exclude fragments set to true, then return null.
+         //
+         // Already handled by calling function
+@@ -2289,6 +2298,53 @@ impl Document {
+         count_cell.set(count_cell.get() - 1);
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#block-rendering>
++    pub(crate) fn block_rendering_on_expect_link(&self, no_gc: &NoGC, link: &HTMLLinkElement) {
++        // Step 1. Let document be el's node document.
++        //
++        // That's self
++
++        // Step 2. If document allows adding render-blocking elements,
++        // then append el to document's render-blocking element set.
++        if !self.allows_adding_render_blocking_elements() {
++            return;
++        }
++        let mut links = self.render_blocking_expect_links.safe_borrow_mut(no_gc);
++        if !links.iter().any(|other| &**other == link) {
++            links.push(Dom::from_ref(link));
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#unblock-rendering>
++    pub(crate) fn unblock_rendering_on_expect_link(&self, no_gc: &NoGC, link: &HTMLLinkElement) {
++        // Step 1. Let document be el's node document.
++        //
++        // That's self
++
++        // Step 2. Remove el from document's render-blocking element set.
++        self.render_blocking_expect_links
++            .safe_borrow_mut(no_gc)
++            .retain(|other| &**other != link);
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#process-internal-resource-links>
++    pub(crate) fn process_internal_resource_links(&self, cx: &mut JSContext) {
++        if self.render_blocking_expect_links.borrow().is_empty() {
++            return;
++        }
++        // Step 1. For each expect link element link in document's render-blocking element set,
++        // process link.
++        let links: Vec<_> = self
++            .render_blocking_expect_links
++            .borrow()
++            .iter()
++            .map(|link| DomRoot::from_ref(&**link))
++            .collect();
++        for link in links {
++            link.process_internal_resource_link(cx);
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#allows-adding-render-blocking-elements>
+     pub(crate) fn allows_adding_render_blocking_elements(&self) -> bool {
+         // > A Document document allows adding render-blocking elements
+@@ -2301,7 +2357,8 @@ impl Document {
+         // > A Document document is render-blocked if both of the following are true:
+         // > document's render-blocking element set is non-empty,
+         // > or document allows adding render-blocking elements.
+-        self.render_blocking_element_count() > 0
++        self.render_blocking_element_count() > 0 ||
++            !self.render_blocking_expect_links.borrow().is_empty()
+         // TODO: add `allows_adding_render_blocking_elements` which currently breaks for empty iframes
+         // > The current high resolution time given document's relevant global object
+         // has not exceeded an implementation-defined timeout value.
+@@ -4886,6 +4943,7 @@ impl Document {
+             pending_parsing_blocking_script: Default::default(),
+             script_blocking_stylesheet_set: Default::default(),
+             render_blocking_element_count: Default::default(),
++            render_blocking_expect_links: Default::default(),
+             deferred_scripts: Default::default(),
+             asap_in_order_scripts_list: Default::default(),
+             asap_scripts_set: Default::default(),
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index aeb4c2b55c89538b12f03010a8222c4d071d6442..2d933b14c0dc664a14e14eb4065a1b7913fede24 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5843,6 +5843,20 @@ impl VirtualMethods for Element {
+             },
+         };
+ 
++        // https://html.spec.whatwg.org/multipage/#html-attribute-change-steps
++        // > If element is not on a stack of open elements of an HTML parser, and either of the
++        // > following is true:
++        // > - localName is id; or
++        // > - localName is name and element is an a element,
++        // > then process internal resource links given element's node document.
++        if (attr.local_name() == &local_name!("id") ||
++            (attr.local_name() == &local_name!("name") && self.is::<HTMLAnchorElement>())) &&
++            node.is_connected() &&
++            !node.get_flag(NodeFlags::IS_ON_STACK_OF_OPEN_ELEMENTS)
++        {
++            node.owner_document().process_internal_resource_links(cx);
++        }
++
+         // TODO: This should really only take into account the actual attributes that are used
+         // for the content attribute property.
+         if self
+diff --git a/components/script/dom/html/document_metadata/htmllinkelement.rs b/components/script/dom/html/document_metadata/htmllinkelement.rs
+index 1a706b74f14645517b3c451e180a86fa19e25d5a..4aca17c2f9a33684eba33326860dc9d56a62487e 100644
+--- a/components/script/dom/html/document_metadata/htmllinkelement.rs
++++ b/components/script/dom/html/document_metadata/htmllinkelement.rs
+@@ -21,8 +21,10 @@ use net_traits::{NetworkError, ReferrerPolicy};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::root::Dom;
+ use servo_arc::Arc;
++use servo_url::ServoUrl;
+ use style::attr::AttrValue;
+ use style::media_queries::MediaList as StyleMediaList;
++use style::str::split_html_space_chars;
+ use style::stylesheets::Stylesheet;
+ use stylo_atoms::Atom;
+ 
+@@ -30,6 +32,9 @@ use crate::css::stylesheet_loader::{
+     ElementStylesheetLoader, StylesheetContextSource, StylesheetOwner,
+ };
+ use crate::dom::bindings::codegen::Bindings::DOMTokenListBinding::DOMTokenList_Binding::DOMTokenListMethods;
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
++    DocumentMethods, DocumentReadyState,
++};
+ use crate::dom::bindings::codegen::Bindings::HTMLLinkElementBinding::HTMLLinkElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+@@ -55,7 +60,7 @@ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::links::relations::LinkRelations;
+ use crate::dom::medialist::MediaList;
+ use crate::dom::node::virtualmethods::VirtualMethods;
+-use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
++use crate::dom::node::{BindContext, Node, NodeFlags, NodeTraits, UnbindContext};
+ use crate::dom::srcset::SourceSet;
+ use crate::dom::types::EventTarget;
+ use crate::scripting::fetching_options::ScriptFetchOptions;
+@@ -278,6 +283,23 @@ impl VirtualMethods for HTMLLinkElement {
+             return;
+         }
+ 
++        // https://html.spec.whatwg.org/multipage/#link-type-expect
++        // > the expect internal resource link is created on el that is already browsing-context
++        // > connected;
++        // > […] el's href attribute is set, changed, or removed; or
++        // > […] el's media attribute is set, changed, or removed
++        //
++        // The blocking attribute decides whether the link is potentially render-blocking.
++        if matches!(
++            *local_name,
++            local_name!("rel") |
++                local_name!("href") |
++                local_name!("media") |
++                local_name!("blocking")
++        ) {
++            self.process_internal_resource_link(cx);
++        }
++
+         // For stylesheets, we should only refetch when the actual attribute value
+         // has been changed.
+         if self.relations.get().contains(LinkRelations::STYLESHEET) &&
+@@ -506,6 +528,13 @@ impl VirtualMethods for HTMLLinkElement {
+                 self.handle_preload_url(cx.no_gc());
+             }
+         }
++
++        // https://html.spec.whatwg.org/multipage/#link-type-expect
++        // > an expect internal resource link has been created on el and el becomes
++        // > browsing-context connected;
++        if context.tree_connected {
++            self.process_internal_resource_link(cx);
++        }
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext) {
+@@ -514,10 +543,101 @@ impl VirtualMethods for HTMLLinkElement {
+         }
+ 
+         self.remove_stylesheet(cx.no_gc());
++
++        self.owner_document()
++            .unblock_rendering_on_expect_link(cx.no_gc(), self);
+     }
+ }
+ 
+ impl HTMLLinkElement {
++    /// <https://html.spec.whatwg.org/multipage/#process-internal-resource-link>
++    pub(crate) fn process_internal_resource_link(&self, cx: &mut JSContext) {
++        // Step 1. Let doc be element's node document.
++        let document = self.owner_document();
++
++        if self.blocks_rendering_as_expect_link(cx, &document) {
++            // Step 5. [..] then block rendering on element.
++            document.block_rendering_on_expect_link(cx.no_gc(), self);
++        } else {
++            // Step 6. Otherwise, unblock rendering on element.
++            document.unblock_rendering_on_expect_link(cx.no_gc(), self);
++        }
++    }
++
++    /// Steps 2 to 5 of <https://html.spec.whatwg.org/multipage/#process-internal-resource-link>.
++    /// The conditions of step 5 that don't need the indicated element are checked first.
++    fn blocks_rendering_as_expect_link(&self, cx: &mut JSContext, document: &Document) -> bool {
++        // > element's rel attribute contains expect;
++        if !self.relations.get().contains(LinkRelations::EXPECT) {
++            return false;
++        }
++
++        // > doc's current document readiness is "loading";
++        // > element is browsing-context connected;
++        if document.ReadyState() != DocumentReadyState::Loading ||
++            !self
++                .upcast::<Node>()
++                .is_connected_with_browsing_context(cx.no_gc())
++        {
++            return false;
++        }
++
++        // > element is potentially render-blocking;
++        //
++        // Only the blocking attribute makes a link of this type potentially render-blocking.
++        let element = self.upcast::<Element>();
++        let blocking = element.get_string_attribute(&local_name!("blocking"));
++        if !split_html_space_chars(&blocking.str())
++            .any(|token| token.eq_ignore_ascii_case("render"))
++        {
++            return false;
++        }
++
++        // > element's media attribute matches the environment; and
++        if element
++            .get_attribute_string_value(&local_name!("media"))
++            .is_some_and(|media| !MediaList::matches_environment(document, &media))
++        {
++            return false;
++        }
++
++        // > element creates an internal resource link;
++        //
++        // An empty href creates no link, as for the other link types.
++        let Some(href) = element
++            .get_attribute_string_value(&local_name!("href"))
++            .filter(|href| !href.is_empty())
++        else {
++            return false;
++        };
++
++        // Step 2. Let url be the result of encoding-parsing a URL given element's href attribute's
++        // value, relative to doc.
++        // Step 3. If this fails, or if url does not equal doc's URL with exclude fragments set to
++        // true, then unblock rendering on element and return.
++        let Ok(url) = document.encoding_parse_a_url(&href) else {
++            return false;
++        };
++        let without_fragment = |mut url: ServoUrl| {
++            url.set_fragment(None);
++            url
++        };
++        if without_fragment(url.clone()) != without_fragment(document.url()) {
++            return false;
++        }
++
++        // Step 4. Let indicatedElement be the result of selecting the indicated part given doc and
++        // url.
++        // > indicatedElement is not an element, or is on a stack of open elements of an HTML parser
++        // > whose associated Document is doc,
++        document
++            .select_indicated_part(cx, url.fragment().unwrap_or_default())
++            .is_none_or(|indicated_part| {
++                !indicated_part.is::<Element>() ||
++                    indicated_part.get_flag(NodeFlags::IS_ON_STACK_OF_OPEN_ELEMENTS)
++            })
++    }
++
+     fn compute_destination_for_attribute(&self) -> Option<Destination> {
+         // Let destination be the result of translating the keyword
+         // representing the state of el's as attribute.
+@@ -1181,6 +1301,7 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
+                     Atom::from("apple-touch-icon-precomposed"),
+                     Atom::from("canonical"),
+                     Atom::from("dns-prefetch"),
++                    Atom::from("expect"),
+                     Atom::from("icon"),
+                     Atom::from("import"),
+                     Atom::from("manifest"),
+diff --git a/components/script/dom/node/node.rs b/components/script/dom/node/node.rs
+index 3272a28023ff678f491bba56290fb0646b47dbe3..c43cf07480fa417439cb176f9d9ec605bb2d37da 100644
+--- a/components/script/dom/node/node.rs
++++ b/components/script/dom/node/node.rs
+@@ -213,7 +213,10 @@ bitflags! {
+         /// animating image. This flag is never cleared once it is set.
+         const HAS_EVER_ANIMATED = 1 << 3;
+ 
+-        // There is one free bit here.
++        /// Whether this node is on the [stack of open elements] of an HTML or XML parser.
++        ///
++        /// [stack of open elements]: https://html.spec.whatwg.org/multipage/#stack-of-open-elements
++        const IS_ON_STACK_OF_OPEN_ELEMENTS = 1 << 4;
+ 
+         /// Whether the style declarations mapped from attributes (presentational hints)
+         /// have been resolved already and are up-to-date.
+@@ -932,6 +935,22 @@ impl Node {
+         self.flags.set(flags);
+     }
+ 
++    /// The parser popped this node off its [stack of open elements].
++    ///
++    /// [stack of open elements]: https://html.spec.whatwg.org/multipage/#stack-of-open-elements
++    pub(crate) fn popped_off_the_stack_of_open_elements(&self, cx: &mut JSContext) {
++        self.set_flag(NodeFlags::IS_ON_STACK_OF_OPEN_ELEMENTS, false);
++
++        // https://html.spec.whatwg.org/multipage/#finish-parsing-the-children
++        // Step 1. Process internal resource links given element's node document.
++        self.owner_document().process_internal_resource_links(cx);
++
++        // Step 2. If element is an HTML element and this standard defines HTML element children
++        // parsed steps for element's local name, then run the corresponding HTML element children
++        // parsed steps given element.
++        vtable_for(self).pop(cx);
++    }
++
+     pub(crate) fn rev_version(&self, no_gc: &NoGC) {
+         self.rev_version_with(no_gc, |_| {});
+     }
+@@ -3183,6 +3202,16 @@ impl Node {
+             }
+         }
+ 
++        // https://html.spec.whatwg.org/multipage/#html-element-insertion-steps
++        // > If insertedNode is an Element that is not on the stack of open elements of an HTML
++        // > parser, then process internal resource links given insertedNode's node document.
++        //
++        // An element that is still on the stack doesn't unblock rendering, so once per
++        // insertion is enough.
++        if parent.is_connected() {
++            parent_document.process_internal_resource_links(cx);
++        }
++
+         Self::maybe_dirty_visible_selection_for_newly_inserted_nodes(cx.no_gc(), parent, new_nodes);
+ 
+         if let SuppressObserver::Unsuppressed = suppress_observers {
+diff --git a/components/script/dom/servoparser/async_html.rs b/components/script/dom/servoparser/async_html.rs
+index 04bbaade2c26b3488eeb17ad870d758ffbbe5420..5a0d1d69fa82e061a05d3eb57965678bbed3a812 100644
+--- a/components/script/dom/servoparser/async_html.rs
++++ b/components/script/dom/servoparser/async_html.rs
+@@ -36,8 +36,7 @@ use crate::dom::document::Document;
+ use crate::dom::element::{Element, ElementCreator};
+ use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
+ use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
+-use crate::dom::node::Node;
+-use crate::dom::node::virtualmethods::vtable_for;
++use crate::dom::node::{Node, NodeFlags};
+ use crate::dom::processinginstruction::ProcessingInstruction;
+ use crate::dom::sanitizer::Sanitizer;
+ use crate::dom::servoparser::{
+@@ -502,7 +501,9 @@ impl Tokenizer {
+                     had_duplicate_attributes,
+                     self.sanitizer.as_deref(),
+                 );
+-                self.insert_node(node, Dom::from_ref(element.upcast()));
++                let element = element.upcast::<Node>();
++                element.set_flag(NodeFlags::IS_ON_STACK_OF_OPEN_ELEMENTS, true);
++                self.insert_node(node, Dom::from_ref(element));
+             },
+             ParseOperation::CreateComment { text, node } => {
+                 let comment = Comment::new(cx, DOMString::from(text), document, None);
+@@ -588,7 +589,8 @@ impl Tokenizer {
+                 }
+             },
+             ParseOperation::Pop { node } => {
+-                vtable_for(&self.get_node(&node)).pop(cx);
++                self.get_node(&node)
++                    .popped_off_the_stack_of_open_elements(cx);
+             },
+             ParseOperation::CreatePI { node, target, data } => {
+                 let pi = ProcessingInstruction::new(
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index faa3c36e6fbd63bf8db883aeb837aac10dc1fb33..7cc8b7df4ade1d163d742445ea1c70c77cef58d3 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -87,8 +87,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
+ use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
+ use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
+ use crate::dom::iterators::ShadowIncluding;
+-use crate::dom::node::Node;
+-use crate::dom::node::virtualmethods::vtable_for;
++use crate::dom::node::{Node, NodeFlags};
+ use crate::dom::performance::performanceentry::PerformanceEntry;
+ use crate::dom::performance::performancenavigationtiming::PerformanceNavigationTiming;
+ use crate::dom::processinginstruction::ProcessingInstruction;
+@@ -872,6 +871,8 @@ impl ServoParser {
+         // Step 4. Pop all the nodes off the stack of open elements.
+         self.document
+             .set_current_parser(None, SetParserReason::FinishingParser);
++        // The elements were already popped above, when the document was still loading.
++        self.document.process_internal_resource_links(cx);
+         // Step 5. While the list of scripts that will execute when the document has finished parsing is not empty:
+         self.document.start_the_end_loading_phase();
+         let url = self.tokenizer.url().clone();
+@@ -2060,7 +2061,9 @@ impl TreeSink for Sink {
+             flags.had_duplicate_attributes,
+             self.sanitizer.as_deref(),
+         );
+-        Dom::from_ref(element.upcast())
++        let node = element.upcast::<Node>();
++        node.set_flag(NodeFlags::IS_ON_STACK_OF_OPEN_ELEMENTS, true);
++        Dom::from_ref(node)
+     }
+ 
+     #[expect(unsafe_code)]
+@@ -2278,7 +2281,7 @@ impl TreeSink for Sink {
+         let cx = &mut cx;
+ 
+         let node = DomRoot::from_ref(&**node);
+-        vtable_for(&node).pop(cx);
++        node.popped_off_the_stack_of_open_elements(cx);
+     }
+ 
+     fn allow_declarative_shadow_roots(&self, intended_parent: &Dom<Node>) -> bool {

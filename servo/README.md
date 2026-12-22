@@ -1172,7 +1172,7 @@ The [geometry check](bench/column-geometry.html) exercises column placement, the
 
 On the same 3,335 URLs, the final layout batch gained 86 passes and lost one, with 20 additional passing assertions and no assertion losses. The one loss was `shape-outside-ellipse-031.html`. Both versions passed it on four paired repeats of 32 pages and ten further pairs on four pages. Its neighbor `shape-outside-ellipse-030.html` failed once in the larger repeats with the same pair of image hashes. The [repeat results](results/column-repetitions.csv) are separate from the original score. The cause of the intermittent image difference remains open.
 
-A separate zoom change was left out after regressions in the preliminary batch. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
+A separate zoom change was left out after regressions in the preliminary batch. The `csszoom` patch revisits it on its own. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
 
 ### CSS Typed OM
 
@@ -1337,6 +1337,25 @@ For a full run, replace `--urls` and its argument with `--shard N` for each N fr
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
+## Check rooting
+
+Servo's `crown` lint finds JavaScript-managed values that are held without a root. Run it on the last stage when a patch touches `components/script`, and before recording a new pair.
+
+```sh
+rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
+python3 scripts/replay_servo.py --out "$out" --lint
+```
+
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
+
+Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
+
+| Where | Why it is safe |
+|---|---|
+| `Document::append_constructed_stylesheet` | The caller already roots the stylesheet's owner. The neighboring upstream function has the same exception. |
+| `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
+| `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
+| `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
 ### Park and land stages
 
 Pull requests that append to `pins.json`, this list and `focused.md` conflict with each other. Build and measure a stage as above, then park it:
@@ -1345,7 +1364,9 @@ Pull requests that append to `pins.json`, this list and `focused.md` conflict wi
 python3 scripts/land_servo.py --park STAGE
 ```
 
-This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note, its comparison if it has one and the source trees that were built. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet. A stage that adds a source, such as another crate, still needs appending by hand.
+This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note, its comparison if it has one and the source trees that were built. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet.
+
+A stage can add a source, such as another crate. List the crate in `CRATES` in `scripts/replay_servo.py`. Parking moves its revision from `pins.json` to the entry, and landing puts it back. If the series has gained the same source in the meantime, both must use the same revision.
 
 Pending entries can merge in any order, before they are measured. The Servo workflow checks that the ones a pull request changes apply to the end of the series and are formatted. To run the same check:
 

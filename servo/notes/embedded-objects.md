@@ -1,0 +1,9 @@
+# Embedded objects
+
+The switch to child documents in stage 852 exposed two SVG sizing and cropping failures. It also let a synchronous error handler repeatedly move the same object back to its old location and prevent the page from completing its load.
+
+On macOS arm64 the [472-page comparison after WebCodecs](../results/batches/actionsource-objectcycle-webcodecs.json.gz) went from 273 to 313 passes. It gained 41 pages and lost one. Thirty assertions gained a pass and one lost it. The editing crash test `insertAdjacentElement-with-DOMSubtreeModified.html` now finishes and passes. Neither build recorded any other crash. The rendering changes restored both original reference matches, `replaced-intrinsic-002.xht` and `object-view-box-fit-cover-svg-object.html`.
+
+The one lost pass was `resource-timing/object-not-found-after-TAO-cross-origin-redirect.html`. The assertion comparing `fetchStart` with `redirectEnd` failed in the first step and stayed failed. It also failed before the patches in all six isolated pairs. The original pass did not repeat. The [first three pairs](../results/batches/actionsource-svgfitwidth-timing-1.json.gz) compare the first step. The [other three pairs](../results/batches/actionsource-objectcycle-timing-1.json.gz) compare the full change. The [earlier 472-page run](../results/batches/actionsource-objectcycle.json.gz) preceded WebCodecs.
+
+A separate local HTTP server exercised 100 distinct object cases in 133 trials per build. All requests and final states matched the builds before the cycle fix, including successful third responses. In nine persistent failures only the third error notification was suppressed. A script that counts on a third identical error to trigger a fourth synchronous retry at the same position will no longer receive that notification. Changing the resource or retrying asynchronously remains possible.

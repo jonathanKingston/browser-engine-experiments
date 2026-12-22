@@ -1,0 +1,194 @@
+Subject: [PATCH] servo: Let an unchanged object retry finish before breaking a load error cycle
+
+diff --git a/components/script/dom/html/embedded_content/htmlobjectelement.rs b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+index c43f3c2d638bb09d19a51a6d248e0117c55fa18c..866f7b0f415f13eedb3fa2e00512ea76a08ebebb 100644
+--- a/components/script/dom/html/embedded_content/htmlobjectelement.rs
++++ b/components/script/dom/html/embedded_content/htmlobjectelement.rs
+@@ -34,6 +34,7 @@ use super::embedded_image::{
+ };
+ use crate::dom::ElementCreator;
+ use crate::dom::bindings::codegen::Bindings::HTMLObjectElementBinding::HTMLObjectElementMethods;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
+@@ -59,6 +60,16 @@ use crate::fetch::fetch::RequestWithGlobalScope;
+ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
++/// A listener that puts a failed object straight back into the same position
++/// can queue the same failing load from every error event.
++#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
++enum ObjectRetry {
++    #[default]
++    Fresh,
++    Reinserted,
++    Cycle,
++}
++
+ #[dom_struct]
+ pub(crate) struct HTMLObjectElement {
+     htmlelement: HTMLElement,
+@@ -69,6 +80,11 @@ pub(crate) struct HTMLObjectElement {
+     svg_intrinsic_size: Cell<Option<(PipelineId, SVGIntrinsicSize)>>,
+     parsing: Cell<bool>,
+     showing_fallback: Cell<bool>,
++    /// Direct insertions outside microtask checkpoints.
++    insertion_generation: Cell<u64>,
++    resource_generation: Cell<u64>,
++    #[no_trace]
++    retry: Cell<ObjectRetry>,
+     generation: Cell<u64>,
+     representation_blocker: DomRefCell<Option<LoadBlocker>>,
+     #[no_trace]
+@@ -91,6 +107,9 @@ impl HTMLObjectElement {
+             svg_intrinsic_size: Default::default(),
+             parsing: Cell::new(parsing),
+             showing_fallback: Cell::new(false),
++            insertion_generation: Cell::new(0),
++            resource_generation: Cell::new(0),
++            retry: Cell::new(ObjectRetry::Fresh),
+             generation: Cell::new(0),
+             representation_blocker: Default::default(),
+             controller: Default::default(),
+@@ -316,6 +335,7 @@ impl HTMLObjectElement {
+     }
+ 
+     fn show_fallback(&self, cx: &mut JSContext) {
++        self.retry.set(ObjectRetry::Fresh);
+         let generation = self.generation.get();
+         self.remove_document(cx);
+         if generation != self.generation.get() {
+@@ -335,10 +355,41 @@ impl HTMLObjectElement {
+     }
+ 
+     pub(super) fn navigation_failed(&self, cx: &mut JSContext) {
++        // Even a repeated reinsertion can load successfully. Only stop
++        // redispatching the error if the cycle's request actually failed.
++        let retry = self.retry.take();
++        if retry == ObjectRetry::Cycle {
++            self.show_fallback(cx);
++            return;
++        }
+         let generation = self.generation.get();
++        let insertion = self.insertion_generation.get();
++        let resource = self.resource_generation.get();
++        let node = self.upcast::<Node>();
++        let position = || {
++            (
++                node.GetParentNode(),
++                node.GetPreviousSibling(),
++                node.GetNextSibling(),
++                self.owner_document().base_url(),
++            )
++        };
++        let failed = position();
+         self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+         if self.generation.get() == generation {
+             self.show_fallback(cx);
++        } else if self.insertion_generation.get() != insertion &&
++            self.resource_generation.get() == resource &&
++            node.is_connected_with_browsing_context(cx.no_gc()) &&
++            failed == position()
++        {
++            // Leave the new task and its load blocker intact, including if
++            // the first reflow supersedes that task.
++            self.retry.set(if retry == ObjectRetry::Fresh {
++                ObjectRetry::Reinserted
++            } else {
++                ObjectRetry::Cycle
++            });
+         }
+     }
+ 
+@@ -358,6 +409,7 @@ impl HTMLObjectElement {
+             current = proxy.parent();
+         }
+ 
++        self.retry.set(ObjectRetry::Fresh);
+         self.set_showing_fallback(cx, false);
+         let new_context = self.child.browsing_context_id.get().is_none();
+         if new_context {
+@@ -489,6 +541,7 @@ impl FetchResponseListener for ObjectRequest {
+             if object.generation.get() != self.generation {
+                 return;
+             }
++            object.retry.set(ObjectRetry::Fresh);
+             object.set_showing_fallback(cx, false);
+             let mut listener =
+                 EmbeddedImageContext::from_object_response(cx, &object, self.url.clone());
+@@ -697,6 +750,15 @@ impl VirtualMethods for HTMLObjectElement {
+     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+         self.super_type().unwrap().bind_to_tree(cx, context);
+         if context.tree_connected {
++            // Reattaching an ancestor does not reinsert the object itself.
++            // A promise reaction can run before fire_event returns, even
++            // when the listener removed the object synchronously.
++            if self.upcast::<Node>().GetParentNode().as_deref() == Some(context.parent) &&
++                !crate::runtime::job_queue::performing_microtask_checkpoint(cx)
++            {
++                self.insertion_generation
++                    .set(self.insertion_generation.get().wrapping_add(1));
++            }
+             self.owner_document().register_embed(self.upcast());
+         }
+         if self
+@@ -724,6 +786,7 @@ impl VirtualMethods for HTMLObjectElement {
+ 
+     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+         self.super_type().unwrap().unbind_from_tree(cx, context);
++        self.retry.set(ObjectRetry::Fresh);
+         self.owner_document().unregister_embed(self.upcast());
+         self.cancel_request(cx);
+         self.remove_document(cx);
+@@ -742,6 +805,14 @@ impl VirtualMethods for HTMLObjectElement {
+         self.super_type()
+             .unwrap()
+             .attribute_mutated(cx, attr, mutation);
++        if matches!(
++            *attr.local_name(),
++            local_name!("classid") | local_name!("data") | local_name!("type")
++        ) {
++            self.resource_generation
++                .set(self.resource_generation.get().wrapping_add(1));
++            self.retry.set(ObjectRetry::Fresh);
++        }
+         match *attr.local_name() {
+             local_name!("classid") => self.queue_representation(cx),
+             local_name!("data")
+diff --git a/components/script/runtime/job_queue.rs b/components/script/runtime/job_queue.rs
+index 4c01dfce7028345294d9709c6836f9cffe9389b7..3c6ed59097d6c816068191d339837d3095028f66 100644
+--- a/components/script/runtime/job_queue.rs
++++ b/components/script/runtime/job_queue.rs
+@@ -201,6 +201,15 @@ pub(crate) fn enqueue(cx: &JSContext, task: Box<dyn MicrotaskRunnable>) {
+     assert!(unsafe { EnqueueMicroTask(cx, &PrivateValue(raw as *const c_void)) });
+ }
+ 
++/// Whether this event loop is currently running a microtask checkpoint.
++#[expect(unsafe_code)]
++pub(crate) fn performing_microtask_checkpoint(cx: &mut JSContext) -> bool {
++    // SAFETY: The script runtime installs a RustJobQueue on this context.
++    // Read the flag without retaining a reference across script execution.
++    let queue: *mut RustJobQueue = unsafe { GetJobQueue(cx) } as _;
++    unsafe { (*queue).draining }
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint>
+ /// Perform a microtask checkpoint, executing all queued microtasks until the queue is empty.
+ #[expect(unsafe_code)]
+@@ -208,13 +217,13 @@ pub(crate) fn job_queue_microtask_checkpoint(
+     cx: &mut JSContext,
+     globalscopes: Vec<DomRoot<GlobalScope>>,
+ ) {
+-    let job_queue: *mut RustJobQueue = unsafe { GetJobQueue(cx) } as _;
+     // Step 1. If the event loop's performing a microtask checkpoint is true, then return.
+-    if unsafe { (*job_queue).draining } {
++    if performing_microtask_checkpoint(cx) {
+         return;
+     }
+ 
+     // Step 2. Set the event loop's performing a microtask checkpoint to true.
++    let job_queue: *mut RustJobQueue = unsafe { GetJobQueue(cx) } as _;
+     unsafe {
+         (*job_queue).draining = true;
+     }

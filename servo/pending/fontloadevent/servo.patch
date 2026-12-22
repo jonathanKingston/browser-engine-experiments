@@ -1,0 +1,146 @@
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index c136d3696629a4faf5a85bd8cedd1c3847accba5..ac980dd418b9a6392a78f84e18345d8adbace739 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -634,8 +634,8 @@ impl FontContext {
+     }
+ 
+     /// Handle a web font load finishing, adding the new font to the [`FontStore`]. If the web font
+-    /// load was canceled (for instance, if the stylesheet was removed), then do nothing and return
+-    /// false.
++    /// load was canceled (for instance, if the stylesheet was removed) or the font cannot be parsed,
++    /// then do nothing and return false.
+     ///
+     /// All download states waiting for this entry to load will have their promise fulfilled.
+     pub(crate) fn handle_web_font_request_succeeded(
+@@ -643,22 +643,26 @@ impl FontContext {
+         font_data: FontData,
+         url: ServoUrl,
+     ) -> bool {
+-        let Some(download_states) = self.currently_downloading_fonts.lock().remove(&url) else {
++        if !self.currently_downloading_fonts.lock().contains_key(&url) {
+             // No one is waiting for this web font to load ):
+             return false;
+-        };
+-        debug_assert!(
+-            !download_states.is_empty(),
+-            "Should have removed this entry"
+-        );
++        }
+ 
+-        let identifier = FontIdentifier::Web(url);
++        let identifier = FontIdentifier::Web(url.clone());
+         let Some(skrifa_font) = self.skrifa_font_cache().get(&identifier, || {
+             SkrifaFont::new(Blob::Shared(Arc::new(font_data.clone())), 0)
+         }) else {
+             return false;
+         };
+ 
++        let Some(download_states) = self.currently_downloading_fonts.lock().remove(&url) else {
++            return false;
++        };
++        debug_assert!(
++            !download_states.is_empty(),
++            "Should have removed this entry"
++        );
++
+         self.font_data.write().insert(identifier.clone(), font_data);
+         let descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
+         for download_state in download_states {
+@@ -1410,7 +1414,7 @@ impl RemoteWebFontDownloader {
+         // https://drafts.csswg.org/css-fonts/#font-fetching-requirements
+         let url = match url_source.url.url() {
+             Some(url) => url.clone(),
+-            None => return,
++            None => return font_context.process_next_web_font_source(state),
+         };
+ 
+         let webview_id = state.webview_id;
+@@ -1487,8 +1491,13 @@ impl RemoteWebFontDownloader {
+         };
+ 
+         let url: ServoUrl = self.url.clone().into();
+-        self.font_context
+-            .handle_web_font_request_succeeded(font_data, url);
++        if !self
++            .font_context
++            .handle_web_font_request_succeeded(font_data, url.clone())
++        {
++            // Let any `@font-face` rules that still wait for this URL try their next source.
++            self.font_context.handle_web_font_request_failed(url);
++        }
+     }
+ 
+     fn handle_web_font_fetch_message(
+diff --git a/components/script/dom/css/fontface.rs b/components/script/dom/css/fontface.rs
+index fab4f1e244acd2bdd73d588be731c5874a27691d..02db552681acac571aa535dbe748b1583bf46079 100644
+--- a/components/script/dom/css/fontface.rs
++++ b/components/script/dom/css/fontface.rs
+@@ -742,6 +742,11 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+                         // `FontFace` is a member, for both failed and successful load.
+                         font_face_set.handle_font_face_status_changed(cx, &font_face);
+                     }
++
++                    // This may have been the last thing that was delaying the load event.
++                    if let Some(window) = DomRoot::downcast::<Window>(font_face.global()) {
++                        window.Document().wait_until_load_blockers_have_resolved(cx);
++                    }
+                 }));
+             },
+         );
+diff --git a/components/script/dom/css/fontfaceset.rs b/components/script/dom/css/fontfaceset.rs
+index 1cd92df2195a2fa5f09e6eff4265204ce9322f2b..297190d83b666ecdba28f7ad2e0943c010a5de6f 100644
+--- a/components/script/dom/css/fontfaceset.rs
++++ b/components/script/dom/css/fontfaceset.rs
+@@ -308,7 +308,7 @@ impl FontFaceSet {
+ 
+     /// Runs the CSS cascade to ensure that new `@font-face` rules have
+     /// an entry in this set.
+-    fn flush_author_font_set(&self, cx: &mut JSContext) {
++    pub(crate) fn flush_author_font_set(&self, cx: &mut JSContext) {
+         // FIXME: Use a new sort of ReflowGoal that only runs the CSS cascade without
+         //        building a new box tree or running any sort of layout really.
+         //        We query for the box area here, but we're not interested in the result.
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index fd2f1ed08db067074419827616d893204e1e4805..066a3de1d583edbfbb97a3fb5241a83bd71df5b7 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -3362,6 +3362,21 @@ impl Document {
+             }
+         }
+ 
++        // Other browsers also delay the load event for web fonts, and pages measure text in
++        // `load` handlers. See the similar workaround for images in `fetch_image_for_layout`.
++        if self.has_browsing_context && self.is_fully_active() {
++            // The last style sheet may have arrived just now. Its fonts and images are only
++            // requested once it is part of the cascade.
++            if self.stylesheet_count() != 0 {
++                self.Fonts(cx).flush_author_font_set(cx);
++            }
++            if self.loader.borrow().is_blocked() ||
++                self.window().font_context().web_fonts_still_loading() != 0
++            {
++                return;
++            }
++        }
++
+         self.current_the_end_loading_phase
+             .set(TheEndLoadingPhase::Done);
+         self.queue_document_completion(cx);
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index ee321bfec7bee8c7243502554be3dec53bb5a5d7..8d6315343a3889477656520e8d44a7f130f205c6 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1946,6 +1946,12 @@ impl ScriptThread {
+                 if event == WebFontLoadEvent::LoadedSuccessfully {
+                     self.handle_web_font_loaded(cx.no_gc(), pipeline_id)
+                 }
++
++                // This may have been the last thing that was delaying the load event.
++                let document = self.documents.borrow().find_document(pipeline_id);
++                if let Some(document) = document {
++                    document.wait_until_load_blockers_have_resolved(cx);
++                }
+             },
+             ScriptThreadMessage::ObjectSVGIntrinsicSize {
+                 target,
