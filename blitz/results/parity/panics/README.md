@@ -9,7 +9,7 @@ Blitz passed **28,440 of 68,026 URLs (41.81%)** in both [full runs](../progress.
 | [hidden-parent](../../../patches/panics/0001-hidden-parent.patch) | Clears the cached layout parent of every node in a hidden subtree. Its anonymous parent blocks can be freed while it is hidden. | Blitz stops keeping layout parents for hidden nodes |
 | [cell-columns](../../../patches/panics/0002-cell-columns.patch) | Shortens a cell that would pass column 65,535, the last one a `u16` can count | Blitz limits the columns in a table |
 | [subnormal-blur](../../../patches/panics/0003-subnormal-blur.patch) | Skips a canvas blur or shadow whose radius is a subnormal number. The `image` crate panics on it. | The `image` crate accepts these values |
-| [anchor-side](../../../../stylo/patches/0014-anchor-side.patch) | Rejects `anchor(--a 10px)` inside `calc()` while parsing. Servo’s [`anchorside`](../../../../servo/patches/0849-anchorside-stylo.patch) makes the same change. | Stylo checks the type itself |
+| [anchor-side](../../../../stylo/patches/0014-anchor-side.patch) | Rejects `anchor(--a 10px)` inside `calc()` while parsing. Servo’s [`anchorside`](../../../../servo/patches/0883-anchorside-stylo.patch) makes the same change. | Stylo checks the type itself |
 
 The WPT files do not cover these cases. The [crash pages](../../../../crashes/blitz) do. All nine panic before the batch and pass after it. The two `colspan` pages and `hidden-rect.html` also panic in unpatched Blitz.
 

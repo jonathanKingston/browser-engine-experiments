@@ -929,10 +929,44 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
 847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
 848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
-849. **Reject an anchor side that is not a percentage.** `calc(anchor(--a 10px))` parsed and then panicked when layout resolved it. Check the type of the calculation while parsing. See [the page](../crashes/servo/anchor-length.html). Drop this when Stylo checks the type itself.
-850. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
-851. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
-852. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
+849. **XML decoding errors** stop the XML input stream at the first invalid byte sequence.
+850. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
+851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
+852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
+853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
+854. **Stop XML parsing at mismatched end tags.** Preserve partial navigation content, report malformed XML through `DOMParser` and return null for failed `responseXML` parses. Keep quoted system identifiers intact.
+855. **Count SVG text characters.** Expose `getNumberOfChars()` on text, tspan and textPath elements. Include text in resource containers and collapse carriage returns under pre-line whitespace handling.
+856. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
+857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
+858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
+859. **Slice decorations across columns.** Position backgrounds and shadows in the joined box and clip them to each fragment. Keep cloned decorations local to each piece.
+860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root.
+861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
+862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
+863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
+864. **Select the clicked option with WebDriver.** Recheck the control after the input event and toggle the option only for multiple selection.
+865. **Reflect the object name.** Connect `HTMLObjectElement.name` to the content attribute and preserve custom element reactions.
+866. **Hide boxes with invisible default anchors.** Exclude the positioned subtree from painting and hit testing when `anchor-visible` requires it.
+867. **Check default anchor references.** Apply `anchor-valid` when a box refers to a missing default anchor, including references with fallback lengths.
+868. **Continue nested floats across columns.** Preserve the containing block’s height and the float’s paint order at column boundaries.
+869. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
+870. **Break single flex items between lines.** Use the paragraph’s line boundaries in auto-sized flex containers and preserve wrapper offsets across columns.
+871. **Expose SVG filter properties in the cascade.** Support flood color and opacity, lighting color and filter color interpolation in CSS and presentation attributes.
+872. **Expose view transition classes experimentally.** Give `view-transition-class` its own preference and keep transition capture separate.
+873. **Use natural SVG dimensions for object sizing.** Pass dimensions and aspect ratio from the active SVG document to its embedding object.
+874. **Size an embedded SVG to the object viewport.** Fill the assigned viewport while preserving the root element’s original sizing attributes.
+875. **Reflect the embed name.** Connect `HTMLEmbedElement.name` to the element’s name attribute.
+876. **Include embedded elements in document named access.** Use the same eligibility rules for property lookup and enumeration, with an element’s ID before its name.
+877. **Keep a weak reference to the last indexed collection element.** Preserve live collection identity while allowing detached nodes to be collected.
+878. **Reuse live collections for document names.** Preserve collection identity across repeated lookups with multiple matches while handling single matches separately.
+879. **Keep piped stream chunks internal.** Pass chunks directly from the read request to the pipe and signal completion separately.
+880. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
+881. **Place the WebDriver caret in editable content.** Start at the end of a newly focused editing host and preserve an existing selection when focus is unchanged.
+882. **Reject conflicting WebDriver input sources.** Check the stored device type and pointer subtype before dispatch. A source ID can change type after Release Actions clears the input state.
+883. **Reject an anchor side that is not a percentage.** `calc(anchor(--a 10px))` parsed and then panicked when layout resolved it. Check the type of the calculation while parsing. See [the page](../crashes/servo/anchor-length.html). Drop this when Stylo checks the type itself.
+884. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
+885. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
+886. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1400,16 +1434,35 @@ The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) u
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
-### Stages 849–852
+### WebDriver input sources at stage 882
 
-Each stage fixes one page from the [crash report](../crashes/README.md#servo-panics). The page panics on the stage before and loads on the stage itself. We found no lost pass that came from a patch. These pairs ran on Linux x86_64.
+Reusing an active mouse ID for a keyboard command could stop the dispatcher on both stages 846 and 881. The corrected build returned HTTP 400 with `invalid argument` on macOS and Linux arm64. The original mouse still worked, and the same ID accepted key actions after release. A Rust test checks all 36 combinations of source and action types, including the three pointer subtypes.
+
+The [325-page Mac comparison](results/focused/actionsource.json.gz) lost one page and two assertions. The affected cases involve releasing actions in an iframe and closing a browsing context on pointer down. A select test changed from failure to timeout. The same selection kept every page and assertion status on Linux. The [larger Mac comparison](results/batches/wdcaret-actionsource.json.gz) gained two pages and lost none, with the pointer assertion still lost. Neither pair introduced a new crash.
+
+Across the [entire series since stage 846](results/batches/mapcontext-actionsource.json.gz), the Mac build passed 1,806 of 3,185 pages, up from 1,686. Of the 120 gains, Firefox and Safari both pass 84 and at least one passes 107. Linux passed 1,808, up from 1,689. Neither platform lost a page in this comparison. These focused measurements leave the full score unchanged.
+
+### Stages 883–886
+
+Each stage addresses one page from the [crash report](../crashes/README.md#servo-panics). The author verified the original examples on Linux. On macOS arm64 we replayed the four stages after `actionsource` and ran each [focused comparison](results/focused.md) on the same URLs before and after the change. No page or assertion lost a pass. No new crash, error or timeout appeared.
+
+| Stage | URLs | Passed before | Passed after |
+|---|---:|---:|---:|
+| [anchorside](results/focused/anchorside.json.gz) | 706 | 395 | 395 |
+| [keyframesappend](results/focused/keyframesappend.json.gz) | 529 | 420 | 420 |
+| [fontfeaturerule](results/focused/fontfeaturerule.json.gz) | 888 | 616 | 617 |
+| [toggleattribute](results/focused/toggleattribute.json.gz) | 942 | 789 | 790 |
+
+The two observed gains were `font-variant-ligatures-01.html` and `moveBefore-range-iframe-crash.html`. Neither establishes a change in full-suite support. The last pair recorded `CRASH` on `multiple-append-mutated-in-unload.https.html` after about 22 seconds on both builds.
+
+The original Linux x86_64 pairs used the earlier branch after `iteratorremoval` at stage 848. The links below preserve those reports.
 
 | Stage | Compared with | URLs | Changed |
 |---|---|---:|---|
-| `anchorside` | `iteratorremoval` | 706 | `anchor-inline-box-vrl.html` lost five assertions |
-| `keyframesappend` | `anchorside` | 529 | `getComputedStyle-inset-inline-containing-block-vertical.html` lost one |
-| `fontfeaturerule` | `keyframesappend` | 888 | `at-font-face-font-matching.html` lost five and gained five. `font-feature-settings-descriptor-01.html` failed. |
-| `toggleattribute` | `fontfeaturerule` | 942 | `iframe-document-preserve.window.html` gained one |
+| [`anchorside`](results/batches/linux-228-anchorside.json.gz) | `iteratorremoval` | 706 | `anchor-inline-box-vrl.html` lost five assertions |
+| [`keyframesappend`](results/batches/linux-228-keyframesappend.json.gz) | [`anchorside`](results/batches/linux-228-anchorside.json.gz) | 529 | `getComputedStyle-inset-inline-containing-block-vertical.html` lost one |
+| [`fontfeaturerule`](results/batches/linux-228-fontfeaturerule.json.gz) | [`keyframesappend`](results/batches/linux-228-keyframesappend.json.gz) | 888 | `at-font-face-font-matching.html` lost five and gained five. `font-feature-settings-descriptor-01.html` failed. |
+| [`toggleattribute`](results/batches/linux-228-toggleattribute.json.gz) | [`fontfeaturerule`](results/batches/linux-228-fontfeaturerule.json.gz) | 942 | `iframe-document-preserve.window.html` gained one |
 
 * The anchor page depends on the rest of the directory. In three more runs of all 564 anchor position URLs, it lost all five assertions once on each build.
 * We repeated the other pages six times on each build. The computed style, font matching and iframe pages varied on both. The descriptor page passed every time.
