@@ -32,7 +32,7 @@ python3 scripts/servo_score.py --check
 python3 scripts/parity.py --check
 ```
 
-To build and test a change, follow the [Servo replay](servo/README.md#replay-a-patch) or the [combined Blitz replay](blitz/results/parity/README.md#reproduce). Servo’s [patch order](servo/pins.json) includes its Stylo and Taffy changes. Blitz keeps [Stylo](stylo/patches) and [Taffy](taffy/patches) patches separately.
+To build and test a change, follow the [Servo replay](servo/README.md#replay-a-patch) or the [combined Blitz replay](blitz/results/parity/README.md#reproduce). Servo’s [patch order](servo/pins.json) includes its Stylo and Taffy changes. [Park new Servo stages](servo/README.md#park-and-land-stages) before opening a pull request. Blitz keeps [Stylo](stylo/patches) and [Taffy](taffy/patches) patches separately.
 
 Format changed Rust files with Servo’s rustfmt configuration before generating each patch. The [formatting check](scripts/check_patch_format.py) tests the result of every Servo and Stylo patch, including the Stylo changes used by Blitz. It preserves the source checkout by applying the series to a separate Git index.
 
