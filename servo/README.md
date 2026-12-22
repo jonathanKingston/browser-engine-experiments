@@ -906,6 +906,14 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
 824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
 825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
+826. **Expose encoded audio and video chunks.** Add `EncodedAudioChunk` and `EncodedVideoChunk` behind `dom_webcodecs_enabled`, which is off by default and part of servoshell's experimental set. Chunks can be cloned to other contexts but not stored. IndexedDB records written before the new clone fields still load.
+827. **Expose raw audio.** Add `AudioData` with conversion between sample formats, cloning and transfer.
+828. **Describe video color spaces.** Add `VideoColorSpace`.
+829. **Expose raw video frames.** Add `VideoFrame` from a buffer, with plane copies, RGB conversion, cloning and transfer. Clones share the pixels.
+830. **Construct frames from images, videos and canvases.** Follow the image source rules for size, orientation and origin.
+831. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
+832. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
+833. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1206,6 +1214,21 @@ The [benchmark](bench/collection-attributes.html) builds 4,000 spans and writes 
 Each collection loop now costs about the same as the array control on the same build. The remaining gap to Chromium is the cost of the attribute write itself. The issue's Firefox 162 figures, from a similar page, range from 0.6 to 4.6 ms.
 
 The [focused comparison](results/focused/collectionattributes.json.gz) covers 457 URLs under `dom/collections`, the `getElementsByClassName` and `getElementsByTagName` node tests, `Element-children`, `Document-adoptNode`, `Element-classlist`, `dom/nodes/attributes`, the document tree accessors, the common collection interfaces, the form and select element directories, named access on the window object and `domxpath`. Both builds passed 232 URLs and 3,423 of 3,914 assertions with identical results. This pair ran on Linux x86_64, not macOS. On this host wptrunner recorded the Servo commit as the run revision because it reads Git from the Servo checkout. Before saving, both reports had that field replaced with the WPT pin, which the runner had already verified.
+
+### WebCodecs
+
+Stages 826–833 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+
+Results for stages 832 and 833 are not recorded yet.
+
+Known gaps:
+
+- `VideoFrame.metadata()` is always empty. Frames cannot be made from SVG images, from `SharedArrayBuffer` or by WebGPU. PQ and HLG content converts to RGB without tone mapping.
+- `copyTo` converts to Display P3 correctly, but the canvas its test compares with ignores that color space.
+- `AudioDecoder` decodes on the script thread. A chunk that ends inside a frame fails with an `EncodingError`.
+- IndexedDB stores the cloned value by position. A record from before these stages ends before the new optional fields, so the reader fills them with `None`. A plain object and one holding a `Blob` written at stage 825 load at stage 831, and the reverse.
+
+Drop each interface when upstream Servo ships it. Stage 832 does not depend on WebCodecs and can go upstream alone.
 
 ### Source formatting and measured revisions
 
