@@ -1561,3 +1561,28 @@ Two URLs retained `CRASH` and six left it. The three new entries were `nav-cance
 We repeated the 29 URLs with a lost page, a lost assertion or a new severe result. The [first pair](results/batches/containershorthand-mapcontext.json.gz) passed four pages at stage 825 and five at stage 846. The [second pair](results/batches/containershorthand-mapcontext-repeat2.json.gz) ran in reverse order and passed four and three respectively. Neither pair recorded a crash. Only `textpath-shape-001.svg` lost a page pass in the first pair and only `space-like-002.html` in the second. Both builds have passed and failed each of these tests in isolated runs. The picture-in-picture navigation test changed from `ERROR` to `TIMEOUT` in both pairs. Its first subtest timed out on both builds and the other five did not run.
 
 Nine of the original 101 assertion losses repeated in the first pair and 13 in the second. Only the non-modal dialog assertion in `css/selectors/user-action-pseudo-top-layer.html` repeated in both. At stage 825 the preceding modal test stops at a failed focus check. At 846 it passes and clicks a button before the non-modal dialog replaces it at the same point. A separate test that clicked the first button on both builds reproduced missing hover on both. Moving one pixel away from the origin during cleanup or reusing the pointer source restored hover. All losses remain in the score.
+
+## Full run through stage 894
+
+The [hoverretarget report](results/full/hoverretarget.json.xz) records 101,339 passes out of 128,648 URLs (78.77%), a net gain of 340 over stage 846. On the pages that both Firefox and Safari passed, the gap fell from 7,710 to 7,515. Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 101,339 | 352 | 12 | 27,309 |
+| Both Firefox and Safari | 94,029 | 86,514 | 200 | 5 | 7,515 |
+| Either Firefox or Safari | 112,894 | 99,300 | 306 | 10 | 13,594 |
+| Firefox | 109,281 | 97,593 | 298 | 10 | 11,688 |
+| Safari | 97,642 | 88,221 | 208 | 5 | 9,421 |
+| Both Chrome and Safari | 95,184 | 86,684 | 202 | 5 | 8,500 |
+
+The comparison spans 48 stages, including WebCodecs. Of the 200 gains on pages that both Firefox and Safari passed, 26 came from `css/css-break` and 24 from `css/css-writing-modes`. Across all URLs, 3,587 assertions gained a pass and 76 lost one. The full run includes 1,575 timeouts, 2,476 errors, 319 skips and ten `CRASH` results.
+
+Two URLs retained `CRASH`, three left it and eight acquired it. The eight new results came after about 22 or 72 seconds. A WPT status alone does not establish why a process stopped. The original report keeps every result, including those that changed on repeat.
+
+The 16 new WebCodecs errors and 16 new WebCodecs timeouts also occurred on the earlier stage 889 build. The dummy-media run lacks encoder support. None of those 32 pages passed at stage 846.
+
+We reran all 61 URLs with a lost page, a lost assertion or a new severe status. In the [first pair](results/batches/mapcontext-hoverretarget.json.gz) stage 846 passed nine pages and stage 894 passed eleven. In the [second pair](results/batches/mapcontext-hoverretarget-repeat2.json.gz) we ran stage 894 first. Stage 846 passed ten pages and stage 894 passed eleven. Neither pair lost a page or recorded a crash. All eight new crash cases completed on both builds in both repeats. Several still failed assertions.
+
+Ten of the 76 original assertion losses repeated in the first pair and eleven in the second. Six repeated in both. All six were names that the media query test stopped emitting after it detected a color display. Its 1,349 checks went from 1,306 to 1,330 passes in each repeat. Four additional runs of the canvas and single-byte decoding pages on stages 846, 889 and 894 found no single lost assertion that persisted across all four runs.
+
+The pen variant of `pointerevent_pointercapture_in_frame.html` timed out on stage 894 in the full run and the second repeat. Its first two assertions failed in both 61-page repeats. They passed in three smaller repeats at stage 894 and in both comparisons against stage 889. Stage 889 timed out in both of those comparisons. The page remains unreliable. The full score uses the original outcomes throughout.
