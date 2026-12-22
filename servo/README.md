@@ -970,12 +970,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 887. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
 888. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
 889. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
-890. **Decode encoded video with GStreamer.** Give the media backend an interface for VP8, VP9 and AV1 decoders. Nothing uses it yet.
-891. **Decode video.** Add `VideoDecoder`. It reports a codec as unsupported if no installed GStreamer element decodes it, which is always so with the dummy media backend.
-892. **Decode H.264.** Accept `avc1` and `avc3`, in the AVC and Annex B formats. `dom_webcodecs_h264_enabled` is on by default, and turning it off makes H.264 unsupported for decoding and encoding.
-893. **Encode video with GStreamer.** Give the media backend an interface for VP8, VP9, AV1 and H.264 encoders, and share the pipeline code with the decoder.
-894. **Encode video.** Add `VideoEncoder`, with temporal layers for VP8 and VP9 and a quantizer for each frame for VP9 and AV1.
-895. **Read the colors of VP9 and AV1 streams.** GStreamer's decoders ignore them, so frames had colors guessed from their height.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
