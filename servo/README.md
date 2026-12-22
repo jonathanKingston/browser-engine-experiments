@@ -12,6 +12,8 @@ A passing URL requires a standalone `PASS`, or `OK` with at least one subtest an
 
 The public nightly is a comparison point. The [original local revision](https://github.com/servo/servo/tree/eeea6a92549526fd70a8550caf68e0695ec1256f) matches the Servo source used in the Blitz experiments. The [current revision](https://github.com/servo/servo/tree/d7997db4110b8e2e0470c4d8ee2c73c67105bad5) was pinned from Servo main on 21 December 2026 at 12:12 UTC. Compare local patches on the same machine and revision.
 
+The full and rebase reports retain the source hashes measured on each machine. After formatting a patch, [the historical pins](previous.json) pair the recorded and formatted trees for the affected reports. The reader checks the report digest, stage, exact tree pair and all other sources. New measurements use the replayed trees. Formatting does not add WPT passes.
+
 ## Reproduce the comparison
 
 From the repository root, run these commands with Python 3.9 or newer.
