@@ -1011,6 +1011,10 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 854. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
 855. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
 856. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
+849. **Reject an anchor side that is not a percentage.** `calc(anchor(--a 10px))` parsed and then panicked when layout resolved it. Check the type of the calculation while parsing. See [the page](../crashes/servo/anchor-length.html). Drop this when Stylo checks the type itself.
+850. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
+851. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
+852. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1574,6 +1578,19 @@ The [shadow cost page](bench/canvas-shadow-cost.html) gives these medians of thr
 | 30 shadows with an offset and no blur | 1600×1200 | 89.8 | 12.4 |
 
 Pixel hashes for seven shadow cases were identical on both builds.
+### Stages 849–852
+
+Each stage fixes one page from the [crash report](../crashes/README.md#servo-panics). The page panics on the stage before and loads on the stage itself. We found no lost pass that came from a patch. These pairs ran on Linux x86_64.
+
+| Stage | Compared with | URLs | Changed |
+|---|---|---:|---|
+| `anchorside` | `iteratorremoval` | 706 | `anchor-inline-box-vrl.html` lost five assertions |
+| `keyframesappend` | `anchorside` | 529 | `getComputedStyle-inset-inline-containing-block-vertical.html` lost one |
+| `fontfeaturerule` | `keyframesappend` | 888 | `at-font-face-font-matching.html` lost five and gained five. `font-feature-settings-descriptor-01.html` failed. |
+| `toggleattribute` | `fontfeaturerule` | 942 | `iframe-document-preserve.window.html` gained one |
+
+* The anchor page depends on the rest of the directory. In three more runs of all 564 anchor position URLs, it lost all five assertions once on each build.
+* We repeated the other pages six times on each build. The computed style, font matching and iframe pages varied on both. The descriptor page passed every time.
 
 ## Full run through stage 819
 

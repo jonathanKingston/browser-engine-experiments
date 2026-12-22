@@ -1,8 +1,8 @@
 # Known crashes in Servo and Blitz
 
-We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Seven candidate fixes sit in [fixes](fixes). They are not part of either series.
+We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Servo stages 849 to 852 and the Blitz [panics batch](../blitz/results/parity/panics/README.md) fix four of the Servo pages and all nine Blitz pages.
 
-All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on `875075355c` unless noted. Blitz is `vertical/text-input-min-content`.
+All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on `875075355c` unless noted. Blitz is `vertical/text-input-min-content`. Both are the builds before those fixes. All nine Servo pages below still panic at stage 848.
 
 ## Servo panics
 
@@ -11,14 +11,14 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 | [scroll-tree](servo/scroll-tree.html) | [Issue 96](https://github.com/jonathanKingston/browser-engine-experiments/issues/96) | `layout/display_list.rs`, index out of bounds | `unrenderedboxes` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
 | [canvas-range](servo/canvas-range.html) | [Issue 102](https://github.com/jonathanKingston/browser-engine-experiments/issues/102) | `vello_common`, `util.rs:442` | `canvasrange` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
 | [srcdoc-attribute](servo/srcdoc-attribute.html) | [Issue 108](https://github.com/jonathanKingston/browser-engine-experiments/issues/108) | `attr.rs`, value already borrowed | `attrborrow` in [pull request 167](https://github.com/jonathanKingston/browser-engine-experiments/pull/167) |
-| [anchor-length](servo/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Stylo `length_percentage.rs` | [stylo-anchor-side](fixes/stylo-anchor-side.patch) |
-| [keyframes-append](servo/keyframes-append.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189) | `cssstylesheet.rs`, rules already borrowed | [servo-keyframes-append](fixes/servo-keyframes-append.patch) |
-| [font-feature-values](servo/font-feature-values.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189), under “Related” | `cssrule.rs`, not implemented | [servo-font-feature-values](fixes/servo-font-feature-values.patch) |
-| [toggle-attribute](servo/toggle-attribute.html) | [servo#49527](https://github.com/servo/servo/issues/49527) | Stylo `attr.rs`, tokens not found | [servo-toggle-attribute](fixes/servo-toggle-attribute.patch) |
+| [anchor-length](servo/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Stylo `length_percentage.rs` | [anchorside](../servo/patches/0849-anchorside-stylo.patch), stage 849 |
+| [keyframes-append](servo/keyframes-append.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189) | `cssstylesheet.rs`, rules already borrowed | [keyframesappend](../servo/patches/0850-keyframesappend.patch), stage 850 |
+| [font-feature-values](servo/font-feature-values.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189), under “Related” | `cssrule.rs`, not implemented | [fontfeaturerule](../servo/patches/0851-fontfeaturerule.patch), stage 851 |
+| [toggle-attribute](servo/toggle-attribute.html) | [servo#49527](https://github.com/servo/servo/issues/49527) | Stylo `attr.rs`, tokens not found | [toggleattribute](../servo/patches/0852-toggleattribute.patch), stage 852 |
 | [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | None yet |
 | [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | None yet |
 
-With the fixes applied together, the first seven pages finish without a panic. The last two still panic.
+With these fixes applied together, including those in the open pull requests, the first seven pages finish without a panic. The last two still panic.
 
 We compared 3,414 related URLs with and without the fixes. Both builds passed 38,340 assertions. Five URLs differed: `anchor-inline-box-vrl.html`, `font-feature-settings-descriptor-01.html`, `caption-orthogonal-margin-in-table-block-axis.html`, `iframe-document-preserve.window.html` and `scroll-marker-focus-scroll-crash.html`. In four more runs of each build, no loss repeated consistently. The last one is a separate panic, described next.
 
@@ -49,13 +49,13 @@ The full run at `scrollsettle` has ten `CRASH` rows. The first two tests above a
 
 | Page | Reported in | Upstream | Where it panics | Fix |
 |---|---|---|---|---|
-| [hidden-lazy-image](blitz/hidden-lazy-image.html) | [Issue 187](https://github.com/jonathanKingston/browser-engine-experiments/issues/187) | Passes | `writing_mode.rs:544` | [blitz-hidden-parent](fixes/blitz-hidden-parent.patch) |
+| [hidden-lazy-image](blitz/hidden-lazy-image.html) | [Issue 187](https://github.com/jonathanKingston/browser-engine-experiments/issues/187) | Passes | `writing_mode.rs:544` | [hidden-parent](../blitz/patches/panics/0001-hidden-parent.patch) |
 | [hidden-focus](blitz/hidden-focus.html) | Issue 187 | Passes | `node.rs:1459` | Same patch |
 | [hidden-anchor-size](blitz/hidden-anchor-size.html) | Issue 187 | Passes | `document.rs:3614` | Same patch |
 | [hidden-rect](blitz/hidden-rect.html) | Issue 187 | Panics | `writing_mode.rs:544` | Same patch |
-| [subnormal-shadow](blitz/subnormal-shadow.html), [subnormal-filter](blitz/subnormal-filter.html) | [Issue 191](https://github.com/jonathanKingston/browser-engine-experiments/issues/191) | Passes | `image`, `sample.rs:1199` | [blitz-subnormal-blur](fixes/blitz-subnormal-blur.patch) |
-| [anchor-length](blitz/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Passes | Stylo `length_percentage.rs:649` | [stylo-anchor-side](fixes/stylo-anchor-side.patch) |
-| [colspan-columns](blitz/colspan-columns.html), [colspan-rowspan-zero](blitz/colspan-rowspan-zero.html) | A note in [issue 197](https://github.com/jonathanKingston/browser-engine-experiments/issues/197) | Panics | `table.rs:179` | [blitz-colspan](fixes/blitz-colspan.patch) |
+| [subnormal-shadow](blitz/subnormal-shadow.html), [subnormal-filter](blitz/subnormal-filter.html) | [Issue 191](https://github.com/jonathanKingston/browser-engine-experiments/issues/191) | Passes | `image`, `sample.rs:1199` | [subnormal-blur](../blitz/patches/panics/0003-subnormal-blur.patch) |
+| [anchor-length](blitz/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Passes | Stylo `length_percentage.rs:649` | [anchor-side](../stylo/patches/0014-anchor-side.patch) |
+| [colspan-columns](blitz/colspan-columns.html), [colspan-rowspan-zero](blitz/colspan-rowspan-zero.html) | A note in [issue 197](https://github.com/jonathanKingston/browser-engine-experiments/issues/197) | Panics | `table.rs:179` | [cell-columns](../blitz/patches/panics/0002-cell-columns.patch) |
 
 All nine pages pass with the fixes. On 3,889 related URLs, every status and subtest matched with and without them: 2,479 PASS, 1,130 FAIL, 266 SKIP and 14 TIMEOUT.
 

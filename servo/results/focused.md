@@ -407,3 +407,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,009 / 1,706 (59.14%) | 1,070 / 1,706 (62.72%) | 61 | 0 | 26 | 0 | 1,838 | 30 | 0 | 0 |
 | [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 1 | 15 | 0 | 0 |
 | [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,109 / 1,706 (65.01%) | 39 | 0 | 23 | 0 | 328 | 12 | 0 | 0 |
+| [anchorside](focused/anchorside.json.gz) | 384 / 706 (54.39%) | 383 / 706 (54.25%) | 0 | 1 | 0 | 0 | 0 | 5 | 0 | 0 |
+| [keyframesappend](focused/keyframesappend.json.gz) | 420 / 529 (79.40%) | 419 / 529 (79.21%) | 0 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
+| [fontfeaturerule](focused/fontfeaturerule.json.gz) | 617 / 888 (69.48%) | 616 / 888 (69.37%) | 0 | 1 | 0 | 1 | 5 | 5 | 0 | 0 |
+| [toggleattribute](focused/toggleattribute.json.gz) | 807 / 942 (85.67%) | 808 / 942 (85.77%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
