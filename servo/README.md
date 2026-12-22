@@ -1493,7 +1493,6 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * A shadow-root animation test in the 819 full run recorded a native signal while starting iterator conversion. [Stage 822](results/focused/animationkeyframeroot.json.gz) roots the keyframe input across effect allocation. [Stage 823](results/focused/argumentobjectroot.json.gz) also roots WebIDL object arguments while later conversions can run script. The same 61 URLs and all 602 assertions had identical outcomes at 821, 822 and 823. Two reversed repeats of 14 pages passed on both endpoints. The signal did not reproduce before the changes, so these checks give no measured crash reduction.
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
-
 ### Stages 826–846
 
 The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 124 page passes and 884 assertions, lost one page pass and lost no assertions. Safari passes 110 of the new pages, and Chrome or Firefox fails 62 of those. That pair ran on Ubuntu 24.04 x86_64.
