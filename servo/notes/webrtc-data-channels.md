@@ -45,7 +45,25 @@ With `--pref=dom_webrtc_enabled=true` on both sides, [hiding the address](../res
 
 The focused pairs of `rtclocaladdress` and `rtcenable` run 1,463 pages with the standard options. These are the 430 pages above, everything else under `webrtc*`, `mediacapture*`, `permissions-policy`, `audio-output` and `screen-capture`, every `idlharness` page, tests of global interfaces and workers, and all other pages whose source uses an interface behind the preference. `rtclocaladdress` changed nothing.
 
-The comparison of `rtcenable` is still being measured.
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtclocaladdress` | 371 / 1,463 | 32,778 / 47,203 | 49 | 0 |
+| `rtcenable` | 417 / 1,463 | 33,675 / 47,214 | 65 | 0 |
+
+`rtcenable` gained 49 pages and 900 assertions. It lost three pages with one assertion each:
+
+* `mediacapture-streams/MediaDevices-SecureContext.html` expects no `navigator.mediaDevices` on insecure pages. Servo’s WebIDL has `[SecureContext]` on the interface but not on the attribute.
+* `mediacapture-streams/GUM-empty-option-param.https.html` and `GUM-unknownkey-option-param.https.html` expect `getUserMedia` to reject with a `TypeError`. They used to pass because reading a property of the missing `navigator.mediaDevices` throws one. Servo accepts constraints that ask for neither audio nor video.
+
+18 pages newly time out and two in `permissions-policy/reporting` stopped doing so. The new ones take about 330 seconds in total, three of them 60 seconds each. The sum of all test times grew from 38 to 48 minutes, spread over four processes.
+
+* Nine are in `webrtc` and `webrtc-stats`. Four of them are listed above, and `RTCDataChannel-close.html` is too. `RTCPeerConnection-ontrack.https.html` waits for tracks, and `RTCDataChannel-bufferedAmount.html`, `RTCPeerConnection-iceGatheringState.html?rest` and `RTCPeerConnection-explicit-rollback-iceGatheringState.html` for events that do not come.
+* Three media capture pages wait for a stream or a device, and three `permissions-policy/reporting` pages and two `connection-allowlist` pages for reports that Servo does not send. `audiocontext-sinkid-constructor.https.html` waits for an error event.
+* `mediacapture-streams/enumerateDevices-with-navigation.https.html` is one of the three. It is intermittent, and also timed out in four of six runs at `rtcdatachannels` with the preference.
+
+Another 96 pages changed from failing tests to a harness error, mostly because `addTransceiver`, `addTrack` and `MediaStreamTrack.stop` are missing. Two of them, `RTCDataChannel-stats.html` and `RTCPeerConnection-perfect-negotiation.https.html`, now take 60 seconds each. The others still fail in a few seconds or less.
+
+The whole comparison ran twice. Except for the intermittent page, both runs had the same lost assertions, timeouts and errors. The lost pages and the timeouts of the first run also gave the same results in two more runs on both builds. No `idlharness`, worker or global interface page lost anything.
 
 ## Known gaps
 
