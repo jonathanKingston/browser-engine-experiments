@@ -6,4 +6,12 @@ Keep each patch about one change. Leave unrelated cleanup and formatting alone. 
 
 Apply the series to a clean checkout. Run the same tests before and after each patch. Check individual failures, even when the total improves.
 
+When a patch makes layout depend on something new, make changes to it trigger layout too. Check every path that builds or rebuilds the box, and clear what the old state leaves behind.
+
+Test changes as well as first load. Change the page from script, then compare with a fresh layout. `scripts/servo_fuzz.py --relayout` does this.
+
+Try huge, tiny and empty values. Scale tolerances with the input.
+
+Before calling a bug ours, find the cause and try a smaller page on the unpatched pin.
+
 When upstream catches up, shrink or drop the patch. Document what still earns its place.

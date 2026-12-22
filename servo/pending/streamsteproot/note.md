@@ -1,0 +1,1 @@
+**Root the return value of an asynchronous stream iterator.** `return(value)` allocated a promise while the value sat in an untraced heap cell, so a moving collection could leave a stale pointer behind.

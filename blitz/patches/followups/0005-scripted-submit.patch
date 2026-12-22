@@ -1,0 +1,301 @@
+Subject: Let click() follow links and submit forms
+Reference: https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-algorithm
+The submitting flag moves to the document, so both event paths stop a nested submission. Controls in a disabled fieldset ignore clicks. File pickers stay closed to scripts.
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 749adee..53a7515 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -428,6 +428,8 @@ pub struct BaseDocument {
+     pub(crate) stylesheet_generation: u64,
+     /// Map from form control node ID's to their associated forms node ID's
+     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
++    /// Forms whose submit event is being dispatched.
++    pub(crate) submitting: Vec<NodeId>,
+ 
+     /// The currently open details element in each non-empty name group.
+     pub(crate) open_details: HashMap<String, NodeId>,
+@@ -716,6 +718,7 @@ impl BaseDocument {
+             pending_style_image_nodes: Vec::new(),
+             pending_critical_resources: HashSet::new(),
+             controls_to_form: HashMap::new(),
++            submitting: Vec::new(),
+             open_details: HashMap::new(),
+             net_provider,
+             navigation_provider,
+diff --git a/packages/blitz-dom/src/events/driver.rs b/packages/blitz-dom/src/events/driver.rs
+index 3775a18..e8f1003 100644
+--- a/packages/blitz-dom/src/events/driver.rs
++++ b/packages/blitz-dom/src/events/driver.rs
+@@ -680,9 +680,14 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
+             _ => {}
+         }
+ 
++        let submission = matches!(event.data, DomEventData::Submit(_))
++            && self.doc.inner_mut().begin_submission(event.target);
+         let mut event_state = initial_event_state;
+         self.handler
+             .handle_event(&chain, event, self.doc, &mut event_state);
++        if submission {
++            self.doc.inner_mut().end_submission(event.target);
++        }
+ 
+         event_state
+     }
+diff --git a/packages/blitz-dom/src/events/pointer.rs b/packages/blitz-dom/src/events/pointer.rs
+index 8ea3885..ae7a466 100644
+--- a/packages/blitz-dom/src/events/pointer.rs
++++ b/packages/blitz-dom/src/events/pointer.rs
+@@ -597,6 +597,7 @@ pub(crate) fn handle_click(
+     let mut maybe_node_id = Some(target);
+     'matched: {
+         while let Some(node_id) = maybe_node_id {
++            let disabled = doc.is_disabled_control(node_id);
+             let maybe_element = {
+                 let node = &mut doc.nodes[node_id];
+                 node.data.downcast_element_mut()
+@@ -607,8 +608,7 @@ pub(crate) fn handle_click(
+                 continue;
+             };
+ 
+-            let disabled = el.attr(local_name!("disabled")).is_some();
+-            if disabled {
++            if disabled || el.has_attr(local_name!("disabled")) {
+                 break 'matched;
+             }
+ 
+@@ -765,7 +765,7 @@ pub(crate) fn handle_click(
+                                 && doc.document_url.is_same_document(&url)
+                             {
+                                 doc.navigate_to_fragment(url);
+-                            } else if trusted {
++                            } else {
+                                 doc.navigation_provider.navigate_to(
+                                     NavigationOptions::new(url, None, doc.id()).with_target(target),
+                                 );
+@@ -781,7 +781,10 @@ pub(crate) fn handle_click(
+                     }
+                 }
+                 local_name!("input") | local_name!("button") if el.is_submit_button() => {
+-                    if trusted && let Some(form_owner) = doc.controls_to_form.get(&node_id).copied()
++                    // A disconnected form can't navigate, so it doesn't submit either.
++                    if let Some(form_owner) = doc.controls_to_form.get(&node_id).copied()
++                        && doc.nodes[form_owner].flags.is_in_document()
++                        && !doc.submitting.contains(&form_owner)
+                     {
+                         doc.queue_submit_form(form_owner, Some(node_id), timestamp);
+                     }
+diff --git a/packages/blitz-dom/src/form.rs b/packages/blitz-dom/src/form.rs
+index 7383297..9161923 100644
+--- a/packages/blitz-dom/src/form.rs
++++ b/packages/blitz-dom/src/form.rs
+@@ -164,6 +164,54 @@ impl BaseDocument {
+         Some((form, dialog, result))
+     }
+ 
++    /// Whether a form control is disabled, by itself or by a fieldset around it.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-disabled>
++    pub fn is_disabled_control(&self, id: NodeId) -> bool {
++        let disabled = |id: NodeId| {
++            self.nodes[id]
++                .element_data()
++                .is_some_and(|el| el.has_attr(local_name!("disabled")))
++        };
++        let is = |id: NodeId, tag: LocalName| self.nodes[id].data.is_element_with_tag_name(&tag);
++        if !self.nodes[id]
++            .element_data()
++            .is_some_and(|el| el.can_be_disabled())
++        {
++            return false;
++        }
++        if disabled(id) {
++            return true;
++        }
++        let mut child = id;
++        AncestorTraverser::new(self, id).any(|ancestor| {
++            let inner = std::mem::replace(&mut child, ancestor);
++            is(ancestor, local_name!("fieldset"))
++                && disabled(ancestor)
++                && self.nodes[ancestor]
++                    .children
++                    .iter()
++                    .find(|&&id| is(id, local_name!("legend")))
++                    != Some(&inner)
++        })
++    }
++
++    /// Note that a form's submit event is about to run its listeners. They can't
++    /// submit the same form again until [`Self::end_submission`].
++    ///
++    /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#firing-submission-events>
++    pub fn begin_submission(&mut self, form_id: NodeId) -> bool {
++        let begin = !self.submitting.contains(&form_id);
++        if begin {
++            self.submitting.push(form_id);
++        }
++        begin
++    }
++
++    pub fn end_submission(&mut self, form_id: NodeId) {
++        self.submitting.retain(|&id| id != form_id);
++    }
++
+     pub(crate) fn queue_submit_form(
+         &mut self,
+         form_id: NodeId,
+diff --git a/packages/blitz-vibey-script/src/dom/element/form_controls.rs b/packages/blitz-vibey-script/src/dom/element/form_controls.rs
+index f133a3e..6e8dc4d 100644
+--- a/packages/blitz-vibey-script/src/dom/element/form_controls.rs
++++ b/packages/blitz-vibey-script/src/dom/element/form_controls.rs
+@@ -4,7 +4,7 @@ use super::attributes::{attr_getter, attr_setter, clear_attr, read_attr, write_a
+ use crate::dom::event::create_event_for_dom_event;
+ use crate::dom::js_str;
+ use crate::dom::{dom_ctx, this_node_id};
+-use blitz_dom::{Node, NodeId, local_name};
++use blitz_dom::{Node, NodeId};
+ use blitz_traits::events::{
+     BlitzSubmitEvent, DomEvent, DomEventData, EventDispatchSource, EventState,
+ };
+@@ -294,9 +294,7 @@ pub(super) fn click(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsR
+         let Some(el) = doc.get_node(id).and_then(|node| node.element_data()) else {
+             return Ok(JsValue::undefined());
+         };
+-        if el.name.ns != markup5ever::ns!(html)
+-            || (el.can_be_disabled() && el.has_attr(local_name!("disabled")))
+-        {
++        if el.name.ns != markup5ever::ns!(html) || doc.is_disabled_control(id) {
+             return Ok(JsValue::undefined());
+         }
+ 
+@@ -328,30 +326,27 @@ pub(super) fn click(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsR
+         |ctx, target, context| create_event_for_dom_event(ctx, &event, target, context),
+         &mut state,
+     );
+-    if !state.is_cancelled() {
+-        submit_dialog(&ctx, id, context);
+-    }
++    // A dialog form submits here, so the queued submission must not run too.
++    let handled = state.is_cancelled() || submit_dialog(&ctx, id, context);
+     {
+         let mut doc = ctx.doc.borrow_mut();
+         if doc.get_node(id).is_some() {
+-            doc.handle_dom_event(&mut event, state.is_cancelled());
++            doc.handle_dom_event(&mut event, handled);
+         }
+     }
+     ctx.state.borrow_mut().clicking.pop();
+     Ok(JsValue::undefined())
+ }
+ 
+-fn submit_dialog(ctx: &crate::state::DomCtx, id: NodeId, context: &mut Context) {
++fn submit_dialog(ctx: &crate::state::DomCtx, id: NodeId, context: &mut Context) -> bool {
+     let (form, chain, event) = {
+-        let doc = ctx.doc.borrow();
++        let mut doc = ctx.doc.borrow_mut();
+         let Some((form, _, _)) = doc.dialog_submission(id) else {
+-            return;
++            return false;
+         };
+-        let mut state = ctx.state.borrow_mut();
+-        if state.submitting.contains(&form) {
+-            return;
++        if !doc.begin_submission(form) {
++            return true;
+         }
+-        state.submitting.push(form);
+         let event = DomEvent::new(
+             form,
+             DomEventData::Submit(BlitzSubmitEvent {
+@@ -371,9 +366,9 @@ fn submit_dialog(ctx: &crate::state::DomCtx, id: NodeId, context: &mut Context)
+         |ctx, target, context| create_event_for_dom_event(ctx, &event, target, context),
+         &mut state,
+     );
+-    ctx.state.borrow_mut().submitting.pop();
++    ctx.doc.borrow_mut().end_submission(form);
+     if state.is_cancelled() {
+-        return;
++        return true;
+     }
+     // Listeners can remove the form, reparent the submitter, change its
+     // value, or switch to a method that would require navigation.
+@@ -386,6 +381,7 @@ fn submit_dialog(ctx: &crate::state::DomCtx, id: NodeId, context: &mut Context)
+     if let Some((dialog, value)) = submission {
+         super::dialog::close_dialog(ctx, dialog, value, context);
+     }
++    true
+ }
+ 
+ // === Focus ===
+diff --git a/packages/blitz-vibey-script/src/state.rs b/packages/blitz-vibey-script/src/state.rs
+index 050cdc8..324b0d9 100644
+--- a/packages/blitz-vibey-script/src/state.rs
++++ b/packages/blitz-vibey-script/src/state.rs
+@@ -79,7 +79,6 @@ pub(crate) struct RuntimeState {
+     pub node_wrappers: HashMap<NodeId, JsObject>,
+     /// Elements whose synchronous click activation is in progress.
+     pub clicking: Vec<NodeId>,
+-    pub submitting: Vec<NodeId>,
+     /// Dialogs dispatching their synchronous opening or closing event.
+     pub changing_dialogs: Vec<NodeId>,
+     /// Only dialogs whose return value has been set.
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 664314e..a93a8c7 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -1594,6 +1594,55 @@ fn submit_event_cancelable_in_js() {
+     assert!(nav.0.lock().unwrap().is_empty());
+ }
+ 
++#[test]
++fn scripted_clicks_submit_and_navigate() {
++    use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
++    use std::sync::{Arc, Mutex};
++
++    #[derive(Default)]
++    struct RecordingNav(Mutex<Vec<String>>);
++    impl NavigationProvider for RecordingNav {
++        fn navigate_to(&self, options: NavigationOptions) {
++            self.0.lock().unwrap().push(options.url.to_string());
++        }
++    }
++
++    let nav = Arc::new(RecordingNav::default());
++    let mut doc = ScriptDocument::from_html(
++        r#"
++        <a href="/link">Link</a>
++        <form action="/go"><button name="q" value="1"><span>Go</span></button></form>
++        <div id="out"></div>
++        <script>
++            let events = 0;
++            document.querySelector("form").addEventListener("submit", () => {
++                document.getElementById("out").textContent = ++events;
++                document.querySelector("span").click();
++            });
++            document.querySelector("a").click();
++            document.querySelector("button").click();
++            const form = document.createElement("form");
++            const button = form.appendChild(document.createElement("button"));
++            button.click();
++        </script>
++        "#,
++        DocumentConfig {
++            base_url: Some("https://example.com/".into()),
++            navigation_provider: Some(nav.clone()),
++            ..Default::default()
++        },
++    );
++    doc.execute_scripts();
++    doc.poll(None);
++
++    assert_eq!(doc.take_js_errors(), Vec::<String>::new());
++    assert_eq!(text_of_selector(&doc, "#out"), "1");
++    assert_eq!(
++        *nav.0.lock().unwrap(),
++        ["https://example.com/link", "https://example.com/go?q=1"]
++    );
++}
++
+ #[test]
+ fn beforeinput_event_is_exposed_as_input_event_and_cancelable() {
+     use blitz_traits::events::{BlitzKeyEvent, KeyState, UiEvent, UiEventData};

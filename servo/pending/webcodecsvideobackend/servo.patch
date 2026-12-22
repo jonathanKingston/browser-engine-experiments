@@ -1,0 +1,681 @@
+Subject: [PATCH] servo: Decode encoded video in the GStreamer backend
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 35a8f98536c7a4485e64992025c625ebb4a96c70..d7cd79d1402ff6966796de8123857c95ac1bcb5d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8912,6 +8912,7 @@ dependencies = [
+ name = "servo-media"
+ version = "0.9.0"
+ dependencies = [
++ "bytes",
+  "log",
+  "servo-base",
+  "servo-media-audio",
+@@ -8919,6 +8920,7 @@ dependencies = [
+  "servo-media-streams",
+  "servo-media-traits",
+  "servo-media-webrtc",
++ "servo-pixels",
+ ]
+ 
+ [[package]]
+@@ -8998,6 +9000,7 @@ version = "0.9.0"
+ dependencies = [
+  "byte-slice-cast",
+  "data-url",
++ "euclid",
+  "glib",
+  "glib-sys",
+  "gstreamer",
+@@ -9022,6 +9025,7 @@ dependencies = [
+  "servo-media-streams",
+  "servo-media-traits",
+  "servo-media-webrtc",
++ "servo-pixels",
+  "servo-webrtc",
+  "url",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index 1edfa0793432be094206b4a80c4302e37f5420a6..d5606d8fd80004f8a46c08099868e4fc13e0036e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -116,7 +116,7 @@ gstreamer-gl-x11 = "0.25"
+ gstreamer-play = "0.25"
+ gstreamer-sdp = "0.25"
+ gstreamer-sys = "0.25"
+-gstreamer-video = "0.25"
++gstreamer-video = { version = "0.25", features = ["v1_18"] }
+ gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
+ half = "2"
+ hashlink = "0.11"
+diff --git a/components/media/backends/gstreamer/Cargo.toml b/components/media/backends/gstreamer/Cargo.toml
+index 3249b17cc17fe19218295b7b2a7fbcd376c36050..e032b5fa6685d75a8069250c4b6bffada2a34eab 100644
+--- a/components/media/backends/gstreamer/Cargo.toml
++++ b/components/media/backends/gstreamer/Cargo.toml
+@@ -21,6 +21,7 @@ v1_28 = ["gstreamer/v1_28"]
+ [dependencies]
+ byte-slice-cast = { workspace = true }
+ data-url = { workspace = true }
++euclid = { workspace = true }
+ glib = { workspace = true }
+ glib-sys = { workspace = true }
+ gstreamer = { workspace = true }
+@@ -35,6 +36,7 @@ gstreamer-webrtc = { workspace = true }
+ log = { workspace = true }
+ malloc_size_of = { workspace = true }
+ malloc_size_of_derive = { workspace = true }
++pixels = { workspace = true }
+ servo-base = { workspace = true }
+ servo-media = { workspace = true }
+ servo-media-audio = { workspace = true }
+diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
+index b08659edce550008792d983984c7b8733d434a68..684434902244b64cfdee4e5997690fc687adb372 100644
+--- a/components/media/backends/gstreamer/lib.rs
++++ b/components/media/backends/gstreamer/lib.rs
+@@ -14,6 +14,7 @@ pub mod player;
+ mod registry_scanner;
+ mod render;
+ mod source;
++mod video_decoder;
+ pub mod webrtc;
+ 
+ use std::collections::HashMap;
+@@ -31,6 +32,7 @@ use log::warn;
+ use media_stream::GStreamerMediaStream;
+ use registry_scanner::GSTREAMER_REGISTRY_SCANNER;
+ use servo_base::generic_channel::GenericCallback;
++use servo_media::video_codec::{VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback};
+ use servo_media::{Backend, BackendDeInit, BackendInit, MediaInstanceError, SupportsMediaType};
+ use servo_media_audio::context::{AudioContext, AudioContextOptions};
+ use servo_media_audio::decoder::AudioDecoder;
+@@ -304,6 +306,20 @@ impl Backend for GStreamerBackend {
+         SupportsMediaType::No
+     }
+ 
++    fn is_video_decoder_supported(&self, config: &VideoDecoderConfig) -> bool {
++        video_decoder::find_decoder(config).is_some()
++    }
++
++    fn create_video_decoder(
++        &self,
++        config: &VideoDecoderConfig,
++        output: VideoDecoderOutputCallback,
++    ) -> Option<Box<dyn VideoDecoder>> {
++        Some(Box::new(video_decoder::GStreamerVideoDecoder::new(
++            config, output,
++        )?))
++    }
++
+     fn set_capture_mocking(&self, mock: bool) {
+         self.capture_mocking.store(mock, Ordering::Release)
+     }
+diff --git a/components/media/backends/gstreamer/video_decoder.rs b/components/media/backends/gstreamer/video_decoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6d1859d8f97e2e3030043a984c21c699d36c1e3
+--- /dev/null
++++ b/components/media/backends/gstreamer/video_decoder.rs
+@@ -0,0 +1,425 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::mpsc::{self, Receiver, Sender};
++use std::sync::{Arc, Mutex};
++use std::thread;
++
++use euclid::default::{Rect, Size2D};
++use gstreamer::prelude::*;
++use gstreamer_app::{AppSink, AppSinkCallbacks};
++use gstreamer_video::{VideoColorimetry, VideoFormat, VideoInfo, VideoMeta};
++use log::warn;
++use pixels::{
++    CombinedBufferLayout, VideoColorPrimaries, VideoColorSpace, VideoFrameData,
++    VideoMatrixCoefficients, VideoPixelFormat, VideoPlaneLayout, VideoTransferCharacteristics,
++};
++use servo_media::video_codec::{
++    DecodedVideoFrame, EncodedVideoChunk, HardwareAcceleration, VideoCodec, VideoCodecDoneCallback,
++    VideoCodecError, VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback,
++};
++
++/// The formats that decoders can output, and what they are in WebCodecs. GBR has the matrix
++/// coefficients that make it the same as 4:4:4 Y'CbCr.
++const FORMATS: [(VideoFormat, VideoPixelFormat); 13] = [
++    (VideoFormat::I420, VideoPixelFormat::I420),
++    (VideoFormat::Nv12, VideoPixelFormat::NV12),
++    (VideoFormat::Y42b, VideoPixelFormat::I422),
++    (VideoFormat::Y444, VideoPixelFormat::I444),
++    (VideoFormat::Gbr, VideoPixelFormat::I444),
++    (VideoFormat::I42010le, VideoPixelFormat::I420P10),
++    (VideoFormat::I42210le, VideoPixelFormat::I422P10),
++    (VideoFormat::Y44410le, VideoPixelFormat::I444P10),
++    (VideoFormat::Gbr10le, VideoPixelFormat::I444P10),
++    (VideoFormat::I42012le, VideoPixelFormat::I420P12),
++    (VideoFormat::I42212le, VideoPixelFormat::I422P12),
++    (VideoFormat::Y44412le, VideoPixelFormat::I444P12),
++    (VideoFormat::Gbr12le, VideoPixelFormat::I444P12),
++];
++
++/// The name of the caps that carry the timestamp and duration of a chunk to its frame.
++const TIMESTAMP_CAPS: &str = "timestamp/x-webcodecs";
++
++/// The caps of the raw video whose format satisfies `filter`.
++fn raw_caps(filter: impl Fn(VideoPixelFormat) -> bool) -> gstreamer::Caps {
++    let formats = FORMATS
++        .iter()
++        .filter(|(_, format)| filter(*format))
++        .map(|(format, _)| format.to_str());
++    gstreamer::Caps::builder("video/x-raw")
++        .field("format", gstreamer::List::new(formats))
++        .build()
++}
++
++fn encoded_caps(codec: VideoCodec) -> gstreamer::Caps {
++    match codec {
++        VideoCodec::Vp8 => gstreamer::Caps::new_empty_simple("video/x-vp8"),
++        VideoCodec::Vp9 => gstreamer::Caps::new_empty_simple("video/x-vp9"),
++        VideoCodec::Av1 => gstreamer::Caps::builder("video/x-av1")
++            .field("stream-format", "obu-stream")
++            .field("alignment", "tu")
++            .build(),
++    }
++}
++
++/// Returns the best installed decoder for `config`, if there is one.
++pub(crate) fn find_decoder(config: &VideoDecoderConfig) -> Option<gstreamer::ElementFactory> {
++    let input = encoded_caps(config.codec);
++    let output = raw_caps(|format| {
++        format == config.format ||
++            (format, config.format) == (VideoPixelFormat::NV12, VideoPixelFormat::I420)
++    });
++    // These are sorted by rank, and the first of the preferred ones is returned.
++    gstreamer::ElementFactory::factories_with_type(
++        gstreamer::ElementFactoryType::DECODER | gstreamer::ElementFactoryType::MEDIA_VIDEO,
++        gstreamer::Rank::MARGINAL,
++    )
++    .into_iter()
++    .filter(|factory| factory.can_sink_all_caps(&input) && factory.can_src_any_caps(&output))
++    .min_by_key(|factory| {
++        let is_hardware = factory.has_type(gstreamer::ElementFactoryType::HARDWARE);
++        match config.hardware_acceleration {
++            HardwareAcceleration::NoPreference => false,
++            HardwareAcceleration::PreferHardware => !is_hardware,
++            HardwareAcceleration::PreferSoftware => is_hardware,
++        }
++    })
++}
++
++enum Request {
++    Decode(EncodedVideoChunk, VideoCodecDoneCallback),
++    Flush(VideoCodecDoneCallback),
++}
++
++/// Sends requests to a thread that owns the pipeline, because creating, using and destroying it
++/// all take a while.
++pub(crate) struct GStreamerVideoDecoder {
++    requests: Sender<Request>,
++}
++
++impl GStreamerVideoDecoder {
++    pub(crate) fn new(
++        config: &VideoDecoderConfig,
++        output: VideoDecoderOutputCallback,
++    ) -> Option<Self> {
++        let factory = find_decoder(config)?;
++        let config = *config;
++        let (requests, receiver) = mpsc::channel();
++        thread::Builder::new()
++            .name("VideoDecoder".to_owned())
++            .spawn(move || run(factory, config, output, receiver))
++            .inspect_err(|error| warn!("Failed to start a video decoder thread: {error}"))
++            .ok()?;
++        Some(Self { requests })
++    }
++}
++
++impl VideoDecoder for GStreamerVideoDecoder {
++    // The thread only stops receiving after it reported an error.
++
++    fn decode(&self, chunk: EncodedVideoChunk, done: VideoCodecDoneCallback) {
++        let _ = self.requests.send(Request::Decode(chunk, done));
++    }
++
++    fn flush(&self, done: VideoCodecDoneCallback) {
++        let _ = self.requests.send(Request::Flush(done));
++    }
++}
++
++/// Runs requests until the [`GStreamerVideoDecoder`] is dropped or there is an error.
++fn run(
++    factory: gstreamer::ElementFactory,
++    config: VideoDecoderConfig,
++    output: VideoDecoderOutputCallback,
++    requests: Receiver<Request>,
++) {
++    let output = Arc::new(Mutex::new(output));
++    let mut pipeline = DecoderPipeline::new(&factory, &config, output.clone());
++    for request in requests {
++        let (result, done) = match (&mut pipeline, request) {
++            (Ok(pipeline), Request::Decode(chunk, done)) => (pipeline.decode(chunk), done),
++            (Ok(pipeline), Request::Flush(done)) => (pipeline.flush(), done),
++            (Err(error), Request::Decode(_, done) | Request::Flush(done)) => {
++                (Err(error.clone()), done)
++            },
++        };
++        let failed = result.is_err();
++        if let Err(error) = result {
++            warn!("Video decoder failed: {}", error.0);
++            output.lock().unwrap()(Err(error));
++        }
++        done();
++        if failed {
++            return;
++        }
++    }
++}
++
++/// A decoder element, and the `appsink` that receives its output.
++///
++/// There is no `appsrc`: chunks are pushed into the decoder by the thread that owns this. When that
++/// returns, the decoder is done with the chunk, and any error is known.
++struct DecoderPipeline {
++    pipeline: gstreamer::Pipeline,
++    bus: gstreamer::Bus,
++    /// The pad that is linked to the decoder.
++    source: gstreamer::Pad,
++    /// How many chunks were decoded so far.
++    chunk_count: u64,
++}
++
++impl DecoderPipeline {
++    fn new(
++        factory: &gstreamer::ElementFactory,
++        config: &VideoDecoderConfig,
++        output: Arc<Mutex<VideoDecoderOutputCallback>>,
++    ) -> Result<Self, VideoCodecError> {
++        let decoder = factory.create().build().map_err(to_error)?;
++        // Fail instead of skipping chunks that cannot be decoded.
++        if decoder.has_property("max-errors") {
++            decoder.set_property_from_str("max-errors", "0");
++        }
++        if config.optimize_for_latency {
++            // Do not decode several frames in parallel. These are for dav1d and FFmpeg.
++            for (name, value) in [("max-frame-delay", "1"), ("thread-type", "slice")] {
++                if decoder.has_property(name) {
++                    decoder.set_property_from_str(name, value);
++                }
++            }
++        }
++
++        // If the sink waits to preroll, which is the default for `async`, repeated flushes hang.
++        let sink = AppSink::builder()
++            .async_(false)
++            .sync(false)
++            .qos(false)
++            .caps(&raw_caps(|_| true))
++            .callbacks(
++                AppSinkCallbacks::builder()
++                    .new_sample(move |sink| {
++                        let sample = sink
++                            .pull_sample()
++                            .map_err(|_| gstreamer::FlowError::Flushing)?;
++                        let Some(frame) = frame_from_sample(&sample) else {
++                            gstreamer::element_error!(
++                                sink,
++                                gstreamer::StreamError::Format,
++                                ["Unexpected output: {:?}", sample]
++                            );
++                            return Err(gstreamer::FlowError::Error);
++                        };
++                        output.lock().unwrap()(Ok(frame));
++                        Ok(gstreamer::FlowSuccess::Ok)
++                    })
++                    .build(),
++            )
++            .build();
++
++        let pipeline = gstreamer::Pipeline::new();
++        pipeline
++            .add_many([&decoder, sink.upcast_ref()])
++            .map_err(to_error)?;
++        decoder.link(&sink).map_err(to_error)?;
++
++        let source = gstreamer::Pad::new(gstreamer::PadDirection::Src);
++        source.set_active(true).map_err(to_error)?;
++        let decoder_sink = decoder
++            .static_pad("sink")
++            .ok_or_else(|| VideoCodecError("The decoder has no sink pad".to_owned()))?;
++        source.link(&decoder_sink).map_err(to_error)?;
++
++        let bus = pipeline.bus().expect("Pipelines always have a bus");
++        let this = Self {
++            pipeline,
++            bus,
++            source,
++            chunk_count: 0,
++        };
++        this.pipeline
++            .set_state(gstreamer::State::Playing)
++            .map_err(to_error)?;
++        this.push_event(gstreamer::event::StreamStart::new("webcodecs"))?;
++        this.push_event(gstreamer::event::Caps::new(&encoded_caps(config.codec)))?;
++        this.push_segment()?;
++        Ok(this)
++    }
++
++    fn decode(&mut self, chunk: EncodedVideoChunk) -> Result<(), VideoCodecError> {
++        // Decoders ignore these.
++        if chunk.data.is_empty() {
++            return Err(VideoCodecError("The chunk is empty".to_owned()));
++        }
++
++        // GStreamer cannot represent every timestamp, and some decoders change timestamps that do
++        // not increase. Use a made-up one, and attach the one of the chunk as metadata, which
++        // decoders copy to the frame.
++        let timestamp = gstreamer::Caps::builder(TIMESTAMP_CAPS)
++            .field("timestamp", chunk.timestamp)
++            .field_if_some("duration", chunk.duration)
++            .build();
++        let mut buffer = gstreamer::Buffer::from_slice(chunk.data);
++        {
++            let buffer = buffer.get_mut().expect("This is the only reference");
++            buffer.set_pts(gstreamer::ClockTime::from_mseconds(self.chunk_count));
++            gstreamer::ReferenceTimestampMeta::add(
++                buffer,
++                &timestamp,
++                gstreamer::ClockTime::ZERO,
++                gstreamer::ClockTime::NONE,
++            );
++            if !chunk.is_key {
++                buffer.set_flags(gstreamer::BufferFlags::DELTA_UNIT);
++            }
++        }
++        self.chunk_count += 1;
++
++        let result = self.source.push(buffer);
++        self.check_bus()?;
++        result.map(|_| ()).map_err(to_error)
++    }
++
++    fn flush(&mut self) -> Result<(), VideoCodecError> {
++        // Decoders output everything before they let this event through.
++        self.push_event(gstreamer::event::Eos::new())?;
++
++        // Make the pipeline accept data again.
++        self.push_event(gstreamer::event::FlushStart::new())?;
++        self.push_event(gstreamer::event::FlushStop::new(true))?;
++        self.push_segment()
++    }
++
++    fn push_segment(&self) -> Result<(), VideoCodecError> {
++        self.push_event(gstreamer::event::Segment::new(
++            &gstreamer::FormattedSegment::<gstreamer::ClockTime>::new(),
++        ))
++    }
++
++    fn push_event(&self, event: gstreamer::Event) -> Result<(), VideoCodecError> {
++        let event_type = event.type_();
++        let handled = self.source.push_event(event);
++        self.check_bus()?;
++        if !handled {
++            return Err(VideoCodecError(format!(
++                "The decoder did not handle {event_type:?}"
++            )));
++        }
++        Ok(())
++    }
++
++    /// Empties the bus, and returns the first error in it.
++    fn check_bus(&self) -> Result<(), VideoCodecError> {
++        let mut result = Ok(());
++        while let Some(message) = self.bus.pop() {
++            if let gstreamer::MessageView::Error(error) = message.view() &&
++                result.is_ok()
++            {
++                result = Err(to_error(error.error()));
++            }
++        }
++        result
++    }
++}
++
++impl Drop for DecoderPipeline {
++    fn drop(&mut self) {
++        if let Err(error) = self.pipeline.set_state(gstreamer::State::Null) {
++            warn!("Failed to stop a video decoder: {error}");
++        }
++    }
++}
++
++fn to_error(error: impl ToString) -> VideoCodecError {
++    VideoCodecError(error.to_string())
++}
++
++/// Copies the picture of `sample`. Returns `None` if it is not what the caps say.
++fn frame_from_sample(sample: &gstreamer::Sample) -> Option<DecodedVideoFrame> {
++    let info = VideoInfo::from_caps(sample.caps()?).ok()?;
++    let format = FORMATS
++        .iter()
++        .find(|(format, _)| *format == info.format())
++        .map(|(_, format)| *format)?;
++    let buffer = sample.buffer()?;
++
++    let video_meta = buffer.meta::<VideoMeta>();
++    let (offsets, strides) = match &video_meta {
++        Some(meta) => (meta.offset(), meta.stride()),
++        None => (info.offset(), info.stride()),
++    };
++    let planes = offsets
++        .iter()
++        .zip(strides)
++        .map(|(offset, stride)| {
++            Some(VideoPlaneLayout {
++                offset: (*offset).try_into().ok()?,
++                stride: (*stride).try_into().ok()?,
++            })
++        })
++        .collect::<Option<Vec<_>>>()?;
++    let rect = Rect::from_size(Size2D::new(info.width(), info.height()));
++    let layout = CombinedBufferLayout::new(format, rect, Some(&planes))?;
++    let pixels = buffer.map_readable().ok()?;
++    if pixels.len() < layout.allocation_size() as usize {
++        return None;
++    }
++
++    let timestamp = buffer
++        .iter_meta::<gstreamer::ReferenceTimestampMeta>()
++        .filter_map(|meta| meta.reference_owned().structure(0).map(|s| s.to_owned()))
++        .find(|structure| structure.name() == TIMESTAMP_CAPS)?;
++    Some(DecodedVideoFrame {
++        data: VideoFrameData::from_buffer(
++            &pixels,
++            format,
++            &layout,
++            rect,
++            color_space(&info.colorimetry()),
++        )?,
++        timestamp: timestamp.get("timestamp").ok()?,
++        duration: timestamp.get_optional("duration").ok()?,
++    })
++}
++
++/// If the encoded data does not describe its colors, then this is a guess that GStreamer makes from
++/// the size of the picture.
++fn color_space(colorimetry: &VideoColorimetry) -> VideoColorSpace {
++    use gstreamer_video::{
++        VideoColorMatrix as Matrix, VideoColorPrimaries as Primaries, VideoColorRange as Range,
++        VideoTransferFunction as Transfer,
++    };
++    VideoColorSpace {
++        primaries: match colorimetry.primaries() {
++            Primaries::Bt709 => Some(VideoColorPrimaries::Bt709),
++            Primaries::Bt470bg => Some(VideoColorPrimaries::Bt470bg),
++            Primaries::Smpte170m => Some(VideoColorPrimaries::Smpte170m),
++            Primaries::Bt2020 => Some(VideoColorPrimaries::Bt2020),
++            Primaries::Smpteeg432 => Some(VideoColorPrimaries::Smpte432),
++            _ => None,
++        },
++        transfer: match colorimetry.transfer() {
++            // The transfer functions of BT.2020 are the one of BT.709, with more precision.
++            Transfer::Bt709 | Transfer::Bt202010 | Transfer::Bt202012 => {
++                Some(VideoTransferCharacteristics::Bt709)
++            },
++            Transfer::Bt601 => Some(VideoTransferCharacteristics::Smpte170m),
++            Transfer::Srgb => Some(VideoTransferCharacteristics::Iec6196621),
++            Transfer::Gamma10 => Some(VideoTransferCharacteristics::Linear),
++            Transfer::Smpte2084 => Some(VideoTransferCharacteristics::Pq),
++            Transfer::AribStdB67 => Some(VideoTransferCharacteristics::Hlg),
++            _ => None,
++        },
++        matrix: match colorimetry.matrix() {
++            Matrix::Rgb => Some(VideoMatrixCoefficients::Rgb),
++            Matrix::Bt709 => Some(VideoMatrixCoefficients::Bt709),
++            Matrix::Bt601 => Some(VideoMatrixCoefficients::Smpte170m),
++            Matrix::Bt2020 => Some(VideoMatrixCoefficients::Bt2020Ncl),
++            _ => None,
++        },
++        full_range: match colorimetry.range() {
++            Range::Range0_255 => Some(true),
++            Range::Range16_235 => Some(false),
++            _ => None,
++        },
++    }
++}
+diff --git a/components/media/servo-media/Cargo.toml b/components/media/servo-media/Cargo.toml
+index 4fa69e700e8a66355d870952084be0a5bc47aa9c..a344c2deb9a2b7001d51c24386416d0b305598fa 100644
+--- a/components/media/servo-media/Cargo.toml
++++ b/components/media/servo-media/Cargo.toml
+@@ -14,7 +14,9 @@ name = "servo_media"
+ path = "lib.rs"
+ 
+ [dependencies]
++bytes = { workspace = true }
+ log = { workspace = true }
++pixels = { workspace = true }
+ servo-base = { workspace = true }
+ servo-media-audio = { workspace = true }
+ servo-media-player = { workspace = true }
+diff --git a/components/media/servo-media/lib.rs b/components/media/servo-media/lib.rs
+index a7d10a54fc587c9aedf050fedaebc55e5516c485..534071ca1bd99e87c5331f5fc898c76283e3db33 100644
+--- a/components/media/servo-media/lib.rs
++++ b/components/media/servo-media/lib.rs
+@@ -8,6 +8,8 @@ pub extern crate servo_media_streams as streams;
+ pub extern crate servo_media_traits as traits;
+ pub extern crate servo_media_webrtc as webrtc;
+ 
++pub mod video_codec;
++
+ use std::ops::Deref;
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::Instant;
+@@ -25,6 +27,7 @@ use streams::device_monitor::MediaDeviceMonitor;
+ use streams::registry::MediaStreamId;
+ use streams::{MediaOutput, MediaSocket, MediaStreamType};
+ pub use traits::*;
++use video_codec::{VideoDecoder, VideoDecoderConfig, VideoDecoderOutputCallback};
+ use webrtc::{WebRtcController, WebRtcSignaller};
+ 
+ pub struct ServoMedia(Box<dyn Backend>);
+@@ -69,6 +72,19 @@ pub trait Backend: Send + Sync {
+     ) -> Result<Arc<Mutex<AudioContext>>, AudioSinkError>;
+     fn create_webrtc(&self, signaller: Box<dyn WebRtcSignaller>) -> WebRtcController;
+     fn can_play_type(&self, media_type: &str) -> SupportsMediaType;
++    /// Whether [`Backend::create_video_decoder`] can return a decoder for the given configuration.
++    fn is_video_decoder_supported(&self, _config: &VideoDecoderConfig) -> bool {
++        false
++    }
++    /// Create a decoder for encoded chunks of video, without a container.
++    /// Returns `None` if the configuration is not supported.
++    fn create_video_decoder(
++        &self,
++        _config: &VideoDecoderConfig,
++        _output: VideoDecoderOutputCallback,
++    ) -> Option<Box<dyn VideoDecoder>> {
++        None
++    }
+     fn set_capture_mocking(&self, _mock: bool) {}
+     /// Allow muting/unmuting the media instances associated with the given client context identifier.
+     /// Backend implementations are responsible for keeping a match between client contexts
+diff --git a/components/media/servo-media/video_codec.rs b/components/media/servo-media/video_codec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..56b40508612f7fe6d8592c238f0f63965c32fdfb
+--- /dev/null
++++ b/components/media/servo-media/video_codec.rs
+@@ -0,0 +1,77 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The interface of the video codecs that [WebCodecs](https://www.w3.org/TR/webcodecs/) uses.
++//! They work in the background: nothing here waits for a codec.
++
++use bytes::Bytes;
++use pixels::{VideoFrameData, VideoPixelFormat};
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum VideoCodec {
++    Vp8,
++    Vp9,
++    Av1,
++}
++
++/// <https://www.w3.org/TR/webcodecs/#enumdef-hardwareacceleration>
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum HardwareAcceleration {
++    NoPreference,
++    PreferHardware,
++    PreferSoftware,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct VideoDecoderConfig {
++    pub codec: VideoCodec,
++    /// The chroma subsampling and bit depth that the decoder must support. What it outputs depends
++    /// on the encoded data.
++    pub format: VideoPixelFormat,
++    pub hardware_acceleration: HardwareAcceleration,
++    /// Whether to output frames as early as possible, even if it makes decoding slower.
++    pub optimize_for_latency: bool,
++}
++
++#[derive(Clone, Debug)]
++pub struct EncodedVideoChunk {
++    pub is_key: bool,
++    pub timestamp: i64,
++    pub duration: Option<u64>,
++    pub data: Bytes,
++}
++
++#[derive(Clone, Debug)]
++pub struct DecodedVideoFrame {
++    pub data: VideoFrameData,
++    /// The timestamp of the chunk that this frame was decoded from.
++    pub timestamp: i64,
++    /// The duration of the chunk that this frame was decoded from.
++    pub duration: Option<u64>,
++}
++
++/// Explains why a codec failed.
++#[derive(Clone, Debug)]
++pub struct VideoCodecError(pub String);
++
++/// Receives the frames in presentation order. An error is always the last call.
++///
++/// This is called from the threads of the codec, so it should return quickly.
++pub type VideoDecoderOutputCallback =
++    Box<dyn Fn(Result<DecodedVideoFrame, VideoCodecError>) + Send>;
++
++/// Called when the codec is done with a request, after the callback for any output or error that the
++/// request caused. After an error, this is dropped for the remaining requests, without calling it.
++pub type VideoCodecDoneCallback = Box<dyn FnOnce() + Send>;
++
++/// Requests are run in order. Dropping this releases the decoder, once it is done with the requests
++/// that it already has.
++pub trait VideoDecoder: Send {
++    /// Start decoding `chunk`. The frame can be output after `done` is called, if the decoder needs
++    /// more chunks before it can output it.
++    fn decode(&self, chunk: EncodedVideoChunk, done: VideoCodecDoneCallback);
++
++    /// Output all of the remaining frames. The next chunk must be a key chunk.
++    fn flush(&self, done: VideoCodecDoneCallback);
++}
