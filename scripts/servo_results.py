@@ -84,7 +84,8 @@ def load_pair(previous, stage, inventory, path=None):
     return before, after
 
 
-def summary(name, before, after, priority):
+def transitions(before, after, priority):
+    """Count the URLs, assertions and crashes that changed, by direction."""
     delta = Counter()
     for test, _, occurrence, left, right in changes(before, after):
         for status, direction in ((left, "-"), (right, "+")):
@@ -94,6 +95,11 @@ def summary(name, before, after, priority):
                 delta[("sub" if occurrence else "url") + direction] += 1
                 if not occurrence and test in priority:
                     delta["priority" + direction] += 1
+    return delta
+
+
+def summary(name, before, after, priority):
+    delta = transitions(before, after, priority)
 
     def support(rows):
         return score(rows.keys(), {test for test, row in rows.items() if row[0] == "PASS"})

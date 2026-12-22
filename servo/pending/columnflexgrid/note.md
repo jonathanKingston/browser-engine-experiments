@@ -1,0 +1,1 @@
+**Break flex, grid and grid lanes containers across columns.** Flex lines and grid rows break between their items or inside them. Columns of flex items and grid lanes continue independently. Tracks and flexible sizes are not computed again after a break.

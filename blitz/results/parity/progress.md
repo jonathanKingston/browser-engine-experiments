@@ -19,8 +19,9 @@ The priority column counts URLs both Chrome Stable and Safari Stable pass. The b
 | geometry | 24,359 / 45,540 (53.49%) | 27,096 / 61,387 (44.14%) | 27,587 / 68,026 (40.55%) | 177 | 2 | 3,246 | 0 | 2,210 |
 | vector | 24,703 / 45,540 (54.24%) | 27,462 / 61,387 (44.74%) | 27,955 / 68,026 (41.09%) | 373 | 5 | 3,249 | 0 | 2,211 |
 | vertical | 25,169 / 45,540 (55.27%) | 27,946 / 61,387 (45.52%) | 28,440 / 68,026 (41.81%) | 496 | 11 | 3,249 | 0 | 2,211 |
+| panics | 25,169 / 45,540 (55.27%) | 27,946 / 61,387 (45.52%) | 28,440 / 68,026 (41.81%) | 0 | 0 | 3,249 | 0 | 2,211 |
 
-## Latest full run (vertical)
+## Latest full run (panics)
 
 Each column counts that engine’s passes on the same URLs. The [789 areas](areas.csv) include the same browser counts.
 

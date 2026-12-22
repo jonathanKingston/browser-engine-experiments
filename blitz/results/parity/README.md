@@ -10,7 +10,7 @@ The [0020 candidate](../candidates/stages.csv) uses the original column sizing a
 
 Those follow-ups recover the five original losses but lose **14 other URLs** and **two assertions**. Ten URL losses concern table layout, three involve counters or calculated integers, and one concerns forced colors. Both assertions come from the same table baseline test.
 
-The combined replay starts at `fixes` and applies the batches below in [run order](runs.csv). Each step has its own focused tests. Full runs keep the same URLs throughout.
+The combined replay starts at `fixes` and applies the batches below in [run order](runs.csv). Each step has its own focused tests. Full runs keep the same URLs throughout. Batches in [pending.csv](pending.csv) come last and have no full run yet.
 
 | Batch | What the report covers |
 |---|---|
@@ -26,6 +26,7 @@ The combined replay starts at `fixes` and applies the batches below in [run orde
 | [geometry](geometry/README.md) | Sticky positioning, client rectangles and 3D transforms |
 | [vector](vector/README.md) | Inline SVG units, viewports, transform boxes, paint and attribute namespaces |
 | [vertical](vertical/README.md) | Vertical text, bidirectional runs, CSSOM coordinates, form controls and flex sizing |
+| [panics](panics/README.md) | Panics in hidden subtrees, wide tables, canvas blurs and anchors |
 | [followups](followups/README.md) | Corrections to earlier patches, with focused results only |
 
 ## Which failures to work on
@@ -55,4 +56,4 @@ To rebuild any pass list, fetch the corresponding `raw_results_url` from [browse
 
 The first two checkpoints reuse the [0020](../full/0020.json.gz) and [coverage](../coverage/full.json.gz) reports. Later checkpoints store only changed rows with all their ordered assertions. The [run list](runs.csv) records the engine tree and digest of the entire reconstructed report, ignoring timings and diagnostics. In the losses file, occurrence zero denotes the URL and positive indices distinguish duplicate assertion names. A blank status marks an absent assertion.
 
-After testing a batch, `python3 scripts/parity.py --add STAGE TREE REPORT` checks the pins and URL set, appends the run and regenerates the tables. Use a full report here. Keep focused results with the patches they exercise.
+After testing a batch, `python3 scripts/parity.py --add STAGE TREE REPORT` checks the pins and URL set, appends the run and regenerates the tables. If the batch was in [pending.csv](pending.csv), delete its row there. Use a full report here. Keep focused results with the patches they exercise.

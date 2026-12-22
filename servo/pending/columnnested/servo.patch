@@ -1,0 +1,962 @@
+Subject: [PATCH] servo: Continue nested multicol containers in the next outer column
+
+diff --git a/components/layout/flow/columns.rs b/components/layout/flow/columns.rs
+index 95969d7048432b4422ea019d5d42c70aae760374..95ef90a19fe3d288a6aaa10991b11e47b819f8ac 100644
+--- a/components/layout/flow/columns.rs
++++ b/components/layout/flow/columns.rs
+@@ -4,6 +4,8 @@
+ 
+ //! Multi-column layout for block formatting contexts.
+ 
++use std::sync::Arc;
++
+ use app_units::Au;
+ use malloc_size_of_derive::MallocSizeOf;
+ use smallvec::SmallVec;
+@@ -13,7 +15,7 @@ use style::values::computed::{ColumnCount, ColumnFill, ColumnSpan, ColumnWrap};
+ use style::values::generics::length::LengthPercentageOrNormal;
+ 
+ use super::float::{Clear, SequentialLayoutState};
+-use super::fragmentation::{BreakTree, MAX_COLUMNS};
++use super::fragmentation::{BreakTree, ColumnFlow, MAX_COLUMNS};
+ use super::{
+     BlockContainer, BlockLevelBox, CollapsibleWithParentStartMargin, layout_block_level_children,
+ };
+@@ -102,6 +104,9 @@ pub(crate) struct Columns {
+     wrap: bool,
+     row_gap: Au,
+     pub rows: SmallVec<[ColumnRow; 1]>,
++    /// The original content, for use by an outer multicol container.
++    #[conditional_malloc_size_of]
++    pub flows: Vec<Arc<ColumnFlow>>,
+ }
+ 
+ fn gap(style: &ComputedValues, basis: Au) -> f64 {
+@@ -133,6 +138,10 @@ pub(crate) fn intrinsic_sizes(style: &ComputedValues, sizes: ContentSizes) -> Co
+     }
+ }
+ 
++pub(super) fn inline_offset(index: i32, stride: f64) -> Au {
++    Au::from_f64_px(f64::from(index) * stride)
++}
++
+ impl Columns {
+     /// <https://drafts.csswg.org/css-multicol-1/#pseudo-algorithm>
+     pub(super) fn new(style: &ComputedValues, cb: &ContainingBlock) -> Option<Box<Self>> {
+@@ -183,6 +192,7 @@ impl Columns {
+             wrap,
+             row_gap,
+             rows: SmallVec::new(),
++            flows: Vec::new(),
+         }))
+     }
+ 
+@@ -310,6 +320,14 @@ impl Columns {
+             let row_baselines = result.baselines.offset(offset);
+             baselines.first = baselines.first.or(row_baselines.first);
+             baselines.last = row_baselines.last.or(baselines.last);
++            let pieces = fragments.0.len()..fragments.0.len() + result.fragments.0.len();
++            if spanning && !self.wrap {
++                self.flows
++                    .push(Arc::new(ColumnFlow::spanners(offset, height, pieces)));
++            } else if let Some(flow) = self.flows.last_mut().and_then(Arc::get_mut) {
++                flow.start = offset;
++                flow.pieces = pieces;
++            }
+             for mut child in result.fragments.0 {
+                 child.logical_rect.start_corner.block += offset;
+                 fragments.0.push(child);
+@@ -328,7 +346,16 @@ impl Columns {
+     }
+ 
+     pub(crate) fn inline_offset(&self, index: i32) -> Au {
+-        Au::from_f64_px(f64::from(index) * self.stride)
++        inline_offset(index, self.stride)
++    }
++
++    /// The columns in one of the pieces of this multicol container.
++    pub(super) fn with_rows(&self, rows: SmallVec<[ColumnRow; 1]>) -> Self {
++        Self {
++            rows,
++            flows: Vec::new(),
++            ..self.clone()
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/css-multicol-2/#cwr>
+@@ -435,6 +462,20 @@ impl Columns {
+         };
+         layout.baselines.first = locate(layout.baselines.first);
+         layout.baselines.last = locate(layout.baselines.last);
++        if !self.wrap {
++            self.flows.push(Arc::new(ColumnFlow {
++                start: Au::zero(),
++                size: height,
++                pieces: 0..layout.fragments.0.len(),
++                count: self.count.min(MAX_COLUMNS),
++                stride: self.stride,
++                balance,
++                limited,
++                tree,
++                fragments,
++                moved: broken.moved,
++            }));
++        }
+         self.record_rows(used, height, broken.last, last)
+     }
+ }
+diff --git a/components/layout/flow/fragmentation.rs b/components/layout/flow/fragmentation.rs
+index 7eb284f6b2b451e5ce351258a26cab66247c6100..89856cad949a494523eb14e99e64c0485b14254a 100644
+--- a/components/layout/flow/fragmentation.rs
++++ b/components/layout/flow/fragmentation.rs
+@@ -23,6 +23,7 @@ use std::sync::Arc;
+ 
+ use app_units::Au;
+ use layout_api::WritingModeExt;
++use malloc_size_of_derive::MallocSizeOf;
+ use rustc_hash::FxHashMap;
+ use smallvec::SmallVec;
+ use style::Zero;
+@@ -44,6 +45,7 @@ use style::values::specified::{Contain, Overflow};
+ use stylo_atoms::Atom;
+ use taffy::{AbsoluteAxis, DetailedGridLanesInfo, DetailedGridTracksInfo};
+ 
++use super::columns::{ColumnRow, inline_offset};
+ use crate::cell::ArcRefCell;
+ use crate::flexbox::{FlexLine, FlexLines};
+ use crate::fragment_tree::{
+@@ -63,6 +65,10 @@ pub(super) const MAX_COLUMNS: i32 = 1000;
+ /// Use fewer columns when that would create more pieces than this.
+ const MAX_PIECES: usize = 20_000;
+ 
++/// Each level of nested columns has to balance at every height that the
++/// outer ones try. Deeper levels stay in one piece.
++const MAX_NESTING: usize = 2;
++
+ /// <https://drafts.csswg.org/css-break-3/#break-between>
+ #[derive(Clone, Copy, Debug, Default, PartialEq)]
+ enum Break {
+@@ -138,6 +144,9 @@ enum Arrangement {
+     /// Flex lines, grid rows and table rows. The items of each row are
+     /// parallel flows, and the next row starts after all of them.
+     Rows(Vec<Row>),
++    /// A row of columns in a nested multicol container.
++    /// The block positions of its content start again from zero.
++    Columns(Arc<ColumnFlow>),
+ }
+ 
+ #[derive(Debug)]
+@@ -217,6 +226,8 @@ struct Node {
+     table_part: Option<TablePart>,
+     /// The height that no break can reduce.
+     unbreakable: Au,
++    /// The levels of nested multicol containers.
++    nesting: usize,
+     /// The last sibling that should stay in the same column.
+     keep: usize,
+     /// Whether only `orphans` and `widows` keep a line with the next one.
+@@ -269,6 +280,7 @@ impl Node {
+             monolithic: true,
+             table_part: None,
+             unbreakable: size,
++            nesting: 0,
+             keep: index,
+             prefers_next: false,
+             tracks: 0..1,
+@@ -540,6 +552,7 @@ impl Node {
+                 }
+                 result
+             },
++            Arrangement::Columns(flow) => flow.tree.root.first_needed(capacity),
+             Arrangement::Rows(rows) => {
+                 let first = rows.first()?;
+                 let gap = first.start - self.content_start();
+@@ -690,7 +703,9 @@ struct Region {
+     end: Au,
+     /// The last column that content can continue in.
+     last: i32,
+-    /// The columns from here on can be shorter.
++    /// A nested multicol container can start and end part of the way through
++    /// the outer columns. Its first and last rows of columns are shorter.
++    first_row: Option<(i32, Au)>,
+     last_row: Option<(i32, Au)>,
+     /// Whether this is to find out which height the content prefers.
+     balancing: bool,
+@@ -702,12 +717,18 @@ impl Region {
+             start: Au::zero(),
+             end: height,
+             last: MAX_COLUMNS,
++            first_row: None,
+             last_row: None,
+             balancing: false,
+         }
+     }
+ 
+     fn end(&self, column: i32) -> Au {
++        if let Some((columns, end)) = self.first_row &&
++            column < columns
++        {
++            return end;
++        }
+         match self.last_row {
+             Some((start, end)) if column >= start => end,
+             _ => self.end,
+@@ -725,6 +746,7 @@ impl Region {
+             start: self.start + edges.start,
+             end: self.end - edges.end,
+             last: self.last,
++            first_row: self.first_row.map(shorten),
+             last_row: self.last_row.map(shorten),
+             balancing: self.balancing,
+         }
+@@ -770,11 +792,18 @@ impl Point {
+         if self.fits(size, region) {
+             return self;
+         }
+-        if self.offset > region.start {
+-            self.next_column(region)
+-        } else {
+-            self
++        let mut position = self;
++        if position.offset > region.start {
++            position = position.next_column(region);
+         }
++        if let Some((columns, _)) = region.first_row &&
++            position.column < columns &&
++            !position.fits(size, region)
++        {
++            position.column = columns;
++            position.offset = region.start;
++        }
++        position
+     }
+ 
+     /// Move to a position before this one, possibly in an earlier column.
+@@ -808,13 +837,18 @@ impl Point {
+             distance -= room;
+             position = position.next_column(region);
+             // Skip full columns at once.
+-            let last = region.last_row.map_or(region.last, |(column, _)| column);
+-            let capacity = region.capacity();
+-            let full = ((distance.0 - 1) / capacity.0)
+-                .min(last - position.column)
+-                .max(0);
+-            position.column += full;
+-            distance -= capacity * full;
++            if region
++                .first_row
++                .is_none_or(|(columns, _)| position.column >= columns)
++            {
++                let last = region.last_row.map_or(region.last, |(column, _)| column);
++                let capacity = region.capacity();
++                let full = ((distance.0 - 1) / capacity.0)
++                    .min(last - position.column)
++                    .max(0);
++                position.column += full;
++                distance -= capacity * full;
++            }
+         }
+     }
+ 
+@@ -891,9 +925,18 @@ struct Placed {
+     overflow: Vec<(i32, Au)>,
+     /// The space in each column for a repeated table header and footer.
+     repeated: LogicalSides1D<Au>,
++    inner: Option<Box<NestedColumns>>,
+     children: Vec<Placed>,
+ }
+ 
++/// The columns of a nested multicol container.
++#[derive(Debug)]
++struct NestedColumns {
++    region: Region,
++    /// The column rules in the last row can extend past the in-flow content.
++    rule_end: Au,
++}
++
+ fn no_repeats() -> LogicalSides1D<Au> {
+     LogicalSides1D::new(Au::zero(), Au::zero())
+ }
+@@ -939,6 +982,7 @@ impl Placed {
+             whole: true,
+             overflow: Vec::new(),
+             repeated: no_repeats(),
++            inner: None,
+             children: Vec::new(),
+         }
+     }
+@@ -1053,6 +1097,9 @@ fn place_beside(
+ ) -> Placed {
+     let mut own = Floats::default();
+     let floats = if node.independent { &mut own } else { floats };
++    if let Arrangement::Columns(flow) = &node.arrangement {
++        return place_columns(flow, start, region);
++    }
+     let end = start.offset + node.size();
+     if node.monolithic ||
+         (!node.forced_inside &&
+@@ -1186,6 +1233,7 @@ fn place_split(
+         whole: false,
+         overflow,
+         repeated,
++        inner: None,
+         children,
+     }
+ }
+@@ -1278,6 +1326,127 @@ fn place_children(
+             place_lanes(node, *count, start, region, repeated, trailing, floats)
+         },
+         Arrangement::Rows(rows) => place_rows(node, rows, start, region, trailing),
++        Arrangement::Columns(_) => unreachable!("Placed on their own"),
++    }
++}
++
++/// The end of the in-flow content, including what overflows its boxes.
++fn flow_end(nodes: &[Node], placed: &[Placed], end: Point) -> Point {
++    nodes
++        .iter()
++        .zip(placed)
++        .filter(|(node, _)| node.in_flow())
++        .fold(end, |end, (node, placed)| {
++            let end = end.max(placed.end);
++            if node.clips || placed.whole {
++                return end;
++            }
++            flow_end(&node.children, &placed.children, end)
++        })
++}
++
++/// <https://drafts.csswg.org/css-multicol-1/#filling-columns>
++/// Continue the columns in the next outer column. Only the last ones balance.
++fn place_columns(flow: &ColumnFlow, start: Point, region: Region) -> Placed {
++    let available = (region.end(start.column) - start.offset).max(Au(1));
++    let full = region.capacity();
++    // The outer columns are the only limit for an automatic block size.
++    let unlimited = !flow.balance && !flow.limited;
++    let mut inner = Region::new(flow.size);
++    inner.last = region.last;
++    let mut rows = 0;
++    let mut height = flow.size;
++    let mut stretches = false;
++    let content;
++    if unlimited {
++        inner.end = full;
++        inner.first_row = Some((flow.count, available));
++        content = flow.tree.place(inner);
++        // Positioned boxes can use more rows.
++        let end = flow_end(&flow.tree.root.children, &content.children, content.end);
++        stretches = content.last > end.column;
++        rows = end.column / flow.count;
++        height = if end.column % flow.count == 0 {
++            end.offset
++        } else if rows == 0 {
++            available.min(flow.size)
++        } else {
++            full
++        };
++    } else if flow.size > available {
++        inner.end = full;
++        inner.first_row = Some((flow.count, available));
++        let first_try = flow.tree.place(inner);
++        rows = first_try.last / flow.count;
++        if flow.limited {
++            // More columns overflow in the inline direction.
++            let rest = flow.size - available;
++            rows = rows.min((rest.0 + full.0 - 1) / full.0);
++        }
++        let first = rows * flow.count;
++        let limit = if rows == 0 { available } else { full };
++        height = if flow.balance {
++            let low = flow.tree.root.unbreakable.clamp(Au(1), limit);
++            let columns = first..first + flow.count;
++            let earlier = if rows == 0 {
++                Au::zero()
++            } else {
++                (available + full * (rows - 1)) * flow.count
++            };
++            let guess = (flow.tree.extent() - earlier) / flow.count;
++            inner.balancing = true;
++            let height = smallest_height(low, limit, guess, |height| {
++                inner.last_row = Some((first, height));
++                let placed = flow.tree.place(inner);
++                (placed.last < columns.end).then(|| placed.used(&columns, height))
++            });
++            inner.balancing = false;
++            height
++        } else {
++            (flow.size - available - full * (rows - 1))
++                .max(Au::zero())
++                .min(limit)
++        };
++        if rows == 0 {
++            inner.first_row = Some((flow.count, height.max(Au(1))));
++        } else {
++            inner.last_row = Some((first, height.max(Au(1))));
++        }
++        content = flow.tree.place(inner);
++    } else {
++        content = flow.tree.place(inner);
++    }
++    let end = Point {
++        column: start.column + rows,
++        offset: height +
++            if rows == 0 {
++                start.offset
++            } else {
++                region.start
++            },
++    };
++    let last = if unlimited {
++        rows.max(content.last / flow.count)
++    } else {
++        rows
++    };
++    Placed {
++        start,
++        end,
++        first: start.column,
++        last: start.column + last,
++        whole: false,
++        overflow: Vec::new(),
++        repeated: no_repeats(),
++        inner: Some(Box::new(NestedColumns {
++            region: inner,
++            rule_end: if stretches {
++                region.end(end.column).max(end.offset)
++            } else {
++                end.offset
++            },
++        })),
++        children: content.children,
+     }
+ }
+ 
+@@ -1824,13 +1993,20 @@ impl Builder {
+                 None | Some(
+                     SpecificLayoutInfo::Flex(_) |
+                         SpecificLayoutInfo::Grid(_) |
++                        SpecificLayoutInfo::Columns(_) |
+                         SpecificLayoutInfo::TableCellWithCollapsedBorders |
+                         SpecificLayoutInfo::TableGridWithCollapsedBorders(_) |
+                         SpecificLayoutInfo::TableWrapper
+                 )
+             ) ||
+             style.has_containment(flags, Contain::BLOCK_SIZE) ||
+-            style.establishes_scroll_container(flags)
++            style.establishes_scroll_container(flags) ||
++            // Without its original flow there is nothing to break.
++            matches!(
++                fragment.specific_layout_info().as_deref(),
++                Some(SpecificLayoutInfo::Columns(columns)) if columns.flows.is_empty() ||
++                    columns.flows.iter().any(|flow| flow.tree.root.nesting >= MAX_NESTING)
++            )
+     }
+ 
+     /// How the size follows the content, and the largest border box.
+@@ -1885,6 +2061,58 @@ impl Builder {
+         nodes
+     }
+ 
++    /// The rows, spanners and positioned boxes of a nested multicol container.
++    fn column_flow(
++        &self,
++        flows: &[Arc<ColumnFlow>],
++        fragments: &[Fragment],
++        size: LogicalVec2<Au>,
++        origin: Au,
++    ) -> Vec<Node> {
++        let mut nodes = Vec::new();
++        let mut end = 0;
++        for flow in flows {
++            if flow.tree.root.children.is_empty() {
++                // Spanners already are in their final position.
++                nodes.extend(
++                    self.children(&fragments[flow.pieces.clone()], size, origin)
++                        .into_iter()
++                        .map(|mut node| {
++                            node.index += flow.pieces.start;
++                            node
++                        }),
++                );
++            } else {
++                let root = &flow.tree.root;
++                let extent = if flow.balance || flow.limited {
++                    flow.size
++                } else {
++                    flow.size.max(root.extent)
++                };
++                nodes.push(Node {
++                    monolithic: false,
++                    extent: origin + flow.start + extent,
++                    unbreakable: root.unbreakable.min(flow.size),
++                    nesting: root.nesting + 1,
++                    has_placeholder: root.has_placeholder,
++                    arrangement: Arrangement::Columns(flow.clone()),
++                    ..Node::new(flow.pieces.start, origin + flow.start, flow.size)
++                });
++            }
++            end = flow.pieces.end;
++        }
++        nodes.extend(
++            self.children(&fragments[end..], size, origin)
++                .into_iter()
++                .map(|mut node| {
++                    node.index += end;
++                    node
++                }),
++        );
++        Self::keep_siblings(&mut nodes);
++        nodes
++    }
++
+     /// <https://drafts.csswg.org/css-break-3/#unforced-breaks>
+     /// Note which siblings to keep together.
+     fn keep_siblings(nodes: &mut [Node]) {
+@@ -2278,6 +2506,22 @@ impl Builder {
+             return node;
+         }
+         let part = TablePart::new(&style);
++        if let Some(columns) = fragment.column_flow() {
++            if part == Some(TablePart::Cell) {
++                node.children = self.children(&fragment.children, rect.size, content);
++                // The columns are inside the box that aligns the content.
++                if let Some(Fragment::Positioning(aligned)) = fragment.children.first() {
++                    let size =
++                        LogicalVec2::from_physical_size(&aligned.base.rect().size, self.mode);
++                    let inner = &mut node.children[0];
++                    inner.children =
++                        self.column_flow(&columns, &aligned.children, size, inner.start);
++                }
++                return self.table_part(node, TablePart::Cell, &fragment.children);
++            }
++            node.children = self.column_flow(&columns, &fragment.children, rect.size, content);
++            return self.finish(node);
++        }
+         node.children = self.children(&fragment.children, rect.size, content);
+         // A box does not grow for content that already sticks out of it.
+         let overflows = node
+@@ -2476,6 +2720,12 @@ impl Builder {
+             .children
+             .iter()
+             .any(|child| child.flow == Flow::Float || (child.has_float && !child.independent));
++        node.nesting = node
++            .children
++            .iter()
++            .map(|child| child.nesting)
++            .max()
++            .unwrap_or(0);
+         let own = (node.before, node.after);
+         let mut extent = node.end;
+         let mut rise = Au::zero();
+@@ -2546,6 +2796,7 @@ impl Builder {
+                     unbreakable = unbreakable.max(node.row_needed(rows, index, MAX_HEIGHT));
+                 }
+             },
++            Arrangement::Columns(_) => {},
+         }
+         if !node.clips {
+             node.extent = extent;
+@@ -2754,17 +3005,29 @@ struct Piece {
+     child: FragmentAndLogicalRect,
+ }
+ 
++/// The pieces of a positioned box, and the level of its columns.
++struct PositionedPieces {
++    level: usize,
++    pieces: Vec<(i32, ArcRefCell<HoistedSharedFragment>)>,
++}
++
+ /// Turns positions into fragments.
+ struct Slicer {
+     mode: WritingMode,
+     /// The pieces of each positioned box, for use by its placeholder.
+-    positioned: FxHashMap<*const BoxFragment, Vec<(i32, ArcRefCell<HoistedSharedFragment>)>>,
++    positioned: FxHashMap<*const BoxFragment, PositionedPieces>,
++    /// The number of nested multicol containers around the current box.
++    level: usize,
++    /// Placeholders for pieces in the columns of an outer level.
++    escaped: Vec<(usize, Piece)>,
+     /// The last column of the positioned box that is being split.
+     last_piece: Option<i32>,
+     /// How far each unresolved static position moved.
+     moved: Vec<Moved>,
+     /// The columns, row group and row around a table cell.
+     tracks: Vec<Track>,
++    /// The column rules of a cell come from the box that aligns its content.
++    rules: Vec<(i32, ColumnRow)>,
+ }
+ 
+ /// Table cells paint the backgrounds of these boxes.
+@@ -2897,6 +3160,7 @@ impl Slicer {
+                     &mut columns,
+                 );
+                 output.append(&mut columns.outside);
++                self.rules.append(&mut columns.rules);
+                 for column in columns.range() {
+                     let edges = columns.edges.get(column);
+                     let children = columns.take(column, edges.start);
+@@ -2943,6 +3207,10 @@ impl Slicer {
+         let mut in_order: Vec<_> = node.children.iter().zip(&placed.children).collect();
+         in_order.sort_by_key(|(child, _)| child.index);
+         for (child, position) in in_order {
++            if let Arrangement::Columns(flow) = &child.arrangement {
++                self.columns(flow, child, position, inner, columns, &mut pieces);
++                continue;
++            }
+             if child.flow != Flow::Positioned {
+                 let fragment = &fragments[child.index];
+                 let rect = self.logical_rect(fragment, size);
+@@ -2990,6 +3258,105 @@ impl Slicer {
+         columns.fill(pieces);
+     }
+ 
++    /// Slice the original content of a nested multicol container again.
++    fn columns(
++        &mut self,
++        flow: &ColumnFlow,
++        node: &Node,
++        placed: &Placed,
++        region: Region,
++        columns: &mut Columns,
++        output: &mut Vec<Piece>,
++    ) {
++        let Some(inner) = &placed.inner else {
++            return;
++        };
++        // Without another row, extra columns overflow in the inline direction.
++        let rows = placed.last - placed.start.column;
++        let locate = |column: i32| {
++            let row = (column / flow.count).min(rows);
++            let index = column - row * flow.count;
++            let start = if row == 0 {
++                placed.start.offset
++            } else {
++                region.start
++            };
++            let offset = LogicalVec2 {
++                inline: inline_offset(index, flow.stride),
++                block: start,
++            };
++            (placed.start.column + row, offset)
++        };
++        let moved = self.moved.len();
++        let mut pieces = Vec::new();
++        self.level += 1;
++        let last_piece = self.last_piece.take();
++        for (child, position) in flow.tree.root.children.iter().zip(&placed.children) {
++            let fragment = &flow.fragments[child.index];
++            self.slice(
++                &fragment.fragment,
++                child,
++                position,
++                fragment.logical_rect,
++                inner.region,
++                &mut pieces,
++            );
++        }
++        self.level -= 1;
++        self.last_piece = last_piece;
++        let level = self.level;
++        let escaped = self.escaped.extract_if(.., |(other, _)| *other == level);
++        output.extend(escaped.map(|(_, piece)| piece));
++        for moved in &mut self.moved[moved..] {
++            // The first layout of the columns already moved it.
++            let (column, offset) = locate(moved.column);
++            let first = flow
++                .moved
++                .iter()
++                .find(|first| ArcRefCell::ptr_eq(&first.hoisted, &moved.hoisted));
++            moved.original = first.map_or(moved.original, |first| {
++                first.position +
++                    LogicalVec2 {
++                        inline: inline_offset(first.column, flow.stride),
++                        block: Au::zero(),
++                    }
++            });
++            moved.original.block += node.start;
++            moved.position += offset;
++            moved.column = column;
++        }
++        let mut gaps = vec![0; (placed.end.column - placed.start.column) as usize + 1];
++        for mut piece in pieces {
++            let index = piece.column;
++            let (column, offset) = locate(index);
++            let row = (column - placed.start.column) as usize;
++            if let Some(gaps) = gaps.get_mut(row) {
++                let index = index - row as i32 * flow.count;
++                *gaps = index.max(*gaps);
++            }
++            piece.column = column;
++            piece.child.logical_rect.start_corner += offset;
++            output.push(piece);
++        }
++        for (row, gaps) in gaps.into_iter().enumerate() {
++            let column = placed.start.column + row as i32;
++            let start = if row == 0 {
++                placed.start.offset
++            } else {
++                region.start
++            };
++            let end = if column == placed.end.column {
++                inner.rule_end
++            } else {
++                region.end(column)
++            };
++            if gaps > 0 {
++                let end = Some(end);
++                columns.rules.push((column, ColumnRow { start, end, gaps }));
++            }
++        }
++    }
++
+     /// <https://drafts.csswg.org/css-break-3/#break-decoration>
+     fn box_pieces(
+         &mut self,
+@@ -3030,9 +3397,11 @@ impl Slicer {
+             self.tracks = outer;
+         }
+         output.append(&mut columns.outside);
++        columns.rules.append(&mut self.rules);
+         let margin = LogicalSides::from_physical(&original.margin(), self.mode);
+         let padding = LogicalSides::from_physical(&original.padding(), self.mode);
+         let border = LogicalSides::from_physical(&original.border(), self.mode);
++        let last_rules = columns.rules.iter().map(|(column, _)| *column).max();
+         let consumed = columns.edges.consumed();
+         let size = consumed.last().copied().unwrap_or_default();
+         let mut pieces = Vec::with_capacity(columns.pieces.len());
+@@ -3073,6 +3442,38 @@ impl Slicer {
+                             SpecificLayoutInfo::TableGridWithCollapsedBorders(Box::new(table))
+                         })
+                     },
++                    SpecificLayoutInfo::Columns(info) => {
++                        let mut rules: SmallVec<[ColumnRow; 1]> = columns
++                            .rules
++                            .iter()
++                            .filter(|(other, _)| *other == column)
++                            .map(|(_, rule)| rule.clone())
++                            .collect();
++                        // The columns of a table cell can stay in one piece.
++                        if node.table_part == Some(TablePart::Cell) &&
++                            let Some(content) = placed.children.first() &&
++                            content.whole &&
++                            content.start.column == column
++                        {
++                            let moved = node.content_start() + content.start.offset -
++                                node.children[0].start;
++                            rules.extend(info.rows.iter().map(|row| ColumnRow {
++                                start: row.start + moved,
++                                end: Some(row.end.map_or(content.end.offset, |end| end + moved)),
++                                gaps: row.gaps,
++                            }));
++                        }
++                        for rule in &mut rules {
++                            rule.start -= start;
++                            rule.end = rule.end.map(|end| end - start);
++                        }
++                        let extends = last_rules == Some(column) &&
++                            info.rows.last().is_some_and(|row| row.end.is_none());
++                        if extends && let Some(rule) = rules.last_mut() {
++                            rule.end = None;
++                        }
++                        Some(SpecificLayoutInfo::Columns(Box::new(info.with_rows(rules))))
++                    },
+                     info => Some(info.clone()),
+                 });
+             let mut piece = original.piece(
+@@ -3270,7 +3671,13 @@ impl Slicer {
+                 child: FragmentAndLogicalRect::new(Fragment::Box(piece), rect),
+             });
+         }
+-        self.positioned.insert(Arc::as_ptr(&original), hoisted);
++        self.positioned.insert(
++            Arc::as_ptr(&original),
++            PositionedPieces {
++                level: self.level,
++                pieces: hoisted,
++            },
++        );
+     }
+ 
+     fn placeholder(
+@@ -3293,11 +3700,16 @@ impl Slicer {
+             _ => ptr::null(),
+         };
+         if let Some(positioned) = self.positioned.get(&original) {
+-            output.extend(
+-                positioned
+-                    .iter()
+-                    .map(|(column, shared)| piece(*column, shared.clone())),
+-            );
++            let pieces = positioned
++                .pieces
++                .iter()
++                .map(|(column, shared)| piece(*column, shared.clone()));
++            if positioned.level == self.level {
++                output.extend(pieces);
++            } else {
++                self.escaped
++                    .extend(pieces.map(|piece| (positioned.level, piece)));
++            }
+             return;
+         }
+         if shared.fragment.is_none() {
+@@ -3708,6 +4120,8 @@ struct Columns {
+     pieces: Vec<FragmentChildren>,
+     /// Placeholders for columns that this box does not reach.
+     outside: Vec<Piece>,
++    /// The column rules of a nested multicol container.
++    rules: Vec<(i32, ColumnRow)>,
+ }
+ 
+ impl Columns {
+@@ -3725,6 +4139,7 @@ impl Columns {
+             first,
+             pieces: vec![FragmentChildren::default(); (last - first).max(0) as usize + 1],
+             outside: Vec::new(),
++            rules: Vec::new(),
+         }
+     }
+ 
+@@ -3757,6 +4172,60 @@ impl Columns {
+     }
+ }
+ 
++/// The content of a multicol container before it was split into columns.
++/// An outer multicol container breaks it at other positions.
++#[derive(MallocSizeOf)]
++pub(crate) struct ColumnFlow {
++    /// The position and size of a row of columns, or the boxes that span
++    /// all of them, in the multicol container.
++    pub start: Au,
++    pub size: Au,
++    /// Which children of the multicol container are part of this flow.
++    pub pieces: Range<usize>,
++    pub count: i32,
++    pub stride: f64,
++    pub balance: bool,
++    /// Whether the multicol container limits the size of its columns.
++    pub limited: bool,
++    /// Empty for boxes that span all columns.
++    #[ignore_malloc_size_of = "Not measured yet"]
++    pub(super) tree: BreakTree,
++    #[ignore_malloc_size_of = "Shared with the layout cache"]
++    pub fragments: Vec<FragmentAndLogicalRect>,
++    #[ignore_malloc_size_of = "Shared with the positioning context"]
++    pub(super) moved: Vec<Moved>,
++}
++
++impl std::fmt::Debug for ColumnFlow {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("ColumnFlow")
++            .field("start", &self.start)
++            .field("size", &self.size)
++            .field("count", &self.count)
++            .finish_non_exhaustive()
++    }
++}
++
++impl ColumnFlow {
++    pub(super) fn spanners(start: Au, size: Au, pieces: Range<usize>) -> Self {
++        Self {
++            start,
++            size,
++            pieces,
++            count: 1,
++            stride: 0.0,
++            balance: false,
++            limited: false,
++            tree: BreakTree {
++                mode: WritingMode::empty(),
++                root: Node::new(0, Au::zero(), size),
++            },
++            fragments: Vec::new(),
++            moved: Vec::new(),
++        }
++    }
++}
++
+ /// The content of a multicol row, ready to break at any height.
+ #[derive(Debug)]
+ pub(super) struct BreakTree {
+@@ -3836,6 +4305,7 @@ impl BreakTree {
+             whole: false,
+             overflow,
+             repeated: no_repeats(),
++            inner: None,
+             children,
+         }
+     }
+@@ -3908,9 +4378,12 @@ impl BreakTree {
+         let mut slicer = Slicer {
+             mode: self.mode,
+             positioned: Default::default(),
++            level: 0,
++            escaped: Vec::new(),
+             last_piece: None,
+             moved: Vec::new(),
+             tracks: Vec::new(),
++            rules: Vec::new(),
+         };
+         let mut pieces = Vec::with_capacity(fragments.len());
+         for (node, position) in self.root.children.iter().zip(&placed.children) {
+diff --git a/components/layout/flow/mod.rs b/components/layout/flow/mod.rs
+index e661dc9a09fe48bb1de539e8de8f597c97029fac..e291dca4d155f56a874d048c80ed1ac0813615eb 100644
+--- a/components/layout/flow/mod.rs
++++ b/components/layout/flow/mod.rs
+@@ -36,6 +36,7 @@ use crate::dom::WeakLayoutBox;
+ use crate::dom_traversal::NodeAndStyleInfo;
+ pub(crate) use crate::flow::columns::{Columns, intrinsic_sizes as column_intrinsic_sizes};
+ use crate::flow::float::{Clear, FloatBox, FloatSide, PlacementAmongFloats, SequentialLayoutState};
++pub(crate) use crate::flow::fragmentation::ColumnFlow;
+ use crate::flow::inline::text_run::get_font_for_first_font_for_style;
+ use crate::flow::inline::{InlineContainerStateFlags, line_height};
+ use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
+@@ -737,6 +738,10 @@ impl BlockFormattingContext {
+ 
+             // Create an `AnonymousFragment` that contains the fragments of the contents,
+             // and place it as desired.
++            if let Some(columns) = &mut columns {
++                // The offset depends on the unbroken size.
++                columns.flows.clear();
++            }
+             let align_fragment_size = LogicalVec2 {
+                 inline: containing_block.inline_size(),
+                 block: content_block_size,
+@@ -779,7 +784,6 @@ impl BlockFormattingContext {
+             baselines: flow_layout.baselines,
+             depends_on_block_constraints: flow_layout.depends_on_block_constraints,
+             specific_layout_info: columns
+-                .filter(|columns| !columns.rows.is_empty())
+                 .map(SpecificLayoutInfo::Columns)
+                 .or(flow_layout.specific_layout_info),
+             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index 8118f05c7596a948e66df898c7c189b11f5b9da5..fe5bad244dad4ceae6cf2ad50d03061ed56520e0 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -29,7 +29,7 @@ use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, Fra
+ use crate::SharedStyle;
+ use crate::display_list::{ClipId, ToWebRender};
+ use crate::flexbox::FlexLines;
+-use crate::flow::Columns;
++use crate::flow::{ColumnFlow, Columns};
+ use crate::formatting_contexts::Baselines;
+ use crate::fragment_tree::debug::{PrintableRect, PrintableSides};
+ use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
+@@ -740,6 +740,16 @@ impl BoxFragment {
+         )
+     }
+ 
++    /// The content of a multicol container before it was split into columns.
++    pub(crate) fn column_flow(&self) -> Option<Vec<Arc<ColumnFlow>>> {
++        match self.specific_layout_info().as_deref() {
++            Some(SpecificLayoutInfo::Columns(columns)) if !columns.flows.is_empty() => {
++                Some(columns.flows.clone())
++            },
++            _ => None,
++        }
++    }
++
+     /// Whether or not this is the [`BoxFragment`] for a table grid with collapsed borders.
+     pub(crate) fn is_table_grid_with_collapsed_borders(&self) -> bool {
+         matches!(

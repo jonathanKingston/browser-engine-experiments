@@ -1,0 +1,1 @@
+**Reject a traversal repeated by its own navigate event.** That traversal has already collected its promises. A second call for the same entry now fails with `InvalidStateError`, as in Chromium. A call made before the event still shares its result.
