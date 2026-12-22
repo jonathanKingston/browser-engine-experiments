@@ -362,3 +362,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [xmlmatch](focused/xmlmatch.json.gz) | 51 / 66 (77.27%) | 52 / 66 (78.79%) | 1 | 0 | 0 | 0 | 15 | 0 | 0 | 0 |
 | [textcount](focused/textcount.json.gz) | 0 / 25 (0.00%) | 2 / 25 (8.00%) | 2 | 0 | 1 | 0 | 19 | 0 | 0 | 0 |
 | [zerometrics](focused/zerometrics.json.gz) | 34 / 43 (79.07%) | 34 / 43 (79.07%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [flexbreaks](focused/flexbreaks.json.gz) | 508 / 1,335 (38.05%) | 524 / 1,335 (39.25%) | 16 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
