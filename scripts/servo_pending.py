@@ -2,11 +2,13 @@
 import argparse
 from collections import Counter
 import gzip
+import hashlib
 import json
 
+from servo_results import load_pair
 from servo_score import DATA, reference
 
-PENDING = "pending"
+PENDING, STAGE = "pending", "stage.json"
 FOCUSED, URLS = "focused.json.gz", "urls.txt"
 
 
@@ -26,19 +28,67 @@ def read_urls(path, inventory):
     return found["+"], found["-"]
 
 
+def metadata(directory):
+    name = directory.name
+    if not (directory / STAGE).is_file():
+        raise ValueError(f"Missing {STAGE} for {name}")
+    entry = json.loads((directory / STAGE).read_text())
+    measured = (directory / FOCUSED).is_file()
+    if measured and "focused_sha256" not in entry:
+        # Older reports only pin the reconstructed results internally.
+        # Validate those as usual, then pin the whole report when it lands.
+        raw = gzip.decompress((directory / FOCUSED).read_bytes())
+        entry["focused_sha256"] = hashlib.sha256(raw).hexdigest()
+    if not measured and "focused_sha256" in entry:
+        raise ValueError(f"Missing comparison for {name}")
+    if measured and entry.get("batch", name) != name:
+        raise ValueError(f"Unexpected intermediate report for {name}")
+    return {**entry, "name": name}
+
+
+def pending_pair(directory, entry, inventory):
+    """Check the recorded chain back to the first member of the measured batch."""
+    first = entry
+    seen = {entry["name"]}
+    # The final stage can omit its own name. Earlier stages identify the batch.
+    while True:
+        parent = first["after"]
+        if parent in seen:
+            raise ValueError(f"Circular pending dependency at {parent}")
+        seen.add(parent)
+        if not (directory.parent / parent / STAGE).is_file():
+            break
+        previous = metadata(directory.parent / parent)
+        if previous.get("batch") != entry["name"]:
+            break
+        if previous["trees"] != first["before"]:
+            raise ValueError(f"Unexpected predecessor trees for {first['name']}")
+        first = previous
+    return load_pair(first["after"], entry, inventory, directory / FOCUSED)
+
+
 def entries(inventory):
     """Yield each entry's changes. A comparison replaces its list; one with neither has nothing to add."""
     for directory in sorted((DATA / PENDING).glob("*/")):
-        if (directory / FOCUSED).exists():
-            data = json.loads(gzip.decompress((directory / FOCUSED).read_bytes()))
-            gained, lost = set(), set()
-            for test, row in data["changed"].items():
-                before = data["before"][test][0] == "PASS"
-                if before != (row[0] == "PASS"):
-                    (lost if before else gained).add(test)
-            yield directory.name, gained, lost, True
+        entry = None
+        if (directory / FOCUSED).exists() or (directory / STAGE).exists():
+            entry = metadata(directory)
+        if entry and "focused_sha256" in entry:
+            before, after = pending_pair(directory, entry, inventory)
+            old = {test for test, row in before.items() if row[0] == "PASS"}
+            new = {test for test, row in after.items() if row[0] == "PASS"}
+            yield directory.name, new - old, old - new, True
         elif (directory / URLS).exists():
             yield directory.name, *read_urls(directory / URLS, inventory), False
+
+
+def measured_with():
+    """Map each entry to the one that holds its results: the end of a measured batch, or itself."""
+    result = {}
+    for directory in sorted((DATA / PENDING).glob("*/")):
+        batch = json.loads((directory / "stage.json").read_text()).get("batch", directory.name)
+        result[directory.name] = batch if (directory.parent / batch / FOCUSED).exists() else directory.name
+    return result
 
 
 def combine(changes):

@@ -1,0 +1,1 @@
+**Keep the function when negating min(), max() and clamp().** `calc(1px - max(…))` was rewritten with `min()` and negated arguments, which CSS Values does not do. A function with a single argument is still replaced by it.
