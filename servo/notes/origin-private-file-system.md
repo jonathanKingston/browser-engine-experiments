@@ -1,20 +1,19 @@
 # Origin private file system
 
-The stages are `opfsstorage`, `inheritedstorage`, `opfsdirectories`, `opfsiteration`, `opfsgetfile`, `filesliceend`, `opfswritable`, `messageerrorsource`, `opfsclone` and `opfssync`, in that order. They add `navigator.storage.getDirectory()` and the handles of the [File System specification](https://fs.spec.whatwg.org/) behind `dom_origin_private_file_system_enabled`, which the experimental configuration turns on. Upstream Servo had no patch for this on 22 December 2026. [servo/servo#43314](https://github.com/servo/servo/issues/43314) asks for it.
+The stages are `opfsstorage`, `opfsdirectories`, `opfsiteration`, `opfsgetfile`, `filesliceend`, `opfswritable`, `messageerrorsource`, `opfsclone` and `opfssync`, in that order. They add `navigator.storage.getDirectory()` and the handles of the [File System specification](https://fs.spec.whatwg.org/) behind `dom_origin_private_file_system_enabled`, which the experimental configuration turns on. Upstream Servo had no patch for this on 22 December 2026. [servo/servo#43314](https://github.com/servo/servo/issues/43314) asks for it.
 
 ## Results
 
-Pages were compared before and after on Linux x86_64, with all ten stages in one build. Each patch was also compiled on its own. Each build ran the list three times. The saved pair is the first run of each.
+Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `serviceworkers`, plus `opaqueorigins`. Each patch was also compiled on its own. Each build ran the list three times. The saved pair is the first run of each.
 
 | Pages | Count | Passed before | Passed after |
 |---|---:|---:|---:|
-| `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 927, 925, 928 | 1,003, 1,004, 1,003 |
-| Controls for messages, inherited origins and service workers | 444 | 205, 205, 205 | 207, 207, 207 |
+| `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 926, 927, 927 | 1,005, 1,004, 1,005 |
+| Controls for messages, inherited origins and service workers | 444 | 211, 210, 211 | 211, 210, 211 |
 
 * 77 file system pages gained a pass in all three runs, including the 15 in service workers. Chrome and Firefox both pass 98 pages in `/fs/`, `/file-system-access/` and `/storage/`. Servo passed 22 of them and now passes all 98.
-* `inheritedstorage` also fixed two `BroadcastChannel` pages, `inherited-origin.window.html?urlType=blank` and `?urlType=srcdoc`.
-* No page that passed every baseline run failed any run with the stages.
-* `IndexedDB/idbtransaction-oncomplete.any` is unstable on both builds. Two read-only transactions race, and the test expects the first to finish first. In the three runs, the shared worker page passed twice before and never after. In ten more runs of its four variants on each build, 4 of 40 failed before and 6 of 40 after. The shared worker page failed once before and never after.
+* No page that passed every baseline run failed all three with the stages. One failed once: `about-blank-window.html` in `/html/browsers/origin/inheritance/` crashed, with no panic message. In 12 repeats on each build it did not crash again with the stages, or with `opaqueorigins` alone. It crashed once without either. In the same directory, `about-blank-popup-navigated-by-non-opener.window.html?same-site&5-last` crashed once before and never in 12 repeats on each build.
+* `IndexedDB/idbtransaction-oncomplete.any` is unstable on both builds. Two read-only transactions race, and the test expects the first to finish first. In ten runs of its four variants on each build, with an earlier version of this batch, 4 of 40 failed before and 6 of 40 after.
 * Three `FileSystemObserver.https.tentative.any` pages went from `OK` to `ERROR`. They used to fail at `getDirectory()`. Now they go further and need `FileSystemObserver`, which is missing. They lost no passing assertion.
 
 35 pages in `/fs/` and `/file-system-access/` still fail. They need `move()`, `remove()`, `getUniqueId()`, `FileSystemObserver`, lock modes, storage buckets, the back/forward cache, or the file pickers and their permission methods. Chrome and Firefox do not both pass any of them.
@@ -29,28 +28,26 @@ The client storage thread keeps one file system for each storage key, next to it
 * Opaque origins get a `SecurityError`. Private browsing and `--temporary-storage` use the temporary directories that storage already deletes on exit.
 * Contents that a crash leaves without an entry are deleted when the file system is next opened.
 
-`inheritedstorage` changes a security check. The constellation compared the origin that script claims with the origin of the pipeline’s URL, so it refused every `about:srcdoc` and `about:blank` document. It now looks up the parent or creator itself, and accepts its origin only if both documents share an event loop. That process already has the origin. It does not trust the origin in `LoadData`, which a content process can choose.
+## The origin check, and what it does not stop
 
-## What the origin check does not stop
+The batch follows `opaqueorigins`, which lets the constellation find the origin that an `about:srcdoc` or `about:blank` document inherits. Without it those documents are refused storage.
 
-The check holds for pages, because script cannot change what Servo sends. It does not hold for a content process that an attacker has taken over. A build whose content process lied was run with `--multiprocess` against a second origin. When accepted, it could list the names and sizes of the other origin’s files. Reading their contents failed, because the file manager also checks the origin.
+The check holds for pages, because script cannot change what Servo sends. It does not hold for a content process that an attacker has taken over. A build whose content process lied was run with `--multiprocess` against a second origin. In each accepted case below, it could list the names and sizes of the other origin’s files. Reading their contents failed, because the file manager also checks the origin.
 
-| What the content process lies about | With `inheritedstorage` | With `opaqueorigins` |
-|---|---|---|
-| The pipeline that sends the message | Accepted | Accepted |
-| The URL of a new iframe | Accepted | Accepted |
-| The creator of an `about:blank` iframe | Refused | Accepted |
-| The final URL of its own document | Refused | Accepted |
+| What the content process lies about | Result |
+|---|---|
+| The pipeline that sends the message | Accepted |
+| The URL of a new iframe | Accepted |
+| The creator of an `about:blank` iframe | Accepted |
+| The final URL of its own document | Accepted |
 
-The first two also satisfy the check in the pin, by reading it. All script threads share one channel to the constellation, and each message names its own pipeline. The constellation needs to know which event loop sent a message. This affects all storage. The comment on the check points to [servo/servo#11722](https://github.com/servo/servo/issues/11722).
-
-`inheritedstorage` does nearly the same job as the pending `opaqueorigins`. It will be dropped, and the other stages rebased onto `opaqueorigins`, once that batch has been measured.
+The first two also satisfy the check in the pin, by reading it. All script threads share one channel to the constellation, and each message names its own pipeline. An earlier version of this batch followed creators only within one event loop. That refused the last two but not the first two, so it was dropped. The constellation needs to know which event loop sent a message. This affects all storage. The comment on the check points to [servo/servo#11722](https://github.com/servo/servo/issues/11722).
 
 ## Checks outside WPT
 
 Unit tests in `servo-storage` cover names, locks, quotas, atomic replacement, files left after a crash, ownership of open files, separation of origins and a tree 1,500 directories deep. A test in `servo-net` covers slices.
 
-A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone surrogate and a name of 100,000 characters for files and directories. It also tried empty, 30 MB and 9 GB files, and sizes over the quota. A second origin saw none of the files and got `messageerror` for a handle. A sandboxed frame got a `SecurityError`. Files were still there after a restart, including with `--multiprocess` and in a profile that the baseline build had created. `--temporary-storage` left nothing behind.
+A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone surrogate and a name of 100,000 characters for files and directories. It also tried empty, 30 MB and 9 GB files, and sizes over the quota. A second origin saw none of the files and got `messageerror` for a handle. A sandboxed frame got a `SecurityError`. Files were still there after a restart, including with `--multiprocess` and in a profile that the baseline build had created. `--temporary-storage` left nothing behind. These checks ran on an earlier version of the batch, which differs only in how the constellation finds inherited origins.
 
 ## Known gaps
 
