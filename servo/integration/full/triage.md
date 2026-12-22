@@ -167,3 +167,22 @@ Stage 564 reproduced the history 002 structured-clone panic at
 integrated build returned 28 passes then timed out. Touch pointer capture
 timed out on both builds. The earlier three provisional touch assertion
 losses are absent from this matching pair and remain in the repeat queue.
+
+## Matched shard 3
+
+Stage 564 also returned CRASH for the large Blob and WebGL resize cases,
+without a WebDriver panic. Canvas globalAlpha and editing insertAdjacentElement
+went from PASS to CRASH. The anonymous iframe service-worker variant went
+from TIMEOUT to CRASH. Preserve the shutdown panic in the evidence even
+though the corresponding WebGL URL crashed on both binaries.
+
+The two other URL losses were an abort test timeout and a WebSocket
+pagehide assertion. The latter concerns back-forward cache traversal,
+a different path from the PNG replacement. See integrated lines
+689868–689869 and 684665–684666 respectively.
+
+Of the 14 lost passing assertions, four were the font descriptors above
+and six were the #73 media-query names. The remaining four involved
+the service worker, canvas, WebSocket closure and a WebDriver fractional
+touch movement. Repeat all 12 flagged URLs. The panic is separately
+recorded at its exact log location.

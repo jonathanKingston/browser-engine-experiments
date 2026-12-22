@@ -1,6 +1,6 @@
 # Checked Linux shards
 
-Integrated coverage is **128,648 / 128,648** URLs. The matching Linux baseline covers **42,719** URLs.
+Integrated coverage is **128,648 / 128,648** URLs. The matching Linux baseline covers **64,232** URLs.
 See the [run plan](README.md), [hashes and counts](checked.json), [provisional priorities](priority.tsv) and [repeat selection](repeats.txt).
 Only finished, inventory-checked reports appear here.
 
@@ -11,6 +11,7 @@ Only finished, inventory-checked reports appear here.
 | zerometrics | 2 | 21,334 | 16,520 | 1,354 | 2,699 | 406 | 305 | 50 | 0 | 0 | 0 |
 | clampbutton | 2 | 21,334 | 16,491 | 1,372 | 2,697 | 406 | 316 | 50 | 2 | 0 | 1 |
 | zerometrics | 3 | 21,513 | 16,715 | 1,329 | 2,656 | 439 | 320 | 49 | 5 | 0 | 1 |
+| clampbutton | 3 | 21,513 | 16,693 | 1,343 | 2,655 | 440 | 330 | 49 | 3 | 0 | 0 |
 | zerometrics | 4 | 21,619 | 16,812 | 1,317 | 2,668 | 438 | 325 | 56 | 2 | 1 | 0 |
 | zerometrics | 5 | 21,582 | 16,728 | 1,336 | 2,731 | 443 | 288 | 53 | 3 | 0 | 0 |
 | zerometrics | 6 | 21,215 | 16,353 | 1,344 | 2,703 | 451 | 313 | 48 | 3 | 0 | 0 |
@@ -19,8 +20,8 @@ Only finished, inventory-checked reports appear here.
 
 ## Matched 12-worker comparisons
 
-Across 42,719 paired URLs there were 53 gains and 7 losses, net +46.
-Assertions gained 377 passes and lost 186. 211 were missing.
+Across 64,232 paired URLs there were 79 gains and 11 losses, net +68.
+Assertions gained 566 passes and lost 200. 230 were missing.
 See the [matched ledger](regressions.tsv) for each loss and severe change.
 
 ## Early warnings
