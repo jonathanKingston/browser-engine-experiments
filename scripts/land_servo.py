@@ -213,7 +213,10 @@ def destinations(entries):
         name = entry["name"]
         files = {repo: f"patches/{name}.patch" if repo == "servo" else f"patches/{name}-{repo}.patch"
                  for repo in entry["patches"]}
-        for path in [*files.values(), f"results/focused/{name}.json.gz"]:
+        targets = list(files.values())
+        if entry["focused"]:
+            targets.append(f"results/focused/{name}.json.gz")
+        for path in targets:
             if path.casefold() in used or (DATA / path).exists() or (DATA / path).is_symlink():
                 raise ValueError(f"Destination already exists or is used twice: {path}")
             used.add(path.casefold())

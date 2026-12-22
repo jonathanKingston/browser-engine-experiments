@@ -237,6 +237,25 @@ class LandTests(unittest.TestCase):
             land(self.out(), ["alpha"], self.sources)
         self.assertEqual(self.files(), before)
 
+    def test_only_an_incoming_comparison_reserves_its_destination(self):
+        self.append("draft", "servo", "one", "draft", measured=False)
+        self.append("later", "stylo", "two", "later")
+        park("draft")
+        # Old reports outside the pending directory do not measure this draft.
+        saved = self.data / "results/focused/draft.json.gz"
+        saved.write_bytes(b"keep")
+        before = self.files()
+        self.assertEqual(check(self.out(), ["later"], self.sources), ["draft", "later"])
+        with self.assertRaisesRegex(ValueError, "draft has no saved comparison"):
+            land(self.out(), ["draft"], self.sources)
+        self.assertEqual(self.files(), before)
+        saved.with_name("later.json.gz").write_bytes(b"keep this too")
+        before = self.files()
+        for command in (check, land):
+            with self.assertRaisesRegex(ValueError, "Destination already exists.*later.json.gz"):
+                command(self.out(), ["draft", "later"], self.sources)
+            self.assertEqual(self.files(), before)
+
     def test_render_failure_restores_parked_and_landed_files(self):
         self.append("first", "servo", "one", "first")
         before = self.files()
