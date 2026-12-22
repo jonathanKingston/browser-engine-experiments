@@ -2,12 +2,13 @@
 # Run only after the coordinator reserves the shared Mac build/WPT lane.
 set -euo pipefail
 : "${GITHUB_WORKSPACE:?}" "${RUNNER_TEMP:?}"
-helper="$GITHUB_WORKSPACE/mac-validation"
+helper="$GITHUB_WORKSPACE/scripts/servo_mac_validation"
 scratch="$RUNNER_TEMP/acid3"
 tracker="$scratch/tracker"
 replay="$scratch/replay"
 wpt="$scratch/wpt"
-visual="$GITHUB_WORKSPACE/visual-kit/linux-823-corrected03-controls/visual-kit"
+visual_directory="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["visual_directory"])' "$helper/source.json")"
+visual="$GITHUB_WORKSPACE/visual-kit/$visual_directory"
 evidence="$scratch/evidence"
 mkdir -p "$evidence"
 

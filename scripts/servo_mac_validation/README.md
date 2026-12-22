@@ -1,6 +1,8 @@
 # macOS Acid3 integration confirmation
 
-This workflow validates the exact #177 candidate and additive overlay pinned in `source.json`. It is a validation-only change: it adds no engine patch, score update, original WPT edit or expectation change. The source descriptor remains blocked until the coordinator reviews and pins the published overlay commit.
+This workflow validates the exact #177 candidate and additive overlay pinned in `source.json`. It is a validation-only change: it adds no engine patch, score update, original WPT edit or expectation change. The source descriptor binds reviewed, immutable artifact commits; the coordinator schedules execution with the dedicated PR label.
+
+Helpers live under `scripts/servo_mac_validation/`; artifact bundles live under `servo/validation/acid3/`. From the repository root, run the offline capture checks with `python -B scripts/servo_mac_validation/test_capture.py`. The scripts resolve sibling helpers from their own directory, so no custom Python import path is needed.
 
 One `macos-15` job builds the actual 824 `collectionattributes` baseline, runs its matched controls and Acid3 pair, then advances the same replay to final 859 `wdcaret` and repeats. Each endpoint gets the same 3,185 frozen integration URLs. This adds the exact 457 original collectionattributes controls to the prior 2,761-URL plan, with 33 overlaps. Final numbered Acid3 must pass 100/100 twice on one binary with fresh profiles. `/acid/acid3/test.html` is tracked separately with original raw PNG bytes, exact RGB pixel counts, dimensions, alpha differences and hashes. There is no build matrix or Linux build in this workflow.
 
