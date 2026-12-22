@@ -85,3 +85,21 @@ after approximately 22 seconds each. Both had subsequent hung-server
 warnings, with no panic trace. The HLS precondition failure in the
 observations ledger reports that playback support is required. These builds
 use the dummy media stack.
+
+## Integrated shard 5
+
+The outer SVG test again measured 100 instead of 200 pixels initially
+(`zerometrics/shard-5.log` lines 1042944–1042946). The embedded SVG draft
+is separate from this full run.
+
+The input picker test returned ERROR with an unexpected alert at line
+941724. No assertion results were returned. The [priority ledger](priority.tsv)
+records the provisional URL loss and all 22 missing passes. Earlier focused
+attempts hit this error on 3/4 baseline, 3/4 intermediate and 1/4 final
+runs. Retain it as a variable WebDriver failure until the matched comparison.
+
+Three tests reported CRASH after approximately 22 seconds. Detached XPath
+nodes previously crashed on all three builds in every focused attempt.
+Location reporting and local storage quota have no such paired evidence
+in this selection. Each crash was followed by forced runner termination.
+There was no panic trace.
