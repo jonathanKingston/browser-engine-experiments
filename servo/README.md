@@ -963,6 +963,9 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 880. **Report active WebDriver sessions.** Update `navigator.webdriver` for existing and newly created windows when a session starts or ends.
 881. **Place the WebDriver caret in editable content.** Preserve a caret or range that a script already placed inside the editing host before focus. Start at the end only when the host gains focus without such a selection.
 882. **Reject conflicting WebDriver input sources.** Check the stored device type and pointer subtype before dispatch. A source ID can change type after Release Actions clears the input state.
+883. **Constrain an SVG object with no natural size.** With auto width and height, use the smaller of the available width and the 300 CSS pixel default. This applies to horizontal writing modes when the SVG supplies neither an intrinsic dimension nor an aspect ratio.
+884. **Apply a rectangular object view box.** Resolve inset, rect and xywh against the natural dimensions before fitting and positioning the content. Clip the full image or embedded document to the fitted source rectangle and the content box. Ignore empty bounds and crops on content without both natural dimensions. The property uses discrete animation.
+885. **Break repeated object error cycles.** An error handler may immediately reinsert a failed object at exactly the same position. Let the next requests finish. If the same insertion repeats after another failure and the resulting request fails too, show fallback and finish the load without firing another identical error. Keep ordinary retries for new attributes, moves, ancestor changes and microtasks.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1429,6 +1432,12 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
+
+### Embedded objects at stages 883–885
+
+The switch to child documents in stage 852 exposed two SVG sizing and cropping failures. It also let a synchronous error handler repeatedly move the same object back to its old location and prevent the page from completing its load. The pinned editing crash test now finishes, and the rendering changes restore both original reference matches. Each [focused comparison](results/focused.md) uses the same 472 unmodified URLs on macOS arm64.
+
+A separate local HTTP server exercised 108 object lifecycles. All requests and final states matched the builds before the cycle fix, including successful third responses. In nine persistent failures only the third error notification was suppressed. A script that counts on a third identical error to trigger a fourth synchronous retry at the same position will no longer receive that notification. Changing the resource or retrying asynchronously remains possible.
 
 ### WebDriver input sources at stage 882
 
