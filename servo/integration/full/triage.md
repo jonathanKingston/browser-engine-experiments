@@ -146,3 +146,24 @@ from TIMEOUT to CRASH. The three stage 564 crashes occurred on different
 URLs. Four additional lost assertions involved resource popups. The
 remainder includes missing and newly skipped assertions on already failing
 pages. No change is dismissed based on the net gain.
+
+## Matched shard 2
+
+32 URL gains and three losses. There were six lost passing assertions.
+
+* The sandboxed window-open download test lost all three passing checks
+  (integrated log line 597141 onward). Hold for matched repeats. This test
+  uses the server's request record. It is distinct from the referrer-policy
+  callback error and the scripted anchor hang.
+* The SVG object-view-box cover reftest failed at lines 617113–617115.
+  Both pages instantiate the same three SVG objects but use different
+  clipping and scaling. The earlier builds can render fallback on both
+  sides. Review object fitting independently of the fixed-root sizing draft.
+* The document-write iframe test timed out at lines 532084–532086.
+  The image bitmap test also lost two passes among three missing assertions.
+
+Stage 564 reproduced the history 002 structured-clone panic at
+`clampbutton/shard-2.log` line 225012, 810 ms after test start. The
+integrated build returned 28 passes then timed out. Touch pointer capture
+timed out on both builds. The earlier three provisional touch assertion
+losses are absent from this matching pair and remain in the repeat queue.
