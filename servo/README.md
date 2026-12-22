@@ -933,6 +933,10 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 850. **Iframe SVG documents** return the active SVG document from an iframe when the parent can access it.
 851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
 852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
+853. **Release the connections of cancelled fetches.** Stop waiting for a silent server when a fetch is aborted, both before the headers and during the body.
+854. **Limit connections to six per origin.** Requests queue for a connection, as in other browsers. Hyper’s setting only limits idle connections.
+855. **Set `redirectEnd` when following a redirect.** It was copied from the end of the response after the redirected fetch. A failed timing check also hides `redirectEnd` and `secureConnectionStart`.
+856. **Run overlapping IndexedDB readers in request order.** Start the next read-only batch after the previous one that shares an object store. Readers of separate stores still run together.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 

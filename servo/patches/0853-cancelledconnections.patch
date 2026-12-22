@@ -1,0 +1,107 @@
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index bba9a4b7850974e6e3efdb7387d1a48c4069943d..c0ecedf3d1ef7c646e24556ed72dfd8d63844c5d 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -2303,8 +2303,17 @@ async fn http_network_fetch(
+                 fetch_terminated_sender,
+             );
+ 
+-            // This will only get the headers, the body is read later
+-            let (response_stream, msg) = match response_future.await {
++            // This will only get the headers, the body is read later. Dropping the
++            // future of an aborted fetch releases its connection.
++            let cancellation_notified = context
++                .cancellation_listener
++                .clone()
++                .cancellation_notified();
++            let result = tokio::select! {
++                result = response_future => result,
++                _ = cancellation_notified => Err(NetworkError::LoadCancelled),
++            };
++            let (response_stream, msg) = match result {
+                 Ok(wrapped_response) => wrapped_response,
+                 Err(error) => return Response::network_error(error),
+             };
+@@ -2518,7 +2527,15 @@ async fn handle_response_stream(
+     let response_body2 = response_body.clone();
+     let done_sender2 = done_sender.clone();
+     let _ = async move {
+-        while let Some(chunk) = body_stream.try_next().await? {
++        let mut cancellation_notified =
++            Box::pin(cancellation_listener.clone().cancellation_notified());
++        loop {
++            // The server might never send another chunk of an aborted response. Don't
++            // keep its connection open to wait for one.
++            let chunk = tokio::select! {
++                chunk = body_stream.try_next() => chunk?,
++                _ = &mut cancellation_notified => None,
++            };
+             if cancellation_listener.cancelled() {
+                 *response_body2.lock() = ResponseBody::Done(vec![]);
+                 let _ = done_sender2.send(Data::Cancelled);
+@@ -2527,6 +2544,9 @@ async fn handle_response_stream(
+                     "Fetch aborted",
+                 ));
+             }
++            let Some(chunk) = chunk else {
++                break;
++            };
+ 
+             if let Some(backpressure) = backpressure_state.as_mut() {
+                 backpressure.bytes_received += chunk.len() as u64;
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index 5eb4050b69a1db4319ce6c1ae3e6d6fe4fce3bf7..1949f60f00255d851d33fdcce81e58137a5463a4 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -3,7 +3,8 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::collections::HashMap;
+-use std::io::Write;
++use std::io::{ErrorKind, Read, Write};
++use std::net::TcpListener;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::time::{Duration, Instant};
+@@ -2466,3 +2467,41 @@ fn test_backpressure_following_redirect() {
+         methods::fetch(request, &mut target, &mut context).await;
+     });
+ }
++
++#[test]
++fn test_cancellation_closes_stalled_connection() {
++    // The server stalls before the headers, then in the middle of the body.
++    for partial_response in ["", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"] {
++        let mut context = new_fetch_context(None, None, None);
++        let cancellation_listener = context.cancellation_listener.clone();
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let url = format!("http://{}", listener.local_addr().unwrap());
++        let url = UrlWithBlobClaim::new(ServoUrl::parse(&url).unwrap(), None);
++        let server = std::thread::spawn(move || {
++            let (mut stream, _) = listener.accept().unwrap();
++            let mut buffer = [0; 4096];
++            assert_ne!(stream.read(&mut buffer).unwrap(), 0);
++            stream.write_all(partial_response.as_bytes()).unwrap();
++            std::thread::sleep(Duration::from_millis(100));
++            cancellation_listener.cancel();
++            stream
++                .set_read_timeout(Some(Duration::from_secs(5)))
++                .unwrap();
++            match stream.read(&mut buffer) {
++                Ok(length) => length == 0,
++                Err(error) => error.kind() == ErrorKind::ConnectionReset,
++            }
++        });
++
++        let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
++            .method(Method::GET)
++            .destination(Destination::Document)
++            .origin(url.clone().origin())
++            .pipeline_id(Some(TEST_PIPELINE_ID))
++            .policy_container(Default::default())
++            .build();
++        let response = fetch_with_context(request, &mut context);
++        assert!(response.is_network_error() || response.aborted.load(Ordering::Acquire));
++        assert!(server.join().unwrap(), "The connection is still open");
++    }
++}
