@@ -349,4 +349,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [animationkeyframeroot](focused/animationkeyframeroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [argumentobjectroot](focused/argumentobjectroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [collectionattributes](focused/collectionattributes.json.gz) | 232 / 457 (50.77%) | 232 / 457 (50.77%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| [flexmincontent](focused/flexmincontent.json.gz) | 1,944 / 2,339 (83.11%) | 1,946 / 2,339 (83.20%) | 5 | 3 | 5 | 2 | 4 | 12 | 0 | 0 |
+| [containershorthand](focused/containershorthand.json.gz) | 228 / 353 (64.59%) | 238 / 353 (67.42%) | 10 | 0 | 3 | 0 | 63 | 0 | 0 | 0 |
+| [flexmincontent](focused/flexmincontent.json.gz) | 1,943 / 2,339 (83.07%) | 1,946 / 2,339 (83.20%) | 4 | 1 | 4 | 0 | 3 | 12 | 0 | 0 |
