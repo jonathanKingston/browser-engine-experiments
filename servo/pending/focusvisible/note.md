@@ -1,0 +1,1 @@
+**Apply the focusVisible option when focus moves.** Set the focus indication with the focused area so focus listeners observe it. Ignore the option when focus stays in place, including on a shadow host’s delegate. Drop when upstream reads the option.

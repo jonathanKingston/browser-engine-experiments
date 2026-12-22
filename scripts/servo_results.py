@@ -61,12 +61,18 @@ def encode(data):
     return json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
 
 
-def load_pair(previous, stage, inventory):
-    raw = gzip.decompress((FOCUS / (stage["name"] + ".json.gz")).read_bytes())
+def measured_base(previous, stage):
+    """A stage can land behind others that its comparison did not include."""
+    return stage["recorded_sources"]["stages"][0] if "recorded_sources" in stage else previous
+
+
+def load_pair(previous, stage, inventory, path=None):
+    raw = gzip.decompress((path or FOCUS / (stage["name"] + ".json.gz")).read_bytes())
     if hashlib.sha256(raw).hexdigest() != stage["focused_sha256"]:
         raise ValueError("Unexpected focused report hash")
     data = json.loads(raw)
-    if data["wpt"] != PINS["wpt"] or data["stages"] != [previous, stage["name"]]:
+    if data["wpt"] != PINS["wpt"] or data["stages"] != [
+            measured_base(previous, stage), stage["name"]]:
         raise ValueError("Unexpected WPT revision or stage order")
     before = data["before"]
     after = {**before, **data["changed"]}
@@ -78,7 +84,8 @@ def load_pair(previous, stage, inventory):
     return before, after
 
 
-def summary(name, before, after, priority):
+def transitions(before, after, priority):
+    """Count the URLs, assertions and crashes that changed, by direction."""
     delta = Counter()
     for test, _, occurrence, left, right in changes(before, after):
         for status, direction in ((left, "-"), (right, "+")):
@@ -88,6 +95,11 @@ def summary(name, before, after, priority):
                 delta[("sub" if occurrence else "url") + direction] += 1
                 if not occurrence and test in priority:
                     delta["priority" + direction] += 1
+    return delta
+
+
+def summary(name, before, after, priority):
+    delta = transitions(before, after, priority)
 
     def support(rows):
         return score(rows.keys(), {test for test, row in rows.items() if row[0] == "PASS"})
@@ -142,7 +154,10 @@ def render():
         before, after = load_pair(previous, stages[-1], inventory)
         name = stages[-1]["name"]
         label = name if len(stages) == 1 else f"{stages[0]['name']} – {name}"
-        lines.append(summary(f"[{label}](focused/{name}.json.gz)", before, after, priority))
+        label = f"[{label}](focused/{name}.json.gz)"
+        if (base := measured_base(previous, stages[-1])) != previous:
+            label += f" on `{base}`"
+        lines.append(summary(label, before, after, priority))
     return "\n".join(lines) + "\n"
 
 
