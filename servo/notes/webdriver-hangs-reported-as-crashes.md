@@ -9,6 +9,8 @@ wptrunner records `CRASH` when Servo does not answer a window list request withi
 * `no-content`: starting a navigation aborts the old document, so its `load` event never fires. If the response is 204 or 205, the constellation still treats the window as loading and every later command for it waits up to 300 seconds. `navigationabort` fixes this.
 * `close-race`: a popup closes itself while the client switches to it. `navigationabort` does not fix this. Stage `webdriverclosed` in [#167](https://github.com/jonathankingston/browser-engine-experiments/pull/167) does. On stage 852 all four processes hung within 124 rounds. With `webdriverclosed` applied, 1,000 rounds passed. `wdcaret` and `navigationabort` still hang.
 
+The seven pending window and input stages from [#242](https://github.com/jonathankingston/browser-engine-experiments/pull/242) do not replace either fix. With them applied after `wdcaret`, both cases still hang and the `swap-continues-when-skipping-preview` crash below still occurs.
+
 | Page | Result | Cause |
 | --- | --- | --- |
 | `css/css-view-transitions/navigation/two-phase/swap-continues-when-skipping-preview.tentative.https.html` | `CRASH` to `TIMEOUT` with `navigationabort` | Run straight after `reveal-after-aborted-navigation.html`, it inherits a window stuck on a 204 navigation. The remaining timeout is a missing feature that no browser passes. |
@@ -22,4 +24,4 @@ wptrunner records `CRASH` when Servo does not answer a window list request withi
 
 The `navigationabort` comparison with `wdcaret` covers 386 pages. Two left `CRASH`: `navigate-anchor-download.html`, which then timed out, and `transition-to-prerender.html`. The second passed all 20 repeats on both builds, so its gain is not credited to the stage. The one lost pass, in `navigation-unload-same-origin-fragment.html`, is intermittent. Over 80 more runs per build it passed 24 times before the change and 34 after.
 
-The `downloadrequest` comparison with `navigationabort` covers 247 pages. The one lost assertion, in `intercept-cross-origin-focus-without-user-activation.html`, times out intermittently on both builds. Repeats are still running to check whether it became more frequent. Neither build reported a result for `download-referrerpolicy.html`, which changed from `TIMEOUT` to `ERROR`. These focused results do not change the full score.
+The `downloadrequest` comparison with `navigationabort` covers 247 pages. The one lost assertion, in `intercept-cross-origin-focus-without-user-activation.html`, times out intermittently on both builds. Replayed after its real predecessors, it timed out in 17 of 72 runs before the change and 25 of 72 after. That does not show a clear difference, and the patch does not touch code the test uses. Neither build reported a result for `download-referrerpolicy.html`, which changed from `TIMEOUT` to `ERROR`. These focused results do not change the full score.
