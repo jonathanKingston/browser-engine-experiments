@@ -40,7 +40,7 @@ The seven page types missing from the check above ran next: 2,800 new pages, 400
 
 The first of these is also the `replaceWith()` bug above.
 
-A third run covered all nine page types with 250 new pages each. Of the 2,250 pages, two had stale layouts and none hung or crashed. Both also fail without stages 834–836, and neither is fixed.
+A third run covered all nine page types with 250 new pages each. It used all 11 fixes on stage 824, still on `d7997db411`. Of the 2,250 pages, two had stale layouts and none hung or crashed. Both also fail without stages 834–836, and neither is fixed.
 
 - `mixed-700183`: removing an image next to an emoji leaves the old page height. It also fails on the unpatched pin.
 - `layout-700183`: a nested table with padding of 10 million pixels changes size. The unpatched pin passes, so an earlier stage probably causes it.
