@@ -16,6 +16,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="replay_servo.py directory")
     parser.add_argument("--wpt", type=Path, required=True, help="full clean WPT checkout")
+    parser.add_argument("--harness", choices=["servoprocess"],
+                        help="opt in to the separately pinned Servo runner cleanup")
     parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])],
                         required=True)
     parser.add_argument("--report", type=Path, required=True)
@@ -26,7 +28,11 @@ def main():
     args = parser.parse_args()
 
     out = args.out.resolve()
-    wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
+    if args.harness:
+        from replay_servo_harness import check_harness
+        wpt = check_harness(args.wpt.resolve(), PINS["wpt"])
+    else:
+        wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
     engine = out / "servo"
     binary = engine / "target/release" / args.stage
     if not binary.is_file():
