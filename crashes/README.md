@@ -18,7 +18,11 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 | [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | None yet |
 | [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | None yet |
 
-With the fixes applied together, the first seven pages finish without a panic. The last two still panic. A before-and-after WPT comparison of the Servo fixes is still running.
+With the fixes applied together, the first seven pages finish without a panic. The last two still panic.
+
+We compared 3,414 related URLs with and without the fixes. Both builds passed 38,340 assertions. Five URLs differed: `anchor-inline-box-vrl.html`, `font-feature-settings-descriptor-01.html`, `caption-orthogonal-margin-in-table-block-axis.html`, `iframe-document-preserve.window.html` and `scroll-marker-focus-scroll-crash.html`. In four more runs of each build, no loss repeated consistently. The last one is a separate panic, described next.
+
+**WebDriver input sources.** That comparison turned up a panic that no issue here records, at `webdriver_server/actions.rs:429`. Run `css/css-overflow/scroll-markers/column-scroll-marker-hidden-event-target-crash.html` and then `scroll-marker-focus-scroll-crash.html` from the same directory in one session. The second panics every time, with or without the fixes. Servo keeps input sources by ID, so a keyboard source reuses the pointer source left by the first test. It should check the type and return an error. There is no fix yet.
 
 Pages for issue 188 and the two issue 189 rows confirm panics that had only been traced through Servo's source. The `canvas-range` panic also happens in Servo without our patches.
 
