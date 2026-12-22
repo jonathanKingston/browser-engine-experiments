@@ -1,0 +1,1 @@
+**Render finite offline audio in chunks.** Queue requests in order on the same graph. At a chunk boundary, wait for another request before applying a scheduled suspension. Close after the final buffer.

@@ -1,0 +1,424 @@
+Subject: [PATCH] servo: Suspend and resume offline audio rendering
+
+diff --git a/components/media/audio/block.rs b/components/media/audio/block.rs
+index b0428cfcc44e232e52276303f2faf6a259c1ed87..b17661fa4abe4dbf31dfea98fc18386588fcc8c6 100644
+--- a/components/media/audio/block.rs
++++ b/components/media/audio/block.rs
+@@ -8,6 +8,7 @@ use std::ops::*;
+ 
+ use byte_slice_cast::*;
+ use euclid::default::Vector3D;
++use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+ use smallvec::{SmallVec, smallvec};
+ 
+@@ -20,7 +21,7 @@ pub const FRAMES_PER_BLOCK: Tick = Tick(128);
+ pub const FRAMES_PER_BLOCK_USIZE: usize = FRAMES_PER_BLOCK.0 as usize;
+ 
+ /// A tick, i.e. the time taken for a single frame
+-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
++#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug, MallocSizeOf)]
+ pub struct Tick(pub u64);
+ 
+ /// A collection of blocks received as input by a node
+diff --git a/components/media/audio/context.rs b/components/media/audio/context.rs
+index d67045d7ece728981cad4cd46c6493ef704e0a83..3d89f30ae091bae67da7ffcc684b78528b0e727c 100644
+--- a/components/media/audio/context.rs
++++ b/components/media/audio/context.rs
+@@ -12,9 +12,12 @@ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance, MediaInstan
+ 
+ use crate::AudioBackend;
+ use crate::audio_node::{AudioNodeInit, AudioNodeMessage, ChannelInfo};
++use crate::block::Tick;
+ use crate::decoder::{AudioDecoder, AudioDecoderCallbacks, AudioDecoderOptions};
+ use crate::graph::{AudioGraph, InputPort, NodeId, OutputPort, PortId};
+-use crate::render_thread::{AudioRenderThread, AudioRenderThreadMsg, SinkEosCallback};
++use crate::render_thread::{
++    AudioRenderThread, AudioRenderThreadMsg, SinkEosCallback, SuspendCallback,
++};
+ use crate::sink::AudioSinkError;
+ 
+ /// Describes the state of the audio context on the control thread.
+@@ -236,6 +239,14 @@ impl AudioContext {
+     // Suspend audio processing.
+     make_state_change!(suspend, Suspended, Suspend);
+ 
++    /// Suspend audio processing before rendering the block that starts at `frame`, then run
++    /// `callback` on the render thread. This does not change the control thread state.
++    pub fn suspend_at(&self, frame: Tick, callback: SuspendCallback) {
++        let _ = self
++            .sender
++            .send(AudioRenderThreadMsg::SuspendAt(frame, callback));
++    }
++
+     // Stop audio processing and close render thread.
+     make_state_change!(close, Closed, Close);
+ 
+diff --git a/components/media/audio/render_thread.rs b/components/media/audio/render_thread.rs
+index 603c0c75180994f5bfa07414c4666e9ea009444f..8fa3459125b32154640abc1b54359773d423a039 100644
+--- a/components/media/audio/render_thread.rs
++++ b/components/media/audio/render_thread.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::collections::BTreeMap;
+ use std::sync::mpsc::{Receiver, Sender};
+ 
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -31,6 +32,9 @@ use crate::stereo_panner::StereoPannerNode;
+ use crate::wave_shaper_node::WaveShaperNode;
+ use crate::{AudioBackend, AudioStreamReader};
+ 
++/// Called on the render thread once a scheduled suspension has taken effect.
++pub type SuspendCallback = Box<dyn FnOnce() + Send + 'static>;
++
+ pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
+ 
+ #[derive(MallocSizeOf)]
+@@ -40,6 +44,8 @@ pub enum AudioRenderThreadMsg {
+     MessageNode(NodeId, AudioNodeMessage),
+     Resume(Sender<StateChangeResult>),
+     Suspend(Sender<StateChangeResult>),
++    /// Suspend before rendering the block that starts at this frame.
++    SuspendAt(Tick, #[ignore_malloc_size_of = "Fn"] SuspendCallback),
+     Close(Sender<StateChangeResult>),
+     SinkNeedData,
+     GetCurrentTime(Sender<f64>),
+@@ -141,6 +147,8 @@ pub struct AudioRenderThread {
+     pub current_time: f64,
+     pub current_frame: Tick,
+     pub muted: bool,
++    /// Suspensions from `OfflineAudioContext.suspend()`, by frame.
++    pub scheduled_suspends: BTreeMap<Tick, SuspendCallback>,
+ }
+ 
+ impl AudioRenderThread {
+@@ -174,6 +182,7 @@ impl AudioRenderThread {
+             current_time: 0.,
+             current_frame: Tick(0),
+             muted: false,
++            scheduled_suspends: BTreeMap::new(),
+         })
+     }
+ 
+@@ -302,6 +311,9 @@ impl AudioRenderThread {
+                 AudioRenderThreadMsg::Suspend(tx) => {
+                     let _ = tx.send(context.suspend());
+                 },
++                AudioRenderThreadMsg::SuspendAt(frame, callback) => {
++                    context.scheduled_suspends.insert(frame, callback);
++                },
+                 AudioRenderThreadMsg::Close(tx) => {
+                     let _ = tx.send(context.suspend());
+                     break_loop = true;
+@@ -368,6 +380,16 @@ impl AudioRenderThread {
+                     continue;
+                 }
+ 
++                // <https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-suspend>
++                if let Some(entry) = self.scheduled_suspends.first_entry() &&
++                    *entry.key() <= self.current_frame
++                {
++                    let callback = entry.remove();
++                    self.suspend();
++                    callback();
++                    continue;
++                }
++
+                 // push into the audio sink the result of processing a
+                 // render quantum.
+                 let data = self.process();
+diff --git a/components/script/dom/audio/baseaudiocontext.rs b/components/script/dom/audio/baseaudiocontext.rs
+index 5c2f3b4d74869a6fce7aca2b13f7e2b5564a8858..78a02032434f807d1bc9c19905605cea33e00508 100644
+--- a/components/script/dom/audio/baseaudiocontext.rs
++++ b/components/script/dom/audio/baseaudiocontext.rs
+@@ -55,6 +55,7 @@ use crate::dom::audio::convolvernode::ConvolverNode;
+ use crate::dom::audio::delaynode::DelayNode;
+ use crate::dom::audio::gainnode::GainNode;
+ use crate::dom::audio::iirfilternode::IIRFilterNode;
++use crate::dom::audio::offlineaudiocontext::OfflineAudioContext;
+ use crate::dom::audio::oscillatornode::OscillatorNode;
+ use crate::dom::audio::pannernode::PannerNode;
+ use crate::dom::audio::periodicwave::PeriodicWave;
+@@ -256,7 +257,8 @@ impl BaseAudioContext {
+ 
+     /// <https://webaudio.github.io/web-audio-api/#unloading-a-document>
+     pub(crate) fn close_from_document_unload(&self, cx: &mut JSContext) {
+-        if self.state.get() == AudioContextState::Closed {
++        // An OfflineAudioContext that finished rendering still has to stop its render thread.
++        if self.control_thread_state() == ProcessingState::Closed {
+             return;
+         }
+ 
+@@ -368,7 +370,9 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
+         let promise = Promise::new_in_realm(cx);
+ 
+         // Step 2.
+-        if self.audio_context_impl.lock().unwrap().state() == ProcessingState::Closed {
++        if self.state.get() == AudioContextState::Closed ||
++            self.control_thread_state() == ProcessingState::Closed
++        {
+             promise.reject_error(
+                 cx,
+                 Error::InvalidState(Some("Cannot resume a closed AudioContext".into())),
+@@ -376,12 +380,27 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
+             return promise;
+         }
+ 
++        // <https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-resume>
++        let offline_context = self.downcast::<OfflineAudioContext>();
++        if offline_context.is_some_and(|context| !context.rendering_started()) {
++            promise.reject_error(
++                cx,
++                Error::InvalidState(Some("Rendering has not started".into())),
++            );
++            return promise;
++        }
++
+         // Step 3.
+         if self.state.get() == AudioContextState::Running {
+             promise.resolve_native(cx, &());
+             return promise;
+         }
+ 
++        if let Some(offline_context) = offline_context {
++            offline_context.run(Some(&promise));
++            return promise;
++        }
++
+         self.push_pending_resume_promise(cx.no_gc(), &promise);
+ 
+         // Step 4.
+diff --git a/components/script/dom/audio/offlineaudiocontext.rs b/components/script/dom/audio/offlineaudiocontext.rs
+index 8928358051d85becf7d4584a14df7e13d66d0463..3ee4fa286f52195292d6f0e209fe132533887df1 100644
+--- a/components/script/dom/audio/offlineaudiocontext.rs
++++ b/components/script/dom/audio/offlineaudiocontext.rs
+@@ -10,16 +10,20 @@ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::realm::CurrentRealm;
+ use js::rust::HandleObject;
++use rustc_hash::FxHashSet;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use servo_base::id::PipelineId;
++use servo_media::audio::block::Tick;
+ use servo_media::audio::context::OfflineAudioContextOptions as ServoMediaOfflineAudioContextOptions;
+ 
+ use crate::dom::audio::audiobuffer::{AudioBuffer, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+ use crate::dom::audio::audionode::MAX_CHANNEL_COUNT;
+ use crate::dom::audio::baseaudiocontext::{BaseAudioContext, BaseAudioContextOptions};
+ use crate::dom::audio::offlineaudiocompletionevent::OfflineAudioCompletionEvent;
+-use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContext_Binding::BaseAudioContextMethods;
++use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::{
++    AudioContextState, BaseAudioContextMethods,
++};
+ use crate::dom::bindings::codegen::Bindings::OfflineAudioContextBinding::{
+     OfflineAudioContextMethods, OfflineAudioContextOptions,
+ };
+@@ -27,7 +31,7 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::num::Finite;
+-use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+@@ -40,6 +44,8 @@ pub(crate) struct OfflineAudioContext {
+     channel_count: u32,
+     length: u32,
+     rendering_started: Cell<bool>,
++    /// The frames at which `suspend()` was scheduled and has not happened yet.
++    scheduled_suspends: DomRefCell<FxHashSet<u64>>,
+     pending_rendering_promise: DomRefCell<Option<TracedPromise>>,
+ }
+ 
+@@ -65,6 +71,7 @@ impl OfflineAudioContext {
+             channel_count,
+             length,
+             rendering_started: Cell::new(false),
++            scheduled_suspends: Default::default(),
+             pending_rendering_promise: Default::default(),
+         })
+     }
+@@ -94,6 +101,61 @@ impl OfflineAudioContext {
+         window.Document().register_audio_context(context.upcast());
+         Ok(context)
+     }
++
++    pub(crate) fn rendering_started(&self) -> bool {
++        self.rendering_started.get()
++    }
++
++    /// Start or resume rendering, and resolve `promise` if there is one. Returns whether the
++    /// rendering thread could do so.
++    pub(crate) fn run(&self, promise: Option<&RootedPromise>) -> bool {
++        let this = Trusted::new(self);
++        let promise = promise.map(TrustedPromise::from);
++        // Queue this first. Rendering can reach a scheduled suspension at any time after it
++        // continues, and that task has to run later.
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(offline_context_running: move |cx| {
++                if let Some(promise) = promise {
++                    promise.root(cx).resolve_native(cx, &());
++                }
++                this.root().change_state(AudioContextState::Running);
++            }));
++        self.context
++            .audio_context_impl()
++            .lock()
++            .unwrap()
++            .resume()
++            .is_some()
++    }
++
++    /// Set the state attribute, and queue an event if that changed it.
++    fn change_state(&self, state: AudioContextState) {
++        let old_state = self.context.State();
++        if old_state == state || old_state == AudioContextState::Closed {
++            return;
++        }
++        self.context.set_state_attribute(state);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue_simple_event(self.upcast(), atom!("statechange"));
++    }
++
++    /// The task for a suspension that `suspend()` scheduled at `frame`.
++    fn suspended_at(&self, cx: &mut JSContext, frame: u64, promise: &RootedPromise) {
++        self.scheduled_suspends
++            .safe_borrow_mut(cx.no_gc())
++            .remove(&frame);
++        if self.context.State() == AudioContextState::Closed {
++            return;
++        }
++        // The rendering thread already stopped. This updates the control thread state.
++        self.context.audio_context_impl().lock().unwrap().suspend();
++        promise.resolve_native(cx, &());
++        self.change_state(AudioContextState::Suspended);
++    }
+ }
+ 
+ impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
+@@ -199,6 +261,7 @@ impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
+                             .root(cx)
+                     };
+                     promise.resolve_native(cx, &buffer);
++                    this.change_state(AudioContextState::Closed);
+                     let global = &this.global();
+                     let window = global.as_window();
+                     let event = OfflineAudioCompletionEvent::new(cx, window,
+@@ -211,14 +274,7 @@ impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
+             })
+             .unwrap();
+ 
+-        if self
+-            .context
+-            .audio_context_impl()
+-            .lock()
+-            .unwrap()
+-            .resume()
+-            .is_none()
+-        {
++        if !self.run(None) {
+             promise.reject_error(
+                 cx,
+                 Error::Type(c"Could not start offline rendering".to_owned()),
+@@ -227,4 +283,69 @@ impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
+ 
+         promise
+     }
++
++    /// <https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-suspend>
++    fn Suspend(&self, cx: &mut CurrentRealm, suspend_time: Finite<f64>) -> RootedPromise {
++        let promise = Promise::new_in_realm(cx);
++        let document = self.global().as_window().Document();
++        if !document.is_fully_active() || self.context.State() == AudioContextState::Closed {
++            promise.reject_error(
++                cx,
++                Error::InvalidState(Some("Cannot suspend a closed OfflineAudioContext".into())),
++            );
++            return promise;
++        }
++
++        // > The specified suspension time will be rounded up to the nearest render quantum
++        // > boundary.
++        let sample_rate = *self.context.SampleRate();
++        let quantum = Tick::FRAMES_PER_BLOCK.0;
++        let frame = Tick::from_time(*suspend_time, sample_rate)
++            .0
++            .div_ceil(quantum)
++            .saturating_mul(quantum);
++
++        // Like other engines, allow a suspension at the current frame. Rendering has not
++        // processed it yet, and this is the only way to suspend before the first block.
++        let current_frame = Tick::from_time(*self.context.CurrentTime(), sample_rate).0;
++        if *suspend_time < 0. ||
++            frame < current_frame ||
++            frame >= u64::from(self.length) ||
++            self.scheduled_suspends.borrow().contains(&frame)
++        {
++            promise.reject_error(
++                cx,
++                Error::InvalidState(Some(format!(
++                    "Cannot suspend at {}, which is in the past, after the end or already used",
++                    *suspend_time
++                ))),
++            );
++            return promise;
++        }
++        self.scheduled_suspends
++            .safe_borrow_mut(cx.no_gc())
++            .insert(frame);
++
++        let this = Trusted::new(self);
++        let trusted_promise = TrustedPromise::from(&promise);
++        let task_source = self
++            .global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .to_sendable();
++        self.context
++            .audio_context_impl()
++            .lock()
++            .unwrap()
++            .suspend_at(
++                Tick(frame),
++                Box::new(move || {
++                    task_source.queue(task!(offline_context_suspended: move |cx| {
++                        let promise = trusted_promise.root(cx);
++                        this.root().suspended_at(cx, frame, &promise);
++                    }));
++                }),
++            );
++        promise
++    }
+ }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index b6814d4a45c609604b6a53be9d9b0fb0aaac5653..1933ce5f2fc205249c3bb8c32b800db0f9a692d6 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1785,7 +1785,7 @@ DOMInterfaces = {
+ },
+ 
+ 'OfflineAudioContext': {
+-    'realm': ['StartRendering'],
++    'realm': ['StartRendering', 'Suspend'],
+ },
+ 
+ 'OffscreenCanvas': {
+diff --git a/components/script_bindings/webidls/OfflineAudioContext.webidl b/components/script_bindings/webidls/OfflineAudioContext.webidl
+index ff2d923a09653aabcf23b7f70c9d09e29236dc85..75987cfcc9cb3e334282d7dc07c1ca8a4a155077 100644
+--- a/components/script_bindings/webidls/OfflineAudioContext.webidl
++++ b/components/script_bindings/webidls/OfflineAudioContext.webidl
+@@ -20,5 +20,5 @@ interface OfflineAudioContext : BaseAudioContext {
+   attribute EventHandler oncomplete;
+ 
+   Promise<AudioBuffer> startRendering();
+-//  Promise<void> suspend(double suspendTime);
++  Promise<undefined> suspend(double suspendTime);
+ };

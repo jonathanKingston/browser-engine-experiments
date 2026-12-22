@@ -1,0 +1,1 @@
+**Resolve offset paths against their reference box.** Pass the containing block’s padding, borders and corner radii to path resolution. A box without a shape supplies the path itself. The default is the border box.

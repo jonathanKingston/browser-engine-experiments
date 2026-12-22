@@ -1,0 +1,261 @@
+Subject: Close unrelated auto and hint popovers when one opens or closes
+Reference: https://html.spec.whatwg.org/multipage/popover.html#hide-popover-stack-until
+A mode change while opening throws. Modal dialogs and light dismiss still leave popovers open.
+
+diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/document.rs
+index 0bc0e48..749adee 100644
+--- a/packages/blitz-dom/src/document.rs
++++ b/packages/blitz-dom/src/document.rs
+@@ -8,7 +8,9 @@ use crate::net::{
+     StylesheetLoader,
+ };
+ use crate::node::scrollbar::ScrollbarFade;
+-use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
++use crate::node::{
++    ImageData, NodeFlags, PopoverMode, RasterImageData, SpecialElementData, Status, TextBrush,
++};
+ use crate::scrolling::{ScrollAnimationState, ScrollTarget};
+ use crate::selection::TextSelection;
+ use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
+@@ -263,6 +265,10 @@ pub(crate) struct TopLayerEntry {
+     node: NodeId,
+     invoker: Option<NodeId>,
+     previous_focus: Option<NodeId>,
++    /// The mode a popover opened in, which the attribute can no longer change.
++    mode: Option<PopoverMode>,
++    /// The open popover this one is nested in.
++    ancestor: Option<NodeId>,
+ }
+ 
+ pub struct BaseDocument {
+@@ -2318,6 +2324,8 @@ impl BaseDocument {
+                 node: id,
+                 invoker,
+                 previous_focus: self.focus_node_id,
++                mode: None,
++                ancestor: None,
+             });
+         }
+         self.snapshot_node_and(id, state, |node| {
+@@ -2334,14 +2342,100 @@ impl BaseDocument {
+     }
+ 
+     /// Change top-layer membership. Script can show a popover without an invoker.
++    /// Auto and hint popovers close the ones that can't stay open beside them.
+     pub fn set_popover_open(&mut self, id: NodeId, active: bool, invoker: Option<NodeId>) {
+         if self.nodes[id].is_modal() || self.nodes[id].is_popover_open() == active {
+             return;
+         }
++        for other in self.popovers_closed_by(id, active, invoker) {
++            self.set_popover_open(other, false, None);
++        }
++        let ancestor = self.popover_ancestor(id, invoker);
++        let mode = self.opening_popover_mode(id, ancestor);
+         self.set_layer_state(id, ElementState::POPOVER_OPEN, active, invoker);
++        if active && let Some(entry) = self.top_layer.last_mut() {
++            entry.mode = mode;
++            entry.ancestor = ancestor;
++        }
+         self.queue_toggle(id, active, invoker);
+     }
+ 
++    /// Open popovers that showing or hiding this one closes, last opened first.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/popover.html#hide-popover-stack-until>
++    pub fn popovers_closed_by(
++        &self,
++        id: NodeId,
++        active: bool,
++        invoker: Option<NodeId>,
++    ) -> Vec<NodeId> {
++        let ancestor = self.popover_ancestor(id, invoker);
++        let (mode, endpoint) = if active {
++            (self.opening_popover_mode(id, ancestor), ancestor)
++        } else {
++            let entry = self.top_layer.iter().find(|entry| entry.node == id);
++            (entry.and_then(|entry| entry.mode), Some(id))
++        };
++        // Hints can sit above one auto popover and close along with it.
++        let hints = active
++            || mode == Some(PopoverMode::Hint)
++            || self
++                .top_layer
++                .iter()
++                .any(|entry| entry.mode == Some(PopoverMode::Hint) && entry.ancestor == Some(id));
++        let mut closed = Vec::new();
++        for (list, close) in [
++            (PopoverMode::Hint, hints),
++            (PopoverMode::Auto, mode == Some(PopoverMode::Auto)),
++        ] {
++            if close && matches!(mode, Some(PopoverMode::Auto | PopoverMode::Hint)) {
++                let start = closed.len();
++                for entry in self.top_layer.iter().filter(|e| e.mode == Some(list)) {
++                    if Some(entry.node) == endpoint {
++                        closed.truncate(start);
++                    } else {
++                        closed.push(entry.node);
++                    }
++                }
++                closed[start..].reverse();
++            }
++        }
++        closed
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/popover.html#topmost-popover-ancestor>
++    fn popover_ancestor(&self, id: NodeId, invoker: Option<NodeId>) -> Option<NodeId> {
++        [PopoverMode::Hint, PopoverMode::Auto]
++            .into_iter()
++            .flat_map(|mode| {
++                self.top_layer
++                    .iter()
++                    .rev()
++                    .filter(move |entry| entry.mode == Some(mode))
++            })
++            .map(|entry| entry.node)
++            .find(|&open| {
++                // Browsers and popovers/imperative-invokers.html also accept the
++                // open popover itself as the source.
++                self.is_ancestor_of(open, id)
++                    || invoker.is_some_and(|node| node == open || self.is_ancestor_of(open, node))
++            })
++    }
++
++    /// An auto popover opens as a hint inside a hint, which has lower priority.
++    fn opening_popover_mode(&self, id: NodeId, ancestor: Option<NodeId>) -> Option<PopoverMode> {
++        let mode = self.nodes[id].element_data()?.popover_mode()?;
++        let in_hint = self
++            .top_layer
++            .iter()
++            .any(|entry| Some(entry.node) == ancestor && entry.mode == Some(PopoverMode::Hint));
++        Some(if mode == PopoverMode::Auto && in_hint {
++            PopoverMode::Hint
++        } else {
++            mode
++        })
++    }
++
+     /// Queue a toggle task after a disclosure, popover or dialog changes state.
+     pub fn queue_toggle(&mut self, id: NodeId, active: bool, invoker: Option<NodeId>) {
+         use blitz_traits::events::BlitzToggleEvent;
+diff --git a/packages/blitz-vibey-script/src/dom/element/popover.rs b/packages/blitz-vibey-script/src/dom/element/popover.rs
+index 2426446..61c2d1b 100644
+--- a/packages/blitz-vibey-script/src/dom/element/popover.rs
++++ b/packages/blitz-vibey-script/src/dom/element/popover.rs
+@@ -128,6 +128,61 @@ pub(super) fn before_toggle(
+     !state.is_cancelled()
+ }
+ 
++fn can_change(ctx: &DomCtx, id: NodeId, show: bool, context: &mut Context) -> JsResult<bool> {
++    let (open, connected) = status(ctx, id, context)?;
++    if show && !open && !connected {
++        return Err(dom_exception(
++            context,
++            "InvalidStateError",
++            "Cannot show a detached or modal popover",
++        ));
++    }
++    Ok(open != show)
++}
++
++/// Fire beforetoggle and close the popovers this change closes. Listeners can
++/// cancel an opening. They can also disconnect the target or change its
++/// attributes, so no DOM borrow spans dispatch and each step checks again.
++fn prepare(
++    ctx: &DomCtx,
++    id: NodeId,
++    show: bool,
++    source: Option<NodeId>,
++    context: &mut Context,
++) -> JsResult<bool> {
++    let mode = |ctx: &DomCtx| {
++        let doc = ctx.doc.borrow();
++        doc.get_node(id)
++            .and_then(|node| node.element_data())
++            .and_then(|el| el.popover_mode())
++    };
++    if show
++        && (!before_toggle(ctx, id, true, source, context) || !can_change(ctx, id, true, context)?)
++    {
++        return Ok(false);
++    }
++    let original = mode(ctx);
++    let closed = ctx.doc.borrow().popovers_closed_by(id, show, source);
++    for other in closed {
++        // A listener may have closed or removed this one already.
++        let _ = change(ctx, other, Some(false), None, context);
++    }
++    if show && mode(ctx) != original {
++        return Err(dom_exception(
++            context,
++            "InvalidStateError",
++            "The popover changed while opening",
++        ));
++    }
++    if !show {
++        if !can_change(ctx, id, false, context)? {
++            return Ok(false);
++        }
++        before_toggle(ctx, id, false, None, context);
++    }
++    can_change(ctx, id, show, context)
++}
++
+ fn change(
+     ctx: &DomCtx,
+     id: NodeId,
+@@ -135,7 +190,7 @@ fn change(
+     source: Option<NodeId>,
+     context: &mut Context,
+ ) -> JsResult<bool> {
+-    let (open, connected) = status(ctx, id, context)?;
++    let (open, _) = status(ctx, id, context)?;
+     let show = force.unwrap_or(!open);
+     if show && !ctx.state.borrow().changing_popovers.is_empty() {
+         return Err(dom_exception(
+@@ -144,40 +199,21 @@ fn change(
+             "A popover is already changing",
+         ));
+     }
+-    if show == open {
++    if !can_change(ctx, id, show, context)? {
+         return Ok(open);
+     }
+-    if show && !connected {
+-        return Err(dom_exception(
+-            context,
+-            "InvalidStateError",
+-            "Cannot show a detached or modal popover",
+-        ));
+-    }
+ 
+-    // An opening can be cancelled. A listener can also disconnect the
+-    // target or change its attributes, so no DOM borrow spans dispatch.
+     let notify = {
+         let state = ctx.state.borrow();
+         !state.changing_popovers.contains(&id) && state.changing_popovers.len() < 32
+     };
+     if notify {
+         ctx.state.borrow_mut().changing_popovers.push(id);
+-        let proceed = before_toggle(ctx, id, show, source.filter(|_| show), context);
++        let proceed = prepare(ctx, id, show, source, context);
+         ctx.state.borrow_mut().changing_popovers.pop();
+-        if show && !proceed {
+-            return Ok(false);
+-        }
+-        let (open, connected) = status(ctx, id, context)?;
+-        if open == show {
+-            return Ok(open);
+-        }
+-        if show && !connected {
+-            return Err(dom_exception(
+-                context,
+-                "InvalidStateError",
+-                "Cannot show a detached or modal popover",
+-            ));
++        if !proceed? {
++            let doc = ctx.doc.borrow();
++            return Ok(doc.get_node(id).is_some_and(|node| node.is_popover_open()));
+         }
+     }
+     ctx.doc.borrow_mut().set_popover_open(id, show, source);
