@@ -1,0 +1,162 @@
+Subject: [PATCH] servo: Renumber counters after removing an element
+
+diff --git a/components/layout/counters.rs b/components/layout/counters.rs
+index 3ef3faaafd62bc9867f170839e8ddd50b3ce2d8a..4231991f9f2be16b60ccadef222537ff91bbcf17 100644
+--- a/components/layout/counters.rs
++++ b/components/layout/counters.rs
+@@ -124,6 +124,24 @@ pub(crate) fn uses_counters(styles: &ElementStyles, custom_marker: impl Fn() ->
+     })
+ }
+ 
++/// Whether removing a box with these styles can renumber the remaining boxes.
++pub(crate) fn affects_counters(styles: &ElementStyles) -> bool {
++    let affects = |style: &ComputedValues| {
++        let counters = style.get_counters();
++        let display = style.get_box().display;
++        display.is_list_item() ||
++            (!display.is_none() &&
++                !(counters.counter_reset.is_empty() &&
++                    counters.counter_increment.is_empty() &&
++                    counters.counter_set.is_empty()))
++    };
++    styles.get_primary().is_some_and(|style| affects(style)) ||
++        styles
++            .pseudos
++            .as_optional_array()
++            .is_some_and(|pseudos| pseudos.iter().flatten().any(|style| affects(style)))
++}
++
+ #[derive(Default)]
+ struct Counter {
+     depth: usize,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index e1da2fefe43f1b40d729e4f3d42529bb4b06bd46..b4867bd9e6f324dc1f01cd2fc6afbca364723a3c 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -59,6 +59,7 @@ use style::animation::{AnimationCommit, DocumentAnimationSet};
+ use style::context::{
+     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
+ };
++use style::data::ElementStyles;
+ use style::device::Device;
+ use style::device::servo::{FontMetricsProvider, MediaData};
+ use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode};
+@@ -93,7 +94,7 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+ 
+ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+ use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, RememberedSizes};
+-use crate::counters::CounterValues;
++use crate::counters::{CounterValues, affects_counters};
+ use crate::display_list::{
+     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+ };
+@@ -252,6 +253,10 @@ pub struct LayoutThread {
+     /// Generated text from the last counter traversal.
+     counter_values: RefCell<CounterValues>,
+ 
++    /// Whether an element affecting any counter has left the flat tree
++    /// since the last restyle. No remaining element records such a change.
++    counters_removed: Cell<bool>,
++
+     /// Is the current reflow of an iframe, as opposed to a root window?
+     is_iframe: bool,
+ 
+@@ -888,6 +893,15 @@ impl Layout for LayoutThread {
+         self.remembered_sizes.get_mut().detach(node);
+     }
+ 
++    fn note_removed_counters(&self, styles: &ElementStyles) {
++        if !self.counters_removed.get() &&
++            !self.counter_values.borrow().is_empty() &&
++            affects_counters(styles)
++        {
++            self.counters_removed.set(true);
++        }
++    }
++
+     fn remember_intrinsic_sizes(&mut self) {
+         with_layout_state(|| self.remembered_sizes.get_mut().update(true));
+     }
+@@ -1115,6 +1129,7 @@ impl LayoutThread {
+             stylist: Stylist::new(device, QuirksMode::NoQuirks),
+             remembered_sizes: Default::default(),
+             counter_values: Default::default(),
++            counters_removed: Default::default(),
+             resolved_images_cache: Default::default(),
+             debug: opts::get().debug.clone(),
+             previously_highlighted_dom_node: Cell::new(None),
+@@ -1660,10 +1675,11 @@ impl LayoutThread {
+                     .as_node()
+                     .layout_node()
+             };
++            let counters_removed = self.counters_removed.take();
+             let counters_changed = traversal.counters_dirty() ||
+                 (pass == 0 &&
+                     !layout_context.counter_values.is_empty() &&
+-                    reflow_request.stylesheets_changed());
++                    (reflow_request.stylesheets_changed() || counters_removed));
+             if pass == 0 &&
+                 dangerous_root_element
+                     .has_selector_flags(ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE)
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index b1b02c2af4d218322ba41a326e65a6ecc85aa747..c1d1d0375565dec832a885df562ab3ce28c1f790 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -5882,7 +5882,11 @@ impl Document {
+                     .borrow_mut()
+                     .remove(&node.to_opaque());
+             }
+-            element.clean_up_style_data();
++            if let Some(style_data) = element.clean_up_style_data() {
++                self.window()
++                    .layout()
++                    .note_removed_counters(&style_data.element_data.borrow().styles);
++            }
+ 
+             // If this element no longer has any layout or style data, nothing underneath it
+             // can either, and it no longer needs to serve as a layout root. This method is
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index f217306d4636d5e7d140145ccdb45427947ab514..aad8cce749ed719c0e1d112364ac7e7b7f60c55d 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -419,14 +419,14 @@ impl Element {
+         RefMut::map(rare_data, |rare_data| rare_data.as_mut().unwrap())
+     }
+ 
+-    pub(crate) fn clean_up_style_data(&self) {
++    pub(crate) fn clean_up_style_data(&self) -> Option<Box<StyleData>> {
+         // A moved query container must mark its new path on the next match.
+         let flag = ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE;
+         if self.get_selector_flags().contains(flag) {
+             self.selector_flags
+                 .fetch_and(!flag.bits(), Ordering::Relaxed);
+         }
+-        self.style_data.borrow_mut().take();
++        self.style_data.borrow_mut().take()
+     }
+ 
+     pub(crate) fn restyle(&self, no_gc: &NoGC, damage: NodeDamage) {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index ebc289a70d3ddbd0b7ec6398500cb4dd0a76bbaf..62baf14c2b54bc95de0376873ebe0412541d2205 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -74,7 +74,7 @@ use style::Atom;
+ use style::animation::{AnimationCommit, DocumentAnimationSet};
+ use style::attr::AttrValue;
+ use style::context::QuirksMode;
+-use style::data::ElementDataWrapper;
++use style::data::{ElementDataWrapper, ElementStyles};
+ use style::device::Device;
+ use style::dom::OpaqueNode;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+@@ -345,6 +345,10 @@ pub trait Layout {
+     /// unless it has rejoined the document in the meantime.
+     fn detach_intrinsic_size_observer(&mut self, node: OpaqueNode);
+ 
++    /// Renumber the remaining CSS counters at the next reflow if an element
++    /// with these styles contributed to them before leaving the flat tree.
++    fn note_removed_counters(&self, styles: &ElementStyles);
++
+     /// Requests a reflow.
+     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult>;
+ 

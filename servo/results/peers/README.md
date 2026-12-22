@@ -1,6 +1,6 @@
 # Which WPTs does Servo miss that other engines pass?
 
-On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `canvasmath` misses **13,402** of them. All three browsers pass **8,404** of those misses.
+On [the same WPT revision](https://github.com/web-platform-tests/wpt/tree/c154e12b61df783fb65da501f1b414c4a35db3bb), at least two stable browsers pass 109,684 URLs. Servo at `svgsubpixels` misses **13,243** of them. All three browsers pass **8,276** of those misses.
 
 The [complete local runs](../full) use macOS arm64, experimental features and dummy media. The public products use different hosts and builds. The full comparison stops at the last complete local build. [Focused tests](../focused.md) of later changes are reported separately.
 
@@ -18,6 +18,7 @@ The [complete local runs](../full) use macOS arm64, experimental features and du
 | Local [gridaxes](../full/gridaxes.json.xz) | 97,522 / 128,648 (75.81%) | 94,608 / 109,684 (86.26%) | 82,965 / 92,701 (89.50%) |
 | Local [siblingsubtree](../full/siblingsubtree.json.xz) | 98,575 / 128,648 (76.62%) | 95,529 / 109,684 (87.09%) | 83,684 / 92,701 (90.27%) |
 | Local [canvasmath](../full/canvasmath.json.xz) | 99,441 / 128,648 (77.30%) | 96,282 / 109,684 (87.78%) | 84,297 / 92,701 (90.93%) |
+| Local [svgsubpixels](../full/svgsubpixels.json.xz) | 99,618 / 128,648 (77.43%) | 96,441 / 109,684 (87.93%) | 84,425 / 92,701 (91.07%) |
 
 ## Peer combinations
 
@@ -25,31 +26,31 @@ Each row is disjoint. For example, the Chrome and Firefox row excludes Safari pa
 
 | Only these peers pass | URLs | Local Servo passes | Local Servo misses |
 |---|---:|---:|---:|
-| Chrome, Firefox, Safari | 92,701 | 84,297 | 8,404 |
-| Chrome, Firefox | 13,172 | 10,118 | 3,054 |
-| Chrome, Safari | 2,483 | 1,010 | 1,473 |
-| Firefox, Safari | 1,328 | 857 | 471 |
+| Chrome, Firefox, Safari | 92,701 | 84,425 | 8,276 |
+| Chrome, Firefox | 13,172 | 10,145 | 3,027 |
+| Chrome, Safari | 2,483 | 1,012 | 1,471 |
+| Firefox, Safari | 1,328 | 859 | 469 |
 
 ## Largest gaps by test directory
 
 | Area | At least two pass | Servo misses | Of those, all three pass |
 |---|---:|---:|---:|
 | `css/css-break` | 897 | 485 | 205 |
-| `html/semantics` | 2,466 | 453 | 284 |
+| `html/semantics` | 2,466 | 449 | 280 |
 | `css/css-view-transitions` | 430 | 405 | 370 |
-| `webdriver/tests` | 469 | 344 | 5 |
+| `webdriver/tests` | 469 | 345 | 5 |
 | `css/css-masking` | 560 | 313 | 226 |
-| `svg/animations` | 308 | 294 | 229 |
-| `third_party/test262` | 52,542 | 291 | 118 |
+| `third_party/test262` | 52,542 | 290 | 117 |
 | `css/CSS2` | 6,263 | 251 | 187 |
 | `html/canvas` | 3,277 | 244 | 111 |
 | `webcodecs` | 232 | 227 | 116 |
+| `html/browsers` | 680 | 221 | 105 |
 | `service-workers/service-worker` | 224 | 220 | 165 |
-| `html/browsers` | 680 | 219 | 103 |
 | `css/css-anchor-position` | 502 | 215 | 165 |
 | `IndexedDB` | 814 | 197 | 188 |
+| `svg/animations` | 308 | 186 | 137 |
+| `css/css-transforms` | 926 | 184 | 164 |
 | `css/css-grid` | 1,665 | 183 | 127 |
-| `css/css-transforms` | 926 | 182 | 162 |
 | `css/filter-effects` | 411 | 160 | 105 |
 | `fetch/api` | 474 | 152 | 125 |
 | `css/css-text` | 1,629 | 150 | 90 |

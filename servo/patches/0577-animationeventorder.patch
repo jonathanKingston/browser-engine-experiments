@@ -1,0 +1,440 @@
+Subject: [PATCH] servo: Sort style animations and events in composite order
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 52c10375f3399a2ad52c95ee81b6f4978a0e86a6..e19de7d3a514eb7576f2672e431a2ea5e9e434bd 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -80,6 +80,54 @@ pub(crate) enum StyleAnimationKind {
+     Transition(Atom),
+ }
+ 
++/// CSS effects and their events share composite order even when an effect
++/// has never been exposed to script.
++/// <https://drafts.csswg.org/css-animations-2/#animation-composite-order>
++pub(crate) struct StyleCompositeOrder<'a> {
++    pub(crate) owner: &'a Node,
++    pub(crate) pseudo: Option<PseudoElement>,
++    pub(crate) order: usize,
++    pub(crate) transition_property: Option<&'a str>,
++}
++
++impl StyleCompositeOrder<'_> {
++    pub(crate) fn compare(&self, no_gc: &NoGC, other: &Self) -> Ordering {
++        if self.transition_property.is_some() != other.transition_property.is_some() {
++            return other
++                .transition_property
++                .is_some()
++                .cmp(&self.transition_property.is_some());
++        }
++        if self.owner != other.owner {
++            let mut position = self.owner.CompareDocumentPosition(no_gc, other.owner);
++            // Disconnected positions are implementation-defined. Keep each
++            // tree together to maintain a transitive order across shadow roots.
++            if position & NodeConstants::DOCUMENT_POSITION_DISCONNECTED != 0 {
++                let a = self.owner.root_node_unrooted(no_gc);
++                let b = other.owner.root_node_unrooted(no_gc);
++                position = a.CompareDocumentPosition(no_gc, &b);
++            }
++            return if position & NodeConstants::DOCUMENT_POSITION_FOLLOWING != 0 {
++                Ordering::Less
++            } else {
++                Ordering::Greater
++            };
++        }
++
++        let pseudo_order = |pseudo| match pseudo {
++            None => 0,
++            Some(PseudoElement::Marker) => 1,
++            Some(PseudoElement::Before) => 2,
++            Some(PseudoElement::After) => 3,
++            _ => 4,
++        };
++        pseudo_order(self.pseudo)
++            .cmp(&pseudo_order(other.pseudo))
++            .then_with(|| self.order.cmp(&other.order))
++            .then_with(|| self.transition_property.cmp(&other.transition_property))
++    }
++}
++
+ /// A snapshot taken under the style lock, before reflecting any DOM objects.
+ pub(crate) struct StyleAnimation {
+     pub(crate) id: u64,
+@@ -333,48 +381,36 @@ impl Animation {
+         self.Cancel(cx);
+     }
+ 
++    fn style_order<'a>(&'a self, style: &'a StyleAssociation) -> StyleCompositeOrder<'a> {
++        StyleCompositeOrder {
++            owner: style.owner.upcast(),
++            pseudo: style.pseudo,
++            order: style.order,
++            transition_property: self
++                .downcast::<CSSTransition>()
++                .map(|transition| &**transition.transition_property()),
++        }
++    }
++
++    pub(crate) fn compare_with_style(&self, no_gc: &NoGC, other: &StyleCompositeOrder) -> Ordering {
++        self.style_association
++            .borrow()
++            .as_ref()
++            .map_or(Ordering::Greater, |style| {
++                self.style_order(style).compare(no_gc, other)
++            })
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#animation-composite-order>
+     pub(crate) fn composite_order(&self, no_gc: &NoGC, other: &Self) -> Ordering {
+         let a = self.style_association.borrow();
+         let b = other.style_association.borrow();
+-        let (a, b) = match (a.as_ref(), b.as_ref()) {
+-            (Some(a), Some(b)) => (a, b),
+-            (Some(_), None) => return Ordering::Less,
+-            (None, Some(_)) => return Ordering::Greater,
+-            (None, None) => return self.sequence.cmp(&other.sequence),
+-        };
+-        let transition = self.downcast::<CSSTransition>();
+-        let other_transition = other.downcast::<CSSTransition>();
+-        if transition.is_some() != other_transition.is_some() {
+-            return other_transition.is_some().cmp(&transition.is_some());
+-        }
+-        if a.owner != b.owner {
+-            let position = a
+-                .owner
+-                .upcast::<Node>()
+-                .CompareDocumentPosition(no_gc, b.owner.upcast());
+-            return if position & NodeConstants::DOCUMENT_POSITION_FOLLOWING != 0 {
+-                Ordering::Less
+-            } else {
+-                Ordering::Greater
+-            };
++        match (a.as_ref(), b.as_ref()) {
++            (Some(a), Some(b)) => self.style_order(a).compare(no_gc, &other.style_order(b)),
++            (Some(_), None) => Ordering::Less,
++            (None, Some(_)) => Ordering::Greater,
++            (None, None) => self.sequence.cmp(&other.sequence),
+         }
+-        let pseudo_order = |pseudo| match pseudo {
+-            None => 0,
+-            Some(PseudoElement::Marker) => 1,
+-            Some(PseudoElement::Before) => 2,
+-            Some(PseudoElement::After) => 3,
+-            _ => 4,
+-        };
+-        pseudo_order(a.pseudo)
+-            .cmp(&pseudo_order(b.pseudo))
+-            .then_with(|| a.order.cmp(&b.order))
+-            .then_with(|| match (transition, other_transition) {
+-                (Some(left), Some(right)) => {
+-                    str::cmp(left.transition_property(), right.transition_property())
+-                },
+-                _ => self.sequence.cmp(&other.sequence),
+-            })
+     }
+ 
+     fn new_with_proto(
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index f6e1a735d695503acfd822519ea5d62ec67a5dad..ade1d25f6b551ab1ffc33b70adb8fde3c8ad33cf 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -7,6 +7,7 @@
+ #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+ 
+ use std::cell::Cell;
++use std::cmp::Ordering;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+@@ -46,7 +47,9 @@ use stylo_atoms::Atom;
+ use timers::TimerId;
+ 
+ use crate::dom::NodeFlags;
+-use crate::dom::animation::{StyleAnimation, StyleAnimationKind, StylePlayback};
++use crate::dom::animation::{
++    StyleAnimation, StyleAnimationKind, StyleCompositeOrder, StylePlayback,
++};
+ use crate::dom::animationeffect::SpecifiedTimingProperties;
+ use crate::dom::animationevent::AnimationEvent;
+ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+@@ -279,10 +282,11 @@ impl AnimationManager {
+ 
+             // When necessary, iterate our running animations to the next iteration.
+             if now > self.timeline_value_at_last_dirty.get() {
+-                for animation in set.animations.iter_mut() {
++                for (index, animation) in set.animations.iter_mut().enumerate() {
+                     if animation.iterate_if_necessary(now) {
+                         self.add_animation_event(
+                             key,
++                            index,
+                             animation,
+                             TransitionOrAnimationEventType::AnimationIteration,
+                             now,
+@@ -863,11 +867,12 @@ impl AnimationManager {
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
+-        for animation in set.animations.iter_mut() {
++        for (index, animation) in set.animations.iter_mut().enumerate() {
+             if animation.state == AnimationState::Pending && animation.started_at <= now {
+                 animation.state = AnimationState::Running;
+                 self.add_animation_event(
+                     key,
++                    index,
+                     animation,
+                     TransitionOrAnimationEventType::AnimationStart,
+                     now,
+@@ -899,13 +904,14 @@ impl AnimationManager {
+         now: f64,
+         pipeline_id: PipelineId,
+     ) {
+-        for animation in set.animations.iter_mut() {
++        for (index, animation) in set.animations.iter_mut().enumerate() {
+             if animation.state == AnimationState::Running && animation.has_ended(now) {
+                 animation.state = AnimationState::Finished;
+                 // Apply the final sample even when this was the last running effect.
+                 set.dirty = true;
+                 self.add_animation_event(
+                     key,
++                    index,
+                     animation,
+                     TransitionOrAnimationEventType::AnimationEnd,
+                     now,
+@@ -950,10 +956,11 @@ impl AnimationManager {
+             }
+         }
+ 
+-        for animation in &mut set.animations {
++        for (index, animation) in set.animations.iter_mut().enumerate() {
+             if animation.take_cancel_event() {
+                 self.add_animation_event(
+                     key,
++                    index,
+                     animation,
+                     TransitionOrAnimationEventType::AnimationCancel,
+                     now,
+@@ -1041,12 +1048,21 @@ impl AnimationManager {
+         }
+         .abs();
+ 
++        let origin = transition.start_time - transition.delay;
++        let scheduled_time = match event_type {
++            TransitionOrAnimationEventType::TransitionCancel => scheduled_css_time(now, 0.),
++            TransitionOrAnimationEventType::TransitionRun => scheduled_css_time(origin, 0.),
++            _ if matches!(transition.state, AnimationState::Paused(_)) => None,
++            _ => scheduled_css_time(origin, transition.delay + elapsed_time),
++        };
+         self.pending_events
+             .borrow_mut()
+             .push(TransitionOrAnimationEvent {
+                 pipeline_id,
+                 event_type,
+                 node: key.node,
++                scheduled_time,
++                order: transition.generation as usize,
+                 pseudo_element: key.pseudo_element,
+                 property_or_animation_name: transition
+                     .property_animation
+@@ -1060,6 +1076,7 @@ impl AnimationManager {
+     fn add_animation_event(
+         &self,
+         key: &AnimationSetKey,
++        index: usize,
+         animation: &Animation,
+         event_type: TransitionOrAnimationEventType,
+         now: f64,
+@@ -1094,12 +1111,24 @@ impl AnimationManager {
+         }
+         .abs();
+ 
++        let scheduled_time =
++            if matches!(event_type, TransitionOrAnimationEventType::AnimationCancel) {
++                scheduled_css_time(now, 0.)
++            } else if matches!(animation.state, AnimationState::Paused(_)) {
++                None
++            } else {
++                let origin =
++                    animation.started_at - animation.delay - iteration_index * animation.duration;
++                scheduled_css_time(origin, animation.delay + elapsed_time)
++            };
+         self.pending_events
+             .borrow_mut()
+             .push(TransitionOrAnimationEvent {
+                 pipeline_id,
+                 event_type,
+                 node: key.node,
++                scheduled_time,
++                order: index,
+                 pseudo_element: key.pseudo_element,
+                 property_or_animation_name: animation.name.clone(),
+                 elapsed_time,
+@@ -1119,37 +1148,33 @@ impl AnimationManager {
+             return;
+         }
+ 
+-        // Keep targets and events rooted across any script run by an earlier
+-        // listener, without holding a borrow while delivering events.
+-        let targets: SmallVec<[Option<DomRoot<Node>>; 4]> = {
+-            let nodes = self.rooted_animation_nodes.borrow();
+-            events
+-                .iter()
+-                .map(|event| {
+-                    let key = AnimationSetKey::new(event.node, event.pseudo_element);
+-                    nodes.get(&NoTrace(key)).map(Dom::as_rooted)
+-                })
+-                .collect()
+-        };
++        let mut queue: SmallVec<[DispatchEvent; 4]> =
++            SmallVec::with_capacity(events.len() + self.pending_playback_events.borrow().len());
+         if !events.is_empty() {
++            let nodes = self.rooted_animation_nodes.borrow();
++            for event in events {
++                let key = AnimationSetKey::new(event.node, event.pseudo_element);
++                let Some(node) = nodes.get(&NoTrace(key)) else {
++                    warn!("Tried to send an event for an unrooted node");
++                    continue;
++                };
++                queue.push(DispatchEvent::Css(node.as_rooted(), event));
++            }
++            drop(nodes);
+             self.unroot_unused_nodes(&self.sets.sets.read());
+         }
+-
+-        type RootedPlaybackEvent = (f64, DomRoot<WebAnimation>, DomRoot<Event>);
+-        let mut playback_events: SmallVec<[RootedPlaybackEvent; 4]> = self
+-            .pending_playback_events
+-            .borrow_mut()
+-            .drain(..)
+-            .map(|pending| {
+-                (
+-                    pending
+-                        .scheduled_time
+-                        .map_or(f64::NEG_INFINITY, |time| *time),
+-                    pending.target.as_rooted(),
+-                    pending.event.as_rooted(),
+-                )
+-            })
+-            .collect();
++        queue.extend(
++            self.pending_playback_events
++                .borrow_mut()
++                .drain(..)
++                .map(|pending| {
++                    DispatchEvent::Playback(
++                        pending.scheduled_time,
++                        pending.target.as_rooted(),
++                        pending.event.as_rooted(),
++                    )
++                }),
++        );
+ 
+         // > 6. Perform a stable sort of the animation events in events to dispatch as follows:
+         // >    1. Sort the events by their scheduled event time such that events that were
+@@ -1158,20 +1183,16 @@ impl AnimationManager {
+         // >       resolved scheduled event time.
+         // >    2. Within events with equal scheduled event times, sort by their composite
+         // >       order.
+-        //
+-        // TODO: Interleave the CSS events once they carry scheduled times.
+-        playback_events.sort_by(|left, right| {
+-            left.0
+-                .total_cmp(&right.0)
+-                .then_with(|| left.1.composite_order(cx.no_gc(), &right.1))
+-        });
+-
+-        // 7. Dispatch each of the events in events to dispatch at their corresponding
+-        // target using the order established in the previous step.
+-        for (event, target) in events.into_iter().zip(targets) {
+-            let Some(node) = target else {
+-                warn!("Tried to send an event for an unrooted node");
+-                continue;
++        queue.sort_by(|left, right| left.compare(cx.no_gc(), right));
++
++        // 7. Dispatch each event at its target in the established order.
++        for event in queue {
++            let (node, event) = match event {
++                DispatchEvent::Css(node, event) => (node, event),
++                DispatchEvent::Playback(_, target, event) => {
++                    event.fire(cx, target.upcast());
++                    continue;
++                },
+             };
+ 
+             let event_atom = match event.event_type {
+@@ -1235,10 +1256,6 @@ impl AnimationManager {
+             }
+         }
+ 
+-        for (_, target, event) in playback_events {
+-            event.fire(cx, target.upcast());
+-        }
+-
+         if self.pending_events.borrow().is_empty() &&
+             self.pending_playback_events.borrow().is_empty()
+         {
+@@ -1311,6 +1328,66 @@ pub(crate) struct TransitionOrAnimationEvent {
+     pub(crate) property_or_animation_name: Atom,
+     /// The elapsed time property to send with this transition event.
+     pub(crate) elapsed_time: f64,
++    /// Scheduled time in milliseconds relative to the document time origin.
++    scheduled_time: Option<f64>,
++    /// Position in animation-name, or the transition generation.
++    order: usize,
++}
++
++impl TransitionOrAnimationEvent {
++    fn composite_order<'a>(&'a self, owner: &'a Node) -> StyleCompositeOrder<'a> {
++        StyleCompositeOrder {
++            owner,
++            pseudo: self.pseudo_element,
++            order: self.order,
++            transition_property: self
++                .event_type
++                .is_transition_event()
++                .then_some(&*self.property_or_animation_name),
++        }
++    }
++}
++
++/// Use the same coarsened clock as Animation.startTime. Keep the authored
++/// offset separate so simultaneous CSS and playback events compare equally.
++fn scheduled_css_time(origin: f64, offset: f64) -> Option<f64> {
++    let origin = time::Duration::checked_seconds_f64(origin)?.to_dom_high_res_time_stamp();
++    let time = *origin + offset * 1000.;
++    time.is_finite().then_some(time)
++}
++
++/// The queue is fully rooted before dispatch because a listener can replace
++/// an effect or detach a later event's target.
++enum DispatchEvent {
++    Css(DomRoot<Node>, TransitionOrAnimationEvent),
++    Playback(Option<Finite<f64>>, DomRoot<WebAnimation>, DomRoot<Event>),
++}
++
++impl DispatchEvent {
++    fn scheduled_time(&self) -> f64 {
++        match self {
++            Self::Css(_, event) => event.scheduled_time,
++            Self::Playback(time, ..) => time.map(|time| *time),
++        }
++        .unwrap_or(f64::NEG_INFINITY)
++    }
++
++    fn compare(&self, no_gc: &NoGC, other: &Self) -> Ordering {
++        self.scheduled_time()
++            .total_cmp(&other.scheduled_time())
++            .then_with(|| match (self, other) {
++                (Self::Css(a, left), Self::Css(b, right)) => left
++                    .composite_order(a)
++                    .compare(no_gc, &right.composite_order(b)),
++                (Self::Playback(_, a, _), Self::Playback(_, b, _)) => a.composite_order(no_gc, b),
++                (Self::Playback(_, a, _), Self::Css(b, right)) => {
++                    a.compare_with_style(no_gc, &right.composite_order(b))
++                },
++                (Self::Css(a, left), Self::Playback(_, b, _)) => b
++                    .compare_with_style(no_gc, &left.composite_order(a))
++                    .reverse(),
++            })
++    }
+ }
+ 
+ /// Called immediately after restyle, while layout's node addresses are valid.
