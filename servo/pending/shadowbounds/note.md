@@ -1,0 +1,1 @@
+**Limit canvas shadow work to the shape.** Clip the color of a shadow without blur to the source. Estimate the size of a blurred layer from the source, which avoids flushing large canvases early. Text still uses the whole canvas.
