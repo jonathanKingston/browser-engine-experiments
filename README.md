@@ -10,6 +10,8 @@ We test small patches to [Servo](servo/patches) and [Blitz](blitz/patches) again
 | Support by feature | [Servo by area](servo/results/areas.csv) | [Blitz by area](blitz/results/parity/areas.csv) |
 | Patches and regressions | [Patch notes](servo/README.md#patch-series) · [Focused comparisons](servo/results/focused.md) | [Patch batches](blitz/results/parity/README.md#patch-batches) · [Individual losses](blitz/results/parity/losses.csv) |
 
+The [Servo dashboard](https://jonathankingston.github.io/browser-engine-experiments/) charts the full runs, the focused comparisons and every browser’s pass rate by area.
+
 Servo and Blitz run different sets of tests. Each full run scores one engine on a fixed set of URLs and highlights the ones Chrome and Safari both pass. Chrome, Safari, Firefox and Ladybird results on the same URLs appear alongside. Focused runs track individual assertions and leave the full scores unchanged.
 
 The [shared comparison](blitz/results/servo.md) tracks Servo’s progress on 2,267 URLs that Blitz, Chrome and Safari passed and Servo nightly missed.
