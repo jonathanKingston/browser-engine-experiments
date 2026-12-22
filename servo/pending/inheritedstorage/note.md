@@ -1,0 +1,1 @@
+**Check inherited origins against the document that has them.** `about:srcdoc` and `about:blank` documents were refused storage connections, broadcast channels and service worker jobs, because their URLs have opaque origins. Follow the parent or creator, but only within the event loop that already has its origin.

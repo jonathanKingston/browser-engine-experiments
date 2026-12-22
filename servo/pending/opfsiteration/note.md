@@ -1,0 +1,1 @@
+**Iterate over directory handles.** Add `entries()`, `keys()` and `values()`, and let the bindings generator accept asynchronous iterators over pairs. Each step asks for the first name after the last one, so entries can come and go in between.
