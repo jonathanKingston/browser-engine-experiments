@@ -415,3 +415,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webrtcbackend](focused/webrtcbackend.json.gz) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcnegotiation](focused/rtcnegotiation.json.gz) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcdatachannels](focused/rtcdatachannels.json.gz) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [formvalidity – firstlegend](focused/firstlegend.json.gz) | 1,186 / 1,876 (63.22%) | 1,186 / 1,876 (63.22%) | 2 | 2 | 1 | 0 | 4 | 1 | 0 | 1 |

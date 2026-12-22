@@ -96,12 +96,14 @@ Each case ran at n, 2n and 4n in its own process, on Linux at optimization level
 | Insert named slots | 2,000 | 202 ms | 198 ms | 2 ms | Nearly quadratic |
 | Insert list rows with `innerHTML` | 8,000 | 136 ms | 132 ms | 7 ms | Linear |
 
-Take them in this order:
+Stages 849–853 fix the first four rows. They now take between 36 and 46 ms and grow in line with size. See the [new timings](README.md#form-control-validity-and-radio-groups).
 
-1. **Form controls.** `HTMLFormElement::add_control` and `remove_control` recheck every control in the form. Keep a count of invalid controls instead. We found no upstream issue for this.
-2. **Radio groups.** `radio_group_iter` walks the whole tree each time a radio is inserted. Index radios by form owner and name. We found no upstream issue for this either.
-3. **`getElementsByName()`** ([46665](https://github.com/servo/servo/issues/46665)). Cache the list until the tree or a `name` attribute changes. Someone is assigned upstream, so check with them first.
-4. **Labels and slots** ([48256](https://github.com/servo/servo/issues/48256), [47021](https://github.com/servo/servo/issues/47021)). `labels` scans the whole tree. Each inserted slot reassigns from the root.
+Take the rest in this order:
+
+1. **`getElementsByName()`** ([46665](https://github.com/servo/servo/issues/46665)). Cache the list until the tree or a `name` attribute changes. Someone is assigned upstream, so check with them first.
+2. **Labels and slots** ([48256](https://github.com/servo/servo/issues/48256), [47021](https://github.com/servo/servo/issues/47021)). `labels` scans the whole tree. Each inserted slot reassigns from the root.
+
+We found no upstream issue for the form control or radio group costs, so report them when proposing the patches.
 
 Stage 824 landed after these measurements. It keeps live collections cached across unrelated attribute changes, which should help [36609](https://github.com/servo/servo/issues/36609). We haven’t timed it.
 
