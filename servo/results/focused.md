@@ -359,4 +359,15 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [htmlpop](focused/htmlpop.json.gz) | 133 / 181 (73.48%) | 133 / 181 (73.48%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [objectchild](focused/objectchild.json.gz) | 133 / 181 (73.48%) | 137 / 181 (75.69%) | 4 | 0 | 2 | 0 | 16 | 0 | 0 | 0 |
 | [objectdocs](focused/objectdocs.json.gz) | 9 / 21 (42.86%) | 13 / 21 (61.90%) | 4 | 0 | 3 | 0 | 10 | 0 | 0 | 0 |
-| [pickerhide – wdparentframe](focused/wdparentframe.json.gz) | 578 / 1,152 (50.17%) | 619 / 1,152 (53.73%) | 41 | 0 | 10 | 0 | 295 | 0 | 0 | 0 |
+| [xmlmatch](focused/xmlmatch.json.gz) | 51 / 66 (77.27%) | 52 / 66 (78.79%) | 1 | 0 | 0 | 0 | 15 | 0 | 0 | 0 |
+| [textcount](focused/textcount.json.gz) | 0 / 25 (0.00%) | 2 / 25 (8.00%) | 2 | 0 | 1 | 0 | 19 | 0 | 0 | 0 |
+| [zerometrics](focused/zerometrics.json.gz) | 34 / 43 (79.07%) | 34 / 43 (79.07%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [flexbreaks](focused/flexbreaks.json.gz) | 508 / 1,335 (38.05%) | 524 / 1,335 (39.25%) | 16 | 0 | 2 | 0 | 6 | 0 | 0 | 0 |
+| [columnrepaint](focused/columnrepaint.json.gz) | 524 / 1,335 (39.25%) | 525 / 1,335 (39.33%) | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [columnslice](focused/columnslice.json.gz) | 525 / 1,335 (39.33%) | 532 / 1,335 (39.85%) | 7 | 0 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [rootgroup](focused/rootgroup.json.gz) | 352 / 560 (62.86%) | 360 / 560 (64.29%) | 8 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| [areainset](focused/areainset.json.gz) | 71 / 103 (68.93%) | 74 / 103 (71.84%) | 3 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| [nooverflow](focused/nooverflow.json.gz) | 74 / 103 (71.84%) | 79 / 103 (76.70%) | 5 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
+| [httpstatus](focused/httpstatus.json.gz) | 14 / 17 (82.35%) | 17 / 17 (100.00%) | 3 | 0 | 3 | 0 | 18 | 0 | 0 | 0 |
+| [singleoption](focused/singleoption.json.gz) | 5 / 6 (83.33%) | 6 / 6 (100.00%) | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 0 |
+| [pickerhide – wdparentframe](focused/wdparentframe.json.gz) | 580 / 1,152 (50.35%) | 620 / 1,152 (53.82%) | 40 | 0 | 10 | 0 | 292 | 0 | 1 | 0 |

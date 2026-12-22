@@ -934,13 +934,24 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 851. **Notify the tree sink during end tag handling.** Call the pop callback for the elements removed by `pop_until` and `pop_until_current`. The local html5ever checkout uses the same published markup5ever dependency as Servo.
 852. **Load supported object documents.** Give HTML, XML, SVG and text resources a child browsing context. Share the embedded image loader’s scheme checks and release superseded requests and provisional navigations.
 853. **Expose an object’s current window and document.** Check origin access before returning an HTML or SVG document.
-854. **Hide file pickers in the order they were shown.** Send the hide request through the file manager thread, like the show request, so that it cannot arrive first and leave the picker open.
-855. **Tell Paint about frames on their initial document.** A frame that stays on its initial `about:blank` never navigates, so Paint did not know its parent.
-856. **Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.
-857. **Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
-858. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
-859. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
-860. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
+854. **Stop XML parsing at mismatched end tags.** Preserve partial navigation content, report malformed XML through `DOMParser` and return null for failed `responseXML` parses. Keep quoted system identifiers intact.
+855. **Count SVG text characters.** Expose `getNumberOfChars()` on text, tspan and textPath elements. Include text in resource containers and collapse carriage returns under pre-line whitespace handling.
+856. **Zero-size font metrics** keep native font minimums from displacing CSS line boxes.
+857. **Honor forced flex breaks in columns.** Propagate forced breaks from flex lines and split at the chosen item.
+858. **Refresh styles across column fragments.** Share updated computed values with each continuation when painting and hit testing.
+859. **Slice decorations across columns.** Position backgrounds and shadows in the joined box and clip them to each fragment. Keep cloned decorations local to each piece.
+860. **Paint the canvas inside the root effect group.** Apply root filters and opacity to the authored background and foreground together. Paint the background once, even when a table wrapper and grid both represent the root.
+861. **Single-inset area alignment** aligns an anchor-positioned box toward the specified edge when the opposite inset is automatic.
+862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
+863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
+864. **Select the clicked option with WebDriver.** Recheck the control after the input event and toggle the option only for multiple selection.
+865. **Hide file pickers in the order they were shown.** Send the hide request through the file manager thread, like the show request, so that it cannot arrive first and leave the picker open.
+866. **Tell Paint about frames on their initial document.** A frame that stays on its initial `about:blank` never navigates, so Paint did not know its parent.
+867. **Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.
+868. **Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
+869. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
+870. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
+871. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1408,12 +1419,13 @@ The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) u
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
-### Stages 854–860
+### Stages 865–871
 
-These stages come from three pages that lost passes in the stage 846 full run. The [matched pair](results/focused/wdparentframe.json.gz) compares stages 853 and 860 on 1,152 pages on Ubuntu 24.04 x86_64. They cover WebDriver clicks, actions and frames, pointer and mouse events, hover, pickers and popovers. It gained 41 page passes and 295 assertions and lost no page or assertion passes. Neither build recorded a crash.
+These stages come from three pages that lost passes in the stage 846 full run. The [matched pair](results/focused/wdparentframe.json.gz) compares stages 864 and 871 on 1,152 pages on Ubuntu 24.04 x86_64. They cover WebDriver clicks, actions and frames, pointer and mouse events, hover, pickers and popovers. It gained 40 page passes and 292 assertions and lost no page or assertion passes. Stage 864 crashed once.
 
-* `show-picker-disabled-readonly.html` ended in an error in 8 of 10 runs before these stages. A hide request could overtake the show request, so WebDriver found a picker open after the page had closed it.
+* `show-picker-disabled-readonly.html` ended in an error in 8 of 10 runs at stage 853. A hide request could overtake the show request, so WebDriver found a picker open after the page had closed it.
 * `element_click/iframe.py` failed 11 assertions in every run and a twelfth in 3 of 10. `pointer_mouse.py` failed 5 in every run and a sixth in 4 of 10. Both pages now pass all 10 runs.
+* The crash, in `multiple-pickers-crash.html`, depends on which tests ran before it. WebDriver panics when an input id is reused with another type. These stages do not fix that, so its page gain is not credited to them.
 * Many WebDriver files gain only `test_no_browsing_context`. Its fixture clicks a button in a nested frame to remove a frame, and that click used to miss.
 
 ## Full run through stage 819
