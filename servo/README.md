@@ -1383,9 +1383,10 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 
 ### Stages 826–845
 
-The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 123 page passes and 883 assertions and lost none. Safari passes 109 of the new pages, and Chrome or Firefox fails 62 of those. Stages 826–845 were built and measured together. Both builds ran on Linux x86_64 with Ubuntu 24.04, not on the macOS setup used for the full runs. No full WPT run has been made.
+The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 124 page passes and 884 assertions, lost one page pass and lost no assertions. Safari passes 110 of the new pages, and Chrome or Firefox fails 62 of those. Stages 826–845 were built and measured together. Both builds ran on Linux x86_64 with Ubuntu 24.04, not on the macOS setup used for the full runs. No full WPT run has been made.
 
-* `streams/readable-byte-streams/crashtests/cross-realm-read.html` passes on both sides of this pair but times out intermittently. Ten repeats of 194 crash tests on each build at the previous Servo pin timed out on it twice without these stages and twice with them.
+* The lost page is `streams/readable-byte-streams/crashtests/cross-realm-read.html`, which timed out. It is intermittent on both sides. Ten repeats of 194 crash tests on each build at the previous Servo pin timed out on it twice without these stages and twice with them.
+* The gain on `html/canvas/offscreen/text/2d.text.draw.align.start.ltr.html` is not credited to these stages. It failed once at stage 825, then passed eight repeats on both builds.
 * `@scope` and the tree counting functions are enabled only in the experimental configuration.
 * A right click on an image map area now targets the `<area>`. The context menu finds its link but no longer the image.
 
