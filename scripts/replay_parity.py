@@ -5,7 +5,7 @@ import gzip
 import json
 from pathlib import Path
 
-from parity import RESULTS
+from parity import RESULTS, batches
 from replay_coverage import RESULTS as COVERAGE, runner, stages as coverage
 from replay_interop import PATCHES, apply, prepare, status_digest
 from setup import ROOT, copy_crate, git
@@ -67,13 +67,17 @@ def replay(out, through, focused, full):
         list(coverage(engine, manifest))
     if focused or full:
         run = runner(out, engine, json.loads((COVERAGE / "run.json").read_text()))
-    with (RESULTS / "runs.csv").open() as stream:
-        batches = list(csv.DictReader(stream))[1:]
-    if through and through not in {row["stage"] for row in batches}:
+    selected = list(batches())
+    measured = [row["stage"] for row in selected if "digest" in row]
+    if full and not through:
+        through = measured[-1]
+    if through and through not in {row["stage"] for row in selected}:
         raise ValueError(f"Unknown batch {through}")
+    if full and through not in measured:
+        raise ValueError(f"No full run recorded for {through}")
 
     previous = {}
-    for batch in batches:
+    for batch in selected:
         name = batch["stage"]
         with (RESULTS / name / "stages.csv").open() as stream:
             steps = list(csv.DictReader(stream))
@@ -105,9 +109,9 @@ def replay(out, through, focused, full):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new work directory")
-    parser.add_argument("--through", help="last batch in runs.csv to include (default: latest)")
+    parser.add_argument("--through", help="last batch to include (default: latest, or the latest full run with --full)")
     parser.add_argument("--focused", action="store_true", help="check each step on its recorded URLs")
-    parser.add_argument("--full", action="store_true", help="check the full suite after the final step")
+    parser.add_argument("--full", action="store_true", help="check the full suite after the last batch with a full run")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True)
