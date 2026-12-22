@@ -75,7 +75,16 @@ def main():
     sys.path.insert(0, str(wpt / "tools"))
     import localpaths  # Registers this WPT checkout's Python packages.
     sys.path.insert(0, str(wpt))
-    from wptrunner import wptrunner
+    from wptrunner import wptrunner, wpttest
+    run_info = wpttest.get_run_info
+
+    def pinned_run_info(*args, **kwargs):
+        # wptrunner reads the revision from the current directory, which is Servo's.
+        info = run_info(*args, **kwargs)
+        info["revision"] = PINS["wpt"]
+        return info
+
+    wpttest.get_run_info = pinned_run_info
     sys.argv[1:] = options
     return wptrunner.main()
 
