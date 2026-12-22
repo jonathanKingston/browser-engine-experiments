@@ -927,6 +927,10 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
 845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
 846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
+847. **Reject an anchor side that is not a percentage.** `calc(anchor(--a 10px))` parsed and then panicked when layout resolved it. Check the type of the calculation while parsing. See [the page](../crashes/servo/anchor-length.html). Drop this when Stylo checks the type itself.
+848. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
+849. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
+850. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1393,6 +1397,19 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
+
+### Stages 847–850
+
+Each stage fixes one page from the [crash report](../crashes/README.md#servo-panics). The page panics on the stage before and loads on the stage itself. No page or assertion pass changed for a reason we could tie to a patch. These pairs ran on Linux x86_64.
+
+| Stage | Compared with | URLs | Changed |
+|---|---|---:|---|
+| `anchorside` | `mapcontext` | 706 | `anchor-inline-box-vrl.html` lost five assertions |
+| `keyframesappend` | `anchorside` | 529 | `getComputedStyle-inset-inline-containing-block-vertical.html` lost one |
+| `fontfeaturerule` | `keyframesappend` | 888 | `at-font-face-font-matching.html` lost one and gained two |
+| `toggleattribute` | `fontfeaturerule` | 942 | `iframe-document-preserve.window.html` gained two and `moveBefore-range-iframe-crash.html` timed out |
+
+We repeated these pages six times on both builds. The anchor and range pages passed every time. The other three varied. The computed style page failed once without its patch, and the font page passed 96 to 100 of its 107 assertions on both sides. The iframe page dropped an assertion in four of six runs with `toggleattribute` and two in one of six without it. It never calls `toggleAttribute()`.
 
 ## Full run through stage 819
 
