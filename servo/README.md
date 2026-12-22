@@ -905,6 +905,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 822. **Keep keyframes rooted through effect construction.** Hold the input in a SpiderMonkey stack root while allocating the new effect and reading options.
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
 824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
+825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
