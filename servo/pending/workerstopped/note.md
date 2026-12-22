@@ -1,0 +1,1 @@
+**Stop a worker during a callback without a crash.** A script that is stopped this way fails without an exception, which the bindings asserted could not happen. Accept it only for a worker that is closing.
