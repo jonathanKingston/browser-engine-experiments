@@ -370,4 +370,9 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [nooverflow](focused/nooverflow.json.gz) | 74 / 103 (71.84%) | 79 / 103 (76.70%) | 5 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | [httpstatus](focused/httpstatus.json.gz) | 14 / 17 (82.35%) | 17 / 17 (100.00%) | 3 | 0 | 3 | 0 | 18 | 0 | 0 | 0 |
 | [singleoption](focused/singleoption.json.gz) | 5 / 6 (83.33%) | 6 / 6 (100.00%) | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 0 |
-| [crowniterators – unrootedlocals](focused/unrootedlocals.json.gz) | 567 / 795 (71.32%) | 567 / 795 (71.32%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [objectname](focused/objectname.json.gz) | 3 / 10 (30.00%) | 4 / 10 (40.00%) | 1 | 0 | 0 | 0 | 39 | 0 | 0 | 0 |
+| [visibleanchor](focused/visibleanchor.json.gz) | 17 / 22 (77.27%) | 19 / 22 (86.36%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [validanchor](focused/validanchor.json.gz) | 19 / 22 (86.36%) | 21 / 22 (95.45%) | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| [floatcolumns](focused/floatcolumns.json.gz) | 38 / 65 (58.46%) | 47 / 65 (72.31%) | 9 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
+| [clearcolumns](focused/clearcolumns.json.gz) | 16 / 28 (57.14%) | 18 / 28 (64.29%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
+| [crowniterators – unrootedlocals](focused/unrootedlocals.json.gz) | 568 / 795 (71.45%) | 568 / 795 (71.45%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
