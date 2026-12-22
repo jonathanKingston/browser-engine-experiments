@@ -1,4 +1,5 @@
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -7,7 +8,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from replay_interop import status_digest
 from servo_pending import combine, entries, read_urls, render
+from servo_score import PINS
 
 INVENTORY = dict.fromkeys(("a", "b", "c?x"), "FAIL")
 
@@ -17,7 +20,9 @@ class PendingTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.data = Path(tmp.name)
-        self.enterContext(patch("servo_pending.DATA", self.data))
+        data = patch("servo_pending.DATA", self.data)
+        data.start()
+        self.addCleanup(data.stop)
 
     def claim(self, name, text):
         path = self.data / "pending" / name / "urls.txt"
@@ -34,13 +39,51 @@ class PendingTests(unittest.TestCase):
         self.claim("three", "-/a\n")
         self.assertEqual(combine(entries(INVENTORY)), ({"c?x"}, {"a", "b"}))
 
-    def test_comparison_replaces_the_list(self):
+    def comparison(self):
         path = self.claim("one", "+/a\n+/b\n").with_name("focused.json.gz")
-        path.write_bytes(gzip.compress(json.dumps({
+        last = PINS["patches"][-1]
+        after = {"a": ["PASS", []], "b": ["CRASH", []], "c?x": ["TIMEOUT", []]}
+        raw = json.dumps({
+            "wpt": PINS["wpt"], "stages": [last["name"], "one"],
+            "platform": {"os": "mac", "os_version": "27", "processor": "aarch64", "debug": False},
             "before": {"a": ["FAIL", []], "b": ["PASS", []], "c?x": ["FAIL", []]},
-            "changed": {"a": ["PASS", []], "b": ["CRASH", []], "c?x": ["TIMEOUT", []]},
-        }).encode()))
+            "changed": after, "after_sha256": status_digest(after),
+        }).encode()
+        path.write_bytes(gzip.compress(raw))
+        path.with_name("stage.json").write_text(json.dumps({
+            "after": last["name"], "before": last["trees"],
+            "trees": {**last["trees"], "servo": "f" * 40},
+            "focused_sha256": hashlib.sha256(raw).hexdigest(),
+        }))
+        return path, raw
+
+    def test_legacy_comparison_still_checks_stage_wpt_and_reconstructed_results(self):
+        path, raw = self.comparison()
+        stage = path.with_name("stage.json")
+        info = json.loads(stage.read_bytes())
+        del info["focused_sha256"]
+        stage.write_text(json.dumps(info))
         self.assertEqual(list(entries(INVENTORY)), [("one", {"a"}, {"b"}, True)])
+        self.assertEqual(json.loads(stage.read_bytes()), info)
+        for field, value, message in (("stages", ["wrong", "one"], "stage order"),
+                                      ("wpt", "wrong", "WPT revision"),
+                                      ("after_sha256", "abc", "focused results")):
+            modified = {**json.loads(raw), field: value}
+            path.write_bytes(gzip.compress(json.dumps(modified).encode()))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
+                list(entries(INVENTORY))
+
+    def test_comparison_replaces_the_list(self):
+        path, raw = self.comparison()
+        self.assertEqual(list(entries(INVENTORY)), [("one", {"a"}, {"b"}, True)])
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            list(entries({"a": "FAIL"}))
+        path.write_bytes(gzip.compress(raw + b" "))
+        with self.assertRaisesRegex(ValueError, "hash"):
+            list(entries(INVENTORY))
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing comparison"):
+            list(entries(INVENTORY))
 
     def test_invalid_lists_name_the_line(self):
         for text, message in (("/a\n", "one/urls.txt:1 must start"), ("+/a\n\n", "urls.txt:2 must start"),

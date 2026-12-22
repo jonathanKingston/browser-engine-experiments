@@ -5,10 +5,13 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 from parity import changes, same_urls, score
 from replay_interop import status_digest
-from servo_score import PINS, PREVIOUS, REBASES, RESULTS, focused_stages, reference, url_status
+from servo_score import (
+    PINS, PREVIOUS, REBASES, RESULTS, focused_stages, measured_base, reference, source_pins, url_status,
+)
 
 FOCUS = RESULTS / "focused"
 HEADER = (
@@ -61,19 +64,35 @@ def encode(data):
     return json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
 
 
-def measured_base(previous, stage):
-    """A stage can land behind others that its comparison did not include."""
-    return stage["recorded_sources"]["stages"][0] if "recorded_sources" in stage else previous
+def warn_replay(previous, stage, trees):
+    """Keep --pair usable by the build workflow, even when it cannot reproduce the saved run."""
+    if "recorded_sources" not in stage:
+        return
+    base = measured_base(previous, stage)
+    record = stage["recorded_sources"]
+    name = stage["name"]
+    print(f"Warning: saved comparison {base} -> {name} used different sources from "
+          f"current replay {previous} -> {name}.", file=sys.stderr)
+    for label, saved, replay in (("before", record["before"], trees),
+                                 ("after", record["after"], stage["trees"])):
+        for repo in sorted(saved.keys() | replay.keys()):
+            if saved.get(repo) != replay.get(repo):
+                print(f"  {label} {repo}: saved {saved.get(repo)}, replay {replay.get(repo)}",
+                      file=sys.stderr)
 
 
 def load_pair(previous, stage, inventory, path=None):
     raw = gzip.decompress((path or FOCUS / (stage["name"] + ".json.gz")).read_bytes())
-    if hashlib.sha256(raw).hexdigest() != stage["focused_sha256"]:
+    if hashlib.sha256(raw).hexdigest() != stage.get("focused_sha256"):
         raise ValueError("Unexpected focused report hash")
     data = json.loads(raw)
     if data["wpt"] != PINS["wpt"] or data["stages"] != [
             measured_base(previous, stage), stage["name"]]:
         raise ValueError("Unexpected WPT revision or stage order")
+    if data.get("extra_args"):
+        raise ValueError("Keep nonstandard controls separate from focused comparisons")
+    if not {"os", "processor", "os_version", "debug"} <= data.get("platform", {}).keys():
+        raise ValueError("Missing focused platform")
     before = data["before"]
     after = {**before, **data["changed"]}
     same_urls(before, after)
@@ -149,8 +168,8 @@ def render():
         name = stages[-1]["name"]
         label = name if len(stages) == 1 else f"{stages[0]['name']} – {name}"
         label = f"[{label}](focused/{name}.json.gz)"
-        if (base := measured_base(previous, stages[-1])) != previous:
-            label += f" on `{base}`"
+        if "recorded_sources" in stages[-1]:
+            label += f" on `{measured_base(previous, stages[-1])}` (recorded trees)"
         lines.append(summary(label, before, after, priority))
     return "\n".join(lines) + "\n"
 
@@ -162,12 +181,14 @@ def main():
     group.add_argument("--changes", metavar="STAGE")
     group.add_argument("--urls", metavar="STAGE")
     group.add_argument("--pair", metavar="STAGE", nargs="?", const=PINS["patches"][-1]["name"],
-                       help="print the two builds of a comparison, by default the last")
+                       help="print the two current replay builds, by default the last pair")
+    group.add_argument("--measured-pair", metavar="STAGE",
+                       help="print the stage names in the saved comparison")
     group.add_argument("--save", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     group.add_argument("--compare", nargs=3, metavar=("STAGE", "BEFORE", "AFTER"))
     args = parser.parse_args()
     pair = args.save or args.compare
-    selected = args.urls or args.changes or args.pair or (pair and pair[0])
+    selected = args.urls or args.changes or args.pair or args.measured_pair or (pair and pair[0])
     if selected:
         for previous, stages in comparisons(focused_stages()):
             stage = stages[-1]
@@ -177,8 +198,10 @@ def main():
                 parser.error(f"{selected} was measured in the batch ending at {stage['name']}")
         else:
             parser.error(f"Unknown stage {selected}")
-        if args.pair:
-            print(previous, selected)
+        if "recorded_sources" in stage:
+            warn_replay(previous, stage, source_pins()[previous])
+        if args.pair or args.measured_pair:
+            print(measured_base(previous, stage) if args.measured_pair else previous, selected)
             return
         inventory, browsers = reference()
         if pair:

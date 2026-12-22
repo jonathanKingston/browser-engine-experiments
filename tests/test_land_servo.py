@@ -1,5 +1,7 @@
+from contextlib import ExitStack, redirect_stderr
 import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -9,8 +11,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from land_servo import check, land, ordered, park
+from replay_interop import status_digest
+from replay_servo import prepare
+from servo_pending import entries
 from servo_results import encode, save_pair
-from servo_score import PINS
+from servo_score import PINS, focused_sources
 from setup import git
 
 TEXT = "one\n" + "same\n" * 8 + "two\n"
@@ -40,18 +45,23 @@ class LandTests(unittest.TestCase):
             self.trees[name] = git(repo, "write-tree")
         (self.data / "README.md").write_text("## Patch series\n\n## After\n")
         self.append("start", "stylo", "one", "start")
-        for target in ("land_servo.DATA", "replay_servo.DATA"):
-            self.enterContext(patch(target, self.data))
-        self.enterContext(patch.dict(PINS, self.pins))
-        self.enterContext(patch("land_servo.reference", return_value=({"case": "FAIL"}, {})))
-        self.enterContext(patch("land_servo.render", return_value="table\n"))
+        mocks = ExitStack()
+        self.addCleanup(mocks.close)
+        for target in ("land_servo.DATA", "replay_servo.DATA", "servo_pending.DATA"):
+            mocks.enter_context(patch(target, self.data))
+        mocks.enter_context(patch.dict(PINS, self.pins))
+        mocks.enter_context(patch("servo_score.REBASES", []))
+        mocks.enter_context(patch("land_servo.reference", return_value=({"case": "FAIL"}, {})))
+        mocks.enter_context(patch("land_servo.render", return_value="table\n"))
 
-    def append(self, name, repo, old, new, measured=True):
+    def append(self, name, repo, old, new, measured=True, numbered=False):
         """Add a stage to the series, as a branch does while it is being measured."""
         source = self.sources / repo
         path = source / "file"
         path.write_text(path.read_text().replace(old, new))
-        file = f"patches/{name}.patch" if repo == "servo" else f"patches/{name}-{repo}.patch"
+        prefix = f"{len(self.pins['patches']) + 1:04d}-" if numbered else ""
+        suffix = "" if repo == "servo" else f"-{repo}"
+        file = f"patches/{prefix}{name}{suffix}.patch"
         (self.data / file).write_text(git(source, "diff", "--") + "\n")
         git(source, "add", "file")
         self.trees = {**self.trees, repo: git(source, "write-tree")}
@@ -116,17 +126,172 @@ class LandTests(unittest.TestCase):
         out = self.out()
         land(out, ["right"], self.sources)
         self.assertNotIn("recorded_sources", self.pins["patches"][-1])
-        land(out, ["left"], self.sources)
+        warnings = io.StringIO()
+        with redirect_stderr(warnings):
+            land(out, ["left"], self.sources)
+        self.assertIn("saved comparison start -> left", warnings.getvalue())
+        self.assertIn("current replay right -> left", warnings.getvalue())
         stage = self.pins["patches"][-1]
         self.assertEqual((out / "servo/file").read_text(), "left\n" + "same\n" * 8 + "right\n")
         self.assertEqual(stage["recorded_sources"], {
             "sha256": stage["focused_sha256"], "stages": ["start", "left"],
             "before": self.pins["patches"][0]["trees"], "after": measured,
         })
+        for previous in ("start", "right"):
+            self.assertEqual(focused_sources(previous, "left"), (self.pins["patches"][0]["trees"], measured))
+        with self.assertRaisesRegex(ValueError, "source record"):
+            focused_sources("unrelated", "left")
         self.assertIn("2. **Right.** Changes servo.\n3. **Left.** Changes servo.\n\n## After",
                       (self.data / "README.md").read_text())
         with self.assertRaisesRegex(ValueError, "already landed"):
             park("left")
+
+    def test_legacy_entry_can_land_when_the_base_name_matches_but_trees_differ(self):
+        self.append("first", "servo", "one", "first")
+        digest = self.pins["patches"][-1]["focused_sha256"]
+        park("first")
+        path = self.data / "pending/first/stage.json"
+        record = json.loads(path.read_bytes())
+        del record["focused_sha256"]
+        record["before"]["stylo"] = record["trees"]["stylo"] = "a" * 40
+        path.write_text(json.dumps(record))
+        self.assertEqual(list(entries({"case": "FAIL"})), [("first", set(), set(), True)])
+        warnings = io.StringIO()
+        with redirect_stderr(warnings):
+            check(self.out(), ["first"], self.sources)
+            self.assertEqual(json.loads(path.read_bytes()), record)
+            land(self.out(), ["first"], self.sources)
+        self.assertIn("before stylo: saved " + "a" * 40, warnings.getvalue())
+        stage = self.pins["patches"][-1]
+        self.assertEqual(stage["focused_sha256"], digest)
+        self.assertEqual(stage["recorded_sources"]["after"], record["trees"])
+        self.assertNotEqual(stage["trees"], record["trees"])
+
+    def test_modified_patch_and_replaced_evidence_are_rejected(self):
+        self.append("first", "servo", "one", "first")
+        digest = self.pins["patches"][-1]["focused_sha256"]
+        park("first")
+        directory = self.data / "pending/first"
+        self.assertEqual(json.loads((directory / "stage.json").read_text())["focused_sha256"], digest)
+        patch_file = directory / "servo.patch"
+        original = patch_file.read_text()
+        patch_file.write_text(original.replace("+first", "+edited"))
+        for command in (check, land):
+            with self.assertRaisesRegex(ValueError, "Remeasure first"):
+                command(self.out(), ["first"], self.sources)
+        patch_file.write_text(original)
+        saved = directory / "focused.json.gz"
+        saved.write_bytes(gzip.compress(gzip.decompress(saved.read_bytes()) + b" "))
+        with self.assertRaisesRegex(ValueError, "hash"):
+            land(self.out(), ["first"], self.sources)
+
+    def test_batch_checks_its_intermediate_trees_and_uses_the_original_base(self):
+        self.append("middle", "servo", "one", "middle", measured=False)
+        self.append("end", "stylo", "two", "end")
+        for item in self.pins["patches"][-2:]:
+            item["batch"] = "end"
+        self.measure(self.pins["patches"][-1], "start")
+        park("middle")
+        self.assertEqual(check(self.out(), ["middle"], self.sources), ["middle", "end"])
+        self.assertEqual(list(entries({"case": "FAIL"})), [("end", set(), set(), True)])
+        metadata = self.data / "pending/middle/stage.json"
+        previous = metadata.read_text()
+        row = json.loads(previous)
+        row["trees"]["servo"] = "a" * 40
+        metadata.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            list(entries({"case": "FAIL"}))
+        with self.assertRaisesRegex(ValueError, "Remeasure end"):
+            land(self.out(), ["end", "middle"], self.sources)
+        metadata.write_text(previous)
+        endpoint = self.data / "pending/end/stage.json"
+        valid = endpoint.read_text()
+        row = json.loads(valid)
+        row["before"]["servo"] = "b" * 40
+        endpoint.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            land(self.out(), ["end", "middle"], self.sources)
+        endpoint.write_text(valid)
+        self.assertEqual(land(self.out(), ["end", "middle"], self.sources), ["middle", "end"])
+
+    def test_destinations_cannot_collide_or_overwrite_existing_files(self):
+        self.append("alpha", "stylo", "two", "first", numbered=True)
+        self.append("alpha-stylo", "servo", "one", "second", numbered=True)
+        park("alpha")
+        before = self.files()
+        for command in (check, land):
+            with self.assertRaisesRegex(ValueError, "used twice"):
+                command(self.out(), ["alpha", "alpha-stylo"], self.sources)
+            self.assertEqual(self.files(), before)
+        (self.data / "patches/alpha-stylo.patch").write_text("keep")
+        before = self.files()
+        with self.assertRaisesRegex(ValueError, "Destination already exists"):
+            land(self.out(), ["alpha"], self.sources)
+        self.assertEqual(self.files(), before)
+
+    def test_render_failure_restores_parked_and_landed_files(self):
+        self.append("first", "servo", "one", "first")
+        before = self.files()
+        original = self.pins["patches"].copy()
+        with patch("land_servo.render", side_effect=ValueError("bad table")):
+            with self.assertRaisesRegex(ValueError, "bad table"):
+                park("first")
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.pins["patches"], original)
+        park("first")
+        before = self.files()
+        original = self.pins["patches"].copy()
+        with patch("land_servo.render", side_effect=ValueError("bad table")):
+            with self.assertRaisesRegex(ValueError, "bad table"):
+                land(self.out(), ["first"], self.sources)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.pins["patches"], original)
+
+    def test_missing_later_file_does_not_consume_the_first_entry(self):
+        self.append("first", "servo", "one", "first")
+        self.append("second", "stylo", "two", "second")
+        (self.data / "patches/second-stylo.patch").unlink()
+        before = self.files()
+        with self.assertRaises(FileNotFoundError):
+            park("first")
+        self.assertEqual(self.files(), before)
+        self.assertFalse((self.data / "pending").exists())
+
+    def test_final_replay_failure_restores_inputs_and_verified_checkout(self):
+        self.append("first", "servo", "one", "first")
+        self.append("second", "stylo", "two", "second")
+        park("first")
+        before = self.files()
+        out = self.out()
+
+        def fail_after_apply(*args):
+            if prepare(*args) == "second":
+                raise ValueError("injected replay failure")
+
+        with patch("land_servo.prepare", side_effect=fail_after_apply):
+            with self.assertRaisesRegex(ValueError, "injected replay failure"):
+                land(out, ["first", "second"], self.sources)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(prepare(out, self.sources), "start")
+        self.assertEqual(land(out, ["first", "second"], self.sources), ["first", "second"])
+
+    def test_check_reports_missing_repeated_assertion_and_new_timeout(self):
+        self.append("first", "servo", "one", "first")
+        stage = self.pins["patches"][-1]
+        saved = self.data / "results/focused/first.json.gz"
+        data = json.loads(gzip.decompress(saved.read_bytes()))
+        data["before"] = {"case": ["OK", [["dup", "PASS"], ["dup", "PASS"], ["other", "FAIL"]]]}
+        data["changed"] = {"case": ["OK", [["dup", "PASS"], ["other", "TIMEOUT"]]]}
+        data["after_sha256"] = status_digest(data["changed"])
+        raw = encode(data)
+        stage["focused_sha256"] = hashlib.sha256(raw).hexdigest()
+        saved.write_bytes(gzip.compress(raw))
+        park("first")
+        messages = io.StringIO()
+        with redirect_stderr(messages):
+            self.assertEqual(check(self.out(), ["first"], self.sources), ["first"])
+        self.assertIn('["case", "dup", 2, "PASS", ""]', messages.getvalue())
+        self.assertIn('["case", "other", 1, "FAIL", "TIMEOUT"]', messages.getvalue())
 
     def test_conflict_changes_nothing(self):
         self.append("left", "servo", "one", "left")
