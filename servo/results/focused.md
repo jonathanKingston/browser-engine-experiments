@@ -375,4 +375,3 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [validanchor](focused/validanchor.json.gz) | 19 / 22 (86.36%) | 21 / 22 (95.45%) | 2 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | [floatcolumns](focused/floatcolumns.json.gz) | 38 / 65 (58.46%) | 47 / 65 (72.31%) | 9 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | [clearcolumns](focused/clearcolumns.json.gz) | 16 / 28 (57.14%) | 18 / 28 (64.29%) | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| [crowniterators – unrootedlocals](focused/unrootedlocals.json.gz) | 568 / 795 (71.45%) | 568 / 795 (71.45%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |

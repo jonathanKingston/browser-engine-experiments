@@ -950,13 +950,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 867. **Check default anchor references.** Apply `anchor-valid` when a box refers to a missing default anchor, including references with fallback lengths.
 868. **Continue nested floats across columns.** Preserve the containing block’s height and the float’s paint order at column boundaries.
 869. **Carry clearance across column breaks.** Account for the part of a clearing sibling’s gap occupied by a fragmented float in each column.
-870. **Let the rooting lint accept the remaining borrowed map iterators.** Servo's lint already trusts most iterators that borrow a traced collection. Add `IterMut` and `Keys` for the standard maps and the matching indexmap iterators. Drop this when Servo's list includes them.
-871. **Root the return value of an asynchronous stream iterator.** `return(value)` allocated a promise while the value sat in an untraced heap cell, so a moving collection could leave a stale pointer behind.
-872. **Keep an object's load blocker rooted while canceling its request.** Canceling can run a collection. The document's own root already kept the blocker valid.
-873. **Root the object store state restored by an aborted upgrade.** Mark the saved indexes as traced and keep them rooted until the store owns them again. Nothing allocates while they are held today.
-874. **Keep new navigation history entries rooted until they are stored.** Mark the history as traced and build each item inside the list. An unrooted item was briefly the only holder of its new entry. Nothing allocates in that window today.
-875. **Mark the remaining types that hold traced pointers.** These marks let the lint follow style blocks, coalesced events and SVG lists. The embedded image context holds only a `Trusted` element, so it is marked as safe to hold.
-876. **Avoid unrooted temporaries reported by the rooting lint.** Nothing could run a collection while these values were held. Three functions keep a local exception with its reason beside it.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
