@@ -1,4 +1,4 @@
-"""Offline checks for the two changes added by the capture wrapper."""
+"""Offline checks for the dedicated Acid3 capture wrapper."""
 import base64
 import hashlib
 from io import BytesIO
@@ -30,8 +30,14 @@ class CaptureTests(unittest.TestCase):
         saved = original[:]
         result = capture_options(original, Path("first.raw.jsonl"))
         self.assertEqual(original, saved)
-        self.assertEqual(result[:-4], original[:-1])
-        self.assertEqual(result[-4:], ["--log-raw", "first.raw.jsonl", "--reftest-screenshot=always", "--"])
+        self.assertEqual(result[:-5], original[:-1])
+        self.assertEqual(result[-5:], ["--log-raw", "first.raw.jsonl", "--reftest-screenshot=always",
+                                       "--timeout-multiplier=3", "--"])
+
+    def test_existing_timeout_is_not_overridden(self):
+        for options in (["--timeout-multiplier=1", "--"], ["--timeout-multiplier", "2", "--"]):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                capture_options(options, Path("raw"))
 
     def test_unknown_driver_shape_is_rejected(self):
         with self.assertRaises(ValueError):

@@ -9,6 +9,8 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
+from capture_wpt import capture_arguments
+
 VISUAL = "/acid/acid3/test.html"
 REFERENCE = "/acid/acid3/reference.sub.html"
 
@@ -100,7 +102,7 @@ def run(args):
                "driver_sha256": acid.sha256(tracker / "scripts/servo_wpt.py"),
                "acid3_runner_sha256": acid.sha256(tracker / "scripts/servo_acid3.py"),
                "resources_sha256": runtime_resources,
-               "extra_wpt_options": ["--log-raw", "<run>.raw.jsonl", "--reftest-screenshot=always"]}
+               "extra_wpt_options": capture_arguments("<run>.raw.jsonl")}
     for label in ("first", "second"):
         raw = evidence / (label + ".raw.jsonl")
         pngs = screenshots(raw.read_bytes())

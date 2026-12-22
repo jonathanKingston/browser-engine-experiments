@@ -5,12 +5,19 @@ from pathlib import Path
 import sys
 
 
+def capture_arguments(raw):
+    # The hosted Mac timed out before producing the reference PNG. Only the
+    # two-page capture uses this multiplier. The 3,185 controls keep their
+    # normal deadlines, including the standard Acid3 reftest.
+    return ["--log-raw", str(raw), "--reftest-screenshot=always", "--timeout-multiplier=3"]
+
+
 def capture_options(options, raw):
     if not options or options[-1] != "--":
         raise ValueError("Pinned driver no longer ends its runner arguments with --")
-    if any(arg.startswith(("--log-raw", "--reftest-screenshot")) for arg in options):
-        raise ValueError("Pinned driver already specifies screenshot logging")
-    return [*options[:-1], "--log-raw", str(raw), "--reftest-screenshot=always", "--"]
+    if any(arg.startswith(("--log-raw", "--reftest-screenshot", "--timeout-multiplier")) for arg in options):
+        raise ValueError("Pinned driver already specifies a capture or timeout option")
+    return [*options[:-1], *capture_arguments(raw), "--"]
 
 
 def main(tracker):
