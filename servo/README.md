@@ -1345,7 +1345,7 @@ Pull requests that append to `pins.json`, this list and `focused.md` conflict wi
 python3 scripts/land_servo.py --park STAGE
 ```
 
-This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note, its comparison if it has one and the source trees that were built. Put longer notes in their own file, and refer to other stages by name because an entry has no number yet. A stage that adds a source, such as another crate, still needs appending by hand.
+This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note, its comparison if it has one and the source trees that were built. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet. A stage that adds a source, such as another crate, still needs appending by hand.
 
 Pending entries can merge in any order, before they are measured. The Servo workflow checks that the ones a pull request changes apply to the end of the series and are formatted. To run the same check:
 
