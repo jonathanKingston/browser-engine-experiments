@@ -1,0 +1,1 @@
+**Apply request modifiers to CSS image URLs.** Parse `cross-origin()`, `integrity()` and `referrer-policy()` in the `url()` of an image, use them for the request, and keep separately requested images apart. URLs of fonts, imports and SVG resources still reject modifiers, because their requests would ignore them.

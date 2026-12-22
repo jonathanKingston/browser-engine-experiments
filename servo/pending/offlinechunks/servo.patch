@@ -1,0 +1,480 @@
+Subject: [PATCH] servo: Render finite OfflineAudioContext buffers in queued chunks
+
+diff --git a/components/media/audio/context.rs b/components/media/audio/context.rs
+index 3d89f30ae091bae67da7ffcc684b78528b0e727c..45a37476ad74628897cb804a7e59ef2d9139881d 100644
+--- a/components/media/audio/context.rs
++++ b/components/media/audio/context.rs
+@@ -16,7 +16,7 @@ use crate::block::Tick;
+ use crate::decoder::{AudioDecoder, AudioDecoderCallbacks, AudioDecoderOptions};
+ use crate::graph::{AudioGraph, InputPort, NodeId, OutputPort, PortId};
+ use crate::render_thread::{
+-    AudioRenderThread, AudioRenderThreadMsg, SinkEosCallback, SuspendCallback,
++    AudioRenderThread, AudioRenderThreadMsg, OfflineChunkCallback, SinkEosCallback, SuspendCallback,
+ };
+ use crate::sink::AudioSinkError;
+ 
+@@ -328,6 +328,13 @@ impl AudioContext {
+             .unwrap();
+     }
+ 
++    /// Queue a finite buffer on the offline sink without resetting the graph or its clock.
++    pub fn render_offline_chunk(&self, length: usize, callback: OfflineChunkCallback) -> bool {
++        self.sender
++            .send(AudioRenderThreadMsg::RenderOfflineChunk(length, callback))
++            .is_ok()
++    }
++
+     pub fn set_eos_callback(&self, callback: SinkEosCallback) {
+         let _ = self
+             .sender
+diff --git a/components/media/audio/offline_sink.rs b/components/media/audio/offline_sink.rs
+index 33cfd874e84e5baa87ab1b159be14aa6ecb2d75e..750cdfd78b9bd05f425137c8dd10b861fb97bc65 100644
+--- a/components/media/audio/offline_sink.rs
++++ b/components/media/audio/offline_sink.rs
+@@ -3,12 +3,13 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::{Cell, RefCell};
++use std::collections::VecDeque;
+ use std::sync::mpsc::Sender;
+ 
+ use servo_media_streams::MediaSocket;
+ 
+ use crate::block::{Chunk, FRAMES_PER_BLOCK_USIZE};
+-use crate::render_thread::{AudioRenderThreadMsg, SinkEosCallback};
++use crate::render_thread::{AudioRenderThreadMsg, OfflineChunkCallback, SinkEosCallback};
+ use crate::sink::{AudioSink, AudioSinkError};
+ 
+ pub struct ProcessedAudio(Box<[f32]>);
+@@ -23,7 +24,8 @@ pub struct OfflineAudioSink {
+     buffer: RefCell<Option<Vec<f32>>>,
+     channel_count: usize,
+     has_enough_data: Cell<bool>,
+-    length: usize,
++    length: Cell<usize>,
++    chunks: RefCell<VecDeque<(usize, OfflineChunkCallback)>>,
+     rendered_blocks: Cell<usize>,
+     eos_callback: RefCell<Option<SinkEosCallback>>,
+ }
+@@ -34,11 +36,24 @@ impl OfflineAudioSink {
+             buffer: RefCell::new(None),
+             channel_count,
+             has_enough_data: Cell::new(false),
+-            length,
++            length: Cell::new(length),
++            chunks: RefCell::default(),
+             rendered_blocks: Cell::new(0),
+             eos_callback: RefCell::new(None),
+         }
+     }
++
++    pub(crate) fn enqueue_chunk(&mut self, length: usize, callback: OfflineChunkCallback) {
++        if self.chunks.get_mut().is_empty() {
++            self.begin_chunk(length);
++        }
++        self.chunks.get_mut().push_back((length, callback));
++    }
++
++    fn begin_chunk(&self, length: usize) {
++        self.length.set(length);
++        self.rendered_blocks.set(0);
++    }
+ }
+ 
+ impl AudioSink for OfflineAudioSink {
+@@ -60,19 +75,20 @@ impl AudioSink for OfflineAudioSink {
+ 
+     fn has_enough_data(&self) -> bool {
+         self.has_enough_data.get() ||
+-            (self.rendered_blocks.get() * FRAMES_PER_BLOCK_USIZE >= self.length)
++            (self.rendered_blocks.get() * FRAMES_PER_BLOCK_USIZE >= self.length.get())
+     }
+ 
+     fn push_data(&self, mut chunk: Chunk) -> Result<(), AudioSinkError> {
++        let length = self.length.get();
+         let offset = self.rendered_blocks.get() * FRAMES_PER_BLOCK_USIZE;
+-        let (last, copy_len) = if self.length - offset <= FRAMES_PER_BLOCK_USIZE {
+-            (true, self.length - offset)
++        let (last, copy_len) = if length - offset <= FRAMES_PER_BLOCK_USIZE {
++            (true, length - offset)
+         } else {
+             (false, FRAMES_PER_BLOCK_USIZE)
+         };
+         let mut buffer = self.buffer.borrow_mut();
+         if buffer.is_none() {
+-            *buffer = Some(vec![0.; self.channel_count * self.length]);
++            *buffer = Some(vec![0.; self.channel_count * length]);
+         }
+         if chunk.is_empty() {
+             chunk.blocks.push(Default::default());
+@@ -82,7 +98,7 @@ impl AudioSink for OfflineAudioSink {
+         }
+         if let Some(ref mut buffer) = *buffer {
+             for channel_number in 0..self.channel_count {
+-                let channel_offset = offset + (channel_number * self.length);
++                let channel_offset = offset + (channel_number * length);
+                 let channel_data = &mut buffer[channel_offset..channel_offset + copy_len];
+                 channel_data
+                     .copy_from_slice(&chunk.blocks[0].data_chan(channel_number as u8)[0..copy_len]);
+@@ -90,9 +106,19 @@ impl AudioSink for OfflineAudioSink {
+         };
+         self.rendered_blocks.set(self.rendered_blocks.get() + 1);
+ 
+-        if last && let Some(callback) = self.eos_callback.borrow_mut().take() {
+-            let processed_audio = ProcessedAudio(buffer.take().unwrap().into_boxed_slice());
+-            callback(Box::new(processed_audio));
++        if last {
++            let samples = buffer.take().unwrap();
++            let mut chunks = self.chunks.borrow_mut();
++            if let Some((_, callback)) = chunks.pop_front() {
++                // With no further request, has_enough_data() keeps the graph
++                // idle before a suspension at the next block can take effect.
++                if let Some((next, _)) = chunks.front() {
++                    self.begin_chunk(*next);
++                }
++                callback(samples);
++            } else if let Some(callback) = self.eos_callback.borrow_mut().take() {
++                callback(Box::new(ProcessedAudio(samples.into_boxed_slice())));
++            }
+         }
+ 
+         Ok(())
+@@ -105,3 +131,57 @@ impl AudioSink for OfflineAudioSink {
+         *self.eos_callback.borrow_mut() = Some(callback);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::sync::mpsc;
++
++    use super::*;
++    use crate::block::Block;
++
++    #[test]
++    fn offline_chunks_wait_for_demand_and_keep_channel_order() {
++        let frames = FRAMES_PER_BLOCK_USIZE;
++        let mut sink = OfflineAudioSink::new(2, 3 * frames + 5);
++        let (sender, receiver) = mpsc::channel();
++        let callback = || -> OfflineChunkCallback {
++            let sender = sender.clone();
++            Box::new(move |samples| sender.send(samples).unwrap())
++        };
++        let block =
++            |n: f32| Chunk::new(Block::for_vec([vec![n; frames], vec![-n; frames]].concat()));
++
++        sink.enqueue_chunk(frames, callback());
++        sink.play().unwrap();
++        sink.push_data(block(1.)).unwrap();
++        assert!(sink.has_enough_data());
++        assert_eq!(
++            receiver.try_recv().unwrap(),
++            [vec![1.; frames], vec![-1.; frames]].concat()
++        );
++
++        sink.enqueue_chunk(2 * frames, callback());
++        sink.enqueue_chunk(5, callback());
++        assert!(!sink.has_enough_data());
++        sink.push_data(block(2.)).unwrap();
++        assert!(receiver.try_recv().is_err());
++        sink.push_data(block(3.)).unwrap();
++        assert_eq!(
++            receiver.try_recv().unwrap(),
++            [
++                vec![2.; frames],
++                vec![3.; frames],
++                vec![-2.; frames],
++                vec![-3.; frames]
++            ]
++            .concat()
++        );
++        assert!(!sink.has_enough_data());
++        sink.push_data(block(4.)).unwrap();
++        assert_eq!(
++            receiver.try_recv().unwrap(),
++            [vec![4.; 5], vec![-4.; 5]].concat()
++        );
++        assert!(sink.has_enough_data());
++    }
++}
+diff --git a/components/media/audio/render_thread.rs b/components/media/audio/render_thread.rs
+index 239de56f121e0632e4f7124c6080156d79a050d9..3f3ce1182f5a2c7bb0ef5c61dcc5c66c59d01e6c 100644
+--- a/components/media/audio/render_thread.rs
++++ b/components/media/audio/render_thread.rs
+@@ -35,6 +35,9 @@ use crate::{AudioBackend, AudioStreamReader};
+ /// Called on the render thread once a scheduled suspension has taken effect.
+ pub type SuspendCallback = Box<dyn FnOnce() + Send + 'static>;
+ 
++/// Deliver a single offline render request in planar channel order.
++pub type OfflineChunkCallback = Box<dyn FnOnce(Vec<f32>) + Send + 'static>;
++
+ pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
+ 
+ #[derive(MallocSizeOf)]
+@@ -57,6 +60,7 @@ pub enum AudioRenderThreadMsg {
+     DisconnectOutputBetween(PortId<OutputPort>, NodeId),
+     DisconnectOutputBetweenTo(PortId<OutputPort>, PortId<InputPort>),
+ 
++    RenderOfflineChunk(usize, #[ignore_malloc_size_of = "Fn"] OfflineChunkCallback),
+     SetSinkEosCallback(#[ignore_malloc_size_of = "Fn"] SinkEosCallback),
+ 
+     SetMute(bool),
+@@ -348,6 +352,11 @@ impl AudioRenderThread {
+                 AudioRenderThreadMsg::DisconnectOutputBetweenTo(from, to) => {
+                     context.graph.disconnect_output_between_to(from, to)
+                 },
++                AudioRenderThreadMsg::RenderOfflineChunk(length, callback) => {
++                    if let Sink::Offline(sink) = &mut context.sink {
++                        sink.enqueue_chunk(length, callback);
++                    }
++                },
+                 AudioRenderThreadMsg::SetSinkEosCallback(callback) => {
+                     context.sink.set_eos_callback(callback);
+                 },
+diff --git a/components/script/dom/audio/offlineaudiocontext.rs b/components/script/dom/audio/offlineaudiocontext.rs
+index 3ee4fa286f52195292d6f0e209fe132533887df1..035d883b9ec01507fd645e71a4d6956a947d2244 100644
+--- a/components/script/dom/audio/offlineaudiocontext.rs
++++ b/components/script/dom/audio/offlineaudiocontext.rs
+@@ -3,8 +3,6 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
+-use std::sync::{Mutex, mpsc};
+-use std::thread::Builder;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+@@ -35,18 +33,18 @@ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
+-use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::eventtarget::EventTarget;
++use crate::dom::promise::{Promise, RootedPromise};
+ use crate::dom::window::Window;
+ 
+ #[dom_struct]
+ pub(crate) struct OfflineAudioContext {
+     context: BaseAudioContext,
+-    channel_count: u32,
+     length: u32,
+-    rendering_started: Cell<bool>,
++    /// Includes queued requests, even while the current one is suspended.
++    committed_frames: Cell<u32>,
+     /// The frames at which `suspend()` was scheduled and has not happened yet.
+     scheduled_suspends: DomRefCell<FxHashSet<u64>>,
+-    pending_rendering_promise: DomRefCell<Option<TracedPromise>>,
+ }
+ 
+ impl OfflineAudioContext {
+@@ -68,11 +66,9 @@ impl OfflineAudioContext {
+         )?;
+         Ok(OfflineAudioContext {
+             context,
+-            channel_count,
+             length,
+-            rendering_started: Cell::new(false),
++            committed_frames: Cell::new(0),
+             scheduled_suspends: Default::default(),
+-            pending_rendering_promise: Default::default(),
+         })
+     }
+ 
+@@ -103,7 +99,7 @@ impl OfflineAudioContext {
+     }
+ 
+     pub(crate) fn rendering_started(&self) -> bool {
+-        self.rendering_started.get()
++        self.committed_frames.get() > 0
+     }
+ 
+     /// Start or resume rendering, and resolve `promise` if there is one. Returns whether the
+@@ -117,10 +113,16 @@ impl OfflineAudioContext {
+             .task_manager()
+             .dom_manipulation_task_source()
+             .queue(task!(offline_context_running: move |cx| {
++                let this = this.root();
+                 if let Some(promise) = promise {
+                     promise.root(cx).resolve_native(cx, &());
++                    this.change_state(AudioContextState::Running);
++                } else if this.context.State() == AudioContextState::Suspended {
++                    // This is already the initial running task. Another task here
++                    // could put the event behind completion of a short buffer.
++                    this.context.set_state_attribute(AudioContextState::Running);
++                    this.upcast::<EventTarget>().fire_event(cx, atom!("statechange"));
+                 }
+-                this.root().change_state(AudioContextState::Running);
+             }));
+         self.context
+             .audio_context_impl()
+@@ -197,90 +199,93 @@ impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
+     }
+ 
+     /// <https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-startrendering>
+-    fn StartRendering(&self, cx: &mut CurrentRealm) -> RootedPromise {
++    fn StartRendering(&self, cx: &mut CurrentRealm, chunk_size: Option<u32>) -> RootedPromise {
+         let promise = Promise::new_in_realm(cx);
+-        if self.rendering_started.get() {
++        let committed = self.committed_frames.get();
++        if !self.global().as_window().Document().is_fully_active() ||
++            self.context.State() == AudioContextState::Closed ||
++            committed == self.length
++        {
+             promise.reject_error(
+                 cx,
+-                Error::InvalidState(Some("Rendering has already started".into())),
++                Error::InvalidState(Some("Cannot start another offline render".into())),
+             );
+             return promise;
+         }
+-        self.rendering_started.set(true);
+-
+-        *self.pending_rendering_promise.safe_borrow_mut(cx.no_gc()) = Some(promise.to_traced());
+-
+-        let length = self.length as usize;
+-        let channel_count = self.channel_count as usize;
+-        let (sender, receiver) = mpsc::channel();
+-        let sender = Mutex::new(sender);
+-        self.context
+-            .audio_context_impl()
+-            .lock()
+-            .unwrap()
+-            .set_eos_callback(Box::new(move |buffer| {
+-                let channels: Vec<Vec<f32>> = (*buffer)
+-                    .as_ref()
+-                    .chunks(length)
+-                    .take(channel_count)
+-                    .map(|channel| channel.to_vec())
+-                    .collect();
+-                let _ = sender.lock().unwrap().send(channels);
+-            }));
++        if chunk_size == Some(0) {
++            promise.reject_error(cx, Error::Range(c"Chunk size must be positive".to_owned()));
++            return promise;
++        }
+ 
++        // Only the last buffer may end in the middle of a render quantum.
++        let remaining = self.length - committed;
++        let quantum = Tick::FRAMES_PER_BLOCK.0 as u32;
++        let length = chunk_size.map_or(remaining, |size| {
++            size.div_ceil(quantum)
++                .saturating_mul(quantum)
++                .min(remaining)
++        });
++        let last = length == remaining;
+         let this = Trusted::new(self);
++        let trusted_promise = TrustedPromise::from(&promise);
+         let task_source = self
+             .global()
+             .task_manager()
+             .dom_manipulation_task_source()
+             .to_sendable();
+-        Builder::new()
+-            .name("OfflineACResolver".to_owned())
+-            .spawn(move || {
+-                let processed_audio = receiver.recv().unwrap_or_default();
+-                task_source.queue(task!(resolve: move |cx| {
+-                    let this = this.root();
+-                    let mut processed_audio = processed_audio;
+-                    // it can end up being empty if the task failed
+-                    processed_audio.resize_with(this.channel_count as usize, || {
+-                        vec![0.; this.length as usize]
+-                    });
+-                    let buffer = AudioBuffer::new_with_channel_data(
+-                        cx,
+-                        this.global().as_window(),
+-                        this.length,
+-                        *this.context.SampleRate(),
+-                        processed_audio,
+-                    );
+-                    let promise = {
+-                        (*this
+-                            .pending_rendering_promise
+-                            .safe_borrow_mut(cx.no_gc()))
+-                            .take()
+-                            .unwrap()
+-                            .root(cx)
+-                    };
+-                    promise.resolve_native(cx, &buffer);
+-                    this.change_state(AudioContextState::Closed);
+-                    let global = &this.global();
+-                    let window = global.as_window();
+-                    let event = OfflineAudioCompletionEvent::new(cx, window,
+-                                                                 atom!("complete"),
+-                                                                 EventBubbles::DoesNotBubble,
+-                                                                 EventCancelable::NotCancelable,
+-                                                                 &buffer);
+-                    event.upcast::<Event>().fire(cx, this.upcast());
+-                }));
+-            })
+-            .unwrap();
++        let queued = self
++            .context
++            .audio_context_impl()
++            .lock()
++            .unwrap()
++            .render_offline_chunk(
++                length as usize,
++                Box::new(move |samples| {
++                    task_source.queue(task!(resolve_offline_chunk: move |cx| {
++                        let this = this.root();
++                        let promise = trusted_promise.root(cx);
++                        let global = this.global();
++                        let window = global.as_window();
++                        let channels = samples
++                            .chunks_exact(length as usize)
++                            .map(|channel| channel.to_vec())
++                            .collect();
++                        let buffer = AudioBuffer::new_with_channel_data(
++                            cx,
++                            window,
++                            length,
++                            *this.context.SampleRate(),
++                            channels,
++                        );
++
++                        // Resolving can re-enter startRendering through a then getter.
++                        // Use the end of this request, not the latest committed end.
++                        promise.resolve_native(cx, &buffer);
++                        if last {
++                            this.change_state(AudioContextState::Closed);
++                            let event = OfflineAudioCompletionEvent::new(
++                                cx,
++                                window,
++                                atom!("complete"),
++                                EventBubbles::DoesNotBubble,
++                                EventCancelable::NotCancelable,
++                                &buffer,
++                            );
++                            event.upcast::<Event>().fire(cx, this.upcast());
++                        }
++                    }));
++                }),
++            );
+ 
+-        if !self.run(None) {
++        // Enqueuing another chunk must not resume a scheduled suspension.
++        if !queued || (committed == 0 && !self.run(None)) {
+             promise.reject_error(
+                 cx,
+                 Error::Type(c"Could not start offline rendering".to_owned()),
+             );
++            return promise;
+         }
+-
++        self.committed_frames.set(committed + length);
+         promise
+     }
+ 
+diff --git a/components/script_bindings/webidls/OfflineAudioContext.webidl b/components/script_bindings/webidls/OfflineAudioContext.webidl
+index 75987cfcc9cb3e334282d7dc07c1ca8a4a155077..3a0a0d2b9225a27854375b6c8121e55b4e098009 100644
+--- a/components/script_bindings/webidls/OfflineAudioContext.webidl
++++ b/components/script_bindings/webidls/OfflineAudioContext.webidl
+@@ -19,6 +19,6 @@ interface OfflineAudioContext : BaseAudioContext {
+   readonly attribute unsigned long length;
+   attribute EventHandler oncomplete;
+ 
+-  Promise<AudioBuffer> startRendering();
++  Promise<AudioBuffer> startRendering(optional unsigned long? chunkSize = null);
+   Promise<undefined> suspend(double suspendTime);
+ };
