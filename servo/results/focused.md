@@ -350,5 +350,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [argumentobjectroot](focused/argumentobjectroot.json.gz) | 57 / 61 (93.44%) | 57 / 61 (93.44%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [collectionattributes](focused/collectionattributes.json.gz) | 232 / 457 (50.77%) | 232 / 457 (50.77%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [containershorthand](focused/containershorthand.json.gz) | 228 / 353 (64.59%) | 238 / 353 (67.42%) | 10 | 0 | 3 | 0 | 63 | 0 | 0 | 0 |
-| [motionscale – iframeinsert](focused/iframeinsert.json.gz) | 3,371 / 4,130 (81.62%) | 3,371 / 4,130 (81.62%) | 1 | 1 | 1 | 0 | 2 | 1 | 0 | 0 |
-| [hiddenchildren – removeformathost](focused/removeformathost.json.gz) | 1,372 / 2,026 (67.72%) | 1,372 / 2,026 (67.72%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [streamiterator – areaedges](focused/areaedges.json.gz) | 2,506 / 3,763 (66.60%) | 2,629 / 3,763 (69.86%) | 124 | 1 | 84 | 1 | 884 | 0 | 0 | 0 |
+| [mapcontext](focused/mapcontext.json.gz) | 39 / 48 (81.25%) | 39 / 48 (81.25%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [motionscale – iframeinsert](focused/iframeinsert.json.gz) | 3,371 / 4,130 (81.62%) | 3,371 / 4,130 (81.62%) | 2 | 2 | 2 | 1 | 3 | 2 | 0 | 0 |
+| [hiddenchildren – removeformathost](focused/removeformathost.json.gz) | 1,374 / 2,026 (67.82%) | 1,375 / 2,026 (67.87%) | 1 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |

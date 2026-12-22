@@ -906,17 +906,38 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
 824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
 825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
-826. **Scale the motion path tolerance with the path.** The arc length solver never finishes when the requested error is smaller than the path’s floating point resolution.
-827. **Record the box of an anonymous inline table.** Later changes to its cells and captions reach the table’s cached layout and fragments, as they already do for block-level tables.
-828. **Pass content size changes through `display: contents`.** An element without a box forwards the invalidation from its children to the closest ancestor with a box.
-829. **Rebuild table cells with the table cell formatting context.** Rebuilding in place chose an ordinary block formatting context, so column and MathML styles took effect on the cell.
-830. **Clear the boxes of contents that stop being rendered.** Replaced elements and table columns can keep descendants whose boxes still refer to an earlier fragment tree.
-831. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
-832. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
-833. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
-834. **Ignore box damage below an element that was not rendered.** Rebuilding the root box without running layout left the root element at 0 by 0 pixels.
-835. **Rebuild absolute fragments when their padding or margins change.** A cached layout of the contents reused the old box when only its content size matched.
-836. **Only treat editable elements as removeFormat candidates.** An editing host such as `<b contenteditable>` is not editable itself. The command removed it, or never returned.
+826. **Iterate readable streams asynchronously.** Generate the asynchronous iterator prototype and share the existing default reader, with ongoing promises chained in the order Web IDL gives.
+827. **Enable the tree counting functions and restyle siblings when they move.** Use the existing Stylo preference in the experimental configuration and restyle the affected parent’s children after insertion or removal.
+828. **Paint nothing for text filled with a zero-size gradient.** Apply the check already used for paths and rectangles to filled and stroked text.
+829. **Stop hover, active and focus-within at the top layer.** Share one ancestor walk that ends at a top layer element.
+830. **Keep the canvas image smoothing quality.** Store the attribute with the drawing state so save, restore and reset cover it. Rendering does not use the value yet.
+831. **Report callback interface members that are not callable.** Leave the TypeError pending so the existing exception reporting path reaches `window.onerror`.
+832. **Hit test the areas of an image map.** Resolve the map by the hash-name reference rules and return the area as the event target. The image no longer forwards clicks itself.
+833. **Parse area shapes and coordinates by the HTML rules.** Accept the default shape, treat a missing or invalid shape as a rectangle and share the existing number parser.
+834. **Show the focus ring once the keyboard is used.** Update the element that already has focus on key down.
+835. **Reify more keywords in Typed OM.** Derive the keyword conversion for values that already serialize as one identifier.
+836. **Keep opacity percentages in specified Typed OM values.** Reify the authored unit and keep the computed number.
+837. **Reify a specified corner radius with equal axes.** Return the single value when both axes match.
+838. **Serialize contain in its canonical form.** Follow the specification’s keyword order and return `strict` or `content` for equivalent computed values.
+839. **Support scoped style rules.** Enable the existing Stylo `@scope` parser and matcher in the experimental configuration and expose the rules in the CSS object model.
+840. **Match scope starts with mixed-case type selectors.** Index both the authored and the lowercase name so the lookup finds HTML and foreign elements.
+841. **Root scopes without a start at the parent of their stylesheet.** Record the owner’s parent when a sheet is added, in documents and in shadow trees.
+842. **Reflect the alt, coords and shape of image map areas.** Setting these properties now changes the attributes that hit testing reads.
+843. **Parse relative selectors against the closest style or scope rule.** Look past conditional group rules in between when inserting a rule or changing a selector.
+844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
+845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
+846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
+847. **Scale the motion path tolerance with the path.** The arc length solver never finishes when the requested error is smaller than the path’s floating point resolution.
+848. **Record the box of an anonymous inline table.** Later changes to its cells and captions reach the table’s cached layout and fragments, as they already do for block-level tables.
+849. **Pass content size changes through `display: contents`.** An element without a box forwards the invalidation from its children to the closest ancestor with a box.
+850. **Rebuild table cells with the table cell formatting context.** Rebuilding in place chose an ordinary block formatting context, so column and MathML styles took effect on the cell.
+851. **Clear the boxes of contents that stop being rendered.** Replaced elements and table columns can keep descendants whose boxes still refer to an earlier fragment tree.
+852. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
+853. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
+854. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
+855. **Ignore box damage below an element that was not rendered.** Rebuilding the root box without running layout left the root element at 0 by 0 pixels.
+856. **Rebuild absolute fragments when their padding or margins change.** A cached layout of the contents reused the old box when only its content size matched.
+857. **Only treat editable elements as removeFormat candidates.** An editing host such as `<b contenteditable>` is not editable itself. The command removed it, or never returned.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1220,13 +1241,13 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### Stale layout found by fuzzing
 
-Stages 826–833 fix bugs that the [fuzzer](results/fuzz/README.md) found by comparing the layout after script changes with a fresh one. They were first built one at a time on stage 566. The 13 reduced pages and seven smaller ones went from three passing after the first patch to all 20 after the last, and no page that passed at one stage failed at a later one. The patches are unchanged since. On stage 825, 13 of the 15 saved pages still fail. All 15 pass at stage 833.
+Stages 847–854 fix bugs that the [fuzzer](results/fuzz/README.md) found by comparing the layout after script changes with a fresh one. They were first built one at a time on stage 566. The 13 reduced pages and seven smaller ones went from three passing after the first patch to all 20 after the last, and no page that passed at one stage failed at a later one. The patches are unchanged since. On stage 846, 13 of the 15 saved pages still fail. All 15 pass at stage 854.
 
-On 4,130 WPT pages for tables, sizing, columns, MathML, canvas, iframes and other areas the patches touch, stages 825 and 833 each pass 3,371 pages and one more assertion passes at stage 833. This pair was measured on Linux x86-64, unlike the macOS pairs around it. `contain-intrinsic-size/auto-007` is a real gain: it failed eight repeats without the patches and passed eight with them. `caption-orthogonal-margin-in-table-block-axis` is the one loss. It fails now and then with or without the patches. In 57 loads each of a copy of the page, one caption margin was briefly 4px short 17 times at stage 825 and 10 times at stage 833, only when the Ahem font was served without a delay.
+On 4,130 WPT pages for tables, sizing, columns, MathML, canvas, iframes and other areas the patches touch, stages 846 and 854 each pass 3,371 pages, with one more passing assertion at stage 854. This pair was measured on Linux x86-64. We repeated every changed page eight times on both builds. `contain-intrinsic-size/auto-007` is a real gain: it never passes at stage 846 and always passes at stage 854. `document-write/iframe_005` goes from never passing to passing in two of the eight. The two losses, `caption-orthogonal-margin-in-table-block-axis` and `mo-lspace-rspace-with-positive-scriptlevel`, also fail in at least half of the repeats at stage 846.
 
-A second round led to stages 834–836. Each was built separately on the eight stages above, before the move to `875075355c`. Every stage fixed only its own reduced pages.
+A second round led to stages 855–857. Each was built separately on the eight stages above, before the move to `875075355c`. Every stage fixed only its own reduced pages.
 
-On 2,026 WPT pages for positioning, display, CSSOM View, anchor positioning, popovers and editing, stages 833 and 836 each pass 1,372, with the same result for every assertion. This pair was also measured on Linux x86-64.
+On 2,026 WPT pages for positioning, display, CSSOM View, anchor positioning, popovers and editing, passes went from 1,374 at stage 854 to 1,375 at stage 857. The one change, `anchor-inline-box-vrl`, is not from these patches. It passed eight repeats on both builds. This pair was also measured on Linux x86-64.
 
 ### Source formatting and measured revisions
 
@@ -1381,6 +1402,18 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * A shadow-root animation test in the 819 full run recorded a native signal while starting iterator conversion. [Stage 822](results/focused/animationkeyframeroot.json.gz) roots the keyframe input across effect allocation. [Stage 823](results/focused/argumentobjectroot.json.gz) also roots WebIDL object arguments while later conversions can run script. The same 61 URLs and all 602 assertions had identical outcomes at 821, 822 and 823. Two reversed repeats of 14 pages passed on both endpoints. The signal did not reproduce before the changes, so these checks give no measured crash reduction.
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
+
+### Stages 826–846
+
+The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 124 page passes and 884 assertions, lost one page pass and lost no assertions. Safari passes 110 of the new pages, and Chrome or Firefox fails 62 of those. That pair ran on Ubuntu 24.04 x86_64.
+
+* The lost page is `streams/readable-byte-streams/crashtests/cross-realm-read.html`, which timed out. It is intermittent on both sides. Ten repeats of 194 crash tests on each build at the previous Servo pin timed out on it twice without these stages and twice with them.
+* The gain on `html/canvas/offscreen/text/2d.text.draw.align.start.ltr.html` is not credited to these stages. It failed once at stage 825, then passed eight repeats on both builds.
+* `@scope` and the tree counting functions are enabled only in the experimental configuration.
+
+The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
+
+At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
 ## Full run through stage 819
 

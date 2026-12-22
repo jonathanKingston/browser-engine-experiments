@@ -4,7 +4,7 @@
 
 The last 2,500 pages also compared the final layout with one rebuilt from nothing. A box that moves was left stale by incremental layout. This needs no reference browser, but it cannot tell which of the two layouts is right.
 
-The first run used stage 393, `nthof`, on Servo `d7997db411`. Stages 826 to 833 fix what was still failing at stage 825. All 13 original pages, and two smaller ones written while finding the causes, now finish with the same layout as a fresh one.
+The first run used stage 393, `nthof`, on Servo `d7997db411`. Stages 847 to 854 fix what was still failing at stage 846. All 13 original pages, and two smaller ones written while finding the causes, now finish with the same layout as a fresh one.
 
 ## Causes and fixes
 
@@ -40,7 +40,7 @@ The seven page types missing from the check above ran next: 2,800 new pages, 400
 
 The first of these is also the `replaceWith()` bug above.
 
-A third run covered all nine page types with 250 new pages each. It used all 11 fixes on stage 824, still on `d7997db411`. Of the 2,250 pages, two had stale layouts and none hung or crashed. Both also fail without stages 834–836, and neither is fixed.
+A third run covered all nine page types with 250 new pages each. It used all 11 fixes on stage 824, still on `d7997db411`. Of the 2,250 pages, two had stale layouts and none hung or crashed. Both also fail without stages 855–857, and neither is fixed.
 
 - `mixed-700183`: removing an image next to an emoji leaves the old page height. It also fails on the unpatched pin.
 - `layout-700183`: a nested table with padding of 10 million pixels changes size. The unpatched pin passes, so an earlier stage probably causes it.
