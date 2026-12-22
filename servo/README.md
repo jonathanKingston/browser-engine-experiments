@@ -906,7 +906,30 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 823. **Root object arguments while converting later WebIDL parameters.** Reload the current object pointer once later argument conversions, including dictionary accessors, have finished.
 824. **Keep live collection caches across unrelated attribute changes.** Attribute writes update per-document class, id and name, and any-attribute versions instead of the tree version. Each collection filter declares the attributes it reads. See the [collection benchmark](bench/collection-attributes.html).
 825. **Enable the `container` shorthand with container queries.** Stylo already parses the shorthand but builds it only for Gecko, so Servo dropped every `container:` declaration. Tailwind's `@container/name` classes use it, which left GitLab's project page in one column. Gate it on the same preference as the `container-name` and `container-type` longhands. This pair ran on Linux x86_64 rather than macOS. Drop this when Stylo enables the shorthand for Servo.
-826. **Add up min-content contributions in single-line flex rows.** An item that cannot flex towards its contribution and has a definite flex basis keeps its hypothetical main size, as in Blink. Drop this when the specification's single-line algorithm becomes web compatible or Servo's upstream sizing matches the other engines.
+826. **Iterate readable streams asynchronously.** Generate the asynchronous iterator prototype and share the existing default reader, with ongoing promises chained in the order Web IDL gives.
+827. **Enable the tree counting functions and restyle siblings when they move.** Use the existing Stylo preference in the experimental configuration and restyle the affected parent’s children after insertion or removal.
+828. **Paint nothing for text filled with a zero-size gradient.** Apply the check already used for paths and rectangles to filled and stroked text.
+829. **Stop hover, active and focus-within at the top layer.** Share one ancestor walk that ends at a top layer element.
+830. **Keep the canvas image smoothing quality.** Store the attribute with the drawing state so save, restore and reset cover it. Rendering does not use the value yet.
+831. **Report callback interface members that are not callable.** Leave the TypeError pending so the existing exception reporting path reaches `window.onerror`.
+832. **Hit test the areas of an image map.** Resolve the map by the hash-name reference rules and return the area as the event target. The image no longer forwards clicks itself.
+833. **Parse area shapes and coordinates by the HTML rules.** Accept the default shape, treat a missing or invalid shape as a rectangle and share the existing number parser.
+834. **Show the focus ring once the keyboard is used.** Update the element that already has focus on key down.
+835. **Reify more keywords in Typed OM.** Derive the keyword conversion for values that already serialize as one identifier.
+836. **Keep opacity percentages in specified Typed OM values.** Reify the authored unit and keep the computed number.
+837. **Reify a specified corner radius with equal axes.** Return the single value when both axes match.
+838. **Serialize contain in its canonical form.** Follow the specification’s keyword order and return `strict` or `content` for equivalent computed values.
+839. **Support scoped style rules.** Enable the existing Stylo `@scope` parser and matcher in the experimental configuration and expose the rules in the CSS object model.
+840. **Match scope starts with mixed-case type selectors.** Index both the authored and the lowercase name so the lookup finds HTML and foreign elements.
+841. **Root scopes without a start at the parent of their stylesheet.** Record the owner’s parent when a sheet is added, in documents and in shadow trees.
+842. **Reflect the alt, coords and shape of image map areas.** Setting these properties now changes the attributes that hit testing reads.
+843. **Parse relative selectors against the closest style or scope rule.** Look past conditional group rules in between when inserting a rule or changing a selector.
+844. **Update keyframes that use tree counting functions.** Compute them again when a full restyle of the element may follow a change to its siblings.
+845. **Include the edges of polygonal image map areas.** Treat a point on an edge as inside, as for rectangles and circles.
+846. **Keep image and link actions on image maps.** Use the image under the pointer and the active area’s link, even when several images share the map.
+847. **Screen color media queries** report the precision and palette of Servo’s RGB output.
+848. **NodeIterator removal** keeps traversal on surviving nodes when a filter removes a subtree.
+849. **Add up min-content contributions in single-line flex rows.** An item that cannot flex towards its contribution and has a definite flex basis keeps its hypothetical main size, as in Blink. Drop this when the specification's single-line algorithm becomes web compatible or Servo's upstream sizing matches the other engines.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1247,7 +1270,7 @@ Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://
 
 The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Each patch file is named after its stage's position and name, as in `0001-selectors.patch` and `0001-selectors-stylo.patch`. Rename the files when a rebase moves a stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
 
-The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes in the run summary and keeps both reports for a week. A lost pass doesn't fail the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
+The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes and newly crashed pages in the run summary and keeps both reports for a week. Neither fails the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
@@ -1363,11 +1386,23 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 
 ### Single-line flex min-content
 
-Stage 826 changes how Servo computes the min-content width of a single-line row flex container with two or more items. Servo followed the [intrinsic main size algorithm](https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes), so an item whose min-content contribution equals its flex base size stopped every other item from shrinking. The container then reported its max-content width as its min-content width. Blink shipped the same algorithm and withdrew it after breakage on real pages ([1445937](https://crbug.com/1445937), [1454306](https://crbug.com/1454306), [1457103](https://crbug.com/1457103)). Gecko and WebKit add up the contributions as well. The max-content path and multi-line containers are unchanged.
+Stage 849 changes how Servo computes the min-content width of a single-line row flex container with two or more items. Servo followed the [intrinsic main size algorithm](https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes), so an item whose min-content contribution equals its flex base size stopped every other item from shrinking. The container then reported its max-content width as its min-content width. Blink shipped the same algorithm and withdrew it after breakage on real pages ([1445937](https://crbug.com/1445937), [1454306](https://crbug.com/1454306), [1457103](https://crbug.com/1457103)). Gecko and WebKit add up the contributions as well. The max-content path and multi-line containers are unchanged.
 
-The [2,339-page comparison](results/focused/flexmincontent.json.gz) covers `css/css-flexbox` and `css/css-sizing` against stage 825 on Servo `875075355c` and ran on Linux x86_64. It gained four pages and lost one, with three assertions gained and 12 lost. `row-001`, `gap-015` and `dynamic-orthogonal-flex-item` now pass, and `row-compat-001` gains `#wrapping-broke` and `#bug1454306`. All 12 lost assertions are real: nine in `row-008`, one in `row-005` and two in `row-use-cases-001`. Each depends on the specification's single-line algorithm, and Chrome fails all 12. On those three files stage 826 now matches Chrome on every assertion. The fourth page gain, `flexbox-align-self-baseline-horiz-001b`, passed on both builds in three repeats. Earlier pairs against previous stages and pins, where `components/layout/flexbox/layout.rs` was identical, showed the same real changes with different flakes. `#gmail-tables` still fails. It has a single item and depends on the max-content width of a fixed-layout table with a percentage width, which this stage does not change.
+The [2,339-page comparison](results/focused/flexmincontent.json.gz) covers `css/css-flexbox` and `css/css-sizing` against stage 848 on Servo `875075355c` and ran on Linux x86_64. It gained three pages and lost one, with 11 assertions gained and 12 lost. `row-001`, `gap-015` and `dynamic-orthogonal-flex-item` now pass, and `row-compat-001` gains `#wrapping-broke` and `#bug1454306`. All 12 lost assertions are real: nine in `row-008`, one in `row-005` and two in `row-use-cases-001`. Each depends on the specification's single-line algorithm, and Chrome fails all 12. On those three files stage 849 now matches Chrome on every assertion. Eight further assertion gains in `form-control-in-inline-content-intrinsic-size-001` were a flake: in three repeats stage 848 passed all nine assertions twice and seven once, and stage 849 passed all nine each time. Earlier pairs against previous stages and pins, where `components/layout/flexbox/layout.rs` was identical, showed the same real changes with different flakes. `#gmail-tables` still fails. It has a single item and depends on the max-content width of a fixed-layout table with a percentage width, which this stage does not change.
 
 On the [NixOS wiki Flakes page](https://wiki.nixos.org/wiki/Flakes) the cleanup notice text previously ran 695 pixels past its box at a width of 1,280 pixels. It now ends 20 pixels inside the box, as in Chrome. In the reduced test from [issue 174](https://github.com/jonathanKingston/browser-engine-experiments/issues/174), a two-item row inside `width: min-content` went from 479 to 77 pixels. That is the longest word plus the gap and the first item, as in Chrome, whose fonts give 65 pixels. The shrinkable item holding the same row in a 300-pixel flex container went from 479 to 300 pixels, matching Chrome.
+
+### Stages 826–846
+
+The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 124 page passes and 884 assertions, lost one page pass and lost no assertions. Safari passes 110 of the new pages, and Chrome or Firefox fails 62 of those. That pair ran on Ubuntu 24.04 x86_64.
+
+* The lost page is `streams/readable-byte-streams/crashtests/cross-realm-read.html`, which timed out. It is intermittent on both sides. Ten repeats of 194 crash tests on each build at the previous Servo pin timed out on it twice without these stages and twice with them.
+* The gain on `html/canvas/offscreen/text/2d.text.draw.align.start.ltr.html` is not credited to these stages. It failed once at stage 825, then passed eight repeats on both builds.
+* `@scope` and the tree counting functions are enabled only in the experimental configuration.
+
+The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
+
+At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
 
 ## Full run through stage 819
 
@@ -1382,3 +1417,18 @@ Stages 820–823 were tested after this cutoff. They recover stalled script navi
 The attachment tests previously completed their server transfers while treating the response as a document. Stage 666 stops that navigation before attachment parsing. The three cases now time out because a download consumer is still missing. Their lost passes remain in the score. Inactive-document popover callbacks, font delivery, pointer interpolation and history event ordering also account for observed changes described in the focused checks.
 
 All six shards used the existing d7997db4 Servo pin, c154e12b61 WPT pin, macOS build, dummy media backend and experimental settings. Upstream rebase checks are recorded separately.
+
+## Full run through stage 825
+
+The [containershorthand report](results/full/containershorthand.json.xz) covers all 128,648 URLs on WPT `c154e12b61`. Servo passed 100,859 (78.40%). Compared with stage 819, 29 pages gained a pass and 17 lost one. Passing assertions gained 248 and lost 71. The Chrome and Safari priority group gained 14 and lost 11, reaching 86,392 of 95,184.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| Both Firefox and Safari | 94,029 | 86,236 | 12 | 12 | 7,793 |
+| Either Firefox or Safari | 112,894 | 98,867 | 24 | 16 | 14,027 |
+
+All six shards used macOS arm64, experimental features and dummy media. Stage 819 used Servo `d7997db411` and stage 825 used `875075355c`. The comparison includes the upstream revision change. It does not isolate the effect of the six added stages.
+
+WPT recorded 1,604 timeouts, 319 skips and eight `CRASH` results. Two crash URLs recurred from stage 819, eight left that status and six entered it. The six new entries ended after about 22 or 72 seconds. The runner logs showed no panic for those cases. All eight count against the score.
+
+The [31-page comparison](results/batches/scrollsettle-containershorthand.json.gz) repeats both builds on every URL with a lost page, a lost assertion or a new severe result. Both passed 12 pages. Three of the 17 page losses repeated, covering keepalive quotas, navigation in a cross-site frame and user timing. All three also passed on stage 825 in earlier isolated repeats. Eight of the original 71 assertion losses repeated and 23 additional losses appeared. Neither build recorded a crash in this comparison. These controls leave the six-shard totals unchanged.
