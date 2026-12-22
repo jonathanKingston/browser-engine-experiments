@@ -1,0 +1,504 @@
+Subject: [PATCH] servo: Represent SVG angles with explicit units
+
+diff --git a/components/script/dom/svg/mod.rs b/components/script/dom/svg/mod.rs
+index cd6813f27763ff44c87e0b1591c8999ea12bc6c3..f998c8e475e4e9b402342a7ef803b72c40f08e84 100644
+--- a/components/script/dom/svg/mod.rs
++++ b/components/script/dom/svg/mod.rs
+@@ -5,6 +5,8 @@
+ mod animation;
+ mod geometry;
+ pub(crate) mod svgaelement;
++pub(crate) mod svgangle;
++pub(crate) mod svganimatedangle;
+ pub(crate) mod svganimatedenumeration;
+ pub(crate) mod svganimatedlength;
+ pub(crate) mod svganimatedstring;
+@@ -50,3 +52,10 @@ pub(crate) mod svgtitleelement;
+ pub(crate) mod svgtspanelement;
+ pub(crate) mod svgunittypes;
+ pub(crate) mod svguseelement;
++
++// SVG angles and lengths preserve their specified unit and serialize
++// both signs of zero identically.
++fn serialize_dimension(value: f32, unit: &str) -> crate::dom::bindings::str::DOMString {
++    let value = if value == 0. { 0. } else { value };
++    format!("{value}{unit}").into()
++}
+diff --git a/components/script/dom/svg/svgangle.rs b/components/script/dom/svg/svgangle.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc001894bc35113554e06f562950d16a63d54f49
+--- /dev/null
++++ b/components/script/dom/svg/svgangle.rs
+@@ -0,0 +1,205 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++use cssparser::{Parser, Token};
++use dom_struct::dom_struct;
++use html5ever::LocalName;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use style::values::specified::NoCalcAngle;
++use style::values::specified::angle::AngleUnit;
++
++use crate::dom::bindings::codegen::Bindings::SVGAngleBinding::{
++    SVGAngleConstants as constants, SVGAngleMethods,
++};
++use crate::dom::bindings::codegen::Bindings::SVGMarkerElementBinding::SVGMarkerElementMethods;
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::element::Element;
++use crate::dom::svg::svgmarkerelement::SVGMarkerElement;
++use crate::dom::window::Window;
++
++// Unitless numbers are degrees but must retain their spelling. CSS turns
++// are valid as well, without a corresponding legacy SVGAngle constant.
++const UNITS: &[(u16, Option<AngleUnit>)] = &[
++    (constants::SVG_ANGLETYPE_UNSPECIFIED, None),
++    (constants::SVG_ANGLETYPE_DEG, Some(AngleUnit::Deg)),
++    (constants::SVG_ANGLETYPE_GRAD, Some(AngleUnit::Grad)),
++    (constants::SVG_ANGLETYPE_RAD, Some(AngleUnit::Rad)),
++];
++
++#[derive(Clone, Copy, Default, MallocSizeOf)]
++struct Angle {
++    value: f32,
++    unit: Option<AngleUnit>,
++}
++
++impl Angle {
++    fn parse(input: &str) -> Option<Self> {
++        let mut parser = Parser::new(input);
++        let (value, unit) = match parser.next().ok()? {
++            Token::Number { value, .. } => (*value, None),
++            Token::Dimension { value, unit, .. } => (*value, Some(AngleUnit::from_str(unit).ok()?)),
++            _ => return None,
++        };
++        parser.expect_exhausted().ok()?;
++        value.is_finite().then_some(Self { value, unit })
++    }
++
++    fn unit_from_code(code: u16) -> Fallible<Option<AngleUnit>> {
++        UNITS
++            .iter()
++            .find_map(|&(id, unit)| (id == code).then_some(unit))
++            .ok_or(Error::NotSupported(None))
++    }
++
++    fn converted(self, unit: Option<AngleUnit>) -> Self {
++        // Convert in one step, preserving range if only the intermediate
++        // angle in degrees would overflow the WebIDL float.
++        let scale = |unit: Option<AngleUnit>| {
++            f64::from(NoCalcAngle::new(unit.unwrap_or(AngleUnit::Deg), 1.).degrees())
++        };
++        let value = f64::from(self.value) * scale(self.unit) / scale(unit);
++        Self {
++            value: value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32,
++            unit,
++        }
++    }
++
++    fn serialize(self) -> DOMString {
++        super::serialize_dimension(self.value, self.unit.map_or("", AngleUnit::as_str))
++    }
++}
++
++#[dom_struct]
++pub(crate) struct SVGAngle {
++    reflector_: Reflector,
++    marker: Option<Dom<SVGMarkerElement>>,
++    read_only: bool,
++    #[no_trace]
++    value: Cell<Angle>,
++}
++
++impl SVGAngle {
++    pub(super) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        marker: Option<&SVGMarkerElement>,
++        read_only: bool,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                marker: marker.map(Dom::from_ref),
++                read_only,
++                value: Default::default(),
++            }),
++            window,
++        )
++    }
++
++    fn current(&self) -> Angle {
++        let Some(marker) = &self.marker else {
++            return self.value.get();
++        };
++        marker
++            .upcast::<Element>()
++            .get_attribute_string_ref(&LocalName::from("orient"))
++            .and_then(|attr| Angle::parse(&attr.value()))
++            .unwrap_or_default()
++    }
++
++    fn set(&self, cx: &mut JSContext, angle: Fallible<Angle>) -> ErrorResult {
++        if self.read_only {
++            return Err(Error::NoModificationAllowed(None));
++        }
++        let angle = angle?;
++        match &self.marker {
++            Some(marker) => marker.SetOrient(cx, angle.serialize()),
++            None => self.value.set(angle),
++        }
++        Ok(())
++    }
++}
++
++impl SVGAngleMethods<crate::DomTypeHolder> for SVGAngle {
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__unitType>
++    fn UnitType(&self) -> u16 {
++        let unit = self.current().unit;
++        UNITS
++            .iter()
++            .find_map(|&(code, item)| (unit == item).then_some(code))
++            .unwrap_or(constants::SVG_ANGLETYPE_UNKNOWN)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__value>
++    fn Value(&self) -> Finite<f32> {
++        Finite::wrap(self.current().converted(None).value)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__value>
++    fn SetValue(&self, cx: &mut JSContext, value: Finite<f32>) -> ErrorResult {
++        let degrees = Angle {
++            value: *value,
++            unit: None,
++        };
++        self.set(cx, Ok(degrees.converted(self.current().unit)))
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueInSpecifiedUnits>
++    fn ValueInSpecifiedUnits(&self) -> Finite<f32> {
++        Finite::wrap(self.current().value)
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueInSpecifiedUnits>
++    fn SetValueInSpecifiedUnits(&self, cx: &mut JSContext, value: Finite<f32>) -> ErrorResult {
++        self.set(
++            cx,
++            Ok(Angle {
++                value: *value,
++                ..self.current()
++            }),
++        )
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueAsString>
++    fn ValueAsString(&self) -> DOMString {
++        self.current().serialize()
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__valueAsString>
++    fn SetValueAsString(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
++        self.set(cx, Angle::parse(&value.str()).ok_or(Error::Syntax(None)))
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__newValueSpecifiedUnits>
++    fn NewValueSpecifiedUnits(
++        &self,
++        cx: &mut JSContext,
++        unit: u16,
++        value: Finite<f32>,
++    ) -> ErrorResult {
++        self.set(
++            cx,
++            Angle::unit_from_code(unit).map(|unit| Angle {
++                value: *value,
++                unit,
++            }),
++        )
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAngle__convertToSpecifiedUnits>
++    fn ConvertToSpecifiedUnits(&self, cx: &mut JSContext, unit: u16) -> ErrorResult {
++        self.set(
++            cx,
++            Angle::unit_from_code(unit).map(|unit| self.current().converted(unit)),
++        )
++    }
++}
+diff --git a/components/script/dom/svg/svganimatedangle.rs b/components/script/dom/svg/svganimatedangle.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..09510d9898be19f5889a1efe3028f1deb91e2c07
+--- /dev/null
++++ b/components/script/dom/svg/svganimatedangle.rs
+@@ -0,0 +1,57 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::codegen::Bindings::SVGAnimatedAngleBinding::SVGAnimatedAngleMethods;
++use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
++use crate::dom::node::NodeTraits;
++use crate::dom::svg::svgangle::SVGAngle;
++use crate::dom::svg::svgmarkerelement::SVGMarkerElement;
++
++#[dom_struct]
++pub(crate) struct SVGAnimatedAngle {
++    reflector_: Reflector,
++    marker: Dom<SVGMarkerElement>,
++    base: MutNullableDom<SVGAngle>,
++    anim: MutNullableDom<SVGAngle>,
++}
++
++impl SVGAnimatedAngle {
++    pub(super) fn new(cx: &mut JSContext, marker: &SVGMarkerElement) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                marker: Dom::from_ref(marker),
++                base: Default::default(),
++                anim: Default::default(),
++            }),
++            &*marker.owner_window(),
++        )
++    }
++
++    fn angle(&self, cx: &mut JSContext, read_only: bool) -> DomRoot<SVGAngle> {
++        SVGAngle::new(
++            cx,
++            &self.marker.owner_window(),
++            Some(&self.marker),
++            read_only,
++        )
++    }
++}
++
++impl SVGAnimatedAngleMethods<crate::DomTypeHolder> for SVGAnimatedAngle {
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedAngle__baseVal>
++    fn BaseVal(&self, cx: &mut JSContext) -> DomRoot<SVGAngle> {
++        self.base.or_init(|| self.angle(cx, false))
++    }
++
++    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedAngle__animVal>
++    fn AnimVal(&self, cx: &mut JSContext) -> DomRoot<SVGAngle> {
++        self.anim.or_init(|| self.angle(cx, true))
++    }
++}
+diff --git a/components/script/dom/svg/svglength.rs b/components/script/dom/svg/svglength.rs
+index 25a7293591d84f05ef1f6ba84098853884cd6c21..103b5b11cf2337a458769cf628b68ec732878a5e 100644
+--- a/components/script/dom/svg/svglength.rs
++++ b/components/script/dom/svg/svglength.rs
+@@ -196,7 +196,7 @@ impl Length {
+     }
+ 
+     pub(super) fn serialize(self) -> DOMString {
+-        format!("{}{}", self.value, self.unit.suffix()).into()
++        super::serialize_dimension(self.value, self.unit.suffix())
+     }
+ }
+ 
+diff --git a/components/script/dom/svg/svgmarkerelement.rs b/components/script/dom/svg/svgmarkerelement.rs
+index 1c6834cc6f8b039d15c26672cfdee22014a7728e..478a12bd6950be79cd692ebcdb136473f644db55 100644
+--- a/components/script/dom/svg/svgmarkerelement.rs
++++ b/components/script/dom/svg/svgmarkerelement.rs
+@@ -8,6 +8,7 @@ use dom_struct::dom_struct;
+ use html5ever::{LocalName, Prefix};
+ use js::rust::HandleObject;
+ 
++use crate::dom::bindings::codegen::Bindings::SVGAngleBinding::SVGAngleMethods;
+ use crate::dom::bindings::codegen::Bindings::SVGMarkerElementBinding::SVGMarkerElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+@@ -16,6 +17,8 @@ use crate::dom::document::Document;
+ use crate::dom::element::Element;
+ use crate::dom::node::Node;
+ use crate::dom::node::virtualmethods::VirtualMethods;
++use crate::dom::svg::svgangle::SVGAngle;
++use crate::dom::svg::svganimatedangle::SVGAnimatedAngle;
+ use crate::dom::svg::svganimatedenumeration::{
+     SVGAnimatedEnumeration, animated_enumeration_getter,
+ };
+@@ -25,6 +28,7 @@ use crate::dom::svg::svgelement::SVGElement;
+ #[dom_struct]
+ pub(crate) struct SVGMarkerElement {
+     svgelement: SVGElement,
++    orient_angle: MutNullableDom<SVGAnimatedAngle>,
+     animated_lengths: MutNullableDom<SVGAnimatedLength>,
+     animated_enumerations: MutNullableDom<SVGAnimatedEnumeration>,
+ }
+@@ -36,6 +40,7 @@ impl SVGMarkerElement {
+         document: &Document,
+     ) -> SVGMarkerElement {
+         SVGMarkerElement {
++            orient_angle: Default::default(),
+             svgelement: SVGElement::new_inherited(local_name, prefix, document),
+             animated_lengths: Default::default(),
+             animated_enumerations: Default::default(),
+@@ -87,6 +92,17 @@ impl SVGMarkerElementMethods<crate::DomTypeHolder> for SVGMarkerElement {
+     fn SetOrientToAuto(&self, cx: &mut js::context::JSContext) {
+         self.SetOrient(cx, DOMString::from_static("auto"));
+     }
++
++    /// <https://svgwg.org/svg2-draft/painting.html#__svg__SVGMarkerElement__orientAngle>
++    fn OrientAngle(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGAnimatedAngle> {
++        self.orient_angle
++            .or_init(|| SVGAnimatedAngle::new(cx, self))
++    }
++
++    /// <https://svgwg.org/svg2-draft/painting.html#__svg__SVGMarkerElement__setOrientToAngle>
++    fn SetOrientToAngle(&self, cx: &mut js::context::JSContext, angle: &SVGAngle) {
++        self.SetOrient(cx, angle.ValueAsString());
++    }
+ }
+ 
+ impl VirtualMethods for SVGMarkerElement {
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index c9c861c841539ae448d627af72a5e40af08e0240..4f15e39689bbdd46f1418f484d161d795a9d0ca4 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -49,6 +49,7 @@ use crate::dom::node::{
+     BindContext, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
+ };
+ use crate::dom::svg::animation::AnimationSet;
++use crate::dom::svg::svgangle::SVGAngle;
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svgelement::{SVGElement, transform_attribute};
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+@@ -551,6 +552,11 @@ impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+     fn CreateSVGLength(&self, cx: &mut JSContext) -> DomRoot<SVGLength> {
+         SVGLength::new(cx, &self.owner_window())
+     }
++
++    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGAngle>
++    fn CreateSVGAngle(&self, cx: &mut JSContext) -> DomRoot<SVGAngle> {
++        SVGAngle::new(cx, &self.owner_window(), None, false)
++    }
+ }
+ 
+ impl VirtualMethods for SVGSVGElement {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 5f4906f7a0f30db33ced46fecb06159a577d7f89..3425b0f1891d590cd6d3c0fbeb33cdca49096db3 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1361,6 +1361,15 @@ DOMInterfaces = {
+         'Storage', 'Plugins', 'UserActivation', 'WakeLock', 'Xr', 'MediaDevices', 'MediaSession', 'Permissions', 'GetGamepads'],
+ },
+ 
++'SVGAngle': {
++    'cx': ['ConvertToSpecifiedUnits', 'NewValueSpecifiedUnits', 'SetValue',
++           'SetValueAsString', 'SetValueInSpecifiedUnits'],
++},
++
++'SVGAnimatedAngle': {
++    'cx': ['BaseVal', 'AnimVal'],
++},
++
+ 'SVGAnimatedEnumeration': {
+     'cx': ['SetBaseVal'],
+ },
+@@ -1454,7 +1463,7 @@ DOMInterfaces = {
+ 'SVGMarkerElement': {
+     'weakReferenceable': True,
+     'cx': ['RefX', 'RefY', 'MarkerWidth', 'MarkerHeight', 'MarkerUnits', 'OrientType',
+-           'SetOrientToAuto'],
++           'OrientAngle', 'SetOrientToAuto', 'SetOrientToAngle'],
+ },
+ 
+ 'SVGMaskElement': {
+@@ -1518,7 +1527,7 @@ DOMInterfaces = {
+ 'SVGSVGElement': {
+     'weakReferenceable': True,
+     'no_gc': ['DeselectAll', 'GetElementById', 'PauseAnimations', 'SetCurrentTime', 'UnpauseAnimations'],
+-    'cx': ['CreateSVGLength', 'CreateSVGPoint', 'CreateSVGMatrix', 'CreateSVGRect',
++    'cx': ['CreateSVGAngle', 'CreateSVGLength', 'CreateSVGPoint', 'CreateSVGMatrix', 'CreateSVGRect',
+            'X', 'Y', 'Width', 'Height'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/SVGAngle.webidl b/components/script_bindings/webidls/SVGAngle.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c1b04dc3f4347f93347b439d8e993d8ad9c6a62
+--- /dev/null
++++ b/components/script_bindings/webidls/SVGAngle.webidl
+@@ -0,0 +1,21 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://svgwg.org/svg2-draft/types.html#InterfaceSVGAngle
++[Exposed=Window]
++interface SVGAngle {
++  const unsigned short SVG_ANGLETYPE_UNKNOWN = 0;
++  const unsigned short SVG_ANGLETYPE_UNSPECIFIED = 1;
++  const unsigned short SVG_ANGLETYPE_DEG = 2;
++  const unsigned short SVG_ANGLETYPE_RAD = 3;
++  const unsigned short SVG_ANGLETYPE_GRAD = 4;
++
++  readonly attribute unsigned short unitType;
++  [SetterThrows] attribute float value;
++  [SetterThrows] attribute float valueInSpecifiedUnits;
++  [SetterThrows] attribute DOMString valueAsString;
++
++  [Throws] undefined newValueSpecifiedUnits(unsigned short unitType, float valueInSpecifiedUnits);
++  [Throws] undefined convertToSpecifiedUnits(unsigned short unitType);
++};
+diff --git a/components/script_bindings/webidls/SVGAnimatedAngle.webidl b/components/script_bindings/webidls/SVGAnimatedAngle.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbf473f5360fc9b2840912a5d7c938954da159c5
+--- /dev/null
++++ b/components/script_bindings/webidls/SVGAnimatedAngle.webidl
+@@ -0,0 +1,10 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://svgwg.org/svg2-draft/types.html#InterfaceSVGAnimatedAngle
++[Exposed=Window]
++interface SVGAnimatedAngle {
++  [SameObject] readonly attribute SVGAngle baseVal;
++  [SameObject] readonly attribute SVGAngle animVal;
++};
+diff --git a/components/script_bindings/webidls/SVGMarkerElement.webidl b/components/script_bindings/webidls/SVGMarkerElement.webidl
+index 10225c747ac2fa22fe00475ea2e19307220fcd9b..6f1aae93bac62e384aa98ae4be51142eee4d1e82 100644
+--- a/components/script_bindings/webidls/SVGMarkerElement.webidl
++++ b/components/script_bindings/webidls/SVGMarkerElement.webidl
+@@ -20,11 +20,11 @@ interface SVGMarkerElement : SVGElement {
+   [SameObject] readonly attribute SVGAnimatedLength markerWidth;
+   [SameObject] readonly attribute SVGAnimatedLength markerHeight;
+   [SameObject] readonly attribute SVGAnimatedEnumeration orientType;
+-  // [SameObject] readonly attribute SVGAnimatedAngle orientAngle;
++  [SameObject] readonly attribute SVGAnimatedAngle orientAngle;
+   attribute DOMString orient;
+ 
+   undefined setOrientToAuto();
+-  // undefined setOrientToAngle(SVGAngle angle);
++  undefined setOrientToAngle(SVGAngle angle);
+ };
+ 
+ // SVGMarkerElement includes SVGFitToViewBox;
+diff --git a/components/script_bindings/webidls/SVGSVGElement.webidl b/components/script_bindings/webidls/SVGSVGElement.webidl
+index 3be3b2427e69289020e237171ccbfc3f4d72dede..c8c9a14d66a79ca35a389c885cf8fb051c2cd515 100644
+--- a/components/script_bindings/webidls/SVGSVGElement.webidl
++++ b/components/script_bindings/webidls/SVGSVGElement.webidl
+@@ -30,7 +30,7 @@ interface SVGSVGElement : SVGGraphicsElement {
+ 
+   //SVGNumber createSVGNumber();
+   [NewObject] SVGLength createSVGLength();
+-  //SVGAngle createSVGAngle();
++  [NewObject] SVGAngle createSVGAngle();
+   [NewObject] DOMPoint createSVGPoint();
+   [NewObject] DOMMatrix createSVGMatrix();
+   [NewObject] DOMRect createSVGRect();

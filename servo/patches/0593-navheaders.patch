@@ -1,0 +1,143 @@
+Subject: [PATCH] servo: Delay navigation response delivery until the body starts
+
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index adc5182242cb61aedfd3d9a70ccad4e0e7ef6dc8..fdc191fc980dbb69271a7a21f284ed3cd1670ad1 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4319,8 +4319,11 @@ impl ScriptThread {
+             false,
+             self.resource_threads.core_thread.clone(),
+         );
+-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
+-            .initiate_fetch(&self.resource_threads.core_thread, None);
++        NavigationListener::new(request_builder, self.senders.self_sender.clone()).initiate_fetch(
++            &self.resource_threads.core_thread,
++            None,
++            incomplete.load_data.creator_navigation.is_some(),
++        );
+         self.incomplete_loads.borrow_mut().push(incomplete);
+     }
+ 
+@@ -4519,8 +4522,11 @@ impl ScriptThread {
+             false,
+             self.resource_threads.core_thread.clone(),
+         );
+-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
+-            .initiate_fetch(&self.resource_threads.core_thread, response_init);
++        NavigationListener::new(request_builder, self.senders.self_sender.clone()).initiate_fetch(
++            &self.resource_threads.core_thread,
++            response_init,
++            incomplete_load.load_data.creator_navigation.is_some(),
++        );
+     }
+ 
+     /// Synchronously fetch a page with fixed content. Stores the `InProgressLoad`
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 43703a1e4ebd2472405a4af825681d5a0832313c..541b1496316b2dcb9914e56851fe0c901b616963 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -6,7 +6,6 @@
+ //! Any redirects that are encountered are followed. Whenever a non-redirect
+ //! response is received, it is forwarded to the appropriate script thread.
+ 
+-use std::cell::Cell;
+ use std::rc::Rc;
+ 
+ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+@@ -55,14 +54,43 @@ use crate::messaging::MainThreadScriptMsg;
+ pub struct NavigationListener {
+     request_builder: RequestBuilder,
+     main_thread_sender: Sender<MainThreadScriptMsg>,
+-    // Whether or not results are sent to the main thread. After a redirect results are no longer sent,
+-    // as the main thread has already started a new request.
+-    send_results_to_main_thread: Cell<bool>,
+ }
+ 
+ impl NavigationListener {
+-    pub(crate) fn into_callback(self) -> BoxedFetchCallback {
+-        Box::new(move |response_msg| self.notify_fetch(response_msg))
++    fn into_callback(self, wait_for_body: bool) -> BoxedFetchCallback {
++        let mut redirected = false;
++        let mut pending_headers = None;
++        Box::new(move |message| {
++            // A redirect starts another request on the main thread.
++            if redirected {
++                return;
++            }
++            if Self::http_redirect_metadata(&message).is_some() {
++                redirected = true;
++            } else if wait_for_body &&
++                let FetchResponseMsg::ProcessResponse(_, Ok(metadata)) = &message &&
++                !metadata.metadata().status.in_range(204..=205)
++            {
++                // Keep the outgoing document active until the response
++                // starts. A new navigation can still supersede this one.
++                // Only hold the header message, never any body data.
++                pending_headers = Some(Box::new(message));
++                return;
++            } else if pending_headers.is_some() {
++                match &message {
++                    FetchResponseMsg::ProcessResponseChunk(_, chunk) if chunk.is_empty() => return,
++                    FetchResponseMsg::ProcessResponseChunk(..) |
++                    FetchResponseMsg::ProcessResponseEOF(..) |
++                    FetchResponseMsg::ProcessCspViolations(..) => {
++                        if let Some(headers) = pending_headers.take() {
++                            self.send_message(headers);
++                        }
++                    },
++                    _ => {},
++                }
++            }
++            self.send_message(Box::new(message));
++        })
+     }
+ 
+     pub fn new(
+@@ -72,7 +100,6 @@ impl NavigationListener {
+         NavigationListener {
+             request_builder,
+             main_thread_sender,
+-            send_results_to_main_thread: Cell::new(true),
+         }
+     }
+ 
+@@ -80,27 +107,17 @@ impl NavigationListener {
+         self,
+         core_resource_thread: &CoreResourceThread,
+         response_init: Option<ResponseInit>,
++        wait_for_body: bool,
+     ) {
+         fetch_async(
+             core_resource_thread,
+             self.request_builder.clone(),
+             response_init,
+-            self.into_callback(),
++            self.into_callback(wait_for_body),
+         );
+     }
+ 
+-    fn notify_fetch(&self, message: FetchResponseMsg) {
+-        // If we've already asked the main thread to redirect the response, then stop sending results
+-        // for this fetch. The main thread has already replaced it.
+-        if !self.send_results_to_main_thread.get() {
+-            return;
+-        }
+-
+-        // If this is a redirect, don't send any more message after this one.
+-        if Self::http_redirect_metadata(&message).is_some() {
+-            self.send_results_to_main_thread.set(false);
+-        }
+-
++    fn send_message(&self, message: Box<FetchResponseMsg>) {
+         let pipeline_id = self
+             .request_builder
+             .pipeline_id
+@@ -109,7 +126,7 @@ impl NavigationListener {
+             .main_thread_sender
+             .send(MainThreadScriptMsg::NavigationResponse {
+                 pipeline_id,
+-                message: Box::new(message),
++                message,
+             });
+ 
+         if let Err(error) = result {
