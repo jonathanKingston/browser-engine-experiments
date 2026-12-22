@@ -1,0 +1,1 @@
+**Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.

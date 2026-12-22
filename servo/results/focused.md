@@ -370,4 +370,3 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [nooverflow](focused/nooverflow.json.gz) | 74 / 103 (71.84%) | 79 / 103 (76.70%) | 5 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | [httpstatus](focused/httpstatus.json.gz) | 14 / 17 (82.35%) | 17 / 17 (100.00%) | 3 | 0 | 3 | 0 | 18 | 0 | 0 | 0 |
 | [singleoption](focused/singleoption.json.gz) | 5 / 6 (83.33%) | 6 / 6 (100.00%) | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 0 |
-| [pickerhide – wdparentframe](focused/wdparentframe.json.gz) | 580 / 1,152 (50.35%) | 620 / 1,152 (53.82%) | 40 | 0 | 10 | 0 | 292 | 0 | 1 | 0 |

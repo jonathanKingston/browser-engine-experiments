@@ -945,13 +945,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 862. **Conditional hiding on overflow** suppresses painting and hit testing when a positioned box still overflows after fallback placement.
 863. **Keep HTTP/2 status messages empty.** Preserve HTTP/1 reason phrases when exposing response status text to Fetch and XMLHttpRequest.
 864. **Select the clicked option with WebDriver.** Recheck the control after the input event and toggle the option only for multiple selection.
-865. **Hide file pickers in the order they were shown.** Send the hide request through the file manager thread, like the show request, so that it cannot arrive first and leave the picker open.
-866. **Tell Paint about frames on their initial document.** A frame that stays on its initial `about:blank` never navigates, so Paint did not know its parent.
-867. **Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.
-868. **Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
-869. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
-870. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
-871. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1418,15 +1411,6 @@ The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 84
 The [macOS arm64 repeat](results/batches/containershorthand-areaedges.json.gz) used the same 3,763 URLs at stages 825 and 845. Page passes rose from 2,506 to 2,629. The 123 gains include 67 pages that Firefox and Safari both pass and 120 that at least one passes. The pair gained 883 assertions and lost no page or assertion passes. Neither build recorded a crash. The implicit descendant assertion in `css/css-cascade/scope-implicit.html` failed when scoped rules were first enabled at stage 839 and passed again after the implicit root change at stage 841.
 
 At stage 845 the native context menu lost the image and link on mapped areas. Stage 846 restores both. The new native test right-clicks the second of two images sharing a map, then a point outside the area. It failed before the fix. All eight context menu tests passed individually afterwards. The [48-page comparison](results/focused/mapcontext.json.gz) kept every page and assertion status unchanged. These focused results do not change the full score.
-
-### Stages 865–871
-
-These stages come from three pages that lost passes in the stage 846 full run. The [matched pair](results/focused/wdparentframe.json.gz) compares stages 864 and 871 on 1,152 pages on Ubuntu 24.04 x86_64. They cover WebDriver clicks, actions and frames, pointer and mouse events, hover, pickers and popovers. It gained 40 page passes and 292 assertions and lost no page or assertion passes. Stage 864 crashed once.
-
-* `show-picker-disabled-readonly.html` ended in an error in 8 of 10 runs at stage 853. A hide request could overtake the show request, so WebDriver found a picker open after the page had closed it.
-* `element_click/iframe.py` failed 11 assertions in every run and a twelfth in 3 of 10. `pointer_mouse.py` failed 5 in every run and a sixth in 4 of 10. Both pages now pass all 10 runs.
-* The crash, in `multiple-pickers-crash.html`, depends on which tests ran before it. WebDriver panics when an input id is reused with another type. These stages do not fix that, so its page gain is not credited to them.
-* Many WebDriver files gain only `test_no_browsing_context`. Its fixture clicks a button in a nested frame to remove a frame, and that click used to miss.
 
 ## Full run through stage 819
 
