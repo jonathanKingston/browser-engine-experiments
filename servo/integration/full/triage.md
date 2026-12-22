@@ -67,3 +67,21 @@ prior variability on other descriptors does not resolve these four.
 The 12 missing media-query assertions include six passes. They match
 the [earlier #73 color-branch investigation](../linux/README.md#subtests-and-rendering).
 All losses remain listed individually. No full comparison is available yet.
+
+## Integrated shard 4
+
+The download referrer-policy page timed out again without returning an
+assertion. See `zerometrics/shard-4.log` lines 718539–718540 and the
+[resume reproduction](../investigations/README.md#download-activation).
+
+The one provisional URL loss was the popup replacement test. Its assertion
+failed with a Location SecurityError at line 715329. In the earlier focused
+runs the URL failed on 3/9 baseline, 3/9 intermediate and 1/9 integrated
+attempts. Retain both the URL and assertion records and repeat them under
+the matched configuration.
+
+Remote same-document navigation and DOM mutation in unload ended in CRASH
+after approximately 22 seconds each. Both had subsequent hung-server
+warnings, with no panic trace. The HLS precondition failure in the
+observations ledger reports that playback support is required. These builds
+use the dummy media stack.
