@@ -1112,6 +1112,8 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1029. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
 1030. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
 1031. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
+1032. **Hide local addresses from WebRTC candidates.** Give each candidate a random multicast DNS name and look up those of other peers. Without this, any page can read the address of the machine. Only the `rtc` backend does this.
+1033. **Enable WebRTC with the other experimental features.** Turn on `dom_webrtc_enabled` in the configuration that the runs use. It stays off by default, and so do transceivers.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
