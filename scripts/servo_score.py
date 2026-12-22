@@ -219,6 +219,11 @@ def focused_sources(previous, stage):
                 pins = archived
                 break
     sources = source_pins(pins)
+    item = next(item for item in pins["patches"] if item["name"] == stage)
+    if record := item.get("recorded_sources"):
+        if record["stages"] != [previous, stage] or record["sha256"] != item["focused_sha256"]:
+            raise ValueError("Unexpected focused source record")
+        return record["before"].copy(), record["after"].copy()
     return sources[previous], sources[stage]
 
 

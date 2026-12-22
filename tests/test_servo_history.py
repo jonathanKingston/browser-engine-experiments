@@ -103,6 +103,22 @@ class HistoryTests(unittest.TestCase):
                          original["trees"])
         self.assertNotEqual(original["trees"]["svgdocument"], PREVIOUS["trees"]["svgdocument"])
 
+    def test_appended_stage_keeps_its_formatted_d799_measurement_sources(self):
+        pins = archived_pins(self.rebase)
+        stage = next(item for item in pins["patches"] if item["name"] == "collectionattributes")
+        record = stage["recorded_sources"]
+        self.assertEqual(record["commit"], "8dd40f24b1082fe4b961bf82f378b9ee531a0e28")
+        before, after = focused_sources("argumentobjectroot", stage["name"])
+        self.assertEqual((before, after), (record["before"], record["after"]))
+        self.assertNotEqual(after, source_pins()[stage["name"]])
+        self.assertNotEqual(after["servo"], stage["trees"]["servo"])
+        self.assertEqual(self.rebase["comparison"], "argumentobjectroot")
+        with patch("servo_score.archived_pins", return_value=pins):
+            for key, value in (("sha256", "0" * 64), ("stages", ["base", stage["name"]])):
+                with self.subTest(key=key), patch.dict(record, {key: value}):
+                    with self.assertRaisesRegex(ValueError, "focused source record"):
+                        focused_sources("argumentobjectroot", stage["name"])
+
     def test_second_rebase_formatting_maps_only_the_measured_new_source(self):
         records = self.rebase["formatted_sources"]
         entry = records[self.rebase["comparison"]]
