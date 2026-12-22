@@ -1,0 +1,1 @@
+**Release the connections of cancelled fetches.** Stop waiting for a silent server when a fetch is aborted, both before the headers and during the body. Finish sending a request such as POST first, as other browsers have normally done by then.

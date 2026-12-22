@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from parity import RESULTS, area, changes, browser_pass, same_urls, share, work_queue
+from parity import RESULTS, area, batches, changes, browser_pass, same_urls, share, work_queue
 
 
 class ParityTests(unittest.TestCase):
@@ -56,11 +56,8 @@ class ParityTests(unittest.TestCase):
         from replay_interop import PATCHES
         from setup import ROOT
 
-        with (RESULTS / "runs.csv").open() as stream:
-            batches = list(csv.DictReader(stream))
-        self.assertEqual(batches[0]["stage"], "fixes")
         patched = {"stylo"}
-        for batch in batches[1:]:
+        for batch in batches():
             folder = RESULTS / batch["stage"]
             with (folder / "stages.csv").open() as stream:
                 steps = list(csv.DictReader(stream))

@@ -1,0 +1,292 @@
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index 68bd741eb5f0eee2c4b1eabe056697119c636ac6..c136d3696629a4faf5a85bd8cedd1c3847accba5 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -143,6 +143,10 @@ pub struct FontContext {
+     #[conditional_malloc_size_of]
+     resolved_font_groups: RwLock<FxHashMap<FontGroupCacheKey, FontGroupRef>>,
+ 
++    /// Incremented whenever the available web fonts change. Users that resolve fonts outside of
++    /// a [`FontGroup`] compare it to find out if their results are out of date.
++    web_font_generation: AtomicUsize,
++
+     web_fonts: CrossThreadFontStore,
+ 
+     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
+@@ -253,6 +257,7 @@ impl FontContext {
+             paint_api: Mutex::new(paint_api),
+             fonts: Default::default(),
+             resolved_font_groups: Default::default(),
++            web_font_generation: Default::default(),
+             web_fonts: Default::default(),
+             webrender_font_keys: RwLock::default(),
+             webrender_font_instance_keys: RwLock::default(),
+@@ -560,10 +565,16 @@ impl FontContext {
+             })
+     }
+ 
+-    fn invalidate_font_groups_after_web_font_load(&self) {
++    fn invalidate_font_groups_after_web_font_change(&self) {
++        self.web_font_generation.fetch_add(1, Ordering::SeqCst);
+         self.resolved_font_groups.write().clear();
+     }
+ 
++    /// A value that changes whenever font matching may yield different results.
++    pub fn web_font_generation(&self) -> usize {
++        self.web_font_generation.load(Ordering::SeqCst)
++    }
++
+     pub fn is_supported_web_font_source(source: &&Source) -> bool {
+         let url_source = match &source {
+             Source::Url(url_source) => url_source,
+@@ -750,7 +761,7 @@ impl WebFontDownloadState {
+                     .write()
+                     .add_new_template(family_name, new_template);
+                 self.font_context
+-                    .invalidate_font_groups_after_web_font_load();
++                    .invalidate_font_groups_after_web_font_change();
+ 
+                 // Record which rule finished so that script can update its `FontFace`. This must
+                 // happen before the callback, which wakes up the script thread.
+@@ -886,7 +897,7 @@ impl FontContextWebFontMethods for Arc<FontContext> {
+         if !difference.removed_font_faces.is_empty() || difference.cascade_index_of_any_rule_changed
+         {
+             // Font matching may now yield different results, so invalidate resolved font groups.
+-            self.resolved_font_groups.write().clear();
++            self.invalidate_font_groups_after_web_font_change();
+         }
+ 
+         if !difference.removed_font_faces.is_empty() {
+@@ -1060,7 +1071,7 @@ impl FontContext {
+         self.web_fonts
+             .write()
+             .add_new_template(family_name, new_template);
+-        self.invalidate_font_groups_after_web_font_load();
++        self.invalidate_font_groups_after_web_font_change();
+     }
+ 
+     pub fn construct_web_font_from_data(
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index 1e6c5c5f9e2f2b32b4692e10eef58f384e067073..b248dbeaa0d58dea4b2445a316ec85debd183e1f 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -1403,18 +1403,32 @@ impl ImageCache for ImageCacheImpl {
+ 
+                         let local_store = self.store.clone();
+                         let usvg_options = self.usvg_options.clone();
++                        let font_resolver = self.usvg_font_resolver.clone();
+                         let image_decoder = self.image_codec.clone();
+                         self.thread_pool.spawn(move || {
+-                            let msg = decode_bytes_sync(
+-                                image_decoder.as_ref(),
+-                                key,
+-                                &bytes,
+-                                cors_status,
+-                                content_type,
+-                                usvg_options,
+-                                fragment_url,
+-                            );
+-                            local_store.lock().handle_decoder(msg);
++                            loop {
++                                let font_generation = font_resolver.generation();
++                                let msg = decode_bytes_sync(
++                                    image_decoder.as_ref(),
++                                    key,
++                                    &bytes,
++                                    cors_status,
++                                    content_type.clone(),
++                                    usvg_options.clone(),
++                                    fragment_url.clone(),
++                                );
++                                let mut store = local_store.lock();
++                                // Text in an SVG is shaped while decoding. If a web font arrived
++                                // in the meantime, the eviction for that font did not find this
++                                // image yet, so decode it again.
++                                if matches!(msg.image, Some(RasterOrVectorImage::Vector(..))) &&
++                                    font_generation != font_resolver.generation()
++                                {
++                                    continue;
++                                }
++                                store.handle_decoder(msg);
++                                break;
++                            }
+                         });
+                     },
+                     Err(error) => {
+diff --git a/components/net/tests/image_cache.rs b/components/net/tests/image_cache.rs
+index 702d9ef512aab23a8e0a1803d7f5ffbb9f212df7..36a01382b6dcc72636a7292bb6d98f1a9d59df50 100644
+--- a/components/net/tests/image_cache.rs
++++ b/components/net/tests/image_cache.rs
+@@ -34,6 +34,10 @@ use crate::mock_origin;
+ struct DummyFontResolver;
+ 
+ impl FontResolver for DummyFontResolver {
++    fn generation(&self) -> usize {
++        0
++    }
++
+     fn resolve(&self, _: &Font, _: &mut Arc<fontdb::Database>) -> Option<fontdb::ID> {
+         None
+     }
+diff --git a/components/script/event_loop/svg_font.rs b/components/script/event_loop/svg_font.rs
+index b82adf20494de2af9a7de59fef5e92ee13fc8c69..cf894b5f3ab3992e29ac2b3a5a596708a05d1acf 100644
+--- a/components/script/event_loop/svg_font.rs
++++ b/components/script/event_loop/svg_font.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, MutexGuard};
+ 
+ use app_units::Au;
+ use fonts::{
+@@ -24,13 +24,20 @@ use style::values::computed::{
+ };
+ use webrender_api::FontVariation;
+ 
++/// The fonts that were resolved while the web fonts of the [`FontContext`] were at `generation`.
++#[derive(Default, MallocSizeOf)]
++struct ResolvedFonts {
++    generation: usize,
++    /// Cache for Font to the font it resolved to. It keeps the fonts and not their IDs, because
++    /// every SVG has a database of its own.
++    fonts: FxHashMap<Font, FontDataAndIndex>,
++    fallback_fonts: FxHashMap<char, Vec<FontDataAndIndex>>,
++}
++
+ /// Used to dynamically query fonts used in SVGs and insert them into the fontDB used when rasterizing.
+ #[derive(MallocSizeOf)]
+ pub struct SvgFontResolver {
+-    /// Cache for Font to the font it resolved to. It keeps the fonts and not their IDs, because
+-    /// every SVG has a database of its own.
+-    font_cache: Mutex<FxHashMap<Font, FontDataAndIndex>>,
+-    fallback_font_cache: Mutex<FxHashMap<char, Vec<FontDataAndIndex>>>,
++    resolved_fonts: Mutex<ResolvedFonts>,
+     #[conditional_malloc_size_of]
+     context: Arc<FontContext>,
+ }
+@@ -38,12 +45,25 @@ pub struct SvgFontResolver {
+ impl SvgFontResolver {
+     pub(crate) fn new(context: Arc<FontContext>) -> Self {
+         Self {
+-            font_cache: Mutex::new(FxHashMap::default()),
+-            fallback_font_cache: Mutex::new(FxHashMap::default()),
++            resolved_fonts: Default::default(),
+             context,
+         }
+     }
+ 
++    /// Returns the cached fonts, after dropping them if web fonts changed since they were
++    /// resolved. A font that is still loading would otherwise keep its fallback forever.
++    fn resolved_fonts(&self) -> MutexGuard<'_, ResolvedFonts> {
++        let mut resolved_fonts = self.resolved_fonts.lock().unwrap();
++        let generation = self.context.web_font_generation();
++        if resolved_fonts.generation != generation {
++            *resolved_fonts = ResolvedFonts {
++                generation,
++                ..Default::default()
++            };
++        }
++        resolved_fonts
++    }
++
+     /// Insert the font into the database in [`SvgFontResolver`] and into the cache.
+     fn insert_into_database(
+         &self,
+@@ -51,6 +71,7 @@ impl SvgFontResolver {
+         database: &mut Arc<fontdb::Database>,
+     ) -> Option<fontdb::ID> {
+         let font_descriptor = font_to_fontdescriptor(font);
++        let generation = self.context.web_font_generation();
+ 
+         for family in font.families() {
+             let family_descriptor = FontFamilyDescriptor::new(
+@@ -79,10 +100,12 @@ impl SvgFontResolver {
+             };
+ 
+             if let Some(id) = get_or_load_font(data_and_index, database) {
+-                self.font_cache
+-                    .lock()
+-                    .unwrap()
+-                    .insert(font.clone(), data_and_index.clone());
++                let mut resolved_fonts = self.resolved_fonts();
++                if resolved_fonts.generation == generation {
++                    resolved_fonts
++                        .fonts
++                        .insert(font.clone(), data_and_index.clone());
++                }
+                 return Some(id);
+             }
+         }
+@@ -184,10 +207,14 @@ fn fontfamily_to_singlefontfamily(family: &FontFamily) -> SingleFontFamily {
+ }
+ 
+ impl FontResolver for SvgFontResolver {
++    fn generation(&self) -> usize {
++        self.context.web_font_generation()
++    }
++
+     fn resolve(&self, font: &Font, database: &mut Arc<fontdb::Database>) -> Option<fontdb::ID> {
+         {
+-            let font_cache = self.font_cache.lock().unwrap();
+-            if let Some(data_and_index) = font_cache.get(font) {
++            let resolved_fonts = self.resolved_fonts();
++            if let Some(data_and_index) = resolved_fonts.fonts.get(font) {
+                 return get_or_load_font(data_and_index, database);
+             }
+         }
+@@ -201,8 +228,9 @@ impl FontResolver for SvgFontResolver {
+         database: &mut Arc<fontdb::Database>,
+     ) -> Option<fontdb::ID> {
+         {
+-            let font_cache = self.fallback_font_cache.lock().unwrap();
+-            if let Some(font_id) = font_cache
++            let resolved_fonts = self.resolved_fonts();
++            if let Some(font_id) = resolved_fonts
++                .fallback_fonts
+                 .get(&character)
+                 .into_iter()
+                 .flatten()
+@@ -212,6 +240,7 @@ impl FontResolver for SvgFontResolver {
+                 return Some(font_id);
+             }
+         }
++        let generation = self.context.web_font_generation();
+         let fallback_options =
+             FallbackFontSelectionOptions::new(character, None, Language::UNKNOWN);
+ 
+@@ -249,12 +278,14 @@ impl FontResolver for SvgFontResolver {
+                     continue;
+                 }
+ 
+-                self.fallback_font_cache
+-                    .lock()
+-                    .unwrap()
+-                    .entry(character)
+-                    .or_default()
+-                    .push(data_and_index.clone());
++                let mut resolved_fonts = self.resolved_fonts();
++                if resolved_fonts.generation == generation {
++                    resolved_fonts
++                        .fallback_fonts
++                        .entry(character)
++                        .or_default()
++                        .push(data_and_index.clone());
++                }
+                 return Some(id);
+             }
+         }
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index c1b0bee34b655fb3eb454aae754fc0916cf299ab..ca8e4e6595275d28b300f09eca81126109313b56 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -29,6 +29,8 @@ use crate::request::CorsSettings;
+ 
+ /// An interface for resolving font families and styles for SVG images.
+ pub trait FontResolver: Sync + Send + MallocSizeOf {
++    /// A value that changes whenever fonts may resolve differently than before.
++    fn generation(&self) -> usize;
+     /// Attempt to resolve a font reference using the provided database of fonts.
+     /// Adding new fonts to the database is allowed. Return an index into the database
+     /// if the font resolves to an entry, otherwise return None.

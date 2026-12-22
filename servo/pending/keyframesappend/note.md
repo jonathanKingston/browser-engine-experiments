@@ -1,0 +1,1 @@
+**Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.

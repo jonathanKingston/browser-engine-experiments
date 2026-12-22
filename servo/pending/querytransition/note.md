@@ -1,0 +1,1 @@
+**Start transitions from the style before container size queries.** Rounds of style and layout for size queries belong to one style change. Restore the transitions and the earlier style before each repeated round.

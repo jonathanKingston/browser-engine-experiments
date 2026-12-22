@@ -1,0 +1,1 @@
+**Set the block ellipsis in the direction of its container.** Give the ellipsis the container’s bidi level and vertical orientation. A string with a strong character uses its own direction. Custom strings still lack font fallback.
