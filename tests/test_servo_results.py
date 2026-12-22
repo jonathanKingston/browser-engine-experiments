@@ -78,7 +78,8 @@ class ServoResultsTests(unittest.TestCase):
 
         stages = [{"name": "solo"}, {"name": "first", "batch": "last"},
                   {"name": "last", "batch": "last"}]
-        with patch.dict(PINS, patches=stages):
+        with patch.dict(PINS, patches=stages), \
+                patch("servo_results.focused_stages", return_value=stages):
             self.assertEqual(pair(), "solo last\n")
             self.assertEqual(pair("solo"), "base solo\n")
             for name in ("first", "unknown"):
