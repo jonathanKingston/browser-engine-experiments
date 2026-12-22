@@ -1,1 +1,0 @@
-**Let the rooting lint accept the remaining borrowed map iterators.** Servo's lint already trusts most iterators that borrow a traced collection. Add `IterMut` and `Keys` for the standard maps and the matching indexmap iterators. Drop this when Servo's list includes them.

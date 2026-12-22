@@ -1,1 +1,0 @@
-**Update selectedcontent when script changes the selection.** Setting `selectedIndex` or `value` on a select, or `selectedIndex` on its options, copies the new option and runs custom element reactions.

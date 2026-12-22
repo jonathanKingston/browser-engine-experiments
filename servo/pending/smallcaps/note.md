@@ -1,1 +1,0 @@
-**Shape small caps with font features.** Use the font’s own small capitals when it has them, synthesize them otherwise and honor `font-synthesis-small-caps`. Adapted from [servo/servo#50869](https://github.com/servo/servo/pull/50869) and [servo/stylo#559](https://github.com/servo/stylo/pull/559) by Martin Robinson.

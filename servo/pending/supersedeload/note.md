@@ -1,1 +1,0 @@
-**Replace a pending page load with a newer navigation.** Follow the existing iframe behavior. Script may already have abandoned the older response, which left the page with neither. A navigation during a history traversal still fails.

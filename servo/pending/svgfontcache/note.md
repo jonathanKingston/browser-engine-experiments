@@ -1,1 +1,0 @@
-**Refresh SVG fonts after web font changes.** Drop the fonts resolved for SVG images when a web font arrives or its rule is removed, and decode an image again if that happens while its text is being laid out.

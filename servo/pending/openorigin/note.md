@@ -1,1 +1,0 @@
-**Attribute window.open navigations to the source document.** Use the entry document’s origin for the load instead of the target’s. A frame no longer sees the URL its cross-origin embedder opens in it.
