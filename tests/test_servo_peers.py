@@ -5,14 +5,23 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_peers import COMBINATIONS, OUT, only, peer_sets, render
+from servo_peers import COMBINATIONS, OUT, firefox_safari, missing_urls, only, peer_sets, render
 from servo_score import local_runs, reference
 
 
 class ServoPeerTests(unittest.TestCase):
+    def test_firefox_and_safari_gaps_keep_variants_and_ignore_chrome(self):
+        browsers = {"chrome": {"a", "z"}, "firefox": {"a", "z", "b?1", "b?2"},
+                    "safari": {"z", "b?1", "b?2", "c"}}
+        statuses = {"a": "SKIP", "b?1": "PASS", "b?2": "OK", "c": "TIMEOUT", "z": "CRASH"}
+        self.assertEqual(missing_urls(browsers, statuses, "both"), ["b?2", "z"])
+        self.assertEqual(missing_urls(browsers, statuses, "either"), ["b?2", "z", "a", "c"])
+
     def test_saved_report(self):
         servo, browsers = reference()
         agreed, everyone = peer_sets(browsers)
+        both, either = firefox_safari(browsers)
+        self.assertEqual((len(both), len(either)), (94029, 112894))
         self.assertEqual((len(agreed), len(everyone)), (109684, 92701))
         # The four disjoint combinations cover every URL two peers pass.
         self.assertEqual(sum(len(only(browsers, peers, set(servo))) for peers in COMBINATIONS), len(agreed))
