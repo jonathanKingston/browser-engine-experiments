@@ -1,0 +1,318 @@
+Subject: [PATCH] servo: Keep the scripts imported by a service worker
+
+diff --git a/components/script/dom/serviceworker/serviceworker.rs b/components/script/dom/serviceworker/serviceworker.rs
+index 98d542e8cfa632083d65b4fb7edc4722aaf3ee11..ad014f589d91d1f2c2f246d9a91308bd102b93d6 100644
+--- a/components/script/dom/serviceworker/serviceworker.rs
++++ b/components/script/dom/serviceworker/serviceworker.rs
+@@ -104,6 +104,10 @@ impl ServiceWorker {
+         self.state.get() == ServiceWorkerState::Installing
+     }
+ 
++    pub(crate) fn is_parsed(&self) -> bool {
++        self.state.get() == ServiceWorkerState::Parsed
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#service-worker-postmessage>
+     fn post_message_impl(
+         &self,
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index 2de04ebae390be627e8adc1bba16b30947a8f438..11c3253c13ae88ed251c535416b4c685e86536ff 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -598,6 +598,7 @@ impl ServiceWorkerContainer {
+         &self,
+         realm: &mut CurrentRealm,
+         client: &GlobalScope,
++        // Null, or a URL that can be failure.
+         scope_url: Option<Option<ServoUrl>>,
+         script_url: Option<ServoUrl>,
+         promise: &RootedPromise,
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index a3c3b22fa923e55681b8bb004a1699f5f71c8f15..3acc208b098a7b04f497267d673715e18cb84951 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -5,6 +5,7 @@
+ #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+ 
+ use std::collections::VecDeque;
++use std::rc::Rc;
+ use std::sync::atomic::AtomicBool;
+ use std::sync::{Arc, OnceLock};
+ use std::thread::{self, JoinHandle};
+@@ -24,6 +25,7 @@ use net_traits::image_cache::ImageCache;
+ use net_traits::request::{Destination, InsecureRequestsPolicy, Referrer};
+ use net_traits::{CustomResponseMediator, Metadata};
+ use rand::random;
++use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::interfaces::HasOrigin;
+ use servo_base::generic_channel::{GenericReceiver, GenericSender, RoutedReceiver};
+@@ -48,6 +50,7 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding;
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
+ use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
+ use crate::dom::bindings::codegen::UnionTypes::ClientOrServiceWorkerOrMessagePort;
++use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
+@@ -68,7 +71,7 @@ use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistrat
+ use crate::dom::webgpu::identityhub::IdentityHub;
+ use crate::dom::worker::TrustedWorkerAddress;
+ use crate::dom::workerglobalscope::{
+-    WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
++    ImportedScript, WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
+ };
+ use crate::dom::{CookieStore, RootedPromise, TracedPromise};
+ use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
+@@ -232,6 +235,12 @@ pub(crate) struct ServiceWorkerGlobalScope {
+     #[ignore_malloc_size_of = "Shared with the service worker manager"]
+     scripts: ServiceWorkerScripts,
+ 
++    /// The scripts that were imported so far. The main script is in `scripts`.
++    /// <https://w3c.github.io/ServiceWorker/#dfn-script-resource-map>
++    #[no_trace]
++    #[ignore_malloc_size_of = "Rc"]
++    script_resource_map: DomRefCell<FxHashMap<ServoUrl, Rc<ImportedScript>>>,
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-serviceworker>
+     service_worker: MutNullableDom<ServiceWorker>,
+ 
+@@ -333,6 +342,7 @@ impl ServiceWorkerGlobalScope {
+             worker_id,
+             registration: Default::default(),
+             scripts,
++            script_resource_map: Default::default(),
+             service_worker: Default::default(),
+             pending_skip_waiting_promises: Default::default(),
+             image_cache,
+@@ -720,6 +730,48 @@ impl ServiceWorkerGlobalScope {
+         true
+     }
+ 
++    /// The part of <https://w3c.github.io/ServiceWorker/#importscripts> before the fetch.
++    /// Returns none if the script has to be fetched.
++    pub(crate) fn stored_script(&self, url: &ServoUrl) -> Option<Fallible<Rc<ImportedScript>>> {
++        // Step 1: Let serviceWorker be request’s client’s global object’s service worker.
++        // Step 2: Let map be serviceWorker’s script resource map.
++        // Step 3: Let url be request’s url.
++        let stored_script = self.script_resource_map.borrow().get(url).cloned();
++        let stored_script = stored_script.or_else(|| self.main_script(url));
++
++        // Step 4: If serviceWorker’s state is not "parsed" or "installing":
++        // Step 4.1: Return map[url] if it exists and a network error otherwise.
++        // Step 5: If map[url] exists:
++        // Step 5.1: Append url to serviceWorker’s set of used scripts.
++        // Note: all scripts in the map are used, see step 12 of the Install algorithm.
++        // Step 5.2: Return map[url].
++        let service_worker = self.ServiceWorker();
++        if service_worker.is_parsed() || service_worker.is_installing() {
++            stored_script.map(Ok)
++        } else {
++            Some(stored_script.ok_or(Error::Network(None)))
++        }
++    }
++
++    /// The main script, if this is its url.
++    fn main_script(&self, url: &ServoUrl) -> Option<Rc<ImportedScript>> {
++        if *url != *self.upcast::<WorkerGlobalScope>().get_url() {
++            return None;
++        }
++        self.scripts.own.get().map(|bytes| {
++            Rc::new(ImportedScript {
++                url: url.clone(),
++                bytes: bytes.to_vec(),
++                muted_errors: false,
++            })
++        })
++    }
++
++    /// Step 11 of <https://w3c.github.io/ServiceWorker/#importscripts>
++    pub(crate) fn store_script(&self, url: ServoUrl, script: Rc<ImportedScript>) {
++        self.script_resource_map.borrow_mut().insert(url, script);
++    }
++
+     /// Tell the service worker manager that an event is no longer active.
+     pub(crate) fn extendable_event_done(&self, kind: ExtendableEventKind, succeeded: bool) {
+         self.send_to_manager(ServiceWorkerMsg::ExtendableEventDone {
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 11e96546359c35bae4c8a79a4d6413e9e56f9e32..9bd5c6768973620c9f8f610184618354fd612db4 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -27,6 +27,7 @@ use js::jsapi::{Heap, JSContext as RawJSContext, Value};
+ use js::realm::CurrentRealm;
+ use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
+ use mime::Mime;
++use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::policy_container::PolicyContainer;
+ use net_traits::request::{
+     CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata,
+@@ -182,6 +183,14 @@ pub(crate) fn prepare_workerscope_init(
+     }
+ }
+ 
++/// A script that was loaded by `importScripts()`.
++pub(crate) struct ImportedScript {
++    /// The url of the response.
++    pub(crate) url: ServoUrl,
++    pub(crate) bytes: Vec<u8>,
++    pub(crate) muted_errors: bool,
++}
++
+ pub(crate) struct ScriptFetchContext {
+     response: Option<Metadata>,
+     body_bytes: BytesMut,
+@@ -804,6 +813,78 @@ impl WorkerGlobalScope {
+         self.set_referrer_policy(referrer_policy);
+     }
+ 
++    /// The part of <https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script>
++    /// that gets the source of the script.
++    fn fetch_imported_script(
++        &self,
++        cx: &mut JSContext,
++        url: UrlWithBlobClaim,
++    ) -> Fallible<Rc<ImportedScript>> {
++        let request_url = url.url();
++        let service_worker = self.downcast::<ServiceWorkerGlobalScope>();
++        if let Some(service_worker) = service_worker &&
++            let Some(stored_script) = service_worker.stored_script(&request_url)
++        {
++            return stored_script;
++        }
++
++        let global_scope = self.upcast::<GlobalScope>();
++        let mut request =
++            RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
++                .destination(Destination::Script)
++                .credentials_mode(CredentialsMode::Include)
++                .parser_metadata(ParserMetadata::NotParserInserted)
++                .use_url_credentials(true)
++                .with_global_scope(global_scope);
++
++        // <https://w3c.github.io/ServiceWorker/#importscripts>
++        // If registration’s update via cache mode is "none", set request’s cache mode to "no-cache".
++        if service_worker.is_some_and(|worker| {
++            worker.Registration().UpdateViaCache() == ServiceWorkerUpdateViaCache::None
++        }) {
++            request.cache_mode = CacheMode::NoCache;
++        }
++
++        let script = match load_whole_resource(
++            request,
++            &global_scope.resource_threads().sender(),
++            global_scope,
++            &WorkerCspProcessor {
++                global_scope: DomRoot::from_ref(global_scope),
++            },
++            cx,
++        ) {
++            Err(_) => return Err(Error::Network(None)),
++            Ok((metadata, bytes, muted_errors)) => {
++                // Step 7: Check if response status is not an ok status
++                if !metadata.status.is_success() {
++                    return Err(Error::Network(None));
++                }
++
++                // Step 7: Check if the MIME type is not a JavaScript MIME type
++                let not_a_javascript_mime_type =
++                    !metadata.content_type.is_some_and(|content_type| {
++                        let mime: Mime = content_type.into_inner().into();
++                        SCRIPT_JS_MIMES.contains(&mime.essence_str())
++                    });
++                if not_a_javascript_mime_type {
++                    return Err(Error::Network(None));
++                }
++
++                Rc::new(ImportedScript {
++                    url: metadata.final_url,
++                    bytes,
++                    muted_errors,
++                })
++            },
++        };
++
++        if let Some(service_worker) = service_worker {
++            service_worker.store_script(request_url, script.clone());
++        }
++        Ok(script)
++    }
++
+     /// onComplete algorithm defined inside <https://html.spec.whatwg.org/multipage/#run-a-worker>
+     #[expect(unsafe_code)]
+     pub(crate) fn on_complete(&self, cx: &mut JSContext, script: Option<Script>) {
+@@ -973,59 +1054,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
+         }
+ 
+         for url in urls {
+-            let global_scope = self.upcast::<GlobalScope>();
+-            let mut request =
+-                RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
+-                    .destination(Destination::Script)
+-                    .credentials_mode(CredentialsMode::Include)
+-                    .parser_metadata(ParserMetadata::NotParserInserted)
+-                    .use_url_credentials(true)
+-                    .with_global_scope(global_scope);
+-
+-            // <https://w3c.github.io/ServiceWorker/#importscripts>
+-            // If registration’s update via cache mode is "none", set request’s cache mode to "no-cache".
+-            if self
+-                .downcast::<ServiceWorkerGlobalScope>()
+-                .is_some_and(|worker| {
+-                    worker.Registration().UpdateViaCache() == ServiceWorkerUpdateViaCache::None
+-                })
+-            {
+-                request.cache_mode = CacheMode::NoCache;
+-            }
+-
+             // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
+-            let (url, bytes, muted_errors) = match load_whole_resource(
+-                request,
+-                &global_scope.resource_threads().sender(),
+-                global_scope,
+-                &WorkerCspProcessor {
+-                    global_scope: DomRoot::from_ref(global_scope),
+-                },
+-                cx,
+-            ) {
+-                Err(_) => return Err(Error::Network(None)),
+-                Ok((metadata, bytes, muted_errors)) => {
+-                    // Step 7: Check if response status is not an ok status
+-                    if !metadata.status.is_success() {
+-                        return Err(Error::Network(None));
+-                    }
+-
+-                    // Step 7: Check if the MIME type is not a JavaScript MIME type
+-                    let not_a_javascript_mime_type =
+-                        !metadata.content_type.is_some_and(|content_type| {
+-                            let mime: Mime = content_type.into_inner().into();
+-                            SCRIPT_JS_MIMES.contains(&mime.essence_str())
+-                        });
+-                    if not_a_javascript_mime_type {
+-                        return Err(Error::Network(None));
+-                    }
+-
+-                    (metadata.final_url, bytes, muted_errors)
+-                },
+-            };
++            let imported_script = self.fetch_imported_script(cx, url)?;
+ 
+             // Step 8. Let sourceText be the result of UTF-8 decoding bodyBytes.
+-            let (source, _) = UTF_8.decode_with_bom_removal(&bytes);
++            let (source, _) = UTF_8.decode_with_bom_removal(&imported_script.bytes);
+ 
+             // Step 9. Let mutedErrors be true if response was CORS-cross-origin, and false otherwise.
+             // Note: done inside load_whole_resource
+@@ -1033,11 +1066,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
+             // Step 10. Let script be the result of creating a classic script
+             // given sourceText, settingsObject, response's URL, the default script fetch options, and mutedErrors.
+             let mut script_options = ScriptOptions::External;
+-            script_options.set(ScriptOptions::MutedErrors, muted_errors);
++            script_options.set(ScriptOptions::MutedErrors, imported_script.muted_errors);
+             let script = self.globalscope.create_a_classic_script(
+                 cx,
+                 source,
+-                url,
++                imported_script.url.clone(),
+                 script_options,
+                 ScriptFetchOptions::default(),
+                 Some(IntroductionType::WORKER),

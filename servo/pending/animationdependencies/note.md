@@ -1,1 +1,0 @@
-**Restyle animated elements when their keyframes depend on their style.** Record on the element which font, viewport, container and inherited values its keyframes used, so that a change to those computes the keyframes again.

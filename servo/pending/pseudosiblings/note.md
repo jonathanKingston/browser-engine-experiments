@@ -1,1 +1,0 @@
-**Restyle pseudo-elements after sibling changes.** A structural selector on the originating element also affects placeholders, markers and other pseudo-elements with their own styles. Request a subtree restyle for these.

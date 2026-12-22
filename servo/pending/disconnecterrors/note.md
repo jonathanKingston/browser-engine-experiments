@@ -1,1 +1,0 @@
-**Report audio connections that do not exist on disconnect.** Track connections in the DOM so `disconnect()` can throw for an invalid index or missing connection. Disconnecting a node keeps its connections to the parameters of the destination.

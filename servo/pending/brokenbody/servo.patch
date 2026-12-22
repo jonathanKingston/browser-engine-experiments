@@ -1,0 +1,88 @@
+Subject: [PATCH] servo: Treat a response body that breaks off as a network error
+
+diff --git a/components/net/decoder.rs b/components/net/decoder.rs
+index 23669ba2c0c85b3fbd40107b69a08bab94ed636d..0245cb029fabc3deb5a6517f04dec39743800f6a 100644
+--- a/components/net/decoder.rs
++++ b/components/net/decoder.rs
+@@ -333,8 +333,9 @@ impl Stream for BodyStream {
+                 // https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+                 //
+                 // The error can be safely ignored if we known that all content was received or is explicitly
+-                // set in preferences.
+-                let all_content_read = self.content_length.is_some_and(|c| c.0 == self.total_read);
++                // set in preferences. It is also ignored if the length is unknown,
++                // since many servers end such a response this way.
++                let all_content_read = self.content_length.is_none_or(|c| c.0 == self.total_read);
+                 if self.is_secure_scheme && all_content_read {
+                     let source = err.source();
+                     let is_unexpected_eof = source
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 69c82946c2d493cfced07ef0a50db5a40e18b1c3..63f6e19e591d61aa62df8310fd00be04d23ef1c7 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -950,9 +950,9 @@ async fn wait_for_response(
+                     target.process_response_chunk(request, bytes);
+                 },
+                 Some(Data::Error(network_error)) => {
+-                    if network_error == NetworkError::DecompressionError {
+-                        response.termination_reason = Some(TerminationReason::Fatal);
+-                    }
++                    response.termination_reason = Some(TerminationReason::Fatal);
++                    // Keep the cache from using the incomplete response.
++                    response.aborted.store(true, Ordering::Release);
+                     response.set_network_error(network_error);
+ 
+                     break;
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 39bfa80a5bf539df4f6fa9a291cf697c9c44d581..ab5acd9656f20109da8532aff4f01bab21285db5 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -2672,9 +2672,16 @@ async fn handle_response_stream(
+         timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
+         let _ = done_sender.send(Data::Done);
+     }).map_err(|error| {
+-        if let std::io::ErrorKind::InvalidData = error.kind() {
+-            debug!("Content decompression error for {:?}", url);
+-            let _ = done_sender.send(Data::Error(NetworkError::DecompressionError));
++        // Note: an interrupted fetch has sent `Data::Cancelled` already.
++        if error.kind() != std::io::ErrorKind::Interrupted {
++            let network_error = if error.kind() == std::io::ErrorKind::InvalidData {
++                debug!("Content decompression error for {:?}", url);
++                NetworkError::DecompressionError
++            } else {
++                debug!("Failed to receive the body of {:?}: {error:?}", url);
++                NetworkError::ConnectionFailure
++            };
++            let _ = done_sender.send(Data::Error(network_error));
+             let mut body = response_body.lock();
+ 
+             *body = ResponseBody::Done(vec![]);
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index 677b5fc9dea69d29f6c2680f23f07da88480fed5..d0dd342b803f0c6f38cc9c42a59b4dfd4dc2dbed 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -125,7 +125,9 @@ impl Response {
+     }
+ 
+     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {
+-        if let Some(body) = self.fetch_body_stream.get() {
++        if let Some(body) = self.fetch_body_stream.get() &&
++            body.is_readable()
++        {
+             body.error_native(cx, error);
+         }
+     }
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index da23379fef5e4b843d369438b517e89361f54bdf..6ef9201b684b9f70c83923bcc4a542a92070afa2 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -714,7 +714,8 @@ impl FetchCallState {
+     ) {
+         let mut realm = enter_auto_realm(cx, &*self.response);
+         let cx = &mut realm.current_realm();
+-        if let Err(NetworkError::DecompressionError) = response {
++        // Note: if the response is a network error, then its stream is errored already.
++        if response.is_err() {
+             self.response
+                 .error_stream(cx, Error::Type(c"Network error occurred".to_owned()));
+         }

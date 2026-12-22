@@ -1,0 +1,133 @@
+Subject: [PATCH] servo: Do not send requests with a body to a service worker
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 6fb30a0afe0a567f192073eef745914bc0547177..f0ba38661ed233c9418b97b3f76112fbf308d463 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -920,12 +920,19 @@ pub(crate) async fn http_fetch(
+         // Step 3.1. Let requestForServiceWorker be a clone of request.
+         // TODO Step 3.2. If requestForServiceWorker’s body is non-null, then
+         // set it to a body that is piped through a new TransformStream.
+-        // Note: the service worker does not get the body.
++        // Note: until then, a request with a body goes to the network. The worker would not see
++        // the body, and would lose it if it fetched the request again. This runs for each
++        // redirect, which can drop the body. There is nothing to lose if the body is empty.
++        let loses_body = request
++            .body
++            .as_ref()
++            .is_some_and(|body| body.len() != Some(0));
+ 
+         // The first steps of handle fetch, which do not have to wait for the worker.
+         controller = controller_for_request(request, context);
+         if let Some(controller) = &controller &&
+-            controller.worker.handles_fetch
++            controller.worker.handles_fetch &&
++            !loses_body
+         {
+             // Step 3.3. Let serviceWorkerStartTime be the coarsened shared current time given
+             // fetchParams’s cross-origin isolated capability.
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index b7d3b1553949f59b69fed8c3ead7c02e6d5649d4..1e4a957a2ed88a2ce168e0c4004da7617837f688 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -278,8 +278,9 @@ pub(crate) async fn handle_fetch(
+ /// The clone of a request that is exposed to a service worker, see step 3.1 of
+ /// <https://fetch.spec.whatwg.org/#concept-http-fetch>.
+ fn request_for_service_worker(request: &Request) -> RequestBuilder {
+-    // TODO: the body is missing, since nothing can read it in the worker and still leave
+-    // it intact for the network. The original request keeps it for a fallback.
++    // TODO: the body is missing, so `http_fetch` only gets here if it is null or empty. To send
++    // it, split its stream in two: one for the worker, which has to make the body of the request
++    // of the event from it, and one that stays intact for a fallback to the network.
+     let mut builder = RequestBuilder::new(
+         request.target_webview_id,
+         request.current_url_with_blob_claim(),
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index ea3544f1582f1298f61c96b65ecb50f80261313a..187fa1cb7917062a8ae6b06cb908efb9395e2caf 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -5,12 +5,14 @@
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
++use http::Method;
+ use http::header::{HeaderMap, HeaderValue, RANGE, SET_COOKIE};
++use ipc_channel::ipc;
+ use net::service_workers::ServiceWorkers;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{
+-    InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBuilder, RequestClient,
+-    RequestMode,
++    BodySource, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBody,
++    RequestBuilder, RequestClient, RequestMode, create_request_body_with_content,
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+@@ -216,6 +218,67 @@ fn test_client_cannot_name_service_worker_of_other_origin() {
+     assert!(!was_asked.load(Ordering::SeqCst));
+ }
+ 
++/// Whether a POST request with this body is sent to the service worker of its client.
++fn service_worker_is_asked(body: Option<RequestBody>) -> bool {
++    let origin = ServoUrl::parse("https://127.0.0.1:2/").unwrap();
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    let mut context = new_fetch_context(None, None, None);
++    let registration = PublishedRegistration {
++        scope_url: origin.clone(),
++        ..published_registration()
++    };
++    let client = controlled_client(origin.origin(), registration.id);
++    {
++        let mut service_workers = context.state.service_workers.write();
++        service_workers.add_manager(origin.origin(), sender);
++        service_workers.set_registrations(&origin.origin(), vec![registration]);
++    }
++
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::from_url_without_having_claimed_blob(origin.clone()),
++        Referrer::NoReferrer,
++    )
++    .method(Method::POST)
++    .body(body)
++    .origin(origin.origin())
++    .policy_container(Default::default())
++    .client(client)
++    .build();
++    let was_asked = Arc::new(AtomicBool::new(false));
++    let manager_was_asked = was_asked.clone();
++    std::thread::spawn(move || {
++        while let Ok(fetch) = receiver.recv() {
++            manager_was_asked.store(true, Ordering::SeqCst);
++            let _ = fetch
++                .response_sender
++                .send(ServiceWorkerFetchResponse::NetworkError);
++        }
++    });
++    // Nothing listens at the URL, so this fails with or without the service worker.
++    assert!(fetch_with_context(request, &mut context).is_network_error());
++    was_asked.load(Ordering::SeqCst)
++}
++
++#[test]
++fn test_request_with_body_bypasses_service_worker() {
++    assert!(service_worker_is_asked(None));
++    assert!(service_worker_is_asked(Some(
++        create_request_body_with_content(String::new())
++    )));
++    assert!(!service_worker_is_asked(Some(
++        create_request_body_with_content("body".into())
++    )));
++
++    // The length of a stream is not known.
++    let (sender, _receiver) = ipc::channel().unwrap();
++    assert!(!service_worker_is_asked(Some(RequestBody::new(
++        sender,
++        BodySource::Null,
++        None
++    ))));
++}
++
+ #[test]
+ fn test_fetch_without_service_worker_manager() {
+     let origin = ServoUrl::parse("https://127.0.0.1:2/").unwrap();
