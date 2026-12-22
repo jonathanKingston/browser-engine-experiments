@@ -1,1 +1,0 @@
-**Charge keepalive requests in submission order.** A later network task must not take the earlier request’s place in the 64 KiB quota. Release the record when the task completes or is dropped. Drop this patch when upstream makes the same ordering guarantee.

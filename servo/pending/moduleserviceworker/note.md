@@ -1,0 +1,1 @@
+**Run module service workers as modules.** `register()` ignored `type: "module"` and ran the script as a classic one. A module with top-level await is rejected, and registering again with another type now installs a new worker.

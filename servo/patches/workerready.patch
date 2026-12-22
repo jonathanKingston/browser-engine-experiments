@@ -1,0 +1,784 @@
+Subject: [PATCH] servo: Implement more of ServiceWorkerContainer
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 3ccde3ec1aa42108082b44967ebdc14ca9acb148..1a287ab5db186b612329d9caf811a3d59732b53b 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2853,9 +2853,9 @@ where
+         let origin = match &algorithm {
+             ServiceWorkerAlgorithm::StartRegister(job) => job.storage_key.clone(),
+             ServiceWorkerAlgorithm::Unregister(job) => job.storage_key.clone(),
+-            ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } => {
+-                storage_key.clone()
+-            },
++            ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } |
++            ServiceWorkerAlgorithm::GetRegistrations { storage_key, .. } |
++            ServiceWorkerAlgorithm::Ready { storage_key, .. } => storage_key.clone(),
+         };
+ 
+         if self
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index fd2f1ed08db067074419827616d893204e1e4805..7955028bd95279fabd1295bd7068c1ed64158389 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -3280,7 +3280,12 @@ impl Document {
+                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_end);
+                 // Step 6.4. Enable the client message queue of the ServiceWorkerContainer object
+                 // whose associated service worker client is the Document object's relevant settings object.
+-                // TODO
++                if pref!(dom_serviceworker_enabled) {
++                    document
++                        .window()
++                        .Navigator(cx)
++                        .enable_client_message_queue();
++                }
+ 
+                 // Step 6.5. Invoke WebDriver BiDi DOM content loaded with the Document's browsing context,
+                 // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index cd8a1521461853385fcd9afbe50e7269635bd31e..1a50bb04c6550733ffd78dd699ad52b7d0b607aa 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -75,6 +75,7 @@ use servo_constellation_traits::{
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+ use strum::VariantArray;
++use stylo_atoms::Atom;
+ use timers::{TimerEventRequest, TimerId};
+ use uuid::Uuid;
+ #[cfg(feature = "webgpu")]
+@@ -628,6 +629,21 @@ impl GlobalScope {
+                 // Step 4.5. Fire an event named statechange at workerObj.
+                 worker.upcast().fire_event(cx, atom!("statechange"));
+             },
++            // Step 9 of <https://w3c.github.io/ServiceWorker/#install>
++            ServiceWorkerUpdate::UpdateFound(registration_id) => {
++                // Fire an event named updatefound on the ServiceWorkerRegistration object
++                // that represents registration.
++                let registration = self
++                    .registration_map
++                    .borrow()
++                    .get(&registration_id)
++                    .map(|registration| registration.as_rooted());
++                if let Some(registration) = registration {
++                    registration
++                        .upcast::<EventTarget>()
++                        .fire_event(cx, Atom::from("updatefound"));
++                }
++            },
+         }
+     }
+ 
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index 918db062a3cf28524c61f41ae98e97bbfc378302..daab55192f183654a72b3532016817139d96d258 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -303,6 +303,14 @@ impl Navigator {
+                 sender,
+             ));
+     }
++
++    /// Enable the client message queue of the ServiceWorkerContainer, if there is one.
++    /// One that is created later starts with an enabled queue.
++    pub(crate) fn enable_client_message_queue(&self) {
++        if let Some(container) = self.service_worker.get() {
++            container.enable_client_message_queue();
++        }
++    }
+ }
+ 
+ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 80ca71de8f1d946d251b4bd0c2bb4cbea9ef75ac..697c388fa8863e13a20de26feecb9b9de650e7ab 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -169,6 +169,9 @@ pub struct ServiceWorkerManager {
+     terminated_workers: Vec<JoinHandle<()>>,
+     /// The clients that may hold objects representing registrations and workers.
+     clients: HashMap<ServiceWorkerClientId, ServiceWorkerClient>,
++    /// Clients with a ready promise that is pending, along with the id of that promise.
++    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-container-ready-promise>
++    pending_ready_promises: Vec<(ServiceWorkerClient, u64)>,
+     // own sender to send messages here
+     own_sender: GenericSender<ServiceWorkerMsg>,
+     // receiver to receive messages from constellation
+@@ -202,6 +205,7 @@ impl ServiceWorkerManager {
+             workers: HashMap::new(),
+             terminated_workers: Vec::new(),
+             clients: HashMap::new(),
++            pending_ready_promises: Vec::new(),
+             own_sender,
+             own_port: from_constellation_receiver,
+             resource_receiver: resource_port,
+@@ -334,6 +338,35 @@ impl ServiceWorkerManager {
+                 self.remove_clients(ServiceWorkerClientOwner::Pipeline(pipeline_id));
+             },
+             ServiceWorkerMsg::HandleAlgorithm(algorithm) => match algorithm {
++                ServiceWorkerAlgorithm::GetRegistrations {
++                    storage_key,
++                    client,
++                    promise_id,
++                } => {
++                    self.add_client(&client);
++                    let mut registrations = self
++                        .registrations
++                        .values()
++                        .filter(|registration| registration.scope_url.origin() == storage_key)
++                        .map(|registration| self.registration_info(registration))
++                        .collect::<Vec<_>>();
++                    // In the order in which they were registered.
++                    registrations.sort_by_key(|registration| registration.id);
++                    send_to_client(
++                        &client,
++                        ServiceWorkerAlgorithmResult::GetRegistrations(promise_id, registrations),
++                    );
++                },
++                ServiceWorkerAlgorithm::Ready {
++                    storage_key,
++                    client,
++                    promise_id,
++                } => {
++                    self.add_client(&client);
++                    debug_assert_eq!(client.url.origin(), storage_key);
++                    self.pending_ready_promises.push((client, promise_id));
++                    self.resolve_ready_promises();
++                },
+                 ServiceWorkerAlgorithm::StartRegister(job) |
+                 ServiceWorkerAlgorithm::Unregister(job) => {
+                     self.add_client(&job.client);
+@@ -520,6 +553,8 @@ impl ServiceWorkerManager {
+     /// Forget the clients that are gone along with their owner.
+     fn remove_clients(&mut self, owner: ServiceWorkerClientOwner) {
+         self.clients.retain(|_, client| client.owner != owner);
++        self.pending_ready_promises
++            .retain(|(client, _)| client.owner != owner);
+     }
+ 
+     /// Tell all clients and workers about a change. A client that has no object for the
+@@ -647,16 +682,46 @@ impl ServiceWorkerManager {
+             // and "activating" as the arguments.
+             self.update_worker_state(worker_id, ServiceWorkerState::Activating);
+ 
+-            // TODO: Steps 6 to 8.
++            // Note: the registration has to be in the map for the steps below.
++            self.registrations.insert(scope_url.clone(), registration);
++
++            // Step 6: Let matchedClients be a list of service worker clients whose creation URL matches registration’s storage key and registration’s scope url.
++            // Step 7: For each client of matchedClients, resolve its ready promise if it is pending.
++            self.resolve_ready_promises();
++
++            // TODO: Step 8, once a registration can have clients.
+ 
+             // Step 9: Let activeWorker be registration’s active worker.
+             // Step 10: If the result of running the Should Skip Event algorithm with activeWorker
+             // and "activate" is false, then queue a task to fire the activate event.
+             // Note: continues when the event is no longer active.
+             self.fire_lifecycle_event(worker_id, ExtendableEventKind::Activate);
++        } else {
++            self.registrations.insert(scope_url.clone(), registration);
+         }
++    }
+ 
+-        self.registrations.insert(scope_url.clone(), registration);
++    /// Resolve the ready promises of all clients that match a registration with an active worker.
++    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready>
++    fn resolve_ready_promises(&mut self) {
++        let mut pending = std::mem::take(&mut self.pending_ready_promises);
++        pending.retain(|(client, promise_id)| {
++            let registration = self
++                .match_registration(client.url.origin(), client.url.clone())
++                .filter(|registration| registration.active_worker.is_some());
++            let Some(registration) = registration else {
++                return true;
++            };
++            send_to_client(
++                client,
++                ServiceWorkerAlgorithmResult::Ready(
++                    *promise_id,
++                    self.registration_info(registration),
++                ),
++            );
++            false
++        });
++        self.pending_ready_promises = pending;
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#unregister>
+@@ -850,13 +915,17 @@ impl ServiceWorkerManager {
+ 
+         // Step 6: Invoke Resolve Job Promise with job and registration.
+         let info = self.registration_info(&registration);
++        let registration_id = registration.id;
+         self.settle_job_promise(
+             scope_url,
+             JobResult::ResolvePromise(JobResultValue::Register(info)),
+         );
+         self.registrations.insert(scope_url.clone(), registration);
+ 
+-        // TODO: Steps 8 and 9.
++        // Step 7: Let settingsObjects be all environment settings objects whose origin is registration’s scope url’s origin.
++        // Step 8: For each settingsObject of settingsObjects, queue a task on settingsObject’s responsible event loop
++        // to fire an event named updatefound.
++        self.broadcast(ServiceWorkerUpdate::UpdateFound(registration_id));
+ 
+         // Step 9: Let installingWorker be registration’s installing worker.
+         // Step 10: If the result of running the Should Skip Event algorithm with installingWorker
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index c80d56124256aa59f724be0a2893b474c3e23df8..e5e92bb6fdaadd1b292d3c14e01c8503f8dff0ba 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -3,14 +3,16 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::collections::VecDeque;
+ use std::default::Default;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+-use js::jsval::UndefinedValue;
++use js::jsval::{JSVal, UndefinedValue};
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
+ use rustc_hash::FxHashMap;
++use script_bindings::callback::RootedCallback;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::inheritance::Castable;
+ use script_bindings::reflector::reflect_dom_object;
+@@ -19,14 +21,17 @@ use servo_base::id::ServiceWorkerClientId;
+ use servo_constellation_traits::{
+     Job, JobError, JobResult, JobResultValue, JobType, ScriptToConstellationMessage,
+     ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerClient,
+-    ServiceWorkerClientOwner, ServiceWorkerRegistrationInfo,
++    ServiceWorkerClientOwner, ServiceWorkerInfo, ServiceWorkerRegistrationInfo,
++    StructuredSerializedData,
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ 
++use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerContainerBinding::{
+     RegistrationOptions, ServiceWorkerContainerMethods,
+ };
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::ServiceWorkerUpdateViaCache;
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
+ use crate::dom::bindings::codegen::UnionTypes::{
+     TrustedScriptURLOrUSVString, WindowProxyOrMessagePortOrServiceWorker,
+@@ -37,6 +42,7 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::bindings::structuredclone;
++use crate::dom::bindings::utils::to_frozen_array;
+ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+@@ -47,7 +53,9 @@ use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
+ use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
+ use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
+ use crate::dom::types::MessageEvent;
++use crate::dom::window::Window;
+ use crate::dom::{RootedPromise, TracedPromise};
++use crate::realms::enter_auto_realm;
+ 
+ /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer>
+ #[dom_struct]
+@@ -66,27 +74,86 @@ pub(crate) struct ServiceWorkerContainer {
+     /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-service-worker-client>
+     #[no_trace]
+     client: DomRefCell<Option<ServiceWorkerClient>>,
++
++    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-container-ready-promise>
++    ready_promise: DomRefCell<Option<TracedPromise>>,
++
++    /// Messages that arrived before the client message queue was enabled.
++    /// <https://w3c.github.io/ServiceWorker/#dfn-client-message-queue>
++    #[no_trace]
++    #[ignore_malloc_size_of = "Messages are usually delivered right away"]
++    client_message_queue: DomRefCell<VecDeque<MessageFromWorker>>,
++
++    client_message_queue_enabled: Cell<bool>,
++}
++
++/// A message sent with <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
++struct MessageFromWorker {
++    message: StructuredSerializedData,
++    source: ServiceWorkerInfo,
++    origin: ImmutableOrigin,
+ }
+ 
+ impl ServiceWorkerContainer {
+-    fn new_inherited() -> ServiceWorkerContainer {
++    fn new_inherited(client_message_queue_enabled: bool) -> ServiceWorkerContainer {
+         ServiceWorkerContainer {
+             eventtarget: EventTarget::new_inherited(),
+             controller: Default::default(),
+             pending_algorithm_results: Default::default(),
+             next_promise_id: Default::default(),
+             client: Default::default(),
++            ready_promise: Default::default(),
++            client_message_queue: Default::default(),
++            client_message_queue_enabled: Cell::new(client_message_queue_enabled),
+         }
+     }
+ 
+     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<ServiceWorkerContainer> {
++        // The queue of a document is enabled once it has fired DOMContentLoaded.
++        let client_message_queue_enabled = global.downcast::<Window>().is_none_or(|window| {
++            window
++                .Document()
++                .navigation_timing()
++                .dom_content_loaded_event_end
++                .get()
++                .is_some()
++        });
+         reflect_dom_object(
+             cx,
+-            Box::new(ServiceWorkerContainer::new_inherited()),
++            Box::new(ServiceWorkerContainer::new_inherited(
++                client_message_queue_enabled,
++            )),
+             global,
+         )
+     }
+ 
++    /// Enable the client message queue, and dispatch the messages in it.
++    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-startmessages>
++    pub(crate) fn enable_client_message_queue(&self) {
++        self.client_message_queue_enabled.set(true);
++        if self.client_message_queue.borrow().is_empty() {
++            return;
++        }
++        // Script can be running, so do not dispatch the events here.
++        let container = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .dom_manipulation_task_source()
++            .queue(task!(dispatch_client_messages: move |cx| {
++                container.root().dispatch_queued_messages(cx);
++            }));
++    }
++
++    /// Dispatch the messages in the client message queue, in the order in which they arrived.
++    fn dispatch_queued_messages(&self, cx: &mut JSContext) {
++        loop {
++            let Some(message) = self.client_message_queue.borrow_mut().pop_front() else {
++                return;
++            };
++            self.dispatch_message(cx, message);
++        }
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#reject-job-promise>
+     /// <https://w3c.github.io/ServiceWorker/#resolve-job-promise>
+     fn handle_job_result(&self, cx: &mut JSContext, result: JobResult, promise: &RootedPromise) {
+@@ -173,6 +240,21 @@ impl ServiceWorkerContainer {
+                 };
+                 self.handle_match_registration_result(cx, registration_info, &promise);
+             },
++            ServiceWorkerAlgorithmResult::GetRegistrations(promise_id, registrations) => {
++                let Some(promise) = self.take_pending_promise(cx, promise_id) else {
++                    debug_assert!(false, "No pending algorithm result.");
++                    return;
++                };
++                self.handle_get_registrations_result(cx, registrations, &promise);
++            },
++            ServiceWorkerAlgorithmResult::Ready(promise_id, info) => {
++                let Some(promise) = self.take_pending_promise(cx, promise_id) else {
++                    debug_assert!(false, "No pending algorithm result.");
++                    return;
++                };
++                let registration = self.global().get_serviceworker_registration(cx, &info);
++                promise.resolve_native(cx, &*registration);
++            },
+             ServiceWorkerAlgorithmResult::Update(update) => {
+                 let global = self.global();
+                 // Note: a service worker gets its updates from the manager directly.
+@@ -185,61 +267,103 @@ impl ServiceWorkerContainer {
+                 source,
+                 origin,
+             } => {
+-                // <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+-                // Add a task that runs the following steps to destination’s client message queue:
+-                // Note: we are in the task.
+-                // Step 4.5.2: Let source be the result of getting the service worker object
+-                // that represents contextObject’s relevant global object’s service worker in targetClient.
+-                let global = self.global();
+-                let source = WindowProxyOrMessagePortOrServiceWorker::ServiceWorker(
+-                    global.get_serviceworker(cx, &source),
+-                );
+-                let origin = DOMString::from(origin.ascii_serialization());
+-
+-                // Step 4.5.4: Let messageClone be deserializeRecord.[[Deserialized]].
+-                // Step 4.5.5: Let newPorts be a new frozen array consisting of all MessagePort objects
+-                // in deserializeRecord.[[TransferredValues]], if any.
+-                rooted!(&in(cx) let mut message_val = UndefinedValue());
+-                if let Ok(ports) =
+-                    structuredclone::read(cx, &global, message, message_val.handle_mut())
+-                {
+-                    // Step 4.5.6: Dispatch an event named message at destination, using MessageEvent, with its origin initialized to origin,
+-                    // the source attribute initialized to source,
+-                    // the data attribute initialized to messageClone, and the ports attribute initialized to newPorts.
+-                    let event = MessageEvent::new(
+-                        cx,
+-                        &global,
+-                        atom!("message"),
+-                        false,
+-                        false,
+-                        message_val.handle(),
++                self.client_message_queue
++                    .borrow_mut()
++                    .push_back(MessageFromWorker {
++                        message,
++                        source,
+                         origin,
+-                        Some(&source),
+-                        DOMString::new(),
+-                        ports,
+-                    );
+-                    event.upcast::<Event>().fire(cx, self.upcast());
+-                } else {
+-                    // Step 4.5.3: If this throws an exception, catch it, fire an event named messageerror at destination,
+-                    // using MessageEvent, with the origin attribute initialized to origin and the source attribute initialized to source.
+-                    let event = MessageEvent::new(
+-                        cx,
+-                        &global,
+-                        atom!("messageerror"),
+-                        false,
+-                        false,
+-                        HandleValue::null(),
+-                        origin,
+-                        Some(&source),
+-                        DOMString::new(),
+-                        Vec::new(),
+-                    );
+-                    event.upcast::<Event>().fire(cx, self.upcast());
++                    });
++                if self.client_message_queue_enabled.get() {
++                    self.dispatch_queued_messages(cx);
+                 }
+             },
+         }
+     }
+ 
++    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
++    fn dispatch_message(&self, cx: &mut JSContext, message: MessageFromWorker) {
++        let MessageFromWorker {
++            message,
++            source,
++            origin,
++        } = message;
++        // Add a task that runs the following steps to destination’s client message queue:
++        // Note: we are in the task.
++        // Step 4.5.2: Let source be the result of getting the service worker object
++        // that represents contextObject’s relevant global object’s service worker in targetClient.
++        let global = self.global();
++        let source = WindowProxyOrMessagePortOrServiceWorker::ServiceWorker(
++            global.get_serviceworker(cx, &source),
++        );
++        let origin = DOMString::from(origin.ascii_serialization());
++
++        // Step 4.5.4: Let messageClone be deserializeRecord.[[Deserialized]].
++        // Step 4.5.5: Let newPorts be a new frozen array consisting of all MessagePort objects
++        // in deserializeRecord.[[TransferredValues]], if any.
++        rooted!(&in(cx) let mut message_val = UndefinedValue());
++        if let Ok(ports) = structuredclone::read(cx, &global, message, message_val.handle_mut()) {
++            // Step 4.5.6: Dispatch an event named message at destination, using MessageEvent, with its origin initialized to origin,
++            // the source attribute initialized to source,
++            // the data attribute initialized to messageClone, and the ports attribute initialized to newPorts.
++            let event = MessageEvent::new(
++                cx,
++                &global,
++                atom!("message"),
++                false,
++                false,
++                message_val.handle(),
++                origin,
++                Some(&source),
++                DOMString::new(),
++                ports,
++            );
++            event.upcast::<Event>().fire(cx, self.upcast());
++        } else {
++            // Step 4.5.3: If this throws an exception, catch it, fire an event named messageerror at destination,
++            // using MessageEvent, with the origin attribute initialized to origin and the source attribute initialized to source.
++            let event = MessageEvent::new(
++                cx,
++                &global,
++                atom!("messageerror"),
++                false,
++                false,
++                HandleValue::null(),
++                origin,
++                Some(&source),
++                DOMString::new(),
++                Vec::new(),
++            );
++            event.upcast::<Event>().fire(cx, self.upcast());
++        }
++    }
++
++    /// Continuation of the parallel steps from
++    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
++    fn handle_get_registrations_result(
++        &self,
++        cx: &mut JSContext,
++        registrations: Vec<ServiceWorkerRegistrationInfo>,
++        promise: &RootedPromise,
++    ) {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++
++        // Step 4.3.1: Let registrationObjects be a new list.
++        // Step 4.3.2: For each registration of registrations, append the result of getting the
++        // service worker registration object that represents registration to registrationObjects.
++        let registration_objects: Vec<_> = registrations
++            .iter()
++            .map(|info| global.get_serviceworker_registration(cx, info))
++            .collect();
++
++        // Step 4.3.3: Resolve promise with a new frozen array of registrationObjects in promise’s relevant Realm.
++        rooted!(&in(cx) let mut array: JSVal);
++        to_frozen_array(cx, &registration_objects, array.handle_mut());
++        promise.resolve(cx, array.handle());
++    }
++
+     /// Track a promise until the backend service sends its result.
+     fn add_pending_promise(&self, promise: &RootedPromise) -> u64 {
+         let promise_id = self.next_promise_id.get();
+@@ -612,8 +736,118 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
+         promise
+     }
+ 
+-    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-onmessage>
+-    event_handler!(message, GetOnmessage, SetOnmessage);
++    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
++    fn GetRegistrations(&self, realm: &mut CurrentRealm) -> RootedPromise {
++        // Step 1: Let client be this’s service worker client.
++        let global = self.global();
++
++        // Note: done here so it can be used to handle failure of the below step.
++        let promise = Promise::new_in_realm(realm);
++
++        // Step 2: Let client storage key be the result of running obtain a storage key given client.
++        let Some(storage_key) = global.obtain_storage_key() else {
++            promise.reject_error(
++                realm,
++                Error::Type(c"Failed to obtain a storage key".to_owned()),
++            );
++            return promise;
++        };
++
++        // Step 3: Let promise be a new promise.
++        let promise_id = self.add_pending_promise(&promise);
++
++        // Step 4: Run the following steps in parallel:
++        // Note: continues in parallel in the service worker manager,
++        // by way of the constellation.
++        if global
++            .script_to_constellation_chan()
++            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
++                ServiceWorkerAlgorithm::GetRegistrations {
++                    storage_key,
++                    client: self.client(),
++                    promise_id,
++                },
++            ))
++            .is_err()
++        {
++            // Note: we will not get a result back to handle the promise.
++            self.take_pending_promise(realm, promise_id);
++            promise.reject_error(
++                realm,
++                Error::Type(c"Failed to send GetRegistrations algorithm".to_owned()),
++            );
++        }
++
++        // Step 5: Return promise.
++        promise
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready>
++    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
++        // Step 1: If this's ready promise is null, then set this's ready promise to a new promise.
++        // Step 2: Let readyPromise be this's ready promise.
++        if let Some(promise) = self.ready_promise.borrow().as_ref() {
++            return promise.root(cx);
++        }
++        let global = self.global();
++        let promise = Promise::new(cx, &global);
++        *self.ready_promise.borrow_mut() = Some(promise.to_traced());
++
++        // Step 3: If readyPromise is pending, run the following substeps in parallel:
++        // Note: the service worker manager keeps track of the promise from here on.
++        // A client without a storage key never has a registration, so its promise stays pending.
++        if let Some(storage_key) = global.obtain_storage_key() {
++            let promise_id = self.add_pending_promise(&promise);
++            if global
++                .script_to_constellation_chan()
++                .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
++                    ServiceWorkerAlgorithm::Ready {
++                        storage_key,
++                        client: self.client(),
++                        promise_id,
++                    },
++                ))
++                .is_err()
++            {
++                // Note: we will not get a result back to handle the promise.
++                self.take_pending_promise(cx, promise_id);
++            }
++        }
++
++        // Step 4: Return readyPromise.
++        promise
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-startmessages>
++    fn StartMessages(&self) {
++        self.enable_client_message_queue();
++    }
++
++    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-oncontrollerchange>
++    event_handler!(
++        controllerchange,
++        GetOncontrollerchange,
++        SetOncontrollerchange
++    );
++
++    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-onmessage>
++    fn GetOnmessage(&self, cx: &mut JSContext) -> Option<RootedCallback<EventHandlerNonNull>> {
++        self.upcast::<EventTarget>()
++            .get_event_handler_common(cx, "message")
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-onmessage>
++    fn SetOnmessage(
++        &self,
++        cx: &mut JSContext,
++        listener: Option<RootedCallback<EventHandlerNonNull>>,
++    ) {
++        self.upcast::<EventTarget>()
++            .set_event_handler_common(cx, "message", listener);
++        // Note: we cannot use the event_handler macro, due to the need to enable the queue.
++        // > The first time the onmessage setter steps are performed, enable the client message queue.
++        self.enable_client_message_queue();
++    }
+ 
+     // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-onmessageerror>
+     event_handler!(messageerror, GetOnmessageerror, SetOnmessageerror);
+diff --git a/components/script/dom/serviceworker/serviceworkerregistration.rs b/components/script/dom/serviceworker/serviceworkerregistration.rs
+index ec4a7fea3426814375c84d25884c02c722033c37..268435b13b8ab46c196399b423e39c4e5c3af603 100644
+--- a/components/script/dom/serviceworker/serviceworkerregistration.rs
++++ b/components/script/dom/serviceworker/serviceworkerregistration.rs
+@@ -209,6 +209,9 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
+         self.installing.get()
+     }
+ 
++    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-onupdatefound>
++    event_handler!(updatefound, GetOnupdatefound, SetOnupdatefound);
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-unregister>
+     fn Unregister(&self, cx: &mut JSContext) -> RootedPromise {
+         // Step 1: Let registration be the service worker registration.
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 324e61c3fe1b6e0999ee8d574612c93c1397bb85..16f19963aa98822cbbdea5b9761ba2d33c6e38f2 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1970,7 +1970,8 @@ DOMInterfaces = {
+ },
+ 
+ 'ServiceWorkerContainer': {
+-    'realm': ['GetRegistration', 'Register'],
++    'cx': ['Ready'],
++    'realm': ['GetRegistration', 'GetRegistrations', 'Register'],
+ },
+ 
+ 'ServiceWorkerGlobalScope': {
+diff --git a/components/script_bindings/webidls/ServiceWorkerContainer.webidl b/components/script_bindings/webidls/ServiceWorkerContainer.webidl
+index a85a54d61bacff334d508397cc42c475458a3c14..814eddad0628686c7b51787edc32c75ff37e7b58 100644
+--- a/components/script_bindings/webidls/ServiceWorkerContainer.webidl
++++ b/components/script_bindings/webidls/ServiceWorkerContainer.webidl
+@@ -6,19 +6,18 @@
+ [Pref="dom_serviceworker_enabled", SecureContext, Exposed=(Window,Worker)]
+ interface ServiceWorkerContainer : EventTarget {
+   readonly attribute ServiceWorker? controller;
+-  //readonly attribute Promise<ServiceWorkerRegistration> ready;
++  readonly attribute Promise<ServiceWorkerRegistration> ready;
+ 
+   [NewObject, Throws] Promise<ServiceWorkerRegistration> register((TrustedScriptURL or USVString) scriptURL,
+                                                           optional RegistrationOptions options = {});
+ 
+   [NewObject] Promise<(ServiceWorkerRegistration or undefined)> getRegistration(optional USVString clientURL = "");
+-  //[NewObject] Promise<FrozenArray<ServiceWorkerRegistration>> getRegistrations();
++  [NewObject] Promise</*FrozenArray<ServiceWorkerRegistration>*/any> getRegistrations();
+ 
+-  //void startMessages();
++  undefined startMessages();
+ 
+   // events
+-  //attribute EventHandler oncontrollerchange;
+-  //attribute EventHandler onerror;
++  attribute EventHandler oncontrollerchange;
+   attribute EventHandler onmessage;
+   attribute EventHandler onmessageerror;
+ };
+diff --git a/components/script_bindings/webidls/ServiceWorkerRegistration.webidl b/components/script_bindings/webidls/ServiceWorkerRegistration.webidl
+index 5d8e4e9cda86558c7b1d4447be2b06b54e2ed2ea..bce1e9960a576bd7ca520fe0621e0af7354f27fb 100644
+--- a/components/script_bindings/webidls/ServiceWorkerRegistration.webidl
++++ b/components/script_bindings/webidls/ServiceWorkerRegistration.webidl
+@@ -17,7 +17,7 @@ interface ServiceWorkerRegistration : EventTarget {
+   [NewObject] Promise<boolean> unregister();
+ 
+   // event
+-  // attribute EventHandler onupdatefound;
++  attribute EventHandler onupdatefound;
+ };
+ 
+ enum ServiceWorkerUpdateViaCache {
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 0f8c6ab9cc128b73fa6e2e0704e5b342b1874611..284bd15743901588c2aa59778409571b2d19a3b9 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -471,6 +471,20 @@ pub enum ServiceWorkerAlgorithm {
+         client: ServiceWorkerClient,
+         promise_id: u64,
+     },
++    /// The parallel steps of
++    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
++    GetRegistrations {
++        storage_key: ImmutableOrigin,
++        client: ServiceWorkerClient,
++        promise_id: u64,
++    },
++    /// The parallel steps of
++    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-ready>
++    Ready {
++        storage_key: ImmutableOrigin,
++        client: ServiceWorkerClient,
++        promise_id: u64,
++    },
+ }
+ 
+ /// <https://w3c.github.io/ServiceWorker/#algorithms>
+@@ -485,6 +499,10 @@ pub enum ServiceWorkerAlgorithmResult {
+     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
+     /// The first member identifies the promise on the client.
+     MatchServiceWorkerRegistration(u64, Option<ServiceWorkerRegistrationInfo>),
++    /// The first member identifies the promise on the client.
++    GetRegistrations(u64, Vec<ServiceWorkerRegistrationInfo>),
++    /// The first member identifies the ready promise on the client.
++    Ready(u64, ServiceWorkerRegistrationInfo),
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+     /// Note: this is not algorithm; re-using algo channel for convenience.
+@@ -506,6 +524,9 @@ pub enum ServiceWorkerUpdate {
+     Registration(ServiceWorkerRegistrationInfo),
+     /// <https://w3c.github.io/ServiceWorker/#update-worker-state>
+     WorkerState(ServiceWorkerId, ServiceWorkerState),
++    /// Fire an event named updatefound.
++    /// <https://w3c.github.io/ServiceWorker/#install>
++    UpdateFound(ServiceWorkerRegistrationId),
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]

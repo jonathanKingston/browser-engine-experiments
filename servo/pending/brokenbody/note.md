@@ -1,0 +1,1 @@
+**Treat a response body that breaks off as a network error.** Invalid chunks or a body shorter than its `Content-Length` used to end the load as if it were complete. Secure connections that close without notice still count as complete if the length is unknown.
