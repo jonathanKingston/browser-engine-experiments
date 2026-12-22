@@ -101,6 +101,13 @@ class DashboardTests(unittest.TestCase):
                           for name, cells in table("focused.md", "| [").items()})
 
         waiting = data["waiting"]
+        for rows in (data["areas"], data["tops"]):
+            left = {key: sum(row[key] for row in rows) for key in rows[0] if key != "name"}
+            self.assertEqual(left["expected"], waiting["passed"])
+            self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
+            self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
+                             [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
+        self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
         expected = data["estimate"]
