@@ -1682,19 +1682,37 @@ Each status comes from the build and platform of its saved pair, so a current bu
 python3 scripts/servo_drift.py --out .runs/servo-drift
 ```
 
-This fetches the pinned and current revisions of Servo, the Stylo commit that Servo main locks, and the file lists of WPT at its pin and at master. It applies the series to both Servo and Stylo revisions in a Git index. It checks nothing out and builds nothing. Use `--servo` or `--wpt` to name another revision.
+This fetches the pinned and current revisions of Servo, the Stylo commit that Servo main locks, and the file lists of WPT at its pin and at master. It writes the tree after each pinned stage through a Git index, then carries each stage onto the new revisions with a three-way merge of those trees. It checks nothing out and builds nothing. Use `--servo` or `--wpt` to name another full revision.
 
-Each stage applies unchanged, needs a three-way merge, or conflicts. A conflicting stage is left out and the later ones are still tried. The report marks a conflict that patches a file an earlier conflict left out, because the first may be its only cause. A stage that applies can still depend on one that was left out, and a merge that succeeds can still be wrong. Only a build and its saved pair settle either.
+Each stage applies unchanged, needs a three-way merge because the lines around its hunks moved, is already upstream, or conflicts. A conflicting stage is left out and the later ones are still tried. The report marks a conflict that patches a file an earlier conflict left out, because the first may be its only cause. A stage that applies can still depend on one that was left out, and a merge that succeeds can still be wrong. Only a build and its saved pair settle either.
 
 The report also covers:
 
-* The Rust toolchain, and patched crates whose locked version changed. Their patches are not tried on the new version.
+* The Rust toolchain, and patched crates whose locked version changed. A stage that patches such a crate is left out.
 * Saved URLs whose Servo expectation file changed. Servo keeps one only for a test that does not fully pass. Where Servo removed it, upstream may have caught up with the stage that changed the URL.
 * Saved URLs whose WPT test file changed or was removed. Changes to references and shared resources are not traced to the tests that load them.
 
 `drift.json` keeps every row. `affected.txt` lists the URLs to run again on the new revisions. These are the URLs above, and those changed by a stage that patches a file upstream also changed.
 
-The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check daily and for pull requests that change it. It shows the report in its run summary and keeps both files for 30 days. A conflict does not fail the run.
+The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check daily and for pull requests that change it. It shows the report in its run summary and keeps the report files and the refreshed series for 30 days. A conflict does not fail the run.
+
+### Refresh the series
+
+The check also writes `series` in its output directory. It has the same layout as this directory: a `pins.json` with the new Servo and Stylo revisions and trees, and the patches rewritten against them. Each patch keeps the text before its first `diff` line, which holds its subject, credits and license notices. Patches for other crates are copied.
+
+The series stops before the first stage that conflicts or is already upstream, because both need a decision. To check out the new revisions, apply it and verify every tree, or to build it:
+
+```sh
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new --build
+```
+
+For a conflict, `series/conflict` holds the stage as a patch that applies after the series and leaves Git's conflict markers in the files. The first side of each marker is upstream with the earlier stages. The second is the stage as pinned. Resolve them, save the result as a patch under the stage's own file names in a separate directory, and name the same revisions again:
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt REVISION --resolved DIR
+```
+
+A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
 
 ## Record full runs
 

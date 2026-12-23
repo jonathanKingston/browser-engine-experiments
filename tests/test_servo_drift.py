@@ -1,13 +1,14 @@
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from replay_servo import CRATES
+from replay_servo import CRATES, prepare
 from servo_drift import (
-    changed, changed_urls, expectation_changes, fetch, locked, render, replay, saved_rows,
-    toolchain,
+    changed, changed_urls, expectation_changes, fetch, locked, materialize, render, replay,
+    saved_rows, toolchain, write_series,
 )
 from setup import git
 
@@ -39,78 +40,180 @@ class DriftTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
-        self.source = self.directory / "source"
-        self.source.mkdir()
-        git(self.source, "init", "-q")
-        write(self.source, {"merged": "".join(LINES), "clash": "".join(LINES), "gone": "old\n",
-                            "kept": "old\n", "rust-toolchain.toml": '[toolchain]\nchannel = "1.0"\n'})
-        self.pin = commit(self.source, "pin")
-        git(self.source, "branch", "pin")
+        self.sources = self.directory / "sources"
+        servo, stylo = self.sources / "servo", self.sources / "stylo"
+        for repo in (servo, stylo):
+            repo.mkdir(parents=True)
+            git(repo, "init", "-q")
+        write(servo, {"merged": "".join(LINES), "clash": "".join(LINES), "gone": "old\n",
+                      "kept": "old\n", "already": "old\n",
+                      "rust-toolchain.toml": '[toolchain]\nchannel = "1.0"\n'})
+        write(stylo, {"style": "old\n"})
+        self.pins = {"patches": []}
+        for name, repo in (("servo", servo), ("stylo", stylo)):
+            self.pins[name] = commit(repo, "pin")
+            git(repo, "branch", "pin")
         self.patches = {}
-        self.stages = []
-        for name, files in (
-            ("plain", {"kept": "new\n"}),
+        for stage, files, style in (
+            ("plain", {"kept": "new\n"}, None),
             # Upstream changes line 4, inside this patch's context.
-            ("near", {"merged": edited(6, "ours")}),
-            ("same", {"clash": edited(11, "ours")}),
-            ("next", {"clash": edited(11, "ours again")}),
-            ("deleted", {"gone": "new\n"}),
-            ("last", {"kept": "newer\n"}),
+            ("near", {"merged": edited(6, "ours")}, None),
+            ("both", {"kept": "newer\n"}, {"style": "new\n"}),
+            ("same", {"clash": edited(11, "ours")}, None),
+            ("next", {"clash": edited(11, "ours again")}, None),
+            ("deleted", {"gone": "new\n"}, None),
+            ("landed", {"already": "new\n"}, None),
+            ("last", {"kept": "newest\n"}, None),
         ):
-            write(self.source, files)
-            self.patches[name] = git(self.source, "diff", "--cached", "--full-index").encode() + b"\n"
-            self.stages.append({"name": name, "files": {"servo": name, "stylo": "unused"}})
-            commit(self.source, name)
-        self.tree = git(self.source, "rev-parse", "HEAD^{tree}")
-        git(self.source, "checkout", "-q", "-b", "upstream", self.pin)
-        write(self.source, {"merged": edited(4, "theirs"), "clash": edited(11, "theirs"),
-                            "gone": None, "added": "new\n",
-                            "rust-toolchain.toml": '[toolchain]\nchannel = "1.1"\n'})
-        self.head = commit(self.source, "head")
-        # Only the two fetched commits are present, as in the nightly check.
-        self.repo = self.directory / "servo"
-        fetch(self.repo, self.source, self.pin, self.head)
+            entry = {"name": stage, "files": {}, "trees": {}}
+            for name, repo, change in (("servo", servo, files), ("stylo", stylo, style)):
+                if change:
+                    file = f"patches/{stage}{'-stylo' * (name == 'stylo')}.patch"
+                    write(repo, change)
+                    diff = git(repo, "diff", "--cached", "--full-index").encode() + b"\n"
+                    self.patches[file] = f"Subject: [PATCH] {name}: {stage}\n\n".encode() + diff
+                    entry["files"][name] = file
+                    commit(repo, stage)
+                entry["trees"][name] = git(repo, "rev-parse", "HEAD^{tree}")
+            self.pins["patches"].append(entry)
+        git(servo, "checkout", "-q", "-b", "upstream", self.pins["servo"])
+        write(servo, {"merged": edited(4, "theirs"), "clash": edited(11, "theirs"), "gone": None,
+                      "already": "new\n", "added": "new\n",
+                      "rust-toolchain.toml": '[toolchain]\nchannel = "1.1"\n'})
+        self.head = {"servo": commit(servo, "upstream"), "stylo": self.pins["stylo"]}
+        # Only the fetched commits are present, as in the nightly check.
+        self.repos = {name: self.directory / name for name in ("servo", "stylo")}
+        for name, repo in self.repos.items():
+            fetch(repo, self.sources / name, self.pins[name], self.head[name])
+        self.work = self.directory / "index"
+        self.series = self.directory / "series"
+        materialize(self.repos, self.pins, self.work, self.patches.__getitem__)
 
-    def replay(self, revision, name):
-        return replay({"servo": self.repo}, {"servo": revision}, self.stages,
-                      self.directory / name, self.patches.__getitem__)
+    def replay(self, revisions, **options):
+        return replay(self.repos, self.pins, revisions, self.work, read=self.patches.__getitem__,
+                      **options)
+
+    def write_series(self, revisions, results):
+        kept = write_series(self.series, self.repos, self.pins, revisions, results,
+                            self.patches.__getitem__)
+        return kept, json.loads((self.series / "pins.json").read_text())
+
+    def outcomes(self, results):
+        return [{key: value for key, value in entry.items() if key not in ("trees", "marked")}
+                for entry in results]
+
+    def test_series_on_its_own_pins_is_unchanged(self):
+        results = self.replay(self.pins)
+        self.assertEqual({entry["result"] for entry in results}, {"clean"})
+        kept, pins = self.write_series(self.pins, results)
+        self.assertEqual((kept, pins), (8, self.pins))
+        for file, raw in self.patches.items():
+            self.assertEqual((self.series / file).read_bytes(), raw)
+        self.assertFalse((self.series / "conflict").exists())
 
     def test_series_merges_or_reports_each_conflict(self):
-        pinned, trees = self.replay(self.pin, "pinned")
-        self.assertEqual({entry["result"] for entry in pinned}, {"clean"})
-        self.assertEqual(trees, {"servo": self.tree})
-
-        results, trees = self.replay(self.head, "upstream")
-        self.assertEqual(results, [
+        results = self.replay(self.head)
+        self.assertEqual(self.outcomes(results), [
             {"name": "plain", "result": "clean"},
             {"name": "near", "result": "merged"},
+            {"name": "both", "result": "clean"},
             {"name": "same", "result": "conflict", "files": ["servo:clash"]},
             {"name": "next", "result": "conflict", "files": ["servo:clash"], "follows": "same"},
-            {"name": "deleted", "result": "conflict",
-             "files": ["servo: error: gone: does not exist in index"]},
+            {"name": "deleted", "result": "conflict", "files": ["servo:gone"]},
+            {"name": "landed", "result": "landed", "files": ["servo"]},
             {"name": "last", "result": "clean"},
         ])
         # Conflicting stages leave nothing behind.
-        show = lambda path: git(self.repo, "cat-file", "-p", f"{trees['servo']}:{path}") + "\n"
+        show = lambda path: git(self.repos["servo"], "cat-file", "-p",
+                                f"{results[-1]['trees']['servo']}:{path}") + "\n"
         self.assertEqual(show("clash"), edited(11, "theirs"))
         self.assertEqual(show("merged"), edited(4, "theirs", edited(6, "ours").splitlines(True)))
-        self.assertEqual(show("kept"), "newer\n")
-        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=no"), "")
+        self.assertEqual(show("kept"), "newest\n")
 
-    def test_missing_revision(self):
+        kept, pins = self.write_series(self.head, results)
+        self.assertEqual(kept, 3)
+        self.assertEqual({name: pins[name] for name in self.repos}, self.head)
+        self.assertEqual([stage["name"] for stage in pins["patches"]], ["plain", "near", "both"])
+        self.assertEqual(pins["patches"][2]["trees"], results[2]["trees"])
+        self.assertEqual(sorted(path.name for path in (self.series / "patches").iterdir()),
+                         ["both-stylo.patch", "both.patch", "near.patch", "plain.patch"])
+        near = (self.series / "patches/near.patch").read_bytes()
+        self.assertNotEqual(near, self.patches["patches/near.patch"])
+        self.assertTrue(near.startswith(b"Subject: [PATCH] servo: near\n\ndiff --git a/merged"))
+        self.assertIn(b"\n theirs\n line 5\n-line 6\n+ours\n", near)
+        self.assertEqual((self.series / "patches/both-stylo.patch").read_bytes(),
+                         self.patches["patches/both-stylo.patch"])
+        conflict = (self.series / "conflict/patches/same.patch").read_bytes()
+        self.assertTrue(conflict.startswith(b"Subject: [PATCH] servo: same\n\ndiff --git a/clash"))
+        for marker in (b"\n+<<<<<<< ", b"\n theirs\n", b"\n+=======\n+ours\n", b"\n+>>>>>>> "):
+            self.assertIn(marker, conflict)
+        # The replay script checks out the new revisions and reaches the same trees.
+        out = self.directory / "replay"
+        out.mkdir()
+        self.assertEqual(prepare(out, self.sources, pins=pins, data=self.series), "both")
+        self.assertEqual(git(out / "servo", "write-tree"), results[2]["trees"]["servo"])
+
+    def test_resolved_patches_replace_a_conflicting_stage(self):
+        resolved = self.directory / "resolved"
+        resolved.mkdir()
+        for line, name in ((b"-theirs\n+ours\n", "same.patch"), (b"-missing\n+ours\n", "last.patch")):
+            (resolved / name).write_bytes(
+                b"diff --git a/clash b/clash\n--- a/clash\n+++ b/clash\n@@ -10,3 +10,3 @@\n"
+                b" line 10\n" + line + b" line 12\n")
+        (resolved / "deleted.patch").write_bytes(
+            b"diff --git a/kept b/kept\n--- a/kept\n+++ b/kept\n@@ -1 +1,5 @@\n-newer\n"
+            b"+<<<<<<< 0\n+newer\n+=======\n+other\n+>>>>>>> 1\n")
+        results = self.replay(self.head, resolved=resolved)
+        self.assertEqual(self.outcomes(results)[3:], [
+            {"name": "same", "result": "resolved"},
+            {"name": "next", "result": "clean"},
+            {"name": "deleted", "result": "conflict",
+             "files": ["servo: deleted.patch still has conflict markers"]},
+            {"name": "landed", "result": "landed", "files": ["servo"]},
+            {"name": "last", "result": "conflict", "files": ["servo: last.patch does not apply"]},
+        ])
+        kept, pins = self.write_series(self.head, results)
+        self.assertEqual(kept, 5)
+        same = (self.series / "patches/same.patch").read_bytes()
+        self.assertTrue(same.startswith(b"Subject: [PATCH] servo: same\n\ndiff --git a/clash"))
+        self.assertIn(b"\n-theirs\n+ours\n", same)
+        # A failed resolution has no merge to save.
+        self.assertFalse((self.series / "conflict").exists())
+
+    def test_moved_crate_blocks_its_stages(self):
+        last = self.pins["patches"][-1]
+        self.pins["patches"].append({"name": "crate", "trees": last["trees"],
+                                     "files": {"taffy": "patches/crate-taffy.patch"}})
+        self.patches["patches/crate-taffy.patch"] = b"diff --git a/src/lib.rs b/src/lib.rs\n"
+        self.assertEqual(self.outcomes(self.replay(self.pins, moved=["taffy"]))[-1], {
+            "name": "crate", "result": "conflict",
+            "files": ["taffy: taffy 0.17.0 is no longer locked"]})
+        results = self.replay(self.pins)
+        self.assertEqual(self.outcomes(results)[-1], {"name": "crate", "result": "clean"})
+        self.assertEqual(self.write_series(self.pins, results)[0], 9)
+        self.assertEqual((self.series / "patches/crate-taffy.patch").read_bytes(),
+                         self.patches["patches/crate-taffy.patch"])
+
+    def test_pinned_trees(self):
+        # Every tree is present, so nothing is applied again.
+        materialize(self.repos, self.pins, self.work, read=None)
+        self.pins["patches"][1]["trees"]["servo"] = self.pins["patches"][0]["trees"]["stylo"]
+        with self.assertRaisesRegex(ValueError, "does not apply to its own pins at near"):
+            materialize(self.repos, self.pins, self.work, self.patches.__getitem__)
         with self.assertRaisesRegex(ValueError, "Missing servo revision"):
-            self.replay("0" * 40, "missing")
+            self.replay({**self.head, "servo": "0" * 40})
 
     def test_changed_paths_and_toolchain(self):
-        self.assertEqual(changed(self.repo, self.pin, self.head), {
-            "added": "A", "clash": "M", "gone": "D", "merged": "M", "rust-toolchain.toml": "M"})
-        self.assertEqual(changed(self.repo, self.pin, self.pin), {})
-        self.assertEqual([toolchain(self.repo, revision) for revision in (self.pin, self.head)],
-                         ["1.0", "1.1"])
-        git(self.source, "rm", "-q", "rust-toolchain.toml")
-        removed = commit(self.source, "removed")
-        fetch(self.repo, self.source, removed)
-        self.assertEqual(toolchain(self.repo, removed), "")
+        repo, pin, head = self.repos["servo"], self.pins["servo"], self.head["servo"]
+        self.assertEqual(changed(repo, pin, head), {
+            "added": "A", "already": "M", "clash": "M", "gone": "D", "merged": "M",
+            "rust-toolchain.toml": "M"})
+        self.assertEqual(changed(repo, pin, pin), {})
+        self.assertEqual([toolchain(repo, revision) for revision in (pin, head)], ["1.0", "1.1"])
+        git(self.sources / "servo", "rm", "-q", "rust-toolchain.toml")
+        removed = commit(self.sources / "servo", "removed")
+        fetch(repo, self.sources / "servo", removed)
+        self.assertEqual(toolchain(repo, removed), "")
 
     def test_locked_sources(self):
         taffy = CRATES["taffy"]
@@ -166,23 +269,31 @@ class DriftTests(unittest.TestCase):
                 {"position": 3, "name": "same", "result": "conflict", "files": ["servo:clash"]},
                 {"position": 4, "name": "next", "result": "conflict", "files": ["servo:clash"],
                  "follows": "same"},
+                {"position": 5, "name": "landed", "result": "landed", "files": ["servo"]},
+                {"position": 6, "name": "fixed", "result": "resolved"},
             ],
+            "series": {"stages": 2, "conflict": True},
             "overlap": {"servo": {"clash": ["same", "next"]}, "stylo": {}},
             "expectations": [{"url": "a.html", "change": "now passes", "status": "PASS",
                               "stages": ["one", "two..three"]}],
             "tests": rows,
             "inventory": {"urls": 128648, "changed": 1500},
         }
-        text = render(report, ["a.html"] * 2345, 6)
+        text = render(report, ["a.html"] * 2345, 8)
         for line in (
             "| servo | `aaaaaaaaaa` | `dddddddddd` | 1,234 | 1 |",
             "| wpt | `cccccccccc` | `eeeeeeeeee` | 56 |  |",
             "The Rust toolchain moved from `1.0` to `1.1`.",
-            "`taffy` 0.17.0 is no longer locked. Upstream has 0.18.0. 3 stages patch it and were "
-            "not tried on the new version.",
-            "3 of 6 stages apply unchanged and 1 need a three-way merge. 1 conflict with upstream. "
-            "1 more fail after them, on a file that a conflicting stage left out.",
+            "`taffy` 0.17.0 is no longer locked. Upstream has 0.18.0. The 3 stages that patch it "
+            "were left out.",
+            "3 of 8 stages apply unchanged and 1 need a three-way merge. 1 use a resolved patch. "
+            "Upstream already has 1. 1 conflict with upstream. 1 more fail after them, on a file "
+            "that a conflicting stage left out.",
+            "| Position | Stage | Already upstream in |",
+            "| 5 | landed | servo |",
             "| 3 | same | servo:clash |",
+            "`series` holds the first 2 stages on the new revisions. It stops before `same`. "
+            "`series/conflict` holds that stage with its conflict markers.",
             "expectation file for 1, so it expects them to pass in full.",
             "| `a.html` | now passes | PASS | one, two..three |",
             "1,500 of the 128,648 inventory URLs have a changed or removed test file. Saved "
@@ -196,11 +307,15 @@ class DriftTests(unittest.TestCase):
         self.assertLess(text.index("| `39.html` |"), text.index("| `0.html` |"))
         self.assertNotIn("| `30.html` |", text)
 
+        landed = {**report, "stages": report["stages"][3:], "series": {"stages": 4, "conflict": False}}
+        self.assertIn("It stops before `landed`.\n", render(landed, [], 8))
         quiet = {**report, "toolchain": ["1.0", "1.0"], "crates": {}, "stages": [],
-                 "expectations": [], "tests": []}
-        text = render(quiet, [], 6)
-        self.assertIn("6 of 6 stages apply unchanged and 0 need a three-way merge. 0 conflict", text)
-        for absent in ("toolchain", "no longer locked", "| Position |", "## Servo expectations", "| URL |"):
+                 "series": {"stages": 8, "conflict": False}, "expectations": [], "tests": []}
+        text = render(quiet, [], 8)
+        self.assertIn("8 of 8 stages apply unchanged and 0 need a three-way merge. 0 conflict", text)
+        self.assertIn("`series` holds all 8 stages on the new revisions.", text)
+        for absent in ("toolchain", "no longer locked", "| Position |", "resolved", "already has",
+                       "## Servo expectations", "| URL |"):
             self.assertNotIn(absent, text)
 
 

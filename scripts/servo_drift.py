@@ -1,9 +1,11 @@
-"""Try the series on newer upstream sources and list the saved tests they changed, without building."""
+"""Carry the series onto newer upstream sources and list the saved tests they changed, without building."""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 from replay_servo import CRATES, SOURCES
@@ -17,7 +19,13 @@ META = "tests/wpt/meta/"
 TESTS = "tests/wpt/tests/"
 STYLO = re.compile(rb'"git\+https://github\.com/servo/stylo\?[^#"]*#([0-9a-f]{40})"')
 CHANGES = {"A": "added", "D": "removed", "M": "changed", "T": "changed"}
+POSITIONS = re.compile(rb"^(index [0-9a-f]+\.\.[0-9a-f]+|@@ -\d+(,\d+)? \+\d+(,\d+)? @@).*$", re.M)
+MARKERS = re.compile(rb"^\+(<<<<<<<|>>>>>>>) ", re.M)
 ROWS = 30
+
+
+def read_patch(file):
+    return (DATA / file).read_bytes()
 
 
 def fetch(repo, url, *revisions, trees=False):
@@ -26,6 +34,8 @@ def fetch(repo, url, *revisions, trees=False):
         repo.mkdir(parents=True)
         git(repo, "init", "-q")
         git(repo, "remote", "add", "origin", str(url))
+        # The merges read trees and blobs that no commit refers to.
+        git(repo, "config", "gc.auto", "0")
         if trees:
             git(repo, "config", "remote.origin.promisor", "true")
             git(repo, "config", "remote.origin.partialclonefilter", "blob:none")
@@ -68,58 +78,147 @@ def locked(lock, crates):
     return revisions.pop().decode(), moved
 
 
-def index_git(repo, index, *args, data=None):
-    return subprocess.run(["git", *args], cwd=repo, input=data, capture_output=True,
-                          env={**os.environ, "GIT_INDEX_FILE": str(index)})
+def run(repo, *args, index=None, data=None):
+    env = {**os.environ, "GIT_INDEX_FILE": str(index.resolve())} if index else None
+    return subprocess.run(["git", *args], cwd=repo, input=data, capture_output=True, env=env)
 
 
-def replay(repos, revisions, stages, work, read=lambda file: (DATA / file).read_bytes()):
-    """Apply each stage to an index, without a working tree, and report how it went.
+def tree(repo, revision):
+    result = run(repo, "rev-parse", "--verify", "-q", revision + "^{tree}")
+    if result.returncode:
+        raise ValueError(f"Missing {repo.name} revision {revision}")
+    return result.stdout.decode().strip()
 
-    A stage is clean, merged when it needs the three-way merge, or a conflict.
+
+def apply(repo, index, raw, before=None):
+    """Apply a patch through an index, without a working tree, and return the new tree."""
+    if before and run(repo, "read-tree", before, index=index).returncode:
+        return None
+    if run(repo, "apply", "--cached", "--whitespace=nowarn", "-", index=index, data=raw).returncode:
+        return None
+    return run(repo, "write-tree", index=index).stdout.decode().strip()
+
+
+def materialize(repos, pins, work, read=read_patch):
+    """Write the tree after each pinned stage. The merges start from these trees."""
+    stages = pins["patches"]
+    work.mkdir(parents=True, exist_ok=True)
+    for name, repo in repos.items():
+        wanted = "".join(stage["trees"][name] + "\n" for stage in stages).encode()
+        if b" missing" not in run(repo, "cat-file", "--batch-check", data=wanted).stdout:
+            continue
+        index = work / f"{name}.index"
+        index.unlink(missing_ok=True)
+        run(repo, "read-tree", tree(repo, pins[name]), index=index)
+        for stage in stages:
+            if name in stage["files"] and apply(
+                    repo, index, read(stage["files"][name])) != stage["trees"][name]:
+                raise ValueError(f"The series does not apply to its own pins at {stage['name']}")
+
+
+def diff(repo, before, after):
+    return run(repo, "diff-tree", "-p", "--full-index", "--binary", before, after).stdout
+
+
+def same_hunks(left, right):
+    """Compare two diffs apart from their blob names and line numbers."""
+    return POSITIONS.sub(b"", left) == POSITIONS.sub(b"", right)
+
+
+def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patch):
+    """Carry each pinned stage onto newer revisions with a three-way merge of its trees.
+
+    A stage is clean when its hunks are unchanged, merged when their context
+    moved, landed when the newer revision already has all of one patch, or
+    a conflict. A stage can instead use resolved patches with its file names.
     A conflicting stage is left out. It names an earlier conflict that patched
     one of its files, which may be the cause.
     """
-    work.mkdir(parents=True, exist_ok=True)
-    indexes = {name: work / f"{name}.index" for name in repos}
-    for name, repo in repos.items():
-        indexes[name].unlink(missing_ok=True)
-        if index_git(repo, indexes[name], "read-tree", revisions[name]).returncode:
-            raise ValueError(f"Missing {name} revision {revisions[name]}")
+    stages = pins["patches"]
+    trees = {name: tree(repo, revisions[name]) for name, repo in repos.items()}
+    pinned = {name: tree(repo, pins[name]) for name, repo in repos.items()}
     results = []
     broken = {}
     for position, stage in enumerate(stages):
-        patches = {name: read(file) for name, file in stage["files"].items() if name in repos}
-        paths = {(name, path) for name, raw in patches.items() for path in patched_paths(raw)}
-        saved = {name: indexes[name].read_bytes() for name in patches}
         entry = {"name": stage["name"], "result": "clean"}
-        conflicts = []
-        for name, raw in patches.items():
-            apply = ("apply", "--cached", "--whitespace=nowarn")
-            if not index_git(repos[name], indexes[name], *apply, "-", data=raw).returncode:
+        patches = {name: read(file) for name, file in stage["files"].items()}
+        failures = [f"{name}: {CRATES[name].package} {CRATES[name].version} is no longer locked"
+                    for name in patches if name in moved]
+        after = {}
+        landed = []
+        for name in [] if failures else [name for name in repos if name in patches]:
+            repo, base, target = repos[name], pinned[name], stage["trees"][name]
+            replacement = resolved / Path(stage["files"][name]).name if resolved else None
+            if replacement and replacement.exists():
+                entry["result"] = "resolved"
+                raw = replacement.read_bytes()
+                merged = None if MARKERS.search(raw) else apply(
+                    repo, work / f"{name}.index", raw, trees[name])
+                if merged:
+                    after[name] = merged
+                else:
+                    failures.append(f"{name}: {replacement.name} " + (
+                        "still has conflict markers" if MARKERS.search(raw) else "does not apply"))
                 continue
-            merge = index_git(repos[name], indexes[name], *apply, "--3way", "-", data=raw)
-            if not merge.returncode:
+            merge = run(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                        f"--merge-base={base}", trees[name], target)
+            if merge.returncode not in (0, 1):
+                raise ValueError(merge.stderr.decode(errors="replace").strip())
+            # After a conflict the tree holds the markers, and the files follow it.
+            after[name], *files = merge.stdout.decode().splitlines()
+            failures += [f"{name}:{file}" for file in files]
+            if after[name] == trees[name]:
+                landed.append(name)
+            elif not files and entry["result"] == "clean" and not same_hunks(
+                    diff(repo, trees[name], after[name]), diff(repo, base, target)):
                 entry["result"] = "merged"
-                continue
-            unmerged = index_git(repos[name], indexes[name], "ls-files", "-u", "-z").stdout
-            files = sorted({line.split("\t")[1] for line in unmerged.decode().split("\0") if line})
-            # A missing file fails before any merge starts.
-            error = merge.stderr.decode(errors="replace").strip().splitlines() or ["does not apply"]
-            conflicts += [f"{name}:{file}" for file in files] or [f"{name}: {error[0]}"]
-        if conflicts:
-            entry.update(result="conflict", files=conflicts)
+        if failures:
+            paths = {(name, path) for name, raw in patches.items() for path in patched_paths(raw)}
+            entry.update(result="conflict", files=failures, marked=after)
             earlier = [broken[path] for path in paths if path in broken]
             if earlier:
                 entry["follows"] = stages[min(earlier)]["name"]
             for path in paths:
                 broken.setdefault(path, position)
-            for name, raw in saved.items():
-                indexes[name].write_bytes(raw)
+        else:
+            if landed:
+                entry.update(result="landed", files=landed)
+            trees = {**trees, **after}
+            entry["trees"] = trees
+        pinned = {name: stage["trees"][name] for name in repos}
         results.append(entry)
-    trees = {name: index_git(repo, indexes[name], "write-tree").stdout.decode().strip()
-             for name, repo in repos.items()}
-    return results, trees
+    return results
+
+
+def write_series(series, repos, pins, revisions, results, read=read_patch):
+    """Save the stages before the first conflict or landed stage, on the new revisions.
+
+    Each patch keeps its header, with the credits and license notices. A stage
+    that conflicts is saved beside the series with its conflict markers.
+    """
+    def save(directory, file, name, after):
+        raw = read(file)
+        if name in repos:
+            raw = raw[:raw.index(b"diff --git")] + diff(repos[name], trees[name], after[name])
+        (directory / file).parent.mkdir(parents=True, exist_ok=True)
+        (directory / file).write_bytes(raw)
+
+    shutil.rmtree(series, ignore_errors=True)
+    series.mkdir(parents=True)
+    trees = {name: tree(repo, revisions[name]) for name, repo in repos.items()}
+    kept = []
+    for stage, entry in zip(pins["patches"], results):
+        if entry["result"] in ("conflict", "landed"):
+            for name in entry.get("marked", {}):
+                save(series / "conflict", stage["files"][name], name, entry["marked"])
+            break
+        for name, file in stage["files"].items():
+            save(series, file, name, entry["trees"])
+        trees = entry["trees"]
+        kept.append({**stage, "trees": {**stage["trees"], **trees}})
+    refreshed = {**pins, **{name: revisions[name] for name in repos}, "patches": kept}
+    (series / "pins.json").write_text(json.dumps(refreshed, indent=2) + "\n")
+    return len(kept)
 
 
 def changed_urls(changes, tests):
@@ -149,7 +248,7 @@ def saved_rows(found, index):
             for url, change in found if url in index]
 
 
-def survey(out, revisions):
+def survey(out, revisions, resolved=None):
     """Compare the pins with the given upstream revisions and collect the report."""
     stages = PINS["patches"]
     servo, stylo, wpt = out / "servo", out / "stylo", out / "wpt"
@@ -160,12 +259,9 @@ def survey(out, revisions):
     fetch(wpt, WPT, PINS["wpt"], revisions["wpt"], trees=True)
 
     repos = {"servo": servo, "stylo": stylo}
-    # The merge needs every blob the patches were written against.
-    pinned, trees = replay(repos, PINS, stages, out / "pinned")
-    if any(entry["result"] != "clean" for entry in pinned) or trees != {
-            name: stages[-1]["trees"][name] for name in repos}:
-        raise ValueError("The series does not apply to its own pins")
-    results, _ = replay(repos, revisions, stages, out / "upstream")
+    materialize(repos, PINS, out / "index")
+    results = replay(repos, PINS, revisions, out / "index", moved, resolved)
+    kept = write_series(out / "series", repos, PINS, revisions, results)
 
     changes = {name: changed(repo, PINS[name], revisions[name])
                for name, repo in {**repos, "wpt": wpt}.items()}
@@ -185,8 +281,10 @@ def survey(out, revisions):
         "crates": {key: {"pinned": CRATES[key].version, "upstream": versions,
                          "stages": sum(key in stage["files"] for stage in stages)}
                    for key, versions in moved.items()},
-        "stages": [{"position": position, **entry}
+        "stages": [{"position": position, **{key: value for key, value in entry.items()
+                                             if key not in ("trees", "marked")}}
                    for position, entry in enumerate(results, 1) if entry["result"] != "clean"],
+        "series": {"stages": kept, "conflict": (out / "series/conflict").exists()},
         "overlap": overlap,
         "expectations": saved_rows(expectation_changes(changes["servo"], tests), index),
         "tests": saved_rows(retested, index),
@@ -194,7 +292,8 @@ def survey(out, revisions):
     }
     affected = {row["url"] for key in ("expectations", "tests") for row in report[key]}
     affected.update(url for url, entries in index.items()
-                    if any(moved and touched.intersection(names) for names, _, _, moved in entries))
+                    if any(differs and touched.intersection(names)
+                           for names, _, _, differs in entries))
     return report, sorted(affected)
 
 
@@ -226,21 +325,33 @@ def render(report, affected, total):
         lines += [f"The Rust toolchain moved from `{old}` to `{new}`.", ""]
     for key, crate in report["crates"].items():
         lines += [f"`{CRATES[key].package}` {crate['pinned']} is no longer locked. Upstream has "
-                  f"{' and '.join(crate['upstream']) or 'dropped it'}. {crate['stages']:,} stages "
-                  "patch it and were not tried on the new version.", ""]
+                  f"{' and '.join(crate['upstream']) or 'dropped it'}. The {crate['stages']:,} "
+                  "stages that patch it were left out.", ""]
 
     stages = report["stages"]
-    conflicts = [stage for stage in stages if stage["result"] == "conflict"]
-    direct = [stage for stage in conflicts if "follows" not in stage]
+    count = Counter(stage["result"] for stage in stages)
+    direct = [stage for stage in stages if stage["result"] == "conflict" and "follows" not in stage]
     lines += [f"## The series on Servo `{heads['servo'][:10]}`", "",
               f"{total - len(stages):,} of {total:,} stages apply unchanged and "
-              f"{len(stages) - len(conflicts):,} need a three-way merge. {len(direct):,} conflict "
-              f"with upstream. {len(conflicts) - len(direct):,} more fail after them, on a file "
-              "that a conflicting stage left out.", ""]
-    if direct:
-        lines += table(("Position", "Stage", "Conflicts in"),
-                       [(str(stage["position"]), stage["name"], "<br>".join(stage["files"]))
-                        for stage in direct])
+              f"{count['merged']:,} need a three-way merge. " +
+              f"{count['resolved']:,} use a resolved patch. " * bool(count["resolved"]) +
+              f"Upstream already has {count['landed']:,}. " * bool(count["landed"]) +
+              f"{len(direct):,} conflict with upstream. {count['conflict'] - len(direct):,} more "
+              "fail after them, on a file that a conflicting stage left out.", ""]
+    for result, title in (("landed", "Already upstream in"), ("conflict", "Conflicts in")):
+        rows = [stage for stage in stages if stage["result"] == result and "follows" not in stage]
+        if rows:
+            lines += table(("Position", "Stage", title),
+                           [(str(stage["position"]), stage["name"], "<br>".join(stage["files"]))
+                            for stage in rows])
+    kept = report["series"]["stages"]
+    if kept == total:
+        lines += [f"`series` holds all {total:,} stages on the new revisions.", ""]
+    else:
+        stop = next(stage for stage in stages if stage["position"] == kept + 1)
+        lines += [f"`series` holds the first {kept:,} stages on the new revisions. It stops before "
+                  f"`{stop['name']}`." + " `series/conflict` holds that stage with its conflict "
+                  "markers." * report["series"]["conflict"], ""]
 
     rows = report["expectations"]
     if rows:
@@ -267,11 +378,13 @@ def main():
                         help="directory for the fetched sources and the report")
     parser.add_argument("--servo", help="Servo revision to try instead of main")
     parser.add_argument("--wpt", help="WPT revision to compare instead of master")
+    parser.add_argument("--resolved", type=Path,
+                        help="directory of patches to use in place of a stage's own, by file name")
     args = parser.parse_args()
     out = args.out.resolve()
     revisions = {name: getattr(args, name) or upstream(SOURCES.get(name, WPT), branch)
                  for name, branch in BRANCHES.items()}
-    report, affected = survey(out, revisions)
+    report, affected = survey(out, revisions, args.resolved and args.resolved.resolve())
     (out / "drift.json").write_text(json.dumps(report, indent=1) + "\n")
     (out / "affected.txt").write_text("".join(url + "\n" for url in affected))
     print(render(report, affected, len(PINS["patches"])), end="")
