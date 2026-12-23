@@ -7,7 +7,7 @@ They can, at little cost. The recommendation:
 * Set overrides **per top-level site**, and let one **page** use one set of values: the top-level document, all its frames and its dedicated workers.
 * Replace the separate preferences by one table with a file per switch. New switches then stop conflicting, with or without overrides.
 
-Two prototype patches apply to stage 1290, `dropwdframepaint`, in this order:
+Two prototype patches were built and tested on stage 1290, `dropwdframepaint`. They also apply after stage 1299, `opfssync`, but were not built there. Apply them in this order:
 
 1. [`shared-table.patch`](per-page-preferences/shared-table.patch) moves all 16 landed switches into the table. It is useful alone.
 2. [`site-overrides.patch`](per-page-preferences/site-overrides.patch) adds the overrides. Two switches use them: `compat_window_bars_enabled` in script and `compat_prefetch_default_src_enabled` in the network code. The other 14 still ignore them.
@@ -114,7 +114,7 @@ For workers, a build with [`trace.patch`](per-page-preferences/trace.patch) logs
 
 On 692 WPT pages, mostly about Content Security Policy, windows and workers, both builds gave the same result for every page and subtest: 479 pages and 9,193 subtests pass. No override was set there.
 
-The unit tests of the config crate pass. The network unit tests and the `crown` rooting lint have not finished yet.
+The unit tests of the config crate and the 19 service worker tests of the network crate pass. The `crown` rooting lint has not finished yet.
 
 ```sh
 python3 servo/notes/per-page-preferences/pages.py BINARY single

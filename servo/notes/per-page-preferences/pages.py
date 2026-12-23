@@ -1,5 +1,5 @@
 """Drive one servoshell over WebDriver with pages of several sites open at once."""
-import http.server, json, subprocess, sys, threading, time, urllib.request, socket, os, tempfile
+import http.server, json, os, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 binary, mode = sys.argv[1], sys.argv[2]
 A, B, C = '127.0.0.1', 'localhost', '127.0.0.2'
 hits = []
@@ -47,7 +47,11 @@ if mode == 'multi': args.append('--multiprocess')
 if os.environ.get('SITES', '1') == '1': args += ['--pref', f'site_compat_overrides={A} {OFF}']
 env = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
 log = open(os.environ.get('LOG', '/dev/null'), 'w')
-proc = subprocess.Popen(args + ['about:blank'], stdout=log, stderr=log, env=env)
+proc = subprocess.Popen(args + ['about:blank'], stdout=log, stderr=log, env=env, start_new_session=True)
+def stop():
+    try: os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError: pass
+    proc.wait()
 def call(method, path, body=None):
     r = urllib.request.Request(f'http://127.0.0.1:{wd}{path}', method=method, data=json.dumps(body or {}).encode() if method == 'POST' else None, headers={'Content-Type': 'application/json'})
     try:
@@ -88,7 +92,7 @@ try:
         quote = lambda x: urllib.request.quote(x, safe='')
         tab(u(A) + '?workers=A'); tab(u(B) + '?workers=B')
         tab(u(A) + '?frame=' + quote(u(B) + '?workers=BinA')); tab(u(B) + '?frame=' + quote(u(A) + '?workers=AinB'))
-        time.sleep(8); proc.kill(); proc.wait(); log.close()
+        time.sleep(8); stop(); log.close()
         seen = {}
         for line in open(os.environ['LOG']):
             if line.startswith('TRACE ') and '/hit?' in line:
@@ -152,5 +156,5 @@ try:
         check('and back', probe(), ON)
         switch(b); check('B, overridden, does not follow it', probe(), OFF_)
 finally:
-    proc.kill(); server.shutdown()
+    stop(); server.shutdown()
 print('ALL OK' if ok else 'FAILURES'); sys.exit(not ok)
