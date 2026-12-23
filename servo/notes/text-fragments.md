@@ -46,4 +46,4 @@ The rule for the same document is one of three deliberate differences. The other
 
 ## Borrowed entries
 
-`hiddenuntilfound` and `skippedfocus` come from the content visibility branch, `revealancestors` from the focus branch and `noopenergroup` from the opener policy branch. They are here so this set can be measured alone. When one of those lands first, drop the copy here and measure again.
+`hiddenuntilfound` and `skippedfocus` come from the content visibility branch, `revealancestors` from the focus branch and `noopenergroup` from the opener policy branch. Keep one copy of each. If this set lands first, those branches drop theirs.
