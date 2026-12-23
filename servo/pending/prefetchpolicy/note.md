@@ -1,1 +1,0 @@
-**Check prefetches against the policy.** No policy blocked a prefetch. The URL must now match `default-src` or another directive that controls fetches, also after a redirect. [Details](notes/csp-violation-reports.md#prefetches).
