@@ -29,7 +29,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 
 `textfragments` adds three. On its 46 pages, 21 assertions stop passing with all three off.
 
-`compatworkers` adds the service worker, `blob:` and credential ones. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build. With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
+`compatworkers` adds the service worker, `blob:` and credential ones. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build ([results](../pending/compatworkers/focused.json.gz)). With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
 
 `blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
 
