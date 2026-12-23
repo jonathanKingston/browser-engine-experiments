@@ -503,3 +503,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [compositionevent](focused/compositionevent.json.gz) on `rtcdatachannels` (recorded trees) | 183 / 243 (75.31%) | 184 / 243 (75.72%) | 1 | 0 | 1 | 0 | 22 | 0 | 0 | 0 |
 | [imagenullsource](focused/imagenullsource.json.gz) on `largestpaintsource` (recorded trees) | 198 / 268 (73.88%) | 199 / 268 (74.25%) | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 0 |
 | [sharedviews – atomics](focused/atomics.json.gz) on `rtcdatachannels` (recorded trees) | 5,113 / 6,971 (73.35%) | 5,249 / 6,971 (75.30%) | 136 | 0 | 123 | 0 | 497 | 5 | 0 | 0 |
+| [compatprefs](focused/compatprefs.json.gz) | 249 / 279 (89.25%) | 249 / 279 (89.25%) | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
+| [svgimagesize](focused/svgimagesize.json.gz) | 63 / 109 (57.80%) | 63 / 109 (57.80%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
