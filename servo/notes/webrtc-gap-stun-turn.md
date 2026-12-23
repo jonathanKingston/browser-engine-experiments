@@ -42,11 +42,16 @@ The same checks ran in pages of a full build, headless on Linux x86_64:
 | Candidates with a STUN and a TURN server | Host | Host, server-reflexive and relayed, with no local address |
 | Relay only on both sides, over UDP and over TCP | Fails | Connects through the server and delivers a message |
 | `setConfiguration()` with a STUN server, then an ICE restart | Host | Host and server-reflexive |
+| Four servers whose names do not exist | No event | Four events, with null `address` and `port` |
 | `webrtc 'block'`, with servers, `setConfiguration()`, relay only and `restartIce()` | No packet to the server | No packet to the server |
 
-[The 430 WebRTC pages](../results/controls/rtciceservers-libwebrtc.json.gz) of WPT gave the same results for `rtcdtlsrole` and `rtciceservers`, both with libwebrtc: 105 pages, 1,593 of 3,577 assertions, 15 timeouts and no crashes. None of them has a server.
+[The 430 WebRTC pages](../results/controls/rtciceservers-libwebrtc.json.gz) of WPT gave the same results for `rtcdtlsrole` and `rtciceservers`, both with libwebrtc: 105 pages, 1,593 of 3,577 assertions, 15 timeouts and no crashes. Most of them have no servers or only check the configuration. The one about failing servers needs `addTrack()`.
 
-The default build and `rtcicecandidateerror` are still being measured with WPT.
+[With `rtcicecandidateerror`](../results/controls/rtcicecandidateerror-libwebrtc.json.gz), they gain the two assertions about `onicecandidateerror` in `idlharness.https.window.html`. That run lost `protocol/candidate-exchange.https.html?interop-2026`, which is intermittent: the state sometimes reaches `completed` before the page looks. In 40 repeats of each build, it failed 8 times for `rtcdtlsrole`, 3 for `rtciceservers` and never for `rtcicecandidateerror`.
+
+The default build was measured before and after both entries. It passes 103 pages each time, gains the same two assertions and loses none.
+
+`RTCPeerConnection-onicecandidateerror.https.html` fails until `addTrack()` works. After that, its first case will still fail, because it expects an address whenever the port is not 0, and both are null here. The second case lists four servers. A page with the same servers but a data channel got exactly the URLs that it expects.
 
 ## Landing
 
@@ -68,7 +73,7 @@ This repeats what libwebrtc has, so it is only worth it if `rtc` stays the defau
 ## Known gaps
 
 * `stuns` servers are ignored, because libwebrtc would use them without encryption.
-* A relay does not connect to a peer that only has a `.local` name, as in Chromium. libwebrtc will not tell the server that address. The peer needs a server, too.
+* A relay does not connect to a peer that only has a `.local` name, because libwebrtc will not tell the server that address. The peer needs a server, too.
 * TURN over TLS refuses a server with a self-signed certificate, and reports an error. A server with a trusted certificate has not been tried. libwebrtc has its own list of roots, so certificates that Servo was told to trust do not count.
 * libwebrtc skips TURN servers on some ports, such as port 1, without an `icecandidateerror`.
 * Two entries for the same TURN server over UDP with different credentials share a socket. The second got no candidate, and gathering had not ended after eleven seconds.
