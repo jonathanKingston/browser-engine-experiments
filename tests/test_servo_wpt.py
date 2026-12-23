@@ -11,7 +11,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from servo_score import PINS
-from servo_wpt import WPT_PREFS, stage_prefs
+from servo_wpt import WPT_PREFS, dual_stack, stage_prefs
 
 
 # The runner changes directory, environment and sys.path, so start it in its own process.
@@ -23,15 +23,19 @@ import setup
 setup.check_wpt = lambda wpt, revision, full: wpt
 replay_servo_harness.check_harness = lambda wpt, revision, name: wpt
 import servo_wpt
+ipv6 = sys.argv.pop(1) == "ipv6"
+servo_wpt.dual_stack = lambda: ipv6
 sys.exit(servo_wpt.main())
 """
 WPTRUNNER = """
 import json
+from webtransport.h3 import webtransport_h3_server
 from . import wpttest
 
 
 def main():
-    print(json.dumps(wpttest.get_run_info("metadata", product="servo")))
+    print(json.dumps([wpttest.get_run_info("metadata", product="servo"),
+                      webtransport_h3_server._connect_to_server.__name__]))
 """
 
 
@@ -67,12 +71,14 @@ class ServoWptTest(unittest.TestCase):
 
 
 class RunInfoTest(unittest.TestCase):
-    def run_info(self, *extra):
+    def start(self, *extra, ipv6=True):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             files = {
                 "out/servo/target/release/base": "", "urls.txt": "/a.html\n",
                 "wpt/tools/localpaths.py": "", "wpt/wptrunner/__init__.py": "",
+                "wpt/tools/webtransport/h3/webtransport_h3_server.py":
+                    "async def _connect_to_server(host, port):\n    pass\n",
                 "wpt/wptrunner/browsers/__init__.py": "",
                 "wpt/wptrunner/browsers/servo.py": "class ServoBrowser:\n    pass\n",
                 "wpt/wptrunner/wptrunner.py": WPTRUNNER,
@@ -85,7 +91,8 @@ class RunInfoTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
             done = subprocess.run(
-                [sys.executable, "-c", START, ROOT / "scripts", "--out", root / "out", "--wpt", root / "wpt",
+                [sys.executable, "-c", START, ROOT / "scripts", "ipv6" if ipv6 else "ipv4",
+                 "--out", root / "out", "--wpt", root / "wpt",
                  "--stage", "base", "--urls", root / "urls.txt", "--report", root / "report.json", *extra],
                 capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -93,8 +100,16 @@ class RunInfoTest(unittest.TestCase):
 
     def test_reports_record_the_wpt_pin_and_harness(self):
         expected = {"product": "servo", "revision": PINS["wpt"]}
-        self.assertEqual(self.run_info(), expected)
-        self.assertEqual(self.run_info("--harness", "h2flow"), {**expected, "harness": "h2flow"})
+        self.assertEqual(self.start()[0], expected)
+        self.assertEqual(self.start("--harness", "h2flow")[0], {**expected, "harness": "h2flow"})
+
+    def test_the_http3_check_only_changes_without_ipv6(self):
+        self.assertEqual(self.start()[1], "_connect_to_server")
+        self.assertEqual(self.start(ipv6=False)[1], "connect_over_ipv4")
+
+    def test_a_kernel_without_ipv6_is_not_dual_stack(self):
+        with patch("socket.socket", side_effect=OSError(97, "Address family not supported")):
+            self.assertFalse(dual_stack())
 
 
 if __name__ == "__main__":
