@@ -1,0 +1,1 @@
+**Prefer the computed transform in inline SVG.** A CSS transform replaces the attribute in the serialized image, and an unset one still leaves the attribute alone. Drop when upstream Servo paints SVG elements itself.

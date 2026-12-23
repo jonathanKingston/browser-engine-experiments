@@ -13,7 +13,7 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 | 1180 `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
 | `sandboxedblob` | Mixed Content: only a potentially trustworthy URL may load, and an opaque origin is not | Loads a `blob:` URL with an opaque origin, such as a worker of a sandboxed page | WPT | `compat_opaque_blob_enabled` |
 | `authentry` | Fetch: makes an authentication entry whatever the response is | Forgets credentials that the server answers with a 401 | Sending them again would only fail again | `compat_forget_refused_credentials_enabled` |
-| `gradientborderslices` (pending) | [CSS Backgrounds](https://drafts.csswg.org/css-backgrounds-3/#valdef-border-image-width-auto): `border-image-width: auto` uses the border width for an image without a natural size | Uses the slice size for gradients and colors | Blink and WebKit do, and a WPT page expects it | `compat_border_image_auto_width_enabled` |
+| `gradientborderslices` | [CSS Backgrounds](https://drafts.csswg.org/css-backgrounds-3/#valdef-border-image-width-auto): `border-image-width: auto` uses the border width for an image without a natural size | Uses the slice size for gradients and colors | Blink and WebKit do, and a WPT page expects it | `compat_border_image_auto_width_enabled` |
 
 `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 

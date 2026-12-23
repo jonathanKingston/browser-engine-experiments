@@ -1,0 +1,1 @@
+**Support `text-overflow`.** Replace the text that passes the end of a line with an ellipsis or a string when painting. Selection, hit testing and the scrollable area keep the whole text. The start of the line and atomic inlines are still clipped. The property is behind `layout_css_text_overflow_enabled`. Drop when upstream Servo has the property.
