@@ -11,7 +11,7 @@ import servo_sites
 from servo_sites import check, counts, encode, load, save, sites, summary, visit
 from servo_score import PINS
 
-# Stands in for servoshell: a WebDriver server that loads, times out, hangs or panics by URL.
+# Stands in for servoshell: a WebDriver server that loads, fails, times out, hangs or panics by URL.
 DRIVER = '''#!/usr/bin/env python3
 import http.server, json, os, sys, time
 class Driver(http.server.BaseHTTPRequestHandler):
@@ -29,6 +29,8 @@ class Driver(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/session":
             return self.answer(200, {"sessionId": "1"})
+        if self.path.endswith("/url"):
+            Driver.failure = "Connection refused" if "refused" in body["url"] else None
         if self.path.endswith("/url") and "panic" in body["url"]:
             print("thread 'Script' panicked at components/script/dom/node.rs:12:5:\\nindex 7 out of range",
                   file=sys.stderr, flush=True)
@@ -38,7 +40,8 @@ class Driver(http.server.BaseHTTPRequestHandler):
         if self.path.endswith("/url") and "hang" in body["url"]:
             time.sleep(30)
         if self.path.endswith("/execute/sync"):
-            return self.answer(200, {"elements": 3, "text": 40, "height": 600, "host": "site.example"})
+            return self.answer(200, {"elements": 3, "text": 40, "height": 600, "host": "site.example",
+                                     "failure": Driver.failure})
         self.answer(200, None)
     def log_message(self, *args):
         pass
@@ -57,7 +60,7 @@ def report(*rows):
 
 
 class SitesTests(unittest.TestCase):
-    def test_a_visit_ends_as_a_load_a_timeout_or_a_crash(self):
+    def test_a_visit_ends_as_a_load_an_error_a_timeout_or_a_crash(self):
         with tempfile.TemporaryDirectory() as temp:
             driver = Path(temp) / "servoshell"
             driver.write_text(DRIVER)
@@ -65,6 +68,9 @@ class SitesTests(unittest.TestCase):
             loaded = visit("servo", driver, "https://site.example/", 1)
             self.assertEqual({key: loaded[key] for key in ("status", "elements", "text", "host")},
                              {"status": "load", "elements": 3, "text": 40, "host": "site.example"})
+            # Servo's own page about a failed load isn't the site.
+            self.assertEqual(visit("servo", driver, "https://site.example/refused", 1),
+                             {"status": "error", "error": "Connection refused"})
             # A browser that enforces the limit still says what the page holds.
             self.assertEqual(visit("servo", driver, "https://site.example/slow", 1),
                              {"status": "timeout", "elements": 3, "text": 40, "height": 600, "host": "site.example"})
