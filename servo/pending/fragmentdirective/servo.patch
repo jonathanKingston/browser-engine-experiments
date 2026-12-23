@@ -1,0 +1,537 @@
+Subject: [PATCH] servo: Hide the fragment directive from script
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 5f63e9945f69da2d8e56f666bac3e410b4dfd217..bf40c09a53634393028135058b9b3b99832774bb 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1284,7 +1284,13 @@ pub async fn http_redirect_fetch(
+     assert!(response.return_internal);
+ 
+     // Step 3. Let locationURL be internalResponse’s location URL given request’s current URL’s fragment.
+-    let location_url = location_url_for_response(&response, request.current_url().fragment());
++    let mut location_url = location_url_for_response(&response, request.current_url().fragment());
++    // The script thread keeps the fragment directive of a navigation, outside its requests.
++    if request.mode == RequestMode::Navigate &&
++        let Some(Ok(location_url)) = &mut location_url
++    {
++        location_url.take_fragment_directive();
++    }
+     response.actual_response_mut().location_url = location_url.clone();
+ 
+     let location_url = match location_url {
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index de5229d5d85cfa09eda84c5d4404ccbc6f999ff7..55ecccc9a3dc97c4043c95e72ff1a8635e963fa3 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -98,7 +98,7 @@ use style::stylesheets::{Origin, OriginSet, Stylesheet};
+ use style::stylist::Stylist;
+ use stylo_atoms::Atom;
+ use time::Duration as TimeDuration;
+-use url::{Host, Position};
++use url::Host;
+ use webrender_api::ExternalScrollId;
+ use webrender_api::units::LayoutVector2D;
+ 
+@@ -182,6 +182,7 @@ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::execcommand::basecommand::{CommandName, DefaultSingleLineContainerName};
+ use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+ use crate::dom::focusevent::FocusEvent;
++use crate::dom::fragmentdirective::FragmentDirective;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::hashchangeevent::HashChangeEvent;
+ use crate::dom::history::History;
+@@ -701,6 +702,11 @@ pub(crate) struct Document {
+     has_pending_animated_image_update: Cell<bool>,
+     /// <https://w3c.github.io/slection-api/#dfn-selection>
+     selection: MutNullableDom<Selection>,
++    /// The [`FragmentDirective`] script uses to detect support for text fragments.
++    fragment_directive_object: MutNullableDom<FragmentDirective>,
++    /// The fragment directive of the active session history entry, which is not part of `url`.
++    /// <https://wicg.github.io/scroll-to-text-fragment/#extracting-the-fragment-directive>
++    fragment_directive: DomRefCell<Option<String>>,
+     /// A timeline for animations which is used for synchronizing animations.
+     /// <https://drafts.csswg.org/web-animations/#timeline>
+     timeline: Dom<DocumentTimeline>,
+@@ -1456,10 +1462,21 @@ impl Document {
+         self.url.borrow().clone()
+     }
+ 
+-    pub(crate) fn set_url(&self, url: ServoUrl) {
++    /// Set the URL, without any fragment directive, which is kept for the session history entry.
++    pub(crate) fn set_url(&self, mut url: ServoUrl) {
++        *self.fragment_directive.borrow_mut() = url.take_fragment_directive();
+         *self.url.borrow_mut() = url;
+     }
+ 
++    /// The URL of the active session history entry. Script must not see its fragment directive.
++    pub(crate) fn url_with_fragment_directive(&self) -> ServoUrl {
++        let mut url = self.url();
++        if let Some(directive) = &*self.fragment_directive.borrow() {
++            url.append_fragment_directive(directive);
++        }
++        url
++    }
++
+     pub(crate) fn about_base_url(&self) -> Option<ServoUrl> {
+         self.about_base_url.borrow().clone()
+     }
+@@ -2719,9 +2736,8 @@ impl Document {
+         // to fire an event named hashchange at document's relevant global object, using HashChangeEvent,
+         // with the oldURL attribute initialized to the serialization of oldURL
+         // and the newURL attribute initialized to the serialization of entry's URL.
+-        if old_url.as_url()[Position::BeforeFragment..] !=
+-            new_url.as_url()[Position::BeforeFragment..]
+-        {
++        // A missing fragment is not equal to an empty one.
++        if old_url.fragment() != new_url.fragment() {
+             self.queue_hashchange(old_url.to_string(), new_url.to_string());
+         }
+     }
+@@ -5133,6 +5149,8 @@ impl Document {
+             dirty_canvases: DomRefCell::new(Default::default()),
+             has_pending_animated_image_update: Cell::new(false),
+             selection: MutNullableDom::new(None),
++            fragment_directive_object: Default::default(),
++            fragment_directive: Default::default(),
+             timeline: Dom::from_ref(timeline),
+             animation_manager: AnimationManager::new(),
+             dirty_root: Default::default(),
+@@ -8555,6 +8573,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+     fn Timeline(&self) -> DomRoot<DocumentTimeline> {
+         self.timeline.as_rooted()
+     }
++
++    /// <https://wicg.github.io/scroll-to-text-fragment/#dom-document-fragmentdirective>
++    fn FragmentDirective(&self, cx: &mut JSContext) -> DomRoot<FragmentDirective> {
++        self.fragment_directive_object
++            .or_init(|| FragmentDirective::new(cx, &self.window))
++    }
+ }
+ 
+ fn update_with_current_instant(marker: &Cell<Option<CrossProcessInstant>>) {
+diff --git a/components/script/dom/document/fragmentdirective.rs b/components/script/dom/document/fragmentdirective.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d53bb657df560f7c8cc8ed17cf37bf47650e1a1
+--- /dev/null
++++ b/components/script/dom/document/fragmentdirective.rs
+@@ -0,0 +1,28 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::window::Window;
++
++/// <https://wicg.github.io/scroll-to-text-fragment/#fragmentdirective>
++#[dom_struct]
++pub(crate) struct FragmentDirective {
++    reflector_: Reflector,
++}
++
++impl FragmentDirective {
++    pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++            }),
++            window,
++        )
++    }
++}
+diff --git a/components/script/dom/document/mod.rs b/components/script/dom/document/mod.rs
+index 102a288efb658ef30c7a1913dfa12abe64ef7360..b1538c32bb2169787b98e46d0b056c9a2696b7f2 100644
+--- a/components/script/dom/document/mod.rs
++++ b/components/script/dom/document/mod.rs
+@@ -17,6 +17,7 @@ pub(crate) mod domparser;
+ pub(crate) mod editing;
+ pub(crate) mod favicon;
+ pub(crate) mod focus;
++pub(crate) mod fragmentdirective;
+ mod iframe_collection;
+ mod interactive_element_command;
+ mod tree_ordered_index_map;
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index 44012f6b847d084d56db62b68a6f60df639dec71..ee2840ccd0dc9dbe8bd49bf43a7dd54de714b662 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -118,7 +118,7 @@ impl History {
+         &self,
+         cx: &mut JSContext,
+         state_id: Option<HistoryStateId>,
+-        url: ServoUrl,
++        mut url: ServoUrl,
+         traversal_id: Option<TraversalId>,
+     ) {
+         let event = traversal_id.and_then(|id| self.navigation.take_traversal(id));
+@@ -132,6 +132,7 @@ impl History {
+         let document = self.window.Document();
+         let old_url = document.url();
+         document.set_url(url.clone());
++        url.take_fragment_directive();
+ 
+         // Step 6
+         let hash_changed = old_url.fragment() != url.fragment();
+@@ -407,10 +408,16 @@ impl History {
+     pub(super) fn commit_history_state(
+         &self,
+         cx: &mut JSContext,
+-        new_url: ServoUrl,
++        mut new_url: ServoUrl,
+         replace: bool,
+         serialized_data: StructuredSerializedData,
+     ) {
++        // Script cannot see the fragment directive, so it cannot know to keep it.
++        let document = self.window.Document();
++        if new_url == document.url() {
++            new_url = document.url_with_fragment_directive();
++        }
++
+         // Step 8
+         let behavior = if replace {
+             PushOrReplace::Replace
+@@ -441,7 +448,7 @@ impl History {
+         // https://github.com/servo/servo/issues/19156
+ 
+         // Step 10
+-        self.window.Document().set_url(new_url.clone());
++        document.set_url(new_url.clone());
+ 
+         // Step 11
+         rooted!(&in(cx) let mut state = UndefinedValue());
+diff --git a/components/script/dom/window/location.rs b/components/script/dom/window/location.rs
+index d539bb4b8041645f26d5b19d1f328e6e786a4a1c..dad4413a92392a2ea3e9f7c1a7708be85670f317 100644
+--- a/components/script/dom/window/location.rs
++++ b/components/script/dom/window/location.rs
+@@ -330,7 +330,7 @@ impl Location {
+         // > be reloaded through a user interface element, the user agent should
+         // > navigate the browsing context to the same resource as that
+         // > `Document`, with `historyHandling` set to "reload".
+-        let url = window.get_url();
++        let url = window.Document().url_with_fragment_directive();
+         self.navigate(
+             cx,
+             window,
+@@ -359,7 +359,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
+     /// <https://html.spec.whatwg.org/multipage/#dom-location-reload>
+     fn Reload(&self, cx: &mut JSContext) -> ErrorResult {
+         let window = self.window.same_origin_window()?;
+-        let url = self.get_url_if_same_origin()?;
++        let url = window.Document().url_with_fragment_directive();
+         self.navigate(
+             cx,
+             window,
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 2986a52c4b067960a38c72d2656de1a34253e1b9..f406a5f30e7bf58fd71f554ae1a889d120f607c7 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -532,6 +532,8 @@ impl NavigationHistory {
+             None
+         };
+         let current_url = window.Document().url();
++        let mut url_without_directive = url.clone();
++        url_without_directive.take_fragment_directive();
+         let destination =
+             NavigationDestination::new(cx, window, url.clone(), None, state, same_document);
+         let event = NavigateEvent::new(
+@@ -540,7 +542,8 @@ impl NavigationHistory {
+             navigation_type,
+             &destination,
+             History::can_have_url_rewritten(&current_url, url),
+-            matches!(kind, NavigationKind::Fragment) && current_url.fragment() != url.fragment(),
++            matches!(kind, NavigationKind::Fragment) &&
++                current_url.fragment() != url_without_directive.fragment(),
+             source,
+         );
+         if !navigation.dispatch_navigate(cx, &event) {
+@@ -2044,10 +2047,10 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+                 Err(error) => return self.early_error(cx, error),
+             }
+         };
+-        let url = self.global().as_window().Document().url();
++        let document = self.global().as_window().Document();
+         self.navigate_or_reload(
+             cx,
+-            url,
++            document.url_with_fragment_directive(),
+             HistoryBehavior::Replace,
+             true,
+             state,
+diff --git a/components/script/dom/window/navigationdestination.rs b/components/script/dom/window/navigationdestination.rs
+index 334211604d86a5648461254c4edf3d226959ba29..7086e37bdaaa474da7f0adde11d8af2b4c1f16d4 100644
+--- a/components/script/dom/window/navigationdestination.rs
++++ b/components/script/dom/window/navigationdestination.rs
+@@ -76,6 +76,7 @@ impl NavigationDestination {
+         self.entry.as_deref() == Some(entry)
+     }
+ 
++    /// The URL including any fragment directive.
+     pub(super) fn url(&self) -> ServoUrl {
+         self.url.borrow().clone()
+     }
+@@ -91,7 +92,9 @@ impl NavigationDestination {
+ impl NavigationDestinationMethods<crate::DomTypeHolder> for NavigationDestination {
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigationdestination-url>
+     fn Url(&self) -> USVString {
+-        USVString(self.url.borrow().to_string())
++        let mut url = self.url();
++        url.take_fragment_directive();
++        USVString(url.to_string())
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-navigationdestination-key>
+diff --git a/components/script/dom/window/navigationhistoryentry.rs b/components/script/dom/window/navigationhistoryentry.rs
+index 7c0bf5a297a87a3ae4e0da2880e7ed80f195f840..de70127a713a3eee7e1483c3b16f7ff34e98089f 100644
+--- a/components/script/dom/window/navigationhistoryentry.rs
++++ b/components/script/dom/window/navigationhistoryentry.rs
+@@ -88,11 +88,14 @@ impl NavigationHistoryEntry {
+     pub(super) fn new(
+         cx: &mut JSContext,
+         window: &Window,
+-        url: Option<ServoUrl>,
++        mut url: Option<ServoUrl>,
+         index: i64,
+         data: EntryData,
+         same_document: bool,
+     ) -> DomRoot<Self> {
++        if let Some(url) = &mut url {
++            url.take_fragment_directive();
++        }
+         reflect_dom_object(
+             cx,
+             Box::new(Self {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index f7e033dbf4754c8d75ccf1b2031ffa85c9231553..a3131faecab428512a0699b5719aff1c6d1cbc05 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3692,9 +3692,18 @@ impl ScriptThread {
+             pipeline_id: incomplete.pipeline_id,
+         };
+ 
+-        let final_url = metadata.final_url.clone();
+-        let _ = script_to_constellation_chan
+-            .send(ScriptToConstellationMessage::SetFinalUrl(final_url.clone()));
++        let mut final_url = metadata.final_url.clone();
++        // A response from a service worker can have a directive of its own.
++        let fragment_directive = final_url
++            .take_fragment_directive()
++            .or_else(|| incomplete.fragment_directive.clone());
++        let mut history_url = final_url.clone();
++        if let Some(directive) = &fragment_directive {
++            history_url.append_fragment_directive(directive);
++        }
++        let _ = script_to_constellation_chan.send(ScriptToConstellationMessage::SetFinalUrl(
++            history_url.clone(),
++        ));
+ 
+         debug!(
+             "ScriptThread: loading {} on pipeline {:?}",
+@@ -3884,6 +3893,7 @@ impl ScriptThread {
+         //   navigation start time set to navigationParams's response's timing
+         //   info's start time.
+         document.set_navigation_start(incomplete.navigation_start);
++        document.set_url(history_url);
+         if incomplete.load_data.is_object_container {
+             document.mark_object_container();
+         }
+@@ -4523,6 +4533,15 @@ impl ScriptThread {
+             incomplete_load.reserved_client_id = ServiceWorkerClientId::new();
+         }
+ 
++        // A location without a fragment already has the fragment of the last request. Then the
++        // fragment directive also stays the same.
++        if let Some(Ok(mut location_url)) = metadata.location_url.clone() {
++            let directive = location_url.take_fragment_directive();
++            if directive.is_some() || location_url.fragment() != metadata.final_url.fragment() {
++                incomplete_load.fragment_directive = directive;
++            }
++        }
++
+         let mut request_builder = incomplete_load.request_builder();
+         request_builder.referrer = metadata
+             .referrer
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index a117a3cdf6d246a265ae5e9e10ccdd33a8c252c6..e77f8d800eebb39f0c0e871bde3e70ecf780d8e4 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -232,14 +232,18 @@ pub(crate) struct InProgressLoad {
+     pub(crate) target_snapshot_params: TargetSnapshotParams,
+     /// Name of this iframe, if any
+     pub(crate) frame_name: Option<String>,
++    /// The fragment directive of the document's session history entry. It is not part of the URL
++    /// in the [`LoadData`], so requests and service workers do not see it.
++    pub(crate) fragment_directive: Option<String>,
+ }
+ 
+ impl InProgressLoad {
+     /// Create a new InProgressLoad object.
+     pub(crate) fn new(
+-        new_pipeline_info: NewPipelineInfo,
++        mut new_pipeline_info: NewPipelineInfo,
+         webview_state: Rc<WebViewState>,
+     ) -> InProgressLoad {
++        let fragment_directive = new_pipeline_info.load_data.url.take_fragment_directive();
+         let url = new_pipeline_info.load_data.url.clone();
+ 
+         InProgressLoad {
+@@ -259,6 +263,7 @@ impl InProgressLoad {
+             user_content_manager_id: new_pipeline_info.user_content_manager_id,
+             target_snapshot_params: new_pipeline_info.target_snapshot_params,
+             frame_name: new_pipeline_info.frame_name,
++            fragment_directive,
+         }
+     }
+ 
+@@ -418,7 +423,9 @@ fn navigate_to_fragment(
+     }
+     // Step 14. Update document for history step application given navigable's active document,
+     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
+-    doc.update_document_for_history_step_application(cx, &old_url, url);
++    let mut url = url.clone();
++    url.take_fragment_directive();
++    doc.update_document_for_history_step_application(cx, &old_url, &url);
+     // Step 15. Scroll to the fragment given navigable's active document.
+     let Some(fragment) = url.fragment() else {
+         unreachable!("Must always have a fragment");
+@@ -444,7 +451,7 @@ pub(crate) fn resolve_history_handling(
+         return history_handling;
+     }
+     if let LoadOrigin::Script(initiator) = &load_data.load_origin &&
+-        load_data.url == document.url() &&
++        load_data.url == document.url_with_fragment_directive() &&
+         initiator.same_origin(&*document.origin())
+     {
+         NavigationHistoryBehavior::Replace
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index a8c5fa13629840ee5dc583eef98cdf3b7ef5adba..f56c12e1d8bc6bef579b002a63807181ca1b5627 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -416,6 +416,7 @@ DOMInterfaces = {
+         'ExecCommand',
+         'Fonts',
+         'Forms',
++        'FragmentDirective',
+         'GetAnimations',
+         'GetCustomElementRegistry',
+         'GetElementsByClassName',
+diff --git a/components/script_bindings/webidls/FragmentDirective.webidl b/components/script_bindings/webidls/FragmentDirective.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..b97c78a341e060efeea191386f0db7d30632bad6
+--- /dev/null
++++ b/components/script_bindings/webidls/FragmentDirective.webidl
+@@ -0,0 +1,12 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://wicg.github.io/scroll-to-text-fragment/#feature-detectability
++[Exposed=Window]
++interface FragmentDirective {
++};
++
++partial interface Document {
++  [SameObject] readonly attribute FragmentDirective fragmentDirective;
++};
+diff --git a/components/url/lib.rs b/components/url/lib.rs
+index b0e3d3bc114ae744a4cb6001381a09b643f56417..5cf3019cf4cc293dcc592f1d5447e1ba11d9bd43 100644
+--- a/components/url/lib.rs
++++ b/components/url/lib.rs
+@@ -27,6 +27,9 @@ pub use crate::origin::{ImmutableOrigin, MutableOrigin, OpaqueOrigin, OriginSnap
+ 
+ const DATA_URL_DISPLAY_LENGTH: usize = 40;
+ 
++/// <https://wicg.github.io/scroll-to-text-fragment/#fragment-directive-delimiter>
++const FRAGMENT_DIRECTIVE_DELIMITER: &str = ":~:";
++
+ #[derive(Debug)]
+ pub enum UrlError {
+     SetUsername,
+@@ -154,6 +157,22 @@ impl ServoUrl {
+         self.as_mut_url().set_fragment(fragment)
+     }
+ 
++    /// Remove the part of the fragment that is only for the user agent, and return it.
++    /// <https://wicg.github.io/scroll-to-text-fragment/#remove-the-fragment-directive>
++    pub fn take_fragment_directive(&mut self) -> Option<String> {
++        let (fragment, directive) = self.fragment()?.split_once(FRAGMENT_DIRECTIVE_DELIMITER)?;
++        let (fragment, directive) = (fragment.to_owned(), directive.to_owned());
++        self.set_fragment(Some(&fragment));
++        Some(directive)
++    }
++
++    /// Put back a directive from [`Self::take_fragment_directive`].
++    pub fn append_fragment_directive(&mut self, directive: &str) {
++        let fragment = self.fragment().unwrap_or_default();
++        let fragment = format!("{fragment}{FRAGMENT_DIRECTIVE_DELIMITER}{directive}");
++        self.set_fragment(Some(&fragment));
++    }
++
+     pub fn username(&self) -> &str {
+         self.0.username()
+     }
+diff --git a/components/url/tests/main.rs b/components/url/tests/main.rs
+index d940e86b34214a1696ceb86e105123bccf210a0d..5ea026ce43a4a2e51c4015a6b598d9c3de049607 100644
+--- a/components/url/tests/main.rs
++++ b/components/url/tests/main.rs
+@@ -89,3 +89,45 @@ fn test_file_urls_are_potentially_trustworthy() {
+ 
+     assert!(url.origin().is_potentially_trustworthy())
+ }
++
++#[test]
++fn test_take_fragment_directive() {
++    let take = |url| {
++        let mut url = ServoUrl::from_str(url).unwrap();
++        let directive = url.take_fragment_directive();
++        (url.into_string(), directive)
++    };
++
++    assert_eq!(take("https://a.test/"), ("https://a.test/".into(), None));
++    assert_eq!(
++        take("https://a.test/#b"),
++        ("https://a.test/#b".into(), None)
++    );
++    // The delimiter is only special in the fragment.
++    assert_eq!(
++        take("https://a.test/?:~:text=c"),
++        ("https://a.test/?:~:text=c".into(), None)
++    );
++    assert_eq!(
++        take("https://a.test/#b:~:text=c"),
++        ("https://a.test/#b".into(), Some("text=c".into()))
++    );
++    assert_eq!(
++        take("https://a.test/#:~:"),
++        ("https://a.test/#".into(), Some("".into()))
++    );
++    // Only the first delimiter ends the fragment.
++    assert_eq!(
++        take("https://a.test/#b:~:text=c:~:text=%20d"),
++        (
++            "https://a.test/#b".into(),
++            Some("text=c:~:text=%20d".into())
++        )
++    );
++
++    let original = "https://a.test/#b%20c:~:text=%2Cd,e";
++    let mut url = ServoUrl::from_str(original).unwrap();
++    let directive = url.take_fragment_directive().unwrap();
++    url.append_fragment_directive(&directive);
++    assert_eq!(url.as_str(), original);
++}
+diff --git a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+index c9398abc1aaf58b375f5da09647b867e25dbabed..e9470e1f6b98e3a55fc422aab28691801f1519a0 100644
+--- a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
++++ b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+@@ -127,6 +127,7 @@ test_interfaces([
+   "FontFaceSetLoadEvent",
+   "FormData",
+   "FormDataEvent",
++  "FragmentDirective",
+   "GainNode",
+   "Gamepad",
+   "GamepadButton",

@@ -1,0 +1,1313 @@
+Subject: [PATCH] servo: Scroll to the text in a `#:~:text=` link
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 55205b4da4ad22c5cf6cd205876f3531c8f84a9d..0b6b8054b68ce20e51c7ec155d7c0a4f25d6cf97 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10107,6 +10107,7 @@ dependencies = [
+  "http",
+  "httparse",
+  "icu_locale_core",
++ "icu_segmenter",
+  "indexmap 2.14.2",
+  "ipc-channel",
+  "itertools 0.15.0",
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 2335a2652459fbe33f6bfda1c41b8a7ce7a9c3ff..d016c369f2da00ac68f55a133c00dc4f951caeac 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1962,6 +1962,17 @@ where
+                     );
+                 }
+             },
++            ScriptToConstellationMessage::HasOtherBrowsingContextsInGroup(response_sender) => {
++                let group = self.browsing_context_group_for_webview_id(&webview_id);
++                let result = group.is_none_or(|group| {
++                    self.webviews.iter().any(|(id, webview)| {
++                        *id != webview_id && Rc::ptr_eq(&webview.browsing_context_group(), &group)
++                    })
++                });
++                if let Err(e) = response_sender.send(result) {
++                    warn!("Sending reply about the browsing context group failed ({e:?}).");
++                }
++            },
+             ScriptToConstellationMessage::GetTopForBrowsingContext(
+                 browsing_context_id,
+                 response_sender,
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 514a5f9e9d056adf18c2474fd0deb6d38ab6b27c..8b4e9b600aa4a392b5014d8b3c7a2efec2aeb372 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -164,6 +164,9 @@ mod from_script {
+                 },
+                 Self::FocusRemoteBrowsingContext(..) => target!("FocusRemoteBrowsingContext"),
+                 Self::GetTopForBrowsingContext(..) => target!("GetTopForBrowsingContext"),
++                Self::HasOtherBrowsingContextsInGroup(..) => {
++                    target!("HasOtherBrowsingContextsInGroup")
++                },
+                 Self::GetBrowsingContextInfo(..) => target!("GetBrowsingContextInfo"),
+                 Self::GetDocumentOrigin(..) => target!("GetDocumentOrigin"),
+                 Self::IsCurrentlyFullyActive(..) => target!("IsCurrentlyFullyActive"),
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index bb7e769dd4a665e7dd68829a0f0f4213be9a8594..b5c074c629204b065856a7246ad66ad1b0820e66 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -3174,6 +3174,31 @@ impl TextFragment {
+             .sum()
+     }
+ 
++    /// The part of `rect`, the rectangle of this [`TextFragment`], that has the given characters.
++    pub(crate) fn range_rect(
++        &self,
++        rect: &PhysicalRect<Au>,
++        range: &Range<Utf32CodeUnits>,
++    ) -> PhysicalRect<Au> {
++        let corner = self.orientation.line_left_and_line_over_corner(rect);
++        let edge = |offset| {
++            corner +
++                self.orientation.line_right_advance_to_physical(
++                    self.inline_advance_of_selection_offset(offset),
++                )
++        };
++        let (start, end) = (edge(range.start), edge(range.end));
++        let mut result = *rect;
++        if self.orientation == TypesetOrientation::Horizontal {
++            result.origin.x = start.x.min(end.x);
++            result.size.width = (end.x - start.x).abs();
++        } else {
++            result.origin.y = start.y.min(end.y);
++            result.size.height = (end.y - start.y).abs();
++        }
++        result
++    }
++
+     /// Get the text selection rectangle given the inline start and inline end lengths in this
+     /// [`TextFragment`]. The `rect_for_block` argument is used to limit the rectangle in the block
+     /// direction, for instance so that it takes the entire line rect for non-empty selections.
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 37d3f1a5f15ad9d1f578000a72e7c69a32ce95c9..f4a01b70afad85c7994a3abe3940605df000a67f 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -51,7 +51,7 @@ use selectors::matching::ElementSelectorFlags;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::Epoch;
+ use servo_base::id::{PipelineId, WebViewId};
+-use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
++use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+ use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
+ use servo_config::pref;
+ use servo_url::ServoUrl;
+@@ -108,7 +108,7 @@ use crate::query::{
+     process_effective_overflow_query, process_node_scroll_area_request,
+     process_offset_parent_query, process_padding_request, process_resolved_font_style_query,
+     process_resolved_style_request, process_scroll_container_query,
+-    resolve_style_for_unstyled_node,
++    process_text_range_areas_request, resolve_style_for_unstyled_node,
+ };
+ use crate::selection::PositionInInlineFormattingContext;
+ use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
+@@ -806,6 +806,26 @@ impl Layout for LayoutThread {
+         })
+     }
+ 
++    #[servo_tracing::instrument(skip_all)]
++    fn query_text_range_areas(
++        &self,
++        node: TrustedNodeAddress,
++        range: RangeAny<Utf32CodeUnits>,
++    ) -> CSSPixelRectVec {
++        with_layout_state(|| {
++            let node = unsafe { ServoLayoutNode::new(&node) };
++            let stacking_context_tree = self.stacking_context_tree.borrow();
++            let stacking_context_tree = stacking_context_tree.as_ref()?;
++            Some(process_text_range_areas_request(
++                self,
++                stacking_context_tree,
++                node,
++                range,
++            ))
++        })
++        .unwrap_or_default()
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn query_text_segment(
+         &self,
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 9db17378e797240fa435cf3dd7df085dbaa26a57..dd63d5fed76a9dff6252727917ab9f2fa17253b9 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -21,7 +21,8 @@ use layout_api::{
+ use paint_api::display_list::ScrollTree;
+ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+-use servo_base::text::Utf32CodeUnits;
++use servo_base::id::ScrollTreeNodeId;
++use servo_base::text::{RangeAny, Utf32CodeUnits};
+ use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
+ use servo_url::ServoUrl;
+ use style::Zero;
+@@ -57,8 +58,8 @@ use crate::cell::RefOrAtomicRef;
+ use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
+ use crate::dom::NodeExt;
+ use crate::flow::inline::text_transform::TextTransformationIterator;
+-use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, FragmentTree, Tag};
+-use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
++use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, FragmentTree, Tag, TextFragment};
++use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides};
+ use crate::layout_impl::LayoutThread;
+ use crate::style_ext::ComputedValuesExt;
+ use crate::taffy::{SpecificTaffyGridInfo, subgrid_line_names};
+@@ -173,6 +174,117 @@ pub(crate) fn process_box_areas_request(
+     })
+ }
+ 
++/// The rectangles of a range of a text node. Text has no box of its own in the box tree, so
++/// find its fragments in those of the closest ancestor that has a box.
++#[expect(unsafe_code)]
++pub(crate) fn process_text_range_areas_request(
++    layout_thread: &LayoutThread,
++    stacking_context_tree: &StackingContextTree,
++    text_node: ServoLayoutNode<'_>,
++    range: RangeAny<Utf32CodeUnits>,
++) -> CSSPixelRectVec {
++    let mut ancestor = unsafe { text_node.dangerous_flat_tree_parent() };
++    while let Some(node) = ancestor {
++        let rects = stacking_context_tree.with_box_fragments(node, |fragments| {
++            // An ancestor with `display: contents` has no fragments.
++            if fragments.is_empty() {
++                return None;
++            }
++            let mut search = TextRangeSearch {
++                text_node: text_node.opaque(),
++                container: node.opaque(),
++                range,
++                scroll_tree: &stacking_context_tree.paint_info.scroll_tree,
++                rects: Default::default(),
++            };
++            for fragment in fragments {
++                if let Some(content_rect) =
++                    fragment.cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())
++                {
++                    search.visit_children(
++                        fragment,
++                        content_rect.origin,
++                        fragment.spatial_tree_node(),
++                    );
++                }
++            }
++            Some(search.rects)
++        });
++        if let Some(rects) = rects {
++            return rects;
++        }
++        ancestor = unsafe { node.dangerous_flat_tree_parent() };
++    }
++    Default::default()
++}
++
++struct TextRangeSearch<'a> {
++    text_node: OpaqueNode,
++    container: OpaqueNode,
++    range: RangeAny<Utf32CodeUnits>,
++    scroll_tree: &'a ScrollTree,
++    rects: CSSPixelRectVec,
++}
++
++impl TextRangeSearch<'_> {
++    fn visit_children(
++        &mut self,
++        fragment: &Fragment,
++        origin: PhysicalPoint<Au>,
++        spatial_tree_node: Option<ScrollTreeNodeId>,
++    ) {
++        let Some(children) = fragment.children() else {
++            return;
++        };
++        for child in children.iter() {
++            let Some(base) = child.base() else {
++                continue;
++            };
++            let rect = base.rect().translate(origin.to_vector());
++            if let Fragment::Text(text) = child {
++                if base.tag.is_some_and(|tag| {
++                    tag.node == self.text_node && tag.pseudo_element_chain.is_empty()
++                }) {
++                    self.add_text(text, rect, spatial_tree_node);
++                }
++                continue;
++            }
++            // Between the container and its text are only lines, anonymous boxes, and
++            // pseudo-elements such as `::first-letter`.
++            if base.tag.is_none_or(|tag| tag.node == self.container) {
++                self.visit_children(
++                    child,
++                    rect.origin,
++                    child.spatial_tree_node().or(spatial_tree_node),
++                );
++            }
++        }
++    }
++
++    fn add_text(
++        &mut self,
++        text: &TextFragment,
++        rect: PhysicalRect<Au>,
++        spatial_tree_node: Option<ScrollTreeNodeId>,
++    ) {
++        let range = text.run_data.map_dom_range_to_transformed_range(self.range);
++        let text_range = &text.character_range_in_dom_node;
++        if range.start >= text_range.end || range.end <= text_range.start {
++            return;
++        }
++        let Some(spatial_tree_node) = spatial_tree_node else {
++            return;
++        };
++        let transform = self
++            .scroll_tree
++            .cumulative_node_to_root_transform(spatial_tree_node);
++        self.rects.extend(transform_au_rectangle(
++            text.range_rect(&rect, &range),
++            transform,
++        ));
++    }
++}
++
+ pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<f32, CSSPixel> {
+     node.with_fragments(|fragments| {
+         fragments
+diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
+index a47eecdd50e94fbdb9f31be0916c8e5103165d66..ffa325c7abcc913d7958a82a85df79531188ffc1 100644
+--- a/components/script/Cargo.toml
++++ b/components/script/Cargo.toml
+@@ -88,6 +88,7 @@ http = { workspace = true }
+ httparse = { workspace = true }
+ hyper_serde = { workspace = true }
+ icu_locale_core = { workspace = true }
++icu_segmenter = { workspace = true }
+ indexmap = { workspace = true }
+ ipc-channel = { workspace = true }
+ itertools = { workspace = true }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 55ecccc9a3dc97c4043c95e72ff1a8635e963fa3..668004814361886861a44a501f38f73f3b49f43d 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -41,7 +41,7 @@ use js::jsapi::JSObject;
+ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+ use layout_api::{
+-    AccessibilityDamage, ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal,
++    AccessibilityDamage, ContainerTimingRecord, LCPCandidate, PendingRestyle, QueryMsg, ReflowGoal,
+     ReflowPhasesRun, ReflowStatistics, RestyleReason, ScrollContainerQueryFlags,
+     TrustedNodeAddress,
+ };
+@@ -80,7 +80,7 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, WebViewId};
+ use servo_base::{Epoch, generic_channel};
+ use servo_config::pref;
+ use servo_constellation_traits::{
+-    NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
++    LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
+ };
+ use servo_media::{ClientContextId, ServoMedia};
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+@@ -162,6 +162,7 @@ use crate::dom::document::accessibility_data::AccessibilityData;
+ use crate::dom::document::animation_manager::AnimationManager;
+ use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
+ use crate::dom::document::iframe_collection::IFrameCollection;
++use crate::dom::document::textdirective::{TextDirective, find_first_text_directive};
+ use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
+ use crate::dom::document::websocket::WebSocket;
+ use crate::dom::document_embedder_controls::DocumentEmbedderControls;
+@@ -707,6 +708,12 @@ pub(crate) struct Document {
+     /// The fragment directive of the active session history entry, which is not part of `url`.
+     /// <https://wicg.github.io/scroll-to-text-fragment/#extracting-the-fragment-directive>
+     fragment_directive: DomRefCell<Option<String>>,
++    /// The text directives to look for in the next scroll to the fragment. While the document
++    /// loads they stay here, because the text may not be there yet.
++    /// <https://wicg.github.io/scroll-to-text-fragment/#document-pending-text-directives>
++    pending_text_directives: DomRefCell<Vec<TextDirective>>,
++    /// <https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation>
++    text_directive_user_activation: Cell<bool>,
+     /// A timeline for animations which is used for synchronizing animations.
+     /// <https://drafts.csswg.org/web-animations/#timeline>
+     timeline: Dom<DocumentTimeline>,
+@@ -1468,6 +1475,82 @@ impl Document {
+         *self.url.borrow_mut() = url;
+     }
+ 
++    /// Whether the user took part in the navigation to this document and no text directive has
++    /// used that. A document that redirects from script passes this on to the next one.
++    pub(crate) fn take_text_directive_user_activation(&self) -> bool {
++        self.text_directive_user_activation.take()
++    }
++
++    /// Set the text directives for the next scroll to the fragment to those of the URL that was
++    /// just set, if the navigation to it is allowed to use them. They let the initiator of a
++    /// navigation learn whether some text is in the document, if it can observe the scroll.
++    /// <https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment>
++    pub(crate) fn update_text_directives(
++        &self,
++        load_origin: &LoadOrigin,
++        user_activation: bool,
++        same_document: bool,
++    ) {
++        let directives = self
++            .fragment_directive
++            .borrow()
++            .as_deref()
++            .map(TextDirective::parse_all)
++            .unwrap_or_default();
++        if directives.is_empty() {
++            self.pending_text_directives.borrow_mut().clear();
++            self.text_directive_user_activation
++                .set(user_activation || self.text_directive_user_activation.get());
++            return;
++        }
++        self.text_directive_user_activation.set(false);
++        let allowed = self.allows_text_directives(load_origin, user_activation, same_document);
++        *self.pending_text_directives.borrow_mut() = if allowed { directives } else { vec![] };
++    }
++
++    pub(crate) fn clear_text_directives(&self) {
++        self.pending_text_directives.borrow_mut().clear();
++    }
++
++    /// <https://wicg.github.io/scroll-to-text-fragment/#check-if-a-text-directive-can-be-scrolled>
++    fn allows_text_directives(
++        &self,
++        load_origin: &LoadOrigin,
++        user_activation: bool,
++        same_document: bool,
++    ) -> bool {
++        // Other types can have contents that the initiator has some control over.
++        if !self.content_type.matches("text", "html") && !self.content_type.matches("text", "plain")
++        {
++            return false;
++        }
++        let same_origin = match load_origin {
++            // From the address bar or similar.
++            LoadOrigin::Constellation | LoadOrigin::WebDriver => return true,
++            LoadOrigin::Script(initiator) => initiator.same_origin(&*self.origin()),
++        };
++        // A script of the same origin can already read the text, so it cannot learn anything. A
++        // frame of another origin stays in the document, where it can observe the scroll.
++        if same_document {
++            return same_origin;
++        }
++        if !user_activation || !self.window.is_top_level() {
++            return false;
++        }
++        same_origin || !self.has_other_browsing_contexts_in_group()
++    }
++
++    /// Whether another window can have a reference to the window of this document.
++    fn has_other_browsing_contexts_in_group(&self) -> bool {
++        let Some((sender, receiver)) = generic_channel::channel() else {
++            return true;
++        };
++        self.window.send_to_constellation(
++            ScriptToConstellationMessage::HasOtherBrowsingContextsInGroup(sender),
++        );
++        receiver.recv().unwrap_or(true)
++    }
++
+     /// The URL of the active session history entry. Script must not see its fragment directive.
+     pub(crate) fn url_with_fragment_directive(&self) -> ServoUrl {
+         let mut url = self.url();
+@@ -1752,6 +1835,11 @@ impl Document {
+     /// <https://html.spec.whatwg.org/multipage/#scroll-to-the-fragment-identifier>
+     /// Returns whether the document had an indicated part, including its top.
+     pub(crate) fn scroll_to_the_fragment(&self, cx: &mut JSContext, fragment: &str) -> bool {
++        // The indicated part of a document can also be the text that matches a text directive.
++        if self.scroll_to_pending_text_directives(cx) {
++            return true;
++        }
++
+         // Step 1. If document's indicated part is null, then set document's target element to null.
+         //
+         // > For an HTML document document, its indicated part is the result of
+@@ -1806,6 +1894,57 @@ impl Document {
+         true
+     }
+ 
++    /// Scroll to the first match of the text directives. Returns whether there was a match.
++    /// <https://wicg.github.io/scroll-to-text-fragment/#navigating-to-text-fragment>
++    fn scroll_to_pending_text_directives(&self, cx: &mut JSContext) -> bool {
++        let text_directives = if self.completely_loaded() {
++            self.pending_text_directives.take()
++        } else {
++            self.pending_text_directives.borrow().clone()
++        };
++        if text_directives.is_empty() {
++            return false;
++        }
++        self.window.layout_reflow(cx, QueryMsg::StyleQuery);
++        let Some((first, last)) =
++            find_first_text_directive(self.upcast(), &text_directives, cx.no_gc())
++        else {
++            return false;
++        };
++
++        // The target is the first element that contains the whole match.
++        let last_node = last.node.upcast::<Node>();
++        let Some(target) = first
++            .node
++            .upcast::<Node>()
++            .inclusive_ancestors(ShadowIncluding::Yes)
++            .filter_map(DomRoot::downcast::<Element>)
++            .find(|element| {
++                element
++                    .upcast::<Node>()
++                    .is_shadow_including_inclusive_ancestor_of(last_node)
++            })
++        else {
++            return false;
++        };
++        self.set_target_element(cx.no_gc(), Some(&target));
++
++        // This runs script, which can remove the match.
++        first.node.upcast::<Node>().reveal_ancestors(cx);
++        if !target.is_connected() ||
++            !first.node.upcast::<Node>().is_connected() ||
++            !self.is_active() ||
++            &*target.owner_document() != self
++        {
++            return true;
++        }
++
++        target.scroll_text_into_view(cx, &first, &last);
++        self.focus_handler()
++            .set_sequential_focus_navigation_starting_point(first.node.upcast());
++        true
++    }
++
+     fn get_anchor_by_name(&self, cx: &mut JSContext, name: &str) -> Option<DomRoot<Element>> {
+         let document_element = self.GetDocumentElement()?;
+         self.name_map
+@@ -3142,6 +3281,9 @@ impl Document {
+ 
+                 if let Some(fragment) = document.url().fragment() {
+                     document.scroll_to_the_fragment(cx, fragment);
++                } else {
++                    // Script can have replaced the URL that had the text directives.
++                    document.scroll_to_pending_text_directives(cx);
+                 }
+             }));
+ 
+@@ -5151,6 +5293,8 @@ impl Document {
+             selection: MutNullableDom::new(None),
+             fragment_directive_object: Default::default(),
+             fragment_directive: Default::default(),
++            pending_text_directives: Default::default(),
++            text_directive_user_activation: Default::default(),
+             timeline: Dom::from_ref(timeline),
+             animation_manager: AnimationManager::new(),
+             dirty_root: Default::default(),
+diff --git a/components/script/dom/document/mod.rs b/components/script/dom/document/mod.rs
+index b1538c32bb2169787b98e46d0b056c9a2696b7f2..4ae2ea38ba1da1d531dc2926a286775c00523c62 100644
+--- a/components/script/dom/document/mod.rs
++++ b/components/script/dom/document/mod.rs
+@@ -20,6 +20,7 @@ pub(crate) mod focus;
+ pub(crate) mod fragmentdirective;
+ mod iframe_collection;
+ mod interactive_element_command;
++pub(crate) mod textdirective;
+ mod tree_ordered_index_map;
+ pub(crate) mod visibilitystateentry;
+ pub(crate) mod websocket;
+diff --git a/components/script/dom/document/textdirective.rs b/components/script/dom/document/textdirective.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..300f7b8bd08dc5c7ea76397929e1e604335be36d
+--- /dev/null
++++ b/components/script/dom/document/textdirective.rs
+@@ -0,0 +1,450 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Parsing text directives and finding the text that they describe.
++//! <https://wicg.github.io/scroll-to-text-fragment/>
++
++use std::ops::Range;
++
++use html5ever::local_name;
++use icu_segmenter::WordSegmenter;
++use icu_segmenter::options::WordBreakInvariantOptions;
++use js::context::NoGC;
++use percent_encoding::percent_decode_str;
++use script_bindings::dom::UnrootedDom;
++use script_bindings::inheritance::Castable;
++use servo_base::text::Utf32CodeUnits;
++use style::computed_values::visibility::T as Visibility;
++use style::values::computed::ContentVisibility;
++use style::values::specified::box_::DisplayOutside;
++
++use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::characterdata::CharacterData;
++use crate::dom::element::Element;
++use crate::dom::html::htmlbrelement::HTMLBRElement;
++use crate::dom::html::htmldetailselement::HTMLDetailsElement;
++use crate::dom::html::htmlslotelement::HTMLSlotElement;
++use crate::dom::iterators::{PrePostIteration, UnrootedFollowingFlatTreeNodesTraversal};
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::text::Text;
++
++/// <https://wicg.github.io/scroll-to-text-fragment/#text-directive>
++#[derive(Clone, Debug, JSTraceable, MallocSizeOf, PartialEq)]
++pub(crate) struct TextDirective {
++    prefix: Option<String>,
++    start: String,
++    end: Option<String>,
++    suffix: Option<String>,
++}
++
++impl TextDirective {
++    /// <https://wicg.github.io/scroll-to-text-fragment/#parse-the-fragment-directive>
++    pub(crate) fn parse_all(fragment_directive: &str) -> Vec<Self> {
++        fragment_directive
++            .split('&')
++            .filter_map(|directive| directive.strip_prefix("text="))
++            .filter_map(Self::parse)
++            .collect()
++    }
++
++    /// <https://wicg.github.io/scroll-to-text-fragment/#parse-a-text-directive>
++    fn parse(input: &str) -> Option<Self> {
++        let term = |term: &str| {
++            (!term.is_empty()).then(|| percent_decode_str(term).decode_utf8_lossy().into_owned())
++        };
++        // Steps 3-4. More than four terms are never valid.
++        let mut tokens: Vec<_> = input.splitn(5, ',').collect();
++        if tokens.len() > 4 {
++            return None;
++        }
++        // Step 5.
++        let prefix = match tokens.first()?.strip_suffix('-') {
++            Some(prefix) => {
++                tokens.remove(0);
++                Some(term(prefix)?)
++            },
++            None => None,
++        };
++        // Step 6.
++        let suffix = match tokens.last()?.strip_prefix('-') {
++            Some(suffix) => {
++                tokens.pop();
++                Some(term(suffix)?)
++            },
++            None => None,
++        };
++        // Steps 7-12.
++        let (start, end) = match *tokens {
++            [start] => (term(start)?, None),
++            [start, end] => (term(start)?, Some(term(end)?)),
++            _ => return None,
++        };
++        Some(Self {
++            prefix,
++            start,
++            end,
++            suffix,
++        })
++    }
++}
++
++/// The part of a [`Text`] node that belongs to a match.
++pub(crate) struct TextMatchPiece {
++    pub(crate) node: DomRoot<Text>,
++    pub(crate) range: Range<Utf32CodeUnits>,
++}
++
++/// Separates the text of two blocks. White space is collapsed to U+0020, so no term
++/// contains this.
++const BLOCK_BOUNDARY: char = '\n';
++
++/// Whether white space between terms includes this character of the collapsed text.
++fn is_separator(character: char) -> bool {
++    matches!(character, ' ' | BLOCK_BOUNDARY)
++}
++
++/// The text that directives can match, in flat tree order. It is flattened once, so that the
++/// search itself does not need to visit the document again. Most of the time goes into making
++/// it, which does not depend on whether a directive matches.
++#[derive(Default)]
++struct FlattenedText {
++    /// The text after case folding and collapsing white space.
++    characters: Vec<char>,
++    /// For each character, the index of its node in the list of nodes and its offset there.
++    sources: Vec<(u32, u32)>,
++    node_count: u32,
++    /// The last run of text between two block boundaries that was split into words, with the
++    /// word boundaries relative to its start.
++    words: Option<(Range<usize>, Vec<bool>)>,
++}
++
++impl FlattenedText {
++    /// Add white space or a block boundary. Both are collapsed into any separator before them.
++    fn push_separator(&mut self, separator: char, source: (u32, u32)) {
++        match self.characters.last_mut() {
++            Some(last) if is_separator(*last) => {
++                if separator == BLOCK_BOUNDARY {
++                    *last = BLOCK_BOUNDARY;
++                }
++            },
++            _ => {
++                self.characters.push(separator);
++                self.sources.push(source);
++            },
++        }
++    }
++
++    fn push_block_boundary(&mut self) {
++        self.push_separator(BLOCK_BOUNDARY, (self.node_count, 0));
++    }
++
++    fn push_line_break(&mut self) {
++        self.push_separator(' ', (self.node_count, 0));
++    }
++
++    fn push_text(&mut self, data: &str) {
++        let node = self.node_count;
++        self.node_count += 1;
++        for (offset, character) in data.chars().enumerate() {
++            let source = (node, offset as u32);
++            if character.is_whitespace() {
++                self.push_separator(' ', source);
++            } else if character != '\u{AD}' {
++                // A soft hyphen is usually not visible.
++                for folded in character.to_lowercase() {
++                    self.characters.push(folded);
++                    self.sources.push(source);
++                }
++            }
++        }
++    }
++
++    /// Fold a term in the same way as the text of the document.
++    fn fold_term(term: &str) -> Vec<char> {
++        let mut folded = Self::default();
++        folded.push_text(term);
++        let characters = &folded.characters;
++        let start = characters.iter().position(|&c| !is_separator(c));
++        let end = characters.iter().rposition(|&c| !is_separator(c));
++        match (start, end) {
++            (Some(start), Some(end)) => characters[start..=end].to_vec(),
++            _ => Vec::new(),
++        }
++    }
++
++    fn skip_separators(&self, mut index: usize) -> usize {
++        while self
++            .characters
++            .get(index)
++            .copied()
++            .is_some_and(is_separator)
++        {
++            index += 1;
++        }
++        index
++    }
++
++    /// <https://wicg.github.io/scroll-to-text-fragment/#is-at-a-word-boundary>
++    fn is_at_word_boundary(&mut self, index: usize) -> bool {
++        let is_boundary = |index: usize| self.characters.get(index) == Some(&BLOCK_BOUNDARY);
++        if index == 0 ||
++            index >= self.characters.len() ||
++            is_boundary(index) ||
++            is_boundary(index - 1)
++        {
++            return true;
++        }
++        if let Some((range, boundaries)) = &self.words &&
++            range.contains(&index)
++        {
++            return boundaries[index - range.start];
++        }
++
++        let start = self.characters[..index]
++            .iter()
++            .rposition(|&character| character == BLOCK_BOUNDARY)
++            .map_or(0, |position| position + 1);
++        let end = self.characters[index..]
++            .iter()
++            .position(|&character| character == BLOCK_BOUNDARY)
++            .map_or(self.characters.len(), |position| position + index);
++        let text: String = self.characters[start..end].iter().collect();
++        let mut breaks = WordSegmenter::new_auto(WordBreakInvariantOptions::default())
++            .segment_str(&text)
++            .peekable();
++        let boundaries: Vec<_> = text
++            .char_indices()
++            .map(|(offset, _)| breaks.next_if(|&next| next <= offset) == Some(offset))
++            .collect();
++        let result = boundaries[index - start];
++        self.words = Some((start..end, boundaries));
++        result
++    }
++
++    fn matches_at(
++        &mut self,
++        term: &[char],
++        index: usize,
++        word_start_bounded: bool,
++        word_end_bounded: bool,
++    ) -> Option<Range<usize>> {
++        let end = index + term.len();
++        (self.characters.get(index..end)? == term &&
++            (!word_start_bounded || self.is_at_word_boundary(index)) &&
++            (!word_end_bounded || self.is_at_word_boundary(end)))
++        .then_some(index..end)
++    }
++
++    /// <https://wicg.github.io/scroll-to-text-fragment/#find-a-string-in-range>
++    fn find(
++        &mut self,
++        term: &[char],
++        from: usize,
++        word_start_bounded: bool,
++        word_end_bounded: bool,
++    ) -> Option<Range<usize>> {
++        let last = self.characters.len().checked_sub(term.len())?;
++        (from..=last)
++            .find_map(|index| self.matches_at(term, index, word_start_bounded, word_end_bounded))
++    }
++
++    /// <https://wicg.github.io/scroll-to-text-fragment/#find-a-range-from-a-text-directive>
++    fn find_directive(&mut self, directive: &TextDirective) -> Option<Range<usize>> {
++        let fold = |term: &Option<String>| term.as_deref().map(Self::fold_term);
++        let prefix = fold(&directive.prefix);
++        let start = Self::fold_term(&directive.start);
++        let end = fold(&directive.end);
++        let suffix = fold(&directive.suffix);
++        if start.is_empty() ||
++            [&prefix, &end, &suffix]
++                .into_iter()
++                .flatten()
++                .any(Vec::is_empty)
++        {
++            return None;
++        }
++
++        let start_ends_word = end.is_some() || suffix.is_none();
++        let mut search_from = 0;
++        loop {
++            let mut found = match &prefix {
++                Some(prefix) => {
++                    let prefix_match = self.find(prefix, search_from, true, false)?;
++                    search_from = prefix_match.start + 1;
++                    let index = self.skip_separators(prefix_match.end);
++                    match self.matches_at(&start, index, false, start_ends_word) {
++                        Some(found) => found,
++                        None => continue,
++                    }
++                },
++                None => {
++                    let found = self.find(&start, search_from, true, start_ends_word)?;
++                    search_from = found.start + 1;
++                    found
++                },
++            };
++
++            // Every end that follows this start is tried here. When none of them is followed
++            // by the suffix, that is also the case for the ends that follow a later start.
++            loop {
++                if let Some(end) = &end {
++                    found.end = self.find(end, found.end, true, suffix.is_none())?.end;
++                }
++                let Some(suffix) = &suffix else {
++                    return Some(found);
++                };
++                let index = self.skip_separators(found.end);
++                if self.matches_at(suffix, index, false, true).is_some() {
++                    return Some(found);
++                }
++                if end.is_none() {
++                    break;
++                }
++            }
++        }
++    }
++}
++
++/// Whether a directive cannot match the contents of this element.
++/// <https://wicg.github.io/scroll-to-text-fragment/#search-invisible>
++fn is_search_invisible(element: &Element) -> bool {
++    if !element.is_html_element() {
++        return false;
++    }
++    match &**element.local_name() {
++        // Replaced elements, void elements, and controls whose value is not text of the page.
++        "textarea" | "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" |
++        "link" | "meta" | "source" | "track" | "wbr" | "iframe" | "meter" | "object" |
++        "progress" | "style" | "script" | "video" | "audio" => true,
++        "select" => !element.has_attribute(&local_name!("multiple")),
++        _ => false,
++    }
++}
++
++/// Whether a match reveals the contents of this element: `hidden=until-found` and the contents
++/// of a closed `<details>`.
++fn can_reveal_contents(element: &Element) -> bool {
++    if element.is_hidden_until_found() {
++        return true;
++    }
++    let node = element.upcast::<Node>();
++    element.is::<HTMLSlotElement>() &&
++        node.is_in_ua_widget() &&
++        node.containing_shadow_root()
++            .is_some_and(|root| root.Host().is::<HTMLDetailsElement>())
++}
++
++/// An element whose contents are being flattened.
++struct OpenElement {
++    /// Whether text directly inside the element is visible.
++    is_visible: bool,
++    is_block: bool,
++}
++
++/// Flatten the text below `root`. Style must be up to date.
++fn flatten<'a>(root: &Node, no_gc: &'a NoGC) -> (FlattenedText, Vec<UnrootedDom<'a, Text>>) {
++    let mut text = FlattenedText::default();
++    let mut nodes = Vec::new();
++    let mut open: Vec<OpenElement> = Vec::new();
++    let mut traversal = UnrootedFollowingFlatTreeNodesTraversal::new(root, no_gc);
++    let mut skip_subtree = false;
++    loop {
++        let next = if skip_subtree {
++            traversal.next_skipping_subtree()
++        } else {
++            traversal.next()
++        };
++        skip_subtree = false;
++        match next {
++            Some(PrePostIteration::Enter(node)) => {
++                let Some(element) = node.downcast::<Element>() else {
++                    if open.last().is_some_and(|parent| parent.is_visible) &&
++                        let Some(text_node) = UnrootedDom::downcast::<Text>(node)
++                    {
++                        text.push_text(&text_node.upcast::<CharacterData>().data());
++                        nodes.push(text_node);
++                    }
++                    continue;
++                };
++                // Contents that a match can reveal have no style when nothing displays them.
++                let Some(style) = element.style_without_reflow().or_else(|| {
++                    node.owner_window()
++                        .query_element_style(node.to_trusted_node_address(), None)
++                }) else {
++                    open.push(OpenElement {
++                        is_visible: false,
++                        is_block: false,
++                    });
++                    skip_subtree = true;
++                    continue;
++                };
++                let box_style = style.get_box();
++                let display = box_style.display;
++                let is_revealable = can_reveal_contents(element);
++                let is_block = (display.is_none() && is_revealable) ||
++                    (!display.is_none() &&
++                        !display.is_contents() &&
++                        !matches!(
++                            display.outside(),
++                            DisplayOutside::Inline | DisplayOutside::InternalRuby
++                        ));
++                open.push(OpenElement {
++                    is_visible: style.get_inherited_box().visibility == Visibility::Visible,
++                    is_block,
++                });
++                if is_block {
++                    text.push_block_boundary();
++                }
++                if !display.is_none() && element.is::<HTMLBRElement>() {
++                    text.push_line_break();
++                }
++                let hides_contents = display.is_none() ||
++                    (box_style.content_visibility == ContentVisibility::Hidden &&
++                        !display.is_inline_flow() &&
++                        !display.is_contents());
++                skip_subtree = (hides_contents && !is_revealable) || is_search_invisible(element);
++            },
++            Some(PrePostIteration::Leave(node)) => {
++                if node.is::<Element>() && open.pop().is_some_and(|element| element.is_block) {
++                    text.push_block_boundary();
++                }
++                if &**node == root {
++                    break;
++                }
++            },
++            None => break,
++        }
++    }
++    (text, nodes)
++}
++
++/// Find the text of the first directive that matches, as its first and last piece. Style must
++/// be up to date.
++/// <https://wicg.github.io/scroll-to-text-fragment/#invoke-text-directives>
++pub(crate) fn find_first_text_directive(
++    root: &Node,
++    directives: &[TextDirective],
++    no_gc: &NoGC,
++) -> Option<(TextMatchPiece, TextMatchPiece)> {
++    let (mut text, nodes) = flatten(root, no_gc);
++    let found = directives
++        .iter()
++        .find_map(|directive| text.find_directive(directive))?;
++    let sources = &text.sources[found];
++    let &(first_node, first_offset) = sources.first()?;
++    let &(last_node, last_offset) = sources.last()?;
++    let first_piece_length = sources.partition_point(|&(node, _)| node == first_node);
++    let last_piece_start = sources.partition_point(|&(node, _)| node < last_node);
++    let piece = |node: u32, start: u32, end: u32| {
++        Some(TextMatchPiece {
++            node: nodes.get(node as usize)?.as_rooted(),
++            range: Utf32CodeUnits(start)..Utf32CodeUnits(end + 1),
++        })
++    };
++    Some((
++        piece(first_node, first_offset, sources[first_piece_length - 1].1)?,
++        piece(last_node, sources[last_piece_start].1, last_offset)?,
++    ))
++}
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index b191323052e7626a69fa3f2d593d4581ba77f6d9..6a86d2b97daa2de6eed80dc5e744bb5c172a6827 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -52,6 +52,7 @@ use selectors::matching::ElementSelectorFlags;
+ use selectors::parser::SelectorList;
+ use selectors::sink::Push;
+ use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
++use servo_base::text::RangeAny;
+ use servo_url::ServoUrl;
+ use style::applicable_declarations::ApplicableDeclarationBlock;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_integer, parse_unsigned_integer};
+@@ -140,6 +141,7 @@ use crate::dom::customelementregistry::{
+ };
+ use crate::dom::document::Document;
+ use crate::dom::document::focus::FocusableArea;
++use crate::dom::document::textdirective::TextMatchPiece;
+ use crate::dom::documentfragment::DocumentFragment;
+ use crate::dom::domrect::DOMRect;
+ use crate::dom::domrectlist::DOMRectList;
+@@ -991,10 +993,77 @@ impl Element {
+             ),
+         };
+ 
++        let scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::empty());
++        self.scroll_rect_into_view(
++            cx,
++            behavior,
++            block,
++            inline,
++            container,
++            scrolling_box,
++            &get_target_rect,
++        );
++    }
++
++    /// Scroll the text between the start of `first` and the end of `last` into view. Both are
++    /// inside this element.
++    /// <https://wicg.github.io/scroll-to-text-fragment/#scroll-a-target-into-view>
++    pub(crate) fn scroll_text_into_view(
++        &self,
++        cx: &mut JSContext,
++        first: &TextMatchPiece,
++        last: &TextMatchPiece,
++    ) {
++        let get_target_rect = |cx: &mut JSContext| {
++            let window = self.owner_window();
++            [first, last]
++                .into_iter()
++                .flat_map(|piece| {
++                    window.text_range_areas_query(
++                        cx,
++                        piece.node.upcast(),
++                        RangeAny::new(Some(piece.range.start), Some(piece.range.end)),
++                    )
++                })
++                .reduce(|result, rect| result.union(&rect))
++                .unwrap_or_else(|| self.upcast::<Node>().border_box(cx).unwrap_or_default())
++        };
++        // Show the start of a match that does not fit.
++        let viewport_height = self.owner_window().viewport_details().size.height;
++        let block = if get_target_rect(cx).size.height.to_f32_px() > viewport_height {
++            ScrollLogicalPosition::Start
++        } else {
++            ScrollLogicalPosition::Center
++        };
++        // The element can itself be the box that scrolls the text.
++        let scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive);
++        self.scroll_rect_into_view(
++            cx,
++            ScrollBehavior::Auto,
++            ScrollAxisState::new_always_scroll_position(block),
++            ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest),
++            None,
++            scrolling_box,
++            &get_target_rect,
++        );
++    }
++
++    /// <https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view>
++    #[expect(clippy::too_many_arguments)]
++    fn scroll_rect_into_view(
++        &self,
++        cx: &mut JSContext,
++        behavior: ScrollBehavior,
++        block: ScrollAxisState,
++        inline: ScrollAxisState,
++        container: Option<&Element>,
++        scrolling_box: Option<ScrollingBox>,
++        get_target_rect: &dyn Fn(&mut JSContext) -> Rect<Au, CSSPixel>,
++    ) {
+         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
+         // box`, in order of innermost to outermost scrolling box, run these substeps:
+         let mut pending_translation = Vector2D::zero();
+-        let mut parent_scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::empty());
++        let mut parent_scrolling_box = scrolling_box;
+         while let Some(scrolling_box) = parent_scrolling_box {
+             parent_scrolling_box = scrolling_box.parent(cx);
+ 
+diff --git a/components/script/dom/html/links/relations.rs b/components/script/dom/html/links/relations.rs
+index e00d5864356d0576841c7366d8cb4583c60bfcca..0f9b6051f47811b7123b929f198e5f15ed898481 100644
+--- a/components/script/dom/html/links/relations.rs
++++ b/components/script/dom/html/links/relations.rs
+@@ -429,6 +429,8 @@ pub(crate) fn follow_hyperlink(
+     let Some(source) = document.browsing_context() else {
+         return;
+     };
++    // Choosing a navigable can use up the activation.
++    let user_activation = window.has_transient_activation();
+     // For an existing target, navigate() decides whether an identical
+     // same-origin URL replaces the active entry.
+     let (maybe_chosen, history_handling) = match target_attribute_value {
+@@ -486,7 +488,7 @@ pub(crate) fn follow_hyperlink(
+             .as_global_scope()
+             .upgrade_insecure_navigations_set()
+             .clone();
+-        let load_data = LoadData::new(
++        let mut load_data = LoadData::new(
+             LoadOrigin::Script(document.origin().snapshot()),
+             url,
+             document.about_base_url(),
+@@ -499,6 +501,7 @@ pub(crate) fn follow_hyperlink(
+             document.has_trustworthy_ancestor_origin(),
+             document.creation_sandboxing_flag_set_considering_parent_iframe(),
+         );
++        load_data.text_directive_user_activation = user_activation;
+         // <https://html.spec.whatwg.org/multipage/#downloading-hyperlinks>
+         // The navigate event of a download carries the suggested filename. It fires at the
+         // element's own window.
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+index ee2840ccd0dc9dbe8bd49bf43a7dd54de714b662..d6f362fcbb9955f38746994b2bc312a3d3bcfc1c 100644
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -132,6 +132,8 @@ impl History {
+         let document = self.window.Document();
+         let old_url = document.url();
+         document.set_url(url.clone());
++        // A traversal restores the scroll position. It never looks for text.
++        document.clear_text_directives();
+         url.take_fragment_directive();
+ 
+         // Step 6
+@@ -287,7 +289,9 @@ impl History {
+             PushOrReplace::Push
+         };
+         let state_id = self.update_entry(url, behavior);
+-        self.window.Document().set_url(url.clone());
++        let document = self.window.Document();
++        document.set_url(url.clone());
++        document.clear_text_directives();
+         // Only pushState and replaceState supply classic history API state.
+         self.state.set(NullValue());
+         self.navigation.update(
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 51f8e0331e444c0f52c82bc8e2f3548bd4d052de..a6331b73b23bad020e52524b42fee62fc718c3bd 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -87,7 +87,7 @@ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::{self, GenericCallback, GenericSender};
+ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+-use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
++use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+ #[cfg(feature = "bluetooth")]
+ use servo_bluetooth_traits::BluetoothRequest;
+ #[cfg(feature = "webgl")]
+@@ -3617,6 +3617,19 @@ impl Window {
+         Some((node, result.1))
+     }
+ 
++    /// The rectangles in the viewport of a range of the given [`Text`] node.
++    pub(crate) fn text_range_areas_query(
++        &self,
++        cx: &mut JSContext,
++        node: &Node,
++        range: RangeAny<Utf32CodeUnits>,
++    ) -> CSSPixelRectVec {
++        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
++        self.layout
++            .borrow()
++            .query_text_range_areas(node.to_trusted_node_address(), range)
++    }
++
+     /// For the given `CharacterData` node and UTF-32 text offset in that node, find
+     /// the text segment with the given granularity within its containing inline
+     /// formatting context. This returns `None` when the node isn't a `CharacterData`
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index 7169cd0bfbcedddfe56e904ca1c9c79d0af3562f..5cc258c5c418fac3cb29f082cc8390d598276d2f 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -601,6 +601,8 @@ impl WindowProxy {
+             return Ok(None);
+         };
+ 
++        // Choosing a navigable can use up the activation.
++        let user_activation = source_document.window().has_transient_activation();
+         let (chosen, window_type) = match self.choose_a_navigable(
+             cx,
+             &source_browsing_context,
+@@ -660,6 +662,7 @@ impl WindowProxy {
+                 let mut load_data =
+                     target_window.load_data_for_document(url_record, source_document.pipeline_id());
+                 load_data.load_origin = LoadOrigin::Script(source_document.origin().snapshot());
++                load_data.text_directive_user_activation = user_activation;
+                 load_data.referrer = referrer;
+                 load_data.referrer_policy = referrer_policy;
+                 load_data.has_trustworthy_ancestor_origin = has_trustworthy_ancestor_origin;
+@@ -681,6 +684,7 @@ impl WindowProxy {
+                 let mut load_data =
+                     target_window.load_data_for_document(url_record, target_window.pipeline_id());
+                 load_data.load_origin = LoadOrigin::Script(source_document.origin().snapshot());
++                load_data.text_directive_user_activation = user_activation;
+                 load_data.referrer = referrer;
+                 load_data.referrer_policy = referrer_policy;
+                 navigate(
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index a3131faecab428512a0699b5719aff1c6d1cbc05..2dce3ab462e2c341fb6f496c80866667afdc8824 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3912,6 +3912,13 @@ impl ScriptThread {
+ 
+         // Step 10. Set window's associated Document to document.
+         window.init_document(&document);
++        if !incomplete.load_data.reload_navigation && !incomplete.load_data.history_navigation {
++            document.update_text_directives(
++                &incomplete.load_data.load_origin,
++                incomplete.load_data.text_directive_user_activation,
++                false,
++            );
++        }
+         if let Some(previous) = previous_document &&
+             previous.window() == &*window &&
+             let Some(history) = previous.existing_history()
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index e77f8d800eebb39f0c0e871bde3e70ecf780d8e4..8bf1f94cb5b1ead7981069a47e1b188c9bac468e 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -400,10 +400,11 @@ pub(crate) struct NavigationSource<'a> {
+ fn navigate_to_fragment(
+     cx: &mut JSContext,
+     window: &Window,
+-    url: &ServoUrl,
++    load_data: &LoadData,
+     history_handling: NavigationHistoryBehavior,
+     source: NavigationSource<'_>,
+ ) {
++    let url = &load_data.url;
+     let doc = window.Document();
+     // Steps 1–5 are handled below, before any history changes, so a
+     // navigate listener can cancel a same-document navigation.
+@@ -421,6 +422,11 @@ fn navigate_to_fragment(
+     {
+         return;
+     }
++    doc.update_text_directives(
++        &load_data.load_origin,
++        load_data.text_directive_user_activation,
++        true,
++    );
+     // Step 14. Update document for history step application given navigable's active document,
+     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
+     let mut url = url.clone();
+@@ -576,6 +582,17 @@ pub(crate) fn navigate_with_source(
+     // TODO: Fully implement 'sourceSnaphotParams'. For now, we only store the parameters that we
+     // care about directly in 'LoadData'.
+     load_data.has_transient_activation = window.has_transient_activation();
++    // The callers that can open a window have already checked this, before that used up the
++    // activation.
++    if let Some(source_window) = load_data
++        .creator_pipeline_id
++        .and_then(ScriptThread::find_window)
++    {
++        load_data.text_directive_user_activation |= source_window.has_transient_activation() ||
++            source_window
++                .Document()
++                .take_text_directive_user_activation();
++    }
+ 
+     // TODO: Important re security. See https://github.com/servo/servo/issues/23373
+     // Step 5. check that the source browsing-context is "allowed to navigate" this window.
+@@ -603,7 +620,7 @@ pub(crate) fn navigate_with_source(
+     {
+         // Step 14.1. Navigate to a fragment given navigable, url, historyHandling,
+         // userInvolvement, sourceElement, navigationAPIState, and navigationId.
+-        navigate_to_fragment(cx, window, &load_data.url, history_handling, source);
++        navigate_to_fragment(cx, window, &load_data, history_handling, source);
+         // Step 14.2. Return.
+         return;
+     }
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 0f79edc1897c6854447b110923b2a8594b47b4f4..f1d46679b5c96e0016d1a45728466297b7fb2547 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -187,6 +187,10 @@ pub struct LoadData {
+     pub is_initial_about_blank: bool,
+     /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-activation>
+     pub has_transient_activation: bool,
++    /// Whether the user took part in this navigation, or in one that led to it and has not
++    /// used a text directive yet.
++    /// <https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation>
++    pub text_directive_user_activation: bool,
+ }
+ 
+ impl LoadData {
+@@ -233,6 +237,7 @@ impl LoadData {
+             container_document_encoding: None,
+             is_initial_about_blank: false,
+             has_transient_activation: false,
++            text_directive_user_activation: false,
+         }
+     }
+ 
+@@ -994,6 +999,9 @@ pub enum ScriptToConstellationMessage {
+     FocusRemoteBrowsingContext(BrowsingContextId, RemoteFocusOperation),
+     /// Get the top-level browsing context info for a given browsing context.
+     GetTopForBrowsingContext(BrowsingContextId, GenericSender<Option<WebViewId>>),
++    /// Whether the browsing context group of the sender has more than one top-level browsing
++    /// context.
++    HasOtherBrowsingContextsInGroup(GenericSender<bool>),
+     /// Get the browsing context id of the browsing context in which pipeline is
+     /// embedded and the parent pipeline id of that browsing context.
+     GetBrowsingContextInfo(
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 2e1e49a2a0b29d301971e0ccd49fdb86ba31952c..fc97d16bc1c0f1dd9ae83643cab16cbb55a64918 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -553,6 +553,13 @@ pub trait Layout {
+         node: TrustedNodeAddress,
+         point_in_viewport: Point2D<Au, CSSPixel>,
+     ) -> Option<(OpaqueNode, Utf32CodeUnits)>;
++    /// The rectangles in the viewport of the given range of a text node, one for each piece
++    /// of text that is laid out.
++    fn query_text_range_areas(
++        &self,
++        node: TrustedNodeAddress,
++        range: RangeAny<Utf32CodeUnits>,
++    ) -> CSSPixelRectVec;
+     /// Find the requested text segment at the given `offset` in the
+     /// given node. Returns `None` when `node` is not a text node or due to any other failure.
+     fn query_text_segment(
