@@ -27,7 +27,7 @@ Each has one profile on the unpatched build and one on the series, sampled every
 |---|---:|---|
 | `TodoMVC-Backbone-Complex-DOM` | 1.71 | Restyling, 144 to 574 ms. About 185 ms of it compares custom properties in `compute_style_difference`. Inline SVG, 26 to 40 ms. Adding items is the slow step |
 | `Charts-observable-plot` | 1.27 | Serialising inline SVG, 34 to 70 ms, and restyling, 8 to 42 ms |
-| `TodoMVC-jQuery-Complex-DOM` | 1.19 | Restyling, 160 to 524 ms. Form validity, 536 to 778 ms. Removing nodes, 1,214 to 1,464 ms. Inline SVG, 34 to 46 ms |
+| `TodoMVC-jQuery-Complex-DOM` | 1.19 | Restyling, 160 to 524 ms. Form validity, 536 to 778 ms. Removing nodes, without the validity work it causes, 1,104 to 1,264 ms. Inline SVG, 34 to 46 ms |
 | `TodoMVC-Preact-Complex-DOM` | 1.13 | Resolving styles, 66 to 114 ms. Inline SVG, 6 to 48 ms |
 | `TodoMVC-WebComponents-Complex-DOM` | 1.13 | Inline SVG, 22 to 48 ms |
 | `TodoMVC-Preact` | 1.12 | Too short to tell |
@@ -38,7 +38,7 @@ Each has one profile on the unpatched build and one on the series, sampled every
 
 Where to look first:
 
-* **Restyling.** It explains most of the two slowest TodoMVC suites. Unpatched Servo compares custom properties too, so the question is why more elements get that far.
+* **Restyling.** It explains most of the Backbone suite and about a third of the extra time in the jQuery one. Unpatched Servo compares custom properties too, so the question is why more elements get that far.
 * **Inline SVG.** Serialising it takes 6 to 42 ms longer in eight of the ten, so it is not a main cause. Stages 352 `svgcsssize`, 597 `svgtimeline`, 603 `svganimatedpaint` and 604 `svgframeclockrunner` change that code or code around it.
 * **Form validity.** `update_validity_of_form_owner_and_fieldsets` comes from stage 899, `formvalidity`.
 
