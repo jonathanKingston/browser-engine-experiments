@@ -1,0 +1,1 @@
+**Measure canvas text from where it is drawn.** `measureText()` ignored `direction`, so with `rtl` the default alignment gave `actualBoundingBoxLeft` and `actualBoundingBoxRight` for left-aligned text. Use the function that places drawn text. See [the notes](notes/canvas-measure-text.md).

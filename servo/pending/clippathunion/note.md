@@ -1,0 +1,1 @@
+**Clip boxes to any shapes of a `clipPath` element.** Take the union of its rectangles, circles, ellipses, lines, polygons and paths, each with its own `clip-rule`. Drop when upstream Servo clips to more than one shape.

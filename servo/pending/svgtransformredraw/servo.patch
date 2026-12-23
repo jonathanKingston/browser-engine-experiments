@@ -1,0 +1,239 @@
+Subject: [PATCH] servo: Redraw an SVG when the transform of an element inside it changes
+
+diff --git a/components/layout/context.rs b/components/layout/context.rs
+index b6ef219f29e5577cd1dbbadc6284812e7633ba6b..681690dd9ddd1d08b96b791876fb8a0514c4bb4f 100644
+--- a/components/layout/context.rs
++++ b/components/layout/context.rs
+@@ -307,6 +307,9 @@ pub(crate) struct ImageResolver {
+     /// background images).
+     pub pending_svg_elements_for_serialization: Mutex<Vec<UntrustedNodeAddress>>,
+ 
++    /// A list of elements inside an inline SVG whose computed transform changed.
++    pub transformed_svg_elements: Mutex<Vec<UntrustedNodeAddress>>,
++
+     /// A shared reference to script's map of DOM nodes with animated images. This is used
+     /// to manage image animations in script and inform the script about newly animating
+     /// nodes.
+@@ -331,6 +334,7 @@ impl Drop for ImageResolver {
+                     .lock()
+                     .is_empty()
+             );
++            assert!(self.transformed_svg_elements.lock().is_empty());
+         }
+     }
+ }
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index e3de3e8ddef6ebbc2486b064b4e684555031933e..cdde2a72f91baddb1c1b3f72fc2a83d572f43a0e 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1548,6 +1548,7 @@ impl LayoutThread {
+                 pending_images: Mutex::default(),
+                 pending_rasterization_images: Mutex::default(),
+                 pending_svg_elements_for_serialization: Mutex::default(),
++                transformed_svg_elements: Mutex::default(),
+                 animating_images: reflow_request.animating_images.clone(),
+                 animation_timeline_value: reflow_request.animation_timeline_value,
+             });
+@@ -1588,6 +1589,8 @@ impl LayoutThread {
+                 std::mem::take(&mut *image_resolver.pending_rasterization_images.lock());
+             let pending_svg_elements_for_serialization =
+                 std::mem::take(&mut *image_resolver.pending_svg_elements_for_serialization.lock());
++            let transformed_svg_elements =
++                std::mem::take(&mut *image_resolver.transformed_svg_elements.lock());
+ 
+             let lcp_candidate = self
+                 .paint_timing_handler
+@@ -1601,6 +1604,7 @@ impl LayoutThread {
+                 pending_images,
+                 pending_rasterization_images,
+                 pending_svg_elements_for_serialization,
++                transformed_svg_elements,
+                 iframe_sizes: Some(iframe_sizes),
+                 changed_web_fonts,
+                 lcp_candidate,
+diff --git a/components/layout/traversal.rs b/components/layout/traversal.rs
+index f48b8fb957b7068bac2d0c75504e9b6acb9a8365..9c47ec89f14c924b97ddb0e0dd2b1ce5d22407c5 100644
+--- a/components/layout/traversal.rs
++++ b/components/layout/traversal.rs
+@@ -6,13 +6,14 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use layout_api::{
+-    DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
+-    NodeRenderingType,
++    DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutElementType,
++    LayoutNode, LayoutNodeType, NodeRenderingType,
+ };
+ use script::layout_dom::ServoLayoutNode;
+ use style::context::{SharedStyleContext, StyleContext};
+ use style::dom::{NodeInfo, TElement, TNode};
+ use style::logical_geometry::LogicalAxis;
++use style::properties::ComputedValues;
+ use style::selector_parser::{PseudoElement, RestyleDamage};
+ use style::stylesheets::Origin;
+ use style::traversal::{DomTraversal, recalc_style_at};
+@@ -65,6 +66,18 @@ impl<'a> RecalcStyle<'a> {
+     }
+ }
+ 
++/// Whether an element inside an SVG draws differently, because of the properties that
++/// script copies from its style into the serialized SVG.
++fn svg_transform_changed(old: &ComputedValues, new: &ComputedValues) -> bool {
++    let (old, new) = (old.get_box(), new.get_box());
++    old.transform != new.transform ||
++        old.translate != new.translate ||
++        old.rotate != new.rotate ||
++        old.scale != new.scale ||
++        old.transform_origin != new.transform_origin ||
++        old.transform_box != new.transform_box
++}
++
+ impl<'dom, E> DomTraversal<E> for RecalcStyle<'_>
+ where
+     E: DangerousStyleElement<'dom> + TElement,
+@@ -92,6 +105,19 @@ where
+             element_data.damage = RestyleDamage::reconstruct();
+         }
+ 
++        // The content of an inline SVG has no boxes to damage.
++        let is_svg_element = matches!(
++            layout_element.type_id(),
++            Some(LayoutNodeType::Element(
++                LayoutElementType::SVGElement |
++                    LayoutElementType::SVGImageElement |
++                    LayoutElementType::SVGSVGElement
++            ))
++        );
++        let old_svg_style = is_svg_element
++            .then(|| element_data.styles.get_primary().cloned())
++            .flatten();
++
+         recalc_style_at(
+             self,
+             context,
+@@ -100,6 +126,20 @@ where
+             note_child,
+         );
+ 
++        // Styles are dropped in a subtree that isn't displayed, so a new style can
++        // also differ from the one in the serialized SVG.
++        if is_svg_element &&
++            element_data.styles.get_primary().is_some_and(|style| {
++                old_svg_style.is_none_or(|old_style| svg_transform_changed(&old_style, style))
++            })
++        {
++            self.context
++                .image_resolver
++                .transformed_svg_elements
++                .lock()
++                .push(node.opaque().into());
++        }
++
+         // A new consumer, or a structural change on a page with consumers,
+         // can renumber boxes well outside the restyled subtree. Pure paint
+         // or size changes cannot affect the counter sequence.
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 33b62353ef14d6496f219dab3bc6512f8235aa84..400951cd2c5706829fd52a0b8ca4e4b0e331a50f 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -429,7 +429,7 @@ impl AnimationManager {
+                 key.pseudo_element.is_none() &&
+                 (set.dirty || Self::moves_element(set, element, current_timeline_value))
+             {
+-                element.animated_style_changed(no_gc);
++                element.drawn_style_changed(no_gc);
+             }
+             // Pending changes and pseudo-elements require a full restyle.
+             // Rule replacement only updates the primary style.
+@@ -1270,7 +1270,7 @@ impl AnimationManager {
+                 ScriptUpdate::Keyframes => true,
+             };
+             if redraw {
+-                element.animated_style_changed(no_gc);
++                element.drawn_style_changed(no_gc);
+             }
+         }
+         match update {
+@@ -1311,7 +1311,7 @@ impl AnimationManager {
+         if key.pseudo_element.is_none() &&
+             let Some(element) = target.downcast::<SVGElement>()
+         {
+-            element.animated_style_changed(no_gc);
++            element.drawn_style_changed(no_gc);
+         }
+         node.dirty(no_gc, NodeDamage::Style);
+     }
+diff --git a/components/script/dom/svg/svgelement.rs b/components/script/dom/svg/svgelement.rs
+index 069033bb62e9501354beab0b37cddb1ef3a9eb46..0186fafd4232e35f532d84061b32766939400ed6 100644
+--- a/components/script/dom/svg/svgelement.rs
++++ b/components/script/dom/svg/svgelement.rs
+@@ -128,8 +128,8 @@ impl SVGElement {
+             })
+     }
+ 
+-    /// Draw the fragment again after an animation changed the style of an element in it.
+-    pub(crate) fn animated_style_changed(&self, no_gc: &NoGC) {
++    /// Draw the fragment again after the style of an element in it changed.
++    pub(crate) fn drawn_style_changed(&self, no_gc: &NoGC) {
+         if let Some(root) = self.outermost_svg() &&
+             root.upcast::<SVGElement>() != self
+         {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 40c6a6ebc0d4e0a949c65f1be5237f302b3fe97e..b90434289f0f886fe1834ae086879b073d61bc54 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -202,7 +202,7 @@ use crate::dom::storage::Storage;
+ #[cfg(feature = "bluetooth")]
+ use crate::dom::testrunner::TestRunner;
+ use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
+-use crate::dom::types::{FontFace, ImageBitmap, SVGSVGElement, UIEvent};
++use crate::dom::types::{FontFace, ImageBitmap, SVGElement, SVGSVGElement, UIEvent};
+ use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
+ #[cfg(feature = "webgpu")]
+ use crate::dom::webgpu::identityhub::IdentityHub;
+@@ -3161,6 +3161,10 @@ impl Window {
+         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
+         self.upcast::<GlobalScope>().load_needed_font_faces(cx);
+ 
++        self.handle_transformed_svg_elements_post_reflow(
++            cx.no_gc(),
++            reflow_result.transformed_svg_elements,
++        );
+         self.handle_pending_images_post_reflow(
+             cx,
+             reflow_result.pending_images,
+@@ -4480,6 +4484,20 @@ impl Window {
+         }
+     }
+ 
++    #[expect(unsafe_code)]
++    fn handle_transformed_svg_elements_post_reflow(
++        &self,
++        no_gc: &NoGC,
++        transformed_svg_elements: Vec<UntrustedNodeAddress>,
++    ) {
++        for node in transformed_svg_elements {
++            let node = unsafe { from_untrusted_node_address(node) };
++            if let Some(element) = node.downcast::<SVGElement>() {
++                element.drawn_style_changed(no_gc);
++            }
++        }
++    }
++
+     #[expect(unsafe_code)]
+     fn handle_pending_images_post_reflow(
+         &self,
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index c7f3577582e0804728b1688eb7737139dccb530e..5654d9e778926e08dc461ecc8772bed89495b9b9 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -922,6 +922,9 @@ pub struct ReflowResult {
+     /// This is needed to support inline SVGs as the serialization needs to happen on
+     /// the script thread.
+     pub pending_svg_elements_for_serialization: Vec<UntrustedNodeAddress>,
++    /// The elements inside an inline SVG whose computed transform changed. The
++    /// serialized copy of that SVG contains the old one.
++    pub transformed_svg_elements: Vec<UntrustedNodeAddress>,
+     /// The list of iframes in this layout and their sizes, used in order
+     /// to communicate them with the Constellation and also the `Window`
+     /// element of their content pages. Returning None if incremental reflow

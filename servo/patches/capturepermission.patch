@@ -1,0 +1,421 @@
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 7508db82e9c459a13384cc05cacd25878fed93ff..eb53a712b463e8675766086acaaf5febfe047ed0 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -4852,7 +4852,7 @@ impl Document {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
+-    pub(crate) fn allowed_to_use_feature(&self, _feature: PermissionName) -> bool {
++    pub(crate) fn allowed_to_use_feature(&self, feature: PermissionName) -> bool {
+         // Step 1. If document's browsing context is null, then return false.
+         if !self.has_browsing_context {
+             return false;
+@@ -4866,8 +4866,16 @@ impl Document {
+         // Step 3. If the result of running is feature enabled in document for origin on
+         // feature, document, and document's origin is "Enabled", then return true.
+         // Step 4. Return false.
+-        // TODO: All features are currently enabled for `Document`s because we do not
+-        // implement the Permissions Policy specification.
++        // TODO: We do not implement the Permissions Policy specification. The camera and microphone
++        // are limited to its default for them, which is the top-level origin. A page can't delegate
++        // them to other frames yet. All other features are enabled for `Document`s.
++        if matches!(feature, PermissionName::Camera | PermissionName::Microphone) {
++            let origin = self.origin().immutable().clone();
++            return self
++                .internal_ancestor_origin_objects_list()
++                .as_ref()
++                .is_some_and(|ancestors| ancestors.iter().all(|other| *other == origin));
++        }
+         true
+     }
+ 
+diff --git a/components/script/dom/media/mediadevices.rs b/components/script/dom/media/mediadevices.rs
+index 3d8f00c586d07a08e502469f2ef1d39ee9ba32e8..5fad143fe4c173bfe216ab8a25d1c45273e5f951 100644
+--- a/components/script/dom/media/mediadevices.rs
++++ b/components/script/dom/media/mediadevices.rs
+@@ -2,24 +2,36 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++use std::sync::{Arc, Mutex};
++
+ use dom_struct::dom_struct;
++use embedder_traits::AllowOrDeny;
+ use js::context::JSContext;
+ use js::realm::CurrentRealm;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
++use servo_base::generic_channel::GenericCallback;
+ use servo_media::ServoMedia;
+ use servo_media::streams::MediaStreamType;
+ use servo_media::streams::capture::{Constrain, ConstrainRange, MediaTrackConstraintSet};
+ use servo_media::streams::registry::{MediaStreamId, get_stream};
+ 
+ use crate::conversions::Convert;
++use crate::dom::bindings::codegen::Bindings::MediaDeviceInfoBinding::MediaDeviceKind;
+ use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::{
+     MediaDevicesMethods, MediaStreamConstraints,
+ };
++use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
++    PermissionName, PermissionState,
++};
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::codegen::UnionTypes::{
+     BooleanOrMediaTrackConstraints, ClampedUnsignedLongOrConstrainULongRange as ConstrainULong,
+     DoubleOrConstrainDoubleRange as ConstrainDouble,
+ };
++use crate::dom::bindings::error::Error;
++use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::eventtarget::EventTarget;
+@@ -27,6 +39,9 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::media::mediadeviceinfo::MediaDeviceInfo;
+ use crate::dom::media::mediastream::MediaStream;
+ use crate::dom::media::mediastreamtrack::MediaStreamTrack;
++use crate::dom::permissions::{
++    AsyncPermissionRequest, record_permission_request_result, request_permission_to_use_async,
++};
+ use crate::dom::promise::{Promise, RootedPromise};
+ 
+ #[dom_struct]
+@@ -35,6 +50,22 @@ pub(crate) struct MediaDevices {
+     /// The live tracks of capture devices. Keeping them here also keeps a device open for
+     /// consumers that only know its source.
+     capture_tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
++    /// Invalidates requests for permission from before the document was unloaded.
++    capture_generation: Cell<u64>,
++    /// Whether the document has captured audio, so that it can see the microphones.
++    can_expose_microphone_info: Cell<bool>,
++    /// Whether the document has captured video, so that it can see the cameras.
++    can_expose_camera_info: Cell<bool>,
++}
++
++/// A call to `getUserMedia()` that waits for permission.
++struct CaptureRequest {
++    promise: TrustedPromise,
++    audio: Option<MediaTrackConstraintSet>,
++    video: Option<MediaTrackConstraintSet>,
++    /// The permissions to ask for, the next one last.
++    permissions: Vec<PermissionName>,
++    generation: u64,
+ }
+ 
+ impl MediaDevices {
+@@ -42,6 +73,9 @@ impl MediaDevices {
+         MediaDevices {
+             eventtarget: EventTarget::new_inherited(),
+             capture_tracks: Default::default(),
++            capture_generation: Cell::new(0),
++            can_expose_microphone_info: Cell::new(false),
++            can_expose_camera_info: Cell::new(false),
+         }
+     }
+ 
+@@ -64,8 +98,183 @@ impl MediaDevices {
+         }
+     }
+ 
++    /// Ask for the next permission that `request` needs, or open the devices once it has them all.
++    fn request_next_permission(&self, cx: &mut JSContext, mut request: CaptureRequest) {
++        let Some(name) = request.permissions.pop() else {
++            return self.start_capture(cx, request);
++        };
++
++        // The callback can be called more than once as far as its type goes.
++        let request = Arc::new(Mutex::new(Some(request)));
++        let callback_request = request.clone();
++        let this = Trusted::new(self);
++        let global = self.global();
++        let task_source = global
++            .task_manager()
++            .media_element_task_source()
++            .to_sendable();
++        let callback = GenericCallback::new(move |response: Result<AllowOrDeny, _>| {
++            let Some(request) = callback_request.lock().unwrap().take() else {
++                return;
++            };
++            let this = this.clone();
++            task_source.queue(task!(getusermedia_permission_response: move |cx| {
++                let this = this.root();
++                // The answer was meant for a document that has been unloaded since.
++                if request.generation != this.capture_generation.get() {
++                    request.promise.root(cx).reject_error(cx, Error::InvalidState(None));
++                    return;
++                }
++                let state = match response {
++                    Ok(response) => record_permission_request_result(name, &this.global(), response),
++                    Err(_) => PermissionState::Denied,
++                };
++                this.permission_settled(cx, request, state);
++            }));
++        })
++        .expect("Could not create callback in script.");
++
++        if let AsyncPermissionRequest::Settled(state) =
++            request_permission_to_use_async(name, &global, callback)
++        {
++            let request = request.lock().unwrap().take();
++            if let Some(request) = request {
++                self.permission_settled(cx, request, state);
++            }
++        }
++    }
++
++    fn permission_settled(
++        &self,
++        cx: &mut JSContext,
++        request: CaptureRequest,
++        state: PermissionState,
++    ) {
++        if state == PermissionState::Granted {
++            self.request_next_permission(cx, request);
++        } else {
++            request
++                .promise
++                .root(cx)
++                .reject_error(cx, Error::NotAllowed(Some("Permission denied".to_owned())));
++        }
++    }
++
++    /// Open the devices and resolve the promise. A missing device fails the whole request.
++    fn start_capture(&self, cx: &mut JSContext, request: CaptureRequest) {
++        let promise = request.promise.root(cx);
++        let media = ServoMedia::get();
++        let mut sources = vec![];
++        for (constraints, ty) in [
++            (request.audio, MediaStreamType::Audio),
++            (request.video, MediaStreamType::Video),
++        ] {
++            let Some(constraints) = constraints else {
++                continue;
++            };
++            let source = match ty {
++                MediaStreamType::Audio => media.create_audioinput_stream(constraints),
++                MediaStreamType::Video => media.create_videoinput_stream(constraints),
++            };
++            let Some(source) = source else {
++                for (source, _) in sources {
++                    stop_source(source);
++                }
++                promise.reject_error(cx, Error::NotFound(Some("No device found".to_owned())));
++                return;
++            };
++            sources.push((source, ty));
++        }
++
++        let global = self.global();
++        let stream = MediaStream::new(cx, &global);
++        for (source, ty) in sources {
++            match ty {
++                MediaStreamType::Audio => self.can_expose_microphone_info.set(true),
++                MediaStreamType::Video => self.can_expose_camera_info.set(true),
++            }
++            let track = MediaStreamTrack::new_capture(cx, &global, source, ty);
++            self.register_capture_track(&track);
++            stream.add_track(&track);
++        }
++        promise.resolve_native(cx, &stream);
++    }
++
++    /// The devices that the document can see. Until it has captured from a kind of device, that is
++    /// at most one without a name or id.
++    fn exposed_devices(&self, cx: &mut JSContext) -> Vec<DomRoot<MediaDeviceInfo>> {
++        let global = self.global();
++        let microphone = self.can_expose_microphone_info.get();
++        let camera = self.can_expose_camera_info.get();
++        // Don't look for devices before the first capture. Say that there is one of each instead.
++        let devices = (microphone || camera).then(|| {
++            ServoMedia::get()
++                .get_device_monitor()
++                .enumerate_devices()
++                .unwrap_or_default()
++        });
++
++        let mut result = vec![];
++        for (kind, permission, exposed) in [
++            (
++                MediaDeviceKind::Audioinput,
++                PermissionName::Microphone,
++                microphone,
++            ),
++            (MediaDeviceKind::Videoinput, PermissionName::Camera, camera),
++            (
++                MediaDeviceKind::Audiooutput,
++                PermissionName::Microphone,
++                microphone,
++            ),
++        ] {
++            if !global
++                .as_window()
++                .Document()
++                .allowed_to_use_feature(permission)
++            {
++                continue;
++            }
++            let mut found = devices
++                .iter()
++                .flatten()
++                .filter(|device| device.kind.convert() == kind);
++            if exposed {
++                for device in found {
++                    // XXX The media backend has no way to group devices yet.
++                    result.push(MediaDeviceInfo::new(
++                        cx,
++                        &global,
++                        &device.device_id,
++                        kind,
++                        &device.label,
++                        "",
++                    ));
++                }
++            } else if kind != MediaDeviceKind::Audiooutput &&
++                (devices.is_none() || found.next().is_some())
++            {
++                result.push(MediaDeviceInfo::new(cx, &global, "", kind, "", ""));
++            }
++        }
++        result
++    }
++
+     /// End every capture when the document goes away.
+     pub(crate) fn stop_all_capture(&self) {
++        self.capture_generation
++            .set(self.capture_generation.get().wrapping_add(1));
++        let global = self.global();
++        for name in [PermissionName::Camera, PermissionName::Microphone] {
++            let answered = global
++                .permission_state_invocation_results()
++                .borrow()
++                .contains_key(&name);
++            if answered {
++                global.set_permission_state(name, PermissionState::Prompt);
++            }
++        }
++
+         for track in self.capture_tracks.borrow().iter() {
+             track.end();
+             if let Some(source) = track.source() {
+@@ -90,26 +299,35 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
+         constraints: &MediaStreamConstraints,
+     ) -> RootedPromise {
+         let p = Promise::new_in_realm(cx);
+-        let media = ServoMedia::get();
+-        let stream = MediaStream::new(cx, &self.global());
+-        if let Some(constraints) = convert_constraints(&constraints.audio) &&
+-            let Some(audio) = media.create_audioinput_stream(constraints)
+-        {
+-            let track =
+-                MediaStreamTrack::new_capture(cx, &self.global(), audio, MediaStreamType::Audio);
+-            self.register_capture_track(&track);
+-            stream.add_track(&track);
++        let audio = convert_constraints(&constraints.audio);
++        let video = convert_constraints(&constraints.video);
++
++        if audio.is_none() && video.is_none() {
++            p.reject_error(
++                cx,
++                Error::Type(c"getUserMedia() needs audio or video".to_owned()),
++            );
++            return p;
+         }
+-        if let Some(constraints) = convert_constraints(&constraints.video) &&
+-            let Some(video) = media.create_videoinput_stream(constraints)
+-        {
+-            let track =
+-                MediaStreamTrack::new_capture(cx, &self.global(), video, MediaStreamType::Video);
+-            self.register_capture_track(&track);
+-            stream.add_track(&track);
++        if !self.global().as_window().Document().is_fully_active() {
++            p.reject_error(cx, Error::InvalidState(None));
++            return p;
+         }
+ 
+-        p.resolve_native(cx, &stream);
++        let request = CaptureRequest {
++            promise: TrustedPromise::from(&p),
++            permissions: [
++                (PermissionName::Camera, video.is_some()),
++                (PermissionName::Microphone, audio.is_some()),
++            ]
++            .into_iter()
++            .filter_map(|(name, wanted)| wanted.then_some(name))
++            .collect(),
++            audio,
++            video,
++            generation: self.capture_generation.get(),
++        };
++        self.request_next_permission(cx, request);
+         p
+     }
+ 
+@@ -119,34 +337,17 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
+         let mut realm = CurrentRealm::assert(cx);
+         let p = Promise::new_in_realm(&mut realm);
+ 
+-        // Step 2.
++        // Step 2. A task of a document that isn't fully active waits until it is again.
+         // XXX These steps should be run in parallel.
+-        // XXX Steps 2.1 - 2.4
+-
+-        // Step 2.5
+-        let media = ServoMedia::get();
+-        let device_monitor = media.get_device_monitor();
+-        let result_list = device_monitor
+-            .enumerate_devices()
+-            .map(|devices| {
+-                devices
+-                    .iter()
+-                    .map(|device| {
+-                        // XXX The media backend has no way to group devices yet.
+-                        MediaDeviceInfo::new(
+-                            cx,
+-                            &self.global(),
+-                            &device.device_id,
+-                            device.kind.convert(),
+-                            &device.label,
+-                            "",
+-                        )
+-                    })
+-                    .collect::<Vec<_>>()
+-            })
+-            .unwrap_or_default();
+-
+-        p.resolve_native(cx, &result_list);
++        let this = Trusted::new(self);
++        let promise = TrustedPromise::from(&p);
++        self.global()
++            .task_manager()
++            .media_element_task_source()
++            .queue(task!(enumerate_devices: move |cx| {
++                let devices = this.root().exposed_devices(cx);
++                promise.root(cx).resolve_native(cx, &devices);
++            }));
+ 
+         // Step 3.
+         p
+@@ -167,9 +368,12 @@ fn convert_constraints(js: &BooleanOrMediaTrackConstraints) -> Option<MediaTrack
+     }
+ }
+ 
++// Bare numbers are ideal values, not requirements. Until the backend can select
++// ideal values, do not exclude devices that cannot satisfy these preferences.
++// https://w3c.github.io/mediacapture-main/#dfn-constrainable-property
+ fn convert_culong(js: &ConstrainULong) -> Option<Constrain<u32>> {
+     match js {
+-        ConstrainULong::ClampedUnsignedLong(val) => Some(Constrain::Value(*val)),
++        ConstrainULong::ClampedUnsignedLong(_) => None,
+         ConstrainULong::ConstrainULongRange(range) => {
+             if range.parent.min.is_some() || range.parent.max.is_some() {
+                 Some(Constrain::Range(ConstrainRange {
+@@ -186,7 +390,7 @@ fn convert_culong(js: &ConstrainULong) -> Option<Constrain<u32>> {
+ 
+ fn convert_cdouble(js: &ConstrainDouble) -> Option<Constrain<f64>> {
+     match js {
+-        ConstrainDouble::Double(val) => Some(Constrain::Value(**val)),
++        ConstrainDouble::Double(_) => None,
+         ConstrainDouble::ConstrainDoubleRange(range) => {
+             if range.parent.min.is_some() || range.parent.max.is_some() {
+                 Some(Constrain::Range(ConstrainRange {
