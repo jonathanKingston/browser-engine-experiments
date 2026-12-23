@@ -1,0 +1,1 @@
+**Apply `nosniff` to scripts from other sites.** The check looked at the headers that an opaque response shows to the page, and there are none. The check for scripts with an image, audio, video or CSV type had the same problem.

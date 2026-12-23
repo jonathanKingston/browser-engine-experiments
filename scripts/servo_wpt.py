@@ -9,6 +9,7 @@ import resource
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 TEST_TYPES = ["testharness", "reftest", "crashtest", "wdspec", "test262"]
@@ -212,14 +213,19 @@ def main():
     if not dual_stack():
         from webtransport.h3 import webtransport_h3_server
         webtransport_h3_server._connect_to_server = connect_over_ipv4
-    sys.argv[1:] = options
-    if not args.multiprocess:
-        return wptrunner.main()
-    watch = Watch(binary)
-    watch.start()
-    status = wptrunner.main()
-    watch.done.set()
-    watch.join()
+    with tempfile.TemporaryDirectory() as downloads:
+        # Builds with this option save the downloads of tests, by default in the user's folder.
+        usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if b"--download-dir" in usage.stdout:
+            options.insert(-1, f"--binary-arg=--download-dir={downloads}")
+        sys.argv[1:] = options
+        if not args.multiprocess:
+            return wptrunner.main()
+        watch = Watch(binary)
+        watch.start()
+        status = wptrunner.main()
+        watch.done.set()
+        watch.join()
     for panic, times in panics(log).most_common():
         print(f"Panicked {times} times: {panic}", file=sys.stderr)
     if not watch.most:
