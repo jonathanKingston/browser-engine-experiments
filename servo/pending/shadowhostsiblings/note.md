@@ -1,0 +1,1 @@
+**Update the siblings of an element that gets a shadow tree.** `attachShadow()` keeps the style data of the host, so a class or state change in the same frame still reaches selectors such as `.on + b`.

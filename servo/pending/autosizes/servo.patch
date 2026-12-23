@@ -1,0 +1,217 @@
+Subject: [PATCH] servo: Choose lazy image sources with sizes=auto
+
+diff --git a/components/script/dom/html/document_metadata/processingoptions.rs b/components/script/dom/html/document_metadata/processingoptions.rs
+index d643576e935b16dd53c1a5663336d62a7cb8f715..66a595960d912cb96456d0e8579a025a4e4ac0a0 100644
+--- a/components/script/dom/html/document_metadata/processingoptions.rs
++++ b/components/script/dom/html/document_metadata/processingoptions.rs
+@@ -442,6 +442,7 @@ pub(crate) fn process_link_headers(
+                 imagesrcset,
+                 imagesizes,
+                 document,
++                None,
+             ))
+         }
+         // Step 2.9. Run the process a link header steps for rel given options.
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index 76f2ec760a20c853742d352986092baded2703d8..b0de10b73903900e54c234bff91f1d7911212b98 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -65,7 +65,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
+ use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, UnbindContext};
+ use crate::dom::performance::performanceresourcetiming::InitiatorType;
+ use crate::dom::promise::Promise;
+-use crate::dom::srcset::SourceSet;
++use crate::dom::srcset::{SourceSet, starts_with_auto_size};
+ use crate::dom::window::Window;
+ use crate::dom::{RootedPromise, TracedPromise};
+ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+@@ -134,6 +134,9 @@ pub(crate) struct HTMLImageElement {
+     /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
+     #[no_trace]
+     lazy_load_resumption_url: DomRefCell<Option<ServoUrl>>,
++    /// The width of this image when it was last measured for `sizes=auto`.
++    #[no_trace]
++    last_auto_size: Cell<Option<Au>>,
+ }
+ 
+ impl HTMLImageElement {
+@@ -1115,6 +1118,10 @@ impl HTMLImageElement {
+             return;
+         }
+ 
++        if !self.has_lazy_load_resumption_steps() {
++            self.update_auto_size(cx);
++        }
++
+         // Step 3. Let selected source and selected pixel density be the URL and pixel density that
+         // results from selecting an image source, respectively.
+         let Some((selected_source, selected_pixel_density)) = self
+@@ -1393,9 +1400,67 @@ impl HTMLImageElement {
+         else {
+             return;
+         };
++        let url = self.reselect_source_for_auto_size(cx).unwrap_or(url);
+         self.fetch_image(cx, &url);
+     }
+ 
++    /// The width that replaces the source size, if this image
++    /// [allows auto-sizes](https://html.spec.whatwg.org/multipage/#allows-auto-sizes) and its size
++    /// is known already.
++    pub(crate) fn auto_size(&self) -> Option<Au> {
++        let element = self.upcast::<Element>();
++        let allows_auto_sizes = element
++            .get_string_attribute(&local_name!("loading"))
++            .eq_ignore_ascii_case("lazy") &&
++            starts_with_auto_size(&element.get_string_attribute(&local_name!("sizes")).str());
++        self.last_auto_size.get().filter(|_| allows_auto_sizes)
++    }
++
++    /// Measure the image for `sizes=auto`. Other images ignore the result.
++    fn update_auto_size(&self, cx: &mut JSContext) {
++        if !starts_with_auto_size(
++            &self
++                .upcast::<Element>()
++                .get_string_attribute(&local_name!("sizes"))
++                .str(),
++        ) {
++            return;
++        }
++        if let Some(content_box) = self.upcast::<Node>().content_box(cx) {
++            self.last_auto_size.set(Some(content_box.size.width));
++        }
++    }
++
++    /// The source of a lazy image with `sizes=auto` depends on its width, which is only known when
++    /// the image is about to load. Select the source again and return its URL if there is one.
++    fn reselect_source_for_auto_size(&self, cx: &mut JSContext) -> Option<ServoUrl> {
++        self.update_auto_size(cx);
++        self.auto_size()?;
++        let (selected_source, selected_pixel_density) = self
++            .source_set
++            .safe_borrow_mut(cx.no_gc())
++            .select_image_source(cx.no_gc(), self.upcast::<Element>())?;
++        let url = self
++            .owner_document()
++            .encoding_parse_a_url(&selected_source)
++            .ok()?;
++
++        let update_request = |request: &mut ImageRequest| {
++            request.parsed_url = Some(url.clone());
++            request.source_url = Some(selected_source);
++            request.current_pixel_density = Some(selected_pixel_density);
++        };
++        match self.image_request.get() {
++            ImageRequestPhase::Current => {
++                update_request(&mut self.current_request.safe_borrow_mut(cx.no_gc()))
++            },
++            ImageRequestPhase::Pending => {
++                update_request(self.pending_request.safe_borrow_mut(cx.no_gc()).as_mut()?)
++            },
++        }
++        Some(url)
++    }
++
+     /// Clear this image's lazy load resumption steps without running them.
+     fn cancel_lazy_load(&self, no_gc: &NoGC) {
+         let deferred_url = self.lazy_load_resumption_url.safe_borrow_mut(no_gc).take();
+@@ -1446,6 +1511,7 @@ impl HTMLImageElement {
+             image_decode_promises: DomRefCell::new(vec![]),
+             line_number: creator.return_line_number(),
+             lazy_load_resumption_url: DomRefCell::new(None),
++            last_auto_size: Default::default(),
+         }
+     }
+ 
+diff --git a/components/script/dom/srcset.rs b/components/script/dom/srcset.rs
+index 5c37ab23ec30f95d7da3327286c8234c18b5a10a..fbc94a2329115db65858c02ee844721e05aa8a6a 100644
+--- a/components/script/dom/srcset.rs
++++ b/components/script/dom/srcset.rs
+@@ -89,6 +89,7 @@ impl SourceSet {
+         srcset: &str,
+         sizes: &str,
+         document: &Document,
++        auto_size: Option<Au>,
+     ) -> SourceSet {
+         // Step 1. Let source set be an empty source set.
+         // Step 2. If srcset is not an empty string, then set source set to the result of parsing
+@@ -129,7 +130,7 @@ impl SourceSet {
+             source_size,
+         };
+         // Step 5. Normalize the source densities of source set.
+-        source_set.normalise_source_densities(document);
++        source_set.normalise_source_densities(document, auto_size);
+ 
+         // Step 6. Return source set.
+         source_set
+@@ -146,6 +147,7 @@ impl SourceSet {
+             // Step 4.2. Set el's dimension attribute source to el.
+             image.set_dimension_attribute_source(no_gc, Some(el));
+         }
++        let auto_size = img.and_then(HTMLImageElement::auto_size);
+         let parent = el.upcast::<Node>().GetParentElement();
+         // Step 2. Let elements be « el ».
+         let elements = match parent.as_ref() {
+@@ -217,6 +219,7 @@ impl SourceSet {
+                     &srcset.value(),
+                     &sizes.value(),
+                     &el.owner_document(),
++                    auto_size,
+                 );
+ 
+                 // Step 5.1.11. Return.
+@@ -253,11 +256,14 @@ impl SourceSet {
+ 
+             // Step 5.7. Parse child's sizes attribute with img, and let source set's source size be
+             // the returned value.
+-            let source_size =
++            let (source_size, auto_size) =
+                 if let Some(sizes) = child.get_attribute_string_value(&local_name!("sizes")) {
+-                    parse_a_sizes_attribute(&sizes)
++                    (
++                        parse_a_sizes_attribute(&sizes),
++                        auto_size.filter(|_| starts_with_auto_size(&sizes)),
++                    )
+                 } else {
+-                    SourceSizeList::empty()
++                    (SourceSizeList::empty(), auto_size)
+                 };
+ 
+             // Step 5.8. If child has a type attribute, and its value is an unknown or unsupported
+@@ -282,7 +288,7 @@ impl SourceSet {
+                 source_size,
+             };
+             // Step 5.10. Normalize the source densities of source set.
+-            source_set.normalise_source_densities(&el.owner_document());
++            source_set.normalise_source_densities(&el.owner_document(), auto_size);
+ 
+             // Step 5.11. Set el's source set to source set.
+             *self = source_set;
+@@ -299,9 +305,11 @@ impl SourceSet {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#normalise-the-source-densities>
+-    pub fn normalise_source_densities(&mut self, document: &Document) {
++    ///
++    /// `auto_size` is the width of the image if it replaces the source size.
++    pub fn normalise_source_densities(&mut self, document: &Document, auto_size: Option<Au>) {
+         // Step 1. Let source size be source set's source size.
+-        let source_size = self.evaluate_source_size_list(document);
++        let source_size = auto_size.unwrap_or_else(|| self.evaluate_source_size_list(document));
+ 
+         // Step 2. For each image source in source set:
+         for image_source in self.image_sources.iter_mut() {
+@@ -376,6 +384,14 @@ impl SourceSet {
+     }
+ }
+ 
++/// Whether a `sizes` attribute value begins with the `auto` keyword.
++pub(crate) fn starts_with_auto_size(sizes: &str) -> bool {
++    sizes
++        .split(',')
++        .next()
++        .is_some_and(|size| size.trim_ascii().eq_ignore_ascii_case("auto"))
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#parse-a-sizes-attribute>
+ pub fn parse_a_sizes_attribute(value: &str) -> SourceSizeList {
+     let mut parser = Parser::new(value);
