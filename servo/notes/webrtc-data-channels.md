@@ -2,7 +2,7 @@
 
 The stages are `webrtcbackend`, `rtcnegotiation`, `rtcdatachannels`, `rtclocaladdress` and `rtcenable`, in that order. `rtcenable` turns WebRTC on in the experimental configuration that the runs use. It stays off by default. `dom_webrtc_transceiver_enabled` stays off everywhere.
 
-The pending entries `rtccandidate`, `rtctrickle`, `rtciceerror`, `rtciceevent`, `rtcpoolsize`, `rtccertificates` and `rtcsdpchecks` add [small missing attributes and checks](#small-attributes-and-checks).
+Stages 1152–1158 (`rtccandidate`, `rtctrickle`, `rtciceerror`, `rtciceevent`, `rtcpoolsize`, `rtccertificates` and `rtcsdpchecks`) add [small missing attributes and checks](#small-attributes-and-checks).
 
 ## Data channels with a preference
 
@@ -123,7 +123,7 @@ The nine pages also passed in a second run. The rooting lint reports no errors. 
 
 ## Transports, certificates, statistics and workers
 
-Twenty pending entries follow `rtcbuffer` and need `rtcsdpchecks`, too. They are steps 3 to 8 of [the transports plan](webrtc-gap-transports.md#plan), the Content Security Policy, and closing with the document. They were measured after `rtcenable` with all ten earlier entries, which is the first row. The same 430 pages ran on each build:
+Nineteen pending entries follow `rtcbuffer` and need `rtcsdpchecks`, too. They are steps 3 to 8 of [the transports plan](webrtc-gap-transports.md#plan), the Content Security Policy, and closing with the document. They were measured after `rtcenable` with all ten earlier entries, which is the first row. The same 430 pages ran on each build:
 
 | Build | Pages | Assertions | Timeouts | Crashes |
 | --- | ---: | ---: | ---: | ---: |
@@ -138,7 +138,6 @@ Twenty pending entries follow `rtcbuffer` and need `rtcsdpchecks`, too. They are
 | `rtcicerestart` | 74 / 430 | 1,346 / 3,521 | 14 | 0 |
 | `rtcgetstats` | 77 / 430 | 1,377 / 3,521 | 14 | 0 |
 | `rtcdatachanneltransfer` | 80 / 430 | 1,425 / 3,521 | 14 | 0 |
-| `maplikeget` | 80 / 430 | 1,425 / 3,521 | 14 | 0 |
 | `rtccsp` | 82 / 430 | 1,427 / 3,521 | 15 | 0 |
 | `rtcdtlsfailure` | 83 / 430 | 1,432 / 3,521 | 13 | 0 |
 | `rtcunload` | 85 / 430 | 1,435 / 3,521 | 13 | 0 |
@@ -149,6 +148,8 @@ Twenty pending entries follow `rtcbuffer` and need `rtcsdpchecks`, too. They are
 | `rtcrestartanswer` | 87 / 430 | 1,438 / 3,521 | 13 | 0 |
 | `rtcmediasections` | 87 / 430 | 1,438 / 3,521 | 14 | 0 |
 
+A twentieth, `maplikeget`, was built between `rtcdatachanneltransfer` and `rtccsp` and changed no result. The same fix has since landed as stage 1164, so it is gone.
+
 No page was lost at any step. These assertions and statuses got worse:
 
 * `RTCSctpTransport-maxMessageSize.html` can read the limit from `rtctransports` on, and one check fails until `rtcmaxmessagesize` applies it.
@@ -156,7 +157,7 @@ No page was lost at any step. These assertions and statuses got worse:
 * `RTCDataChannel-worker-GC.html` lost its control check at `rtcansweredids`, but only in that run. It closes the remote peer without waiting for a connection, and passed only once or twice in eight more runs of each of three builds. Its other check cannot pass: it calls `assert_false()` on `undefined` when the channel correctly stays open.
 * `enumerateDevices-with-navigation.https.html` and `RTCRtpSender-maxFramerate.https.html` change between runs of the same build. They never pass.
 
-The entries also apply after stage 1125. [Builds with and without the twenty](../results/controls/rtcbuffer-rtcmediasections-stage1125.json.gz) ran every page above, the 1,463 pages of `rtcenable` and the 1,797 pages with ports there. That is 3,185 different pages:
+The entries also apply after stage 1125. [Builds with and without them](../results/controls/rtcbuffer-rtcmediasections-stage1125.json.gz) ran every page above, the 1,463 pages of `rtcenable` and the 1,797 pages with ports there. That is 3,185 different pages:
 
 | Build | Pages | Assertions | Timeouts | Crashes |
 | --- | ---: | ---: | ---: | ---: |
@@ -183,7 +184,7 @@ The six tests of `RTCConfiguration-iceTransportPolicy.html` that connect use a t
 
 ## Known gaps
 
-* **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. Add a permission check, or a separate preference, before using this configuration with GStreamer.
+* **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. The pending stages in [Media capture](media-capture.md) add a separate preference and a permission check.
 * **GStreamer builds are untested.** At this pin Servo already connects the GStreamer media backend to `components/webrtc`, so it uses `rtc` and hides local addresses, too. Nothing uses its older `webrtcbin` controller. The stages were compiled with GStreamer up to `rtcdatachannels`, but no test ran.
 * The connection allowlist has no effect on WebRTC.
 * There are no tracks or transceivers.

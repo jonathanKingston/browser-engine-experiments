@@ -1,0 +1,157 @@
+Subject: [PATCH] servo: Keep the other entries of a document when its current one is replaced
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 9843629c0d6f87064cfd34e5b1a0e20ed8812e21..1901c0ae64a708bbf7c81723c52f092c1a40a820 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -6700,6 +6700,20 @@ where
+             self.unload_document(old_pipeline_id);
+         }
+ 
++        // A reload keeps the document state that same-document entries share, so it applies
++        // to all of them. Any other replacement only changes the current entry.
++        let is_reload = self
++            .pipelines
++            .get(&change.new_pipeline_id)
++            .is_some_and(|pipeline| pipeline.load_data.reload_navigation);
++        let replaced_load_data = change
++            .replace
++            .as_ref()
++            .filter(|_| !is_reload)
++            .and_then(|reloader| reloader.alive_pipeline_id())
++            .filter(|pipeline_id| Some(*pipeline_id) == old_pipeline_id)
++            .and_then(|pipeline_id| self.refresh_load_data(pipeline_id));
++
+         let Some(webview) = self.webviews.get_mut(&change.webview_id) else {
+             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
+         };
+@@ -6727,10 +6741,21 @@ where
+             Some(old_pipeline_id) => {
+                 // Deactivate the old pipeline, and activate the new one.
+                 let (replaced, discarded) = if let Some(replace_reloader) = change.replace {
+-                    webview.session_history.replace_reloader(
+-                        replace_reloader.clone(),
+-                        NeedsToReload::No(change.new_pipeline_id),
+-                    );
++                    if let NeedsToReload::No(replaced_pipeline_id) = replace_reloader &&
++                        let Some(load_data) = replaced_load_data
++                    {
++                        webview.session_history.replace_current_entry(
++                            change.browsing_context_id,
++                            replaced_pipeline_id,
++                            change.new_pipeline_id,
++                            &load_data,
++                        );
++                    } else {
++                        webview.session_history.replace_reloader(
++                            replace_reloader.clone(),
++                            NeedsToReload::No(change.new_pipeline_id),
++                        );
++                    }
+                     (replace_reloader.alive_pipeline_id(), Vec::new())
+                 } else {
+                     let diff = SessionHistoryDiff::BrowsingContext {
+diff --git a/components/constellation/session_history.rs b/components/constellation/session_history.rs
+index 3eb6782bfc899da6da4946c6ec919c72fdeea5e4..f0667cf5c6fe2b9b1eac4466d9e830c0a5b42520 100644
+--- a/components/constellation/session_history.rs
++++ b/components/constellation/session_history.rs
+@@ -50,6 +50,63 @@ impl JointSessionHistory {
+         }
+     }
+ 
++    /// Replace the current entry, which shows `old_pipeline_id`, with a new document.
++    ///
++    /// The other entries that the old document added, for example with `pushState()`, stay
++    /// in the history. They reload the document from `load_data` when they are traversed to.
++    pub fn replace_current_entry(
++        &mut self,
++        browsing_context_id: BrowsingContextId,
++        old_pipeline_id: PipelineId,
++        new_pipeline_id: PipelineId,
++        load_data: &LoadData,
++    ) {
++        let old_reloader = NeedsToReload::No(old_pipeline_id);
++        let new_reloader = NeedsToReload::No(new_pipeline_id);
++
++        // The nearest diff on each side that involves the old document leads to the current entry.
++        if let Some(index) = self
++            .past
++            .iter()
++            .rposition(|diff| diff.involves(&old_reloader))
++        {
++            if let SessionHistoryDiff::Pipeline { old_url, .. } = &self.past[index] {
++                let kept_reloader = NeedsToReload::reload_at(load_data, old_url);
++                self.past[index] = SessionHistoryDiff::BrowsingContext {
++                    browsing_context_id,
++                    old_reloader: kept_reloader.clone(),
++                    new_reloader,
++                };
++                for diff in &mut self.past[..index] {
++                    diff.replace_reloader(&old_reloader, &kept_reloader);
++                }
++            } else {
++                self.past[index].replace_reloader(&old_reloader, &new_reloader);
++            }
++        }
++
++        let new_reloader = NeedsToReload::No(new_pipeline_id);
++        if let Some(index) = self
++            .future
++            .iter()
++            .rposition(|diff| diff.involves(&old_reloader))
++        {
++            if let SessionHistoryDiff::Pipeline { new_url, .. } = &self.future[index] {
++                let kept_reloader = NeedsToReload::reload_at(load_data, new_url);
++                self.future[index] = SessionHistoryDiff::BrowsingContext {
++                    browsing_context_id,
++                    old_reloader: new_reloader,
++                    new_reloader: kept_reloader.clone(),
++                };
++                for diff in &mut self.future[..index] {
++                    diff.replace_reloader(&old_reloader, &kept_reloader);
++                }
++            } else {
++                self.future[index].replace_reloader(&old_reloader, &new_reloader);
++            }
++        }
++    }
++
+     pub fn replace_history_state(
+         &mut self,
+         pipeline_id: PipelineId,
+@@ -152,6 +209,14 @@ impl fmt::Display for NeedsToReload {
+ }
+ 
+ impl NeedsToReload {
++    /// A discarded document that loads `url` when it is traversed to. It gets an id of its
++    /// own, so that entries on both sides of a replaced entry reload separately.
++    fn reload_at(load_data: &LoadData, url: &ServoUrl) -> NeedsToReload {
++        let mut load_data = load_data.clone();
++        load_data.url = url.clone();
++        NeedsToReload::Yes(PipelineId::new(), load_data)
++    }
++
+     pub fn alive_pipeline_id(&self) -> Option<PipelineId> {
+         match *self {
+             NeedsToReload::No(pipeline_id) => Some(pipeline_id),
+@@ -232,6 +297,20 @@ impl SessionHistoryDiff {
+         }
+     }
+ 
++    /// Whether either side of this diff shows the given document.
++    fn involves(&self, reloader: &NeedsToReload) -> bool {
++        match self {
++            SessionHistoryDiff::BrowsingContext {
++                old_reloader,
++                new_reloader,
++                ..
++            } => old_reloader == reloader || new_reloader == reloader,
++            SessionHistoryDiff::Pipeline {
++                pipeline_reloader, ..
++            } => pipeline_reloader == reloader,
++        }
++    }
++
+     /// Replaces all occurances of the replaced pipeline with a new pipeline
+     pub fn replace_reloader(
+         &mut self,

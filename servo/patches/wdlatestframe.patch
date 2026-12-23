@@ -1,0 +1,379 @@
+Subject: [PATCH] servo: Wait for the latest changes to be rendered before sending pointer input
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 45909a16b40cbbad627fb113a2b139dbdbedb28e..cd9b341118832f96a8d2aaa64c038c49bd0a5dcd 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -6084,6 +6084,28 @@ where
+                     response_sender,
+                 ));
+             },
++            WebDriverCommandMsg::GetDisplayListEpochs(webview_id, response_sender) => {
++                for browsing_context in self.fully_active_browsing_contexts_iter(webview_id) {
++                    let pipeline_id = browsing_context.pipeline_id;
++                    let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
++                        continue;
++                    };
++                    let message = ScriptThreadMessage::WebDriverScriptCommand(
++                        pipeline_id,
++                        WebDriverScriptCommand::GetDisplayListEpoch(response_sender.clone()),
++                    );
++                    if let Err(error) = pipeline.event_loop.send(message) {
++                        warn!("Could not ask {pipeline_id} for its display list epoch: {error}");
++                    }
++                }
++            },
++            WebDriverCommandMsg::AreEpochsRendered(webview_id, epochs, response_sender) => {
++                self.paint_proxy.send(PaintMessage::AreEpochsRendered(
++                    webview_id,
++                    epochs,
++                    response_sender,
++                ));
++            },
+             WebDriverCommandMsg::FocusBrowsingContext(browsing_context_id) => {
+                 self.handle_focus_remote_browsing_context(
+                     browsing_context_id,
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index 5417fd6543d8344f9898e6233eb0f208223ecca9..6e6d97786e5b08e07b92c31efb552ea488ff501a 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -612,6 +612,12 @@ impl Paint {
+                 });
+                 let _ = result_sender.send(mapped_point);
+             },
++            PaintMessage::AreEpochsRendered(webview_id, epochs, result_sender) => {
++                let rendered = self
++                    .maybe_painter(webview_id.into())
++                    .is_some_and(|painter| painter.are_epochs_rendered(webview_id, &epochs));
++                let _ = result_sender.send(rendered);
++            },
+         }
+     }
+ 
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index b88ca70984c28018b37ed6fd12ef3c05690d35a2..82aaf2abc695c6b7c6f3a703e6b27ddbd7db0f9e 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -373,6 +373,27 @@ impl Painter {
+             })
+     }
+ 
++    /// Whether display lists with the given epochs, or later ones, have been rendered.
++    /// Pipelines that have been closed in the meantime are ignored.
++    pub(crate) fn are_epochs_rendered(
++        &self,
++        webview_id: WebViewId,
++        epochs: &[(PipelineId, Epoch)],
++    ) -> bool {
++        let (Some(webrender_renderer), Some(webview_renderer)) = (
++            self.webrender_renderer.as_ref(),
++            self.webview_renderer(webview_id),
++        ) else {
++            return false;
++        };
++        epochs.iter().all(|(pipeline_id, epoch)| {
++            !webview_renderer.pipelines.contains_key(pipeline_id) ||
++                webrender_renderer
++                    .current_epoch(self.webrender_document, pipeline_id.into())
++                    .is_some_and(|current_epoch| current_epoch >= (*epoch).into())
++        })
++    }
++
+     pub(crate) fn webview_renderer_mut(
+         &mut self,
+         webview_id: WebViewId,
+diff --git a/components/paint/tracing.rs b/components/paint/tracing.rs
+index af4211b32f7ae1406a70e9b22d1190c0bd8f4b66..99289cda304f41bfc1b7b1ffec819dbbc2b55fa9 100644
+--- a/components/paint/tracing.rs
++++ b/components/paint/tracing.rs
+@@ -54,6 +54,7 @@ mod from_constellation {
+                 Self::DelayNewFrameForCanvas(..) => target!("DelayFramesForCanvas"),
+                 Self::ScreenshotReadinessReponse(..) => target!("ScreenshotReadinessResponse"),
+                 Self::MapPointToWebView(..) => target!("MapPointToWebView"),
++                Self::AreEpochsRendered(..) => target!("AreEpochsRendered"),
+             }
+         }
+     }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d8d5fe6e9fa1cae97eb9a078ebe7b9ff0689c6b1..69612b49270d3409aedace332ce905b6e17ee957 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -804,6 +804,9 @@ pub(crate) struct Document {
+     ///     more rendering updates.
+     #[no_trace]
+     current_rendering_epoch: Cell<Epoch>,
++    /// The epoch of the last display list, if there has been one.
++    #[no_trace]
++    display_list_epoch: Cell<Option<Epoch>>,
+     /// The global custom element reaction stack for this script thread.
+     #[conditional_malloc_size_of]
+     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
+@@ -1319,6 +1322,11 @@ impl Document {
+         self.current_rendering_epoch.get()
+     }
+ 
++    #[inline]
++    pub(crate) fn display_list_epoch(&self) -> Option<Epoch> {
++        self.display_list_epoch.get()
++    }
++
+     /// Get the [`Selection`] instance for this [`Document`] if there is one or `None`.
+     #[inline]
+     pub(crate) fn selection(&self) -> Option<DomRoot<Selection>> {
+@@ -4103,6 +4111,9 @@ impl Document {
+         }
+ 
+         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
++        if reflow_phases.contains(ReflowPhasesRun::BuiltDisplayList) {
++            self.display_list_epoch.set(Some(current_rendering_epoch));
++        }
+         let phases = phases.union(reflow_phases);
+ 
+         self.window().paint_api().update_epoch(
+@@ -5165,6 +5176,7 @@ impl Document {
+             waiting_on_canvas_image_updates: Cell::new(false),
+             root_removal_noted: Cell::new(true),
+             current_rendering_epoch: Default::default(),
++            display_list_epoch: Default::default(),
+             custom_element_reaction_stack,
+             active_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
+             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index cd462b6d72b1d3f55aeb78456cde6b5b6468ff93..5ee70b201a267a1660e999ffbe90c8540d0b7239 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -312,6 +312,12 @@ pub struct ScriptThread {
+     /// A list of data pertaining to loads that have not yet received a network response
+     incomplete_loads: DomRefCell<Vec<InProgressLoad>>,
+ 
++    /// WebDriver requests for the display list epochs of `Pipeline`s, which are waiting for the
++    /// next rendering update.
++    #[no_trace]
++    pending_display_list_epoch_requests:
++        RefCell<Vec<(PipelineId, GenericSender<(PipelineId, Epoch)>)>>,
++
+     /// A vector containing parser contexts which have not yet been fully processed
+     incomplete_parser_contexts: IncompleteParserContexts,
+ 
+@@ -1008,6 +1014,7 @@ impl ScriptThread {
+                     window_proxies: Default::default(),
+                     incomplete_loads: DomRefCell::new(vec![]),
+                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
++                    pending_display_list_epoch_requests: Default::default(),
+                     senders,
+                     receivers,
+                     image_cache_factory,
+@@ -1326,6 +1333,10 @@ impl ScriptThread {
+                 .generate_frame(painters_generating_frames.into_iter().collect());
+         }
+ 
++        for (pipeline_id, sender) in self.pending_display_list_epoch_requests.take() {
++            self.send_display_list_epoch(pipeline_id, sender);
++        }
++
+         // Perform a microtask checkpoint as the specifications says that *update the rendering*
+         // should be run in a task and a microtask checkpoint is always done when running tasks.
+         self.perform_a_microtask_checkpoint(cx);
+@@ -2481,6 +2492,44 @@ impl ScriptThread {
+         };
+     }
+ 
++    /// Reply with the epoch of the last display list for the given `Pipeline`. If any document
++    /// needs a rendering update, wait for that first. All documents matter here, because the
++    /// update of a parent can resize its child frames.
++    fn handle_get_display_list_epoch(
++        &self,
++        no_gc: &NoGC,
++        pipeline_id: PipelineId,
++        sender: GenericSender<(PipelineId, Epoch)>,
++    ) {
++        if self
++            .documents
++            .borrow()
++            .iter()
++            .any(|(_, document)| document.needs_rendering_update(no_gc))
++        {
++            self.pending_display_list_epoch_requests
++                .borrow_mut()
++                .push((pipeline_id, sender));
++        } else {
++            self.send_display_list_epoch(pipeline_id, sender);
++        }
++    }
++
++    fn send_display_list_epoch(
++        &self,
++        pipeline_id: PipelineId,
++        sender: GenericSender<(PipelineId, Epoch)>,
++    ) {
++        if let Some(epoch) = self
++            .documents
++            .borrow()
++            .find_document(pipeline_id)
++            .and_then(|document| document.display_list_epoch())
++        {
++            let _ = sender.send((pipeline_id, epoch));
++        }
++    }
++
+     fn handle_webdriver_msg(
+         &self,
+         cx: &mut JSContext,
+@@ -2810,6 +2859,9 @@ impl ScriptThread {
+                 drop(documents);
+                 webdriver_handlers::handle_execute_script(cx, window, script, reply);
+             },
++            WebDriverScriptCommand::GetDisplayListEpoch(sender) => {
++                self.handle_get_display_list_epoch(cx.no_gc(), pipeline_id, sender)
++            },
+             WebDriverScriptCommand::SetProtocolHandlerAutomationMode(mode) => {
+                 webdriver_handlers::set_protocol_handler_automation_mode(
+                     &documents,
+diff --git a/components/shared/embedder/webdriver.rs b/components/shared/embedder/webdriver.rs
+index d89372374347a2c561dd1c71adfa5c129b5bebdb..1cdd9904a963f5962816c549b96ee8a55f74107b 100644
+--- a/components/shared/embedder/webdriver.rs
++++ b/components/shared/embedder/webdriver.rs
+@@ -13,8 +13,9 @@ use image::RgbaImage;
+ use malloc_size_of_derive::MallocSizeOf;
+ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
++use servo_base::Epoch;
+ use servo_base::generic_channel::{GenericOneshotSender, GenericSender};
+-use servo_base::id::{BrowsingContextId, WebViewId};
++use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+ use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentPixel};
+ use style_traits::CSSPixel;
+ use url::Url;
+@@ -150,6 +151,15 @@ pub enum WebDriverCommandMsg {
+         Point2D<f32, CSSPixel>,
+         GenericOneshotSender<Option<Point2D<f32, CSSPixel>>>,
+     ),
++    /// Ask every fully active document in the given webview for the epoch of its last display
++    /// list, once that includes all changes made so far. The channel closes after the last reply.
++    GetDisplayListEpochs(WebViewId, GenericSender<(PipelineId, Epoch)>),
++    /// Check whether display lists with the given epochs, or later ones, have been rendered.
++    AreEpochsRendered(
++        WebViewId,
++        Vec<(PipelineId, Epoch)>,
++        GenericOneshotSender<bool>,
++    ),
+     /// Check whether the given webview has a navigation attempt in progress. This is
+     /// ordered with navigation commands, so it also synchronizes the WebDriver server.
+     IsNavigationInProgress(WebViewId, GenericOneshotSender<bool>),
+@@ -276,6 +286,7 @@ pub enum WebDriverScriptCommand {
+         bool,
+         GenericSender<Result<bool, ErrorStatus>>,
+     ),
++    GetDisplayListEpoch(GenericSender<(PipelineId, Epoch)>),
+     SetProtocolHandlerAutomationMode(CustomHandlersAutomationMode),
+     SetPermission(
+         String,
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index 118ae6d0bcb330009373829b298b7588c4611a8c..976ee176b3242bc864e5b7bc66ca9bea6bb7df18 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -190,6 +190,13 @@ pub enum PaintMessage {
+         Point2D<f32, CSSPixel>,
+         GenericOneshotSender<Option<Point2D<f32, CSSPixel>>>,
+     ),
++    /// Check whether the WebView's display lists with the given epochs, or later ones, have
++    /// been rendered.
++    AreEpochsRendered(
++        WebViewId,
++        Vec<(PipelineId, Epoch)>,
++        GenericOneshotSender<bool>,
++    ),
+     /// Let `Paint` know that the given WebView is ready to have a screenshot taken
+     /// after the given pipeline's epochs have been rendered.
+     ScreenshotReadinessReponse(WebViewId, FxHashMap<PipelineId, Epoch>),
+diff --git a/components/webdriver_server/actions.rs b/components/webdriver_server/actions.rs
+index 4b138b0d09802d63f6f467a4b183ac8834c01af1..0935f891911dcf7f5951713922e1e15cc55bce80 100644
+--- a/components/webdriver_server/actions.rs
++++ b/components/webdriver_server/actions.rs
+@@ -16,8 +16,9 @@ use keyboard_types::Modifiers;
+ use keyboard_types::webdriver::KeyInputState;
+ use log::{info, warn};
+ use rustc_hash::FxHashSet;
+-use servo_base::generic_channel;
+-use servo_base::id::BrowsingContextId;
++use servo_base::Epoch;
++use servo_base::generic_channel::{self, ReceiveError, TryReceiveError};
++use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+ use style_traits::CSSPixel;
+ use webdriver::actions::{
+     ActionSequence, ActionsType, GeneralAction, KeyAction, KeyActionItem, KeyDownAction,
+@@ -237,6 +238,7 @@ impl Handler {
+         });
+         if uses_pointer {
+             self.wait_until_browsing_context_is_rendered(browsing_context)?;
++            self.wait_until_changes_are_rendered();
+         }
+ 
+         // Step 1. For each item tick actions in actions by tick
+@@ -1071,6 +1073,53 @@ impl Handler {
+         Ok(())
+     }
+ 
++    /// Hit tests choose the frame that receives an event from the last rendered display lists.
++    /// Wait for those to include all changes that were made before the input, in any document of
++    /// the `WebView`. Give up after [`RENDERING_TIMEOUT`].
++    fn wait_until_changes_are_rendered(&self) {
++        let start = Instant::now();
++        let webview_id = self.verified_webview_id();
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        if self
++            .send_message_to_embedder(WebDriverCommandMsg::GetDisplayListEpochs(
++                webview_id, sender,
++            ))
++            .is_err()
++        {
++            return;
++        }
++
++        let mut epochs = Vec::new();
++        loop {
++            match receiver.try_recv_timeout(RENDERING_TIMEOUT.saturating_sub(start.elapsed())) {
++                Ok(epoch) => epochs.push(epoch),
++                Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => break,
++                Err(_) => {
++                    warn!("Sending input before all documents have been rendered.");
++                    return;
++                },
++            }
++        }
++
++        while !self.are_epochs_rendered(webview_id, epochs.clone()) {
++            if start.elapsed() >= RENDERING_TIMEOUT {
++                warn!("Sending input before the latest changes have been rendered.");
++                break;
++            }
++            thread::sleep(Duration::from_millis(MOVESCROLL_INTERVAL));
++        }
++    }
++
++    fn are_epochs_rendered(&self, webview_id: WebViewId, epochs: Vec<(PipelineId, Epoch)>) -> bool {
++        let (sender, receiver) = generic_channel::oneshot().unwrap();
++        self.send_message_to_embedder(WebDriverCommandMsg::AreEpochsRendered(
++            webview_id, epochs, sender,
++        ))
++        .and_then(|_| wait_for_oneshot_response(receiver))
++        // The `WebView` has been closed.
++        .unwrap_or(true)
++    }
++
+     /// <https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin>
+     pub(crate) fn get_origin_relative_coordinates(
+         &self,
+diff --git a/ports/servoshell/webdriver.rs b/ports/servoshell/webdriver.rs
+index fd45b239c9f42fbc9be35abef425507c4cabdbeb..9911370fff214df3698350d1e719f0985d19f482 100644
+--- a/ports/servoshell/webdriver.rs
++++ b/ports/servoshell/webdriver.rs
+@@ -151,6 +151,8 @@ impl RunningAppState {
+                 WebDriverCommandMsg::SetWebDriverActive(_) |
+                 WebDriverCommandMsg::IsBrowsingContextOpen(..) |
+                 WebDriverCommandMsg::MapPointToWebView(..) |
++                WebDriverCommandMsg::GetDisplayListEpochs(..) |
++                WebDriverCommandMsg::AreEpochsRendered(..) |
+                 WebDriverCommandMsg::IsNavigationInProgress(..) => {
+                     self.servo().execute_webdriver_command(msg);
+                 },
