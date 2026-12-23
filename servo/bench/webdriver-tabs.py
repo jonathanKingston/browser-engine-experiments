@@ -795,19 +795,25 @@ def main():
         results = list(pool.map(
             lambda run: run_case(binary, run[1], server.server_port, run[0], args.pref), runs))
     found, wrong, known = {}, 0, 0
+    failed = {True: set(), False: set()}
     for (name, mode), result in zip(runs, results):
         found.setdefault(name, {}).setdefault(mode, []).append(result)
         accepted, message = judge(name, mode, result)
         if message:
             wrong += not accepted
             known += accepted
+            if result["result"] != CASES[name][1] or not accepted:
+                failed[accepted].add(name)
             shown = result if result["panics"] else result["result"]
             print(f"{'known' if accepted else 'WRONG'} {name} ({mode}): "
                   f"{json.dumps(shown, ensure_ascii=False)}\n  {message}")
     print(f"{len(runs) - wrong - known} of {len(runs)} runs gave the expected result, "
           f"{known} failed as known and {wrong} were wrong")
     if args.out:
-        args.out.write_text(json.dumps(found, indent=1, ensure_ascii=False) + "\n")
+        # servo_modes.py --save keeps these counts. A case that also failed in a new way is wrong.
+        report = {"build": Path(args.binary).name, "modes": modes, "all_cases": sorted(CASES),
+                  "known": sorted(failed[True] - failed[False]), "wrong": sorted(failed[False]), "cases": found}
+        args.out.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n")
     return bool(wrong)
 
 

@@ -64,9 +64,12 @@ do
       --processes 4 --report "$out/$mode$run.json" $([ $mode = multi ] && echo --multiprocess)
   done
 done
-python3 scripts/servo_modes.py --single "$out"/single?.json --multi "$out"/multi?.json
-python3 servo/bench/webdriver-tabs.py "$out/servo/target/release/$stage"
+python3 servo/bench/webdriver-tabs.py "$out/servo/target/release/$stage" --out "$out/tabs.json"
+python3 scripts/servo_modes.py --single "$out"/single?.json --multi "$out"/multi?.json \
+  --tabs "$out/tabs.json" --save batch
 ```
+
+The last command writes `servo/results/multiprocess/batch-$stage.json`, even if something differs. Commit it with the batch. The dashboard shows the newest one beside the wide comparison, which `--save wide` keeps for a larger sample. Remove a saved file before saving the same stage again.
 
 `$out` and `$wpt` are the directories from [Replay a patch](../README.md#replay-a-patch). Each run took 39 to 43 seconds with four processes, so all four add just under three minutes. The first check found no difference in 3,663 results. The report records the mode, and a run fails if no content process appeared. `device-ids` needs `sharedids`, so builds before that stage fail it.
 

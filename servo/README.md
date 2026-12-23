@@ -1808,7 +1808,7 @@ Each entry needs a comparison or a batch that ends in one. Landing checks the de
 
 An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds. The focused table and dashboard identify the saved base. `python3 scripts/servo_results.py --measured-pair STAGE` prints the saved stage names. The build workflow uses `--pair STAGE` for the current replay instead. Both commands warn when the sources differ, even if the names agree. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
 
-On the last build of each batch, compare one process with several. Run the 404 pages in `servo/bench/multiprocess-urls.txt` twice in each mode and compare them with `scripts/servo_modes.py`. Then run `servo/bench/webdriver-tabs.py`. Together they take about four minutes. [Checking a batch](notes/multiprocess.md#checking-a-batch) has the commands and says what to do about a difference.
+On the last build of each batch, compare one process with several. Run the 404 pages in `servo/bench/multiprocess-urls.txt` twice in each mode and compare them with `scripts/servo_modes.py`. Run `servo/bench/webdriver-tabs.py` too. Together they take about four minutes. Commit the counts that `servo_modes.py --save batch` writes to `servo/results/multiprocess`. [Checking a batch](notes/multiprocess.md#checking-a-batch) has the commands and says what to do about a difference.
 
 Checking and landing report lost passes, missing assertions and new error outcomes for review. If a patch produces different trees on the same input trees, remeasure the affected pair. Keep runs with extra browser preferences in separate controls.
 
