@@ -256,14 +256,12 @@ Memory did not grow over six seconds of animation. Without `font-palette`, the t
 
 In 160 random sequences of 40 changes to rules, styles and paused animations, 40 for each build and each kind of font, every page matched a fresh one. An earlier build of `palettemix` failed one sequence: an element kept an old computed style. The cause is not known, but the build before these patches loses the same update, also for `font-kerning` and `font-style`, so palettes do not cause it. It is intermittent and not fixed here.
 
-## Not done
-
-* Palettes in canvas text.
 ## Canvas text
 
 `canvasfontpalette` draws canvas text with the `font-palette` of the `<canvas>` element, for both versions of `COLR`. It needs `canvasglyphalpha`, and `fonttech`, which brings in `fontpalette` and `colrpaint`.
 
 | Case | Palette |
+|---|---|
 | `font-palette` on the canvas, or inherited | That one |
 | `display: none` on a canvas in the document | The canvas's |
 | `font-palette` changes after `ctx.font` is set | The old one, until `ctx.font` is set again. The same string will do |
@@ -310,6 +308,7 @@ A canvas without a palette paints the same pixels as before. In 1,800 random cha
 The WPT pair runs 4,874 pages: all of `html/canvas` and `css-fonts`, and pages for color fonts, emoji and text. No page result changes in the saved pair, and none was expected to, because WPT has no page for palettes in canvas text. The list ran twice without the patch and four times with it. The saved pair is the last run of each. These pages moved between runs:
 
 | Page | Without | With | Why |
+|---|---|---|---|
 | `font-feature-settings-descriptor-01.html` | Passed 2 of 2 | Passed 1 of 4 | A race in Servo, explained below |
 | `createImageBitmap-drawImage.html` | Reported its assertions in 2 of 2 | In 0 of 4 | Noise. In 12 more runs of each build, it reported them in 6 without the patch and 9 with it |
 | Three more `createImageBitmap` pages | Each stopped early once | Never | The same |
@@ -318,6 +317,3 @@ The WPT pair runs 4,874 pages: all of `html/canvas` and `css-fonts`, and pages f
 `font-feature-settings-descriptor-01.html` has two `@font-face` rules with the same URL, and only one sets `font-feature-settings`. Servo keeps one font for both, and the rule that is used first decides its features. The rules are added one at a time once the file has loaded, so a layout in between creates the font from the wrong one. The key of that cache and that loop are the same in unpatched Servo. The page also failed with the same pixels in a build without this entry and `colrpaint`. A page that uses the rules in the other order fails every time, with or without the patch. It is not fixed here.
 
 macOS and Windows are not tested. Nothing in this entry is turned off there.
-
-
-* `palette-mix()` and smooth interpolation of `font-palette`. Stylo does not parse the function.
