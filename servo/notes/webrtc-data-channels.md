@@ -2,7 +2,7 @@
 
 The stages are `webrtcbackend`, `rtcnegotiation`, `rtcdatachannels`, `rtclocaladdress` and `rtcenable`, in that order. `rtcenable` turns WebRTC on in the experimental configuration that the runs use. It stays off by default. `dom_webrtc_transceiver_enabled` stays off everywhere.
 
-The pending entries `rtccandidate`, `rtctrickle`, `rtciceerror`, `rtciceevent`, `rtcpoolsize`, `rtccertificates` and `rtcsdpchecks` add [small missing attributes and checks](#small-attributes-and-checks).
+Stages 1152–1158 (`rtccandidate`, `rtctrickle`, `rtciceerror`, `rtciceevent`, `rtcpoolsize`, `rtccertificates` and `rtcsdpchecks`) add [small missing attributes and checks](#small-attributes-and-checks).
 
 ## Data channels with a preference
 

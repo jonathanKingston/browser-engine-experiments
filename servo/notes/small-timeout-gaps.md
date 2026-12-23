@@ -1,6 +1,6 @@
 # Small gaps that made pages time out
 
-Three pending patches each fix one gap that left Web Platform Tests waiting until they timed out. A fourth gap, `@font-palette-values`, needs more work and is described below.
+Stages 1161–1163 each fix one gap that left Web Platform Tests waiting until they timed out. A fourth gap, `@font-palette-values`, needs more work and is described below.
 
 Each patch was built and measured alone on `opaqueorigins`, with release builds on Linux x86_64. The pages include every test in the directories around each change.
 

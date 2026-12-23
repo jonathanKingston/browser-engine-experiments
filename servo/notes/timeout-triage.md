@@ -3,7 +3,7 @@
 This note sorts 100 web-platform-tests pages that time out in Servo and pass in at least two of Chrome, Firefox and Safari. It was written against stage `opaqueorigins`.
 
 * 99 pages still timed out with four processes. The 11 with a known fix aside, all of them also timed out when run one at a time, so none is just slow.
-* Nine small bugs are fixed in pending entries, from `shadowtreescroll` to `danglingtarget`. Ten pages now finish with every assertion passing.
+* Nine small bugs are fixed in stages 1190–1198, from `shadowtreescroll` to `danglingtarget`. Ten pages now finish with every assertion passing.
 * No timeout was traced to a mistake in our patches. Two pages finish on the unpatched pin and wait on ours because of what our patches add. They are the `shape-outside` and `fetch/range` pages below.
 
 | Result | Pages |
@@ -23,7 +23,7 @@ This note sorts 100 web-platform-tests pages that time out in Servo and pass in 
 
 `going-back.sub.https.html` finishes, but some of its assertions fail. It still times out on the unpatched pin.
 
-## Fixed by the pending entries
+## Fixed by these stages
 
 Each cause was confirmed with a small page. All nine bugs are also in Servo without our patches.
 
@@ -157,7 +157,7 @@ Page counts are the most that a fix could turn into finished pages.
 
 Linux x86_64 with the dummy media backend, Servo `875075355c` and WPT `c154e12b61`. The container has no IPv6, so the WebTransport HTTP/3 server was off. The list ran with four processes, then one page at a time with console output, then on the unpatched pin.
 
-The [saved comparison](../pending/danglingtarget/focused.json.gz) covers 3,010 results from the listed pages and their neighbours. Pages passing go from 2,021 to 2,032. Twelve pages are gained and one is lost, and 25 assertions are gained and two lost. Pages that changed without a clear reason ran again on both builds:
+The [saved comparison](../results/focused/danglingtarget.json.gz) covers 3,010 results from the listed pages and their neighbours. Pages passing go from 2,021 to 2,032. Twelve pages are gained and one is lost, and 25 assertions are gained and two lost. Pages that changed without a clear reason ran again on both builds:
 
 | Page | Before | After |
 | --- | --- | --- |

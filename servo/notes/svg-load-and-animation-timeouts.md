@@ -1,8 +1,8 @@
 # SVG pages that waited for a load or an animation
 
-Twenty-nine WPT pages with SVG timed out on `workerfetchbody`. Seven pending stages, from `svginertcopy` to `svgindividualtransforms`, fix 22 of them. Two more now fail instead, one finishes with a failure, and four still time out.
+Twenty-nine WPT pages with SVG timed out on `workerfetchbody`. Stages 1170–1176, from `svginertcopy` to `svgindividualtransforms`, fix 22 of them. Two more now fail instead, one finishes with a failure, and four still time out.
 
-The [matched pair](../pending/svgindividualtransforms/focused.json.gz) covers 3,348 URLs: the 29 pages, all of `/svg/`, every other URL with `svg` in its name, and the `img`, DOM event, animation model and clip path animation directories. It ran on Linux x86_64. Both runs left out `--enable-webtransport-h3`, because the machine has no IPv6. No page in the pair uses it.
+The [matched pair](../results/focused/svgindividualtransforms.json.gz) covers 3,348 URLs: the 29 pages, all of `/svg/`, every other URL with `svg` in its name, and the `img`, DOM event, animation model and clip path animation directories. It ran on Linux x86_64. Both runs left out `--enable-webtransport-h3`, because the machine has no IPv6. No page in the pair uses it.
 
 It gained 34 pages and 81 assertions, and lost four pages. Timeouts fell from 68 to 41. Nothing crashed on either build.
 
