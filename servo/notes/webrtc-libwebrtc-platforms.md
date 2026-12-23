@@ -6,7 +6,7 @@ What it costs to build [the libwebrtc backend](webrtc-libwebrtc.md) on more than
 
 **Keep `rtc` as the default for now.** Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64 once these are done:
 
-1. The whole browser builds with it on a Mac, and a pair of WPT runs there loses nothing. Nothing has been confirmed on macOS yet.
+1. The whole browser builds with it on a Mac, and a pair of WPT runs there loses nothing. Only the WebRTC crate has been built and tested on macOS so far.
 2. CI tests the feature. [The job below](#ci) adds about two minutes to pull requests that change a WebRTC entry.
 3. The notices of the archive are in `license.html`.
 
@@ -31,7 +31,7 @@ All 11 digests are on GitHub’s release page. The nine that Servo could use wer
 | --- | ---: | ---: | --- | --- |
 | `linux-x64` | 156 | 86 | Its own | Built and tested |
 | `linux-arm64` | 172 | 65 | Its own | Shim compiled, not linked or run |
-| `mac-arm64` | 272 | 721 | The system’s | Test running |
+| `mac-arm64` | 272 | 721 | The system’s | Crate built and tested |
 | `mac-x64` | 229 | 514 | The system’s | Read only |
 | `win-x64` | 114 | 89 | MSVC | Does not fit |
 | `win-arm64` | 113 | 78 | MSVC | Does not fit, read only |
@@ -61,10 +61,10 @@ The shim compiles with LLVM 21.1.8 and the headers in the archive. Linked with u
 
 ### macOS
 
-A build and test of the WebRTC crate on a GitHub runner has started. Its result is not in yet, so everything below was read from the archive or tried with LLVM’s linker on Linux.
+The tests of `components/webrtc` ran on a `macos-15` arm64 runner with this patch. With Xcode 16.4, 50 passed and 6 were ignored, the same as on Linux x86_64, and three more runs agreed. With Xcode 26.3 they passed too. The x86_64 archive was only tried with LLVM’s linker on Linux.
 
 * **Compiler.** The archive uses the system’s libc++, so Xcode’s clang compiles the shim. It was built with the SDK of Xcode 26.0 for macOS 10.15 or later. Servo asks for 13.0.
-* **Link order.** `sdk.o` holds LiveKit’s whole Objective-C SDK in one member. It is first in the archive and has a weak copy of a function of `std::string`. When the linker looks for that function there before libc++, it adds the member, and with it the codecs, camera and screen capture. In a trial link with `ld64.lld` this made 18.2 MB instead of 10.0 MB. The build script therefore names libc++ first and does not bundle the archive into the Rust library.
+* **Link order.** `sdk.o` holds LiveKit’s whole Objective-C SDK in one member. It is first in the archive and has a weak copy of a function of `std::string`. When the linker looks for that function there before libc++, it adds the member, and with it the codecs, camera and screen capture. In a trial link with `ld64.lld` this made 18.2 MB instead of 10.0 MB. The build script therefore names libc++ first and does not bundle the archive into the Rust library. With Xcode 16.4, the test binary then has no symbols of the codecs or of VideoToolbox’s encoder.
 * **Frameworks.** AVFoundation, AudioToolbox, CoreAudio, CoreFoundation, CoreGraphics, Foundation and Security. Capture or hardware codecs will need `sdk.o` and more frameworks.
 * **Symbol names.** LiveKit renames the symbols of BoringSSL and FFmpeg only on Linux. On the others, a second copy of OpenSSL, BoringSSL or FFmpeg that is linked statically would clash. Servo’s lock file has neither OpenSSL nor BoringSSL, and `aws-lc` has its own prefix.
 
@@ -132,11 +132,13 @@ The build script needs the archive and compiles the shim even for `cargo check`,
 
 So expect about two minutes. The step has not run on GitHub. The repository is public, and GitHub’s documentation says that standard runners are free there. It is not turned on.
 
+The same test on macOS took 13.5 minutes on the runner’s 3 cores: 8.6 to replay the series and 4.6 to build and test, of which Cargo took 2.9. It would need a job of its own. Run it by hand when the archive or the build script changes.
+
 It would catch a patch that breaks the shim, the driver or their tests. It would not catch a page that breaks, a build with the feature of the whole browser, or anything on macOS. The stages between `rtctransports` and `rtclibtransports` still do not compile with the feature, so it tests the end of the stack and not each stage.
 
 ## Not checked
 
-* The whole browser on macOS, and any WPT page there.
+* The whole browser on macOS, any WPT page there, and how much the release binary grows.
 * Linking and running on Linux arm64 and macOS x86_64.
 * A build with GStreamer.
 * Whether the archives can be reproduced from LiveKit’s scripts.
