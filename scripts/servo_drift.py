@@ -32,6 +32,10 @@ def read_patch(file):
     return (DATA / file).read_bytes()
 
 
+def rebase_target():
+    return json.loads((REBASE / "target.json").read_text())
+
+
 def fetch(repo, url, *revisions, trees=False):
     """Fetch single commits. Nothing is ever checked out."""
     if not repo.exists():
@@ -427,7 +431,7 @@ def main():
     if args.rebase:
         if args.servo or args.wpt or args.resolved:
             parser.error("--rebase takes its revisions and patches from servo/rebase")
-        target = json.loads((REBASE / "target.json").read_text())
+        target = rebase_target()
         args.servo, args.wpt, args.resolved = target["servo"], target["wpt"], REBASE / "patches"
     if args.save:
         if not args.resolved:

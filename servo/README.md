@@ -2118,6 +2118,32 @@ Restore both working trees with `git restore .` before replaying the longer seri
 * Format the changed files with the settings in `scripts/check_patch_format.py`.
 * Add an entry to [rebase/notes.md](rebase/notes.md) with what upstream changed, what the resolution does and what to recheck.
 
+### Hand a stop to a model
+
+```sh
+python3 scripts/servo_resolve.py --out .runs/servo-resolve --check --pull-request
+```
+
+This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command, such as a coding agent on a local model.
+
+The command's work is judged afterwards, whatever it reports:
+
+* No conflict marker is left, and something of the stage remains.
+* The saved patches apply after the refreshed series.
+* No more later stages fail than before.
+* `rustfmt` accepts the changed lines, with the check and settings of `scripts/check_patch_format.py`.
+* With `--check`, `./mach check` passes with the checked-out Stylo. This needs Servo's build prerequisites and its Rust toolchain, and the first run compiles every dependency. The command can run the same check as `./check`.
+
+A failure goes back to the command with the brief, up to `--attempts` times. Work that passes is saved to `rebase/patches`, and the note the command wrote is added to `rebase/notes.md`. Work that fails is left in the checkout and nothing is saved. `--stops N` goes on to the next stop.
+
+`--pull-request` needs a clean working tree. It commits the rebase files to a new `rebase/STAGE` branch, opens a draft with the `servo-rebase` label and returns to the branch it started on. It skips a stage that already has that branch, so a nightly run waits for the last draft to merge. To run it each night on a machine that can build Servo:
+
+```
+17 5 * * * cd ~/browser-engine-experiments && git pull -q --ff-only && python3 scripts/servo_resolve.py --out .runs/servo-resolve --check --pull-request
+```
+
+The runner leaves these to a person: a stage that upstream already has, a stage that patches another crate, and a resolved patch that no longer applies. It does not build Servo or run tests. The label below does.
+
 Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of the newest comparison it reaches and runs that comparison's saved URLs on the pinned WPT revision. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
 
 ## Time page loads on recorded sites

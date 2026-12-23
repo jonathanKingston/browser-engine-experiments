@@ -35,7 +35,9 @@ def edited(number, text, lines=LINES):
     return "".join(lines[:number - 1] + [text + "\n"] + lines[number:])
 
 
-class DriftTests(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A short series, and an upstream that it merges with, conflicts with and has landed in."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -46,9 +48,9 @@ class DriftTests(unittest.TestCase):
             repo.mkdir(parents=True)
             git(repo, "init", "-q")
         write(servo, {"merged": "".join(LINES), "clash": "".join(LINES), "gone": "old\n",
-                      "kept": "old\n", "already": "old\n",
+                      "kept": "old\n", "already": "old\n", "rustfmt.toml": "",
                       "rust-toolchain.toml": '[toolchain]\nchannel = "1.0"\n'})
-        write(stylo, {"style": "old\n"})
+        write(stylo, {"style": "old\n", "rustfmt.toml": ""})
         self.pins = {"patches": []}
         for name, repo in (("servo", servo), ("stylo", stylo)):
             self.pins[name] = commit(repo, "pin")
@@ -102,6 +104,8 @@ class DriftTests(unittest.TestCase):
         return [{key: value for key, value in entry.items() if key not in ("trees", "marked")}
                 for entry in results]
 
+
+class DriftTests(Fixture):
     def test_series_on_its_own_pins_is_unchanged(self):
         results = self.replay(self.pins)
         self.assertEqual({entry["result"] for entry in results}, {"clean"})
