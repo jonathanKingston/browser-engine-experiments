@@ -127,9 +127,13 @@ def burndown(dates, priority, points):
         for name, stage, passed in points]}
 
 
+def interop():
+    return json.loads(lzma.decompress(INTEROP.read_bytes()))
+
+
 def focus_areas():
     """Merge the years. An area whose tests are all part of a later, wider one has no row of its own."""
-    data = json.loads(lzma.decompress(INTEROP.read_bytes()))
+    data = interop()
     found = {}
     for year, areas in data["years"].items():
         for name, labels, scored in areas.values():
@@ -422,7 +426,8 @@ def build():
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
         "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
         "burndown": old,
-        "focus": by_focus_area(focus_areas(), tests, priority, ahead, browsers),
+        "focus": {**{key: interop()[key] for key in ("date", "wpt")},
+                  **by_focus_area(focus_areas(), tests, priority, ahead, browsers)},
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],

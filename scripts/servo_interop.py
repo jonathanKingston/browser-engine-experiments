@@ -5,7 +5,9 @@ The areas and the tests with each label come from a saved copy. Refresh it from 
     https://raw.githubusercontent.com/web-platform-tests/wpt.fyi/main/webapp/static/interop-data.json
     https://wpt.fyi/api/metadata?includeTestLevel=true&products=chrome,safari,firefox
 
-    python3 scripts/servo_interop.py --save interop-data.json metadata.json
+    python3 scripts/servo_interop.py --save interop-data.json metadata.json WPT_REVISION
+
+WPT_REVISION is the head of WPT that day. The labels follow it, not the pin.
 
 Name the branches of open pull requests to mark the pages that their entries already gain.
 """
@@ -16,6 +18,7 @@ import json
 import lzma
 from pathlib import Path
 import subprocess
+import time
 
 import servo_dashboard
 from servo_age import source
@@ -25,8 +28,8 @@ from servo_score import DATA, PINS, reference, targets
 from setup import ROOT
 
 
-def save(areas, metadata):
-    """Keep only the areas of each year and the tests that carry their labels."""
+def save(areas, metadata, revision):
+    """Keep only the areas of each year and the tests that carry their labels, at the WPT revision of the day."""
     years = {}
     for year in areas["valid_years"]:
         years[year] = {key: [area["description"], area["labels"], area["countsTowardScore"]]
@@ -39,7 +42,7 @@ def save(areas, metadata):
                 tests[link["label"]].add(test.removeprefix("/"))
     if missing := used - tests.keys():
         raise ValueError(f"No tests for {', '.join(sorted(missing))}")
-    data = {"years": years, "labels": {label: sorted(found) for label, found in sorted(tests.items())}}
+    data = {"date": time.strftime("%Y-%m-%d", time.gmtime()), "wpt": revision, "years": years, "labels": {label: sorted(found) for label, found in sorted(tests.items())}}
     servo_dashboard.INTEROP.write_bytes(lzma.compress(json.dumps(data, separators=(",", ":")).encode(), preset=9))
 
 
@@ -102,14 +105,14 @@ def claims(ref):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--save", nargs=2, type=Path, metavar=("AREAS", "METADATA"),
+    parser.add_argument("--save", nargs=3, metavar=("AREAS", "METADATA", "WPT_REVISION"),
                         help="rewrite the saved areas and labels")
     parser.add_argument("--wpt", type=Path, help="WPT clone with the pin, to explain tests without a result")
     parser.add_argument("--pages", action="store_true", help="list the pages left instead of the areas")
     parser.add_argument("claimed", nargs="*", metavar="BRANCH", help="branch of an open pull request")
     args = parser.parse_args()
     if args.save:
-        save(*(json.loads(path.read_text()) for path in args.save))
+        save(*(json.loads(Path(path).read_text()) for path in args.save[:2]), args.save[2])
         return
     inventory, browsers = reference()
     priority = targets(browsers)[0]

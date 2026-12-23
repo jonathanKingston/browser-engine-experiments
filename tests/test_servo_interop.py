@@ -25,7 +25,7 @@ class InteropTests(unittest.TestCase):
     def saved(self, metadata):
         with tempfile.TemporaryDirectory() as directory, \
                 patch("servo_dashboard.INTEROP", Path(directory) / "interop.json.xz"):
-            save(self.areas, metadata)
+            save(self.areas, metadata, "abc")
             return focus_areas()
 
     def test_a_wider_area_replaces_its_parts_and_only_scored_years_count(self):

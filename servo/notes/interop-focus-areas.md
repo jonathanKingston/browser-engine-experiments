@@ -154,6 +154,14 @@ Together they lead to about 318 pages, and all of those are on the priority list
 
 `w3c/test-results` is mostly old. 81 of its 85 directories last changed in 2018 or earlier, including DOM (2016) and IndexedDB (2017).
 
+**What they add beyond results.** Some reports explain a failing test, which can save time before working on it. I searched them for test names and only skimmed the rest.
+
+- [CSS Writing Modes 3](https://drafts.csswg.org/css-writing-modes-3/implementation-report-2019-08) groups the tests without two implementations by cause. It also lists tests that aren't required because they depend on less mature specifications, and includes two engines that aren't browsers.
+- [CSS UI 3](https://drafts.csswg.org/css-ui-3/implementation-report) separates mandatory tests from optional ones, and explains the optional ones that fail.
+- Web Audio 1.0 lists the missing parts of the API by browser. WebAssembly shows which features need a flag.
+
+These explanations are as old as the report, so check them against current results.
+
 **As a ranking.** A report shows that a specification is trying to advance, not that its pages matter more. The status of the specification says the same thing more directly, and every specification has one. If we want to rank by maturity, use that status.
 
 **Read from their source.** Two sites were blocked, but they publish from GitHub:
