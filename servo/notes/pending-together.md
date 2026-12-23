@@ -28,7 +28,7 @@ The other four are regressions. `row-008.html` is the known cost of [`flexmincon
 
 Seven pages time out only with the patches, in every run. Two wait on a mask that is still loading, two are pointer event pages, and three are WebCodecs flush pages. Another 21 pages change to `ERROR` every time. None of them passed before. Nineteen are WebCodecs pages that now reach the dummy media backend, which has no codecs.
 
-Some pages lost assertions without losing a pass. The ones with no switch above are eight in `nested-query-containers.html`, two in `cross-origin-objects.html` and one in COEP `require-corp.https.html`. Two in `signatures/tentative/inline.html` passed only because scripts inside SVG never ran.
+Some pages lost assertions without losing a pass. The ones with no switch above are eight in `nested-query-containers.html`, two in `cross-origin-objects.html` and one in COEP `require-corp.https.html`. [Three later patches](pending-assertion-losses.md) fix these. Two in `signatures/tentative/inline.html` passed only because scripts inside SVG never ran.
 
 ## Fixes
 
