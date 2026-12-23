@@ -23,7 +23,9 @@ SERVO_ARGS = {"webgl": [], "webgpu": ["--pref=dom_webgpu_enabled=true"]}
 KEEP_GPU = ["--disable-domain-blocking-for-3d-apis", "--disable-gpu-process-crash-limit"]
 CHROME_ARGS = {
     "webgl": ["--use-gl=angle", "--use-angle=gl-egl", "--ignore-gpu-blocklist", *KEEP_GPU],
+    # Chrome only offers its own SwiftShader here, and draws a WebGPU canvas only with both.
     "webgpu": ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--ignore-gpu-blocklist",
+               "--use-angle=swiftshader", "--use-vulkan=swiftshader",
                *KEEP_GPU],
 }
 
@@ -158,6 +160,9 @@ def main():
         resource.setrlimit(resource.RLIMIT_NOFILE, (min(8192, hard if hard > 0 else 8192), hard))
     for key in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_CONTEXT", "CARGO_REGISTRY_TOKEN"):
         os.environ.pop(key, None)
+    # The test servers are on this machine. Servo gets the same from its preferences.
+    for key in ("no_proxy", "NO_PROXY"):
+        os.environ[key] = ",".join(filter(None, (os.environ.get(key), ".test")))
     sys.path.insert(0, str(wpt / "tools"))
     import localpaths  # Registers this WPT checkout's Python packages.
     sys.path.insert(0, str(wpt))
