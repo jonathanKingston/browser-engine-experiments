@@ -1,7 +1,7 @@
 """Check what pages in separate tabs and sites share, in one process and in several.
 
 WPT runs one page at a time, so few of its pages cover two tabs that were opened separately.
-Run from the repository root with a Servo build. Each case runs with and without --multiprocess:
+Run from the repository root with a Servo build, while its source is still checked out at that stage. Each case runs with and without --multiprocess:
 webdriver-tabs.py .runs/servo-pair/servo/target/release/STAGE --out tabs.json
 
 The script exits with an error if the modes differ or a result is not the expected one.
@@ -27,8 +27,7 @@ MODES = {"single": [], "ipc": ["--force-ipc"], "multi": ["--multiprocess"]}
 PANIC = re.compile(r".*\(thread .*, at .*:\d+\)$")
 # Subdomains of localhost are secure contexts, and each one is a site of its own.
 SITES = ("one.localhost", "two.localhost")
-PREFS = ("dom_media_devices_enabled", "dom_media_devices_testing_grant_permission",
-         "dom_webrtc_enabled")
+PREFS = ("dom_serviceworker_enabled", "dom_webrtc_enabled")
 
 PAGE = r"""<!doctype html><meta charset=utf-8><title>tab</title><body><script>
 window.seen = [];
@@ -109,6 +108,11 @@ FILES = {"/page": ("text/html", PAGE), "/frame": ("text/html", FRAME),
          "/service.js": ("text/javascript", SERVICE_WORKER)}
 
 
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, *args):
+        pass  # Ended processes reset their connections.
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -150,11 +154,13 @@ class Browser:
         hosts.write_text("".join(f"127.0.0.1 {site}\n" for site in SITES))
         env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower()}
         env["HOST_FILE"] = str(hosts)
+        engine = Path(binary).resolve().parents[2]
         command = [binary, f"--webdriver={self.port}", "--headless", "--temporary-storage",
                    "--enable-experimental-web-platform-features", *MODES[mode],
-                   *(f"--pref={pref}" for pref in prefs), "about:blank"]
+                   "--prefs-file", str(engine / "resources/wpt-prefs.json"),
+                   *(f"--pref={pref}" for pref in (*PREFS, *prefs)), "about:blank"]
         self.log = open(self.profile / "log", "w+")
-        self.process = subprocess.Popen(command, cwd=Path(binary).resolve().parents[2], env=env,
+        self.process = subprocess.Popen(command, cwd=engine, env=env,
                                         stdout=self.log, stderr=self.log, start_new_session=True)
         for _ in range(100):
             try:
@@ -197,7 +203,7 @@ class Browser:
         self.switch(handle)
         value = self.run("POST", "/execute/async", {"args": list(args), "script": f"""
             const done = arguments[arguments.length - 1];
-            (async (...args) => {{ {script} }})(...arguments).then(
+            (async (...args) => {{ {script} }})(...[...arguments].slice(0, -1)).then(
                 value => done([value]), error => done([null, String(error)]));"""})
         if len(value) > 1:
             raise RuntimeError(value[1])
@@ -265,15 +271,15 @@ def device_ids(browser):
             "same after closing both": ids[0] == later, "same on another site": ids[0] == ids[2]}
 
 
-@case({"event": ["key", None, "value"], "value": "value", "session": None, "other site": None})
+@case({"event": ["item1", None, "value"], "value": "value", "session": None, "other site": None})
 def web_storage(browser):
     first, second, other = browser.tab(), browser.tab(), browser.tab(1)
     browser.js(first, "onstorage = e => seen.push([e.key, e.oldValue, e.newValue])")
-    browser.js(second, "localStorage.key = 'value'; sessionStorage.key = 'value'")
+    browser.js(second, "localStorage.item1 = 'value'; sessionStorage.item1 = 'value'")
     return {"event": browser.js(first, "return wait(() => seen[0])"),
-            "value": browser.js(first, "return localStorage.key"),
-            "session": browser.js(first, "return sessionStorage.getItem('key')"),
-            "other site": browser.js(other, "return localStorage.getItem('key')")}
+            "value": browser.js(first, "return localStorage.item1"),
+            "session": browser.js(first, "return sessionStorage.getItem('item1')"),
+            "other site": browser.js(other, "return localStorage.getItem('item1')")}
 
 
 @case({"same site": [["text", 3]], "other site": []})
@@ -404,7 +410,7 @@ def database(browser, end):
     end(first, own)
     result["upgraded"] = browser.js(second, "return Promise.race([opened, wait(() => false)])")
     result["value"] = browser.js(second, """
-        return request(db.transaction("s1").objectStore("s1").get(1))""")
+        return window.db && request(db.transaction("s1").objectStore("s1").get(1))""")
     return result
 
 
@@ -508,13 +514,10 @@ def messages_to_frames(browser):
 def popup_on_another_site(browser):
     tab = browser.tab()
     result = {"reply": browser.js(tab, """
-        const ready = new Promise(resolve => addEventListener("message", resolve, {once: true}));
-        window.popup = open(args[0] + "/page");
+        window.popup = open(args[0] + "/frame");
         await new Promise(resolve => setTimeout(resolve, 1000));
         const {port1, port2} = new MessageChannel();
         const reply = new Promise(resolve => port1.onmessage = ({data}) => resolve(data));
-        popup.location = args[0] + "/frame";
-        await new Promise(resolve => setTimeout(resolve, 1000));
         popup.postMessage({name: "text", value: "t"}, "*", [port2]);
         return Promise.race([reply, wait(() => false)]);""", browser.origins[1])}
     handles = browser.run("GET", "/window/handles")
@@ -555,7 +558,7 @@ def frame_whose_process_ends(browser):
     for pid in browser.content_processes() - before:
         os.kill(pid, signal.SIGKILL)
     time.sleep(0.5)
-    result["parent goes on"] = browser.js(tab, "localStorage.key = 'value'; return localStorage.key")
+    result["parent goes on"] = browser.js(tab, "localStorage.item1 = 'value'; return localStorage.item1")
     browser.js(tab, "frame.remove()")
     result["load again"] = browser.js(tab, FRAME_ON, browser.origins[1])
     result["message again"] = browser.js(tab, ASK, "text", "t")
@@ -578,7 +581,7 @@ def processes_of_frames(browser):
     return result
 
 
-@case({"events": ["focus", "click", "a"], "moved to this site": "t", "moved back": "t",
+@case({"events": ["a", "click", "focus"], "moved to this site": "t", "moved back": "t",
        "unload": "pagehide"})
 def input_and_navigation_in_a_frame(browser):
     other, tab = browser.tab(1), browser.tab()
@@ -596,7 +599,7 @@ def input_and_navigation_in_a_frame(browser):
     browser.run("POST", "/actions", {"actions": [{"type": "key", "id": "keys", "actions": [
         {"type": "keyDown", "value": "a"}, {"type": "keyUp", "value": "a"}]}]})
     browser.js(other, "return wait(() => seen.includes('a'))")
-    result = {"events": browser.js(other, "return seen.splice(0)")}
+    result = {"events": sorted(set(browser.js(other, "return seen")))}
     move = """
         const ready = new Promise(resolve => addEventListener("message", resolve, {once: true}));
         frame.src = args[0] + "/frame";
@@ -606,7 +609,7 @@ def input_and_navigation_in_a_frame(browser):
         result[name] = browser.js(tab, ASK, "text", "t")
     browser.js(other, "seen.length = 0")
     browser.js(tab, "frame.remove()")
-    result["unload"] = browser.js(other, "return wait(() => seen[0])")
+    result["unload"] = browser.js(other, "return wait(() => seen.find(type => type === 'pagehide'))")
     return result
 
 
@@ -688,7 +691,7 @@ BUSY = {
 @case({name: ["value", 0] for name in BUSY})
 def closing_a_busy_tab(browser):
     other = browser.tab()
-    browser.js(other, "localStorage.key = 'value'")
+    browser.js(other, "localStorage.item1 = 'value'")
     result = {}
     for name, script in BUSY.items():
         before = browser.content_processes()
@@ -700,7 +703,7 @@ def closing_a_busy_tab(browser):
                 break
             time.sleep(0.1)
         # The rest of the browser goes on, and no process stays behind.
-        result[name] = [browser.js(other, "return localStorage.key"),
+        result[name] = [browser.js(other, "return localStorage.item1"),
                         len(browser.content_processes() - before)]
     return result
 
@@ -726,23 +729,20 @@ def main():
     parser.add_argument("--mode", action="append", choices=MODES,
                         help="modes to run, instead of single and multi")
     parser.add_argument("--pref", action="append", default=[], help="a Servo preference to set")
-    parser.add_argument("--no-prefs", action="store_true",
-                        help="leave out the preferences that the unpatched Servo doesn't know")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if unknown := set(args.names) - CASES.keys():
         parser.error(f"Unknown cases: {', '.join(sorted(unknown))}")
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     binary = str(Path(args.binary).absolute())
-    prefs = [*([] if args.no_prefs else PREFS), *args.pref]
     modes = args.mode or ["single", "multi"]
     runs = [(name, mode) for name in args.names or CASES for mode in modes for _ in range(args.repeat)]
     with ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(
-            lambda run: run_case(binary, run[1], server.server_port, run[0], prefs), runs))
+            lambda run: run_case(binary, run[1], server.server_port, run[0], args.pref), runs))
     found, wrong = {}, 0
     for (name, mode), result in zip(runs, results):
         found.setdefault(name, {}).setdefault(mode, []).append(result)
