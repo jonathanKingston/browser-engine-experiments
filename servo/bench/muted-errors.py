@@ -22,16 +22,13 @@ CASES = {
     "microtask": "queueMicrotask(() => { %s });" % THROW,
     "listener": 'addEventListener("probe", () => { %s }); setTimeout(() => dispatchEvent(new Event("probe")));' % THROW,
     "native": "setTimeout(() => { null.secret; });",
+    "string": 'setTimeout(() => { throw "secret"; });',
+    "exception": 'setTimeout(() => { throw new DOMException("secret"); });',
 }
 WINDOW_CASES = {
     "observer": """new MutationObserver(() => { %s }).observe(document.body, {attributes: true});
         document.body.title = "changed";""" % THROW,
     "frame": "requestAnimationFrame(() => { %s });" % THROW,
-}
-# Servo's version of mozjs does not say whether these are muted.
-GAPS = {
-    "string": 'setTimeout(() => { throw "secret"; });',
-    "exception": 'setTimeout(() => { throw new DOMException("secret"); });',
 }
 REPORT = 'event => fetch("/report?" + encodeURIComponent(JSON.stringify([%s, event.message, event.filename, event.lineno, event.colno, event.error === null])))'
 MUTED = ["Script error.", "", 0, 0, True]
@@ -48,7 +45,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.reports.append(json.loads(urllib.parse.unquote(url.query)))
             self.server.reported.set()
         elif url.path == "/script.js":
-            kind, body = "text/javascript", {**CASES, **WINDOW_CASES, **GAPS}[url.query]
+            kind, body = "text/javascript", {**CASES, **WINDOW_CASES}[url.query]
             headers["Access-Control-Allow-Origin"] = "*"
         elif url.path == "/worker.js":
             kind = "text/javascript"
@@ -103,22 +100,22 @@ def main():
     page, other = serve(), serve()
     failures = 0
 
-    def check(name, path, muted, known=False, expected=1):
+    def check(name, path, muted, expected=1):
         nonlocal failures
         reports = load(command, page, path, expected)
         right = len(reports) == expected and all(
             (report[1:] == MUTED) if muted else ("secret" in report[1] and report[2]) for report in reports)
-        failures += not right and not known
-        print("PASS" if right else "KNOWN" if known else "FAIL", name, "" if right else reports, flush=True)
+        failures += not right
+        print("PASS" if right else "FAIL", name, "" if right else reports, flush=True)
 
     quote = urllib.parse.quote
-    for case in [*CASES, *WINDOW_CASES, *GAPS]:
+    for case in [*CASES, *WINDOW_CASES]:
         script = f"/script.js?{case}"
         remote = f"http://localhost:{other.server_port}{script}"
         check(f"{case}, same origin", "/window?" + quote(json.dumps([script, ""])), False)
-        check(f"{case}, cross-origin", "/window?" + quote(json.dumps([remote, ""])), True, case in GAPS)
+        check(f"{case}, cross-origin", "/window?" + quote(json.dumps([remote, ""])), True)
         check(f"{case}, cross-origin with CORS", "/window?" + quote(json.dumps([remote, "crossorigin"])), False)
-    for case in ("timer", "microtask", "listener", "native"):
+    for case in [case for case in CASES if case != "run"]:
         script = f"/script.js?{case}"
         remote = f"http://localhost:{other.server_port}{script}"
         check(f"{case}, cross-origin worker import", "/owner?" + quote(remote), True, expected=2)
