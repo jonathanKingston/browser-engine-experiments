@@ -46,4 +46,5 @@ SVG upload is the next change worth making, since it blocks the same pages in 2D
 
 - `compressedTexImage3D` and `compressedTexSubImage3D` don't read pixel buffers.
 - `copyTexSubImage3D` doesn't refuse a multisampled read framebuffer, because Servo doesn't record the sample count.
+- The results come from builds on stage 1290. The patches also apply after stage 1299, but have not been built there.
 - The size check for 2D uploads still uses 32-bit arithmetic. It has not been tested for the overflow that `teximage3dcheck` fixes.
