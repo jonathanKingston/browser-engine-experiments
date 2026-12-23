@@ -1,0 +1,1 @@
+**Play a video stream with GStreamer.** A page crashed when a media element got a `MediaStream` with a video track from a camera. Two settings of the VP8 encoder were given as strings where GStreamer needs its own types. The dummy build does not change.
