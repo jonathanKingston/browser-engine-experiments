@@ -64,12 +64,12 @@ Checked and kept:
 
 The patches from `webkitgradientline` to `navigationconnection` in `servo/pending` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
 
-**These numbers were measured on stage 1210.** The entries have since been rebased onto later stages and not measured again, so they have no saved comparison yet. Both builds here use the same Linux setup.
+These numbers were measured on 23 December 2026 on a provisional version of round three (#429), which ends at stage 1504. The entries in `servo/pending` are the same patches on main, which ends earlier, so they have no saved comparison yet. Both builds here use the same Linux setup.
 
 | Pages | Clean series | With the patches | Still failing |
 | --- | ---: | ---: | ---: |
-| Oldest 200 | 17 | 77 | 123 |
-| Oldest 350 | 37 | 128 | 222 |
+| Oldest 200 | 32 | 88 | 112 |
+| Oldest 350 | 56 | 143 | 207 |
 
 Some pages already pass on the clean series because later stages fixed them after the scored run.
 
@@ -79,33 +79,28 @@ Every page that still fails, by cause:
 | --- | ---: | ---: | --- |
 | Needs media playback | 63 | 100 | The scored build has no media backend. |
 | Header names and bytes | 3 | 15 | The `http` library rejects control characters and lowercases names. Needs a change there. |
-| WebSockets over HTTP/2 | 13 | 14 | #346. |
 | Lone surrogates | 6 | 14 | Servo strings are UTF-8, so half a surrogate pair is lost. |
 | Navigation and history | 7 | 13 | Needs changes to how navigations start, stop or are replayed. #360 and #343 cover this area. |
 | Needs cross-origin isolation | 1 | 10 | `SharedArrayBuffer` waits for opener policy, #335 and #319. |
 | Workers and service workers | 0 | 8 | Needs shared worker clients, preloads or cookie clearing. #331 covers part of it. |
+| WebSockets over HTTP/2 | 7 | 7 | These work since `websocketh2`, but WPT’s HTTP/2 server never lets a client send more than 65 KB on a connection. Pages that run after that hang, and which ones do changes between runs. See `websocket-http2.md`. |
 | XML parser gaps | 3 | 4 | Needs internal DTD subsets, stricter doctype system identifiers, or character decoding from entities. |
 | Reflected attributes | 4 | 4 | #329 and #311. |
 | WebRTC | 2 | 4 | Covered by the WebRTC pull requests. |
 | Selection inside text fields | 3 | 3 | Expects the page selection to follow a text field. No specification says so. |
 | MathML | 0 | 3 | Axis height scaling, and HTML inside `annotation-xml`. |
 | Test font | 2 | 2 | The text is now in the right order. The font seems to draw `@` differently next to digits, so the screenshots differ. |
-| WebSocket closing on navigation | 2 | 2 | The page reaches a frame that Servo already treats as another origin. Not traced further. |
 | `border-image-source` in UTF-16 style sheets | 2 | 2 | The computed value never changes. Not traced further. |
 | Web Audio | 1 | 2 | Not looked at in detail. Needs a nodes and rendering pass of its own. |
-| `:first-line` in selectors | 2 | 2 | #325. |
 | Images from another document | 2 | 2 | The page expects an image loaded in one document to be ready at once in another. The specification allows this but does not ask for it. |
-| html/semantics and drag and drop | 0 | 2 | #311 and #356. |
 | SVG links | 0 | 2 | A changed `href` on a filter or link does not repaint. |
 | Window size features | 0 | 2 | `window.open()` sizes are left to the embedder. |
-| Text of a selection | 1 | 1 | `Selection.toString()` joins blocks without a line break. |
 | Old event interfaces | 1 | 1 | Needs `CompositionEvent` and `DragEvent` from `createEvent()`. #356 covers the second. |
 | Bidi across inline boxes | 1 | 1 | A line break inside an isolated inline box. Belongs with the inline bidi patches in #325 and #311. |
 | Discounted above | 1 | 1 | A handler for `unload`. |
 | Geolocation | 1 | 1 | Servo has no location provider. |
 | Quirks mode table cells | 1 | 1 | Small. A `nowrap` cell with a set width should not get narrower. |
 | `:read-write` for editable content | 1 | 1 | Servo does not set the state for `contenteditable`. #311 has the part for inputs. |
-| Deleting an index | 0 | 1 | #311 `indexeddelete`. |
 | Editing commands | 0 | 1 | `execCommand` in a frame does not remove the element. #362. |
 | Policy reports for inline code | 0 | 1 | Needs the column of the script. #350. |
 | Contradicts the MIME specification | 0 | 1 | Expects parameters in an order the specification does not give. |
@@ -235,23 +230,6 @@ Every page that still fails, by cause:
 - `fetch/api/headers/header-values.any.sharedworker.html`
 - `fetch/api/headers/header-values.any.worker.html`
 
-**WebSockets over HTTP/2**
-
-- `websockets/Send-binary-blob.any.worker.html?wpt_flags=h2`
-- `websockets/Send-paired-surrogates.any.worker.html?wpt_flags=h2`
-- `websockets/binary/002.html?wpt_flags=h2`
-- `websockets/binary/004.html?wpt_flags=h2`
-- `websockets/binary/005.html?wpt_flags=h2`
-- `websockets/closing-handshake/003.html?wpt_flags=h2`
-- `websockets/constructor/006.html?wpt_flags=h2`
-- `websockets/constructor/013.html?wpt_flags=h2`
-- `websockets/interfaces/WebSocket/bufferedAmount/bufferedAmount-unicode.html?wpt_flags=h2`
-- `websockets/interfaces/WebSocket/events/018.html?wpt_flags=h2`
-- `websockets/interfaces/WebSocket/send/012.html?wpt_flags=h2`
-- `websockets/unload-a-document/005.html?wpt_flags=h2`
-- `websockets/extended-payload-length.html?wpt_flags=h2`
-- `websockets/Send-data.worker.html?wpt_flags=h2`
-
 **Lone surrogates**
 
 - `webstorage/storage_setitem.window.html`
@@ -309,6 +287,16 @@ Every page that still fails, by cause:
 - `service-workers/service-worker/clients-get-client-types.https.html`
 - `service-workers/service-worker/navigation-preload/redirect.https.html`
 
+**WebSockets over HTTP/2**
+
+- `websockets/binary/002.html?wpt_flags=h2`
+- `websockets/binary/004.html?wpt_flags=h2`
+- `websockets/binary/005.html?wpt_flags=h2`
+- `websockets/closing-handshake/003.html?wpt_flags=h2`
+- `websockets/interfaces/WebSocket/bufferedAmount/bufferedAmount-unicode.html?wpt_flags=h2`
+- `websockets/interfaces/WebSocket/send/012.html?wpt_flags=h2`
+- `websockets/extended-payload-length.html?wpt_flags=h2`
+
 **XML parser gaps**
 
 - `xhr/responsetext-decoding.htm`
@@ -347,11 +335,6 @@ Every page that still fails, by cause:
 - `html/dom/elements/global-attributes/dir_auto-textarea-mixed.html`
 - `html/dom/elements/global-attributes/dir_auto-textarea-script-mixed.html`
 
-**WebSocket closing on navigation**
-
-- `websockets/unload-a-document/005.html?default`
-- `websockets/unload-a-document/005.html?wss`
-
 **`border-image-source` in UTF-16 style sheets**
 
 - `html/infrastructure/urls/resolving-urls/query-encoding/utf-16be.html?include=css`
@@ -362,20 +345,10 @@ Every page that still fails, by cause:
 - `webaudio/the-audio-api/the-waveshapernode-interface/curve-tests.html`
 - `webaudio/the-audio-api/the-iirfilternode-interface/test-iirfilternode.html`
 
-**`:first-line` in selectors**
-
-- `dom/nodes/ParentNode-querySelector-All-xht.xht`
-- `dom/nodes/ParentNode-querySelector-All.html`
-
 **Images from another document**
 
 - `quirks/line-height-calculation.html`
 - `quirks/table-cell-width-calculation.html`
-
-**html/semantics and drag and drop**
-
-- `fullscreen/api/document-fullscreen-enabled.html`
-- `xhr/template-element.html`
 
 **SVG links**
 
@@ -386,10 +359,6 @@ Every page that still fails, by cause:
 
 - `html/browsers/the-window-object/open-close/open-features-non-integer-innerwidth.html`
 - `html/browsers/the-window-object/open-close/open-features-non-integer-width.html`
-
-**Text of a selection**
-
-- `old-tests/submission/Microsoft/selection/insertNodeIntoSelection.htm`
 
 **Old event interfaces**
 
@@ -415,10 +384,6 @@ Every page that still fails, by cause:
 
 - `html/semantics/selectors/pseudo-classes/readwrite-readonly.html`
 
-**Deleting an index**
-
-- `dom/collections/HTMLCollection-supported-property-indices.html`
-
 **Editing commands**
 
 - `custom-elements/reactions/Document.html`
@@ -439,13 +404,12 @@ Every page that still fails, by cause:
 
 ### Pages next to the changes
 
-The other lists cover the modules that the patches touch. Of their 13,292 pages, 9,804 pass on the clean build and 9,967 with the patches. These got worse:
+The other lists cover the modules that the patches touch. Of their 13,319 pages, 10,107 pass on the clean build and 10,273 with the patches. These got worse:
 
 | Page | What changed | Cause |
 | --- | --- | --- |
-| `dom/collections/HTMLCollection-supported-property-indices.html` | 1 check | Deleting an index has to fail. `indexeddelete` in #311 does that. |
-| `uievents/mouse/offset_and_page_after_dispatch.tentative.html` | 2 checks | They only passed because `offsetX` was wrong in the same way before and after the event. The page asks for something that CSSOM View doesn't say. |
-| `uievents/interface/keyboard-accesskey-click-event.html` | 1 check | It only passed because `offsetX` was wrong. A click from the keyboard should have offsets of 0, and Servo gives it the position of the element. |
 | `svg/text/reftests/xml-lang-attribute.svg` | Stops passing | It only passed because the clean build draws nothing. SVG text still ignores the language. |
+| `uievents/mouse/offset_and_page_after_dispatch.tentative.html` | 2 checks | They only passed because `offsetX` was wrong in the same way before and after the event. The page asks for something that CSSOM View doesn't say. |
+| `pointerevents/pointerlock/pointerevent_movementxy_with_pointerlock.html` | Fails later | It gets past its first check now, and then needs `requestPointerLock()`, which Servo doesn't have. |
 
-Some other pages differed in one run. Pages with frames and history often vary on the clean build too. `moveBefore-range-iframe-crash.html`, `base-url-javascript-nav.https.window.html` and `print-during-unload.html` still have to be repeated.
+The other pages that got worse in one run gave the same results on both builds in five repeats, or varied on both. The WebSocket pages over HTTP/2 were repeated four times on each build. 29 of 56 runs timed out without the patches and 31 with them.
