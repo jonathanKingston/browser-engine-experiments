@@ -1,1 +1,0 @@
-**Add FileSystemFileHandle.getFile().** The storage thread registers the file with the file manager directly, in the same process. Content processes only receive the id of the resulting `File` and cannot register paths.
