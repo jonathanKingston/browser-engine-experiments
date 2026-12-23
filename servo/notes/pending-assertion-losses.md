@@ -31,7 +31,7 @@ On the unpatched pin, `Object.defineProperty(location, "hid", {value: 1})` makes
 
 The test loads a frame through a cross-site redirect that has no `Cross-Origin-Resource-Policy` header. The frame reports over a `BroadcastChannel`, and the test passes if nothing arrives.
 
-The old pass was false. With `postMessage` instead, the message arrives on the unpatched pin, both with and without an embedder policy on the parent. So the frame always loaded, and only its report was lost. The constellation compared the sender’s origin with the URL from before the redirect and dropped the message. `opaqueorigins` and `redirectedorigin` each fix that comparison.
+The old pass was false. With `postMessage` instead, the message arrives on the unpatched pin, both with and without an embedder policy on the parent. So the frame always loaded, and only its report was lost. The constellation compared the sender’s origin with the URL from before the redirect and dropped the message. `opaqueorigins` and `redirectedorigin` each fix that comparison, so only one is needed.
 
 The check itself was missing. HTML checks every response of a frame navigation, including redirects, against the origin and embedder policy of the document that contains the frame. The initiator can be another document, so `navigationcorp` attaches the container’s settings where each frame navigation reaches its container. Net then checks each response before script sees it or its redirect target. A blocked response becomes a network error.
 
@@ -64,6 +64,4 @@ The five assertions that `navigationcorp` loses are each a whole page, in `anony
 
 `navigationcorp` also ran over 1,624 pages, twice per build with ten processes. That added service workers, navigation, resource timing and `Cross-Origin-Opener-Policy`. Other pages changed there, so all 39 ran four more times per build, and three of them ten more times. Only the same 13 assertions changed every time. One of the runs lost a browser process at startup and skipped 156 pages. A complete run replaced it.
 
-## Two patches for one bug
-
-`opaqueorigins` and `redirectedorigin` both change `check_origin_against_pipeline` in the constellation, and do not apply together. Whichever lands second needs to be reduced or dropped.
+All of these runs used the series through `rtcdatachannels`, stage 1031. `navigationcorp` ran on top of the pending chain through `cspevaldirective`, which then included `redirectedorigin`.
