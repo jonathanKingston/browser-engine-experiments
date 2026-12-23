@@ -76,6 +76,8 @@ A worker that a service worker controls tells the manager so, and tells it again
 
 `cssimagecredentials` to `svgtarget` follow `weblocksnames`. They pass 39 more pages and lose none, in three runs of each changed page on both builds, with a new browser each time. Six are service worker pages, 32 are CSS shapes pages and one is a mask page. The comparison covers all of `/service-workers/`, Content Security Policy, fetch, forms, scripts, workers, messaging, SVG, and the CSS image and float pages.
 
+The saved comparison holds one full run of 9,021 pages on each build. It also shows one more gain, `unregister.https.html`, and three losses: `frame-src-same-document-meta.sub.html`, `huge-fetch.any.sharedworker.html` and `background-size-041.html`. Six repeats of each with a new browser pass on both builds, so none of them comes from these entries. `performance-timeline.https.html` and `inheritance/history.sub.html` fail on both builds, and the number of assertions that pass varies from run to run.
+
 | Entry | Service worker page |
 |---|---|
 | `cssimagecredentials`, `shapeoutsideimage`, `portmicrotasks` | `fetch-request-css-images.https.html` |
