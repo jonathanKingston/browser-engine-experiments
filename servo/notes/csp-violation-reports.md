@@ -30,3 +30,17 @@ None of the three losses comes from the stages:
 * `iframe-src-204-pushState-replaceState.html` passed every repeat, 171 on each build. The error it met, "The operation is insecure", also comes up now and then in `iframe-src-204.html` on both builds.
 
 `frame-src/frame-src-same-document-meta.sub.html` times out in both reports of the pair, but passed 23 of 24 repeats with the stages and none without them. It calls `window.open()` with the name of a frame. If the frame's document is still in another script thread, Servo returns early and nothing is loaded or reported.
+
+## Prefetches
+
+No policy blocked a prefetch. The `csp` crate looks a prefetch up as `default-src`, which had no fallback list, so every directive answered "allowed". Five tests passed only because resource timing reported empty bodies, until `timingbodysizes` measured them.
+
+`prefetchpolicy` allows a prefetch if its URL matches the source list of `default-src` or of any other directive that controls fetches. Directives such as `base-uri` do not count. The same check runs on each redirect and on the response. One existing crate test expected `'self'` on `notriddle.com` to match `www.notriddle.com`. It passed because of the bug, so its URL changed. Servo ignores `Link: rel=prefetch` headers, so they cannot get around a policy.
+
+The tests for blocked prefetches wait for a resource timing entry, so `failedfetchtiming` comes first. Servo left out blocked requests, following an old draft of Resource Timing. The Fetch specification reports them, without details such as connection times.
+
+The saved pair for these two stages covers 2,624 pages: `content-security-policy`, `trusted-types`, every page that reads performance entries, and nearby fetch, preload, integrity and service worker tests. Eight of its 11 gains come from the stages and held in 8 of 8 repeats. The other three are flaky. So are the three losses, all of which also fail without the stages:
+
+* `redirect-keepalive.https.any.html` timed out in 3 of 24 repeats without the stages and 5 of 24 with them.
+* `internal-resources-not-counted.html` failed 7 of 8 and 6 of 8.
+* `measure_associated_with_navigation_timing.html` failed 5 of 8 and 6 of 8, from rounding.
