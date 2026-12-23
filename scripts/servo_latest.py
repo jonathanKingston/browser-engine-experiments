@@ -112,9 +112,11 @@ def save_history(now, path=HISTORY):
     """Keep a year of runs of each browser, counted on the URLs that every one of those runs has.
 
     WPT gains tests all the time, so an older run lacks many of today's URLs. On the shared
-    URLs a count only moves when a browser passes more of the same tests.
+    URLs a count only moves when a browser passes more of the same tests. Each run is also
+    counted on the shared URLs of the priority set, the measure the dashboard leads with.
     """
-    inventory, _ = reference()
+    inventory, browsers = reference()
+    priority, _ = targets(browsers)
 
     def read(job):
         run, summary = newest(*job)
@@ -128,16 +130,23 @@ def save_history(now, path=HISTORY):
         found = list(pool.map(read, [(product, label, time) for product, label in YEAR.items() for time in times]))
     common = set(inventory).intersection(*(have for _, have, _ in found))
     data = {"reference": PINS["reference_sha256"], "common": sorted(common),
-            "runs": [{**run, "passed": len(passed & common)} for run, _, passed in found]}
+            "runs": [{**run, "passed": len(passed & common), "priority": len(passed & common & priority)}
+                     for run, _, passed in found]}
     path.write_bytes(lzma.compress(json.dumps(data, separators=(",", ":")).encode(), preset=9))
 
 
-def history(latest, path=HISTORY):
-    """Return the saved year of runs, and count the URLs our own run passes among the shared ones."""
+def history(latest, priority, path=HISTORY):
+    """Return the saved year of runs, and count the URLs our own run passes among the shared ones.
+
+    The counts come twice: on every shared URL, and on those in the priority set.
+    """
     data = json.loads(lzma.decompress(path.read_bytes()))
     if data["reference"] != PINS["reference_sha256"]:
         raise ValueError("The reference results changed. Run scripts/servo_latest.py --history")
-    return {"urls": len(data["common"]), "local": len(latest.intersection(data["common"])), "runs": data["runs"]}
+    common = set(data["common"])
+    return {"urls": len(common), "local": len(latest & common),
+            "priority": {"urls": len(common & priority), "local": len(latest & common & priority)},
+            "runs": data["runs"]}
 
 
 def main():

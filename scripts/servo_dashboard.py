@@ -588,7 +588,7 @@ def build():
                                           "broader": len(urls & broader)}
                                 for product, urls in browsers.items()}},
         "nightly": nightly, "runs": runs, "public": public, "nightlies": nightly_runs,
-        "history": servo_latest.history(latest),
+        "history": servo_latest.history(latest, priority),
         "combinations": combinations, "alone": sorted(latest - groups["any"]),
         "pending": {"pairs": len(pending), "first": last_full["stage"] + 1,
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
