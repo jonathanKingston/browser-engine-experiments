@@ -1,0 +1,1 @@
+**Keep the other entries of a document when its current one is replaced.** A replacement after `pushState()` or a fragment change also replaced the document's older entries, so going back changed the URL and loaded nothing.

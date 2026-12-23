@@ -1,0 +1,429 @@
+Subject: [PATCH] servo: Add serverTiming to resource and navigation entries
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 5f63e9945f69da2d8e56f666bac3e410b4dfd217..fb2b1e4059e472e6da487333c2d05362b2cf3393 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -42,7 +42,7 @@ use ipc_channel::router::ROUTER;
+ use log::{debug, error, info, log_enabled, warn};
+ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+-use net_traits::fetch::headers::get_value_from_header_list;
++use net_traits::fetch::headers::{get_decode_and_split_header_name, get_value_from_header_list};
+ use net_traits::http_status::HttpStatus;
+ use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
+ use net_traits::pub_domains::{is_same_site, reg_suffix};
+@@ -1153,6 +1153,17 @@ pub(crate) async fn http_fetch(
+             fetch_params.request.redirect_count as u16,
+         ));
+ 
++    // Part of <https://fetch.spec.whatwg.org/#fetch-finale>
++    // Set timingInfo’s server-timing headers to the result of getting, decoding, and splitting
++    // `Server-Timing` given response’s internal response’s header list.
++    // Note: whether the client is a secure context is checked where script reads them.
++    fetch_params
++        .timing_info
++        .set_attribute(ResourceAttribute::ServerTimingHeaders(
++            get_decode_and_split_header_name("server-timing", &response.actual_response().headers)
++                .unwrap_or_default(),
++        ));
++
+     response.resource_timing = fetch_params.timing_info.clone();
+ 
+     // The part of handle fetch that sets the active service worker of the reserved client.
+diff --git a/components/script/dom/performance/mod.rs b/components/script/dom/performance/mod.rs
+index 8c23d3e77f8bdc0f68d28389f936c6c59def3413..13b06b2c521d3fb170d2cf2e9c34dc486035e943 100644
+--- a/components/script/dom/performance/mod.rs
++++ b/components/script/dom/performance/mod.rs
+@@ -15,6 +15,7 @@ pub(crate) mod performanceobserver;
+ pub(crate) mod performanceobserverentrylist;
+ pub(crate) mod performancepainttiming;
+ pub(crate) mod performanceresourcetiming;
++pub(crate) mod performanceservertiming;
+ pub(crate) mod performancetiming;
+ pub(crate) use self::performance::Performance;
+ 
+diff --git a/components/script/dom/performance/performanceresourcetiming.rs b/components/script/dom/performance/performanceresourcetiming.rs
+index 8aa9e68c2469e029499f889ee4f931cd162b634b..36c115472b1ffa2523d2846cfe769315f4be695c 100644
+--- a/components/script/dom/performance/performanceresourcetiming.rs
++++ b/components/script/dom/performance/performanceresourcetiming.rs
+@@ -13,8 +13,10 @@ use time::Duration;
+ use xml5ever::LocalName;
+ 
+ use super::performanceentry::{EntryType, PerformanceEntry};
++use super::performanceservertiming::PerformanceServerTiming;
+ use crate::dom::bindings::codegen::Bindings::PerformanceBinding::DOMHighResTimeStamp;
+ use crate::dom::bindings::codegen::Bindings::PerformanceResourceTimingBinding::PerformanceResourceTimingMethods;
++use crate::dom::bindings::frozenarray::CachedFrozenArray;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+@@ -60,6 +62,7 @@ pub(super) enum TimingSourceRef<'a> {
+ #[dom_struct]
+ pub(crate) struct PerformanceResourceTiming {
+     entry: PerformanceEntry,
++    server_timing: CachedFrozenArray,
+     initiator_type: InitiatorType,
+     timing: TimingSource,
+     next_hop: Option<TracedDOMString>,
+@@ -86,6 +89,7 @@ impl PerformanceResourceTiming {
+                 start_time,
+                 Duration::ZERO, // duration is calculated dynamically in PerformanceEntry::Duration
+             ),
++            server_timing: CachedFrozenArray::new(),
+             initiator_type,
+             timing: match source {
+                 TimingSourceRef::Snapshot(resource_timing) => {
+@@ -286,4 +290,29 @@ impl PerformanceResourceTimingMethods<crate::DomTypeHolder> for PerformanceResou
+             timing.final_service_worker_start_time
+         })
+     }
++
++    /// <https://w3c.github.io/server-timing/#dom-performanceresourcetiming-servertiming>
++    fn ServerTiming(&self, cx: &mut JSContext, retval: js::rust::MutableHandleValue) {
++        let global = self.global();
++        // Fetch only collects the headers for a client that is a secure context.
++        let fields = if !global.is_secure_context() {
++            Vec::new()
++        } else {
++            match &self.timing {
++                TimingSource::Snapshot(resource_timing) => {
++                    resource_timing.server_timing_headers.clone()
++                },
++                TimingSource::Document(document) => document
++                    .resource_fetch_timing()
++                    .as_ref()
++                    .map(|resource_timing| resource_timing.server_timing_headers.clone())
++                    .unwrap_or_default(),
++            }
++        };
++        let entries: Vec<_> = fields
++            .iter()
++            .filter_map(|field| PerformanceServerTiming::from_header_field(cx, &global, field))
++            .collect();
++        self.server_timing.get_or_init(cx, || entries, retval);
++    }
+ }
+diff --git a/components/script/dom/performance/performanceservertiming.rs b/components/script/dom/performance/performanceservertiming.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ebcbdadf482df9bfa4860a01662f1f512b4f167
+--- /dev/null
++++ b/components/script/dom/performance/performanceservertiming.rs
+@@ -0,0 +1,162 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::iter::Peekable;
++use std::str::Chars;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::domstring::parse_floating_point_number;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::codegen::Bindings::PerformanceBinding::DOMHighResTimeStamp;
++use crate::dom::bindings::codegen::Bindings::PerformanceServerTimingBinding::PerformanceServerTimingMethods;
++use crate::dom::bindings::num::Finite;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::globalscope::GlobalScope;
++
++/// <https://w3c.github.io/server-timing/#the-performanceservertiming-interface>
++#[dom_struct]
++pub(crate) struct PerformanceServerTiming {
++    reflector_: Reflector,
++    /// <https://w3c.github.io/server-timing/#dfn-metric-name>
++    name: String,
++    duration: f64,
++    description: String,
++}
++
++impl PerformanceServerTiming {
++    fn new_inherited(metric: Metric) -> PerformanceServerTiming {
++        PerformanceServerTiming {
++            reflector_: Reflector::new(),
++            name: metric.name,
++            duration: metric.duration,
++            description: metric.description,
++        }
++    }
++
++    /// Create the object for one field of a `Server-Timing` header, or return `None`
++    /// if the field does not name a metric.
++    pub(crate) fn from_header_field(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        field: &str,
++    ) -> Option<DomRoot<PerformanceServerTiming>> {
++        let metric = Metric::parse(field)?;
++        Some(reflect_dom_object(
++            cx,
++            Box::new(PerformanceServerTiming::new_inherited(metric)),
++            global,
++        ))
++    }
++}
++
++impl PerformanceServerTimingMethods<crate::DomTypeHolder> for PerformanceServerTiming {
++    /// <https://w3c.github.io/server-timing/#dom-performanceservertiming-name>
++    fn Name(&self) -> DOMString {
++        DOMString::from(self.name.as_str())
++    }
++
++    /// <https://w3c.github.io/server-timing/#dom-performanceservertiming-duration>
++    fn Duration(&self) -> DOMHighResTimeStamp {
++        Finite::wrap(self.duration)
++    }
++
++    /// <https://w3c.github.io/server-timing/#dom-performanceservertiming-description>
++    fn Description(&self) -> DOMString {
++        DOMString::from(self.description.as_str())
++    }
++}
++
++struct Metric {
++    name: String,
++    duration: f64,
++    description: String,
++}
++
++impl Metric {
++    /// <https://w3c.github.io/server-timing/#parse-a-server-timing-header-field>
++    ///
++    /// The specification takes any text up to the next separator as a name or value.
++    /// Like other browsers, this only takes an HTTP token or a complete quoted string, and
++    /// skips anything else before the separator.
++    fn parse(field: &str) -> Option<Metric> {
++        let position = &mut field.chars().peekable();
++
++        let name = collect_token(position);
++        if name.is_empty() {
++            return None;
++        }
++
++        // Only the first parameter of each name counts, even if its value is not valid.
++        let mut duration = None;
++        let mut description = None;
++        loop {
++            while position.next_if(|&character| character != ';').is_some() {}
++            if position.next().is_none() {
++                break;
++            }
++
++            let param_name = collect_token(position);
++            let param_value = if position.next_if_eq(&'=').is_some() {
++                collect_token_or_quoted_string(position)
++            } else {
++                String::new()
++            };
++            if param_name.eq_ignore_ascii_case("dur") {
++                duration.get_or_insert_with(|| {
++                    parse_floating_point_number(&param_value).unwrap_or_default()
++                });
++            } else if param_name.eq_ignore_ascii_case("desc") {
++                description.get_or_insert(param_value);
++            }
++        }
++
++        Some(Metric {
++            name,
++            duration: duration.unwrap_or_default(),
++            description: description.unwrap_or_default(),
++        })
++    }
++}
++
++fn skip_whitespace(position: &mut Peekable<Chars>) {
++    while position
++        .next_if(|character| matches!(character, ' ' | '\t'))
++        .is_some()
++    {}
++}
++
++/// Collect an [HTTP token](https://httpwg.org/specs/rfc9110.html#tokens) and the
++/// whitespace around it.
++fn collect_token(position: &mut Peekable<Chars>) -> String {
++    skip_whitespace(position);
++    let mut token = String::new();
++    while let Some(character) = position.next_if(|&character| {
++        character.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(character)
++    }) {
++        token.push(character);
++    }
++    skip_whitespace(position);
++    token
++}
++
++/// Collect a token or the value of a quoted string. A string without a closing quote is empty.
++fn collect_token_or_quoted_string(position: &mut Peekable<Chars>) -> String {
++    skip_whitespace(position);
++    if position.next_if_eq(&'"').is_none() {
++        return collect_token(position);
++    }
++
++    let mut value = String::new();
++    loop {
++        match position.next() {
++            Some('"') => return value,
++            Some('\\') => value.extend(position.next()),
++            Some(character) => value.push(character),
++            None => return String::new(),
++        }
++    }
++}
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 7cc8b7df4ade1d163d742445ea1c70c77cef58d3..44e5b91a146454f5ef5d7dd5a63220d870aebbd3 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -27,11 +27,13 @@ use hyper_serde::Serde;
+ use js::context::{JSContext, NoGC};
+ use markup5ever::TokenizerResult;
+ use mime::{self, Mime};
++use net_traits::fetch::headers::get_decode_and_split_header_name;
+ use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
+ use net_traits::policy_container::PolicyContainer;
+ use net_traits::response::RedirectTaint;
+ use net_traits::{
+     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
++    ResourceTimingType,
+ };
+ use profile_traits::time::{
+     ProfilerCategory, ProfilerChan, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
+@@ -1618,6 +1620,15 @@ impl ParserContext {
+                 .iframe_element_referrer_policy,
+             redirect_taint,
+         };
++        // Scripts can read the server timing before the rest of the timing info is known,
++        // which is at the end of the response.
++        let mut timing = ResourceFetchTiming::new(ResourceTimingType::Navigation);
++        timing.server_timing_headers = metadata
++            .as_ref()
++            .and_then(|metadata| metadata.headers.as_deref())
++            .and_then(|headers| get_decode_and_split_header_name("server-timing", headers))
++            .unwrap_or_default();
++        document.set_resource_fetch_timing(timing);
+         self.submit_resource_timing(cx);
+ 
+         // Part of https://html.spec.whatwg.org/multipage/#loading-a-document
+@@ -1780,6 +1791,12 @@ impl ParserContext {
+             // navigationTimingType, navigationParams's response's service worker timing info,
+             // and navigationParams's response's body info.
+             full_timing_info.redirect_count = redirect_count;
++            // The document may always see its own headers, even if the fetch failed the TAO check.
++            if let Some(timing) = document.resource_fetch_timing().as_ref() {
++                full_timing_info
++                    .server_timing_headers
++                    .clone_from(&timing.server_timing_headers);
++            }
+             document.set_resource_fetch_timing(full_timing_info);
+         }
+ 
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index a8c5fa13629840ee5dc583eef98cdf3b7ef5adba..6f835e19ae6950a394dc5aed257797978c8e1cd7 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1879,6 +1879,7 @@ DOMInterfaces = {
+         'ResponseEnd',
+         'ResponseStart',
+         'SecureConnectionStart',
++        'ServerTiming',
+         'WorkerStart',
+     ],
+ },
+diff --git a/components/script_bindings/webidls/PerformanceServerTiming.webidl b/components/script_bindings/webidls/PerformanceServerTiming.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..6173e8ea94ee468bebb5270caf2c5a9ebd6ee9a9
+--- /dev/null
++++ b/components/script_bindings/webidls/PerformanceServerTiming.webidl
+@@ -0,0 +1,21 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++/*
++ * The origin of this IDL file is
++ * https://w3c.github.io/server-timing/
++ */
++
++// https://w3c.github.io/server-timing/#the-performanceservertiming-interface
++[Exposed=(Window,Worker)]
++interface PerformanceServerTiming {
++  readonly attribute DOMString name;
++  readonly attribute DOMHighResTimeStamp duration;
++  readonly attribute DOMString description;
++  [Default] object toJSON();
++};
++
++// https://w3c.github.io/server-timing/#extension-to-the-performanceresourcetiming-interface
++partial interface PerformanceResourceTiming {
++  readonly attribute /* FrozenArray<PerformanceServerTiming> */ any serverTiming;
++};
+diff --git a/components/shared/net/resource_fetch_timing.rs b/components/shared/net/resource_fetch_timing.rs
+index e8aa1f8ef9dc1f0d965ea35f54749473f5d8ad65..8f782599ee42eed5a5270a729207cf474adf7325 100644
+--- a/components/shared/net/resource_fetch_timing.rs
++++ b/components/shared/net/resource_fetch_timing.rs
+@@ -27,6 +27,8 @@ pub struct ResourceFetchTiming {
+     pub timing_type: ResourceTimingType,
+     /// Number of redirects until final resource (currently limited to 20)
+     pub redirect_count: u16,
++    /// <https://fetch.spec.whatwg.org/#fetch-timing-info-server-timing-headers>
++    pub server_timing_headers: Vec<String>,
+     /// <https://fetch.spec.whatwg.org/#fetch-timing-info-start-time>
+     pub request_start: Option<CrossProcessInstant>,
+     pub response_start: Option<CrossProcessInstant>,
+@@ -81,6 +83,7 @@ pub enum ResourceTimeValue {
+ #[derive(Clone)]
+ pub enum ResourceAttribute {
+     RedirectCount(u16),
++    ServerTimingHeaders(Vec<String>),
+     DomainLookupStart(CrossProcessInstant),
+     RequestStart,
+     ResponseStart,
+@@ -110,6 +113,7 @@ impl ResourceFetchTiming {
+             timing_type,
+             timing_check_passed: true,
+             redirect_count: 0,
++            server_timing_headers: Vec::new(),
+             request_start: None,
+             response_start: None,
+             fetch_start: None,
+@@ -142,6 +146,7 @@ impl ResourceFetchTiming {
+                 self.connection_timing_info_mut().domain_lookup_start_time = Some(instant)
+             },
+             ResourceAttribute::RedirectCount(count) => self.redirect_count = count,
++            ResourceAttribute::ServerTimingHeaders(headers) => self.server_timing_headers = headers,
+             ResourceAttribute::RequestStart => self.request_start = now,
+             ResourceAttribute::ResponseStart => self.response_start = now,
+             ResourceAttribute::RedirectStart(val) => match val {
+@@ -201,6 +206,7 @@ impl ResourceFetchTiming {
+ 
+     pub fn mark_timing_check_failed(&mut self) {
+         self.timing_check_passed = false;
++        self.server_timing_headers.clear();
+         if let Some(connection_timing_info) = &mut self.final_connection_timing_info {
+             connection_timing_info.domain_lookup_start_time = None;
+             connection_timing_info.connection_start_time = None;
+diff --git a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+index c9398abc1aaf58b375f5da09647b867e25dbabed..b31de4b65f8889872ce1da843b4f28680d5cc677 100644
+--- a/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
++++ b/tests/wpt/mozilla/tests/mozilla/interfaces.https.html
+@@ -320,6 +320,7 @@ test_interfaces([
+   "PerformanceObserverEntryList",
+   "PerformancePaintTiming",
+   "PerformanceResourceTiming",
++  "PerformanceServerTiming",
+   "PerformanceTiming",
+   "PeriodicWave",
+   "PermissionStatus",
+diff --git a/tests/wpt/mozilla/tests/mozilla/interfaces.worker.js b/tests/wpt/mozilla/tests/mozilla/interfaces.worker.js
+index c5114c4d1b19885c9115875b8aba8d99002c6b67..552f0566c58ac6c21d258ef7d9f589493fd5dfc8 100644
+--- a/tests/wpt/mozilla/tests/mozilla/interfaces.worker.js
++++ b/tests/wpt/mozilla/tests/mozilla/interfaces.worker.js
+@@ -73,6 +73,7 @@ test_interfaces([
+   "PerformanceObserver",
+   "PerformanceObserverEntryList",
+   "PerformanceResourceTiming",
++  "PerformanceServerTiming",
+   "PermissionStatus",
+   "Permissions",
+   "ProgressEvent",
