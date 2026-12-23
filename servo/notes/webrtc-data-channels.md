@@ -88,7 +88,7 @@ These seven entries were measured together, on the same 1,463 pages. They gained
 | `rtcenable` | 426 / 1,463 | 33,876 / 47,236 | 65 | 0 |
 | `rtcsdpchecks` | 435 / 1,463 | 33,983 / 47,236 | 65 | 0 |
 
-The nine pages also passed in a second run. This container has no IPv6, so both sides ran without WPT’s HTTP/3 server. The only `webtransport` pages in the list are eight `idlharness` ones, and they did not change.
+The nine pages also passed in a second run. The rooting lint reports no errors. This container has no IPv6, so both sides ran without WPT’s HTTP/3 server. The only `webtransport` pages in the list are eight `idlharness` ones, and they did not change.
 
 * **Candidates.** The parser follows the grammar of RFC 8839 and RFC 6544. If the string does not match, all the parsed attributes are null. Chromium accepts more, such as an `a=` prefix, a priority of 0, TCP without `tcptype`, and `rport` without `raddr`. This only affects the attributes: `addIceCandidate` gets the original string.
 * **Trickle.** `rtc` accepts candidates that follow a description but does not say so. The driver adds `a=ice-options:trickle` to our descriptions and removes it again before `rtc` sees them. Without it, `canTrickleIceCandidates` is false in the remote peer.
