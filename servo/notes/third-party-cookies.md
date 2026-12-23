@@ -64,6 +64,40 @@ The permission belongs to the pair of top-level and embedded site. A page that q
 
 `dom_storage_access_enabled` still turns the API itself on. It is off by default and on in the experimental configuration.
 
+## Results
+
+All 3,372 pages of these directories, the sandboxing pages included, ran on three builds of stage 1299 with one content process:
+
+| Directory | Before | `cookiecontext` | All entries | All, preference off |
+|---|---:|---:|---:|---:|
+| `/storage-access-api/` | 81 | 81 | 120 | 109 |
+| `/cookies/` | 1,113 | 1,113 | 1,114 | 1,113 |
+| `/cookiestore/` | 635 | 635 | 635 | 635 |
+| `/service-workers/` | 2,932 | 2,932 | 2,936 | 2,935 |
+| `/fetch/` | 11,986 | 11,985 | 11,984 | 11,984 |
+| `/websockets/` | 1,694 | 1,693 | 1,692 | 1,694 |
+| `/html/anonymous-iframe/` | 25 | 25 | 25 | 25 |
+| All pages | 21,621 | 21,619 | 21,663 | 21,653 |
+
+The numbers are passing assertions. "Before" is `partitionedworkers`. Between `cookiecontext` and all entries, 51 are gained and 7 lost. Of these, 44 gains and three losses are due to the entries:
+
+- 39 gains are in `/storage-access-api/`, three in `/cookies/`, one is the third-party part of the service worker page for partitioned cookies, and one is a page that sets the `storage-access` permission.
+- All three losses expect a cookie on another site to be stored, which is what blocking stops. Two are the `;domain=not-web-platform.test` cases of `/cookies/prefix/__secure.header.https.html`, and one is `/websockets/cookies/cross-origin-cookie-set.html`.
+
+The other changes come and go. `clients-get`, `clients-get-cross-origin`, `performance-timeline`, `send-redirect`, `redirect-keepalive`, the duplicate header pages, a `require-corp` shared worker case and the three `stale-while-revalidate` pages fail in some runs of the build without the entries too. In the last three, the server counts the second request before its response is in the cache. `h1-parsing` and a back/forward cache page with a WebSocket each failed once, and passed on every build in three repeats. `waiting` failed once on the first build, and passed four repeats.
+
+With the preference off, the gains in `/storage-access-api/` come from the permission, which WebDriver can now set. No loss there is due to the entries.
+
+Most of what still fails in `/storage-access-api/` needs access to other stores or the Storage Access Headers. Four assertions need `PermissionStatus.name`, which Servo does not have for any permission.
+
+With several content processes, the 404 pages of [the multiprocess check](multiprocess.md#checking-a-batch) gave the same results in the second of two runs. In the first, `update-not-allowed` timed out. The `/storage-access-api/` and `/cookies/` pages match one process. Nine `/cookiestore/` pages time out at a cookie without a name, and do so without the entries as well. That is the known [upstream bug](multiprocess.md).
+
+### The local page
+
+[`third-party-cookies.sub.https.html`](../cookies/third-party-cookies.sub.https.html) checks what WPT misses: nested frames, redirects through another site, `about:blank` and sandboxed frames, workers, the limit for each partition, and WebSockets. All 13 checks pass, with one content process and with several. Without the entries, or with the preference off, 12 fail, because they expect blocking.
+
+To run it, copy the directory to `cookies/local` in a separate WPT checkout, and run `/cookies/local/third-party-cookies.sub.https.html` there with a new manifest. The pinned manifest doesn't have it.
+
 ## What a compromised content process can do
 
 The content process tells the network process in which context a request is made. Nothing checks that. A compromised process can claim to be a top-level document, and then read and set the cookies of any site, as it already could. It can ask for the cookies of any URL, including `HttpOnly` ones, because the network process does not know which process sends a message or what it hosts. The constellation has a trustworthy record of each document's ancestors, but isn't asked. Blocking therefore protects against pages, not against a process that an attacker has taken over.
@@ -72,7 +106,7 @@ Closing that needs a separate channel for each content process, with the sites i
 
 ## Limits
 
-- `SameSite` is not enforced. A cookie with `SameSite=Lax` that also has `Partitioned` is stored from a third-party frame.
+- `SameSite` is not enforced. A cookie with `SameSite=Lax` that also has `Partitioned` is stored from a third-party frame. The pending `SameSite` entries change that. With them, storage access only gives back cookies with `SameSite=None`.
 - The HTTP cache is not partitioned by this, and HTTP authentication is still sent.
 - The limit of 10 KiB for each partition that the `Partitioned` draft suggests is missing.
 - `cookieEnabled` stays true in a third-party frame, because partitioned cookies work there.
