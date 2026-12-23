@@ -1,0 +1,154 @@
+"""Count the distinct reports of an AddressSanitizer build in the logs of fuzz and WPT runs.
+
+Build with `replay_servo.py --asan`, then run `servo_fuzz.py` on the STAGE-asan binary and
+`servo_wpt.py --asan`. This reads what they left behind:
+
+    python3 scripts/servo_sanitizer.py --stage STAGE --fuzz .runs/fuzz-STAGE --wpt .runs/wpt-STAGE.raw
+
+Two reports are the same if they are of one kind and their first frames in browser code agree.
+"""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import shutil
+
+from servo_score import PINS, RESULTS
+
+SAVED = RESULTS / "sanitizer.json"
+# These keep the build close to an ordinary one. A huge allocation returns null, which Servo handles
+# itself, and SpiderMonkey keeps its own signal handlers. Leaks are only found at a clean exit, and
+# both runners stop the browser instead.
+OPTIONS = ("allocator_may_return_null=1", "detect_leaks=0", "allow_user_segv_handler=1",
+           "detect_stack_use_after_return=0", "strip_path_prefix=/")
+KINDS = {
+    "use after free": ("heap-use-after-free", "stack-use-after-return", "stack-use-after-scope", "use-after-poison"),
+    "overflow": ("heap-buffer-overflow", "stack-buffer-overflow", "stack-buffer-underflow", "global-buffer-overflow",
+                 "dynamic-stack-buffer-overflow", "container-overflow", "negative-size-param", "intra-object-overflow"),
+    "bad free": ("attempting double-free", "attempting free on address", "alloc-dealloc-mismatch", "bad-free",
+                 "new-delete-type-mismatch"),
+    "overlapping copy": ("memcpy-param-overlap", "strcpy-param-overlap", "memmove-param-overlap"),
+    "stack overflow": ("stack-overflow",),
+    "crash": ("SEGV", "BUS", "ILL", "FPE", "ABRT"),
+    "data race": ("data race",),
+    "leak": ("Direct leak", "Indirect leak"),
+}
+START = re.compile(r"(?:ERROR: AddressSanitizer: |WARNING: ThreadSanitizer: |^(?=(?:Direct|Indirect) leak of ))(.*)", re.M)
+FRAME = re.compile(r"^\s*#\d+ (?:0x[0-9a-f]+ in )?(.+)$")
+# The runtime's own frames and the standard library say how memory was touched, not by whom.
+SKIP = re.compile(r"_*(?:interceptor_|asan_|sanitizer_|tsan_|rust_|rg_|rdl_|libc_|cxa_)|"
+                  r"<?(?:alloc|core|std|hashbrown)::|(?:operator|mem\w+|str\w+|malloc|calloc|realloc|free)\b(?!::)")
+
+
+def environment(environ):
+    """Return the sanitizer's settings, with the caller's own options last so that they win."""
+    found = {"ASAN_OPTIONS": ":".join([*OPTIONS, *filter(None, [environ.get("ASAN_OPTIONS")])])}
+    symbolizer = environ.get("ASAN_SYMBOLIZER_PATH") or shutil.which("llvm-symbolizer")
+    if symbolizer:
+        found["ASAN_SYMBOLIZER_PATH"] = symbolizer
+    return found
+
+
+def function(frame):
+    """Drop the place, the hash and the generic arguments from a frame."""
+    name = re.sub(r" (?:/|\(|[\w.+-]+/|[\w.+-]+:\d).*$", "", frame)
+    name = re.sub(r"::h[0-9a-f]{16}$", "", name)
+    return re.sub(r"\{closure#\d+\}|\{\{closure\}\}", "{closure}", name)
+
+
+def reports(text):
+    """Return the kind, title and frames of each report in a log."""
+    found = []
+    starts = list(START.finditer(text))
+    for at, start in enumerate(starts):
+        body = text[start.start():starts[at + 1].start() if at + 1 < len(starts) else len(text)]
+        title = start[1]
+        kind = next((kind for kind, names in KINDS.items() if title.startswith(names)), "other")
+        frames = []
+        for line in body.splitlines()[1:]:
+            frame = FRAME.match(line)
+            if frame:
+                frames.append(frame[1])
+            elif frames:
+                break  # The next stack says who allocated or freed the memory.
+        found.append({"kind": kind, "title": re.split(r" (?:on|of|\(pid)\b", title)[0], "frames": frames})
+    return found
+
+
+def name(report):
+    """Name a report by its kind and its first two frames in browser code."""
+    own = [f for f in map(function, report["frames"]) if not SKIP.match(f)] or ["unknown"]
+    return " < ".join([f"{report['title']}: {own[0]}", *own[1:2]])
+
+
+def fuzz_logs(directory):
+    """Yield each page of a servo_fuzz.py run with its log. Pages without a failure have none."""
+    for line in (directory / "runs.jsonl").read_text().splitlines():
+        page = json.loads(line)
+        page = f"{page['kind']}-{page['seed']}"
+        log = directory / f"{page}.log"
+        yield page, log.read_text(errors="replace") if log.exists() else ""
+
+
+def wpt_logs(raw):
+    """Yield each WPT page with what the browser printed while it ran.
+
+    The log names a browser only by its process, so pages that ran at the same time share its
+    output. Repeat a page alone to see whether a report is its own.
+    """
+    running, output, order = {}, {}, []
+    with raw.open() as lines:
+        for line in lines:
+            entry = json.loads(line)
+            if entry["action"] == "test_start":
+                running[entry["test"]] = output[entry["test"]] = []
+                order.append(entry["test"])
+            elif entry["action"] == "test_end":
+                running.pop(entry["test"], None)
+            elif entry["action"] == "process_output":
+                for page in running.values():
+                    page.append((entry["process"], entry["data"]))
+    for page in order:
+        # Keep the lines of one browser together, or two reports could mix.
+        yield page, "\n".join(data for _, data in sorted(output[page], key=lambda item: str(item[0])))
+
+
+def count(runs):
+    """Count the pages of each run, and list every distinct report with the pages that show it."""
+    pages, found = Counter(), {}
+    for run, logs in runs:
+        for page, text in logs:
+            pages[run] += 1
+            for report in reports(text):
+                entry = found.setdefault(name(report), {"kind": report["kind"], "pages": []})
+                if page not in entry["pages"]:
+                    entry["pages"].append(page)
+    return dict(pages), found
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--stage", required=True, choices=["base", *(p["name"] for p in PINS["patches"])])
+    parser.add_argument("--fuzz", type=Path, nargs="*", default=[], help="output directories of servo_fuzz.py")
+    parser.add_argument("--wpt", type=Path, nargs="*", default=[], help="raw logs of servo_wpt.py --asan")
+    parser.add_argument("--save", action="store_true", help=f"write this build's counts to {SAVED.name}")
+    args = parser.parse_args()
+    if not args.fuzz and not args.wpt:
+        parser.error("Name the logs to read")
+    pages, found = count([*(("fuzz", fuzz_logs(path)) for path in args.fuzz),
+                          *(("wpt", wpt_logs(path)) for path in args.wpt)])
+    kinds = dict(Counter(report["kind"] for report in found.values()))
+    print(f"{args.stage}: {len(found)} distinct reports on {pages}", kinds or "")
+    for title, report in sorted(found.items(), key=lambda item: -len(item[1]["pages"])):
+        print(len(report["pages"]), report["kind"], title, *report["pages"][:3], sep="\t")
+    if args.save:
+        saved = json.loads(SAVED.read_text()) if SAVED.exists() else {}
+        if saved.get("servo") != PINS["servo"]:
+            saved = {"servo": PINS["servo"], "wpt": PINS["wpt"], "builds": {}}
+        saved["builds"][args.stage] = {"pages": pages, "kinds": kinds, "reports": found}
+        SAVED.write_text(json.dumps(saved, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    main()

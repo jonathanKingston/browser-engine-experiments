@@ -14,6 +14,8 @@ import tempfile
 import threading
 import time
 
+import servo_sanitizer
+
 DONE = "FUZZ-DONE"
 DIFF = "FUZZ-DIFF"
 PAGE = """<!DOCTYPE html><meta charset=utf-8>
@@ -445,7 +447,10 @@ def render(page, relayout=False):
 
 
 def signature(text):
-    """Bucket on the first panic location, or the first in-tree frame for a signal."""
+    """Bucket on the first panic location, or the first in-tree frame for a signal or sanitizer report."""
+    found = servo_sanitizer.reports(text)
+    if found:
+        return servo_sanitizer.name(found[0])
     panic = re.search(r"^(.*?)(?: \(thread (.*?), at (.*?)\)|panicked at (.*?):\n(.*))", text, re.M)
     if panic:
         where = panic[3] or panic[4]
@@ -497,7 +502,7 @@ def run(binary, html, timeout, prefs=()):
                    *(f"--pref={p}" for p in prefs), f"http://127.0.0.1:{server.server_port}/"]
         with log.open("wb") as out:
             process = subprocess.Popen(command, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True,
-                                       env={**os.environ, "RUST_BACKTRACE": "1"})
+                                       env={**os.environ, "RUST_BACKTRACE": "1", **servo_sanitizer.environment(os.environ)})
             outcome, end = "HANG", time.monotonic() + timeout
             while time.monotonic() < end:
                 time.sleep(.05)
@@ -506,6 +511,8 @@ def run(binary, html, timeout, prefs=()):
                 if code is not None:
                     outcome = f"EXIT {code}"
                     break
+                if servo_sanitizer.reports(text):
+                    continue  # The browser exits once the report is complete.
                 if signature(text):
                     outcome = "PANIC"
                     time.sleep(.5)
