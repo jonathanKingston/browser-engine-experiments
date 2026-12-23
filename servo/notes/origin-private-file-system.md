@@ -17,7 +17,7 @@ Pages were compared before and after on Linux x86_64, with all nine stages in on
 * `IndexedDB/idbtransaction-oncomplete.any` was unstable on both builds in earlier rounds, but not in this one. Two read-only transactions race, and the test expects the first to finish first.
 * Three `FileSystemObserver.https.tentative.any` pages went from `OK` to `ERROR`. They used to fail at `getDirectory()`. Now they go further and need `FileSystemObserver`, which is missing. They lost no passing assertion.
 
-Four earlier rounds, on stages `serviceworkers`, `workerimports` and `webtransportstats`, gained the same 77 pages. The patches have since been rebased onto stage `capturedeviceids`, which only changed surrounding lines and the clone tag of a handle. That version has not been measured yet.
+Four earlier rounds, on stages `serviceworkers`, `workerimports` and `webtransportstats`, gained the same 77 pages. The patches have since been rebased onto stage `capturedeviceids`, which changed surrounding lines, the clone tag of a handle, and the origin of a broadcast channel’s `messageerror` event. That version has not been measured yet.
 
 35 pages in `/fs/` and `/file-system-access/` still fail. They need `move()`, `remove()`, `getUniqueId()`, `FileSystemObserver`, lock modes, storage buckets, the back/forward cache, or the file pickers and their permission methods. Chrome and Firefox do not both pass any of them.
 
