@@ -9,7 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, advisory_measure, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
+    READINESS, REMOVALS, advisory_measure, build, burndown, by_age, by_removal, estimate, first_added, isolation_measure,
+    priority_changes, readiness,
     multiprocess_measure, release_measure, run_summary, site_measures, site_report_measure, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
@@ -126,6 +127,16 @@ class DashboardTests(unittest.TestCase):
         found = [{"kind": "vulnerability", "builds": ["base", "patched"]}, {"kind": "vulnerability", "builds": ["patched"]},
                  {"kind": "unmaintained", "builds": ["base", "patched"]}]
         self.assertEqual(advisory_measure({"found": found}), {"count": 2, "unpatched": 1})
+
+    def test_isolation_check_counts_what_holds_at_the_newest_saved_stage(self):
+        def result(browser, build, mode, apart, locked):
+            return {"browser": browser, "build": build, "modes": {mode: {
+                "separation": {"tabs": apart, "frames": True}, "protection": {"filter": locked, "network": None}}}}
+
+        saved = [result("chromium", "159", "default", True, True), result("servo", "old", "multiprocess", True, True),
+                 result("servo", "new", "multiprocess", False, False), result("servo", "nightly-1", "multiprocess", True, True)]
+        self.assertEqual(isolation_measure(saved, ["old", "middle", "new"]),
+                         {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome"})
 
     def test_release_and_site_report_checks_read_the_saved_counts(self):
         self.assertEqual(release_measure({"nightlies": {"built": {"30": 30, "90": 88}}}), {"value": "88 of 90 days"})

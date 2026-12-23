@@ -59,6 +59,7 @@ READINESS = DATA / "readiness.json"
 ACID_PICTURES = {"acid/acid2/reftest.html", "acid/acid3/test.html"}
 # The newest saved Speedometer comparison. The table of suites has the same name, as CSV.
 SPEED = DATA / "bench" / "compare" / "speedometer-baseline.json"
+ISOLATION = DATA / "results" / "isolation"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -253,6 +254,21 @@ def advisory_measure(saved):
     """Give the known vulnerabilities in Servo's Rust crates, with the patches and without."""
     found = servo_advisories.counts(saved)["vulnerability"]
     return {"count": found["patched"], "unpatched": found["base"]}
+
+
+def isolation_measure(saved, stages):
+    """Count the site separations and process protections that hold in multiprocess mode, beside Chromium's.
+
+    The newest stage with a saved result stands for the series.
+    """
+    def held(mode):
+        return sum(value is True for kind in ("separation", "protection") for value in mode[kind].values())
+
+    series = max((row for row in saved if row["build"] in stages), key=lambda row: stages.index(row["build"]))
+    mode = series["modes"]["multiprocess"]
+    chromium = next(row for row in saved if row["browser"] == "chromium")
+    return {"passed": held(mode), "urls": sum(len(mode[kind]) for kind in ("separation", "protection")),
+            "browsers": {"chrome": held(chromium["modes"]["default"])}, "best": "chrome"}
 
 
 def release_measure(saved):
@@ -555,6 +571,8 @@ def build():
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
+        "isolation": isolation_measure([json.loads(path.read_text()) for path in sorted(ISOLATION.glob("*.json"))],
+                                       [patch["name"] for patch in PINS["patches"]]),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
     }
