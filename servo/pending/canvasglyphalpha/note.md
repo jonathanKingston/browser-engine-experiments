@@ -1,0 +1,1 @@
+**Apply `globalAlpha` to layered color glyphs in canvas text.** Their palette colors ignored it in `fillText()`, `strokeText()` and shadows. Each such glyph now fades as one image, so its overlapping layers don’t show through each other. Other text takes the same path as before. See [the notes](notes/canvas-color-glyphs.md). Drop when Vello can fade a glyph run.

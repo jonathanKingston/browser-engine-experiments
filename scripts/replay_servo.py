@@ -59,6 +59,9 @@ CRATES = {
                      "rtc-ice"),
     "rtc": Crate("https://github.com/webrtc-rs/rtc.git", "rtc", "0.21.5",
                  "b72ae76f3444669450dc085a058739abeccd53178d215c06a71c7c59b01d50bd"),
+    "glifo": Crate("https://github.com/linebender/vello.git", "glifo", "0.5.0",
+                   "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa",
+                   "glifo"),
 }
 STYLO = {
     "selectors": "selectors",
