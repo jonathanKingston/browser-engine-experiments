@@ -19,6 +19,7 @@ from parity import area, changes
 import servo_combined
 import servo_latest
 import servo_media
+import servo_modes
 import servo_sites
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
@@ -242,6 +243,30 @@ def site_measures(saved):
         "site_failures": {"count": stuck["servo"],
                           **({"unpatched": stuck["nightly"]} if "nightly" in stuck else {})},
     }
+
+
+def multiprocess_measure(saved):
+    """Describe the newest saved comparisons of one process with several.
+
+    A landing round's pages leave out the known differences, so its count never replaces the wide one.
+    """
+    if not (wide := saved.get("wide")):
+        return {}
+
+    def tabs(row):
+        cases = row["tabs"]
+        return f"{len(cases['known']) + len(cases['wrong'])} of {cases['cases']} tab test cases failed."
+
+    def place(row):
+        return f"{row['pages']:,} pages at stage {row['number']:,} ({row['stage']})"
+
+    note = f"Results that differ from a single process, on {place(wide)}. {tabs(wide)} "
+    if batch := saved.get("batch"):
+        note += (f"Latest landing check: {len(batch['differs']):,} of {batch['results']:,} differ, on {place(batch)}. "
+                 f"Its pages leave out the known differences. {tabs(batch)}")
+    else:
+        note += "No landing round has saved its check yet."
+    return {"value": f"{len(wide['differs']):,} of {wide['results']:,} differ", "note": note}
 
 
 def speed(index):
@@ -505,6 +530,7 @@ def build():
                   for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
         "patches": {"count": len(PINS["patches"])},
         **site_measures(sampled := servo_sites.load()),
+        "multiprocess": multiprocess_measure(servo_modes.load()),
         "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
     }
 

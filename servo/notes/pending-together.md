@@ -1,6 +1,8 @@
 # The pending patches together
 
-This run measured the 115 patches in `servo/pending` at `1a09b917a2` as one build. The series then ended at `serviceworkers`. The [saved pair](../results/combined/pending.json.xz) covers all 128,648 URLs on both builds, with Servo `875075355c`, WPT `c154e12b61`, experimental features and dummy media. It ran on Linux x86_64, so its totals don't belong with the macOS full runs. The snapshot stayed fixed while other patches landed. Of the 115 patches, 93 have landed since.
+A [macOS run of 63 patches](pending-together-stage-1210.md) has replaced this one in the dashboard.
+
+This run measured the 115 patches in `servo/pending` at `1a09b917a2` as one build. The series then ended at `serviceworkers`. The [saved pair](https://github.com/jonathanKingston/browser-engine-experiments/blob/fc4a71d7215af8ae7d47f6ea48dec60d9fba34bb/servo/results/combined/pending.json.xz) covers all 128,648 URLs on both builds, with Servo `875075355c`, WPT `c154e12b61`, experimental features and dummy media. It ran on Linux x86_64, so its totals don't belong with the macOS full runs. The snapshot stayed fixed while other patches landed. Of the 115 patches, 93 have landed since.
 
 | Build | Pages passed | Chrome and Safari set | Timeouts | Crashes |
 |---|---:|---:|---:|---:|
@@ -47,7 +49,7 @@ Status on 23 December 2026. Each fix was measured on its own set of pages, so no
 
 ## The estimate
 
-The dashboard uses only the changes that every repeat reproduced. They replace the separate results of the 115 patches in the estimate with pending patches. Later patches keep their own results.
+While this run was saved, the dashboard used only the changes that every repeat reproduced. They replaced the separate results of the 115 patches in the estimate with pending patches. Later patches kept their own results.
 
 The estimate for landed patches still adds up separate results. It includes about 165 WebCodecs pages measured with real media, which a dummy-media run cannot pass. That is why this estimate removes some pages the landed one counts.
 
@@ -60,12 +62,3 @@ Nine patches needed more than a clean apply. Six merged automatically: `parserre
 * `clippolygon` conflicts in the imports of `display_list/mod.rs`.
 
 `clippolygon` also needed the request argument that `imageurlmodifiers` adds. The landed `clippolygon` has the same fix.
-
-To replace this run, build both trees, then save full runs and at least one repeat of every changed page:
-
-```sh
-python3 scripts/servo_combined.py --save build.json --before before-?.json --after after-?.json --repeat before-again.json after-again.json
-python3 scripts/servo_combined.py --summary
-```
-
-`build.json` names the base stage, the `main` commit, the combined trees and the patches applied. Remove `servo/results/combined` after the next full run that includes these patches.
