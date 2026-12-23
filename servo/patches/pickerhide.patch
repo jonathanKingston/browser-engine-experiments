@@ -1,0 +1,143 @@
+Subject: [PATCH] servo: Hide file pickers in the order they were shown
+
+diff --git a/components/net/embedder.rs b/components/net/embedder.rs
+index 9912a7e9b22bdd64a1e280f5a3b175ff5fcae25b..f6ab9f7148649699342ba72c22beda421c4dfa7b 100644
+--- a/components/net/embedder.rs
++++ b/components/net/embedder.rs
+@@ -23,6 +23,8 @@ pub enum NetToEmbedderMsg {
+         FilePickerRequest,
+         TokioOneshotSender<Option<Vec<PathBuf>>>,
+     ),
++    /// Close the dialog opened by an earlier `SelectFiles` message.
++    HideFilePicker(EmbedderControlId),
+     WebResourceRequested(
+         Option<WebViewId>,
+         WebResourceRequest,
+diff --git a/components/net/filemanager_thread.rs b/components/net/filemanager_thread.rs
+index 54dc13292f55261c1819724d4236f27fe894d82f..92b6cca76c1cd21cedf1cdaffcd622be2600b6d7 100644
+--- a/components/net/filemanager_thread.rs
++++ b/components/net/filemanager_thread.rs
+@@ -10,10 +10,7 @@ use std::sync::Arc;
+ use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering};
+ 
+ use bytes::{Bytes, BytesMut};
+-use embedder_traits::{
+-    EmbedderControlId, EmbedderControlResponse, FilePickerRequest, GenericEmbedderProxy,
+-    SelectedFile,
+-};
++use embedder_traits::{EmbedderControlResponse, GenericEmbedderProxy, SelectedFile};
+ use headers::{ContentLength, ContentRange, HeaderMap, HeaderMapExt};
+ use http::header::{CONTENT_TYPE, HeaderValue};
+ use log::warn;
+@@ -163,14 +160,24 @@ impl FileManager {
+         match msg {
+             FileManagerThreadMsg::SelectFiles(control_id, file_picker_request, response_sender) => {
+                 let store = self.store.clone();
+-                let embedder = self.embedder_proxy.clone();
++                let origin = file_picker_request.origin.clone();
++                let (sender, receiver) = tokio::sync::oneshot::channel();
++                // Send this before starting the task, so that it stays ahead of a later
++                // `HideFilePicker` message.
++                self.embedder_proxy.send(NetToEmbedderMsg::SelectFiles(
++                    control_id,
++                    file_picker_request,
++                    sender,
++                ));
+                 spawn_task(async move {
+-                    let embedder_control_msg = store
+-                        .select_files(control_id, file_picker_request, embedder)
+-                        .await;
++                    let embedder_control_msg = store.select_files(origin, receiver).await;
+                     response_sender.send(embedder_control_msg).unwrap();
+                 });
+             },
++            FileManagerThreadMsg::HideFilePicker(control_id) => {
++                self.embedder_proxy
++                    .send(NetToEmbedderMsg::HideFilePicker(control_id));
++            },
+             FileManagerThreadMsg::ReadFile(sender, id, origin) => {
+                 self.read_file(sender, id, origin);
+             },
+@@ -550,19 +557,9 @@ impl FileManagerStore {
+ 
+     async fn select_files(
+         &self,
+-        control_id: EmbedderControlId,
+-        file_picker_request: FilePickerRequest,
+-        embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
++        origin: ImmutableOrigin,
++        receiver: tokio::sync::oneshot::Receiver<Option<Vec<PathBuf>>>,
+     ) -> EmbedderControlResponse {
+-        let (sender, receiver) = tokio::sync::oneshot::channel();
+-
+-        let origin = file_picker_request.origin.clone();
+-        embedder_proxy.send(NetToEmbedderMsg::SelectFiles(
+-            control_id,
+-            file_picker_request,
+-            sender,
+-        ));
+-
+         let paths = match receiver.await {
+             Ok(Some(result)) => result,
+             Ok(None) => {
+diff --git a/components/script/dom/document/document_embedder_controls.rs b/components/script/dom/document/document_embedder_controls.rs
+index a76396d14501584d15feb42d691fa8c282f6a7a2..8806b550e4c088cddfe00e34b019e4ada112dd38 100644
+--- a/components/script/dom/document/document_embedder_controls.rs
++++ b/components/script/dom/document/document_embedder_controls.rs
+@@ -202,8 +202,21 @@ impl DocumentEmbedderControls {
+                     pipeline_id: self.window.pipeline_id(),
+                     index: index.0,
+                 };
+-                self.window
+-                    .send_to_embedder(EmbedderMsg::HideEmbedderControl(id));
++                // The file manager forwards the requests to show file pickers. Send this the same
++                // way, so that it cannot overtake the request.
++                if matches!(control_element, ControlElement::FileInput(..)) {
++                    let _ = self
++                        .window
++                        .as_global_scope()
++                        .resource_threads()
++                        .sender()
++                        .send(CoreResourceMsg::ToFileManager(
++                            FileManagerThreadMsg::HideFilePicker(id),
++                        ));
++                } else {
++                    self.window
++                        .send_to_embedder(EmbedderMsg::HideEmbedderControl(id));
++                }
+                 false
+             });
+     }
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 62031763fa90fdafca5c532166ff6dbad9f21570..412b73496b68a51a5cc597fa8302ea4ca0aa9bed 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -503,6 +503,13 @@ impl ServoInner {
+                     );
+                 }
+             },
++            NetToEmbedderMsg::HideFilePicker(control_id) => {
++                if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
++                    webview
++                        .delegate()
++                        .hide_embedder_control(webview, control_id);
++                }
++            },
+             NetToEmbedderMsg::WebResourceRequested(
+                 webview_id,
+                 web_resource_request,
+diff --git a/components/shared/net/filemanager_thread.rs b/components/shared/net/filemanager_thread.rs
+index c1650db7a0394535e27bacc93881cddbd9a1b625..ced7f094fc1ed60423bd1ab2d1f40c7912420934 100644
+--- a/components/shared/net/filemanager_thread.rs
++++ b/components/shared/net/filemanager_thread.rs
+@@ -127,6 +127,10 @@ pub enum FileManagerThreadMsg {
+         GenericCallback<EmbedderControlResponse>,
+     ),
+ 
++    /// Close the dialog opened by an earlier `SelectFiles` message. This goes through the file
++    /// manager so that it reaches the embedder after that message.
++    HideFilePicker(EmbedderControlId),
++
+     /// Read FileID-indexed file in chunks, optionally check URL validity based on boolean flag
+     ReadFile(
+         GenericCallback<FileManagerResult<ReadFileProgress>>,

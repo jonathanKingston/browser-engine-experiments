@@ -1,0 +1,612 @@
+Subject: [PATCH] servo: Let service workers control workers
+
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index f0ba38661ed233c9418b97b3f76112fbf308d463..83e2a1d002d5898ed0d7fe8531c79bf3687fe4e2 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1154,7 +1154,9 @@ pub(crate) async fn http_fetch(
+ 
+     // The part of handle fetch that sets the active service worker of the reserved client.
+     // This also applies if the worker did not handle the fetch.
+-    if fetch_params.request.is_navigation_request() {
++    if fetch_params.request.is_navigation_request() ||
++        fetch_params.request.reserved_client_id.is_some()
++    {
+         response.actual_response_mut().service_worker_controller = controller;
+     }
+ 
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 1e4a957a2ed88a2ce168e0c4004da7617837f688..6d68f1b7a75c88474808019f3e79d77e784113fd 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -168,7 +168,11 @@ pub(crate) fn controller_for_request(
+     // If client’s active service worker is non-null, set registration to client’s active
+     // service worker’s containing service worker registration. Else, return null.
+     // Note: most clients do not have one, so most requests are done here.
+-    if request.is_subresource_request() {
++    // Note: the imports of a module worker have the destination of the worker, but only the
++    // request for the worker itself has a reserved client.
++    if request.is_subresource_request() ||
++        (!request.is_navigation_request() && request.reserved_client_id.is_none())
++    {
+         let client = request.client.as_ref()?;
+         let registration_id = client.service_worker_registration_id?;
+         let Origin::Origin(origin) = &client.origin else {
+@@ -187,6 +191,12 @@ pub(crate) fn controller_for_request(
+     if !is_url_potentially_trustworthy(&context.protocols, &url) {
+         return None;
+     }
++    // A worker has the storage key of its creator. That of a sandboxed document has none.
++    if !request.is_navigation_request() &&
++        !matches!(&request.origin, Origin::Origin(origin) if *origin == url.origin())
++    {
++        return None;
++    }
+ 
+     // TODO: If the navigation triggering it was initiated with a shift+reload or
+     // equivalent, return null.
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 187fa1cb7917062a8ae6b06cb908efb9395e2caf..54e0991a09e19988f81da6808dff186f57581070 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -11,7 +11,7 @@ use ipc_channel::ipc;
+ use net::service_workers::ServiceWorkers;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{
+-    BodySource, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBody,
++    BodySource, Destination, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBody,
+     RequestBuilder, RequestClient, RequestMode, create_request_body_with_content,
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+@@ -20,7 +20,8 @@ use net_traits::service_workers::{
+ };
+ use servo_base::generic_channel;
+ use servo_base::id::{
+-    ServiceWorkerId, ServiceWorkerRegistrationId, TEST_NAMESPACE, TEST_WEBVIEW_ID,
++    ServiceWorkerClientId, ServiceWorkerId, ServiceWorkerRegistrationId, TEST_NAMESPACE,
++    TEST_WEBVIEW_ID,
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ 
+@@ -413,3 +414,76 @@ fn test_partial_opaque_response_from_service_worker_needs_range_request() {
+     let headers = HeaderMap::from_iter([(RANGE, HeaderValue::from_static("bytes=0-"))]);
+     assert_eq!(fetch(headers).response_type, ResponseType::Opaque);
+ }
++
++/// Fetch the script of a dedicated worker, or one of its imports if `is_import`, for a creator
++/// with `origin` that no service worker controls. Returns whether a service worker handled it.
++fn worker_script_is_handled(origin: ImmutableOrigin, is_import: bool) -> bool {
++    let script_url = ServoUrl::parse("https://127.0.0.1:2/worker.js").unwrap();
++    let script_origin = script_url.origin();
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    let mut context = new_fetch_context(None, None, None);
++    let registration = PublishedRegistration {
++        scope_url: script_url.join("/").unwrap(),
++        ..published_registration()
++    };
++    let registration_id = registration.id;
++    let client = RequestClient {
++        service_worker_registration_id: None,
++        ..controlled_client(origin.clone(), registration_id)
++    };
++    {
++        let mut service_workers = context.state.service_workers.write();
++        service_workers.add_manager(script_origin.clone(), sender);
++        service_workers.set_registrations(&script_origin, vec![registration]);
++    }
++    let mut request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::from_url_without_having_claimed_blob(script_url),
++        Referrer::NoReferrer,
++    )
++    .destination(Destination::Worker)
++    .mode(RequestMode::SameOrigin)
++    .origin(origin)
++    .policy_container(Default::default())
++    .client(client);
++    if !is_import {
++        request.reserved_client_id = std::thread::spawn(|| {
++            servo_base::id::PipelineNamespace::install(TEST_NAMESPACE);
++            Some(ServiceWorkerClientId::new())
++        })
++        .join()
++        .unwrap();
++    }
++
++    std::thread::spawn(move || {
++        while let Ok(fetch) = receiver.recv() {
++            let response = service_worker_response(ResponseType::Basic, 200);
++            fetch
++                .response_sender
++                .send(ServiceWorkerFetchResponse::Response(Box::new(response)))
++                .unwrap();
++        }
++    });
++    let response = fetch_with_context(request.build(), &mut context);
++    let controller = &response.actual_response().service_worker_controller;
++    assert_eq!(
++        controller
++            .as_ref()
++            .map(|controller| controller.registration_id),
++        (!response.is_network_error()).then_some(registration_id)
++    );
++    !response.is_network_error()
++}
++
++#[test]
++fn test_worker_script_is_matched_by_its_own_url() {
++    let origin = ServoUrl::parse("https://127.0.0.1:2/").unwrap().origin();
++    assert!(worker_script_is_handled(origin.clone(), false));
++    // The imports only depend on the service worker of the client.
++    assert!(!worker_script_is_handled(origin, true));
++    // A sandboxed creator has no storage key to match.
++    assert!(!worker_script_is_handled(
++        ImmutableOrigin::new_opaque(),
++        false
++    ));
++}
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 04e6bc774f6ec26bcd45f32fb076d2dd750c7b27..ffa7548a6d1b49db9c015aed14467054a1ecc7be 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -45,6 +45,7 @@ use net_traits::request::{
+     InsecureRequestsPolicy, Origin as RequestOrigin, Referrer, RequestBuilder, RequestClient,
+     UpgradeInsecureNavigations,
+ };
++use net_traits::service_workers::ServiceWorkerController;
+ use net_traits::{CoreResourceMsg, CoreResourceThread, ReferrerPolicy, ResourceThreads};
+ use profile_traits::{
+     generic_callback as profile_generic_callback, generic_channel as profile_generic_channel,
+@@ -207,6 +208,10 @@ pub(crate) struct GlobalScope {
+     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map>
+     worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
+ 
++    /// <https://html.spec.whatwg.org/multipage/#concept-environment-active-service-worker>
++    #[no_trace]
++    service_worker_controller: DomRefCell<Option<ServiceWorkerController>>,
++
+     /// Timers (milliseconds) used by the Console API.
+     console_timers: DomRefCell<HashMap<TracedDOMString, Instant>>,
+ 
+@@ -454,6 +459,7 @@ impl GlobalScope {
+             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+             indexeddb: Default::default(),
+             worker_map: DomRefCell::new(HashMapTracedValues::new_fx()),
++            service_worker_controller: Default::default(),
+             console_timers: DomRefCell::new(Default::default()),
+             #[cfg(feature = "devtools")]
+             devtools_chan,
+@@ -561,6 +567,25 @@ impl GlobalScope {
+         Some(worker.Navigator(cx).ServiceWorker(cx))
+     }
+ 
++    pub(crate) fn service_worker_controller(&self) -> Option<ServiceWorkerController> {
++        self.service_worker_controller.borrow().clone()
++    }
++
++    pub(crate) fn set_service_worker_controller(
++        &self,
++        controller: Option<ServiceWorkerController>,
++    ) {
++        *self.service_worker_controller.borrow_mut() = controller;
++    }
++
++    /// The registration that contains the active service worker of this global.
++    pub(crate) fn service_worker_registration_id(&self) -> Option<ServiceWorkerRegistrationId> {
++        self.service_worker_controller
++            .borrow()
++            .as_ref()
++            .map(|controller| controller.registration_id)
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#get-the-service-worker-registration-object>
+     pub(crate) fn get_serviceworker_registration(
+         &self,
+@@ -2407,9 +2432,10 @@ impl GlobalScope {
+             upgrade_insecure_navigations_set: self.upgrade_insecure_navigations_set().clone(),
+             has_trustworthy_ancestor_origin: false,
+             network_partition_key: None,
+-            // TODO: workers can be controlled by a service worker too.
+-            service_worker_client_id: None,
+-            service_worker_registration_id: None,
++            service_worker_client_id: self
++                .downcast::<WorkerGlobalScope>()
++                .and_then(|worker| worker.service_worker_client_id()),
++            service_worker_registration_id: self.service_worker_registration_id(),
+         }
+     }
+ 
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index ee7d61295b21083a17b2a27ebdc9bc2dda0a5d8a..408dc5ae11565944675c1204a8f0d097c8f920c3 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -424,12 +424,10 @@ impl ServiceWorkerContainer {
+             },
+         );
+         self.controller.set(Some(&worker));
+-        if let Some(window) = global.downcast::<Window>() {
+-            window.set_service_worker_controller(Some(controller));
+-        }
++        global.set_service_worker_controller(Some(controller));
+     }
+ 
+-    /// Set up the client of a document that is controlled from the start.
++    /// Set up the client of a document or worker that is controlled from the start.
+     pub(crate) fn set_up_controlled_client(
+         &self,
+         cx: &mut JSContext,
+@@ -447,12 +445,14 @@ impl ServiceWorkerContainer {
+     /// controller.
+     pub(crate) fn update_use(&self, is_used: bool) {
+         let global = self.global();
+-        let Some(controller) = global
+-            .downcast::<Window>()
+-            .and_then(|window| window.service_worker_controller())
+-        else {
++        let Some(controller) = global.service_worker_controller() else {
+             return;
+         };
++        if global.is::<SharedWorkerGlobalScope>() {
++            // TODO: this would be forever, since the manager does not hear about the end of a
++            // shared worker. A registration can get another active worker or go away instead.
++            return;
++        }
+         let algorithm = ServiceWorkerAlgorithm::Use {
+             storage_key: controller.scope_url.origin(),
+             client: self.client(),
+@@ -470,14 +470,11 @@ impl ServiceWorkerContainer {
+         controller: Option<(ServiceWorkerController, ServiceWorkerState)>,
+     ) {
+         let global = self.global();
+-        let Some(window) = global.downcast::<Window>() else {
+-            return;
+-        };
+-        let current = window.service_worker_controller();
++        let current = global.service_worker_controller();
+         let Some((controller, state)) = controller else {
+             // The registration was cleared before the client could tell that it is using it.
+             self.controller.set(None);
+-            window.set_service_worker_controller(None);
++            global.set_service_worker_controller(None);
+             return;
+         };
+         if current.is_some_and(|current| current.worker.id == controller.worker.id) {
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index b4278d38ffd09a56f537c0535d13b0603957aadd..156066f33941a5bf1e17699094bb5a45ae4c209b 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -61,7 +61,6 @@ use net_traits::image_cache::{
+     RasterizationSize,
+ };
+ use net_traits::request::{Origin, Referrer, RequestClient, UpgradeInsecureNavigations};
+-use net_traits::service_workers::ServiceWorkerController;
+ use net_traits::{ResourceFetchTiming, ResourceThreads};
+ use num_traits::ToPrimitive;
+ use paint_api::display_list::scroll_range_for_scrolling_area_and_scrollport;
+@@ -328,9 +327,6 @@ pub(crate) struct Window {
+     #[ignore_malloc_size_of = "TODO: Add MallocSizeOf support to layout"]
+     layout: RefCell<Box<dyn Layout>>,
+     navigator: MutNullableDom<Navigator>,
+-    /// <https://html.spec.whatwg.org/multipage/#concept-environment-active-service-worker>
+-    #[no_trace]
+-    service_worker_controller: DomRefCell<Option<ServiceWorkerController>>,
+     crypto: MutNullableDom<crate::dom::crypto::Crypto>,
+     #[no_trace]
+     image_cache_sender: Sender<ImageCacheResponseMessage>,
+@@ -1149,11 +1145,7 @@ impl Window {
+                 .navigator
+                 .get()
+                 .and_then(|navigator| navigator.service_worker_client_id()),
+-            service_worker_registration_id: self
+-                .service_worker_controller
+-                .borrow()
+-                .as_ref()
+-                .map(|controller| controller.registration_id),
++            service_worker_registration_id: self.as_global_scope().service_worker_registration_id(),
+         }
+     }
+ 
+@@ -3831,21 +3823,13 @@ impl Window {
+         self.unhandled_resize_event.borrow().is_some()
+     }
+ 
+-    pub(crate) fn service_worker_controller(&self) -> Option<ServiceWorkerController> {
+-        self.service_worker_controller.borrow().clone()
+-    }
+-
+-    pub(crate) fn set_service_worker_controller(
+-        &self,
+-        controller: Option<ServiceWorkerController>,
+-    ) {
+-        *self.service_worker_controller.borrow_mut() = controller;
+-    }
+-
+     /// Tell the service worker manager whether this window is using a registration.
+     /// One that is not active does not, since it would block the activation of new workers.
+     fn update_service_worker_use(&self, cx: &mut JSContext, is_active: bool) {
+-        if self.service_worker_controller.borrow().is_some() &&
++        if self
++            .as_global_scope()
++            .service_worker_registration_id()
++            .is_some() &&
+             let Some(container) = self.as_global_scope().service_worker_container(cx)
+         {
+             container.update_use(is_active);
+@@ -4431,7 +4415,6 @@ impl Window {
+             layout: RefCell::new(layout),
+             image_cache_sender,
+             navigator: Default::default(),
+-            service_worker_controller: Default::default(),
+             crypto: Default::default(),
+             location: Default::default(),
+             window_proxy: Default::default(),
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index 833787414f93db20ef055d7fde132b77e3eae88e..c74ee4f3f35f18589529770fa02fec11e897c42c 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -665,6 +665,8 @@ impl DedicatedWorkerGlobalScope {
+                     );
+                 }
+ 
++                worker_global_scope.stop_using_service_worker();
++
+                 // Drop worker rAF state before destroying the JS runtime.
+                 dedicated_worker_global_scope.clear_animation_frame_callbacks_and_unregister();
+                 global_scope.tear_down();
+@@ -1150,6 +1152,10 @@ pub(crate) fn fetch_a_classic_worker_script(
+         // and whose use-URL-credentials flag is set.
+         .use_url_credentials(true);
+ 
++    // <https://html.spec.whatwg.org/multipage/#run-a-worker>
++    // Set request's reserved client to inside settings.
++    request.reserved_client_id = Some(workerscope.reserved_client_id());
++
+     if destination == Destination::ServiceWorker {
+         // The fetch hook of <https://w3c.github.io/ServiceWorker/#update-algorithm>
+         // Step 1. Append `Service-Worker`/`script` to request’s header list.
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index b463e8d3da97b87d9358be50e112f53028b8de62..aa3147a5ac804314a51b099d109032576729b273 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -33,6 +33,7 @@ use net_traits::request::{
+     CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata,
+     RequestBuilder, RequestId, ServiceWorkersMode,
+ };
++use net_traits::service_workers::ServiceWorkerController;
+ use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
+ use pixels::ImageCodec;
+ use profile_traits::mem::{ProcessReports, perform_memory_report};
+@@ -48,7 +49,7 @@ use script_bindings::root::rooted_heap_handle;
+ use script_bindings::trace::CustomTraceable;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::{GenericSend, GenericSender, RoutedReceiver};
+-use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
++use servo_base::id::{PipelineId, PipelineNamespace, ServiceWorkerClientId, WorkerId};
+ #[cfg(feature = "webgl")]
+ use servo_canvas_traits::webgl::WebGLChan;
+ use servo_constellation_traits::{JobError, ServiceWorkerScriptResult, WorkerGlobalScopeInit};
+@@ -71,6 +72,7 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::{
+ use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
+ use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
+ use crate::dom::bindings::codegen::Bindings::WorkerGlobalScopeBinding::WorkerGlobalScopeMethods;
++use crate::dom::bindings::codegen::Bindings::WorkerNavigatorBinding::WorkerNavigatorMethods;
+ use crate::dom::bindings::codegen::UnionTypes::{
+     RequestOrUSVString, TrustedScriptOrString, TrustedScriptOrStringOrFunction,
+     TrustedScriptURLOrUSVString,
+@@ -176,6 +178,7 @@ pub(crate) fn prepare_workerscope_init(
+         inherited_upgrade_insecure_navigations_set: global
+             .upgrade_insecure_navigations_set()
+             .clone(),
++        inherited_service_worker_controller: global.service_worker_controller(),
+         unminify_js: global.unminify_javascript(),
+         #[cfg(feature = "webgl")]
+         webgl_chan,
+@@ -267,7 +270,7 @@ impl FetchResponseListener for ScriptFetchContext {
+ 
+         // The processResponseConsumeBody steps defined inside
+         // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
+-        scope.process_response_for_workerscope(&metadata, &self.policy_container);
++        scope.process_response_for_workerscope(cx, &metadata, &self.policy_container);
+ 
+         // The processResponseConsumeBody steps defined inside
+         // [fetch a classic worker script](https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-script)
+@@ -392,6 +395,12 @@ pub(crate) struct WorkerGlobalScope {
+     runtime: DomRefCell<Option<Runtime>>,
+     location: MutNullableDom<WorkerLocation>,
+     navigator: MutNullableDom<WorkerNavigator>,
++    /// The id of the service worker client for this global, if a service worker controls it.
++    #[no_trace]
++    reserved_client_id: ServiceWorkerClientId,
++    /// The service worker that controls the creator of this worker.
++    #[no_trace]
++    inherited_service_worker_controller: Option<ServiceWorkerController>,
+     crypto: MutNullableDom<Crypto>,
+     fonts: MutNullableDom<FontFaceSet>,
+     #[no_trace]
+@@ -528,6 +537,8 @@ impl WorkerGlobalScope {
+             runtime: DomRefCell::new(Some(runtime)),
+             location: Default::default(),
+             navigator: Default::default(),
++            reserved_client_id: ServiceWorkerClientId::new(),
++            inherited_service_worker_controller: init.inherited_service_worker_controller,
+             crypto: Default::default(),
+             fonts: Default::default(),
+             policy_container: Default::default(),
+@@ -559,6 +570,29 @@ impl WorkerGlobalScope {
+         }
+     }
+ 
++    /// The id of the environment that is reserved for this global while its script is fetched.
++    pub(crate) fn reserved_client_id(&self) -> ServiceWorkerClientId {
++        self.reserved_client_id
++    }
++
++    pub(crate) fn service_worker_client_id(&self) -> Option<ServiceWorkerClientId> {
++        self.navigator
++            .get()?
++            .service_worker_container()?
++            .client_id()
++    }
++
++    /// Tell the service worker manager that this worker is about to go away.
++    pub(crate) fn stop_using_service_worker(&self) {
++        if let Some(container) = self
++            .navigator
++            .get()
++            .and_then(|navigator| navigator.service_worker_container())
++        {
++            container.update_use(false);
++        }
++    }
++
+     pub(crate) fn online(&self) -> bool {
+         self.online.get()
+     }
+@@ -970,6 +1004,7 @@ impl WorkerGlobalScope {
+     // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
+     pub(crate) fn process_response_for_workerscope(
+         &self,
++        cx: &mut JSContext,
+         metadata: &Metadata,
+         policy_container: &PolicyContainer,
+     ) {
+@@ -986,6 +1021,24 @@ impl WorkerGlobalScope {
+             &metadata.final_url,
+             &metadata.headers,
+         ));
++
++        // <https://w3c.github.io/ServiceWorker/#control-and-use-worker-client>
++        // The active service worker comes from handle fetch, or from the creator if the URL of
++        // the worker is a blob URL.
++        // Note: a worker with an opaque origin cannot have an active service worker.
++        let controller = if metadata.final_url.scheme() == "blob" {
++            self.inherited_service_worker_controller.clone()
++        } else {
++            metadata.service_worker_controller.clone()
++        };
++        if let Some(controller) = controller &&
++            self.origin.immutable().is_tuple() &&
++            self.globalscope.is_secure_context()
++        {
++            self.Navigator(cx)
++                .ServiceWorker(cx)
++                .set_up_controlled_client(cx, self.reserved_client_id, controller);
++        }
+     }
+ 
+     pub(crate) fn origin(&self) -> MutableOrigin {
+diff --git a/components/script/dom/workers/workernavigator.rs b/components/script/dom/workers/workernavigator.rs
+index 63ba0f408d6246ab375811b4b0ab830f81eca38a..7cf25fd0e32a753f912d347da91f0188502fb0ff 100644
+--- a/components/script/dom/workers/workernavigator.rs
++++ b/components/script/dom/workers/workernavigator.rs
+@@ -49,6 +49,11 @@ impl WorkerNavigator {
+     pub(crate) fn new(cx: &mut JSContext, global: &WorkerGlobalScope) -> DomRoot<WorkerNavigator> {
+         reflect_dom_object(cx, Box::new(WorkerNavigator::new_inherited()), global)
+     }
++
++    /// The container of this global, if it was needed before.
++    pub(crate) fn service_worker_container(&self) -> Option<DomRoot<ServiceWorkerContainer>> {
++        self.service_worker.get()
++    }
+ }
+ 
+ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
+diff --git a/components/script/scripting/script_module.rs b/components/script/scripting/script_module.rs
+index b5bbdb227944891231c35d0826abd5cc08d9ce6a..07477afd2626918f6c9bcb8cf8721b388cbd4157 100644
+--- a/components/script/scripting/script_module.rs
++++ b/components/script/scripting/script_module.rs
+@@ -490,7 +490,7 @@ impl FetchResponseListener for ModuleContext {
+             let workerscope = global.downcast::<WorkerGlobalScope>().expect(
+                 "We only need a policy container when initializing a worker's globalscope.",
+             );
+-            workerscope.process_response_for_workerscope(&metadata, &policy_container);
++            workerscope.process_response_for_workerscope(cx, &metadata, &policy_container);
+         }
+ 
+         let final_url = metadata.final_url;
+@@ -853,6 +853,7 @@ pub(crate) fn fetch_a_module_script_graph(
+     on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
+ ) {
+     let global_scope = DomRoot::from_ref(global);
++    let mut fetch_client = fetch_client;
+ 
+     // Step 1. Let options be a script fetch options whose cryptographic nonce
+     // is the empty string, integrity metadata is the empty string, parser
+@@ -887,6 +888,14 @@ pub(crate) fn fetch_a_module_script_graph(
+                 return on_complete(cx, None);
+             };
+ 
++            // The service worker that controls a worker handles its imports, not the one that
++            // controls the creator.
++            if let Some(worker) = global_scope.downcast::<WorkerGlobalScope>() {
++                fetch_client.service_worker_client_id = worker.service_worker_client_id();
++                fetch_client.service_worker_registration_id =
++                    global_scope.service_worker_registration_id();
++            }
++
+             // Step 1.2. Fetch the descendants of and link result given fetchClient, destination,
+             // and onComplete.
+             fetch_the_descendants_and_link_module_script(
+@@ -1176,7 +1185,7 @@ pub(crate) fn fetch_a_single_module_script(
+     // Step 11. The initiator type is set in ModuleContext::resource_timing_information.
+ 
+     // Step 12. Set up the module script request given request and options.
+-    let request = RequestBuilder::new(global.webview_id(), url, referrer)
++    let mut request = RequestBuilder::new(global.webview_id(), url, referrer)
+         .destination(destination)
+         .parser_metadata(options.parser_metadata)
+         .integrity_metadata(options.integrity_metadata.clone())
+@@ -1187,6 +1196,14 @@ pub(crate) fn fetch_a_single_module_script(
+         .client(fetch_client)
+         .pipeline_id(Some(global.pipeline_id()));
+ 
++    // <https://html.spec.whatwg.org/multipage/#run-a-worker>
++    // Set request's reserved client to inside settings.
++    if is_top_level && matches!(destination, Destination::Worker | Destination::SharedWorker) {
++        request.reserved_client_id = global
++            .downcast::<WorkerGlobalScope>()
++            .map(WorkerGlobalScope::reserved_client_id);
++    }
++
+     let context = ModuleContext {
+         data: BytesMut::new(),
+         metadata: None,
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 376451669b3667c45347c9ae980ac4cb0e762d77..cd430a444f599f9d0ead85fa9684532e735fb893 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -770,6 +770,8 @@ pub struct WorkerGlobalScopeInit {
+     pub inherited_secure_context: Option<bool>,
+     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+     pub inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
++    /// The service worker that controls the creator. A worker with a `blob:` URL inherits it.
++    pub inherited_service_worker_controller: Option<ServiceWorkerController>,
+     /// Unminify Javascript.
+     pub unminify_js: bool,
+     /// Handle for communicating messages to the WebGL thread, if available.
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 6ac3b29497c224e2fb57ced4379b9bf000934989..547d1396f7f95e2f799b811ddea08fb12a62ee6e 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -1174,7 +1174,7 @@ pub struct Metadata {
+     pub tls_security_info: Option<TlsSecurityInfo>,
+     /// Redirect taint of response
+     pub redirect_taint: RedirectTaint,
+-    /// The service worker that controls the document that a navigation creates.
++    /// The service worker that controls the document or worker that is created from the response.
+     pub service_worker_controller: Option<ServiceWorkerController>,
+ }
+ 
+diff --git a/components/shared/net/response.rs b/components/shared/net/response.rs
+index 52e29e89c3baff79519a6737bd873dbaee80c7e2..eccb2eb65002d89f6515c1974559f4d30bd2a819 100644
+--- a/components/shared/net/response.rs
++++ b/components/shared/net/response.rs
+@@ -137,7 +137,7 @@ pub struct Response {
+     pub request_includes_credentials: bool,
+ 
+     /// The service worker that controls the client that is created from this response,
+-    /// if it is the response of a navigation.
++    /// if it is the response of a navigation or the script of a worker.
+     pub service_worker_controller: Option<ServiceWorkerController>,
+ }
+ 

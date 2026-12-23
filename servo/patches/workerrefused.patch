@@ -1,0 +1,136 @@
+Subject: [PATCH] servo: Answer the service worker requests that it refuses
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 9b5043146b72809493754b934c81a0c2d15f8ad2..af50698c0b5f80bd656ece2028907395ca07be86 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -169,10 +169,10 @@ use servo_constellation_traits::{
+     NavigationTraversalError, NavigationTraversalTarget, PaintMetricEvent, PortMessageTask,
+     PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
+     ScriptToConstellationMessage, ScriptTraversalTarget, ScrollStateUpdate, ServiceWorkerAlgorithm,
+-    ServiceWorkerManagerFactory, ServiceWorkerMsg, SessionHistoryTraversalRequest,
+-    SharedWorkerClientMessage, SharedWorkerConnect, SharedWorkerManagerMessage,
+-    StructuredSerializedData, TargetSnapshotParams, TraversalDirection, UserContentManagerAction,
+-    WindowSizeType, WorkerAnimationFrameTick,
++    ServiceWorkerAlgorithmResult, ServiceWorkerManagerFactory, ServiceWorkerMsg,
++    SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
++    SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
++    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
+ };
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -2850,6 +2850,38 @@ where
+         pipeline_id: PipelineId,
+         algorithm: ServiceWorkerAlgorithm,
+     ) {
++        let pending_promise = match &algorithm {
++            ServiceWorkerAlgorithm::StartRegister(job) |
++            ServiceWorkerAlgorithm::Unregister(job) |
++            ServiceWorkerAlgorithm::Update(job) => {
++                Some((job.client.callback.clone(), job.promise_id))
++            },
++            ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
++                client, promise_id, ..
++            } |
++            ServiceWorkerAlgorithm::GetRegistrations {
++                client, promise_id, ..
++            } => Some((client.callback.clone(), *promise_id)),
++            // The ready promise is never rejected.
++            ServiceWorkerAlgorithm::Ready { .. } => None,
++        };
++        if self
++            .forward_serviceworker_algorithm(pipeline_id, algorithm)
++            .is_err() &&
++            let Some((callback, promise_id)) = pending_promise &&
++            let Err(error) = callback.send(ServiceWorkerAlgorithmResult::Refused(promise_id))
++        {
++            warn!("Failed to refuse a service worker algorithm: {error}");
++        }
++    }
++
++    /// Send the algorithm to the service worker manager of its origin,
++    /// if the pipeline can use service workers of that origin.
++    fn forward_serviceworker_algorithm(
++        &mut self,
++        pipeline_id: PipelineId,
++        algorithm: ServiceWorkerAlgorithm,
++    ) -> Result<(), ()> {
+         let origin = match &algorithm {
+             ServiceWorkerAlgorithm::StartRegister(job) |
+             ServiceWorkerAlgorithm::Unregister(job) |
+@@ -2863,9 +2895,10 @@ where
+             .check_origin_against_pipeline(&pipeline_id, &origin)
+             .is_err()
+         {
+-            return warn!(
++            warn!(
+                 "Attempt to schedule a serviceworker job from an origin not matching the origin of the job."
+             );
++            return Err(());
+         }
+ 
+         // This match is equivalent to Entry.or_insert_with but allows for early return.
+@@ -2895,7 +2928,8 @@ where
+                         let crossbeam_receiver = receiver.route_preserving_errors();
+                         self.process_manager.add(crossbeam_receiver, process);
+                     } else {
+-                        return warn!("Failed to spawn process for SW manager.");
++                        warn!("Failed to spawn process for SW manager.");
++                        return Err(());
+                     }
+                 } else {
+                     let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
+@@ -2910,9 +2944,9 @@ where
+                 entry.insert(own_sender)
+             },
+         };
+-        if let Err(err) = sw_manager.send(ServiceWorkerMsg::HandleAlgorithm(algorithm)) {
+-            warn!("Failed to send algorithm to SW manager: {:?}", err);
+-        }
++        sw_manager
++            .send(ServiceWorkerMsg::HandleAlgorithm(algorithm))
++            .map_err(|err| warn!("Failed to send algorithm to SW manager: {:?}", err))
+     }
+ 
+     #[servo_tracing::instrument(skip_all)]
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index 4d8beb13b591b6ab6f004ab5803a6eb1be84161b..7d671fd14dc4d8b6bfc8595f8816af78bb16bedd 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -255,6 +255,13 @@ impl ServiceWorkerContainer {
+                 let registration = self.global().get_serviceworker_registration(cx, &info);
+                 promise.resolve_native(cx, &*registration);
+             },
++            ServiceWorkerAlgorithmResult::Refused(promise_id) => {
++                let Some(promise) = self.take_pending_promise(cx, promise_id) else {
++                    debug_assert!(false, "No pending algorithm result.");
++                    return;
++                };
++                promise.reject_error(cx, Error::Security(None));
++            },
+             ServiceWorkerAlgorithmResult::Update(update) => {
+                 let global = self.global();
+                 // Note: a service worker gets its updates from the manager directly.
+@@ -867,7 +874,7 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
+         // Step 3: If readyPromise is pending, run the following substeps in parallel:
+         // Note: the service worker manager keeps track of the promise from here on.
+         // A client without a storage key never has a registration, so its promise stays pending.
+-        // The same goes for a client that is gone.
++        // The same goes for a client that is gone, or that the constellation refuses.
+         if !self.is_client_gone() &&
+             let Some(storage_key) = global.obtain_storage_key() &&
+             let Some(promise_id) = self.add_pending_promise(cx, &promise)
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 79dc17d8506a39dc7aae777812002c8d3ef0ea45..9e359153f0d6f64b4d83c20b363a6a5f96b731af 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -519,6 +519,9 @@ pub enum ServiceWorkerAlgorithmResult {
+     GetRegistrations(u64, Vec<ServiceWorkerRegistrationInfo>),
+     /// The first member identifies the ready promise on the client.
+     Ready(u64, ServiceWorkerRegistrationInfo),
++    /// The constellation did not let the client run the algorithm.
++    /// The member identifies the promise on the client.
++    Refused(u64),
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+     /// Note: this is not algorithm; re-using algo channel for convenience.

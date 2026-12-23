@@ -20,7 +20,7 @@ The [shared comparison](blitz/results/servo.md) tracks Servo’s progress on 2,2
 
 * Compare **CSS anchor positioning** in [Servo](servo/README.md#positioning-regression-checks) and [Blitz](blitz/results/parity/positioning/README.md), or see how Servo measures [the cost of resizing a grid](servo/README.md#grid-measurement-cost).
 * Blitz’s **Canvas 2D** patches gained 1,538 passing URLs and lost 379 [visual matches](blitz/results/parity/canvaspaths/README.md#visual-changes). In 236 of those losses, only the reference image changed.
-* Follow **crash fixes** in [Servo’s documents and workers](servo/README.md#document-and-worker-lifetimes) and [Blitz’s event handling and image loading](blitz/results/crashes/README.md). Some tests passed once they stopped crashing. Others exposed failing assertions.
+* Follow **crash fixes** in [Servo’s documents and workers](servo/README.md#document-and-worker-lifetimes) and [Blitz’s event handling and image loading](blitz/results/crashes/README.md), or see [every known crash](crashes/README.md). Some tests passed once they stopped crashing. Others exposed failing assertions.
 
 ## Reproduce a result
 
@@ -32,7 +32,7 @@ python3 scripts/servo_score.py --check
 python3 scripts/parity.py --check
 ```
 
-To build and test a change, follow the [Servo replay](servo/README.md#replay-a-patch) or the [combined Blitz replay](blitz/results/parity/README.md#reproduce). Servo’s [patch order](servo/pins.json) includes its Stylo and Taffy changes. Blitz keeps [Stylo](stylo/patches) and [Taffy](taffy/patches) patches separately.
+To build and test a change, follow the [Servo replay](servo/README.md#replay-a-patch) or the [combined Blitz replay](blitz/results/parity/README.md#reproduce). Servo’s [patch order](servo/pins.json) includes its Stylo and Taffy changes. [Park new Servo stages](servo/README.md#park-and-land-stages) before opening a pull request. Blitz keeps [Stylo](stylo/patches) and [Taffy](taffy/patches) patches separately.
 
 Format changed Rust files with Servo’s rustfmt configuration before generating each patch. The [formatting check](scripts/check_patch_format.py) tests the result of every Servo and Stylo patch, including the Stylo changes used by Blitz. It preserves the source checkout by applying the series to a separate Git index.
 

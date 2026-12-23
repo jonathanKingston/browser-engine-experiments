@@ -12,9 +12,12 @@ from pathlib import Path
 import re
 import subprocess
 
+from blitz_overlap import STAGE
 from parity import area, changes
+import servo_combined
 from servo_peers import firefox_safari
-from servo_results import comparisons, load_pair
+from servo_pending import combine, entries, measured_with
+from servo_results import comparisons, load_pair, transitions
 from servo_score import (
     BROWSERS, DATA, PINS, PREVIOUS, PRODUCTS, RESULTS, focused_stages, full_revision, local_runs,
     reference, targets,
@@ -23,7 +26,10 @@ from setup import ROOT
 
 TEMPLATE = Path(__file__).with_name("servo_dashboard.html")
 COUNTS = ("urls", "nightly", "base", "latest", *PRODUCTS, "priority", "priority_pass",
-          "two", "two_misses", "three", "three_misses", "alone_pass", "alone_fail")
+          "two", "two_misses", "three", "three_misses", "alone_pass", "alone_fail",
+          # The same after the estimate: passes, then what Servo would still fail.
+          "expected", "priority_left", "priority_fixed", "priority_lost",
+          "two_left", "three_left", "alone_left")
 MAJOR = ("chrome", "firefox", "safari")
 REPOSITORY = "https://github.com/jonathanKingston/browser-engine-experiments/blob/main/"
 MODULES = 10
@@ -73,6 +79,11 @@ def agreement(browsers):
     return (chrome & firefox) | (chrome & safari) | (firefox & safari), chrome & firefox & safari
 
 
+def priority_changes(priority, latest, ahead):
+    """Separate estimated fixes from new losses even when the pass count is unchanged."""
+    return (priority & ahead) - latest, (priority & latest) - ahead
+
+
 def counted(name, counts):
     return {"name": name, **{key: counts[key] for key in COUNTS}}
 
@@ -96,26 +107,22 @@ def run_summary(name, results, browsers, groups, previous=None):
         gained, lost = passed - previous, previous - passed
         net = Counter(area(test) for test in gained)
         net.subtract(area(test) for test in lost)
+        areas = sorted(net.items(), key=lambda item: (-item[1], item[0]))[:4]
         summary.update(gains=len(gained), losses=len(lost), priority_gains=len(gained & priority),
-                   priority_losses=len(lost & priority),
-                       areas=[[name, count] for name, count in net.most_common(4) if count > 0])
+                       priority_losses=len(lost & priority),
+                       areas=[[name, count] for name, count in areas if count > 0])
     return summary, passed
 
 
 def focused(index, priority, inventory):
-    """Count URL, assertion and crash changes for each measured build."""
+    """Count URL, assertion and crash changes for each measured build, and keep its changed statuses."""
     rows = []
+    statuses = []
     for previous, measured in comparisons(focused_stages()):
         before, after = load_pair(previous, measured[-1], inventory)
-        delta = Counter()
-        for test, _, occurrence, left, right in changes(before, after):
-            for status, sign in ((left, "-"), (right, "+")):
-                if not occurrence and status == "CRASH":
-                    delta["crash" + sign] += 1
-                if status == "PASS":
-                    delta[("sub" if occurrence else "url") + sign] += 1
-                    if not occurrence and test in priority:
-                        delta["priority" + sign] += 1
+        delta = transitions(before, after, priority)
+        statuses.append({test: right for test, _, occurrence, _, right in changes(before, after)
+                         if not occurrence})
         rows.append({
             "first": measured[0]["name"], "last": measured[-1]["name"],
             "from": index[measured[0]["name"]], "to": index[measured[-1]["name"]],
@@ -127,7 +134,37 @@ def focused(index, priority, inventory):
             "sub_gains": delta["sub+"], "sub_losses": delta["sub-"],
             "left_crash": delta["crash-"], "new_crash": delta["crash+"],
         })
-    return rows
+        if record := measured[-1].get("recorded_sources"):
+            rows[-1].update(measured_base=record["stages"][0], replay_base=previous)
+    return rows, statuses
+
+
+def estimate(results, start, end, measured, statuses):
+    """Apply the URL changes from the pairs after a full run, in series order.
+
+    Pairs may use another platform or an earlier base, so a URL that one leaves
+    unchanged says nothing new. Repeated gains count once.
+    """
+    results = results.copy()
+    for row, changed in zip(measured, statuses):
+        if start < row["from"] and row["to"] <= end:
+            results.update(changed)
+    return results
+
+
+def combined_run(found, browsers, groups):
+    """Summarize the matched full pair that applied the pending entries together."""
+    index, data, before, after = found
+    statuses = [{test: row[0] for test, row in rows.items()} for rows in (before, after)]
+    left, passed = run_summary(data["stages"][0], statuses[0], browsers, groups)
+    right, _ = run_summary(data["stages"][1], statuses[1], browsers, groups, passed)
+    gained, lost = servo_combined.repeated(data, before, after)
+    return {"before": left, "after": right, "entries": len(index["entries"]), "main": index["main"],
+            "os": data["platform"]["os"], "repeats": len(data["repeats"]),
+            "gains": len(gained), "losses": len(lost),
+            "priority_gains": len(gained & groups["priority"]),
+            "priority_losses": len(lost & groups["priority"]),
+            "file": f"{REPOSITORY}servo/results/combined/{servo_combined.REPORT}"}, gained, lost
 
 
 def build():
@@ -141,18 +178,24 @@ def build():
               "any": set().union(*browsers.values()), "every": set.intersection(*browsers.values())}
     tests = set(servo)
 
+    measured, changed = focused(index, priority, servo)
     nightly, nightly_passed = run_summary("nightly", servo, browsers, groups)
     runs = []
     passes = {}
     previous = None
     latest_rows = None
-    for entry, platform, rows in local_runs():
+    full = list(local_runs())
+    for entry, platform, rows in full:
         name = entry["stage"]
         statuses = {test: row[0] for test, row in rows.items()}
         summary, passed = run_summary(name, statuses, browsers, groups, previous)
         summary["stage"] = index[name]
         summary["servo"] = full_revision(name)
         summary["file"] = f"{REPOSITORY}servo/results/full/{name}.json.xz"
+        if runs:
+            expected = estimate(latest_rows, runs[-1]["stage"], index[name], measured, changed)
+            expected, _ = run_summary(name, expected, browsers, groups)
+            summary["estimated"] = {key: expected[key] for key in ("passed", "priority")}
         runs.append(summary)
         passes[name] = passed
         previous = passed
@@ -160,6 +203,34 @@ def build():
     base, latest = passes["base"], previous
     last_full = runs[-1]
 
+    # Patches can affect each other and URLs outside their pairs. This is not a score.
+    landed = estimate(latest_rows, last_full["stage"], len(PINS["patches"]), measured, changed)
+    expected, landed_passed = run_summary(PINS["patches"][-1]["name"], landed, browsers, groups, latest)
+    waiting = list(entries(servo))
+    batches = Counter(measured_with().values())
+    found = servo_combined.load(runs=full)
+    together = None
+    separate = waiting
+    if covered := servo_combined.coverage(found[0]) if found else None:
+        # One run of everything replaces the separate results of the patches it covers,
+        # both pending and landed since. Other stages keep their own pairs.
+        together, gained, lost = combined_run(found, browsers, groups)
+        done, still, extra = covered
+        start = index[together["before"]["name"]]
+        together.update(stage=start, landed=len(done), waiting=len(still))
+        names = [stage["name"] for stage in PINS["patches"]]
+        others = [(row, rows) for row, rows in zip(measured, changed)
+                  if not done.issuperset(names[row["from"] - 1:row["to"]])]
+        others = list(zip(*others)) or [(), ()]
+        landed = estimate(latest_rows, last_full["stage"], start, *others)
+        landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
+        landed = estimate(landed, start, len(names), *others)
+        separate = [entry for entry in waiting if entry[0] in extra]
+    gained, lost = combine(separate)
+    landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
+    claimed, ahead = run_summary("pending", landed, browsers, groups, landed_passed)
+
+    fixed, dropped = priority_changes(priority, latest, ahead)
     modules = defaultdict(Counter)
     areas = defaultdict(Counter)
     for test in tests:
@@ -169,17 +240,23 @@ def build():
             counts["nightly"] += test in nightly_passed
             counts["base"] += test in base
             counts["latest"] += test in latest
+            counts["expected"] += test in ahead
             for product in PRODUCTS:
                 counts[product] += test in browsers[product]
             if test in priority:
                 counts["priority"] += 1
                 counts["priority_pass"] += test in latest
+                counts["priority_left"] += test not in ahead
+                counts["priority_fixed"] += test in fixed
+                counts["priority_lost"] += test in dropped
             for key, agreed in (("two", two), ("three", three)):
                 if test in agreed:
                     counts[key] += 1
                     counts[key + "_misses"] += test not in latest
+                    counts[key + "_left"] += test not in ahead
             counts["alone_pass"] += test in latest and test not in groups["any"]
             counts["alone_fail"] += test in groups["every"] and test not in latest
+            counts["alone_left"] += test in groups["every"] and test not in ahead
 
     by_size = sorted(modules.items(), key=lambda item: (-item[1]["urls"], item[0]))
     folded = Counter()
@@ -188,7 +265,6 @@ def build():
     module_rows = [counted(name, counts) for name, counts in by_size[:MODULES]]
     module_rows.append(counted(f"other ({len(by_size) - MODULES} directories)", folded))
 
-    measured = focused(index, priority, servo)
     pending = [row for row in measured if row["from"] > last_full["stage"]]
     if any(row["from"] <= last_full["stage"] < row["to"] for row in measured):
         raise ValueError("A focused batch spans the last full run")
@@ -213,13 +289,16 @@ def build():
 
     with (RESULTS / "recurring.csv").open() as stream:
         recurring = [{**row, "latest": latest_rows[row["url"]]} for row in csv.DictReader(stream)]
+    crashes = [{"url": test, "nightly": servo[test], "estimate": landed[test],
+                "browsers": [product for product in PRODUCTS if test in browsers[product]]}
+               for test in sorted(latest_rows) if latest_rows[test] == "CRASH"]
     with (RESULTS / "blitz-overlap.csv").open() as stream:
         overlap = {row["url"]: row for row in csv.DictReader(stream)}
     # The overlap list also keeps one focused stage that no full run covers.
     blitz = {"urls": len(overlap), "nightly": len(overlap.keys() & nightly_passed),
              "runs": [[name, index[name], len(overlap.keys() & passed)] for name, passed in passes.items()],
-             "focused": ["sanitizerdeclarative", index["sanitizerdeclarative"],
-                         sum(row["sanitizerdeclarative"] == "PASS" for row in overlap.values())]}
+             "focused": [STAGE, index[STAGE],
+                         sum(row[STAGE] == "PASS" for row in overlap.values())]}
 
     # Split the URLs at least two browsers pass by exactly which ones pass.
     combinations = defaultdict(Counter)
@@ -254,11 +333,17 @@ def build():
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
                     **{key: sum(row[key] for row in pending)
                        for key in ("gains", "losses", "priority_gains", "priority_losses")}},
+        "estimate": expected,
+        "waiting": {**claimed, "together": together, "patches": sum(batches.values()),
+                    "unknown": sorted(batches.keys() - {entry[0] for entry in waiting}), "entries": [
+            {"name": name, "patches": batches[name], "gains": len(plus), "losses": len(minus), "measured": paired,
+             "areas": sorted(Counter(map(area, plus)).items(), key=lambda item: (-item[1], item[0]))[:3]}
+            for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
         "focused": measured, "patch_list": patch_rows,
-        "recurring": recurring, "blitz": blitz,
+        "crashes": crashes, "recurring": recurring, "blitz": blitz,
     }
 
 

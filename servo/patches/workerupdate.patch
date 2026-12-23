@@ -1,0 +1,702 @@
+Subject: [PATCH] servo: Implement ServiceWorkerRegistration.update()
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 1a287ab5db186b612329d9caf811a3d59732b53b..9b5043146b72809493754b934c81a0c2d15f8ad2 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -2851,8 +2851,9 @@ where
+         algorithm: ServiceWorkerAlgorithm,
+     ) {
+         let origin = match &algorithm {
+-            ServiceWorkerAlgorithm::StartRegister(job) => job.storage_key.clone(),
+-            ServiceWorkerAlgorithm::Unregister(job) => job.storage_key.clone(),
++            ServiceWorkerAlgorithm::StartRegister(job) |
++            ServiceWorkerAlgorithm::Unregister(job) |
++            ServiceWorkerAlgorithm::Update(job) => job.storage_key.clone(),
+             ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } |
+             ServiceWorkerAlgorithm::GetRegistrations { storage_key, .. } |
+             ServiceWorkerAlgorithm::Ready { storage_key, .. } => storage_key.clone(),
+diff --git a/components/script/dom/serviceworker/serviceworker.rs b/components/script/dom/serviceworker/serviceworker.rs
+index 2e8c011d4c55591d5b2e666eaafd80845b734664..ae0cad096b67af56b18d26b1fbcc22f877e1cfbb 100644
+--- a/components/script/dom/serviceworker/serviceworker.rs
++++ b/components/script/dom/serviceworker/serviceworker.rs
+@@ -95,6 +95,14 @@ impl ServiceWorker {
+         }
+     }
+ 
++    pub(crate) fn script_url(&self) -> ServoUrl {
++        ServoUrl::parse(&self.script_url.borrow()).expect("The script url is a valid url")
++    }
++
++    pub(crate) fn is_installing(&self) -> bool {
++        self.state.get() == ServiceWorkerState::Installing
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#service-worker-postmessage>
+     fn post_message_impl(
+         &self,
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index d5dcf9567aeab9b01b5e625d905352003a0a005e..5e72acffa80d50cf479d2b6005847410d7a28558 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -26,12 +26,14 @@ use servo_constellation_traits::{
+     ExtendableEventKind, Job, JobError, JobResult, JobResultValue, JobType, SWManagerSenders,
+     ScopeThings, ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerClient,
+     ServiceWorkerClientOwner, ServiceWorkerInfo, ServiceWorkerManagerFactory, ServiceWorkerMsg,
+-    ServiceWorkerRegistrationInfo, ServiceWorkerState, ServiceWorkerUpdate,
++    ServiceWorkerRegistrationInfo, ServiceWorkerScriptResult, ServiceWorkerState,
++    ServiceWorkerUpdate,
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ 
+ use crate::dom::serviceworkerglobalscope::{
+-    ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScriptMsg,
++    ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScript, ServiceWorkerScriptMsg,
++    ServiceWorkerScripts,
+ };
+ use crate::dom::serviceworkerregistration::longest_prefix_match;
+ use crate::event_loop::svg_font::SvgFontResolver;
+@@ -62,6 +64,7 @@ pub(crate) struct ServiceWorker {
+     pending_events: usize,
+     /// <https://w3c.github.io/ServiceWorker/#dfn-skip-waiting-flag>
+     skip_waiting: bool,
++    script: ServiceWorkerScript,
+ }
+ 
+ impl ServiceWorker {
+@@ -373,7 +376,8 @@ impl ServiceWorkerManager {
+                     self.resolve_ready_promises();
+                 },
+                 ServiceWorkerAlgorithm::StartRegister(job) |
+-                ServiceWorkerAlgorithm::Unregister(job) => {
++                ServiceWorkerAlgorithm::Unregister(job) |
++                ServiceWorkerAlgorithm::Update(job) => {
+                     self.add_client(&job.client);
+                     self.schedule_job(job);
+                 },
+@@ -1067,6 +1071,11 @@ impl ServiceWorkerManager {
+             return JobStatus::Finished;
+         }
+ 
++        // Note: a script is only compared to that of a worker with the same script url.
++        let previous_script = newest_worker
++            .filter(|worker| worker.info.script_url == job.script_url)
++            .map(|worker| worker.script.clone());
++
+         let scope_things = job
+             .scope_things
+             .clone()
+@@ -1087,6 +1096,7 @@ impl ServiceWorkerManager {
+             scope_things,
+             self.font_context.clone(),
+             image_cache,
++            previous_script,
+         );
+         let worker_id = worker.info.id;
+         self.workers.insert(worker_id, worker);
+@@ -1100,7 +1110,7 @@ impl ServiceWorkerManager {
+ 
+     /// The part of <https://w3c.github.io/ServiceWorker/#update>
+     /// that runs when the worker has evaluated its script, or has failed to do so.
+-    fn continue_update(&mut self, worker_id: ServiceWorkerId, result: Result<(), JobError>) {
++    fn continue_update(&mut self, worker_id: ServiceWorkerId, result: ServiceWorkerScriptResult) {
+         let Some(worker) = self.workers.get(&worker_id) else {
+             return;
+         };
+@@ -1112,10 +1122,28 @@ impl ServiceWorkerManager {
+             return;
+         }
+ 
+-        let Err(error) = result else {
+-            // Step 17: Else, invoke Install algorithm with job, worker, and registration as its arguments.
+-            self.install(&scope_url, worker_id);
+-            return;
++        let error = match result {
++            ServiceWorkerScriptResult::Evaluated => {
++                // Step 17: Else, invoke Install algorithm with job, worker, and registration as its arguments.
++                self.install(&scope_url, worker_id);
++                return;
++            },
++            ServiceWorkerScriptResult::Unchanged => {
++                self.discard_worker(worker_id);
++                // Step 9: If hasUpdatedResources is false, then:
++                // Step 9.2: Invoke Resolve Job Promise with job and registration.
++                if let Some(registration) = self.registrations.get(&scope_url) {
++                    let info = self.registration_info(registration);
++                    self.settle_job_promise(
++                        &scope_url,
++                        JobResult::ResolvePromise(JobResultValue::Register(info)),
++                    );
++                }
++                // Step 9.3: Invoke Finish Job with job and abort these steps.
++                self.finish_job(&scope_url);
++                return;
++            },
++            ServiceWorkerScriptResult::Failed(error) => error,
+         };
+ 
+         // Step 8: If script is null, then:
+@@ -1152,6 +1180,7 @@ fn update_serviceworker(
+     mut scope_things: ScopeThings,
+     font_context: Arc<FontContext>,
+     image_cache: Arc<dyn ImageCache>,
++    previous_script: Option<ServiceWorkerScript>,
+ ) -> ServiceWorker {
+     let (sender, receiver) = unbounded();
+     #[cfg(feature = "devtools")]
+@@ -1189,6 +1218,7 @@ fn update_serviceworker(
+     #[cfg(not(feature = "devtools"))]
+     let devtools_receiver = None;
+ 
++    let script = ServiceWorkerScript::default();
+     let info = ServiceWorkerInfo {
+         id: ServiceWorkerId::new(),
+         script_url: scope_things.script_url.clone(),
+@@ -1213,6 +1243,10 @@ fn update_serviceworker(
+         font_context,
+         image_cache,
+         info.id,
++        ServiceWorkerScripts {
++            own: script.clone(),
++            previous: previous_script,
++        },
+     );
+ 
+     let context = context_receiver
+@@ -1228,6 +1262,7 @@ fn update_serviceworker(
+         closing,
+         pending_events: 0,
+         skip_waiting: false,
++        script,
+     }
+ }
+ 
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index e5e92bb6fdaadd1b292d3c14e01c8503f8dff0ba..0ca809e42da299269073733ac308ee812b58c974 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -458,11 +458,8 @@ impl ServiceWorkerContainer {
+         );
+ 
+         // Step 4: Invoke Schedule Job with job.
+-        if global
+-            .script_to_constellation_chan()
+-            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+-                ServiceWorkerAlgorithm::Unregister(job),
+-            ))
++        if self
++            .run_algorithm(ServiceWorkerAlgorithm::Unregister(job))
+             .is_err()
+         {
+             debug_assert!(
+@@ -479,6 +476,66 @@ impl ServiceWorkerContainer {
+         }
+     }
+ 
++    /// Continuation for
++    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-update>
++    pub(crate) fn create_and_schedule_update_job(
++        &self,
++        cx: &mut JSContext,
++        storage_key: ImmutableOrigin,
++        scope: ServoUrl,
++        script_url: ServoUrl,
++        promise: &RootedPromise,
++    ) {
++        let global = self.global();
++        let promise_id = self.add_pending_promise(promise);
++        let scope_things =
++            ServiceWorkerRegistration::create_scope_things(&global, script_url.clone());
++
++        // Step 6: Let job be the result of running Create Job with update,
++        // registration’s storage key, registration’s scope url, newestWorker’s script url,
++        // promise, and this’s relevant settings object.
++        let job = Job::create_job(
++            JobType::Update,
++            scope,
++            script_url,
++            self.client(),
++            promise_id,
++            global.creation_url(),
++            Some(scope_things),
++            storage_key,
++        );
++
++        // Step 7: Set job’s worker type to newestWorker’s type.
++        // TODO
++
++        // Step 8: Invoke Schedule Job with job.
++        if self
++            .run_algorithm(ServiceWorkerAlgorithm::Update(job))
++            .is_err()
++        {
++            // Note: we will not get a result back to handle the promise.
++            self.take_pending_promise(cx, promise_id);
++            promise.reject_error(
++                cx,
++                Error::Type(c"Failed to send Update algorithm".to_owned()),
++            );
++        }
++    }
++
++    /// Run an algorithm in the service worker manager.
++    fn run_algorithm(&self, algorithm: ServiceWorkerAlgorithm) -> Result<(), ()> {
++        let global = self.global();
++        if let Some(service_worker) = global.downcast::<ServiceWorkerGlobalScope>() {
++            return service_worker.run_algorithm(algorithm);
++        }
++        global
++            .script_to_constellation_chan()
++            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
++                algorithm,
++            ))
++            .map_err(|_| ())
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#validate-and-normalize-a-service-worker-url>
+     fn validate_and_normalize_service_worker_url(url: Option<ServoUrl>) -> Result<ServoUrl, Error> {
+         // Step 1. If url is failure, return failure.
+@@ -589,11 +646,8 @@ impl ServiceWorkerContainer {
+         // TODO
+ 
+         // Step 11. Invoke Schedule Job with job.
+-        if client
+-            .script_to_constellation_chan()
+-            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+-                ServiceWorkerAlgorithm::StartRegister(job),
+-            ))
++        if self
++            .run_algorithm(ServiceWorkerAlgorithm::StartRegister(job))
+             .is_err()
+         {
+             // Note: we will not get a result back to handle the promise.
+@@ -712,16 +766,13 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
+         // Step 8: Run the following substeps in parallel:
+         // Note: continues in parallel in the service worker manager,
+         // by way of the constellation.
+-        if global
+-            .script_to_constellation_chan()
+-            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+-                ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
+-                    client_url,
+-                    storage_key,
+-                    client: self.client(),
+-                    promise_id,
+-                },
+-            ))
++        if self
++            .run_algorithm(ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
++                client_url,
++                storage_key,
++                client: self.client(),
++                promise_id,
++            })
+             .is_err()
+         {
+             // Note: we will not get a result back to handle the promise.
+@@ -759,15 +810,12 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
+         // Step 4: Run the following steps in parallel:
+         // Note: continues in parallel in the service worker manager,
+         // by way of the constellation.
+-        if global
+-            .script_to_constellation_chan()
+-            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+-                ServiceWorkerAlgorithm::GetRegistrations {
+-                    storage_key,
+-                    client: self.client(),
+-                    promise_id,
+-                },
+-            ))
++        if self
++            .run_algorithm(ServiceWorkerAlgorithm::GetRegistrations {
++                storage_key,
++                client: self.client(),
++                promise_id,
++            })
+             .is_err()
+         {
+             // Note: we will not get a result back to handle the promise.
+@@ -798,15 +846,12 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
+         // A client without a storage key never has a registration, so its promise stays pending.
+         if let Some(storage_key) = global.obtain_storage_key() {
+             let promise_id = self.add_pending_promise(&promise);
+-            if global
+-                .script_to_constellation_chan()
+-                .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+-                    ServiceWorkerAlgorithm::Ready {
+-                        storage_key,
+-                        client: self.client(),
+-                        promise_id,
+-                    },
+-                ))
++            if self
++                .run_algorithm(ServiceWorkerAlgorithm::Ready {
++                    storage_key,
++                    client: self.client(),
++                    promise_id,
++                })
+                 .is_err()
+             {
+                 // Note: we will not get a result back to handle the promise.
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index 24854a14c32b81381aef00bde839b9a664b3509b..22e3746ddc937cc3f4ba38c3d2d32189b1fa5b35 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -5,8 +5,8 @@
+ #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+ 
+ use std::collections::VecDeque;
+-use std::sync::Arc;
+ use std::sync::atomic::AtomicBool;
++use std::sync::{Arc, OnceLock};
+ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant};
+ 
+@@ -32,9 +32,10 @@ use servo_base::id::{
+ };
+ use servo_config::pref;
+ use servo_constellation_traits::{
+-    DOMMessage, ExtendableEventKind, JobError, ScopeThings, ServiceWorkerClient, ServiceWorkerInfo,
+-    ServiceWorkerMsg, ServiceWorkerRegistrationInfo, ServiceWorkerState, ServiceWorkerUpdate,
+-    WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
++    DOMMessage, ExtendableEventKind, JobError, ScopeThings, ServiceWorkerAlgorithm,
++    ServiceWorkerClient, ServiceWorkerInfo, ServiceWorkerMsg, ServiceWorkerRegistrationInfo,
++    ServiceWorkerScriptResult, ServiceWorkerState, ServiceWorkerUpdate, WorkerGlobalScopeInit,
++    WorkerScriptLoadOrigin,
+ };
+ use servo_url::{MutableOrigin, ServoUrl};
+ use style::thread_state::{self, ThreadState};
+@@ -164,6 +165,17 @@ pub(crate) enum MixedMessage {
+     Timer,
+ }
+ 
++/// The bytes of a worker’s main script, set once it has been loaded.
++pub(crate) type ServiceWorkerScript = Arc<OnceLock<Box<[u8]>>>;
++
++/// Scripts to compare in <https://w3c.github.io/ServiceWorker/#update-algorithm>
++pub(crate) struct ServiceWorkerScripts {
++    /// The script of the worker itself.
++    pub(crate) own: ServiceWorkerScript,
++    /// The script of the newest worker, if this worker has the same script url.
++    pub(crate) previous: Option<ServiceWorkerScript>,
++}
++
+ #[dom_struct]
+ pub(crate) struct ServiceWorkerGlobalScope {
+     workerglobalscope: WorkerGlobalScope,
+@@ -209,6 +221,10 @@ pub(crate) struct ServiceWorkerGlobalScope {
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-registration>
+     registration: MutNullableDom<ServiceWorkerRegistration>,
+ 
++    #[no_trace]
++    #[ignore_malloc_size_of = "Shared with the service worker manager"]
++    scripts: ServiceWorkerScripts,
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-serviceworker>
+     service_worker: MutNullableDom<ServiceWorker>,
+ 
+@@ -280,6 +296,7 @@ impl ServiceWorkerGlobalScope {
+         font_context: Arc<FontContext>,
+         image_cache: Arc<dyn ImageCache>,
+         worker_id: ServiceWorkerId,
++        scripts: ServiceWorkerScripts,
+     ) -> ServiceWorkerGlobalScope {
+         ServiceWorkerGlobalScope {
+             workerglobalscope: WorkerGlobalScope::new_inherited(
+@@ -308,6 +325,7 @@ impl ServiceWorkerGlobalScope {
+             control_receiver,
+             worker_id,
+             registration: Default::default(),
++            scripts,
+             service_worker: Default::default(),
+             pending_skip_waiting_promises: Default::default(),
+             image_cache,
+@@ -334,6 +352,7 @@ impl ServiceWorkerGlobalScope {
+         image_cache: Arc<dyn ImageCache>,
+         debugger_global: Option<&WorkerDebuggerGlobalScope>,
+         worker_id: ServiceWorkerId,
++        scripts: ServiceWorkerScripts,
+         cx: &mut JSContext,
+     ) -> DomRoot<ServiceWorkerGlobalScope> {
+         let script_url = worker_url.clone();
+@@ -354,6 +373,7 @@ impl ServiceWorkerGlobalScope {
+             font_context,
+             image_cache,
+             worker_id,
++            scripts,
+         ));
+         let scope = ServiceWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
+             cx,
+@@ -399,6 +419,7 @@ impl ServiceWorkerGlobalScope {
+         font_context: Arc<FontContext>,
+         image_cache: Arc<dyn ImageCache>,
+         worker_id: ServiceWorkerId,
++        scripts: ServiceWorkerScripts,
+     ) -> JoinHandle<()> {
+         let ScopeThings {
+             script_url,
+@@ -486,6 +507,7 @@ impl ServiceWorkerGlobalScope {
+                     image_cache,
+                     debugger_global_for_scope,
+                     worker_id,
++                    scripts,
+                     cx,
+                 );
+ 
+@@ -656,10 +678,27 @@ impl ServiceWorkerGlobalScope {
+ 
+     /// Tell the service worker manager about the result of running this worker’s script.
+     /// <https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm>
+-    pub(crate) fn script_evaluated(&self, result: Result<(), JobError>) {
++    pub(crate) fn script_evaluated(&self, result: ServiceWorkerScriptResult) {
+         self.send_to_manager(ServiceWorkerMsg::ScriptEvaluated(self.worker_id, result));
+     }
+ 
++    /// Keep the script for the comparison with that of a later worker.
++    /// Returns false if it is byte-for-byte identical to that of the worker it would replace.
++    /// TODO: imported scripts should be compared too.
++    pub(crate) fn set_script_bytes(&self, bytes: &[u8]) -> bool {
++        if self
++            .scripts
++            .previous
++            .as_ref()
++            .and_then(|script| script.get())
++            .is_some_and(|script| &**script == bytes)
++        {
++            return false;
++        }
++        let _ = self.scripts.own.set(bytes.into());
++        true
++    }
++
+     /// Tell the service worker manager that an event is no longer active.
+     pub(crate) fn extendable_event_done(&self, kind: ExtendableEventKind, succeeded: bool) {
+         self.send_to_manager(ServiceWorkerMsg::ExtendableEventDone {
+@@ -675,6 +714,19 @@ impl ServiceWorkerGlobalScope {
+         }
+     }
+ 
++    /// Whether the service worker is installing, which rules out an update.
++    pub(crate) fn is_installing(&self) -> bool {
++        self.ServiceWorker().is_installing()
++    }
++
++    /// Run an algorithm in the service worker manager. This does not depend on
++    /// the document that registered the worker, which may be gone.
++    pub(crate) fn run_algorithm(&self, algorithm: ServiceWorkerAlgorithm) -> Result<(), ()> {
++        self.swmanager_sender
++            .send(ServiceWorkerMsg::HandleAlgorithm(algorithm))
++            .map_err(|_| ())
++    }
++
+     /// Check that the scope of this worker’s registration is within the maximum scope for the script.
+     /// Part of the steps to perform the fetch in
+     /// <https://w3c.github.io/ServiceWorker/#update-algorithm>
+diff --git a/components/script/dom/serviceworker/serviceworkerregistration.rs b/components/script/dom/serviceworker/serviceworkerregistration.rs
+index 268435b13b8ab46c196399b423e39c4e5c3af603..096e30152bc04a46e664112630b2f639ca457124 100644
+--- a/components/script/dom/serviceworker/serviceworkerregistration.rs
++++ b/components/script/dom/serviceworker/serviceworkerregistration.rs
+@@ -21,6 +21,7 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::{
+     ServiceWorkerRegistrationMethods, ServiceWorkerUpdateViaCache,
+ };
+ use crate::dom::bindings::error::Error;
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::{ByteString, USVString};
+@@ -30,6 +31,7 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::navigationpreloadmanager::NavigationPreloadManager;
+ use crate::dom::promise::Promise;
+ use crate::dom::serviceworker::ServiceWorker;
++use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ use crate::dom::workerglobalscope::prepare_workerscope_init;
+ 
+ #[dom_struct]
+@@ -209,6 +211,65 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
+         self.installing.get()
+     }
+ 
++    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-update>
++    fn Update(&self, cx: &mut JSContext) -> RootedPromise {
++        // Step 1: Let registration be the service worker registration.
++        // Note: `self` is the registration.
++        let global = self.global();
++
++        // Step 5: Let promise be a promise.
++        // Note: done here so it can be used to handle failure of the below steps.
++        let promise = Promise::new(cx, &global);
++
++        // Step 2: Let newestWorker be the result of running Get Newest Worker algorithm passing registration as its argument.
++        let newest_worker = self
++            .installing
++            .get()
++            .or_else(|| self.waiting.get())
++            .or_else(|| self.active.get());
++
++        // Step 3: If newestWorker is null, return a promise rejected with an "InvalidStateError" DOMException and abort these steps.
++        let Some(newest_worker) = newest_worker else {
++            promise.reject_error(cx, Error::InvalidState(None));
++            return promise;
++        };
++
++        // Step 4: If this’s relevant global object globalObject is a ServiceWorkerGlobalScope object,
++        // and globalObject’s associated service worker’s state is "installing",
++        // return a promise rejected with an "InvalidStateError" DOMException and abort these steps.
++        if global
++            .downcast::<ServiceWorkerGlobalScope>()
++            .is_some_and(|worker| worker.is_installing())
++        {
++            promise.reject_error(cx, Error::InvalidState(None));
++            return promise;
++        }
++
++        let (Some(container), Some(storage_key)) = (
++            global.service_worker_container(cx),
++            global.obtain_storage_key(),
++        ) else {
++            promise.reject_error(
++                cx,
++                Error::Type(c"Failed to obtain a storage key".to_owned()),
++            );
++            return promise;
++        };
++
++        // Steps 6 to 8.
++        // Note: done in the container.
++        container.create_and_schedule_update_job(
++            cx,
++            storage_key,
++            self.scope.clone(),
++            newest_worker.script_url(),
++            &promise,
++        );
++
++        // Step 9: Return promise.
++        promise
++    }
++
+     // <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-onupdatefound>
+     event_handler!(updatefound, GetOnupdatefound, SetOnupdatefound);
+ 
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 4711de42d68f1d439b5ac1a497c2be2943c4e1cb..a4142097365bc14da8bdceaacb1ec3ec4cded317 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -49,7 +49,7 @@ use servo_base::generic_channel::{GenericSend, GenericSender, RoutedReceiver};
+ use servo_base::id::{PipelineId, PipelineNamespace, WorkerId};
+ #[cfg(feature = "webgl")]
+ use servo_canvas_traits::webgl::WebGLChan;
+-use servo_constellation_traits::{JobError, WorkerGlobalScopeInit};
++use servo_constellation_traits::{JobError, ServiceWorkerScriptResult, WorkerGlobalScopeInit};
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use style::Atom;
+ use timers::TimerScheduler;
+@@ -276,11 +276,18 @@ impl FetchResponseListener for ScriptFetchContext {
+                 service_worker.check_scope(&metadata)
+             };
+             if let Err(error) = result {
+-                service_worker.script_evaluated(Err(error));
++                service_worker.script_evaluated(ServiceWorkerScriptResult::Failed(error));
+                 return;
+             }
+         }
+ 
++        if let Some(service_worker) = scope.downcast::<ServiceWorkerGlobalScope>() &&
++            !service_worker.set_script_bytes(&self.body_bytes)
++        {
++            service_worker.script_evaluated(ServiceWorkerScriptResult::Unchanged);
++            return;
++        }
++
+         if is_http_scheme && not_a_javascript_mime_type {
+             // then run onComplete given null, and abort these steps.
+             scope.on_complete(cx, None);
+@@ -797,7 +804,8 @@ impl WorkerGlobalScope {
+                     shared.forward_simple_error_at_worker();
+                     self.close();
+                 } else if let Some(service_worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+-                    service_worker.script_evaluated(Err(JobError::TypeError));
++                    service_worker
++                        .script_evaluated(ServiceWorkerScriptResult::Failed(JobError::TypeError));
+                 }
+ 
+                 // TODO Step 1.2. Run the environment discarding steps for inside settings.
+@@ -844,7 +852,10 @@ impl WorkerGlobalScope {
+                 // Step 13. If is shared is true, then queue a global task on the DOM manipulation task source given worker global scope to fire an event named connect at worker global scope, using MessageEvent, with the data attribute initialized to the empty string, the ports attribute initialized to a new frozen array containing inside port, and the source attribute initialized to inside port.
+                 shared.queue_pending_connect_events();
+             } else if let Some(service_worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+-                service_worker.script_evaluated(result.map_err(|_| JobError::TypeError));
++                service_worker.script_evaluated(match result {
++                    Ok(()) => ServiceWorkerScriptResult::Evaluated,
++                    Err(_) => ServiceWorkerScriptResult::Failed(JobError::TypeError),
++                });
+             }
+         }
+     }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 2a56134b0333c11cdb5e8b938acb6c7a0d1c4815..d7d26411d94bdade9b33a9398517162b3adb0642 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1981,7 +1981,7 @@ DOMInterfaces = {
+ },
+ 
+ 'ServiceWorkerRegistration': {
+-    'cx': ['Cookies', 'NavigationPreload', 'Unregister'],
++    'cx': ['Cookies', 'NavigationPreload', 'Unregister', 'Update'],
+ },
+ 
+ 'ServoInternals': {
+diff --git a/components/script_bindings/webidls/ServiceWorkerRegistration.webidl b/components/script_bindings/webidls/ServiceWorkerRegistration.webidl
+index bce1e9960a576bd7ca520fe0621e0af7354f27fb..56e1390fbc3d67ca711cb5de1431b16a047e9536 100644
+--- a/components/script_bindings/webidls/ServiceWorkerRegistration.webidl
++++ b/components/script_bindings/webidls/ServiceWorkerRegistration.webidl
+@@ -13,7 +13,7 @@ interface ServiceWorkerRegistration : EventTarget {
+   readonly attribute USVString scope;
+   readonly attribute ServiceWorkerUpdateViaCache updateViaCache;
+ 
+-  // [NewObject] Promise<void> update();
++  [NewObject] Promise<ServiceWorkerRegistration> update();
+   [NewObject] Promise<boolean> unregister();
+ 
+   // event
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index cd7f3338c6ab4472bb75f831ab025504e98bf8d3..79dc17d8506a39dc7aae777812002c8d3ef0ea45 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -337,7 +337,7 @@ pub enum ServiceWorkerMsg {
+     /// <https://w3c.github.io/ServiceWorker/#algorithms>
+     HandleAlgorithm(ServiceWorkerAlgorithm),
+     /// A service worker has loaded and evaluated its script, or it has failed to do so.
+-    ScriptEvaluated(ServiceWorkerId, Result<(), JobError>),
++    ScriptEvaluated(ServiceWorkerId, ServiceWorkerScriptResult),
+     /// An event dispatched at a service worker is no longer active.
+     /// <https://w3c.github.io/ServiceWorker/#extendableevent-active>
+     ExtendableEventDone {
+@@ -355,6 +355,18 @@ pub enum ServiceWorkerMsg {
+     Exit,
+ }
+ 
++/// The outcome of loading and evaluating the script of a service worker.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub enum ServiceWorkerScriptResult {
++    /// The script has been evaluated.
++    Evaluated,
++    /// The script is byte-for-byte identical to that of the newest worker,
++    /// and has not been evaluated.
++    Unchanged,
++    /// The script could not be loaded or evaluated.
++    Failed(JobError),
++}
++
+ /// The events dispatched at a service worker, as far as the service worker manager
+ /// has to tell them apart.
+ #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+@@ -466,6 +478,8 @@ pub enum ServiceWorkerAlgorithm {
+     StartRegister(Job),
+     /// <https://w3c.github.io/ServiceWorker/#unregister>
+     Unregister(Job),
++    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-update>
++    Update(Job),
+     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
+     MatchServiceWorkerRegistration {
+         storage_key: ImmutableOrigin,

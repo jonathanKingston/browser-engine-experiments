@@ -79,7 +79,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 
 ## Patch series
 
-[Focused results](results/focused.md) compare consecutive builds. Each [stage](pins.json) records the Git trees of all active sources, including unchanged trees. These patches are local experiments against the pinned MPL-2.0 sources. Keep their upstream license and author notices when rebasing.
+[Focused results](results/focused.md) compare consecutive builds, or name the base when other stages landed in between. Each [stage](pins.json) records the Git trees of all active sources, including unchanged trees. These patches are local experiments against the pinned MPL-2.0 sources. Keep their upstream license and author notices when rebasing.
 
 1. **Selectors** wires Servo's experimental preference to the existing Stylo `:has()` parser. [Jonathan Kingston’s Copse experiment](https://github.com/copse-dev/stylo/commit/8f3d7f370b3c021936e216f80aa52677ad1e2b47) identified the switch. On this pin, enabling parsing alone loses passing assertions under mutation. The patch uses existing selector flags, coalesces shared ancestor and sibling paths per restyle and marks dependencies outside a nested selector's search path. A parent flag avoids searching previous siblings on unrelated child mutations. Drop both halves when Servo handles these invalidations. Recheck nested `:is()`, `:not()`, sibling insertion and removal, and `has-complexity.html`.
 2. **Canvas** uses the HTML unsigned integer parser for the aspect ratio hint. Bitmap defaults still apply to the surface. Missing or invalid attributes supply no hint. Remove this when explicit, zero, invalid and absent dimensions agree with `canvas-aspect-ratio.html` and flex sizing under containment still passes.
@@ -482,7 +482,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 399. **Add inter-script spacing to inline text.** Use Stylo’s experimental text-autospace property and Unicode character properties to determine eligible character boundaries across inline boxes.
 400. **Resolve transform lengths and origins against the selected box.** Account for the content box offset when positioning a transform relative to the border box.
 401. **Set the SVG transform origin in the user agent sheet.** Use the SVG origin for graphics and nested viewports. Retain the CSS initial value on outer roots and roots inside foreignObject.
-402. **Resolve SVG transforms using the geometry of the selected box.** Compute shape and group reference boxes in usvg before applying the origin and transform.
+402. **Resolve SVG transforms using the geometry of the selected box.** Compute reference boxes for basic shapes in usvg before applying the origin and transform. Groups, text, images and `use` still resolve against the view box.
 403. **Transfer computed transform properties when serializing SVG.** Preserve styles from the containing document when rendering a detached SVG image.
 404. **Pass CSS transforms to the SVG renderer as matrices.** Keep the SVG attribute syntax intact when there is no overriding CSS transform.
 405. **Resolve replaced item block constraints during grid measurement.** Apply the existing minimum and maximum size resolver before transferring the size through the item’s ratio.
@@ -506,7 +506,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 423. **Reflect SVG class names through a live animated string.** Route base value changes through the regular attribute setter and retain object identity.
 424. **Expose animated href strings on SVG elements.** Preserve the namespace when changing an existing legacy XLink reference.
 425. **Expose SVG anchor link properties.** Use the shared animated string implementation on SVG links.
-426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence across SVG reference consumers.
+426. **Use XLink references when unprefixed href is absent.** Share the same lookup and precedence for links and the reflected `href`. `use` still resolves only the unprefixed attribute.
 427. **Provide DOM interfaces for descriptive SVG elements.** Construct the dedicated title, description and metadata element types.
 428. **Expose the SVG switch element interface.** Use the SVG graphics element inheritance chain for switch.
 429. **Reflect the dimensions of SVG foreignObject.** Expose x, y, width and height through the existing animated length machinery.
@@ -564,11 +564,11 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 481. **Preserve automatic history handling for links.** Let navigation decide whether an existing target should replace its entry.
 482. **Distinguish declarative reloads from redirects.** Keep a timer with no redirect target tied to its original page when the active URL changes.
 483. **Expose the source and destination of navigation activation.** Keep the activation’s original entry available even if script replaces it before first reading navigation.
-484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary.
+484. **Retain the same-origin history prefix on document changes.** Carry eligible earlier entries into the new document and stop at the origin boundary. This stage lists them in `entries()`. Navigating to them needs the joint history lookup added in stage 642.
 485. **Resolve flex cross sizes in the item’s writing mode.** Use the corresponding logical axis for each child when resolving cross constraints.
 486. **Synthesize a central baseline for vertical flex lines.** Use the middle of the box when the child has no matching central baseline.
 487. **Use the originating box as a pseudo-element’s implicit anchor.** Resolve the default anchor for a pseudo-element against its [originating box](bench/pseudo-anchor.html).
-488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result.
+488. **Apply inherited clips to the output of filtered groups.** Keep the [inherited clip](bench/filter-clipping.html) outside the filter so input pixels can contribute to the visible result. The stage is named `filteroutsets`, but it changes only where the clip applies.
 489. **Propagate grid-item breaks from outer rows to the column flow.** Pass [outer grid row breaks](bench/grid-outer-breaks.html) to the enclosing fragmentation context.
 490. **Continue visible overflow independently of later siblings across column breaks.** Allow [overflow in a parallel flow](bench/parallel-flow.html) to continue when following content advances to another column.
 491. **Restrict structural selector invalidation to affected subjects.** Narrow dependency checks and restyle the affected subjects. The [benchmark](bench/sibling-restyle.md) checks output before timing.
@@ -582,7 +582,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 499. **Use replacement semantics for JavaScript URL loads.** Keep the active entry in place when a JavaScript navigation replaces its document.
 500. **Retain the document URL for deferred navigation errors.** Fall back to the active URL for asynchronous aborts without a scripted caller.
 501. **Partition embedded image lookups by request destination.** Keep pending, successful and failed object loads distinct from ordinary image requests to the same URL.
-502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure.
+502. **Load raster image resources for object elements.** Use document fetch with the object destination and validate the response before decoding. Preserve fallback content on failure. Every `data` URL is now fetched, so an object that is not a raster image makes a request and fires `error`.
 503. **Load raster image resources for embed elements.** Reuse the embedded image request state and ignore stale callbacks after a source change.
 504. **Update rendered embed elements after reflow.** Track connected elements and respond to visibility changes without forcing a style flush during setup.
 505. **Honor named views in external SVG images.** Carry the fragment through image decoding and select a matching view in the parsed SVG.
@@ -593,7 +593,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 510. **Connect line clamping to Servo’s experimental preferences.** Enable Stylo’s line clamp values for the experimental configuration.
 511. **Wait for navigation precommit handlers before updating history.** Resume the pending history operation only after the handler promises settle.
 512. **Abort interrupted navigation on a JavaScript URL load.** Use the existing cancellation path even though the new URL does not dispatch a navigate event.
-513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto.
+513. **Disambiguate automatic durations in the animation shorthand.** Use the same feature gate when parsing and serializing durations and preserve an animation named auto. Servo accepts `animation-duration: auto` in every build, with no preference.
 514. **Restrict animation duration declarations to style rules.** Apply Stylo’s rule type check when parsing keyframe declarations.
 515. **Relate constructed timelines to the document clock.** Offset the document time sample by each timeline’s origin.
 516. **Update animation timeline time with each rendering sample.** Share the frame’s timestamp across time queries during an update.
@@ -621,7 +621,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 538. **Expose playback event timing to script.** Construct playback events with current and timeline times using the existing event bindings.
 539. **Queue finish and cancel events for playback updates.** Use the sampled timeline time when collecting events for delivery.
 540. **Collect current animations for documents and elements.** Maintain target registrations and sort query results in composite order.
-541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names.
+541. **Match CSS animations in reverse name order.** Consume each existing animation at most once when replacing a list containing duplicate names. Cancel animations left unmatched, including those whose `@keyframes` rule is gone, and keep the rest in declaration order. This applies to all content.
 542. **Preserve script identity across CSS animation updates.** Keep a lazily assigned identifier and expose the easing used for sampling.
 543. **Expose live CSS animations and transitions to script.** Create DOM objects when queried and keep the existing style-driven effects synchronized with them.
 544. **Parse string offsets with CSS numeric syntax.** Use the numeric parser for offsets and reject invalid strings before replacing keyframes.
@@ -633,14 +633,14 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 550. **Notify affected frames when forward entries are discarded.** Queue disposal events after updating each frame’s exposed entries.
 551. **Respect script scrolls made during history traversal.** Check the viewport scroll generation before applying a pending restoration.
 552. **Synchronize script playback changes with style effects.** Propagate seeks and pause changes while retaining the original style effect.
-553. **Return computed values for CSS-generated keyframes.** Expose computed declarations for style effects without changing the authored keyframes of script effects.
+553. **Return computed values for CSS-generated keyframes.** This stage stores the parsed easing and serializes it on read. Stages 555 and 556 expose the computed declarations for style effects. Script effects keep their authored keyframes.
 554. **Sample script effects into the existing animation cascade.** Apply interpolated properties to the registered target and remove prior samples when the effect stops applying.
 555. **Expose the computed endpoints of CSS transitions.** Retain both endpoint values for keyframe queries.
 556. **Refresh CSS keyframes after pending style changes.** Synchronize style before reading keyframe rules from script.
 557. **Maintain composite order when script replaces a style effect.** Use the effect’s source for its declarations while retaining the original animation class for sorting.
 558. **Expose starting style rules in the CSS object model.** Connect nested rule lists, serialization and mutation to the existing grouping rule machinery.
 559. **Compute starting styles when a box first renders.** Use the previous rendering state to decide when starting declarations participate in style calculation.
-560. **Resolve starting styles for generated pseudo-elements.** Use the originating element’s starting style when resolving the inherited values of a new pseudo-element.
+560. **Resolve starting styles for generated pseudo-elements.** Inherit from the originating element’s new primary style when resolving the starting style of a new pseudo-element.
 561. **Enable starting styles in the experimental configuration.** Use the existing preference so ordinary builds keep their current default.
 562. **Resolve the root line strut after shaping ordinary text.** Look up the root font early only when text autospace needs its advance during segmentation.
 563. **Schedule animation work on otherwise idle frames.** Check tracked effects and pending events in the existing frame scheduling path without changing its cadence.
@@ -970,6 +970,148 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 887. **Use frames as canvas image sources.** Draw them, use them as patterns, convert them to an `ImageBitmap` and upload them to WebGL.
 888. **Check that an interface is exposed before deserializing it.** A message holding an object that the receiving context does not expose now fires `messageerror`, for every platform object.
 889. **Decode PCM and G.711 audio.** Add `AudioDecoder` and the codec queue. Other codecs report as unsupported.
+890. **Reject conflicting WebDriver input sources.** Check the stored device type and pointer subtype before dispatch. A source ID can change type after Release Actions clears the input state.
+891. **Constrain an SVG object with no natural size.** With auto width and height, use the smaller of the available width and the 300 CSS pixel default. This applies to horizontal writing modes when the SVG supplies neither an intrinsic dimension nor an aspect ratio.
+892. **Apply a rectangular object view box.** Resolve inset, rect and xywh against the natural dimensions before fitting and positioning the content. Clip the full image or embedded document to the fitted source rectangle and the content box. Ignore empty bounds and crops on content without both natural dimensions. The property uses discrete animation.
+893. **Break repeated object error cycles.** An error handler may immediately reinsert a failed object at exactly the same position. Let the next requests finish. If the same insertion repeats after another failure and the resulting request fails too, show fallback and finish the load without firing another identical error. Keep ordinary retries for new attributes, moves, ancestor changes and microtasks.
+894. **Refresh hover when the hit target changes at the same point.** Keep the hovered parent when its child is removed, then process boundary events before suppressing duplicate mouse movement. Drop this patch when upstream handles a replacement under the pointer without an extra move event.
+895. **Reject an anchor side that is not a percentage.** `calc(anchor(--a 10px))` parsed and then panicked when layout resolved it. Check the type of the calculation while parsing. See [the page](../crashes/servo/anchor-length.html). Drop this when Stylo checks the type itself.
+896. **Clone the stylesheet before appending a keyframe rule.** `appendRule()` borrowed the stylesheet while `will_modify` replaced it, which panicked when two `<style>` elements shared their text. See [the page](../crashes/servo/keyframes-append.html). Keep this until `AppendRule` no longer borrows across the replacement.
+897. **Skip `@font-feature-values` rules when a stylesheet is copied.** Servo has no way to modify these rules, so the existing rule already matches the copy. Changing another rule in the same sheet reached `unimplemented!()`. See [the page](../crashes/servo/font-feature-values.html). Update the rule here once it can be modified.
+898. **Parse the empty value that `toggleAttribute()` sets.** It stored a plain string for attributes that Servo keeps parsed, such as `class`, `id` and `width`, and the next read panicked. Use the same parsing as `setAttribute()`. See [the page](../crashes/servo/toggle-attribute.html) and [servo#49527](https://github.com/servo/servo/issues/49527). Drop this when Servo parses the value.
+899. **Update form and fieldset validity from the control that changed.** Forms and fieldsets keep a set of their invalid controls. Each control reports to its form owner and every ancestor fieldset when its validity changes or when it is inserted, moved or removed. This replaces a scan of all controls in the form and the nearest fieldset. See the [form control benchmark](notes/form-control-validity-and-radio-groups.md).
+900. **Track the members of each radio button group.** Index radio buttons by name under their form owner, or under the root of their tree. Update the other members only when the group gains or loses its checked or required state. This replaces a walk of the whole tree for each change.
+901. **Compare sibling order from the nearest end.** Walk outwards from both siblings at once. Appending a control to a form no longer walks back through all earlier siblings.
+902. **Update the default button from the control that changed.** Remember the form’s default button. Refresh only the controls whose `:default` state can change, instead of every control in the form.
+903. **Look for the first legend among appended children only.** Appending to a fieldset no longer scans its earlier children.
+904. **Keep form controls in tree order outside document trees.** Compare controls that share the form’s root, including within shadow trees and detached fragments. The parser can still register a control before inserting it. The ordering checks are in `servo/bench/form-order.html`.
+905. **Break nested boxes, floats and positioned boxes across columns.** Lay out the content of a column row once at full height. Turn it into a tree of block positions, place that tree for a column height, then create the pieces of each box. Balancing repeats only the placement. This replaces the placement of whole children and the later slicing from stages 119 to 180, 489 and 490. Flex, grid and table containers stay whole until the next stages. Drop when upstream fragments block layout. Use each split box’s unbroken rectangle once when positioning its background.
+906. **Break flex, grid and grid lanes containers across columns.** Flex lines and grid rows break between their items or inside them. Columns of flex items and grid lanes continue independently. Tracks and flexible sizes are not computed again after a break.
+907. **Break tables across columns.** Keep captions, rows and row groups together where possible, and repeat headers and footers when they fit. Cells of a row are parallel flows.
+908. **Continue nested multicol containers in the next outer column.** Balance the remaining content again in each outer column. A nested container with a spanner stays whole.
+909. **Span columns from inside of other blocks.** A spanner can be a descendant of blocks in the same formatting context. The pieces of its ancestors before and after it are balanced separately.
+910. **Position the first float relative to its containing block.** A negative margin can move that block above the formatting context’s origin. Use the position of an earlier float as a constraint only after placing one.
+911. **Trim lines at column boundaries.** Use the shaped line’s remaining leading when fitting groups of lines and placing the first line of each column. Honor the nearer block’s trim edges and whether its decorations repeat.
+912. **Hide file pickers in the order they were shown.** Send the hide request through the file manager thread, like the show request, so that it cannot arrive first and leave the picker open. [Measurements](notes/pickerhide.md).
+913. **Tell Paint about frames on their initial document.** A frame that stays on its initial `about:blank` never navigates, so Paint did not know its parent.
+914. **Map WebDriver pointer coordinates out of frames.** Actions and Element Click give coordinates in the current frame, while input events use those of the page. Include the scroll offsets and transforms in between.
+915. **Wait for a browsing context to render before sending pointer actions.** Input is hit tested against the last rendered frame. Clicks in a new window were dropped, and clicks in a new frame reached its parent. Give up after five seconds, because an undisplayed frame never renders.
+916. **Forget mouse buttons pressed in a closed window.** The next window reported them in `buttons`.
+917. **Forget WebDriver input state for a closed window.** Actions cannot be released there, so a button left pressed made the next press in another window a no-op.
+918. **Remember the parent of a removed WebDriver frame.** Switch To Parent Frame asked the frame for its parent, which failed once the frame was gone.
+919. **Expose service workers in secure contexts.** Turn on the existing `dom_serviceworker_enabled` preference in the experimental configuration, and add the missing `[SecureContext]` to `navigator.serviceWorker` and its container. Workers register and run their scripts, but `waitUntil` ignores its promise, `Cache` has only `keys()` and nothing intercepts fetches yet. Drop this once upstream enables the preference by default.
+920. **Stop a worker during a callback without a crash.** A script that is stopped this way fails without an exception, which the bindings asserted could not happen. Accept it only for a worker that is closing.
+921. **Run the service worker manager in its own process.** With `--multiprocess` it panicked at startup, because it could not request a pipeline namespace, and its process ended too early.
+922. **Track the promises passed to `waitUntil()`.** Reject calls on untrusted or finished events with an `InvalidStateError`.
+923. **Expose `navigator.serviceWorker` in workers.** A registration that a worker can see can now be unregistered there.
+924. **Send service worker state updates directly to their clients.** A blocked page can no longer hold up activation, and results no longer overtake state updates.
+925. **Run the service worker lifecycle.** Queue jobs by scope, load the script from the worker, and wait for the install and activate events.
+926. **Set the source and origin of service worker messages.** A message that cannot be deserialized fires `messageerror`.
+927. **Implement more of `ServiceWorkerContainer`.** Add `ready`, `getRegistrations()`, `startMessages()`, `controllerchange` and `updatefound`.
+928. **Add `skipWaiting()` and `serviceWorker` to the service worker global.** Both use the lifecycle state that the manager keeps.
+929. **Implement `ServiceWorkerRegistration.update()`.** Compare the main script byte for byte. Imported scripts are not compared yet.
+930. **Reject service worker requests from closed windows.** Their event loop no longer runs the task that would settle the promise.
+931. **Answer the service worker requests that the constellation refuses.** They were dropped, which left their promises pending.
+932. **Let service workers send messages to each other.** The source of such a message is the sending worker, and a redundant worker gets none.
+933. **Reject a redirected service worker script with a `SecurityError`.** This applies to `register()`. An update fails with a `TypeError`.
+934. **Support `updateViaCache`.** Keep the mode on the registration and use it to decide whether scripts may come from the HTTP cache.
+935. **Reject `register()` with a scope that is not a valid URL.** It throws a `TypeError`, as an invalid script URL does.
+936. **Keep the scripts that a service worker imports.** Importing one again uses the stored copy. Importing a new one after installation is a network error. [Measurements and remaining losses](notes/service-worker-lifecycle.md).
+937. **Create readable streams from iterables.** Support `ReadableStream.from()` for async and sync iterables. Close the iterator when the stream is cancelled, or when a promise from a sync iterator rejects.
+938. **Apply request modifiers to CSS image URLs.** Parse `cross-origin()`, `integrity()` and `referrer-policy()` in the `url()` of an image, use them for the request, and keep separately requested images apart. URLs of fonts, imports and SVG resources still reject modifiers, because their requests would ignore them.
+939. **Suspend and resume offline audio rendering.** Support `OfflineAudioContext.suspend()`, reject `resume()` before rendering starts, and report the running and closed states.
+940. **Start audio automation events in the past at the current time.** Clamp them on the rendering thread, which can be ahead of the time that script read.
+941. **Focus elements with the autofocus attribute.** Queue them as they are inserted and focus the first focusable one before the next rendering, unless the page already has a focused element or a fragment target. Dialogs and popovers end this processing.
+942. **Create the regions of WebVTT files.** Parse `REGION` blocks and their settings, and link cues to them by the `region` setting. Regions do not affect rendering yet.
+943. **Drop the inputs of audio parameters after each block.** Reset a parameter when its last source disconnects, and add up all of its sources instead of keeping only the last one after the first block.
+944. **Report audio connections that do not exist on disconnect.** Track connections in the DOM so `disconnect()` can throw for an invalid index or missing connection. Disconnecting a node keeps its connections to the parameters of the destination.
+945. **Focus the links of image maps.** Make an area with an `href` focusable while a rendered image uses its map. Like other browsers, focus the area instead of the image.
+946. **Restyle animated elements when their keyframes depend on their style.** Record on the element which font, viewport, container and inherited values its keyframes used, so that a change to those computes the keyframes again.
+947. **Keep the function when negating min(), max() and clamp().** `calc(1px - max(…))` was rewritten with `min()` and negated arguments, which CSS Values does not do. A function with a single argument is still replaced by it.
+948. **Match pseudo-elements after ::slotted().** Accept `::before`, `::after`, `::marker`, `::backdrop`, `::placeholder`, `::file-selector-button` and `::details-content` there.
+949. **Accept only a single query in the MediaList methods.** `appendMedium()` and `deleteMedium()` ignore a list of queries, treat an invalid query as `not all`, and `deleteMedium()` throws `NotFoundError` when nothing was removed.
+950. **Accept an infinite end time for text track cues.** The `VTTCue` constructor and `endTime` take positive infinity, and throw a `TypeError` for negative infinity and NaN.
+951. **Parse true as an enabled window.open() feature.** `noopener=true` now means the same as `noopener`.
+952. **Update selectedcontent when script changes the selection.** Setting `selectedIndex` or `value` on a select, or `selectedIndex` on its options, copies the new option and runs custom element reactions.
+953. **Remove the vibration pattern of notifications.** The Notifications standard dropped `vibrate`.
+954. **Restyle shadow parts when their names change.** Changing `part` restyles the element and its pseudo-elements. Changing `exportparts` restyles the shadow tree of the host.
+955. **Restyle nested slotted content when a slot is reassigned.** The nodes assigned to a slot are not its descendants, so moving it to another slot left them with stale `::slotted()` styles.
+956. **Skip omitted subtrees when cloning an option into selectedcontent.** Skip HTML script, frame, iframe, embed and object elements and SVG scripts before their descendants can trigger custom element reactions. The same rule applies inside clonable shadow roots and templates.
+957. **Render finite offline audio in chunks.** Queue requests in order on the same graph. At a chunk boundary, wait for another request before applying a scheduled suspension. Close after the final buffer.
+958. **Release attribute values before running change steps.** Clone the value when an attribute is appended, replaced or removed, as changing it already does. A `navigate` handler that writes the same `srcdoc` node no longer stops the script thread.
+959. **Attribute window.open navigations to the source document.** Use the entry document’s origin for the load instead of the target’s. A frame no longer sees the URL its cross-origin embedder opens in it.
+960. **Measure the document timeline from the performance time origin.** Keep animation frame timestamps in step with `performance.now()` after `document.open()` resets the navigation start.
+961. **Renumber counters after removing an element.** Note an outgoing element whose styles reset, set or increment a counter. Text changes and other removals avoid the document-wide counter pass.
+962. **Stop at the clamped line after a second break.** Ignore any break after the last permitted line, including one already pending from preserved newlines or an emergency break.
+963. **Set the block ellipsis in the direction of its container.** Give the ellipsis the container’s bidi level and vertical orientation. A string with a strong character uses its own direction. Custom strings still lack font fallback.
+964. **Return to parallel canvas drawing after a blurred shadow.** Restore the worker threads once the scene holding the blur has been rendered.
+965. **Limit canvas shadow work to the shape.** Clip the color of a shadow without blur to the source. Estimate the size of a blurred layer from the source, which avoids flushing large canvases early. Text still uses the whole canvas.
+966. **Traverse to history entries unknown to the Navigation API.** Entries from before a reload have no navigation entry. Ask the constellation to traverse to them without a `navigate` event.
+967. **Keep redirect targets out of embedded image URLs.** Report the requested URL for an `object` or `embed` image, as `img` does.
+968. **Resolve use elements inside referenced content.** Search each copied subtree for further references as well as the original SVG. Copy each element once, which also ends reference cycles, and keep the copies in a `defs` element so that they are not drawn themselves.
+969. **Restyle pseudo-elements after sibling changes.** A structural selector on the originating element also affects placeholders, markers and other pseudo-elements with their own styles. Request a subtree restyle for these.
+970. **Keep the transform of an SVG shape without a path.** Resolve the transform with the geometry only when `transform-box` needs it. An empty shape can still draw a filter.
+971. **Stop waiting for a window that has closed itself.** WebDriver waited up to five minutes for the browsing context of a listed window. Return `no such window` once the embedder has removed it.
+972. **Reject a traversal repeated by its own navigate event.** That traversal has already collected its promises. A second call for the same entry now fails with `InvalidStateError`, as in Chromium. A call made before the event still shares its result.
+973. **Replace a pending page load with a newer navigation.** Follow the existing iframe behavior. Script may already have abandoned the older response, which left the page with neither. A navigation during a history traversal still fails.
+974. **Keep redirect targets out of images from the `object` document loader.** Record the requested URL when that loader hands over an image, as `embedurl` does for direct image requests.
+975. **Release the connections of cancelled fetches.** Stop waiting for a silent server when a fetch is aborted, both before the headers and during the body. Finish sending a request such as POST first, as other browsers have normally done by then.
+976. **Limit connections to six per origin.** Requests queue for a connection, as in other browsers. Hyper’s setting only limits idle connections. [Results](notes/connectionlimit.md).
+977. **Set `redirectEnd` when following a redirect.** It was copied from the end of the response after the redirected fetch. A failed timing check also hides `redirectEnd` and, for resources, `secureConnectionStart`.
+978. **Run overlapping IndexedDB readers in request order.** Start the next read-only batch after the previous one that shares an object store. Readers of separate stores still run together.
+979. **Let the rooting lint accept the remaining borrowed map iterators.** Servo's lint already trusts most iterators that borrow a traced collection. Add `IterMut` and `Keys` for the standard maps and the matching indexmap iterators. Drop this when Servo's list includes them.
+980. **Root the return value of an asynchronous stream iterator.** `return(value)` allocated a promise while the value sat in an untraced heap cell, so a moving collection could leave a stale pointer behind.
+981. **Keep an object's load blocker rooted while canceling its request.** Canceling can run a collection. The document's own root already kept the blocker valid.
+982. **Root the object store state restored by an aborted upgrade.** Mark the saved indexes as traced and keep them rooted until the store owns them again. Nothing allocates while they are held today.
+983. **Keep new navigation history entries rooted until they are stored.** Mark the history as traced and build each item inside the list. An unrooted item was briefly the only holder of its new entry. Nothing allocates in that window today.
+984. **Mark the remaining types that hold traced pointers.** These marks let the lint follow style blocks, coalesced events and SVG lists. The embedded image context holds only a `Trusted` element, so it is marked as safe to hold.
+985. **Avoid unrooted temporaries reported by the rooting lint.** Nothing could run a collection while these values were held. Three functions keep a local exception with its reason beside it.
+986. **CSS zoom.** Add `zoom` to the experimental configuration and scale layout by it. Adapted from [servo/servo#50504](https://github.com/servo/servo/pull/50504) by Shubham Gupta. Script still sees many scaled values, so recheck the lost pages in the [zoom notes](notes/css-zoom.md) when zoom gains CSSOM support upstream. Drop this stage once the pin includes the upstream preference in the experimental set.
+987. **Block rendering on expect links.** Hold back rendering for `<link rel=expect blocking=render>` until the parser has finished its target element, the link stops applying or the document finishes parsing. Report `expect` from `relList.supports()`. The tree builder also notifies the sink when it truncates the stack, replaces an entry in it or never pushes an element, so a self-closing SVG `<style/>` now runs its pop step.
+988. **Add up min-content contributions in single-line flex rows.** An item that cannot flex towards its contribution and has a definite flex basis keeps its hypothetical main size, as in Blink. Drop this when the specification's single-line algorithm becomes web compatible or Servo's upstream sizing matches the other engines.
+989. **Apply the focusVisible option when focus moves.** Set the focus indication with the focused area so focus listeners observe it. Ignore the option when focus stays in place, including on a shadow host’s delegate. Drop when upstream reads the option.
+990. **Use fontconfig's substitutes for missing font families.** A family that is not installed takes the first installed family that fontconfig's configuration puts before a sentinel family, as Gecko does, so Arial uses the metric-compatible Liberation Sans. Families that fontconfig only appends as defaults are ignored, so an unknown family still falls through to the page's own fallbacks. `local()` sources share this lookup, which already matches family names rather than full font names. Other platforms report no substitutes. This pair ran on Linux x86_64 rather than macOS. Its `standard-font-family-19` and `-20` gains and its `BlinkMacSystemFont` subtest loss come from that machine's own rule aliasing system UI names to Inter, which Chrome follows too. The three SVG `text-shadow` losses and `word-break-break-all-005` were false passes that drew no text before.
+991. **Alias Arial and Helvetica, Courier and Courier New, and Times and Times New Roman.** Blink and WebKit try the other family of each pair when neither the family nor its substitutes are installed, so Helvetica also reaches Liberation Sans on Linux. Fontconfig appends these partners only as defaults, which stage 849 ignores. This pair ran on Linux x86_64 rather than macOS.
+992. **Fire `load` at a frame’s container after a history traversal.** Other browsers load the frame again, which pages wait for. Servo keeps the document and its state, and only reports the load. A container now also follows a discarded document that the traversal loads again.
+993. **Report the last baseline of a grid container.** Taffy only returned the first one, so a parent aligning by last baselines had nothing to use. A grid takes it from the last item in its last occupied row. Grid lanes with column tracks take the lowest one among the items placed last in each track. Adapted from the open [Taffy pull request](https://github.com/DioxusLabs/taffy/pull/1522), which leaves grid lanes out. The focused list has all CSS grid and alignment URLs, and those elsewhere in CSS that use a last baseline or align a grid by baselines. `grid-baseline-003` stops passing. The grid now matches Chromium, but its reference is a flex container with the same bug. Drop when Taffy returns both baselines.
+994. **Align grid items by their last baselines.** Map `last baseline` to a new Taffy keyword. Items that end in the same row share a baseline and move to the end of the row, and the row grows to fit them. The column widths come first because the distance below the last line can depend on them, for example with a minimum height. Change them and the rows are sized again. Grid lanes with row tracks do the same. Baselines are not aligned in the inline axis, so `justify-self: last baseline` falls back to the end edge of the item's own writing mode. Chromium and Servo use that fallback without the `safe` in the specification. Adapted from the open Taffy pull requests [1111](https://github.com/DioxusLabs/taffy/pull/1111) and [1113](https://github.com/DioxusLabs/taffy/pull/1113), without the flexbox part because Servo has its own. Drop when Taffy supports last baselines, and keep the inline fallback.
+995. **Charge keepalive requests in submission order.** A later network task must not take the earlier request’s place in the 64 KiB quota. Release the record when the task completes or is dropped. Drop this patch when upstream makes the same ordering guarantee.
+996. **Expose SVG marker properties in the cascade.** Support `marker-start`, `marker-mid`, `marker-end` and the `marker` shorthand in CSS and as presentation attributes. The SVG renderer still reads markers from the serialized elements and their style sheets.
+997. **Scale the motion path tolerance with the path.** The arc length solver never finishes when the requested error is smaller than the path’s floating point resolution.
+998. **Record the box of an anonymous inline table.** Later changes to its cells and captions reach the table’s cached layout and fragments, as they already do for block-level tables.
+999. **Pass content size changes through `display: contents`.** An element without a box forwards the invalidation from its children to the closest ancestor with a box.
+1000. **Rebuild table cells with the table cell formatting context.** Rebuilding in place chose an ordinary block formatting context, so column and MathML styles took effect on the cell.
+1001. **Clear the boxes of contents that stop being rendered.** Replaced elements and table columns can keep descendants whose boxes still refer to an earlier fragment tree.
+1002. **Keep canvas rectangles finite when narrowing to f32.** Clamp coordinates that are finite in script but outside the range used for drawing.
+1003. **Allow writing after reopening a script-created document.** Replacing a script-created parser does not abort the document’s own load.
+1004. **Lay out an iframe again once it has a browsing context.** An earlier sibling can trigger layout while the element still has nothing to display.
+1005. **Ignore box damage below an element that was not rendered.** Rebuilding the root box without running layout left the root element at 0 by 0 pixels.
+1006. **Rebuild absolute fragments when their padding or margins change.** A cached layout of the contents reused the old box when only its content size matched.
+1007. **Only treat editable elements as removeFormat candidates.** An editing host such as `<b contenteditable>` is not editable itself. The command removed it, or never returned.
+1008. **Finish loading when a navigation aborts the page.** Report that the old page has stopped loading, so a navigation answered with 204 or 205 no longer leaves the window loading forever.
+1009. **Set `downloadRequest` for download links.** Reflect the `download` attribute on `a` and `area` and pass its value to the navigate event. Servo has no downloads yet, so an uncancelled click still navigates.
+1010. **Start a refresh after the load event of its iframe.** The event reaches the parent through the constellation, so a zero-second refresh could navigate the frame first.
+1011. **Update parent frames before their children on traversal.** An event in a child frame now sees the history entry its ancestors moved to. The order used to depend on a hash map.
+1012. **Check sandboxing when a frame traverses other frames.** An iframe can move its parent and siblings through the Navigation API unless its sandbox flags forbid it.
+1013. **Shape small caps with font features.** Use the font’s own small capitals when it has them, synthesize them otherwise and honor `font-synthesis-small-caps`. Adapted from [servo/servo#50869](https://github.com/servo/servo/pull/50869) and [servo/stylo#559](https://github.com/servo/stylo/pull/559) by Martin Robinson.
+1014. **Order mutation observer callbacks and transient observers.** Notify observers in creation order, and keep observing a removed subtree until its observers have been notified. Adapted from [servo/servo#50365](https://github.com/servo/servo/pull/50365) by Sage Liem.
+1015. **Define the unforgeable Location conversion methods.** Give each `Location` its own fixed `toString`, `valueOf` and undefined `Symbol.toPrimitive`. Adapted from [servo/servo#49061](https://github.com/servo/servo/pull/49061) by Josh Matthews.
+1016. **Send a stylesheet link's nonce with its request.** A `style-src` nonce source then allows the matching `<link rel=stylesheet>`, as on hex.pm. `@import` requests still carry no nonce. This pair ran on Linux x86_64 rather than macOS. Drop this when Servo's stylesheet loader passes the nonce itself. `link-error-handler-triggers-abort-crash` timed out on this pair's first build but passes on both builds when run alone, three times each.
+1017. **Clip to `polygon()` clip paths with an image mask.** WebRender has no path clip. Display list construction rasterizes the polygon as an SVG data URL through the image cache and applies it as an image mask. The mask follows the box when WebRender snaps it to device pixels, and content stays hidden until the mask is ready. Hit testing uses the same polygon and fill rule. Motion paths and clip paths share the polygon resolution, and the seven motion-path `polygon()` tests keep their results. This pair ran on Linux x86_64. Drop this when Servo clips to paths directly.
+1018. **Clip to `path()` and `shape()` clip paths.** These reuse the stage 850 image mask and the shared path resolver. The pair loses 12 URLs that Chrome and Safari pass. Each of those references draws the expected clip with `clip-path: url()` and an SVG `<clipPath>`, which Servo ignores. Before this stage, the unclipped test matched the unclipped reference. Seven of the 12 draw the same clip as Chrome 158, apart from text antialiasing in their captions. Retest them when Servo supports `url()` clip paths. This pair ran on Linux x86_64.
+1019. **Paint `mask-image` layers.** A new experimental `layout_css_masking_enabled` preference turns on Stylo's `mask-*` properties, and the masked element becomes a stacking context. Display list construction reuses the stage 850 image mask. WebRender's image mask reads a single channel and does not tile, so the stage composes all of an element's layers into one SVG data URL rather than using the CSS image's key. Each layer is tiled as an SVG pattern over its `mask-clip` area. The background tiling code places it by `mask-origin`, `mask-position`, `mask-size` and `mask-repeat`. Raster sources are embedded as PNG. Vector sources are rasterized at the tile size first. Linear and radial gradients become SVG gradients. `mask-mode: luminance` filters luminance into alpha. `mask-composite` uses nested SVG masks; `exclude` is exact only for fully opaque and transparent masks. Content stays hidden while a source loads, and a source that fails to load is transparent. Layers that Servo can't paint stay opaque so that they never hide content. These are references to SVG `<mask>` elements, detected as fragment URLs that don't load as images, and conic gradients. An element with only such layers is clipped to its border box. The focused list has 845 URLs: every inventory URL that mentions masks, plus property enumeration and compat tests that change when the properties parse. It went from 502 to 579 passes, with 82 gains, 78 of them in the Chrome and Safari priority group, and 1,037 assertion gains with no assertion losses. In `css/css-masking/mask-image` it went from 18 to 73 of 122, passing 58 of the 71 priority URLs. Five URLs lose a pass. Four were false passes whose test and reference both relied on masks Servo ignored. `mask-clip-7` and `mask-clip-8` need `no-clip`, `fill-box`, `stroke-box` and `view-box`, which Stylo parses only for Gecko, so they fall back to `border-box`. `image-orientation-mask-image` needs EXIF orientation applied to the mask source. `mask-image-ib-split` masks an inline split around a block, and the block is clipped to the inline fragment's border box. The fifth, `backdrop-filter-good-and-bad-mask-image`, is a priority URL. WebRender renders the masked stacking context to its own surface, so the element's own `backdrop-filter` sees an empty backdrop. The stage 850 `polygon()` clip has the same limitation. Masks still lack SVG `<mask>` references, conic gradients, `:target` fragments in SVG sources, CORS-mode fetches and `mask-border`. Hit testing uses the border box, not the mask image. The mask SVG and its PNG sources are rebuilt on each display list build. This pair ran on Linux x86_64. Drop this when Servo or WebRender composites masks directly.
+1020. **Clip a CSS box to one SVG path in the same document.** Resolve a local `<clipPath>` with one `<path>` and reuse the image mask. The [Mac comparisons](notes/svgclip.md) recovered all 12 pages lost at `clippathshape` on an experimental stack.
+1021. **Refresh SVG fonts after web font changes.** Drop the fonts resolved for SVG images when a web font arrives or its rule is removed, and decode an image again if that happens while its text is being laid out.
+1022. **Hold the load event for web fonts.** Wait for the fonts requested by the current styles. A font with an unusable URL or unreadable data now tries its next source, so it can’t block the event.
+1023. **Decode encoded video with GStreamer.** Give the media backend an interface for VP8, VP9 and AV1 decoders. Nothing uses it yet.
+1024. **Decode video.** Add `VideoDecoder`. It reports a codec as unsupported if no installed GStreamer element decodes it, which is always so with the dummy media backend.
+1025. **Decode H.264.** Accept `avc1` and `avc3`, in the AVC and Annex B formats. `dom_webcodecs_h264_enabled` is on by default, and turning it off makes H.264 unsupported for decoding and encoding.
+1026. **Encode video with GStreamer.** Give the media backend an interface for VP8, VP9, AV1 and H.264 encoders, and share the pipeline code with the decoder.
+1027. **Encode video.** Add `VideoEncoder`, with temporal layers for VP8 and VP9 and a quantizer for each frame for VP9 and AV1.
+1028. **Read the colors of VP9 and AV1 streams.** GStreamer's decoders ignore them, so frames had colors guessed from their height.
+1029. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
+1030. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
+1031. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1172,7 +1314,7 @@ The [geometry check](bench/column-geometry.html) exercises column placement, the
 
 On the same 3,335 URLs, the final layout batch gained 86 passes and lost one, with 20 additional passing assertions and no assertion losses. The one loss was `shape-outside-ellipse-031.html`. Both versions passed it on four paired repeats of 32 pages and ten further pairs on four pages. Its neighbor `shape-outside-ellipse-030.html` failed once in the larger repeats with the same pair of image hashes. The [repeat results](results/column-repetitions.csv) are separate from the original score. The cause of the intermittent image difference remains open.
 
-A separate zoom change was left out after regressions in the preliminary batch. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
+A separate zoom change was left out after regressions in the preliminary batch. The `csszoom` patch revisits it on its own. The text and alignment changes were coordinated with the Blitz experiment and use Servo’s existing segmentation, shaping and writing mode APIs.
 
 ### CSS Typed OM
 
@@ -1273,7 +1415,7 @@ The [focused comparison](results/focused/collectionattributes.json.gz) covers 45
 
 ### WebCodecs
 
-Stages 882–889 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported.
+Stages 882–889 add the parts of [WebCodecs](https://www.w3.org/TR/webcodecs/) that need no codec library: the data types and an `AudioDecoder` for linear PCM and G.711. `VideoDecoder`, the encoders, `ImageDecoder` and compressed audio are missing, so those constructors stay undefined or report the codec as unsupported. [Pending stages](notes/webcodecs-video.md) add `VideoDecoder` and `VideoEncoder`.
 
 The three focused pairs share 1,706 URLs: all 375 under `webcodecs`, all of `IndexedDB` and `webmessaging`, structured cloning, history and related canvas tests. Passing WebCodecs URLs went from 5 to 99 and passing assertions from 13 to 2,107. The [data types](results/focused/webcodecsframedraw.json.gz) and the [audio decoder](results/focused/webcodecsaudiodecoder.json.gz) lose no WebCodecs URL. Sixteen WebCodecs URLs that failed before now time out: 15 wait for `VideoEncoder`, and one sends objects to shared and service workers.
 
@@ -1323,19 +1465,92 @@ python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
 
-Omit `--build` for a clean application check. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
+The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above, and an IPv6 socket for its startup check. Reports recorded before this option cannot show gains on those pages.
+
+Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
 Starting at stage 171, a group of patches can share a single pair. For example, stages 171–174 use the union of the four checks and their regression controls. Build `srcsetselect` and `porttarget` and use `--urls porttarget` for both. Pass the last stage of a group to `--urls`, `--changes`, `--compare` and `--save`. Each intermediate stage is still available to replay when isolating a loss. Compare the two builds on identical pages, inspect individual losses and bisect the group if a regression appears.
 
-Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices.
+Stages 185 and 187 add local patches to [content-security-policy 0.9.0](https://github.com/rust-ammonia/rust-content-security-policy/tree/a75b255dcb668982b7586f08edb3f5293b0622ea) and [keyboard-types 0.8.3](https://github.com/rust-windowing/keyboard-types/tree/24446d6fe974bca4303affd07072939f4a7aab6f). Replay checks each registry version and checksum before substituting its pinned source. The patches include the crates' MIT notices. `svgscriptend` and `parserregistry` do the same for [html5ever 0.40.1](https://github.com/servo/html5ever/tree/d7232d746d3112f08926d169591576bd12fe2fdf) and [markup5ever 0.40.0](https://github.com/servo/html5ever/tree/a193ea7f2492d1e51eb32955a09c241345348dba).
 
-The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Each patch file is named after its stage's position and name, as in `0001-selectors.patch` and `0001-selectors-stylo.patch`. Rename the files when a rebase moves a stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`.
+The `--changes` command prints saved URL and subtest changes as JSON lines. Occurrence zero is the URL. Numbered occurrences distinguish repeated assertion names. Each compressed report stores the first build’s outcomes and complete changed rows for the second, with a digest over the reconstructed result. Patch files are named after their stage, as in `selectors.patch` and `selectors-stylo.patch`. Earlier files start with the stage's position too. Rename those if a rebase moves the stage. When recording a new pair, add the stage's files and trees to `pins.json`, run `python3 scripts/servo_results.py --save STAGE BEFORE.json AFTER.json`, record the printed `focused_sha256`, then regenerate the table with `python3 scripts/servo_results.py`. Park the stage before opening a pull request.
 
 The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes and newly crashed pages in the run summary and keeps both reports for a week. Neither fails the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
+
+## Check rooting
+
+Servo's `crown` lint finds JavaScript-managed values that are held without a root. Run it on the last stage when a patch touches `components/script`, and before recording a new pair.
+
+```sh
+rustup component add --toolchain 1.99.1 rustc-dev llvm-tools
+python3 scripts/replay_servo.py --out "$out" --lint
+```
+
+`--lint` installs the lint from the replayed stage into the output directory and checks the workspace without building Servo. The unpatched pin reports no errors, so every error comes from the series. An ordinary build does not run the lint. The series had 65 errors before `crowniterators`, and no build had shown them.
+
+Fix a report by borrowing the value, rooting it or marking its type as traced. Add an exception only on the function concerned, with `#[cfg_attr(crown, expect(crown::unrooted_must_root))]` and the reason next to it. An `expect` that is no longer needed is reported as a warning. The stages from `crowniterators` through `unrootedlocals` add these exceptions:
+
+| Where | Why it is safe |
+|---|---|
+| `Document::append_constructed_stylesheet` | The caller already roots the stylesheet's owner. The neighboring upstream function has the same exception. |
+| `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
+| `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
+| `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
+### Park and land stages
+
+Pull requests that append to `pins.json`, this list and `focused.md` conflict with each other. Build and measure a stage as above, then park it:
+
+```sh
+python3 scripts/land_servo.py --park STAGE
+```
+
+This moves the stage and any after it to `servo/pending/STAGE` and restores the shared files. Each entry holds its patches, its one-line note and the source trees that were built. For a measured entry, parking also checks the saved comparison and keeps its `focused_sha256` in `stage.json`. Older entries without that field still use the checks inside their saved comparison and gain a digest on landing. Put longer notes in a file under `servo/notes`, not in this one, and refer to other stages by name because an entry has no number yet.
+
+A stage can add a source, such as another crate. List the crate in `CRATES` in `scripts/replay_servo.py`. Parking moves its revision from `pins.json` to the entry, and landing puts it back. If the series has gained the same source in the meantime, both must use the same revision.
+
+Pending entries can merge in any order, before they are measured. The Servo workflow checks that the entries a pull request changes apply to the end of the series and are formatted. Checking one member includes its pending dependencies and the rest of its batch. To run the same check:
+
+```sh
+python3 scripts/land_servo.py --check --out .runs/servo STAGE
+```
+
+Until an entry has a comparison, it can list the pages it should change in `urls.txt`, one signed WPT URL per line:
+
+```
++/css/css-flexbox/gap-015.html
+-/css/css-flexbox/row-005.html?variant
+```
+
+The check rejects a URL that is repeated or missing from the pinned WPT inventory. It cannot tell whether the claim is true. `python3 scripts/servo_pending.py` adds up every pending entry, and the workflow shows the result in its run summary. A URL in several entries counts once, and as lost if any of them loses it. The dashboard adds these changes to its estimate and marks each entry as measured or claimed. A saved comparison replaces the list. Landing still needs that comparison.
+
+To land entries, name them on an up-to-date `main` and commit the result:
+
+```sh
+python3 scripts/land_servo.py --out .runs/servo STAGE...
+```
+
+Each entry needs a comparison or a batch that ends in one. Landing checks the destination filenames, appends the stages in dependency order and replays them. If a move, table update or replay fails, the script restores the original files.
+
+An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds. The focused table and dashboard identify the saved base. `python3 scripts/servo_results.py --measured-pair STAGE` prints the saved stage names. The build workflow uses `--pair STAGE` for the current replay instead. Both commands warn when the sources differ, even if the names agree. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
+
+Checking and landing report lost passes, missing assertions and new error outcomes for review. If a patch produces different trees on the same input trees, remeasure the affected pair. Keep runs with extra browser preferences in separate controls.
+
+To convert a branch that already appended stages, borrow the current scripts, park its first new stage, put the branch's own scripts back, commit, then merge:
+
+```sh
+git checkout origin/main -- scripts
+python3 scripts/land_servo.py --park STAGE
+git restore --source=HEAD --staged --worktree scripts
+git add -A servo
+git commit -m "Park STAGE"
+git merge origin/main
+```
+
+A branch cut before the last Servo rebase needs rebasing first.
 
 ## Record full runs
 
@@ -1345,6 +1560,8 @@ The [optional Servo runner cleanup](harness/README.md) has a separate manifest a
 python3 scripts/servo_full.py --save "$stage" "$out"/full-"$stage"-?.json
 python3 scripts/servo_score.py
 python3 scripts/servo_score.py --check
+python3 scripts/servo_peers.py
+python3 scripts/servo_peers.py --check
 python3 scripts/servo_full.py --summary
 ```
 
@@ -1352,7 +1569,7 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
 
 ### First 22 patches
 
@@ -1445,7 +1662,6 @@ The [batch table](results/focused.md) identifies the exact endpoints of each mat
 * A shadow-root animation test in the 819 full run recorded a native signal while starting iterator conversion. [Stage 822](results/focused/animationkeyframeroot.json.gz) roots the keyframe input across effect allocation. [Stage 823](results/focused/argumentobjectroot.json.gz) also roots WebIDL object arguments while later conversions can run script. The same 61 URLs and all 602 assertions had identical outcomes at 821, 822 and 823. Two reversed repeats of 14 pages passed on both endpoints. The signal did not reproduce before the changes, so these checks give no measured crash reduction.
 * The pinned popover test expects four callbacks after an iframe is removed or navigates away. The popover closes in each case. Stage 787 suppresses callbacks on inactive targets, consistent with [DOM event dispatch](https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke) and a Chromium control. These remain recorded as failures.
 
-
 ### Stages 826–846
 
 The [matched pair](results/focused/areaedges.json.gz) compares stages 825 and 845 on 3,763 pages at Servo `875075355c`. It gained 124 page passes and 884 assertions, lost one page pass and lost no assertions. Safari passes 110 of the new pages, and Chrome or Firefox fails 62 of those. That pair ran on Ubuntu 24.04 x86_64.
@@ -1507,3 +1723,32 @@ Two URLs retained `CRASH` and six left it. The three new entries were `nav-cance
 We repeated the 29 URLs with a lost page, a lost assertion or a new severe result. The [first pair](results/batches/containershorthand-mapcontext.json.gz) passed four pages at stage 825 and five at stage 846. The [second pair](results/batches/containershorthand-mapcontext-repeat2.json.gz) ran in reverse order and passed four and three respectively. Neither pair recorded a crash. Only `textpath-shape-001.svg` lost a page pass in the first pair and only `space-like-002.html` in the second. Both builds have passed and failed each of these tests in isolated runs. The picture-in-picture navigation test changed from `ERROR` to `TIMEOUT` in both pairs. Its first subtest timed out on both builds and the other five did not run.
 
 Nine of the original 101 assertion losses repeated in the first pair and 13 in the second. Only the non-modal dialog assertion in `css/selectors/user-action-pseudo-top-layer.html` repeated in both. At stage 825 the preceding modal test stops at a failed focus check. At 846 it passes and clicks a button before the non-modal dialog replaces it at the same point. A separate test that clicked the first button on both builds reproduced missing hover on both. Moving one pixel away from the origin during cleanup or reusing the pointer source restored hover. All losses remain in the score.
+
+## Full run through stage 894
+
+The [hoverretarget report](results/full/hoverretarget.json.xz) records 101,339 passes out of 128,648 URLs (78.77%), a net gain of 340 over stage 846. On the pages that both Firefox and Safari passed, the gap fell from 7,710 to 7,515. Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 101,339 | 352 | 12 | 27,309 |
+| Both Firefox and Safari | 94,029 | 86,514 | 200 | 5 | 7,515 |
+| Either Firefox or Safari | 112,894 | 99,300 | 306 | 10 | 13,594 |
+| Firefox | 109,281 | 97,593 | 298 | 10 | 11,688 |
+| Safari | 97,642 | 88,221 | 208 | 5 | 9,421 |
+| Both Chrome and Safari | 95,184 | 86,684 | 202 | 5 | 8,500 |
+
+The comparison spans 48 stages, including WebCodecs. Of the 200 gains on pages that both Firefox and Safari passed, 26 came from `css/css-break` and 24 from `css/css-writing-modes`. Across all URLs, 3,587 assertions gained a pass and 76 lost one. The full run includes 1,575 timeouts, 2,476 errors, 319 skips and ten `CRASH` results.
+
+Two URLs retained `CRASH`, three left it and eight acquired it. The eight new results came after about 22 or 72 seconds. A WPT status alone does not establish why a process stopped. The original report keeps every result, including those that changed on repeat.
+
+The 16 new WebCodecs errors and 16 new WebCodecs timeouts also occurred on the earlier stage 889 build. The dummy-media run lacks encoder support. None of those 32 pages passed at stage 846.
+
+We reran all 61 URLs with a lost page, a lost assertion or a new severe status. In the [first pair](results/batches/mapcontext-hoverretarget.json.gz) stage 846 passed nine pages and stage 894 passed eleven. In the [second pair](results/batches/mapcontext-hoverretarget-repeat2.json.gz) we ran stage 894 first. Stage 846 passed ten pages and stage 894 passed eleven. Neither pair lost a page or recorded a crash. All eight new crash cases completed on both builds in both repeats. Several still failed assertions.
+
+Ten of the 76 original assertion losses repeated in the first pair and eleven in the second. Six repeated in both. All six were names that the media query test stopped emitting after it detected a color display. Its 1,349 checks went from 1,306 to 1,330 passes in each repeat. Four additional runs of the canvas and single-byte decoding pages on stages 846, 889 and 894 found no single lost assertion that persisted across all four runs.
+
+The pen variant of `pointerevent_pointercapture_in_frame.html` timed out on stage 894 in the full run and the second repeat. Its first two assertions failed in both 61-page repeats. They passed in three smaller repeats at stage 894 and in both comparisons against stage 889. Stage 889 timed out in both of those comparisons. The page remains unreliable. The full score uses the original outcomes throughout.
+
+## Pending patches together
+
+A [Linux run of 115 patches](notes/pending-together.md) compared the series through `serviceworkers` with the same series plus every patch then pending. It passed 103,411 of 128,648 URLs, up from 102,894. Two repeats reproduced 581 gains and 67 losses. Of those losses, 31 came from SVG text that had matched a blank page. The totals are not comparable with the macOS runs above. The dashboard applies the repeated changes to its estimate with pending patches.

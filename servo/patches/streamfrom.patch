@@ -1,0 +1,652 @@
+Subject: [PATCH] servo: Create readable streams from iterables
+
+diff --git a/components/script/dom/stream/asynciterableunderlyingsource.rs b/components/script/dom/stream/asynciterableunderlyingsource.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca38a63773984ba3ba5a28a6ab90854919db16a6
+--- /dev/null
++++ b/components/script/dom/stream/asynciterableunderlyingsource.rs
+@@ -0,0 +1,475 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsapi::{HandleValueArray, Heap, IsCallable, JSObject, SymbolCode, jsid};
++use js::jsval::{JSVal, ObjectValue, UndefinedValue};
++use js::realm::CurrentRealm;
++use js::rust::wrappers2::{
++    Call, GetWellKnownSymbol, JS_ClearPendingException, JS_GetPropertyById, RUST_SYMBOL_TO_JSID,
++};
++use js::rust::{HandleObject, HandleValue as SafeHandleValue, MutableHandleValue};
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use script_bindings::settings_stack::run_a_script;
++
++use crate::DomTypeHolder;
++use crate::dom::bindings::conversions::{get_property, get_property_jsval};
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
++use crate::dom::stream::readablestreamasynciterator::resolve_with_iterator_result;
++use crate::dom::stream::readablestreamdefaultcontroller::ReadableStreamDefaultController;
++use crate::realms::enter_auto_realm;
++
++/// The iterator record and algorithms of
++/// <https://streams.spec.whatwg.org/#readable-stream-from-iterable>
++#[dom_struct]
++pub(crate) struct AsyncIterableUnderlyingSource {
++    reflector_: Reflector,
++
++    /// The `[[Iterator]]` of <https://tc39.es/ecma262/#sec-iterator-records>
++    #[ignore_malloc_size_of = "mozjs"]
++    iterator: Heap<*mut JSObject>,
++
++    /// The `[[NextMethod]]` of <https://tc39.es/ecma262/#sec-iterator-records>
++    #[ignore_malloc_size_of = "mozjs"]
++    next_method: Heap<JSVal>,
++
++    /// Whether the iterator is synchronous, and has to be used as described in
++    /// <https://tc39.es/ecma262/#sec-async-from-sync-iterator-objects>
++    is_sync: bool,
++}
++
++impl AsyncIterableUnderlyingSource {
++    /// <https://tc39.es/ecma262/#sec-getiterator> with a kind of async.
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        object: HandleObject,
++    ) -> Fallible<DomRoot<AsyncIterableUnderlyingSource>> {
++        // Step 1.a. Let method be ? GetMethod(obj, @@asyncIterator).
++        rooted!(&in(cx) let mut method = UndefinedValue());
++        let is_sync =
++            !get_symbol_method(cx, object, SymbolCode::asyncIterator, method.handle_mut())?;
++
++        // Step 1.b.i. Let syncMethod be ? GetMethod(obj, @@iterator).
++        // Step 1.b.ii. If syncMethod is undefined, throw a TypeError exception.
++        if is_sync && !get_symbol_method(cx, object, SymbolCode::iterator, method.handle_mut())? {
++            return Err(Error::Type(c"Value is not async iterable".to_owned()));
++        }
++
++        // <https://tc39.es/ecma262/#sec-getiteratorfrommethod>
++        // Step 1. Let iterator be ? Call(method, obj).
++        rooted!(&in(cx) let mut iterator = UndefinedValue());
++        call_method(
++            cx,
++            object,
++            method.handle(),
++            &HandleValueArray::empty(),
++            iterator.handle_mut(),
++        )?;
++
++        // Step 2. If iterator is not an Object, throw a TypeError exception.
++        rooted!(&in(cx) let iterator = object_or_type_error(iterator.handle())?);
++
++        // Step 3. Let nextMethod be ? Get(iterator, "next").
++        rooted!(&in(cx) let mut next_method = UndefinedValue());
++        get_property_jsval(cx, iterator.handle(), c"next", next_method.handle_mut())?;
++
++        let source = reflect_dom_object(
++            cx,
++            Box::new(AsyncIterableUnderlyingSource {
++                reflector_: Reflector::new(),
++                iterator: Heap::default(),
++                next_method: Heap::default(),
++                is_sync,
++            }),
++            global,
++        );
++        source.iterator.set(iterator.get());
++        source.next_method.set(next_method.get());
++        Ok(source)
++    }
++
++    /// The `pullAlgorithm` of <https://streams.spec.whatwg.org/#readable-stream-from-iterable>
++    pub(crate) fn pull_algorithm(
++        &self,
++        cx: &mut JSContext,
++        controller: &ReadableStreamDefaultController,
++    ) -> RootedPromise {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        run_a_script::<DomTypeHolder, _, _>(&mut realm.current_realm(), &global, |cx| {
++            let result_promise = Promise::new(cx, &global);
++
++            // Step 1. Let nextResult be IteratorNext(iteratorRecord).
++            // Step 3. Let nextPromise be a promise resolved with nextResult.[[Value]].
++            match self.next(cx, &global) {
++                // Step 4. Return the result of reacting to nextPromise.
++                Ok(next_promise) => react(
++                    cx,
++                    &global,
++                    &next_promise,
++                    Box::new(NextFulfilled {
++                        controller: Dom::from_ref(controller),
++                        result_promise: result_promise.to_traced(),
++                    }),
++                    Box::new(Rejected {
++                        result_promise: result_promise.to_traced(),
++                    }),
++                ),
++                // Step 2. If nextResult is an abrupt completion, return a promise rejected with
++                // nextResult.[[Value]].
++                Err(error) => result_promise.reject_error(cx, error),
++            }
++            result_promise
++        })
++    }
++
++    /// The `cancelAlgorithm` of <https://streams.spec.whatwg.org/#readable-stream-from-iterable>
++    pub(crate) fn cancel_algorithm(
++        &self,
++        cx: &mut JSContext,
++        reason: SafeHandleValue,
++    ) -> RootedPromise {
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        run_a_script::<DomTypeHolder, _, _>(&mut realm.current_realm(), &global, |cx| {
++            let result_promise = Promise::new(cx, &global);
++            match self.call_return(cx, &global, reason) {
++                // Step 8. Return the result of reacting to returnPromise.
++                Ok(Some(return_promise)) => react(
++                    cx,
++                    &global,
++                    &return_promise,
++                    Box::new(ReturnFulfilled {
++                        result_promise: result_promise.to_traced(),
++                    }),
++                    Box::new(Rejected {
++                        result_promise: result_promise.to_traced(),
++                    }),
++                ),
++                // Step 4. If returnMethod.[[Value]] is undefined, return a promise resolved with
++                // undefined.
++                Ok(None) => result_promise.resolve_native(cx, &()),
++                // Steps 3 and 6. Return a promise rejected with the abrupt completion’s value.
++                Err(error) => result_promise.reject_error(cx, error),
++            }
++            result_promise
++        })
++    }
++
++    /// <https://tc39.es/ecma262/#sec-iteratornext>, with the result as a promise.
++    fn next(&self, cx: &mut CurrentRealm, global: &GlobalScope) -> Fallible<RootedPromise> {
++        rooted!(&in(cx) let iterator = self.iterator.get());
++        rooted!(&in(cx) let next_method = self.next_method.get());
++        rooted!(&in(cx) let mut result = UndefinedValue());
++        call_method(
++            cx,
++            iterator.handle(),
++            next_method.handle(),
++            &HandleValueArray::empty(),
++            result.handle_mut(),
++        )?;
++        self.iterator_result_promise(cx, global, result.handle(), true)
++    }
++
++    /// Steps 1 to 7 of the `cancelAlgorithm`. Returns `None` if there is no `return` method.
++    fn call_return(
++        &self,
++        cx: &mut CurrentRealm,
++        global: &GlobalScope,
++        reason: SafeHandleValue,
++    ) -> Fallible<Option<RootedPromise>> {
++        // Step 1. Let iterator be iteratorRecord.[[Iterator]].
++        rooted!(&in(cx) let iterator = self.iterator.get());
++
++        // Step 2. Let returnMethod be GetMethod(iterator, "return").
++        // Note: %AsyncFromSyncIteratorPrototype%.return does the same with the sync iterator.
++        rooted!(&in(cx) let mut return_method = UndefinedValue());
++        get_property_jsval(cx, iterator.handle(), c"return", return_method.handle_mut())?;
++        if !is_method(return_method.handle())? {
++            return Ok(None);
++        }
++
++        // Step 5. Let returnResult be Call(returnMethod.[[Value]], iterator, « reason »).
++        rooted_vec!(let mut arguments);
++        arguments.push(reason.get());
++        rooted!(&in(cx) let mut result = UndefinedValue());
++        call_method(
++            cx,
++            iterator.handle(),
++            return_method.handle(),
++            &HandleValueArray::from(&arguments),
++            result.handle_mut(),
++        )?;
++
++        // Step 7. Let returnPromise be a promise resolved with returnResult.[[Value]].
++        self.iterator_result_promise(cx, global, result.handle(), false)
++            .map(Some)
++    }
++
++    /// Return a promise for the iterator result object of a call to the iterator.
++    fn iterator_result_promise(
++        &self,
++        cx: &mut CurrentRealm,
++        global: &GlobalScope,
++        result: SafeHandleValue,
++        close_iterator: bool,
++    ) -> Fallible<RootedPromise> {
++        if !self.is_sync {
++            return Ok(promise_resolved_with(cx, global, result));
++        }
++
++        // <https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation>
++        rooted!(&in(cx) let result = object_or_type_error(result)?);
++
++        // Step 3. Let done be Completion(IteratorComplete(result)).
++        let done = get_property::<bool>(cx, result.handle(), c"done", ())?.unwrap_or(false);
++
++        // Step 5. Let value be Completion(IteratorValue(result)).
++        rooted!(&in(cx) let mut value = UndefinedValue());
++        get_property_jsval(cx, result.handle(), c"value", value.handle_mut())?;
++
++        // Step 7. Let valueWrapper be Completion(PromiseResolve(%Promise%, value)).
++        let value_wrapper = promise_resolved_with(cx, global, value.handle());
++
++        // Steps 10 to 14. Perform PerformPromiseThen(valueWrapper, onFulfilled, onRejected,
++        // promiseCapability).
++        let result_promise = Promise::new(cx, global);
++        let on_rejected: Box<dyn Callback> = if done || !close_iterator {
++            Box::new(Rejected {
++                result_promise: result_promise.to_traced(),
++            })
++        } else {
++            Box::new(SyncValueRejected {
++                source: Dom::from_ref(self),
++                result_promise: result_promise.to_traced(),
++            })
++        };
++        react(
++            cx,
++            global,
++            &value_wrapper,
++            Box::new(SyncValueFulfilled {
++                done,
++                result_promise: result_promise.to_traced(),
++            }),
++            on_rejected,
++        );
++        Ok(result_promise)
++    }
++
++    /// <https://tc39.es/ecma262/#sec-iteratorclose> with a throw completion, which takes
++    /// precedence over any exception from the `return` method.
++    #[expect(unsafe_code)]
++    fn close_after_throw(&self, cx: &mut JSContext) {
++        rooted!(&in(cx) let iterator = self.iterator.get());
++        rooted!(&in(cx) let mut return_method = UndefinedValue());
++        rooted!(&in(cx) let mut result = UndefinedValue());
++        let closed =
++            get_property_jsval(cx, iterator.handle(), c"return", return_method.handle_mut())
++                .and_then(|_| is_method(return_method.handle()))
++                .and_then(|has_return_method| {
++                    if !has_return_method {
++                        return Ok(());
++                    }
++                    call_method(
++                        cx,
++                        iterator.handle(),
++                        return_method.handle(),
++                        &HandleValueArray::empty(),
++                        result.handle_mut(),
++                    )
++                });
++        if let Err(Error::JSFailed) = closed {
++            unsafe { JS_ClearPendingException(cx) };
++        }
++    }
++}
++
++/// The fulfillment steps of the `pullAlgorithm`.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct NextFulfilled {
++    controller: Dom<ReadableStreamDefaultController>,
++    result_promise: TracedPromise,
++}
++
++impl NextFulfilled {
++    fn run(&self, cx: &mut JSContext, iter_result: SafeHandleValue) -> Fallible<()> {
++        // Step 4.1. If iterResult is not an Object, throw a TypeError.
++        rooted!(&in(cx) let iter_result = object_or_type_error(iter_result)?);
++
++        // Step 4.2. Let done be ? IteratorComplete(iterResult).
++        let done = get_property::<bool>(cx, iter_result.handle(), c"done", ())?.unwrap_or(false);
++
++        // Step 4.3. If done is true, perform
++        // ! ReadableStreamDefaultControllerClose(stream.[[controller]]).
++        if done {
++            self.controller.close(cx);
++            return Ok(());
++        }
++
++        // Step 4.4. Otherwise, let value be ? IteratorValue(iterResult) and perform
++        // ! ReadableStreamDefaultControllerEnqueue(stream.[[controller]], value).
++        rooted!(&in(cx) let mut value = UndefinedValue());
++        get_property_jsval(cx, iter_result.handle(), c"value", value.handle_mut())?;
++        self.controller.enqueue(cx, value.handle())
++    }
++}
++
++impl Callback for NextFulfilled {
++    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
++        match self.run(cx, v) {
++            Ok(()) => self.result_promise.resolve_native(cx, &()),
++            Err(error) => self.result_promise.reject_error(cx, error),
++        }
++    }
++}
++
++/// The fulfillment steps of the `cancelAlgorithm`.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct ReturnFulfilled {
++    result_promise: TracedPromise,
++}
++
++impl Callback for ReturnFulfilled {
++    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
++        // Step 8.1. If iterResult is not an Object, throw a TypeError.
++        match object_or_type_error(v) {
++            // Step 8.2. Return undefined.
++            Ok(_) => self.result_promise.resolve_native(cx, &()),
++            Err(error) => self.result_promise.reject_error(cx, error),
++        }
++    }
++}
++
++/// Pass a rejection through to the derived promise.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct Rejected {
++    result_promise: TracedPromise,
++}
++
++impl Callback for Rejected {
++    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
++        self.result_promise.reject(cx, v);
++    }
++}
++
++/// The `unwrap` closure of <https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct SyncValueFulfilled {
++    done: bool,
++    result_promise: TracedPromise,
++}
++
++impl Callback for SyncValueFulfilled {
++    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
++        resolve_with_iterator_result(cx, &self.result_promise, v, self.done);
++    }
++}
++
++/// The `closeIterator` closure of
++/// <https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct SyncValueRejected {
++    source: Dom<AsyncIterableUnderlyingSource>,
++    result_promise: TracedPromise,
++}
++
++impl Callback for SyncValueRejected {
++    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
++        self.source.close_after_throw(cx);
++        self.result_promise.reject(cx, v);
++    }
++}
++
++fn react(
++    cx: &mut CurrentRealm,
++    global: &GlobalScope,
++    promise: &Promise,
++    fulfilled: Box<dyn Callback>,
++    rejected: Box<dyn Callback>,
++) {
++    let handler = PromiseNativeHandler::new(cx, global, Some(fulfilled), Some(rejected));
++    promise.append_native_handler(cx, &handler);
++}
++
++/// <https://webidl.spec.whatwg.org/#a-promise-resolved-with>
++///
++/// Note: `Promise::new_resolved` must not fail, but it reads the `constructor` of a promise, which
++/// can throw for a value from script.
++fn promise_resolved_with(
++    cx: &mut JSContext,
++    global: &GlobalScope,
++    value: SafeHandleValue,
++) -> RootedPromise {
++    let promise = Promise::new(cx, global);
++    promise.resolve_native(cx, &value);
++    promise
++}
++
++fn object_or_type_error(value: SafeHandleValue) -> Fallible<*mut JSObject> {
++    if !value.is_object() {
++        return Err(Error::Type(c"Iterator result is not an object".to_owned()));
++    }
++    Ok(value.to_object())
++}
++
++/// Steps 2 and 3 of <https://tc39.es/ecma262/#sec-getmethod>
++/// Returns whether the method exists.
++#[expect(unsafe_code)]
++fn is_method(value: SafeHandleValue) -> Fallible<bool> {
++    if value.is_null_or_undefined() {
++        return Ok(false);
++    }
++    if !value.is_object() || !unsafe { IsCallable(value.to_object()) } {
++        return Err(Error::Type(c"Iterator method is not callable".to_owned()));
++    }
++    Ok(true)
++}
++
++/// <https://tc39.es/ecma262/#sec-getmethod> for a well-known symbol.
++/// Returns whether the method exists.
++#[expect(unsafe_code)]
++fn get_symbol_method(
++    cx: &mut JSContext,
++    object: HandleObject,
++    symbol: SymbolCode,
++    mut method: MutableHandleValue,
++) -> Fallible<bool> {
++    rooted!(&in(cx) let mut id: jsid);
++    let found = unsafe {
++        RUST_SYMBOL_TO_JSID(GetWellKnownSymbol(cx, symbol), id.handle_mut());
++        JS_GetPropertyById(cx, object, id.handle(), method.reborrow())
++    };
++    if !found {
++        return Err(Error::JSFailed);
++    }
++    is_method(method.handle())
++}
++
++#[expect(unsafe_code)]
++fn call_method(
++    cx: &mut JSContext,
++    this: HandleObject,
++    method: SafeHandleValue,
++    arguments: &HandleValueArray,
++    result: MutableHandleValue,
++) -> Fallible<()> {
++    rooted!(&in(cx) let this = ObjectValue(this.get()));
++    if !unsafe { Call(cx, this.handle(), method, arguments, result) } {
++        return Err(Error::JSFailed);
++    }
++    Ok(())
++}
+diff --git a/components/script/dom/stream/mod.rs b/components/script/dom/stream/mod.rs
+index 77ffe1de6deac3291e57672fceabdc53185b6a99..abf9aa55718fcb0f1dee17d4d714488aa72b9761 100644
+--- a/components/script/dom/stream/mod.rs
++++ b/components/script/dom/stream/mod.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++pub(crate) mod asynciterableunderlyingsource;
+ pub(crate) mod bytelengthqueuingstrategy;
+ pub(crate) mod byteteereadintorequest;
+ pub(crate) mod byteteereadrequest;
+diff --git a/components/script/dom/stream/readablestream.rs b/components/script/dom/stream/readablestream.rs
+index 0859fb8c205b7f66b7905b27b32a145b398d449f..0714e0ec7cb2206e2af69025ccb0d3d8cf541a85 100644
+--- a/components/script/dom/stream/readablestream.rs
++++ b/components/script/dom/stream/readablestream.rs
+@@ -50,6 +50,7 @@ use crate::dom::bindings::reflector::DomGlobal;
+ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom, Dom};
+ use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::stream::asynciterableunderlyingsource::AsyncIterableUnderlyingSource;
+ use crate::dom::stream::byteteeunderlyingsource::{ByteTeeCancelAlgorithm, ByteTeePullAlgorithm, ByteTeeUnderlyingSource};
+ use crate::dom::stream::countqueuingstrategy::{extract_high_water_mark, extract_size_algorithm};
+ use crate::dom::stream::readablestreamgenericreader::ReadableStreamGenericReader;
+@@ -2192,6 +2193,30 @@ impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
+         Ok(stream)
+     }
+ 
++    /// <https://streams.spec.whatwg.org/#rs-from>
++    fn From(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        async_iterable: SafeHandleValue,
++    ) -> Fallible<DomRoot<ReadableStream>> {
++        // Note: only objects convert to an async iterable, so a string is not accepted.
++        if !async_iterable.is_object() {
++            return Err(Error::Type(c"Value is not async iterable".to_owned()));
++        }
++        rooted!(&in(cx) let async_iterable = async_iterable.to_object());
++
++        // Return ? ReadableStreamFromIterable(asyncIterable).
++        // <https://streams.spec.whatwg.org/#readable-stream-from-iterable>
++        let source = AsyncIterableUnderlyingSource::new(cx, global, async_iterable.handle())?;
++        Ok(create_readable_stream(
++            cx,
++            global,
++            UnderlyingSourceType::AsyncIterable(&source),
++            None,
++            Some(0.0),
++        ))
++    }
++
+     /// <https://streams.spec.whatwg.org/#rs-locked>
+     fn Locked(&self) -> bool {
+         self.is_locked()
+diff --git a/components/script/dom/stream/readablestreamasynciterator.rs b/components/script/dom/stream/readablestreamasynciterator.rs
+index f3c3d152b08ac8bf596acfd86f8c3f6327cf89c5..392eb836b30f5134be3e0759eede5ceba324d916 100644
+--- a/components/script/dom/stream/readablestreamasynciterator.rs
++++ b/components/script/dom/stream/readablestreamasynciterator.rs
+@@ -284,7 +284,7 @@ impl ReadableStreamAsyncIteratorMethods<crate::DomTypeHolder> for ReadableStream
+ }
+ 
+ /// Resolve `promise` with <https://tc39.es/ecma262/#sec-createiterresultobject>
+-fn resolve_with_iterator_result(
++pub(crate) fn resolve_with_iterator_result(
+     cx: &mut JSContext,
+     promise: &Promise,
+     value: SafeHandleValue,
+diff --git a/components/script/dom/stream/underlyingsourcecontainer.rs b/components/script/dom/stream/underlyingsourcecontainer.rs
+index f6474dc9f5a8abca6d80c88c528da73f2f7e676e..ab0a9885c60a3c8c240ab64a3824959869074025 100644
+--- a/components/script/dom/stream/underlyingsourcecontainer.rs
++++ b/components/script/dom/stream/underlyingsourcecontainer.rs
+@@ -20,6 +20,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::messageport::MessagePort;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::stream::asynciterableunderlyingsource::AsyncIterableUnderlyingSource;
+ use crate::dom::stream::defaultteeunderlyingsource::DefaultTeeUnderlyingSource;
+ use crate::dom::stream::transformstream::TransformStream;
+ 
+@@ -36,6 +37,7 @@ enum UnderlyingSource {
+     Transfer(Dom<MessagePort>),
+     Transform(Dom<TransformStream>, TracedPromise),
+     TeeByte(Dom<ByteTeeUnderlyingSource>),
++    AsyncIterable(Dom<AsyncIterableUnderlyingSource>),
+ }
+ 
+ impl UnderlyingSource {
+@@ -62,6 +64,9 @@ impl From<UnderlyingSourceType<'_>> for UnderlyingSource {
+             UnderlyingSourceType::TeeByte(source) => {
+                 UnderlyingSource::TeeByte(Dom::from_ref(source))
+             },
++            UnderlyingSourceType::AsyncIterable(source) => {
++                UnderlyingSource::AsyncIterable(Dom::from_ref(source))
++            },
+         }
+     }
+ }
+@@ -91,6 +96,8 @@ pub(crate) enum UnderlyingSourceType<'a> {
+     Transform(&'a TransformStream, &'a RootedPromise),
+     /// Tee Byte
+     TeeByte(&'a ByteTeeUnderlyingSource),
++    /// An iterator from `ReadableStream.from()`.
++    AsyncIterable(&'a AsyncIterableUnderlyingSource),
+ }
+ 
+ impl UnderlyingSourceType<'_> {
+@@ -200,6 +207,9 @@ impl UnderlyingSourceContainer {
+                 // Call the cancel algorithm for the appropriate branch.
+                 tee_underlyin_source.cancel_algorithm(cx, reason)
+             },
++            UnderlyingSource::AsyncIterable(source) => {
++                Some(Ok(source.cancel_algorithm(cx, reason)))
++            },
+             _ => None,
+         }
+     }
+@@ -244,6 +254,12 @@ impl UnderlyingSourceContainer {
+                 // Call the pull algorithm for the appropriate branch.
+                 Some(Ok(tee_underlyin_source.pull_algorithm(cx, None)))
+             },
++            UnderlyingSource::AsyncIterable(source) => {
++                let Controller::ReadableStreamDefaultController(controller) = controller else {
++                    unreachable!("ReadableStream.from() uses a default controller");
++                };
++                Some(Ok(source.pull_algorithm(cx, &controller)))
++            },
+             // Note: other source type have no pull steps for now.
+             UnderlyingSource::Transform(stream, _) => {
+                 // Return ! TransformStreamDefaultSourcePullAlgorithm(stream).
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index e01131f88f2c80278a4cecb84e38f4758d13322c..b6814d4a45c609604b6a53be9d9b0fb0aaac5653 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2493,7 +2493,7 @@ DOMInterfaces = {
+ 
+ 'ReadableStream': {
+     'realm': ['PipeTo', 'PipeThrough'],
+-    'cx': ['Cancel', 'GetReader', 'Tee', 'Values'],
++    'cx': ['Cancel', 'From', 'GetReader', 'Tee', 'Values'],
+ },
+ 
+ 'ReadableStreamAsyncIterator': {
+diff --git a/components/script_bindings/webidls/ReadableStream.webidl b/components/script_bindings/webidls/ReadableStream.webidl
+index 505988e485363af5e60a16e6a0e5d7d4e6839f69..49bcfddb11f4f747e792d3482e1a08b5975a1b7e 100644
+--- a/components/script_bindings/webidls/ReadableStream.webidl
++++ b/components/script_bindings/webidls/ReadableStream.webidl
+@@ -9,8 +9,8 @@ interface _ReadableStream {
+   [Throws]
+   constructor(optional object underlyingSource, optional QueuingStrategy strategy = {});
+ 
+-  // [Throws]
+-  // static ReadableStream from(any asyncIterable);
++  [Throws]
++  static ReadableStream from(any asyncIterable);
+ 
+   readonly attribute boolean locked;
+ 
+@@ -56,3 +56,10 @@ dictionary StreamPipeOptions {
+   boolean preventCancel = false;
+   AbortSignal signal;
+ };
++
++// The AsyncIterableUnderlyingSource interface is entirely internal to Servo, and should not be accessible to
++// web pages.
++[LegacyNoInterfaceObject, Exposed=(Window,Worker)]
++// Need to escape "AsyncIterableUnderlyingSource" so it's treated as an identifier.
++interface _AsyncIterableUnderlyingSource {
++};
