@@ -1,0 +1,349 @@
+diff --git a/components/script/dom/window/mod.rs b/components/script/dom/window/mod.rs
+index 248b96d5c..224f8463b 100644
+--- a/components/script/dom/window/mod.rs
++++ b/components/script/dom/window/mod.rs
+@@ -15,6 +15,7 @@ pub(crate) mod navigationdestination;
+ pub(crate) mod navigationhistoryentry;
+ pub(crate) mod navigationprecommitcontroller;
+ pub(crate) mod navigationtransition;
++pub(crate) mod pageswapevent;
+ pub(crate) mod screen;
+ pub(crate) mod scrolling_box;
+ pub(crate) mod useractivation;
+diff --git a/components/script/dom/window/navigation.rs b/components/script/dom/window/navigation.rs
+index 1052eb259..90f073cbb 100644
+--- a/components/script/dom/window/navigation.rs
++++ b/components/script/dom/window/navigation.rs
+@@ -12,6 +12,7 @@ use js::jsapi::Heap;
+ use js::jsval::{JSVal, UndefinedValue};
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
++use net_traits::ReferrerPolicy;
+ use rustc_hash::FxHashSet;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+@@ -20,10 +21,10 @@ use script_bindings::trace::CustomTraceable;
+ use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::HistoryStateId;
+ use servo_constellation_traits::{
+-    HistoryTraversalSource, NavigationHistoryBehavior as HistoryBehavior, NavigationTraversalError,
+-    NavigationTraversalTarget, ScriptToConstellationMessage, ScriptTraversalTarget,
+-    SessionHistoryTraversalRequest, SourceSnapshotParams, StructuredSerializedData,
+-    TraversalDirection,
++    HistoryTraversalSource, LoadData, NavigationHistoryBehavior as HistoryBehavior,
++    NavigationTraversalError, NavigationTraversalTarget, ScriptToConstellationMessage,
++    ScriptTraversalTarget, SessionHistoryTraversalRequest, SourceSnapshotParams,
++    StructuredSerializedData, TraversalDirection,
+ };
+ use servo_url::ServoUrl;
+ use stylo_atoms::Atom;
+@@ -57,6 +58,7 @@ use crate::dom::navigationcurrententrychangeevent::NavigationCurrentEntryChangeE
+ use crate::dom::navigationdestination::NavigationDestination;
+ use crate::dom::navigationhistoryentry::{EntryData, NavigationHistoryEntry, NavigationState};
+ use crate::dom::navigationtransition::NavigationTransition;
++use crate::dom::pageswapevent::PageSwapEvent;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::window::Window;
+@@ -480,6 +482,87 @@ impl NavigationHistory {
+         NavigationHistoryEntry::new(cx, window, url, false, -1, data, true)
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#fire-the-pageswap-event>
++    ///
++    /// `url` is null if the new document or a redirect to it is cross-origin, which
++    /// must stay hidden from the outgoing document.
++    ///
++    /// TODO: Fire the event when a traversal shows a live document again.
++    pub(crate) fn fire_page_swap(
++        cx: &mut JSContext,
++        document: &Document,
++        load: &LoadData,
++        url: Option<ServoUrl>,
++    ) {
++        let window = document.window();
++        if !window
++            .upcast::<EventTarget>()
++            .has_listeners_for(&Atom::from("pageswap"))
++        {
++            return;
++        }
++        let activation = url
++            .filter(|_| !Self::disabled(window))
++            .map(|url| Self::page_swap_activation(cx, document, load, url));
++        PageSwapEvent::dispatch(cx, window, activation.as_deref());
++    }
++
++    fn page_swap_activation(
++        cx: &mut JSContext,
++        document: &Document,
++        load: &LoadData,
++        url: ServoUrl,
++    ) -> DomRoot<NavigationActivation> {
++        let window = document.window();
++        let history = document.history(cx);
++        let history = history.navigation_history();
++        history.initialize(window);
++        let from = history.entry(cx, window, history.current.get());
++        if load.reload_navigation {
++            return NavigationActivation::for_page_swap(
++                cx,
++                window,
++                &from,
++                &from,
++                NavigationType::Reload,
++            );
++        }
++        let position = load.restored_entry.and_then(|target| {
++            document
++                .navigation_activation()
++                .borrow()
++                .other_target_index(target)
++        });
++        let existing = position.and_then(|position| history.other_entry(cx, window, position));
++        let (navigation_type, index, key) = if load.history_navigation {
++            (NavigationType::Traverse, -1, None)
++        } else if load.replaces_history_entry {
++            (
++                NavigationType::Replace,
++                history.current_index() as i64,
++                Some(from.key()),
++            )
++        } else {
++            (
++                NavigationType::Push,
++                history.current_index() as i64 + 1,
++                None,
++            )
++        };
++        let entry = existing.unwrap_or_else(|| {
++            let hide_url = matches!(
++                load.referrer_policy,
++                ReferrerPolicy::NoReferrer | ReferrerPolicy::Origin
++            );
++            let data = EntryData {
++                key,
++                ..EntryData::default()
++            };
++            NavigationHistoryEntry::new(cx, window, url, hide_url, index, data, false)
++        });
++        NavigationActivation::for_page_swap(cx, window, &from, &entry, navigation_type)
++    }
++
+     pub(crate) fn ongoing_event(&self) -> Option<DomRoot<NavigateEvent>> {
+         self.navigation.get()?.ongoing.get()
+     }
+diff --git a/components/script/dom/window/navigationactivation.rs b/components/script/dom/window/navigationactivation.rs
+index 5fce7a8c0..842e8d222 100644
+--- a/components/script/dom/window/navigationactivation.rs
++++ b/components/script/dom/window/navigationactivation.rs
+@@ -548,6 +548,29 @@ impl ActivationData {
+         })
+     }
+ 
++    /// The place of an entry that a history navigation loads again.
++    pub(super) fn other_target_index(
++        &self,
++        target: NavigationTraversalTarget,
++    ) -> Option<OtherEntryIndex> {
++        let is_target = |entry: &PreviousEntry| {
++            entry.pipeline_id == target.pipeline_id && entry.state_id == target.state_id
++        };
++        if let Some(earlier) = &self.earlier &&
++            let Some(index) = earlier.records.borrow()[..earlier.len]
++                .iter()
++                .rposition(is_target)
++        {
++            return Some(OtherEntryIndex::Earlier(index));
++        }
++        let later = self.reactivation.as_ref()?.later.as_ref()?;
++        later.records.borrow()[..later.len]
++            .iter()
++            .rev()
++            .position(is_target)
++            .map(OtherEntryIndex::Later)
++    }
++
+     pub(super) fn other_key_index(&self, key: Uuid) -> Option<OtherEntryIndex> {
+         if let Some(earlier) = &self.earlier &&
+             let Some(index) = earlier.records.borrow()[..earlier.len]
+@@ -672,6 +695,26 @@ impl NavigationActivation {
+         activation
+     }
+ 
++    /// The activation that the outgoing document sees in its pageswap event.
++    pub(super) fn for_page_swap(
++        cx: &mut JSContext,
++        window: &Window,
++        from: &NavigationHistoryEntry,
++        entry: &NavigationHistoryEntry,
++        navigation_type: NavigationType,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                navigation_type: Cell::new(navigation_type),
++                from: MutNullableDom::new(Some(from)),
++                entry: MutDom::new(entry),
++            }),
++            window,
++        )
++    }
++
+     pub(super) fn update(
+         &self,
+         cx: &mut JSContext,
+diff --git a/components/script/dom/window/pageswapevent.rs b/components/script/dom/window/pageswapevent.rs
+new file mode 100644
+index 000000000..875b72f2f
+--- /dev/null
++++ b/components/script/dom/window/pageswapevent.rs
+@@ -0,0 +1,90 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::PageSwapEventBinding::{
++    PageSwapEventInit, PageSwapEventMethods,
++};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::event::Event;
++use crate::dom::navigationactivation::NavigationActivation;
++use crate::dom::window::Window;
++
++/// <https://html.spec.whatwg.org/multipage/#the-pageswapevent-interface>
++#[dom_struct]
++pub(crate) struct PageSwapEvent {
++    event: Event,
++    activation: Option<Dom<NavigationActivation>>,
++}
++
++impl PageSwapEvent {
++    fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        activation: Option<&NavigationActivation>,
++    ) -> DomRoot<Self> {
++        reflect_dom_object_with_proto(
++            cx,
++            Box::new(Self {
++                event: Event::new_inherited(),
++                activation: activation.map(Dom::from_ref),
++            }),
++            window,
++            proto,
++        )
++    }
++
++    pub(super) fn dispatch(
++        cx: &mut JSContext,
++        window: &Window,
++        activation: Option<&NavigationActivation>,
++    ) {
++        let event = Self::new(cx, window, None, activation);
++        let event = event.upcast::<Event>();
++        event.init_event(Atom::from("pageswap"), false, false);
++        event.set_trusted(true);
++        window.dispatch_event_with_target_override(cx, event);
++    }
++}
++
++impl PageSwapEventMethods<crate::DomTypeHolder> for PageSwapEvent {
++    /// <https://html.spec.whatwg.org/multipage/#pageswapevent>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &PageSwapEventInit,
++    ) -> DomRoot<Self> {
++        let event = Self::new(cx, window, proto, init.activation.as_deref());
++        event.upcast::<Event>().init_event(
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++        );
++        event.upcast::<Event>().set_composed(init.parent.composed);
++        event
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#dom-pageswapevent-activation>
++    fn GetActivation(&self) -> Option<DomRoot<NavigationActivation>> {
++        self.activation
++            .as_ref()
++            .map(|activation| activation.as_rooted())
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.event.IsTrusted()
++    }
++}
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index bf3aa1af4..477818281 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -67,7 +67,7 @@ use net_traits::fetch::fetch_controller::FetchController;
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory, ImageCacheResponseMessage};
+ use net_traits::pub_domains::is_same_site;
+ use net_traits::request::{Referrer, RequestId, UpgradeInsecureNavigations};
+-use net_traits::response::ResponseInit;
++use net_traits::response::{RedirectTaint, ResponseInit};
+ use net_traits::{
+     FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ResourceFetchTiming, ResourceThreads,
+     ResourceTimingType,
+@@ -145,6 +145,7 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmliframeelement::{HTMLIFrameElement, ProcessingMode};
+ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
++use crate::dom::navigation::NavigationHistory;
+ use crate::dom::navigationactivation::ActivationData;
+ use crate::dom::node::focus::FocusTrigger;
+ use crate::dom::node::{Node, NodeTraits};
+@@ -3408,6 +3409,14 @@ impl ScriptThread {
+                     document.window().ongoing_navigation().sequence() != sequence
+             });
+             if !superseded {
++                let same_origin = metadata.redirect_taint == RedirectTaint::SameOrigin &&
++                    document.origin().same_origin(&origin);
++                NavigationHistory::fire_page_swap(
++                    cx,
++                    document,
++                    &load.load_data,
++                    same_origin.then(|| metadata.final_url.clone()),
++                );
+                 document.hide_for_replacement(cx);
+             }
+             // A pagehide or visibilitychange listener can detach the frame.
+diff --git a/components/script_bindings/webidls/PageSwapEvent.webidl b/components/script_bindings/webidls/PageSwapEvent.webidl
+new file mode 100644
+index 000000000..0987c15b1
+--- /dev/null
++++ b/components/script_bindings/webidls/PageSwapEvent.webidl
+@@ -0,0 +1,15 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://html.spec.whatwg.org/multipage/#the-pageswapevent-interface
++[Exposed=Window]
++interface PageSwapEvent : Event {
++  constructor(DOMString type, optional PageSwapEventInit eventInitDict = {});
++  readonly attribute NavigationActivation? activation;
++  // TODO: readonly attribute ViewTransition? viewTransition;
++};
++
++dictionary PageSwapEventInit : EventInit {
++  NavigationActivation? activation = null;
++};

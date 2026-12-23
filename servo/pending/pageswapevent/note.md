@@ -1,0 +1,1 @@
+**Fire `pageswap`.** Fire it before the outgoing document is hidden, with its activation when the new document and every redirect to it are same-origin. The [history notes](notes/history-timeouts.md) list the pages and causes for this group of seven.
