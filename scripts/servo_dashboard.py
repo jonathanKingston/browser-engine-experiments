@@ -18,6 +18,7 @@ from blitz_overlap import STAGE
 from parity import area, changes
 import servo_advisories
 import servo_combined
+import servo_extra_results
 import servo_latest
 import servo_media
 import servo_modes
@@ -253,6 +254,29 @@ def advisory_measure(saved):
     """Give the known vulnerabilities in Servo's Rust crates, with the patches and without."""
     found = servo_advisories.counts(saved)["vulnerability"]
     return {"count": found["patched"], "unpatched": found["base"]}
+
+
+def webgl_suite(rows, about, index):
+    """Count the pages of the WebGL suite that pass, in two parts, for Servo, unpatched Servo and Chromium.
+
+    A page passes when every run of it passes. Servo is the newest stage with a column.
+    deqp mostly times out in software, in Chromium too, so it stays a part of its own.
+    """
+    series = max((name for name in rows[0] if index.get(name)), key=index.get)
+    columns = (("servo", series), ("base", "base"), ("chromium", "chromium"))
+    parts = []
+    for name, inside in (("Outside deqp", False), ("deqp", True)):
+        chosen = [row for row in rows if ("/deqp/" in row["url"]) == inside]
+        parts.append({"name": name, "pages": len(chosen),
+                      **{key: sum(servo_extra_results.verdict(row[column]) == "pass" for row in chosen)
+                         for key, column in columns}})
+    return {**about, "stage": series, "number": index[series], "parts": parts}
+
+
+def webgl_measure(suite):
+    """Give the readiness check the pages outside deqp, beside Chromium's."""
+    rest = suite["parts"][0]
+    return {"passed": rest["servo"], "urls": rest["pages"], "browsers": {"chrome": rest["chromium"]}, "best": "chrome"}
 
 
 def release_measure(saved):
@@ -531,6 +555,9 @@ def build():
     media = servo_media.load(servo, browsers)
 
     timed = speed(index)
+    # The WebGL suite is outside the WPT inventory. It has its own section and one readiness check.
+    webgl = webgl_suite(servo_extra_results.load(servo_extra_results.EXTRA / "webgl.tsv.gz"),
+                        json.loads((servo_extra_results.EXTRA / "webgl.json").read_text()), index)
     focus = by_focus_area(focus_areas(), tests, priority, ahead, browsers)
     numbered = full[-1][2]["acid/acid3/numbered-tests.html"][1]
     measures = {
@@ -549,6 +576,7 @@ def build():
         "media": {key: sum(row[source] for row in media["areas"])
                   for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
         "patches": {"count": len(PINS["patches"])},
+        "webgl": webgl_measure(webgl),
         **site_measures(sampled := servo_sites.load()),
         "multiprocess": multiprocess_measure(servo_modes.load()),
         "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
@@ -613,6 +641,7 @@ def build():
         "focused": measured, "patch_list": patch_rows,
         "crashes": crashes, "recurring": recurring, "blitz": blitz,
         "media": {**media, "number": index[media["stage"]]},
+        "webgl": webgl,
     }
 
 
