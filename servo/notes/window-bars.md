@@ -6,13 +6,13 @@
 
 ## Measurements
 
-The pair ran on Linux x86_64 on top of `workerfetchbody`: 204 pages under `the-window-object`, `browsers/windows`, `browsers/sandboxing` and the initial empty document, plus `idlharness.https.html` and `no-new-global.window.html`. Ten more pages pass, eight of which used to time out. No assertion or page lost a pass.
+The first version of the patch ran on Linux x86_64 on top of `workerfetchbody`: 204 pages under `the-window-object`, `browsers/windows`, `browsers/sandboxing` and the initial empty document, plus `idlharness.https.html` and `no-new-global.window.html`. Ten more pages pass, eight of which used to time out. No assertion or page lost a pass. The current version is being measured again on top of `compatprefs`.
 
 `w.location = url` on a cross-origin popup throws a `SecurityError`, with or without this patch.
 
 ## Differences from the specification
 
-WPT disagrees with the specification in two places, and the patch follows WPT. Chrome and Safari pass both pages.
+WPT disagrees with the specification in two places. By default the patch follows WPT, and Chrome and Safari pass both pages. `--pref compat_window_bars_enabled=false` follows the specification instead. [The list of differences](specification-differences.md) has the other patches like this.
 
 - `visible` is false once the window has no browsing context, as when its frame is removed. The specification returns true. See `BarProp.window.html`.
 - A window opened with `noopener` or `noreferrer` is never a popup, even with `popup`. See `window-open-popup-behavior.html`.
