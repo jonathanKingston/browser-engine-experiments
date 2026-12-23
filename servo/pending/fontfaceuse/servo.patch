@@ -1,0 +1,857 @@
+Subject: [PATCH] servo: Load script-created font faces when layout uses them
+
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 7efb7e632e8b137ed513ee5c47f65627b2503f9e..15b203ac13e6c8b58726fed8584eb796d516cdf5 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -60,7 +60,7 @@ use crate::platform::font_list::fallback_font_families;
+ use crate::{
+     EmojiPresentationPreference, FallbackFontSelectionOptions, FontContext, FontData,
+     FontDataAndIndex, FontDataError, FontIdentifier, FontTemplateRef, FontTemplateRefMethods,
+-    GlyphId, LocalFontIdentifier, ShapedText, Shaper, compute_used_font_features,
++    GlyphId, LocalFontIdentifier, ShapedText, Shaper, UnloadedFontFace, compute_used_font_features,
+     unicode_script_to_iso15924_tag,
+ };
+ 
+@@ -1710,6 +1710,7 @@ impl FontGroup {
+ 
+         if let Some(font) = self.find(
+             font_context,
++            Some(options.character),
+             &char_in_template,
+             &font_has_glyph_and_presentation,
+         ) {
+@@ -1765,7 +1766,7 @@ impl FontGroup {
+         // > Note: it does not matter whether that font actually has a glyph for the space character.
+         let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
+         let font_predicate = |_: &FontRef| true;
+-        self.find(font_context, &space_in_template, &font_predicate)
++        self.find(font_context, None, &space_in_template, &font_predicate)
+             .or_else(|| {
+                 self.find_fallback_using_system_font_list(
+                     font_context,
+@@ -1779,15 +1780,28 @@ impl FontGroup {
+     /// Attempts to find a font which matches the given `template_predicate` and `font_predicate`.
+     /// This method mutates because we may need to load new font data in the process of finding
+     /// a suitable font.
++    ///
++    /// If this is for rendering a character, script will load the faces that it still has to load
++    /// for that character, except those in families after the font that this returns.
+     fn find(
+         &self,
+         font_context: &FontContext,
++        rendered_character: Option<char>,
+         template_predicate: &impl Fn(FontTemplateRef) -> bool,
+         font_predicate: &impl Fn(&FontRef) -> bool,
+     ) -> Option<FontRef> {
+         self.families
+             .iter()
+-            .flat_map(|family| family.templates(font_context, &self.descriptor))
++            .flat_map(|family| {
++                if let Some(character) = rendered_character {
++                    family.mark_unloaded_font_faces_as_needed(
++                        font_context,
++                        &self.descriptor,
++                        character,
++                    );
++                }
++                family.templates(font_context, &self.descriptor)
++            })
+             .find_map(|template| {
+                 template.font_if_matches(
+                     font_context,
+@@ -1894,6 +1908,9 @@ impl FontGroupFamilyTemplate {
+ struct FontGroupFamily {
+     family_descriptor: FontFamilyDescriptor,
+     members: OnceLock<Vec<FontGroupFamilyTemplate>>,
++    /// The best matching faces that script has not finished loading.
++    #[ignore_malloc_size_of = "This is measured in the FontContext"]
++    unloaded_font_faces: OnceLock<Vec<Arc<UnloadedFontFace>>>,
+ }
+ 
+ impl From<FontFamilyDescriptor> for FontGroupFamily {
+@@ -1901,6 +1918,7 @@ impl From<FontFamilyDescriptor> for FontGroupFamily {
+         Self {
+             family_descriptor,
+             members: Default::default(),
++            unloaded_font_faces: Default::default(),
+         }
+     }
+ }
+@@ -1910,6 +1928,22 @@ impl FontGroupFamily {
+         FontFamilyDescriptor::new(family.clone(), FontSearchScope::Any).into()
+     }
+ 
++    fn mark_unloaded_font_faces_as_needed(
++        &self,
++        font_context: &FontContext,
++        font_descriptor: &FontDescriptor,
++        character: char,
++    ) {
++        let unloaded_font_faces = self.unloaded_font_faces.get_or_init(|| {
++            font_context.matching_unloaded_font_faces(font_descriptor, &self.family_descriptor)
++        });
++        for font_face in unloaded_font_faces {
++            if font_face.contains_character(character) {
++                font_context.mark_unloaded_font_face_as_needed(font_face);
++            }
++        }
++    }
++
+     fn templates(
+         &self,
+         font_context: &FontContext,
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index 5f11a3cbb8aef8bf5c15e2a15eecfded32611d28..d99fe4794626f9ae6c0d7df18eb3d65b071ecaa4 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -61,7 +61,7 @@ use crate::font_feature_values::{
+     AlternateKindRequiringResolution, FontFeatureValue, FontFeatureValueMap,
+     ResolvedFontVariantAlternates,
+ };
+-use crate::font_store::{CrossThreadFontStore, FontStore};
++use crate::font_store::{CrossThreadFontStore, FontStore, UnloadedFontFace};
+ use crate::system_font_service_proxy::SystemFontServiceProxy;
+ use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
+ 
+@@ -178,6 +178,15 @@ pub struct FontContext {
+     /// The number of fonts that are currently loading.
+     number_of_loading_web_fonts: AtomicUsize,
+ 
++    /// The faces that script added to the `FontFaceSet` and whose fonts have not finished
++    /// loading. Loading one starts when it is needed to render text.
++    #[conditional_malloc_size_of]
++    unloaded_font_faces: RwLock<Vec<Arc<UnloadedFontFace>>>,
++
++    /// Whether any of the [`Self::unloaded_font_faces`] became needed since the last call to
++    /// [`Self::take_has_newly_needed_font_faces`].
++    has_newly_needed_font_faces: AtomicBool,
++
+     /// `@font-face` rules whose fonts finished loading since script last checked.
+     finished_web_font_loads: Mutex<Vec<FinishedWebFontLoad>>,
+ }
+@@ -268,6 +277,8 @@ impl FontContext {
+             known_font_face_rules: Default::default(),
+             font_feature_value_map: Default::default(),
+             number_of_loading_web_fonts: Default::default(),
++            unloaded_font_faces: Default::default(),
++            has_newly_needed_font_faces: Default::default(),
+             finished_web_font_loads: Default::default(),
+         }
+     }
+@@ -412,6 +423,92 @@ impl FontContext {
+             })
+     }
+ 
++    /// Start considering a script-created face, whose font has not been loaded, in font matching.
++    pub fn add_unloaded_font_face(
++        &self,
++        descriptors: CSSFontFaceDescriptors,
++    ) -> Arc<UnloadedFontFace> {
++        let font_face = Arc::new(UnloadedFontFace::new(descriptors));
++        self.unloaded_font_faces.write().push(font_face.clone());
++        self.invalidate_font_groups_after_web_font_change();
++        font_face
++    }
++
++    /// Stop considering a face added by [`Self::add_unloaded_font_face`], either because its load
++    /// finished or because it left the `FontFaceSet`.
++    pub fn remove_unloaded_font_face(&self, font_face: &Arc<UnloadedFontFace>) {
++        self.unloaded_font_faces
++            .write()
++            .retain(|other| !Arc::ptr_eq(other, font_face));
++        self.invalidate_font_groups_after_web_font_change();
++    }
++
++    pub fn has_unloaded_font_faces(&self) -> bool {
++        !self.unloaded_font_faces.read().is_empty()
++    }
++
++    /// Returns `true` if any unloaded face became needed since the last call.
++    pub fn take_has_newly_needed_font_faces(&self) -> bool {
++        self.has_newly_needed_font_faces
++            .swap(false, Ordering::Relaxed)
++    }
++
++    pub(crate) fn mark_unloaded_font_face_as_needed(&self, font_face: &UnloadedFontFace) {
++        if font_face.mark_as_needed() {
++            self.has_newly_needed_font_faces
++                .store(true, Ordering::Relaxed);
++        }
++    }
++
++    /// The unloaded faces that match the descriptor at least as well as every other face in the
++    /// family. There can be several if they only differ in their `unicode-range`.
++    pub(crate) fn matching_unloaded_font_faces(
++        &self,
++        descriptor_to_match: &FontDescriptor,
++        family_descriptor: &FontFamilyDescriptor,
++    ) -> Vec<Arc<UnloadedFontFace>> {
++        // Do not look for unloaded faces if we are only searching local fonts.
++        if family_descriptor.scope != FontSearchScope::Any {
++            return Vec::new();
++        }
++        let SingleFontFamily::FamilyName(ref family_name) = family_descriptor.family else {
++            return Vec::new();
++        };
++        let unloaded_font_faces = self.unloaded_font_faces.read();
++        if unloaded_font_faces.is_empty() {
++            return Vec::new();
++        }
++
++        let family_name = LowercaseFontFamilyName::from(family_name.name.clone());
++        let mut best_distance =
++            self.web_fonts
++                .read()
++                .families
++                .get(&family_name)
++                .map_or(f32::MAX, |family| {
++                    family
++                        .templates
++                        .iter()
++                        .map(|template| template.descriptor_distance(descriptor_to_match))
++                        .fold(f32::MAX, f32::min)
++                });
++        let mut best_font_faces = Vec::new();
++        for font_face in unloaded_font_faces.iter() {
++            if font_face.family_name != family_name {
++                continue;
++            }
++            let distance = font_face.descriptor.distance_from(descriptor_to_match);
++            if distance < best_distance {
++                best_font_faces.clear();
++                best_distance = distance;
++            }
++            if distance == best_distance {
++                best_font_faces.push(font_face.clone());
++            }
++        }
++        best_font_faces
++    }
++
+     /// Try to find matching templates in this [`FontContext`], first looking in the list of web fonts and
+     /// falling back to asking the [`super::SystemFontService`] for a matching system font.
+     pub fn matching_templates(
+diff --git a/components/fonts/font_store.rs b/components/fonts/font_store.rs
+index 63b3595edd1897c8015be7077c9d461f4b609fee..05400b1f9fa13317dccc7a57a414edc1f1578a21 100644
+--- a/components/fonts/font_store.rs
++++ b/components/fonts/font_store.rs
+@@ -5,10 +5,12 @@
+ use std::collections::HashMap;
+ use std::ops::Deref;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use fonts_traits::{
+-    FontDescriptor, FontFaceRuleInfo, FontIdentifier, FontTemplate, FontTemplateRef,
+-    FontTemplateRefMethods, IsOblique, LowercaseFontFamilyName,
++    CSSFontFaceDescriptors, FontDescriptor, FontFaceRuleInfo, FontIdentifier, FontTemplate,
++    FontTemplateDescriptor, FontTemplateRef, FontTemplateRefMethods, IsOblique,
++    LowercaseFontFamilyName,
+ };
+ use log::warn;
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -48,6 +50,46 @@ impl FontStore {
+     }
+ }
+ 
++/// A script-created `FontFace` in a `FontFaceSet` whose font has not finished loading. Font
++/// matching uses this to find out that the face is needed, so that script can load it.
++///
++/// <https://drafts.csswg.org/css-font-loading/#font-face-load>
++#[derive(Debug, MallocSizeOf)]
++pub struct UnloadedFontFace {
++    pub(crate) family_name: LowercaseFontFamilyName,
++    pub(crate) descriptor: FontTemplateDescriptor,
++    needed: AtomicBool,
++}
++
++impl UnloadedFontFace {
++    pub(crate) fn new(descriptors: CSSFontFaceDescriptors) -> Self {
++        let mut descriptor = FontTemplateDescriptor::default();
++        descriptor.override_values_with_css_font_template_descriptors(&descriptors);
++        Self {
++            family_name: descriptors.family_name,
++            descriptor,
++            needed: AtomicBool::new(false),
++        }
++    }
++
++    pub(crate) fn contains_character(&self, character: char) -> bool {
++        self.descriptor
++            .unicode_range
++            .as_ref()
++            .is_none_or(|ranges| ranges.iter().any(|range| range.contains(&(character as u32))))
++    }
++
++    /// Whether the face has been needed to render some text.
++    pub fn is_needed(&self) -> bool {
++        self.needed.load(Ordering::Relaxed)
++    }
++
++    /// Returns `true` if the face was not needed before.
++    pub(crate) fn mark_as_needed(&self) -> bool {
++        !self.needed.swap(true, Ordering::Relaxed)
++    }
++}
++
+ /// A struct that represents the available templates in a "simple family." A simple family
+ /// is one that contains <= 4 available faces: regular, bold, italic, and bold italic. Having
+ /// this simple family abstraction makes font matching much faster for families that don't
+diff --git a/components/fonts/lib.rs b/components/fonts/lib.rs
+index bcc54224918d53f68f316d8e3b19d094a5cbbc96..4ad4119db9f43cabc5ea8750df9ad74898858f5a 100644
+--- a/components/fonts/lib.rs
++++ b/components/fonts/lib.rs
+@@ -27,7 +27,7 @@ pub use font_context::{
+     CspViolationHandler, FinishedWebFontLoad, FontContext, FontContextWebFontMethods,
+     NetworkTimingHandler, WebFontDocumentContext,
+ };
+-pub use font_store::FontTemplates;
++pub use font_store::{FontTemplates, UnloadedFontFace};
+ pub use fonts_traits::*;
+ pub(crate) use glyph::*;
+ pub use glyph::{GlyphInfo, ShapedText, ShapedTextSlice, ShapedTextSlicer, TrailingWhiteSpace};
+diff --git a/components/script/dom/canvas/2d/canvas_state.rs b/components/script/dom/canvas/2d/canvas_state.rs
+index 780024de4e799c395b0e688f5b6c4464a30642f2..414517be9e53d41f5292a649009142b08bc55499 100644
+--- a/components/script/dom/canvas/2d/canvas_state.rs
++++ b/components/script/dom/canvas/2d/canvas_state.rs
+@@ -1713,13 +1713,15 @@ impl CanvasState {
+         }
+         let size = self.font_style().font_size.computed_size().px() as f64;
+ 
+-        let Some((bounds, text_run)) = self.text_with_size(
++        let bounds_and_text_run = self.text_with_size(
+             global_scope,
+             &text.str(),
+             Point2D::new(x, y),
+             size,
+             max_width,
+-        ) else {
++        );
++        global_scope.load_needed_font_faces(cx);
++        let Some((bounds, text_run)) = bounds_and_text_run else {
+             return;
+         };
+         self.send_canvas_command(CanvasCommand::FillText(
+@@ -1762,13 +1764,15 @@ impl CanvasState {
+         }
+         let size = self.font_style().font_size.computed_size().px() as f64;
+ 
+-        let Some((bounds, text_run)) = self.text_with_size(
++        let bounds_and_text_run = self.text_with_size(
+             global_scope,
+             &text.str(),
+             Point2D::new(x, y),
+             size,
+             max_width,
+-        ) else {
++        );
++        global_scope.load_needed_font_faces(cx);
++        let Some((bounds, text_run)) = bounds_and_text_run else {
+             return;
+         };
+         self.send_canvas_command(CanvasCommand::StrokeText(
+@@ -1819,6 +1823,7 @@ impl CanvasState {
+         let ascent = font.horizontal_metrics().ascent.to_f64_px();
+         let descent = font.horizontal_metrics().descent.to_f64_px();
+         let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
++        global.load_needed_font_faces(cx);
+ 
+         let mut total_advance = 0.0;
+         let shaped_runs: Vec<_> = runs
+diff --git a/components/script/dom/css/fontface.rs b/components/script/dom/css/fontface.rs
+index 02db552681acac571aa535dbe748b1583bf46079..c05b608f8f4f5aaec31a84c4d1bd6d03664bccf5 100644
+--- a/components/script/dom/css/fontface.rs
++++ b/components/script/dom/css/fontface.rs
+@@ -3,13 +3,15 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::{Cell, Ref, RefCell};
++use std::sync::Arc;
+ 
+ use cssparser::Parser;
+ use dom_struct::dom_struct;
+ use fonts::{
+-    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate, LowercaseFontFamilyName,
++    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate,
++    LowercaseFontFamilyName, UnloadedFontFace,
+ };
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::domstring::TracedDOMString;
+@@ -77,6 +79,12 @@ pub struct FontFace {
+     #[no_trace]
+     #[conditional_malloc_size_of]
+     css_font_face_rule: DomRefCell<Option<ServoArc<FontFaceRuleInfo>>>,
++
++    /// Tells the font context about this `FontFace` while it is a member of a [`FontFaceSet`] and
++    /// its font has not finished loading, so that using it in layout can start the load.
++    #[no_trace]
++    #[conditional_malloc_size_of]
++    unloaded_font_face: DomRefCell<Option<Arc<UnloadedFontFace>>>,
+ }
+ 
+ /// Given the various font face descriptors, construct the equivalent `@font-face` css rule as a
+@@ -278,6 +286,7 @@ impl FontFace {
+                 status: Cell::new(FontFaceLoadStatus::Error),
+                 template: RefCell::default(),
+                 css_font_face_rule: Default::default(),
++                unloaded_font_face: Default::default(),
+             }),
+             global,
+             proto,
+@@ -306,6 +315,7 @@ impl FontFace {
+             template: RefCell::default(),
+             font_status_promise: font_status_promise.to_traced(),
+             css_font_face_rule: Default::default(),
++            unloaded_font_face: Default::default(),
+         }
+     }
+ 
+@@ -350,6 +360,7 @@ impl FontFace {
+             template: RefCell::default(),
+             font_status_promise: font_status_promise.to_traced(),
+             css_font_face_rule: DomRefCell::new(Some(font_face_rule)),
++            unloaded_font_face: Default::default(),
+         }
+     }
+ 
+@@ -512,13 +523,72 @@ impl FontFace {
+         self.template.borrow().clone()
+     }
+ 
++    /// Let font matching find this `FontFace`, so that using it in layout starts its load. This
++    /// does nothing if the font does not come from a URL or already started loading.
++    pub(super) fn start_waiting_for_use(&self, no_gc: &NoGC) {
++        if self.status.get() != FontFaceLoadStatus::Unloaded || self.urls.borrow().is_none() {
++            return;
++        }
++        let global = self.global();
++        let Ok(font_face_rule) = self.font_face_rule(&global) else {
++            return;
++        };
++
++        self.stop_waiting_for_use();
++        *self.unloaded_font_face.safe_borrow_mut(no_gc) = Some(
++            global
++                .font_context()
++                .add_unloaded_font_face((&font_face_rule).into()),
++        );
++        // Text that has already been laid out may use this font.
++        if let Some(window) = global.downcast::<Window>() {
++            window.Document().dirty_all_nodes_after_font_change(no_gc);
++        }
++    }
++
++    /// Undo [`Self::start_waiting_for_use`]. Returns `true` if font matching knew this `FontFace`.
++    pub(super) fn stop_waiting_for_use(&self) -> bool {
++        let Some(unloaded_font_face) = self.unloaded_font_face.borrow_mut().take() else {
++            return false;
++        };
++        self.global()
++            .font_context()
++            .remove_unloaded_font_face(&unloaded_font_face);
++        true
++    }
++
++    /// Whether layout used this `FontFace`, which has not started loading yet.
++    pub(super) fn is_waiting_for_load(&self) -> bool {
++        self.status.get() == FontFaceLoadStatus::Unloaded &&
++            self.unloaded_font_face
++                .borrow()
++                .as_ref()
++                .is_some_and(|font_face| font_face.is_needed())
++    }
++
++    /// Load this `FontFace` because it is needed to render text.
++    ///
++    /// <https://drafts.csswg.org/css-font-loading/#font-face-load>
++    /// > User agents can initiate font loads on their own, whenever they determine that a given
++    /// > font face is necessary to render something on the page. When this happens, they must act
++    /// > as if they had called the corresponding FontFace’s load() method described here.
++    pub(super) fn load_for_use(&self, cx: &mut JSContext) {
++        // The page did not ask for this font to be loaded, so a failure should not be
++        // reported as an unhandled promise rejection.
++        self.Load(cx).set_promise_is_handled(cx);
++    }
++
+     /// Implements the body of the setter for the descriptor attributes of the [`FontFace`] interface.
+     ///
+     /// <https://drafts.csswg.org/css-font-loading/#fontface-interface>:
+     /// On setting, parse the string according to the grammar for the corresponding @font-face
+     /// descriptor. If it does not match the grammar, throw a SyntaxError; otherwise, set the attribute
+     /// to the serialization of the parsed value.
+-    fn validate_and_set_descriptors(&self, new_descriptors: FontFaceDescriptors) -> ErrorResult {
++    fn validate_and_set_descriptors(
++        &self,
++        cx: &JSContext,
++        new_descriptors: FontFaceDescriptors,
++    ) -> ErrorResult {
+         let global = self.global();
+         let parsed_font_face_rule = parse_font_face_descriptors(
+             &global,
+@@ -529,9 +599,17 @@ impl FontFace {
+ 
+         *self.descriptors.borrow_mut() =
+             serialize_parsed_descriptors(&parsed_font_face_rule.descriptors);
++        self.update_unloaded_font_face(cx);
+         Ok(())
+     }
+ 
++    /// Font matching uses the family and descriptors, so it needs to know when they change.
++    fn update_unloaded_font_face(&self, cx: &JSContext) {
++        if self.unloaded_font_face.borrow().is_some() {
++            self.start_waiting_for_use(cx.no_gc());
++        }
++    }
++
+     pub(crate) fn font_face_rule(&self, global: &GlobalScope) -> Fallible<FontFaceRule> {
+         // TODO: We should not have to parse the descriptors over and over again here.
+         // We can probably store them on the `FontFace` instead.
+@@ -551,11 +629,12 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-family>
+-    fn SetFamily(&self, family_name: DOMString) -> ErrorResult {
+-        let descriptors = self.descriptors.borrow();
++    fn SetFamily(&self, cx: &JSContext, family_name: DOMString) -> ErrorResult {
+         let global = self.global();
+-        let _ = parse_font_face_descriptors(&global, &family_name, None, &descriptors)?;
++        let _ =
++            parse_font_face_descriptors(&global, &family_name, None, &self.descriptors.borrow())?;
+         *self.family_name.borrow_mut() = family_name.traced();
++        self.update_unloaded_font_face(cx);
+         Ok(())
+     }
+ 
+@@ -565,10 +644,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-style>
+-    fn SetStyle(&self, value: DOMString) -> ErrorResult {
++    fn SetStyle(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.style = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-weight>
+@@ -577,10 +656,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-weight>
+-    fn SetWeight(&self, value: DOMString) -> ErrorResult {
++    fn SetWeight(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.weight = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-width>
+@@ -589,10 +668,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-width>
+-    fn SetWidth(&self, value: DOMString) -> ErrorResult {
++    fn SetWidth(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.width = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-unicoderange>
+@@ -601,10 +680,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-unicoderange>
+-    fn SetUnicodeRange(&self, value: DOMString) -> ErrorResult {
++    fn SetUnicodeRange(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.unicode_range = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-featuresettings>
+@@ -613,10 +692,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-featuresettings>
+-    fn SetFeatureSettings(&self, value: DOMString) -> ErrorResult {
++    fn SetFeatureSettings(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.feature_settings = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-variationsettings>
+@@ -625,10 +704,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-variationsettings>
+-    fn SetVariationSettings(&self, value: DOMString) -> ErrorResult {
++    fn SetVariationSettings(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.variation_settings = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-display>
+@@ -637,10 +716,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-display>
+-    fn SetDisplay(&self, value: DOMString) -> ErrorResult {
++    fn SetDisplay(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.display = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-ascentoverride>
+@@ -649,10 +728,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-ascentoverride>
+-    fn SetAscentOverride(&self, value: DOMString) -> ErrorResult {
++    fn SetAscentOverride(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.ascent_override = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-descentoverride>
+@@ -661,10 +740,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-descentoverride>
+-    fn SetDescentOverride(&self, value: DOMString) -> ErrorResult {
++    fn SetDescentOverride(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.descent_override = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-linegapoverride>
+@@ -673,10 +752,10 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-linegapoverride>
+-    fn SetLineGapOverride(&self, value: DOMString) -> ErrorResult {
++    fn SetLineGapOverride(&self, cx: &JSContext, value: DOMString) -> ErrorResult {
+         let mut new_descriptors = self.descriptors.borrow().clone();
+         new_descriptors.line_gap_override = value;
+-        self.validate_and_set_descriptors(new_descriptors)
++        self.validate_and_set_descriptors(cx, new_descriptors)
+     }
+ 
+     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-status>
+diff --git a/components/script/dom/css/fontfaceset.rs b/components/script/dom/css/fontfaceset.rs
+index 297190d83b666ecdba28f7ad2e0943c010a5de6f..8a63d451547cc1909f3dc70d7e79a2e3cbc34269 100644
+--- a/components/script/dom/css/fontfaceset.rs
++++ b/components/script/dom/css/fontfaceset.rs
+@@ -7,7 +7,7 @@ use std::cell::Cell;
+ use cssparser::{Parser, UnicodeRange};
+ use dom_struct::dom_struct;
+ use fonts::{FinishedWebFontLoad, FontFaceRuleInfo};
+-use js::context::JSContext;
++use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+ use layout_api::{QueryMsg, ReflowGoal};
+ use script_bindings::cell::DomRefCell;
+@@ -130,6 +130,7 @@ impl FontFaceSet {
+                 // Fonts loaded from a `@font-face` rule have already been added by the font context
+                 // itself, which also caused the document to be restyled.
+                 let global = self.global();
++                font_face.stop_waiting_for_use();
+                 if let Some((family_name, template)) = font_face.template() {
+                     global
+                         .font_context()
+@@ -152,12 +153,41 @@ impl FontFaceSet {
+                         .safe_borrow_mut(cx.no_gc())
+                         .push(Dom::from_ref(font_face));
+                 }
++                self.stop_waiting_for_use(cx.no_gc(), font_face);
+                 self.maybe_switch_worker_set_to_loaded(cx);
+             },
+             _ => {},
+         }
+     }
+ 
++    /// Stop considering a face in font matching, because it will not provide a font.
++    fn stop_waiting_for_use(&self, no_gc: &NoGC, font_face: &FontFace) {
++        if !font_face.stop_waiting_for_use() {
++            return;
++        }
++        // Text that needed this face may now need another one that has not been loaded.
++        let global = self.global();
++        if global.font_context().has_unloaded_font_faces() &&
++            let Some(window) = global.downcast::<Window>()
++        {
++            window.Document().dirty_all_nodes_after_font_change(no_gc);
++        }
++    }
++
++    /// Loads the script-created faces that turned out to be needed to render text.
++    pub(crate) fn load_needed_font_faces(&self, cx: &mut JSContext) {
++        let needed_font_faces: Vec<DomRoot<FontFace>> = self
++            .set_entries
++            .borrow()
++            .iter()
++            .filter(|font_face| font_face.is_waiting_for_load())
++            .map(|font_face| font_face.as_rooted())
++            .collect();
++        for font_face in needed_font_faces {
++            font_face.load_for_use(cx);
++        }
++    }
++
+     /// Removes a face from the [[LoadingFonts]] list, returning true if it was in the list.
+     fn remove_from_loading_fonts(&self, cx: &mut JSContext, target: &FontFace) -> bool {
+         let mut loading_fonts = self.loading_fonts.safe_borrow_mut(cx.no_gc());
+@@ -321,6 +351,16 @@ impl FontFaceSet {
+         }
+     }
+ 
++    /// Runs any pending layout that may need a face that script has not loaded yet.
++    fn flush_unloaded_font_faces(&self, cx: &mut JSContext) {
++        if let Some(window) = DomRoot::downcast::<Window>(self.global()) &&
++            window.font_context().has_unloaded_font_faces() &&
++            !window.Document().restyle_reason(cx.no_gc()).is_empty()
++        {
++            window.reflow(cx, ReflowGoal::LayoutQuery(QueryMsg::BoxArea));
++        }
++    }
++
+     /// Marks the entries corresponding to removed `@font-face` rules as not [css-connected].
+     ///
+     /// [css-connected]: https://drafts.csswg.org/css-font-loading/#css-connected
+@@ -501,6 +541,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+             // There may be pending style changes that cause new web fonts to start loading,
+             // re-initializing document.fonts.ready.
+             self.flush_author_font_set(cx);
++            self.flush_unloaded_font_faces(cx);
+         }
+         self.promise.borrow().root(cx)
+     }
+@@ -540,6 +581,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+             .safe_borrow_mut(cx.no_gc())
+             .push(Dom::from_ref(font_face));
+         font_face.set_associated_font_face_set(self);
++        font_face.start_waiting_for_use(cx.no_gc());
+ 
+         // Step 4. If font’s status attribute is "loading":
+         // Step 4.1 If the FontFaceSet’s [[LoadingFonts]] list is empty, switch the FontFaceSet to loading.
+@@ -559,6 +601,9 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+ 
+         // Step 2. Let deleted be the result of removing font from the FontFaceSet’s set entries.
+         let deleted = self.delete_face(to_delete);
++        if deleted {
++            self.stop_waiting_for_use(cx.no_gc(), to_delete);
++        }
+ 
+         // Step 3. If font is present in the FontFaceSet’s [[LoadedFonts]], or [[FailedFonts]] lists, remove it.
+         self.loaded_fonts
+@@ -584,6 +629,10 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
+     fn Clear(&self, cx: &mut JSContext) {
+         self.flush_author_font_set(cx);
+ 
++        for font_face in self.set_entries.borrow().iter() {
++            font_face.stop_waiting_for_use();
++        }
++
+         // Step 1. Remove all non-CSS-connected items from the FontFaceSet’s set entries,
+         // its [[LoadedFonts]] list, and its [[FailedFonts]] list.
+         for fonts in [&self.set_entries, &self.loaded_fonts, &self.failed_fonts] {
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 04e6bc774f6ec26bcd45f32fb076d2dd750c7b27..bd8f956494a822f195bc5122b5bff12eacab153b 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -83,6 +83,7 @@ use webgpu_traits::{DeviceLostReason, WebGPUDevice};
+ 
+ use crate::DomTypeHolder;
+ use crate::dom::bindings::codegen::Bindings::BroadcastChannelBinding::BroadcastChannelMethods;
++use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+ use crate::dom::bindings::codegen::Bindings::EventSourceBinding::EventSource_Binding::EventSourceMethods;
+ use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
+ use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
+@@ -549,6 +550,18 @@ impl GlobalScope {
+         }
+     }
+ 
++    /// Loads the script-created `FontFace`s that turned out to be needed to render text.
++    pub(crate) fn load_needed_font_faces(&self, cx: &mut JSContext) {
++        if !self.font_context().take_has_newly_needed_font_faces() {
++            return;
++        }
++        if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
++            worker.Fonts(cx).load_needed_font_faces(cx);
++        } else if let Some(window) = self.downcast::<Window>() {
++            window.Document().Fonts(cx).load_needed_font_faces(cx);
++        }
++    }
++
+     /// The container that identifies this global as a service worker client.
+     pub(crate) fn service_worker_container(
+         &self,
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 249428f641bfb38072d10f51d15c20b7b0ae5587..74052193cff62c79d0d4b3c69dda03830fe3d720 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2998,6 +2998,7 @@ impl Window {
+         }
+ 
+         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
++        self.upcast::<GlobalScope>().load_needed_font_faces(cx);
+ 
+         self.handle_pending_images_post_reflow(
+             cx,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 1012040aa0f4e5c9478f1287e12aad618f85e9a0..6f59cd21d460522ff285a82f06f37cdcbd5f6d01 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -669,7 +669,20 @@ DOMInterfaces = {
+ 
+ 'FontFace': {
+     'cx': ['Load'],
+-    'cx_no_gc': ['Loaded'],
++    'cx_no_gc': [
++        'Loaded',
++        'SetFamily',
++        'SetStyle',
++        'SetWeight',
++        'SetWidth',
++        'SetUnicodeRange',
++        'SetFeatureSettings',
++        'SetVariationSettings',
++        'SetDisplay',
++        'SetAscentOverride',
++        'SetDescentOverride',
++        'SetLineGapOverride',
++    ],
+ },
+ 
+ 'FontFaceSet': {
+diff --git a/components/shared/fonts/font_template.rs b/components/shared/fonts/font_template.rs
+index 5d900a0b304f5340d0e6bc2a3a98165c0b759e50..1492244d3a466ff6e87c7d92321ae57fc56cc970 100644
+--- a/components/shared/fonts/font_template.rs
++++ b/components/shared/fonts/font_template.rs
+@@ -115,7 +115,7 @@ impl FontTemplateDescriptor {
+     /// The smaller the score, the better the fonts match. 0 indicates an exact match. This must
+     /// be commutative (distance(A, B) == distance(B, A)).
+     #[inline]
+-    fn distance_from(&self, target: &FontDescriptor) -> f32 {
++    pub fn distance_from(&self, target: &FontDescriptor) -> f32 {
+         let width_distance = target.width.match_distance(&self.width);
+         let style_distance = target.style.match_distance(&self.style);
+         let weight_distance = target.weight.match_distance(&self.weight);

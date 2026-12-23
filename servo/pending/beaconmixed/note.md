@@ -1,0 +1,1 @@
+**Return false from `sendBeacon()` for mixed content.** The network blocks an `http:` beacon from an `https:` page, but Servo still returned `true`. The Beacon specification says to return `true` here, while Chromium, Firefox and Safari all return `false`. [Measurements and limits](notes/small-timeout-gaps.md).
