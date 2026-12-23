@@ -16,7 +16,7 @@ The Fetch, HTML and Service Worker specifications could not be reached while wri
 `embedderpolicy` and `credentialless` apply the policy to subresources and to cached responses. They do not:
 
 * check the policy of a frame or a dedicated worker against that of its parent
-* check `Cross-Origin-Resource-Policy` on navigations
+* check `Cross-Origin-Resource-Policy` on navigations, which [`navigationcorp`](pending-assertion-losses.md) adds
 * read `Cross-Origin-Embedder-Policy-Report-Only`, or send any report
 
 Servo does not have `crossOriginIsolated`, so an incomplete policy does not unlock anything.
