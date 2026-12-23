@@ -1,10 +1,10 @@
 # Service worker cache and fetch events
 
-Stages 1038–1045 add the `Cache` methods and stages 1046–1056 let a service worker answer navigations and subresource requests. They build on the [lifecycle stages](service-worker-lifecycle.md). The patches come from [#284](https://github.com/jonathanKingston/browser-engine-experiments/pull/284).
+Stages 1040–1047 add the `Cache` methods and stages 1048–1058 let a service worker answer navigations and subresource requests. They build on the [lifecycle stages](service-worker-lifecycle.md). The patches come from [#284](https://github.com/jonathanKingston/browser-engine-experiments/pull/284).
 
 ## Comparison
 
-Three release builds ran the 1,587 pages used for stage 919 on Linux x86_64 with four processes. All three were built on stage 936, before stages 937–1037 landed, so each saved pair records its original source trees. No build crashed.
+Three release builds ran the 1,587 pages used for stage 919 on Linux x86_64 with four processes. All three were built on stage 936, before stages 937–1039 landed, so each saved pair records its original source trees. No build crashed.
 
 | Build | Pages passing | Assertions passing | Timeouts |
 |---|---:|---:|---:|
@@ -19,7 +19,7 @@ The 139 pages with a changed page result, a changed harness status or a lost ass
 
 ## With later stages underneath
 
-The same 19 patches on top of stage 1031 (`rtcdatachannels`) then [ran the same pages](../results/batches/workerfetchbody-after-rtcdatachannels.json.gz). The six mask stages, 1032–1037, landed after that run and are not in it. It passed 1,002 pages and 14,449 assertions, with 95 timeouts and no crash. The eight pages that differed from the older build ran three more times on both, with a new browser for every page. Neither of the two pages lost in the full run fails there. `streams/idlharness.any.serviceworker.html` and `readable-streams/from.any.serviceworker.html` pass only on that build, and three pages no longer time out.
+The same 19 patches on top of stage 1031 (`rtcdatachannels`) then [ran the same pages](../results/batches/workerfetchbody-after-rtcdatachannels.json.gz). Stages 1032–1039, for masks and WebRTC, landed after that run and are not in it. It passed 1,002 pages and 14,449 assertions, with 95 timeouts and no crash. The eight pages that differed from the older build ran three more times on both, with a new browser for every page. Neither of the two pages lost in the full run fails there. `streams/idlharness.any.serviceworker.html` and `readable-streams/from.any.serviceworker.html` pass only on that build, and three pages no longer time out.
 
 The WebTransport server that the runner now starts needs IPv6, which this machine lacks, so this run used the runner from before that change.
 

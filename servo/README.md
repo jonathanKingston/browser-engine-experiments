@@ -1118,25 +1118,27 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1035. **Don't clip masked contents with the mask again.** WebRender forgets a stacking context's clips when it has opacity or a blend mode, then panics on an image mask it can only apply to a whole surface. The window hung on markup as plain as an `overflow: hidden` box around an element with `opacity` and a gradient mask or `polygon()` clip path. Only the masked element's own stacking context now applies the mask.
 1036. **Treat an opaque mask as a rectangular clip.** A color or gradient that is opaque over the whole mask needs no SVG image or extra surface. Text keeps its subpixel antialiasing and a backdrop filter on the same element still sees the page. A partly transparent mask on an element with a backdrop filter still needs `backdroproot`.
 1037. **Take a screenshot when an image stalls.** The readiness check waited for every image that layout had requested, with no limit, so a server that stalls also stalled the screenshot. Stop waiting after three seconds. Rasterization still has no limit.
-1038. **Deny Cache Storage to opaque origins.** They have no storage key, so `has()`, `open()` and `delete()` reject with a `SecurityError`.
-1039. **Keep the URL list of a fetched `Response`.** Derive `redirected` from it, so that `clone()` keeps the value.
-1040. **Keep the internal response of an opaque `Response`.** Script still cannot read it, but it can be stored or used to answer a fetch.
-1041. **Implement `Cache.put()` and `Cache.delete()`.** The storage thread checks a whole batch before it changes anything.
-1042. **Implement `Cache.match()` and `Cache.matchAll()`.** Stored bodies are shared with the storage thread rather than copied.
-1043. **Implement `CacheStorage.match()`.** Look through the caches in the order they were made, or only through the named one.
-1044. **Implement `Cache.add()` and `Cache.addAll()`.** Store the responses together once every body has arrived.
-1045. **Leave a stream locked after reading all its bytes.** Releasing the reader let script read a body that `Response.text()` or `Cache.put()` had already used. [Measurements and remaining losses](notes/service-worker-cache-and-fetch.md).
-1046. **Bypass service workers for `importScripts()` in a service worker.** The worker is blocked during the import, so it could never answer its own fetch event.
-1047. **Send a service worker the whole request and accept a whole response.** Tell a fallback to the network from a network error.
-1048. **Add the `FetchEvent` interface.** Leave out `preloadResponse` and `replacesClientId` until there is something to return.
-1049. **Dispatch fetch events and accept a response from `respondWith()`.** Every fetch gets an answer, including when the event is canceled or the worker exits.
-1050. **Connect service worker managers to the network through the constellation.** A content process can no longer pose as the manager of another origin.
-1051. **Tell the network the service worker registrations of each origin.** It can then match a navigation to the longest scope without asking the manager.
-1052. **Let service workers handle navigations.** Check each redirect hop, and wait only for a worker that listens for fetch events.
-1053. **Set the controller of a document in the scope of a service worker.** It is set before parsing starts, so the first script can see it.
-1054. **Let the controller of a document handle its subresources.** Pages without a controller that listens for fetch events do not wait.
-1055. **Answer the fetches of a service worker that has crashed.** Requests in progress fail, and later ones use the network.
-1056. **Send requests with a body to the network instead of a service worker.** The worker cannot see the body yet, so `fetch(event.request)` would send a form submission without its data. [Measurements and remaining losses](notes/service-worker-cache-and-fetch.md).
+1038. **Hide local addresses from WebRTC candidates.** Give each candidate a random multicast DNS name and look up those of other peers. Without this, any page can read the address of the machine. Only the `rtc` backend does this.
+1039. **Enable WebRTC with the other experimental features.** Turn on `dom_webrtc_enabled` in the configuration that the runs use. It stays off by default, and so do transceivers.
+1040. **Deny Cache Storage to opaque origins.** They have no storage key, so `has()`, `open()` and `delete()` reject with a `SecurityError`.
+1041. **Keep the URL list of a fetched `Response`.** Derive `redirected` from it, so that `clone()` keeps the value.
+1042. **Keep the internal response of an opaque `Response`.** Script still cannot read it, but it can be stored or used to answer a fetch.
+1043. **Implement `Cache.put()` and `Cache.delete()`.** The storage thread checks a whole batch before it changes anything.
+1044. **Implement `Cache.match()` and `Cache.matchAll()`.** Stored bodies are shared with the storage thread rather than copied.
+1045. **Implement `CacheStorage.match()`.** Look through the caches in the order they were made, or only through the named one.
+1046. **Implement `Cache.add()` and `Cache.addAll()`.** Store the responses together once every body has arrived.
+1047. **Leave a stream locked after reading all its bytes.** Releasing the reader let script read a body that `Response.text()` or `Cache.put()` had already used. [Measurements and remaining losses](notes/service-worker-cache-and-fetch.md).
+1048. **Bypass service workers for `importScripts()` in a service worker.** The worker is blocked during the import, so it could never answer its own fetch event.
+1049. **Send a service worker the whole request and accept a whole response.** Tell a fallback to the network from a network error.
+1050. **Add the `FetchEvent` interface.** Leave out `preloadResponse` and `replacesClientId` until there is something to return.
+1051. **Dispatch fetch events and accept a response from `respondWith()`.** Every fetch gets an answer, including when the event is canceled or the worker exits.
+1052. **Connect service worker managers to the network through the constellation.** A content process can no longer pose as the manager of another origin.
+1053. **Tell the network the service worker registrations of each origin.** It can then match a navigation to the longest scope without asking the manager.
+1054. **Let service workers handle navigations.** Check each redirect hop, and wait only for a worker that listens for fetch events.
+1055. **Set the controller of a document in the scope of a service worker.** It is set before parsing starts, so the first script can see it.
+1056. **Let the controller of a document handle its subresources.** Pages without a controller that listens for fetch events do not wait.
+1057. **Answer the fetches of a service worker that has crashed.** Requests in progress fail, and later ones use the network.
+1058. **Send requests with a body to the network instead of a service worker.** The worker cannot see the body yet, so `fetch(event.request)` would send a form submission without its data. [Measurements and remaining losses](notes/service-worker-cache-and-fetch.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
