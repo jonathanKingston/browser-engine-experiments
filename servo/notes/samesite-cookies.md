@@ -71,6 +71,8 @@ A compromised process can lie about each. It could already ask for the cookies o
 
 ## Measurements
 
+These numbers are from the end of stage 1299. The entries now stand on `storageaccessdefault`, after stage 1504, and are being measured again there.
+
 Each entry was compared on the same 1,701 pages on Linux, just after `cookiecontext`, so without the blocking of third-party cookies. The pages cover cookies, Cookie Store, fetch, service workers, workers, navigation, history, forms, WebSockets, XHR, beacons, storage access, Content Security Policy and WebDriver.
 
 | Build | Pages passed | Assertions passed |

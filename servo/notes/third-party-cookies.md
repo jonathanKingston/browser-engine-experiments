@@ -9,6 +9,7 @@ Servo withholds cookies from third-party contexts. The preference `network_third
 | `thirdpartycookies` | Withholds all other cookies from third-party contexts. |
 | `storageaccesspermission` | Adds the `storage-access` permission. |
 | `storageaccesscookies` | Gives a frame its cookies back through the Storage Access API. |
+| `storageaccessdefault` | Turns that API on by default. |
 
 They need `storagekeysites` and the entries it stands on, which record the sites of a document's ancestors.
 
@@ -23,7 +24,8 @@ The rule is the one that `storagekeysites` uses for storage. A use of cookies is
 - A popup is a top-level document, whoever opens it.
 - An `about:blank` or `srcdoc` frame has the origin and the ancestors of a child of its creator.
 - A document with an opaque origin, such as a sandboxed frame, has no site in common with anything. Its requests are third-party.
-- A worker has the context of its owner.
+- A worker has the context of its owner. That includes a service worker that passes on a navigation with `fetch(event.request)`.
+- A navigation preload request has the context of the new document.
 
 `document.cookie`, `CookieStore`, HTTP requests, `Set-Cookie` headers and WebSocket handshakes all follow this. `cookieStore.set()` rejects in a context where the cookie would be ignored. The embedder's own cookie calls count as top-level.
 
@@ -62,7 +64,51 @@ A document keeps the access when it navigates itself within its origin. The spec
 
 The permission belongs to the pair of top-level and embedded site. A page that queries it sees `prompt` instead of `denied`, as the specification asks. Like Servo's other permissions, it is not saved and is not shared between script threads. A new document in the same thread does find it, which other permissions don't do yet.
 
-`dom_storage_access_enabled` still turns the API itself on. It is off by default and on in the experimental configuration.
+### On by default
+
+`storageaccessdefault` turns the API on in the default configuration, because cookies are withheld there. `dom_storage_access_enabled` still turns it off. Then a frame has no way to ask, and stays without its unpartitioned cookies.
+
+- Servoshell on the desktop opens a dialog with the origin of the frame and the buttons Allow and Deny. The page waits for the answer.
+- An embedder that doesn't implement `request_permission` refuses, because an unanswered request is a refusal. Headless, Android and OpenHarmony servoshell do that.
+- With the blocking preference off, the methods resolve without a question, because nothing is withheld. A user who turns only that off gets no dialogs.
+
+[`storage-access.py`](../cookies/storage-access.py) checks this without the experimental features that WPT always enables. It covers a granted, denied and unanswered request, no click, sandboxed frames with and without the token, an insecure page, and blocking turned off. All eight cases pass with one content process and with several. The dialog was tried by hand on a virtual display, with both answers in both modes.
+
+## Results
+
+These numbers are from stage 1299. The entries have since moved to the end of the service worker entries on stage 1504, and are being measured again there.
+
+All 3,372 pages of these directories, the sandboxing pages included, ran on three builds of stage 1299 with one content process:
+
+| Directory | Before | `cookiecontext` | All entries | All, preference off |
+|---|---:|---:|---:|---:|
+| `/storage-access-api/` | 81 | 81 | 120 | 109 |
+| `/cookies/` | 1,113 | 1,113 | 1,114 | 1,113 |
+| `/cookiestore/` | 635 | 635 | 635 | 635 |
+| `/service-workers/` | 2,932 | 2,932 | 2,936 | 2,935 |
+| `/fetch/` | 11,986 | 11,985 | 11,984 | 11,984 |
+| `/websockets/` | 1,694 | 1,693 | 1,692 | 1,694 |
+| `/html/anonymous-iframe/` | 25 | 25 | 25 | 25 |
+| All pages | 21,621 | 21,619 | 21,663 | 21,653 |
+
+The numbers are passing assertions. "Before" is `partitionedworkers`. Between `cookiecontext` and all entries, 51 are gained and 7 lost. Of these, 44 gains and three losses are due to the entries:
+
+- 39 gains are in `/storage-access-api/`, three in `/cookies/`, one is the third-party part of the service worker page for partitioned cookies, and one is a page that sets the `storage-access` permission.
+- All three losses expect a cookie on another site to be stored, which is what blocking stops. Two are the `;domain=not-web-platform.test` cases of `/cookies/prefix/__secure.header.https.html`, and one is `/websockets/cookies/cross-origin-cookie-set.html`.
+
+The other changes come and go. `clients-get`, `clients-get-cross-origin`, `performance-timeline`, `send-redirect`, `redirect-keepalive`, the duplicate header pages, a `require-corp` shared worker case and the three `stale-while-revalidate` pages fail in some runs of the build without the entries too. In the last three, the server counts the second request before its response is in the cache. `h1-parsing` and a back/forward cache page with a WebSocket each failed once, and passed on every build in three repeats. `waiting` failed once on the first build, and passed four repeats.
+
+With the preference off, the gains in `/storage-access-api/` come from the permission, which WebDriver can now set. No loss there is due to the entries.
+
+Most of what still fails in `/storage-access-api/` needs access to other stores or the Storage Access Headers. Four assertions need `PermissionStatus.name`, which Servo does not have for any permission.
+
+With several content processes, the 404 pages of [the multiprocess check](multiprocess.md#checking-a-batch) gave the same results in the second of two runs. In the first, `update-not-allowed` timed out. The `/storage-access-api/` and `/cookies/` pages match one process. Nine `/cookiestore/` pages time out at a cookie without a name, and do so without the entries as well. That is the known [upstream bug](multiprocess.md).
+
+### The local page
+
+[`third-party-cookies.sub.https.html`](../cookies/third-party-cookies.sub.https.html) checks what WPT misses: nested frames, redirects through another site, `about:blank` and sandboxed frames, workers, the limit for each partition, and WebSockets. All 13 checks pass, with one content process and with several. Without the entries, or with the preference off, 12 fail, because they expect blocking.
+
+To run it, copy the directory to `cookies/local` in a separate WPT checkout, and run `/cookies/local/third-party-cookies.sub.https.html` there with a new manifest. The pinned manifest doesn't have it.
 
 ## What a compromised content process can do
 
@@ -72,7 +118,7 @@ Closing that needs a separate channel for each content process, with the sites i
 
 ## Limits
 
-- Until `samesitecookies` lands, `SameSite` is not enforced, so a cookie with both `SameSite=Lax` and `Partitioned` is stored from a third-party frame. [That entry](samesite-cookies.md) refuses it.
+- Until the pending [`SameSite` entries](samesite-cookies.md) land, `SameSite` is not enforced, and a cookie with `SameSite=Lax` that also has `Partitioned` is stored from a third-party frame. With them, storage access only gives back cookies with `SameSite=None`.
 - The HTTP cache is not partitioned by this, and HTTP authentication is still sent.
 - The limit of 10 KiB for each partition that the `Partitioned` draft suggests is missing.
 - `cookieEnabled` stays true in a third-party frame, because partitioned cookies work there.
