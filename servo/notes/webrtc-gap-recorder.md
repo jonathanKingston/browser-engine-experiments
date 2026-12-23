@@ -6,7 +6,7 @@ Most of the pages do not need a recording. Many check `isTypeSupported` first an
 
 ## Results
 
-The runs use the `rtcenable` build, which has WebRTC on, on Linux x86_64 with the dummy media backend. The baseline has the same counts as the [saved comparison](../pending/rtcenable/focused.json.gz).
+The runs use the `rtcenable` build, which has WebRTC on, on Linux x86_64 with the dummy media backend. The baseline has the same counts as the [saved comparison](../results/focused/rtcenable.json.gz).
 
 | Build | Pages | Assertions | Errors | Timeouts |
 | --- | ---: | ---: | ---: | ---: |
@@ -176,11 +176,9 @@ python3 - <<'PY'
 import sys
 sys.path.insert(0, "scripts")
 import gzip, json
-report = json.loads(gzip.open("servo/pending/rtcenable/focused.json.gz").read())
+report = json.loads(gzip.open("servo/results/focused/rtcenable.json.gz").read())
 rows = {**report["before"], **report["changed"]}
 print("\n".join(f"/{url}" for url in sorted(rows) if url.startswith("mediacapture-record/")))
 PY
 python3 scripts/servo_peers.py --missing either | grep mediacapture-record
 ```
-
-Once #298 lands, the report is at `servo/results/focused/rtcenable.json.gz`.
