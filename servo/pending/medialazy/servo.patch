@@ -1,0 +1,207 @@
+Subject: [PATCH] servo: Defer lazy audio and video until they are near the viewport
+
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 05eb9a9eb530d17803f10c45069a52a52ad7cf48..50e6e79547e6749cd2bf9d928a8185edaa078594 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -170,6 +170,7 @@ use crate::dom::html::htmllegendelement::HTMLLegendElement;
+ use crate::dom::html::htmllielement::HTMLLIElement;
+ use crate::dom::html::htmllinkelement::HTMLLinkElement;
+ use crate::dom::html::htmlmarqueeelement::HTMLMarqueeElement;
++use crate::dom::html::htmlmediaelement::HTMLMediaElement;
+ use crate::dom::html::htmlobjectelement::HTMLObjectElement;
+ use crate::dom::html::htmlolistelement::HTMLOListElement;
+ use crate::dom::html::htmloptgroupelement::HTMLOptGroupElement;
+@@ -2003,6 +2004,8 @@ impl Element {
+             iframe.has_lazy_load_resumption_steps()
+         } else if let Some(image) = self.downcast::<HTMLImageElement>() {
+             image.has_lazy_load_resumption_steps()
++        } else if let Some(media) = self.downcast::<HTMLMediaElement>() {
++            media.has_lazy_load_resumption_steps()
+         } else {
+             false
+         }
+@@ -2015,6 +2018,8 @@ impl Element {
+             iframe.resume_lazy_load(cx);
+         } else if let Some(image) = self.downcast::<HTMLImageElement>() {
+             image.resume_lazy_load(cx);
++        } else if let Some(media) = self.downcast::<HTMLMediaElement>() {
++            media.resume_lazy_load(cx);
+         }
+     }
+ 
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index dec3a8d932e6a6d0b3a5f14a94359d1ec8488c76..a9d950f5fefb38e99dbfeb850f8d7d7b81a5a4ca 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -193,6 +193,11 @@ pub(crate) struct HTMLMediaElement {
+     autoplaying: Cell<bool>,
+     /// <https://html.spec.whatwg.org/multipage/#delaying-the-load-event-flag>
+     delaying_the_load_event_flag: DomRefCell<Option<LoadBlocker>>,
++    /// The base URL that the resource selection algorithm continues with once this element, whose
++    /// load was deferred, may load.
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    #[no_trace]
++    lazy_load_resumption_base_url: DomRefCell<Option<ServoUrl>>,
+     /// <https://html.spec.whatwg.org/multipage/#list-of-pending-play-promises>
+     pending_play_promises: DomRefCell<Vec<TracedPromise>>,
+     /// Play promises which are soon to be fulfilled by a queued task.
+@@ -414,6 +419,7 @@ impl HTMLMediaElement {
+             // FIXME(nox): Why is this initialised to true?
+             autoplaying: Cell::new(true),
+             delaying_the_load_event_flag: Default::default(),
++            lazy_load_resumption_base_url: Default::default(),
+             pending_play_promises: Default::default(),
+             in_flight_play_promises_queue: Default::default(),
+             player: Default::default(),
+@@ -1184,6 +1190,9 @@ impl HTMLMediaElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
+     fn invoke_resource_selection_algorithm(&self, cx: &mut JSContext) {
++        // A load deferred by an earlier run must not resume beside this one.
++        self.cancel_lazy_load(cx.no_gc());
++
+         // Step 1. Set the element's networkState attribute to the NETWORK_NO_SOURCE value.
+         self.network_state.set(NetworkState::NoSource);
+ 
+@@ -1214,7 +1223,12 @@ impl HTMLMediaElement {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
+-    fn resource_selection_algorithm_sync(&self, cx: &mut JSContext, base_url: ServoUrl) {
++    fn resource_selection_algorithm_sync(
++        &self,
++        cx: &mut JSContext,
++        base_url: ServoUrl,
++        resumed_from_lazy_load: bool,
++    ) {
+         enum Mode {
+             Object,
+             Attribute(String),
+@@ -1257,6 +1271,18 @@ impl HTMLMediaElement {
+             return;
+         };
+ 
++        // A lazy loading element waits here, without delaying the load event, until it comes near
++        // the viewport or its loading attribute leaves the Lazy state.
++        if !resumed_from_lazy_load && self.upcast::<Element>().will_lazy_load_element_steps() {
++            *self
++                .lazy_load_resumption_base_url
++                .safe_borrow_mut(cx.no_gc()) = Some(base_url);
++            self.owner_document()
++                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
++            self.delay_load_event(cx, false);
++            return;
++        }
++
+         // Step 5. If the media element's blocked-on-parser flag is false, then populate the list
+         // of pending text tracks.
+         //
+@@ -1296,6 +1322,36 @@ impl HTMLMediaElement {
+         }
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    pub(crate) fn has_lazy_load_resumption_steps(&self) -> bool {
++        self.lazy_load_resumption_base_url.borrow().is_some()
++    }
++
++    /// Run and clear this media element's lazy load resumption steps, if it has any.
++    /// <https://html.spec.whatwg.org/multipage/#lazy-load-resumption-steps>
++    pub(crate) fn resume_lazy_load(&self, cx: &mut JSContext) {
++        let Some(base_url) = self
++            .lazy_load_resumption_base_url
++            .safe_borrow_mut(cx.no_gc())
++            .take()
++        else {
++            return;
++        };
++        self.resource_selection_algorithm_sync(cx, base_url, true);
++    }
++
++    /// Clear this media element's lazy load resumption steps without running them.
++    fn cancel_lazy_load(&self, no_gc: &NoGC) {
++        let deferred_base_url = self
++            .lazy_load_resumption_base_url
++            .safe_borrow_mut(no_gc)
++            .take();
++        if deferred_base_url.is_some() {
++            self.owner_document()
++                .stop_intersection_observing_a_lazy_loading_element(no_gc, self.upcast());
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
+     fn load_from_src_object(&self, cx: &JSContext) {
+         self.load_state.set(LoadState::LoadingFromSrcObject);
+@@ -3462,6 +3518,20 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+     // https://html.spec.whatwg.org/multipage/#dom-media-controls
+     make_bool_setter!(SetControls, "controls");
+ 
++    // https://html.spec.whatwg.org/multipage/#dom-media-loading
++    make_enumerated_getter!(
++        Loading,
++        "loading",
++        "lazy" | "eager",
++        // <https://html.spec.whatwg.org/multipage/#lazy-loading-attribute>
++        // > The attribute's missing value default and invalid value default are both the Eager state.
++        missing => "eager",
++        invalid => "eager"
++    );
++
++    // https://html.spec.whatwg.org/multipage/#dom-media-loading
++    make_setter!(SetLoading, "loading");
++
+     // https://html.spec.whatwg.org/multipage/#dom-media-src
+     make_url_getter!(Src, "src");
+ 
+@@ -3909,6 +3979,12 @@ impl VirtualMethods for HTMLMediaElement {
+             local_name!("autoplay") | local_name!("loop") => {
+                 self.update_keep_alive();
+             },
++            local_name!("loading") => {
++                // Leaving the Lazy state resumes a deferred load.
++                if mutation.is_removal() || !attr.value().eq_ignore_ascii_case("lazy") {
++                    self.resume_lazy_load(cx);
++                }
++            },
+             local_name!("controls") => {
+                 if mutation.new_value(attr).is_some() {
+                     self.render_controls(cx);
+@@ -3962,6 +4038,13 @@ impl VirtualMethods for HTMLMediaElement {
+         old_doc.unregister_active_media_element(self);
+         self.update_keep_alive();
+ 
++        // The old document's observer would not see the element in its new document.
++        if self.has_lazy_load_resumption_steps() {
++            old_doc.stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), self.upcast());
++            self.owner_document()
++                .start_intersection_observing_a_lazy_loading_element(cx, self.upcast());
++        }
++
+         // Note that media control id should be adopting between documents so "privileged"
+         // document.servoGetMediaControls(id) API is keeping access to the whitelist of media
+         // controls identifiers.
+@@ -4022,7 +4105,7 @@ impl MicrotaskRunnable for MediaElementMicrotask {
+                 ref base_url,
+             } => {
+                 if generation_id == elem.generation_id.get() {
+-                    elem.resource_selection_algorithm_sync(cx, base_url.clone());
++                    elem.resource_selection_algorithm_sync(cx, base_url.clone(), false);
+                 }
+             },
+             // https://html.spec.whatwg.org/multipage/#playing-the-media-resource:remove-an-element-from-a-document
+diff --git a/components/script_bindings/webidls/HTMLMediaElement.webidl b/components/script_bindings/webidls/HTMLMediaElement.webidl
+index 7ceae06f151059537e6f1c4e7991660708893786..f9856244bdba5e500d0a1dcc43218c49a2a52526 100644
+--- a/components/script_bindings/webidls/HTMLMediaElement.webidl
++++ b/components/script_bindings/webidls/HTMLMediaElement.webidl
+@@ -58,6 +58,9 @@ interface HTMLMediaElement : HTMLElement {
+   attribute boolean muted;
+   [CEReactions] attribute boolean defaultMuted;
+ 
++  // lazy loading
++  [CEReactions] attribute DOMString loading;
++
+   // tracks
+   readonly attribute AudioTrackList audioTracks;
+   readonly attribute VideoTrackList videoTracks;
