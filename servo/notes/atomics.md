@@ -2,7 +2,9 @@
 
 Servo turned off SpiderMonkey's `sharedMemoryAndAtomics` realm option, which hides `Atomics` as well as `SharedArrayBuffer`. JavaScript always has `Atomics`. Only the `SharedArrayBuffer` constructor depends on cross-origin isolation. The entries `sharedviews`, `waitasynctimeout` and `atomics` share one matched pair, saved with `atomics`, against `rtcdatachannels`. `legacyregexp` has its own pair against `atomics`. All builds ran on Ubuntu 24.04 x86_64 with the dummy media backend.
 
-Not measured yet. The matched pair is still running.
+The three shared memory entries gain 136 of 6,971 pages and lose none. That is all 108 `Atomics` pages Chrome and Safari passed, and 28 others in encoding, compression, WebAssembly, Web Crypto, web audio, structured cloning and navigation. By assertion they gain 492. Three assertions in `html/cross-origin-opener-policy/resource-popup.https.html` were lost. That page gives a different mix on nearly every run, on both builds. The URLs are the 232 test262 pages from the dashboard, every page that mentions shared memory or isolation, the directories for workers, messaging, isolation, WebAssembly, encoding and binary data, and a sample of the rest.
+
+The `legacyregexp` pair is still running.
 
 ## Shared memory
 
@@ -11,6 +13,7 @@ The realm option also lets `WebAssembly.Memory({shared: true})` create shared me
 * `SharedArrayBuffer` stays undefined in windows, frames and workers. Script can still reach the constructor through `memory.buffer.constructor`.
 * Shared memory cannot leave its agent. The structured clone policy still refuses it, so `postMessage()` to a worker, frame, port or broadcast channel throws `DataCloneError`, as do `structuredClone()` and `history.pushState()`. No second thread can write to it, so it does not make a precise timer.
 * mozjs panics when it borrows a view on shared memory. The bindings now throw a `TypeError` first, as Web IDL requires unless the type has `[AllowShared]`. IndexedDB keys use a separate path and report `DataError`.
+* `XMLHttpRequest.send()` turns a bare `SharedArrayBuffer` into the string `[object SharedArrayBuffer]`, where WPT expects a `TypeError`. A view throws.
 * `TextEncoder.encodeInto()` accepts shared memory. `TextDecoder`, `TextDecoderStream` and WebGL should too, but their IDL does not say so yet and they throw.
 * mozjs passes no callback for delayed tasks, and `Atomics.waitAsync()` with a timeout would have called a null pointer. Servo now installs one that uses the event loop's timers.
 * `Atomics.wait()` throws in workers as well as windows. Dedicated and shared workers should be allowed to block. With no way to share memory between agents, waiting there could only time out.
