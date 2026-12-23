@@ -11,29 +11,56 @@ import sys
 import tempfile
 import textwrap
 
-from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_PATHS,
+from setup import (BLITZ, CACHE, DATA, PINS, ROOT, TABLES, WPT, WPT_SUITES,
                    affected, cached, check_wpt, checkout, git)
 
 # This URL never returned in the full run. Keep it visible as SKIP at every stage.
 FULL_QUARANTINE = "webidl/ecmascript-binding/es-exceptions/exceptions.html"
 
 
+def patch_stylo(engine, patch):
+    """Use the locked crate in a disposable Cargo path override."""
+    host = subprocess.check_output(["rustc", "--print", "host-tuple"], cwd=engine, text=True)
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host.strip()],
+        cwd=engine)
+    packages = [p for p in json.loads(metadata)["packages"] if p["name"] == "stylo"]
+    if len(packages) != 1 or packages[0]["version"] != patch["stylo"]:
+        raise SystemExit("Stylo version changed. Review the calc-size patches before replaying.")
+    stylo = engine.parent / "stylo"
+    shutil.copytree(Path(packages[0]["manifest_path"]).parent, stylo / "style")
+    git(stylo, "init", "-q")
+    git(stylo, "apply", "--whitespace=error-all", str(ROOT / "stylo/patches" / patch["file"]))
+    # Cargo discovers this from the Blitz checkout, including for Clippy and --apply-only.
+    config = engine.parent / ".cargo"
+    config.mkdir()
+    (config / "config.toml").write_text('paths = ["stylo/style"]\n')
+
+
+def apply_patch(engine, patch, tracked):
+    file = DATA / "patches" / patch["file"]
+    print(f"Applying {file.name}", flush=True)
+    git(engine, "apply", "--index", "--whitespace=error-all", str(file))
+    git(engine, "diff", "--cached", "--check")
+    tree = git(engine, "write-tree")
+    if not tracked and tree != patch["tree"]:
+        raise SystemExit(f"Unexpected tree for {file.name}: {tree}")
+    return tree
+
+
 def stages(engine, tracked):
     yield "upstream"
+    # The new Stylo enum variants and the matching Blitz conversions build together.
+    patch_stylo(engine, PINS["calc_size"])
+    print("calc_size", apply_patch(engine, PINS["calc_size"], tracked), flush=True)
     for patch in PINS["patches"]:
-        file = DATA / "patches" / patch["file"]
-        print(f"Applying {file.name}", flush=True)
-        git(engine, "apply", "--index", "--whitespace=error-all", str(file))
-        git(engine, "diff", "--cached", "--check")
-        tree = git(engine, "write-tree")
-        if not tracked and tree != patch["tree"]:
-            raise SystemExit(f"Unexpected tree for {file.name}: {tree}")
+        apply_patch(engine, patch, tracked)
         yield patch["stage"]
 
 
 def suites_for(name):
-    if name == "wpt":
-        return {"wpt": WPT_PATHS}
+    if name in WPT_SUITES:
+        return {name: WPT_SUITES[name]}
     if name == "affected":
         return {"affected": affected()}
     samples = {"tables": TABLES, "related": (DATA / "related.txt").read_text().splitlines()}
@@ -76,7 +103,7 @@ def replay(args, out, work):
             print(name, git(engine, "write-tree"))
         return
 
-    full = args.suite == "wpt"
+    full = args.suite in WPT_SUITES
     cache = "wpt-full" if full else "wpt"
     wpt = args.wpt_dir.resolve() if args.wpt_dir else cached(cache, WPT, revision)
     check_wpt(wpt, revision, full=full)
@@ -88,18 +115,19 @@ def replay(args, out, work):
     suites = suites_for(args.suite)
     meta = {"blitz": base, "wpt": revision, "platform": platform.platform(),
             "rust": subprocess.check_output(["rustc", "-V"], text=True, cwd=engine).strip(),
-            "trees": {}, "suites": suites, "renderer": "vello-cpu"}
+            "calc_size": PINS["calc_size"], "trees": {}, "suites": suites, "renderer": "vello-cpu"}
     runner = [str(CACHE / "target/release/wpt"), "--renderer", meta["renderer"]]
 
     for stage in stages(engine, args.track):
         meta["trees"][stage] = git(engine, "write-tree")
-        (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
         if stage != "upstream":
             files = git(engine, "diff", "--cached", "--name-only", "--", "*.rs").splitlines()
             subprocess.run(["rustfmt", "--edition", "2024", "--check", "--config",
                             "skip_children=true", *files], cwd=engine, check=True)
         print(f"Building {stage}", flush=True)
-        subprocess.run(build, cwd=engine, env=env, check=True)
+        with runner_quarantine(engine, meta):
+            (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
+            subprocess.run(build, cwd=engine, env=env, check=True)
         for suite, paths in suites.items():
             dest = out / "reports" / suite
             dest.mkdir(parents=True, exist_ok=True)
@@ -111,7 +139,7 @@ def replay(args, out, work):
             # Blitz deletes wpt/output at the beginning of every invocation.
             output = engine / "wpt/output"
             shutil.copyfile(output / "wptreport.json", dest / (stage + ".json"))
-            if args.images and suite in ("tables", "affected", "wpt"):
+            if args.images and suite in ("tables", "affected", *WPT_SUITES):
                 output.rename(out / stage)
     if args.lint:
         lint(engine, env, files)
@@ -148,8 +176,9 @@ def lint(engine, env, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="new directory, defaults to .runs/<id>")
-    parser.add_argument("--suite", choices=["affected", "tables", "related", "all", "wpt"],
-                        default="affected", help="all runs both table samples, wpt runs CSS and SVG")
+    parser.add_argument("--suite", choices=["affected", "tables", "related", "all", *WPT_SUITES],
+                        default="affected", help="all runs both table samples, wpt runs CSS and SVG, "
+                        "full runs Blitz's full WPT selection")
     parser.add_argument("--apply-only", action="store_true", help="leave a patched Blitz checkout")
     parser.add_argument("--blitz-source", type=Path, help="fetch from a local Git repo")
     parser.add_argument("--wpt-dir", type=Path, help="reuse a clean WPT checkout")

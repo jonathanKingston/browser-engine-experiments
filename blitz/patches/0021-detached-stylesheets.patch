@@ -1,0 +1,1122 @@
+Subject: Keep retained CSSStyleSheet rules usable after the owner detaches
+
+Give the script wrapper a reference to the original Stylo sheet. Consult the
+document's active owner map only to determine ownership and whether a rule
+change needs to reach the stylist. Preserve NodeId lookup for native callers.
+
+A retained sheet, rule or list must not start editing a replacement sheet
+when the same node is reinserted. Keep the wrapper cache weak and enumerate
+current owners when a live StyleSheetList changes.
+
+Base: DioxusLabs/blitz f2062883f201ee434245fd75564cfbe7f25a4a79
+
+https://drafts.csswg.org/cssom/#remove-a-css-style-sheet
+https://github.com/servo/servo/blob/4f6d8c08f/components/script/dom/css/cssstylesheet.rs
+
+diff --git a/packages/blitz-dom/src/cssom.rs b/packages/blitz-dom/src/cssom.rs
+index 42c97b5..a68571c 100644
+--- a/packages/blitz-dom/src/cssom.rs
++++ b/packages/blitz-dom/src/cssom.rs
+@@ -1,8 +1,8 @@
+ //! CSSOM stylesheet access (`document.styleSheets`, `CSSStyleSheet`,
+ //! `CSSRuleList`, `CSSRule` and friends) backed by stylo's stylesheet objects.
+ //!
+-//! Stylesheets are identified by the `NodeId` of their owner node (`<style>` or
+-//! `<link>`), and rules by a *path* of indices from the stylesheet's top-level
++//! Callers can address a node's current sheet or retain a specific sheet.
++//! Rules are identified by a *path* of indices from the stylesheet's top-level
+ //! rule list down through nested rule lists (`@media`, `@supports`, nested
+ //! style rules, `@keyframes`, ...). An empty path denotes the stylesheet's own
+ //! top-level rule list.
+@@ -35,6 +35,48 @@ use blitz_traits::node_id::NodeId;
+ use crate::BaseDocument;
+ use crate::net::StylesheetLoader;
+ 
++/// A script wrapper retains the original sheet, even after its owner is
++/// removed or gets a replacement sheet. Native callers can still pass a
++/// `NodeId` to operate on whichever sheet the node currently owns.
++#[derive(Clone)]
++pub struct StylesheetHandle {
++    node: NodeId,
++    retained: Option<(usize, DocumentStyleSheet)>,
++}
++
++impl From<NodeId> for StylesheetHandle {
++    fn from(node: NodeId) -> Self {
++        Self {
++            node,
++            retained: None,
++        }
++    }
++}
++
++impl StylesheetHandle {
++    /// A retained sheet can outlive the association with its owner.
++    pub fn owner(&self, doc: &BaseDocument) -> Option<NodeId> {
++        self.clone().resolve(doc)?.1
++    }
++
++    fn resolve(self, doc: &BaseDocument) -> Option<(DocumentStyleSheet, Option<NodeId>)> {
++        if let Some((id, sheet)) = self.retained {
++            // A sheet must only be accessed under its own document's shared lock.
++            if id != doc.id() {
++                return None;
++            }
++            let owner =
++                (doc.nodes_to_stylesheet.get(&self.node) == Some(&sheet)).then_some(self.node);
++            Some((sheet, owner))
++        } else {
++            Some((
++                doc.nodes_to_stylesheet.get(&self.node)?.clone(),
++                Some(self.node),
++            ))
++        }
++    }
++}
++
+ /// Errors from CSSOM mutation operations, mirroring the `DOMException` names
+ /// which the corresponding JavaScript APIs throw.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -119,6 +161,22 @@ enum DeclarationTarget {
+     FontFace(ServoArc<Locked<FontFaceRule>>),
+ }
+ 
++/// Where to send a declaration change. Detached declarations are still
++/// mutable, but are no longer inputs to the document's stylist.
++struct DeclarationChange {
++    sheet: DocumentStyleSheet,
++    ancestors: Vec<CssRule>,
++    rule: CssRule,
++}
++
++impl DeclarationChange {
++    fn notify(self, doc: &mut BaseDocument, kind: RuleChangeKind) {
++        let ancestors: Vec<_> = self.ancestors.iter().map(CssRuleRef::from).collect();
++        doc.stylist
++            .rule_changed(&self.sheet, &self.rule, &doc.guard.read(), kind, &ancestors);
++    }
++}
++
+ fn child_rule_list(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Option<RuleList> {
+     let rules = match rule {
+         CssRule::Style(r) => r.read_with(guard).rules.clone()?,
+@@ -299,30 +357,44 @@ impl BaseDocument {
+ 
+     /// A counter which changes whenever the set of stylesheets (or the
+     /// stylesheet object owned by some node) changes. CSSOM wrappers use it to
+-    /// detect that rule data cached on the script side is stale.
++    /// refresh the document’s live list of owners.
+     pub fn stylesheet_generation(&self) -> u64 {
+         self.stylesheet_generation
+     }
+ 
+-    /// Whether the stylesheet owned by `node_id` has been disabled through the
++    /// Retain the sheet itself without keeping it in the document's cascade.
++    pub fn stylesheet_handle(&self, node: NodeId) -> Option<StylesheetHandle> {
++        let sheet = self.nodes_to_stylesheet.get(&node)?.clone();
++        Some(StylesheetHandle {
++            node,
++            retained: Some((self.id(), sheet)),
++        })
++    }
++
++    /// Whether the stylesheet has been disabled through the
+     /// CSSOM (`CSSStyleSheet.disabled` / `HTMLStyleElement.disabled` /
+     /// `HTMLLinkElement.disabled`). `false` if the node owns no stylesheet.
+-    pub fn stylesheet_disabled(&self, node_id: NodeId) -> bool {
+-        self.nodes_to_stylesheet
+-            .get(&node_id)
+-            .is_some_and(|sheet| sheet.0.disabled())
++    pub fn stylesheet_disabled(&self, handle: impl Into<StylesheetHandle>) -> bool {
++        handle
++            .into()
++            .resolve(self)
++            .is_some_and(|(sheet, _)| sheet.0.disabled())
+     }
+ 
+-    /// Set the disabled flag of the stylesheet owned by `node_id`. A disabled
++    /// Set the disabled flag of the stylesheet. A disabled
+     /// stylesheet stays associated with its owner node but its rules no longer
+     /// apply to the document.
+     ///
+     /// Returns `false` if the node owns no stylesheet.
+-    pub fn set_stylesheet_disabled(&mut self, node_id: NodeId, disabled: bool) -> bool {
+-        let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) else {
++    pub fn set_stylesheet_disabled(
++        &mut self,
++        handle: impl Into<StylesheetHandle>,
++        disabled: bool,
++    ) -> bool {
++        let Some((sheet, owner)) = handle.into().resolve(self) else {
+             return false;
+         };
+-        if sheet.0.set_disabled(disabled) {
++        if sheet.0.set_disabled(disabled) && owner.is_some() {
+             self.stylist
+                 .force_stylesheet_origins_dirty(OriginSet::all());
+         }
+@@ -395,10 +467,14 @@ impl BaseDocument {
+     }
+ 
+     /// The number of rules in the rule list at `path` (`CSSRuleList.length`)
+-    pub fn stylesheet_rule_count(&self, node_id: NodeId, path: &[usize]) -> Option<usize> {
+-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
++    pub fn stylesheet_rule_count(
++        &self,
++        handle: impl Into<StylesheetHandle>,
++        path: &[usize],
++    ) -> Option<usize> {
++        let (sheet, _) = handle.into().resolve(self)?;
+         let guard = self.guard.read();
+-        let list = Self::resolve_rule_list(sheet, &guard, path, |_| {})?;
++        let list = Self::resolve_rule_list(&sheet, &guard, path, |_| {})?;
+         Some(match list {
+             RuleList::Css(rules) => rules.read_with(&guard).0.len(),
+             RuleList::Keyframes(keyframes) => keyframes.read_with(&guard).keyframes.len(),
+@@ -406,10 +482,14 @@ impl BaseDocument {
+     }
+ 
+     /// The CSSOM-visible attributes of the rule at `path`
+-    pub fn stylesheet_rule_info(&self, node_id: NodeId, path: &[usize]) -> Option<CssRuleInfo> {
+-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
++    pub fn stylesheet_rule_info(
++        &self,
++        handle: impl Into<StylesheetHandle>,
++        path: &[usize],
++    ) -> Option<CssRuleInfo> {
++        let (sheet, _) = handle.into().resolve(self)?;
+         let guard = self.guard.read();
+-        let handle = Self::resolve_rule(sheet, &guard, path, |_| {})?;
++        let handle = Self::resolve_rule(&sheet, &guard, path, |_| {})?;
+         let mut css_text = CssStringWriter::new();
+         let has_style = declaration_target(&handle, &guard).is_some();
+         Some(match handle {
+@@ -444,16 +524,12 @@ impl BaseDocument {
+     /// `CSSKeyframesRule.appendRule`). Returns the index of the inserted rule.
+     pub fn stylesheet_insert_rule(
+         &mut self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         rule: &str,
+         index: usize,
+     ) -> Result<usize, CssomError> {
+-        let sheet = self
+-            .nodes_to_stylesheet
+-            .get(&node_id)
+-            .ok_or(CssomError::NotFound)?
+-            .clone();
++        let (sheet, owner) = handle.into().resolve(self).ok_or(CssomError::NotFound)?;
+         let loader = self.stylesheet_loader();
+         let lock = &self.guard;
+ 
+@@ -511,13 +587,16 @@ impl BaseDocument {
+             }
+         };
+ 
++        if owner.is_none() {
++            return Ok(index);
++        }
+         let guard = lock.read();
+         if let CssRule::FontFace(_) = &new_rule {
+             crate::net::fetch_font_face_rules(
+                 std::iter::once(&new_rule),
+                 self.tx.clone(),
+                 self.id(),
+-                Some(node_id),
++                owner,
+                 &self.net_provider,
+                 &self.shell_provider,
+                 &guard,
+@@ -543,15 +622,11 @@ impl BaseDocument {
+     /// `CSSKeyframesRule.deleteRule`).
+     pub fn stylesheet_delete_rule(
+         &mut self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         index: usize,
+     ) -> Result<(), CssomError> {
+-        let sheet = self
+-            .nodes_to_stylesheet
+-            .get(&node_id)
+-            .ok_or(CssomError::NotFound)?
+-            .clone();
++        let (sheet, owner) = handle.into().resolve(self).ok_or(CssomError::NotFound)?;
+         let lock = &self.guard;
+ 
+         let (ancestors, list) = {
+@@ -583,6 +658,9 @@ impl BaseDocument {
+             }
+         };
+ 
++        if owner.is_none() {
++            return Ok(());
++        }
+         let guard = lock.read();
+         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
+         self.stylist
+@@ -593,12 +671,12 @@ impl BaseDocument {
+     /// The declarations of the rule at `path`, for read-only access
+     fn rule_declaration_target(
+         &self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         guard: &SharedRwLockReadGuard,
+     ) -> Option<DeclarationTarget> {
+-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
+-        let handle = Self::resolve_rule(sheet, guard, path, |_| {})?;
++        let (sheet, _) = handle.into().resolve(self)?;
++        let handle = Self::resolve_rule(&sheet, guard, path, |_| {})?;
+         declaration_target(&handle, guard)
+     }
+ 
+@@ -607,10 +685,10 @@ impl BaseDocument {
+     /// report as changed and its ancestors.
+     fn rule_declaration_target_mut(
+         &self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+-    ) -> Option<(DocumentStyleSheet, Vec<CssRule>, CssRule, DeclarationTarget)> {
+-        let sheet = self.nodes_to_stylesheet.get(&node_id)?.clone();
++    ) -> Option<(DeclarationTarget, Option<DeclarationChange>)> {
++        let (sheet, owner) = handle.into().resolve(self)?;
+         let guard = self.guard.read();
+         let mut ancestors = Vec::with_capacity(path.len());
+         let handle = Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))?;
+@@ -625,17 +703,22 @@ impl BaseDocument {
+                 (rule, ancestors)
+             }
+         };
+-        Some((sheet, ancestors, changed_rule, target))
++        let change = owner.map(|_| DeclarationChange {
++            sheet,
++            ancestors,
++            rule: changed_rule,
++        });
++        Some((target, change))
+     }
+ 
+     /// The serialized declarations of the rule at `path` (`CSSRule.style.cssText`)
+     pub fn stylesheet_rule_style_css_text(
+         &self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+     ) -> Option<String> {
+         let guard = self.guard.read();
+-        let target = self.rule_declaration_target(node_id, path, &guard)?;
++        let target = self.rule_declaration_target(handle, path, &guard)?;
+         let mut css = CssStringWriter::new();
+         match target {
+             DeclarationTarget::Block { block, .. } => {
+@@ -658,11 +741,11 @@ impl BaseDocument {
+     /// (`CSSRule.style.length` / `.item()`)
+     pub fn stylesheet_rule_style_property_names(
+         &self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+     ) -> Option<Vec<String>> {
+         let guard = self.guard.read();
+-        let target = self.rule_declaration_target(node_id, path, &guard)?;
++        let target = self.rule_declaration_target(handle, path, &guard)?;
+         Some(match target {
+             DeclarationTarget::Block { block, .. } => block
+                 .read_with(&guard)
+@@ -686,12 +769,12 @@ impl BaseDocument {
+     /// Returns an empty string for unset or unknown properties.
+     pub fn stylesheet_rule_style_get_property(
+         &self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         property: &str,
+     ) -> Option<(String, bool)> {
+         let guard = self.guard.read();
+-        let target = self.rule_declaration_target(node_id, path, &guard)?;
++        let target = self.rule_declaration_target(handle, path, &guard)?;
+         let mut css = CssStringWriter::new();
+         let important = match target {
+             DeclarationTarget::Block { block, .. } => {
+@@ -718,18 +801,18 @@ impl BaseDocument {
+     /// CSSOM. An empty `value` removes the property.
+     pub fn stylesheet_rule_style_set_property(
+         &mut self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         property: &str,
+         value: &str,
+         important: bool,
+     ) -> Result<(), CssomError> {
+         if value.trim().is_empty() {
+-            self.stylesheet_rule_style_remove_property(node_id, path, property)?;
++            self.stylesheet_rule_style_remove_property(handle, path, property)?;
+             return Ok(());
+         }
+-        let (sheet, ancestors, rule, target) = self
+-            .rule_declaration_target_mut(node_id, path)
++        let (target, change) = self
++            .rule_declaration_target_mut(handle, path)
+             .ok_or(CssomError::NotFound)?;
+         let url_data = self.url.url_extra_data();
+         let lock = &self.guard;
+@@ -785,10 +868,9 @@ impl BaseDocument {
+             }
+         };
+ 
+-        let guard = lock.read();
+-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
+-        self.stylist
+-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
++        if let Some(change) = change {
++            change.notify(self, change_kind);
++        }
+         Ok(())
+     }
+ 
+@@ -797,12 +879,12 @@ impl BaseDocument {
+     /// previous serialized value.
+     pub fn stylesheet_rule_style_remove_property(
+         &mut self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         property: &str,
+     ) -> Result<String, CssomError> {
+-        let (sheet, ancestors, rule, target) = self
+-            .rule_declaration_target_mut(node_id, path)
++        let (target, change) = self
++            .rule_declaration_target_mut(handle, path)
+             .ok_or(CssomError::NotFound)?;
+         let lock = &self.guard;
+         let mut removed_value = CssStringWriter::new();
+@@ -839,10 +921,9 @@ impl BaseDocument {
+             }
+         };
+ 
+-        let guard = lock.read();
+-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
+-        self.stylist
+-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
++        if let Some(change) = change {
++            change.notify(self, change_kind);
++        }
+         Ok(removed_value)
+     }
+ 
+@@ -851,15 +932,11 @@ impl BaseDocument {
+     /// invalid selector list leaves the rule unchanged (without throwing).
+     pub fn stylesheet_rule_set_selector_text(
+         &mut self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         selectors: &str,
+     ) -> Result<(), CssomError> {
+-        let sheet = self
+-            .nodes_to_stylesheet
+-            .get(&node_id)
+-            .ok_or(CssomError::NotFound)?
+-            .clone();
++        let (sheet, owner) = handle.into().resolve(self).ok_or(CssomError::NotFound)?;
+         let lock = &self.guard;
+ 
+         let (ancestors, style_rule) = {
+@@ -910,6 +987,9 @@ impl BaseDocument {
+             style_rule.write_with(&mut guard).selectors = new_selectors;
+         }
+ 
++        if owner.is_none() {
++            return Ok(());
++        }
+         let guard = lock.read();
+         let rule = CssRule::Style(style_rule);
+         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
+@@ -927,12 +1007,12 @@ impl BaseDocument {
+     /// `css` (`CSSRule.style.cssText` setter).
+     pub fn stylesheet_rule_style_set_css_text(
+         &mut self,
+-        node_id: NodeId,
++        handle: impl Into<StylesheetHandle>,
+         path: &[usize],
+         css: &str,
+     ) -> Result<(), CssomError> {
+-        let (sheet, ancestors, rule, target) = self
+-            .rule_declaration_target_mut(node_id, path)
++        let (target, change) = self
++            .rule_declaration_target_mut(handle, path)
+             .ok_or(CssomError::NotFound)?;
+         let DeclarationTarget::Block { block, rule_type } = target else {
+             return Err(CssomError::NotSupported);
+@@ -949,14 +1029,13 @@ impl BaseDocument {
+             let mut guard = lock.write();
+             *block.write_with(&mut guard) = new_block;
+         }
+-        let guard = lock.read();
+-        let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
+-        let change_kind = match rule_type {
+-            CssRuleType::PositionTry => RuleChangeKind::PositionTryDeclarations,
+-            _ => RuleChangeKind::StyleRuleDeclarations,
+-        };
+-        self.stylist
+-            .rule_changed(&sheet, &rule, &guard, change_kind, &ancestor_refs);
++        if let Some(change) = change {
++            let kind = match rule_type {
++                CssRuleType::PositionTry => RuleChangeKind::PositionTryDeclarations,
++                _ => RuleChangeKind::StyleRuleDeclarations,
++            };
++            change.notify(self, kind);
++        }
+         Ok(())
+     }
+ }
+diff --git a/packages/blitz-dom/src/lib.rs b/packages/blitz-dom/src/lib.rs
+index 499b4d5..c467561 100644
+--- a/packages/blitz-dom/src/lib.rs
++++ b/packages/blitz-dom/src/lib.rs
+@@ -71,7 +71,7 @@ mod tree;
+ 
+ mod url;
+ 
+-pub use cssom::{CssRuleInfo, CssomError};
++pub use cssom::{CssRuleInfo, CssomError, StylesheetHandle};
+ pub use resolved_style::{
+     css_property_is_supported, parse_transform_matrix, resolved_style_property_names,
+ };
+diff --git a/packages/blitz-vibey-script/src/dom/stylesheet.rs b/packages/blitz-vibey-script/src/dom/stylesheet.rs
+index 71a57fe..44008bf 100644
+--- a/packages/blitz-vibey-script/src/dom/stylesheet.rs
++++ b/packages/blitz-vibey-script/src/dom/stylesheet.rs
+@@ -3,14 +3,14 @@
+ //!
+ //! The JS-facing objects are built in the runtime bootstrap script on top of
+-//! these `__blitz_sheet_*` functions. Stylesheets are identified by their
+-//! owner node (`<style>` / `<link>`) and rules by a path of indices through
++//! these `__blitz_sheet_*` functions. Stylesheets are identified by a retained
++//! handle and rules by a path of indices through
+ //! nested rule lists (see `blitz_dom`'s CSSOM support).
+ 
+-use blitz_dom::{CssRuleInfo, CssomError, NodeId};
+-use boa_engine::object::ObjectInitializer;
++use blitz_dom::{CssRuleInfo, CssomError, NodeId, StylesheetHandle};
+ use boa_engine::object::builtins::JsArray;
++use boa_engine::object::{JsObject, ObjectInitializer};
+ use boa_engine::property::Attribute;
+ use boa_engine::value::JsValue;
+-use boa_engine::{Context, JsNativeError, JsResult, JsString, js_string};
++use boa_engine::{Context, Finalize, JsData, JsNativeError, JsResult, JsString, Trace, js_string};
+ 
+ use super::{dom_ctx, dom_exception, js_str, node_id_of_value, node_wrapper, to_rust_string};
+@@ -19,5 +19,6 @@ pub(crate) fn register(context: &mut Context) {
+     let fns: &[(&str, usize, super::NativeFnPtr)] = &[
+         ("__blitz_stylesheet_owner_nodes", 0, owner_nodes),
+-        ("__blitz_node_has_stylesheet", 1, node_has_stylesheet),
++        ("__blitz_sheet_handle", 1, sheet_handle),
++        ("__blitz_sheet_owner", 1, sheet_owner),
+         ("__blitz_stylesheet_generation", 0, stylesheet_generation),
+         ("__blitz_sheet_disabled", 1, sheet_disabled),
+@@ -54,10 +55,17 @@ fn arg(args: &[JsValue], index: usize) -> JsValue {
+ }
+ 
+-fn node_arg(args: &[JsValue], index: usize) -> JsResult<NodeId> {
+-    node_id_of_value(&arg(args, index)).ok_or_else(|| {
+-        JsNativeError::typ()
+-            .with_message("expected a DOM node")
+-            .into()
+-    })
++// The Stylo sheet contains no JS references. Its last wrapper releases it.
++#[derive(Trace, Finalize, JsData)]
++struct Sheet(#[unsafe_ignore_trace] StylesheetHandle);
++
++fn sheet_arg(args: &[JsValue]) -> JsResult<StylesheetHandle> {
++    arg(args, 0)
++        .as_object()
++        .and_then(|obj| obj.downcast_ref::<Sheet>().map(|sheet| sheet.0.clone()))
++        .ok_or_else(|| {
++            JsNativeError::typ()
++                .with_message("expected a stylesheet")
++                .into()
++        })
+ }
+ 
+@@ -104,10 +112,18 @@ fn owner_nodes(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<Js
+ }
+ 
+-fn node_has_stylesheet(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++fn sheet_handle(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let Some(node_id) = node_id_of_value(&arg(args, 0)) else {
+-        return Ok(JsValue::from(false));
++    let Some(handle) =
++        node_id_of_value(&arg(args, 0)).and_then(|node| ctx.doc.borrow().stylesheet_handle(node))
++    else {
++        return Ok(JsValue::null());
+     };
+-    Ok(JsValue::from(ctx.doc.borrow().node_has_stylesheet(node_id)))
++    Ok(JsObject::from_proto_and_data(None, Sheet(handle)).into())
++}
++
++fn sheet_owner(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
++    let ctx = dom_ctx(context)?;
++    let owner = sheet_arg(args)?.owner(&ctx.doc.borrow());
++    Ok(super::node_or_null(&ctx, owner, context))
+ }
+ 
+@@ -120,17 +136,15 @@ fn stylesheet_generation(_: &JsValue, _: &[JsValue], context: &mut Context) -> J
+ fn sheet_disabled(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let Some(node_id) = node_id_of_value(&arg(args, 0)) else {
+-        return Ok(JsValue::from(false));
+-    };
+-    Ok(JsValue::from(ctx.doc.borrow().stylesheet_disabled(node_id)))
++    let handle = sheet_arg(args)?;
++    Ok(JsValue::from(ctx.doc.borrow().stylesheet_disabled(handle)))
+ }
+ 
+ fn sheet_set_disabled(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let disabled = arg(args, 1).to_boolean();
+     ctx.doc
+         .borrow_mut()
+-        .set_stylesheet_disabled(node_id, disabled);
++        .set_stylesheet_disabled(handle, disabled);
+     Ok(JsValue::undefined())
+ }
+@@ -138,7 +152,7 @@ fn sheet_set_disabled(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
+ fn rule_count(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+-    let count = ctx.doc.borrow().stylesheet_rule_count(node_id, &path);
++    let count = ctx.doc.borrow().stylesheet_rule_count(handle, &path);
+     Ok(match count {
+         Some(count) => JsValue::from(count as f64),
+@@ -186,7 +200,7 @@ fn rule_info_object(info: CssRuleInfo, context: &mut Context) -> JsValue {
+ fn rule_info(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+-    let info = ctx.doc.borrow().stylesheet_rule_info(node_id, &path);
++    let info = ctx.doc.borrow().stylesheet_rule_info(handle, &path);
+     Ok(match info {
+         Some(info) => rule_info_object(info, context),
+@@ -197,5 +211,5 @@ fn rule_info(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
+ fn insert_rule(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let rule = string_arg(args, 2, context)?;
+@@ -204,5 +218,5 @@ fn insert_rule(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
+         .doc
+         .borrow_mut()
+-        .stylesheet_insert_rule(node_id, &path, &rule, index);
++        .stylesheet_insert_rule(handle, &path, &rule, index);
+     match result {
+         Ok(index) => Ok(JsValue::from(index as f64)),
+@@ -217,5 +231,5 @@ fn insert_rule(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
+ fn delete_rule(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let index = index_arg(args, 2, context)?;
+@@ -223,5 +237,5 @@ fn delete_rule(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
+         .doc
+         .borrow_mut()
+-        .stylesheet_delete_rule(node_id, &path, index);
++        .stylesheet_delete_rule(handle, &path, index);
+     match result {
+         Ok(()) => Ok(JsValue::undefined()),
+@@ -236,10 +250,10 @@ fn delete_rule(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
+ fn style_css_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let css = ctx
+         .doc
+         .borrow()
+-        .stylesheet_rule_style_css_text(node_id, &path)
++        .stylesheet_rule_style_css_text(handle, &path)
+         .unwrap_or_default();
+     Ok(js_str(&css))
+@@ -248,5 +262,5 @@ fn style_css_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
+ fn set_selector_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let selectors = string_arg(args, 2, context)?;
+@@ -256,5 +270,5 @@ fn set_selector_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
+         .doc
+         .borrow_mut()
+-        .stylesheet_rule_set_selector_text(node_id, &path, &selectors);
++        .stylesheet_rule_set_selector_text(handle, &path, &selectors);
+     Ok(JsValue::undefined())
+ }
+@@ -262,5 +276,5 @@ fn set_selector_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
+ fn style_set_css_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let css = string_arg(args, 2, context)?;
+@@ -270,5 +284,5 @@ fn style_set_css_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
+         .doc
+         .borrow_mut()
+-        .stylesheet_rule_style_set_css_text(node_id, &path, &css);
++        .stylesheet_rule_style_set_css_text(handle, &path, &css);
+     Ok(JsValue::undefined())
+ }
+@@ -276,10 +290,10 @@ fn style_set_css_text(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
+ fn style_property_names(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let names = ctx
+         .doc
+         .borrow()
+-        .stylesheet_rule_style_property_names(node_id, &path)
++        .stylesheet_rule_style_property_names(handle, &path)
+         .unwrap_or_default();
+     let values: Vec<JsValue> = names.iter().map(|name| js_str(name)).collect();
+@@ -289,5 +303,5 @@ fn style_property_names(_: &JsValue, args: &[JsValue], context: &mut Context) ->
+ fn style_get_property(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let property = string_arg(args, 2, context)?;
+@@ -295,5 +309,5 @@ fn style_get_property(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
+         .doc
+         .borrow()
+-        .stylesheet_rule_style_get_property(node_id, &path, &property)
++        .stylesheet_rule_style_get_property(handle, &path, &property)
+         .unwrap_or_default();
+     Ok(JsArray::from_iter([js_str(&value), JsValue::from(important)], context).into())
+@@ -302,5 +316,5 @@ fn style_get_property(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
+ fn style_set_property(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let property = string_arg(args, 2, context)?;
+@@ -311,5 +325,5 @@ fn style_set_property(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
+         .doc
+         .borrow_mut()
+-        .stylesheet_rule_style_set_property(node_id, &path, &property, &value, important);
++        .stylesheet_rule_style_set_property(handle, &path, &property, &value, important);
+     Ok(JsValue::undefined())
+ }
+@@ -321,5 +335,5 @@ fn style_remove_property(
+ ) -> JsResult<JsValue> {
+     let ctx = dom_ctx(context)?;
+-    let node_id = node_arg(args, 0)?;
++    let handle = sheet_arg(args)?;
+     let path = path_arg(args, 1, context)?;
+     let property = string_arg(args, 2, context)?;
+@@ -327,5 +341,5 @@ fn style_remove_property(
+         .doc
+         .borrow_mut()
+-        .stylesheet_rule_style_remove_property(node_id, &path, &property)
++        .stylesheet_rule_style_remove_property(handle, &path, &property)
+         .unwrap_or_default();
+     Ok(js_str(&removed))
+diff --git a/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js b/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
+index d717199..739a2bd 100644
+--- a/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
++++ b/packages/blitz-vibey-script/src/runtime/bootstrap/stylesheets.js
+@@ -1,6 +1,6 @@
+     // CSSOM stylesheet API (`document.styleSheets`, `element.sheet`,
+     // `CSSStyleSheet`, `CSSRuleList`, `CSSRule` subclasses), backed by the
+-    // `__blitz_sheet_*` natives. Stylesheets are keyed by their owner node and
++    // `__blitz_sheet_*` natives. Stylesheets are identified by a native handle and
+     // rules by a path of indices through nested rule lists.
+     {
+         const illegal = () => {
+@@ -99,17 +99,18 @@
+                 return "text/css";
+             }
+             get ownerNode() {
+-                return data(this).owner;
++                return __blitz_sheet_owner(data(this).handle);
+             }
+             get href() {
+-                const owner = data(this).owner;
+-                return owner.localName === "link" ? owner.getAttribute("href") : null;
++                return data(this).href;
+             }
+             get title() {
+-                return data(this).owner.getAttribute("title");
++                const owner = this.ownerNode;
++                return owner ? owner.getAttribute("title") : data(this).title;
+             }
+             get media() {
+-                return makeMediaList(data(this).owner.getAttribute("media") || "");
++                const owner = this.ownerNode;
++                return makeMediaList(owner ? owner.getAttribute("media") || "" : data(this).media);
+             }
+             get parentStyleSheet() {
+                 return null;
+@@ -118,10 +119,10 @@
+                 return null;
+             }
+             get disabled() {
+-                return __blitz_sheet_disabled(data(this).owner);
++                return __blitz_sheet_disabled(data(this).handle);
+             }
+             set disabled(value) {
+-                __blitz_sheet_set_disabled(data(this).owner, !!value);
++                __blitz_sheet_set_disabled(data(this).handle, !!value);
+             }
+         }
+ 
+@@ -132,39 +133,39 @@
+             }
+             get cssText() {
+                 const d = data(this);
+-                return __blitz_sheet_style_css_text(d.owner, d.path);
++                return __blitz_sheet_style_css_text(d.handle, d.path);
+             }
+             set cssText(value) {
+                 const d = data(this);
+-                __blitz_sheet_style_set_css_text(d.owner, d.path, String(value));
++                __blitz_sheet_style_set_css_text(d.handle, d.path, String(value));
+                 touchSheet(data(d.rule).sheet);
+             }
+             get length() {
+                 const d = data(this);
+-                return __blitz_sheet_style_property_names(d.owner, d.path).length;
++                return __blitz_sheet_style_property_names(d.handle, d.path).length;
+             }
+             item(index) {
+                 const d = data(this);
+-                return __blitz_sheet_style_property_names(d.owner, d.path)[index] ?? "";
++                return __blitz_sheet_style_property_names(d.handle, d.path)[index] ?? "";
+             }
+             getPropertyValue(name) {
+                 const d = data(this);
+-                return __blitz_sheet_style_get(d.owner, d.path, String(name))[0];
++                return __blitz_sheet_style_get(d.handle, d.path, String(name))[0];
+             }
+             getPropertyPriority(name) {
+                 const d = data(this);
+-                return __blitz_sheet_style_get(d.owner, d.path, String(name))[1] ? "important" : "";
++                return __blitz_sheet_style_get(d.handle, d.path, String(name))[1] ? "important" : "";
+             }
+             setProperty(name, value, priority) {
+                 const d = data(this);
+                 value = value === null || value === undefined ? "" : String(value);
+                 const important = String(priority ?? "").toLowerCase() === "important";
+-                __blitz_sheet_style_set(d.owner, d.path, String(name), value, important);
++                __blitz_sheet_style_set(d.handle, d.path, String(name), value, important);
+                 touchSheet(data(d.rule).sheet);
+             }
+             removeProperty(name) {
+                 const d = data(this);
+-                const removed = __blitz_sheet_style_remove(d.owner, d.path, String(name));
++                const removed = __blitz_sheet_style_remove(d.handle, d.path, String(name));
+                 touchSheet(data(d.rule).sheet);
+                 return removed;
+             }
+@@ -173,10 +174,10 @@
+             }
+         }
+         defineIterable(RuleStyleDeclaration.prototype);
+-        const makeRuleStyle = (owner, path, rule) =>
++        const makeRuleStyle = (handle, path, rule) =>
+             __blitz_wrap_style(
+                 indexedProxy(
+-                    construct(RuleStyleDeclaration, (s) => internals.set(s, { owner, path, rule }))
++                    construct(RuleStyleDeclaration, (s) => internals.set(s, { handle, path, rule }))
+                 )
+             );
+ 
+@@ -186,19 +187,19 @@
+             }
+             get length() {
+                 const d = data(this);
+-                return Math.max(0, __blitz_sheet_rule_count(d.owner, d.path));
++                return Math.max(0, __blitz_sheet_rule_count(d.handle, d.path));
+             }
+             item(index) {
+                 const d = data(this);
+                 index = Number(index);
+                 if (!(index >= 0 && index < this.length)) return null;
+-                return ruleAt(d.sheet, d.owner, d.path.concat(index), d.parentRule);
++                return ruleAt(d.sheet, d.handle, d.path.concat(index), d.parentRule);
+             }
+         }
+         defineIterable(CSSRuleList.prototype);
+-        const makeRuleList = (sheet, owner, path, parentRule) =>
++        const makeRuleList = (sheet, handle, path, parentRule) =>
+             indexedProxy(
+-                construct(CSSRuleList, (l) => internals.set(l, { sheet, owner, path, parentRule }))
++                construct(CSSRuleList, (l) => internals.set(l, { sheet, handle, path, parentRule }))
+             );
+ 
+         const CSS_RULE_TYPES = {
+@@ -259,7 +260,7 @@
+         };
+         const cssRulesGetter = function () {
+             const d = data(this);
+-            return d.rules || (d.rules = makeRuleList(d.sheet, d.owner, d.path, this));
++            return d.rules || (d.rules = makeRuleList(d.sheet, d.handle, d.path, this));
+         };
+         const groupingMethods = {
+             get cssRules() {
+@@ -268,20 +269,20 @@
+             insertRule(rule, index) {
+                 const d = data(this);
+                 index = index === undefined ? 0 : Number(index) >>> 0;
+-                const result = __blitz_sheet_insert_rule(d.owner, d.path, String(rule), index);
++                const result = __blitz_sheet_insert_rule(d.handle, d.path, String(rule), index);
+                 d.sheet && invalidateRules(d.sheet);
+                 return result;
+             },
+             deleteRule(index) {
+                 const d = data(this);
+-                __blitz_sheet_delete_rule(d.owner, d.path, Number(index) >>> 0);
++                __blitz_sheet_delete_rule(d.handle, d.path, Number(index) >>> 0);
+                 d.sheet && invalidateRules(d.sheet);
+             },
+         };
+         const styleGetter = {
+             get style() {
+                 const d = data(this);
+-                return d.style || (d.style = makeRuleStyle(d.owner, d.path, this));
++                return d.style || (d.style = makeRuleStyle(d.handle, d.path, this));
+             },
+         };
+ 
+@@ -311,7 +312,7 @@
+             get: attrGetter("selectorText", str),
+             set(value) {
+                 const d = data(this);
+-                __blitz_sheet_set_selector_text(d.owner, d.path, String(value));
++                __blitz_sheet_set_selector_text(d.handle, d.path, String(value));
+                 touchSheet(d.sheet);
+             },
+             configurable: true,
+@@ -380,14 +381,14 @@
+                     },
+                     appendRule(rule) {
+                         const d = data(this);
+-                        __blitz_sheet_insert_rule(d.owner, d.path, String(rule), 0);
++                        __blitz_sheet_insert_rule(d.handle, d.path, String(rule), 0);
+                         d.sheet && invalidateRules(d.sheet);
+                     },
+                     deleteRule(select) {
+                         const index = findKeyframeIndex(this, select);
+                         if (index === -1) return;
+                         const d = data(this);
+-                        __blitz_sheet_delete_rule(d.owner, d.path, index);
++                        __blitz_sheet_delete_rule(d.handle, d.path, index);
+                         d.sheet && invalidateRules(d.sheet);
+                     },
+                     findRule(select) {
+@@ -421,41 +422,33 @@
+         const ruleCaches = new WeakMap();
+         // Per-sheet mutation counter, so that rule wrappers re-fetch their
+         // (serialized) info from the native side only when it may have changed.
+-        // The document-wide native counter is folded in so that replacing a
+-        // node's stylesheet (e.g. editing a `<style>`'s text) is detected too.
+         const generations = new WeakMap();
+-        const sheetGeneration = (sheet) => (sheet && generations.get(sheet)) || 0;
+-        const generation = (sheet) =>
+-            __blitz_stylesheet_generation() + ":" + sheetGeneration(sheet);
++        const generation = (sheet) => (sheet && generations.get(sheet)) || 0;
+         const touchSheet = (sheet) => {
+-            if (sheet) generations.set(sheet, sheetGeneration(sheet) + 1);
++            if (sheet) generations.set(sheet, generation(sheet) + 1);
+         };
+         const invalidateRules = (sheet) => {
+             ruleCaches.delete(sheet);
+             touchSheet(sheet);
+         };
+-        const ruleAt = (sheet, owner, path, parentRule) => {
++        const ruleAt = (sheet, handle, path, parentRule) => {
+             const key = path.join("/");
+             let cache = sheet && ruleCaches.get(sheet);
+-            if (cache && cache.generation !== generation(sheet)) {
+-                ruleCaches.delete(sheet);
+-                cache = undefined;
+-            }
+             if (cache && cache.has(key)) return cache.get(key);
+-            let info = __blitz_sheet_rule_info(owner, path);
++            let info = __blitz_sheet_rule_info(handle, path);
+             if (info === null) return null;
+             let infoGeneration = generation(sheet);
+             const cls = ruleClasses[info.interface] || CSSRule;
+             const rule = construct(cls, (r) =>
+                 internals.set(r, {
+                     sheet,
+-                    owner,
++                    handle,
+                     path,
+                     parentRule,
+                     info: () => {
+                         const current = generation(sheet);
+                         if (current !== infoGeneration) {
+-                            info = __blitz_sheet_rule_info(owner, path) || info;
++                            info = __blitz_sheet_rule_info(handle, path) || info;
+                             infoGeneration = current;
+                         }
+                         return info;
+@@ -465,7 +458,6 @@
+             if (sheet) {
+                 if (!cache) {
+                     cache = new Map();
+-                    cache.generation = infoGeneration;
+                     ruleCaches.set(sheet, cache);
+                 }
+                 cache.set(key, rule);
+@@ -479,7 +471,7 @@
+             }
+             get cssRules() {
+                 const d = data(this);
+-                return d.rules || (d.rules = makeRuleList(this, d.owner, [], null));
++                return d.rules || (d.rules = makeRuleList(this, d.handle, [], null));
+             }
+             get rules() {
+                 return this.cssRules;
+@@ -487,13 +479,13 @@
+             insertRule(rule, index) {
+                 const d = data(this);
+                 index = index === undefined ? 0 : Number(index) >>> 0;
+-                const result = __blitz_sheet_insert_rule(d.owner, [], String(rule), index);
++                const result = __blitz_sheet_insert_rule(d.handle, [], String(rule), index);
+                 invalidateRules(this);
+                 return result;
+             }
+             deleteRule(index) {
+                 const d = data(this);
+-                __blitz_sheet_delete_rule(d.owner, [], Number(index) >>> 0);
++                __blitz_sheet_delete_rule(d.handle, [], Number(index) >>> 0);
+                 invalidateRules(this);
+             }
+             addRule(selector, block, index) {
+@@ -506,35 +498,49 @@
+             }
+         }
+ 
++        // A new sheet can replace the old one on the very same node. Keep the
++        // cache weak: the DOM wrapper cache outlives a detached stylesheet.
++        const sheets = new WeakMap();
++        globalThis.__blitz_sheet_for_node = (node) => {
++            const current = sheets.get(node)?.deref();
++            if (current && current.ownerNode === node) return current;
++            const handle = __blitz_sheet_handle(node);
++            if (!handle) return null;
++            const sheet = construct(CSSStyleSheet, (s) => internals.set(s, {
++                handle,
++                href: node.localName === "link" ? node.getAttribute("href") : null,
++                title: node.getAttribute("title"),
++                media: node.getAttribute("media") || "",
++            }));
++            sheets.set(node, new WeakRef(sheet));
++            return sheet;
++        };
++
++        // A saved StyleSheetList is live, but it must not retain old sheets.
++        const owners = (list) => {
++            const d = data(list);
++            const generation = __blitz_stylesheet_generation();
++            if (d.generation !== generation) {
++                d.nodes = __blitz_stylesheet_owner_nodes();
++                d.generation = generation;
++            }
++            return d.nodes;
++        };
+         class StyleSheetList {
+             constructor() {
+                 if (!constructing) illegal();
+             }
+             get length() {
+-                return data(this).sheets.length;
++                return owners(this).length;
+             }
+             item(index) {
+-                return data(this).sheets[index] ?? null;
++                const node = owners(this)[index];
++                return node ? __blitz_sheet_for_node(node) : null;
+             }
+         }
+         defineIterable(StyleSheetList.prototype);
+-
+-        // One `CSSStyleSheet` object per owner node (node wrappers are cached,
+-        // so identity is stable)
+-        const sheets = new WeakMap();
+-        globalThis.__blitz_sheet_for_node = (node) => {
+-            if (!__blitz_node_has_stylesheet(node)) return null;
+-            let sheet = sheets.get(node);
+-            if (!sheet) {
+-                sheet = construct(CSSStyleSheet, (s) => internals.set(s, { owner: node }));
+-                sheets.set(node, sheet);
+-            }
+-            return sheet;
+-        };
+-        globalThis.__blitz_style_sheets = () => {
+-            const list = __blitz_stylesheet_owner_nodes().map(__blitz_sheet_for_node);
+-            return indexedProxy(construct(StyleSheetList, (l) => internals.set(l, { sheets: list })));
+-        };
++        const list = indexedProxy(construct(StyleSheetList, (l) => internals.set(l, {})));
++        globalThis.__blitz_style_sheets = () => list;
+ 
+         globalThis.StyleSheet = StyleSheet;
+         globalThis.CSSStyleSheet = CSSStyleSheet;
+diff --git a/packages/blitz-vibey-script/tests/dom.rs b/packages/blitz-vibey-script/tests/dom.rs
+index 5b931e8..7e37e12 100644
+--- a/packages/blitz-vibey-script/tests/dom.rs
++++ b/packages/blitz-vibey-script/tests/dom.rs
+@@ -865,6 +865,40 @@ fn cssom_stylesheet_rules() {
+     );
+ }
+ 
++// Holding a rule list across removal and reinsertion must not redirect its
++// operations to the replacement sheet, or leave the old sheet in the cascade.
++#[test]
++fn cssom_retained_sheet_after_reinsertion() {
++    let doc = doc_from_html(
++        r##"<style id="s">#out { width: 10px }</style><div id="out"></div>
++        <script>
++            const styles = document.styleSheets;
++            const style = document.getElementById("s");
++            const out = document.getElementById("out");
++            const old = style.sheet;
++            const list = old.cssRules;
++            const rule = list[0];
++            style.remove();
++            const parts = [styles.length, style.sheet === null, old.ownerNode === null,
++                           rule === list[0], rule.parentStyleSheet === old];
++            rule.style.width = "20px";
++            old.insertRule("#out { width: 30px }", 1);
++            parts.push(list.length, list[0].style.width);
++            document.head.append(style);
++            parts.push(styles.length, styles[0] === style.sheet, style.sheet !== old);
++            old.deleteRule(0);
++            old.disabled = true;
++            parts.push(old.disabled, style.sheet.disabled, list[0].style.width,
++                       getComputedStyle(out).width);
++            out.textContent = parts.join("|");
++        </script>"##,
++    );
++    assert_eq!(
++        text_of_selector(&doc, "#out"),
++        "0|true|true|true|true|2|20px|1|true|true|true|false|30px|10px"
++    );
++}
++
+ // Rules inserted or modified through the CSSOM take effect on computed styles.
+ #[test]
+ fn cssom_mutations_restyle() {

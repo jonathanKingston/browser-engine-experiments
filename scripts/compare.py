@@ -8,12 +8,10 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
-from setup import DATA, PINS, affected
+from setup import DATA, PINS, WPT_SUITES, affected
 
 STAGES = ["upstream"] + [p["stage"] for p in PINS["patches"]]
 SAVED = DATA / "results"
-KNOWN = ("columns", "css/css-values/calc-size/calc-size-table.html",
-         "shrink-to-fit parent of a table with width: calc-size(min-content, size)", 1)
 
 
 def read_report(file, base, wpt):
@@ -37,7 +35,7 @@ def read_report(file, base, wpt):
 
 
 def load_suite(folder, suite, meta):
-    suffix = ".json.gz" if suite == "wpt" and folder == SAVED else ".json"
+    suffix = ".json.gz" if suite in WPT_SUITES and folder == SAVED else ".json"
     return [read_report(folder / suite / (name + suffix), meta["blitz"], meta["wpt"])
             for name in STAGES]
 
@@ -81,16 +79,19 @@ def passing(report):
             for key, status in outcomes(path, row) if status == "PASS"}
 
 
-def losses(stage, path, before, after):
-    if [s[0] for s in before[1]] != [s[0] for s in after[1]]:
+def losses(path, before, after):
+    # CSS.supports() can enable additional checks between existing ones.
+    # Every original occurrence must still run in the same order.
+    old = dict(outcomes(path, before))
+    new = dict(outcomes(path, after))
+    if [key for key in new if key in old] != list(old):
         raise ValueError(f"Subtest list changed for {path}")
-    for (key, left), (_, right) in zip(outcomes(path, before), outcomes(path, after)):
-        if left != right and (left == "PASS" or right not in ("PASS", "FAIL")):
-            issue = f"{label(key)} {left} -> {right}"
-            if (stage, *key) == KNOWN and (left, right) == ("PASS", "FAIL"):
-                print("  Known loss:", issue)
-            else:
-                yield issue
+    for key, right in new.items():
+        left = old.get(key)
+        if left is None and right != "PASS":
+            yield f"{label(key)} new {right}"
+        elif left != right and (left == "PASS" or right not in ("PASS", "FAIL")):
+            yield f"{label(key)} {left} -> {right}"
 
 
 def checks(row):
@@ -98,13 +99,13 @@ def checks(row):
     return [s for _, s in subs] or [status]
 
 
-def write_areas(file, reports):
-    """Group URLs by CSS module or SVG directory, keeping skips and timeouts visible."""
+def write_areas(file, reports, stages=STAGES):
+    """Group URLs by the first two directories, keeping skips and timeouts visible."""
     with file.open("w", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["stage", "area", "files", "pass", "fail", "skip", "timeout", "crash",
                          "checks", "checks_passed"])
-        for stage, report in zip(STAGES, reports):
+        for stage, report in zip(stages, reports):
             areas = defaultdict(Counter)
             for path, row in report.items():
                 directory = urlsplit(path).path.rpartition("/")[0]
@@ -141,7 +142,7 @@ def compare(suite, reports, reference, exact=False):
         before, after = reports[i-1:i+1]
         gained = lost = 0
         for path in sorted(paths):
-            errors.extend(f"{stage}: {e}" for e in losses(stage, path, before[path], after[path]))
+            errors.extend(f"{stage}: {e}" for e in losses(path, before[path], after[path]))
             gained += before[path][0] != "PASS" and after[path][0] == "PASS"
             lost += before[path][0] == "PASS" and after[path][0] != "PASS"
         # A different win or a fix in a later patch cannot replace a saved gain.
@@ -157,7 +158,7 @@ def compare(suite, reports, reference, exact=False):
             print("    Already passing upstream:", label(key))
         for key in sorted(missing):
             errors.append(f"{stage}: missing saved gain for {label(key)}")
-        if suite in ("tables", "affected", "wpt") and gained == 0:
+        if suite in ("tables", "affected", *WPT_SUITES) and gained == 0:
             errors.append(f"Review {stage}: no additional files passed")
     return errors
 
@@ -169,7 +170,7 @@ def main():
     args = parser.parse_args()
     meta = json.loads((args.run / "run.json").read_text()) if args.run else PINS
     folder = args.run / "reports" if args.run else SAVED
-    suites = [s for s in ("tables", "related", "affected", "wpt") if (folder / s).is_dir()]
+    suites = [s for s in ("tables", "related", "affected", *WPT_SUITES) if (folder / s).is_dir()]
     if not suites:
         raise ValueError("Missing results")
     errors = []
@@ -185,14 +186,14 @@ def main():
         fixed = suite in ("affected", "related") or meta["wpt"] == PINS["wpt"]
         if fixed and set(reports[0]) != set(saved[0]):
             raise ValueError(f"{suite} differs from expected test inventory")
-        if args.run and suite == "wpt":
+        if args.run and suite in WPT_SUITES:
             write_areas(args.run / "areas.csv", reports)
         errors.extend(compare(suite, reports, saved, args.exact))
         for path in sorted(reports[0]):
             rows = [r[path] for r in reports]
             if rows[0] != rows[1] or rows[1] != rows[2]:
                 changes.append([suite, path, *[r[0] for r in rows],
-                                *[checks(r).count("PASS") for r in rows], len(checks(rows[0]))])
+                                *[checks(r).count("PASS") for r in rows], len(checks(rows[-1]))])
     if args.run:
         with (args.run / "changes.csv").open("w", newline="") as stream:
             writer = csv.writer(stream, lineterminator="\n")

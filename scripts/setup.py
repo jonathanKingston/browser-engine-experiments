@@ -14,6 +14,7 @@ WPT = "https://github.com/web-platform-tests/wpt.git"
 TABLES = ["css/CSS2/tables", "css/css-tables"]
 # Match Blitz's .github/workflows/wpt.yml. Its runner's "full" selects more.
 WPT_PATHS = ["css", "svg"]
+WPT_SUITES = {"wpt": WPT_PATHS, "full": ["full"]}
 RESOURCES = ["fonts", "images", "resources", "common"]
 CONTROL_DIR = "forced-colors-mode"
 
@@ -64,7 +65,7 @@ def check_wpt(wpt, revision, full=False):
     if git(wpt, "rev-parse", "HEAD") != revision or git(wpt, "status", "--porcelain"):
         raise SystemExit(f"Expected a clean WPT checkout at {revision}")
     if full and git(wpt, "config", "--bool", "--default", "false", "core.sparseCheckout") == "true":
-        raise SystemExit("The wpt suite needs a full checkout for cross-directory resources")
+        raise SystemExit("The wpt and full suites need a full checkout for cross-directory resources")
     for directory in TABLES + RESOURCES + (WPT_PATHS if full else []):
         if not (wpt / directory).is_dir():
             raise SystemExit(f"Missing WPT directory {directory}")
