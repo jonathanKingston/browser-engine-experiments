@@ -192,7 +192,16 @@ Three pending entries follow `rtclibtransports`:
 * `rtcpriority` sends the `priority` of a channel in the message that opens it, and shows it on both sides. Received values between the four levels are rounded as [the specification](https://w3c.github.io/webrtc-priority/#rtcdatachannel-processing-steps) says. The GStreamer controller, which nothing uses, always reports `low`.
 * `rtcdtlsrole` gives `dtlsRole` in `getStats()` once an answer settles it. It was `unknown` until the handshake was over.
 
-They have not been measured in a browser yet. The 56 tests in `components/webrtc` pass with `rtc`, including the one that was ignored because of the reset. `rtcpriority` should make both checks in `webrtc-priority/RTCPeerConnection-ondatachannel.html` pass. The parts for libwebrtc [have not been compiled](webrtc-libwebrtc.md#not-checked).
+The same 430 pages ran on both builds, with `rtc`. The three entries share one comparison:
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtclibtransports` | 101 / 430 | 1,582 / 3,577 | 15 | 0 |
+| `rtcdtlsrole` | 102 / 430 | 1,584 / 3,577 | 15 | 0 |
+
+The gain is `webrtc-priority/RTCPeerConnection-ondatachannel.html`, from `rtcpriority`. No page, assertion or status got worse. The other two entries fix cases that no page covers, so they rest on tests in `components/webrtc` and `rtc` that fail without them. A page of our own also reused an id, connected both peers, read the roles and moved a channel with a priority to a worker.
+
+All 56 tests in `components/webrtc` pass with `rtc`, including the one that was ignored because of the reset. The rooting lint reports no errors. The parts for libwebrtc [have not been compiled](webrtc-libwebrtc.md#not-checked).
 
 ### Not worth a patch
 
