@@ -320,6 +320,16 @@ CASES = {
         html="<p id=s draggable=true>source</p><div id=a contenteditable>one two</div>",
         setup="ondragstart = e => e.dataTransfer.setData('text/html', '<b>bold</b>')",
         start="at(text('#s'), 1)", end="at(text('#a'), 4)"),
+    "both-types": dict(
+        html="<p id=s draggable=true>source</p><div id=a contenteditable>one two</div>",
+        setup="ondragstart = e => { e.dataTransfer.setData('text/html', '<b>bold</b>');"
+              "e.dataTransfer.setData('text/plain', 'plain') }",
+        start="at(text('#s'), 1)", end="at(text('#a'), 4)"),
+    "plaintext-only-html": dict(
+        html="<p id=s draggable=true>source</p>"
+             "<div id=a contenteditable=plaintext-only>one two</div>",
+        setup="ondragstart = e => e.dataTransfer.setData('text/html', '<b>bold</b>')",
+        start="at(text('#s'), 1)", end="at(text('#a'), 4)"),
     "draggable-blocks": dict(
         html="<p id=s draggable=true>source</p><div id=a contenteditable><p>one two</p></div>",
         setup="ondragstart = e => e.dataTransfer.setData('text/html', '<p>first<p>second')",

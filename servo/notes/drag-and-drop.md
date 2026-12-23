@@ -84,14 +84,15 @@ People can drag text or HTML into `contenteditable` content. These entries build
 |---|---|---:|---:|
 | `dropevents` | A drop fires its `input` events before `dragend`, and canceling `deleteByDrag` only keeps the dragged text | 30 | 13 |
 | `dropeditabletext` | Drop plain text in editable content: at the pointer, moving or copying, with `beforeinput` and `input` | 300 | 373 |
-| `drophtml` | Selections carry `text/html`, and a drop inserts it through the sanitizer for pasted HTML | 100 | 91 |
+| `drophtml` | Selections carry `text/html`, and a drop inserts it through the sanitizer for pasted HTML | 100 | 97 |
 
 ## Behavior
 
 - Dragging selected text from editable content moves it. Ctrl copies it. Dragging from content that is not editable, or into another document, also copies.
-- Both parts of a move fire `beforeinput` and then `input`: first `deleteByDrag`, then `insertFromDrop`. The Input Events specification does not give this order, so it follows Chromium. Each `beforeinput` cancels only its own step. Canceling `deleteByDrag` therefore leaves the original and still inserts a copy, and canceling `insertFromDrop` afterwards leaves the text deleted. Cancel `drop` to leave everything alone.
+- Both parts of a move fire `beforeinput` and then `input`: first `deleteByDrag`, then `insertFromDrop`. For editable targets, HTML describes only the insertion and no move, so this follows Chromium. For text fields, HTML deletes the original after `dragend` instead. These patches [differ there](specification-differences.md#without-a-preference-yet), as Chromium does. Each `beforeinput` cancels only its own step. Canceling `deleteByDrag` therefore leaves the original and still inserts a copy, and canceling `insertFromDrop` afterwards leaves the text deleted. Cancel `drop` to leave everything alone.
 - Dropping the selection on itself changes nothing. Servo still fires `drop` then, but Chromium does not.
 - The inserted content is selected and its editing host gets focus.
+- A drag with both HTML and plain text inserts its HTML. `compat_drop_html_enabled=false` inserts only plain text, as HTML says. Pasting does not change with it.
 - `contenteditable="plaintext-only"` gets only the text.
 
 ## Security
@@ -102,7 +103,7 @@ People can drag text or HTML into `contenteditable` content. These entries build
 
 ## Results
 
-`servo/bench/webdriver-drop.py` runs 63 drags in Servo and in Chromium, and compares them. They cover nested editable and fixed content, lists, tables, `display: none`, right-to-left and vertical text, transforms, scrolled hosts, shadow trees, frames, empty and 250 KB data, and scripts that remove or change the source, the target or the host. None of them crashes Servo.
+`servo/bench/webdriver-drop.py` runs 65 drags in Servo and in Chromium, and compares them. They cover nested editable and fixed content, lists, tables, `display: none`, right-to-left and vertical text, transforms, scrolled hosts, shadow trees, frames, empty and 250 KB data, and scripts that remove or change the source, the target or the host. None of them crashes Servo. With `compat_drop_html_enabled=false`, all 65 leave the same content as `dropeditabletext` alone, so no HTML gets in.
 
 With `--wpt` it drives 45 manual WPT pages. 35 give the same events and content as in Chromium. Of the others:
 
