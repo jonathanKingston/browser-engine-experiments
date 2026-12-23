@@ -1,0 +1,1 @@
+**Restyle only the descendants that a sibling change can affect.** `siblingsubtree` restyled every descendant of an affected sibling. Stylo now records the compounds outside the subject that test position, and follows them down from that sibling as it does for a class change. `:has()`, `@scope` conditions, `of S` and `:nth-last-child()` keep the subtree restyle.
