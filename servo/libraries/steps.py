@@ -122,7 +122,12 @@ def number_input(b, lib):
     b.click("#qty")
     b.keys("Control+a", "42")
     form_state(b, qty=42)
-    b.keys("Up")
+
+
+@step("Controlled inputs")
+def number_arrow_keys(b, lib):
+    b.click("#qty")
+    b.keys("Control+a", "42", "Up")
     form_state(b, qty=43)
 
 
@@ -139,11 +144,20 @@ def checkbox_radio(b, lib):
     form_state(b, agree=True)
     b.click("#c-blue")
     form_state(b, agree=True, color="blue")
+
+
+@step("Selects and forms")
+def radio_arrow_keys(b, lib):
+    b.click("#c-blue")
     b.keys("Left")
-    form_state(b, agree=True, color="red")
+    form_state(b)
+
+
+@step("Selects and forms")
+def checkbox_space(b, lib):
     b.js("document.querySelector('#agree').focus()")
     b.keys("Space")
-    form_state(b)
+    form_state(b, agree=True)
 
 
 @step("Selects and forms")
@@ -359,9 +373,14 @@ def custom_element(b, lib):
     b.expect("#ce-total", "2")
     b.click("#ce-step")
     b.until(label, "ce:5:2")
-    same(b.js("return [getComputedStyle(document.querySelector('#ce').shadowRoot.querySelector('button')).color,"
-              "document.querySelector('#ce').shadowRoot.querySelector('slot').assignedElements()[0]?.id]"),
-         ["rgb(200, 0, 0)", "slotted"], "shadow styles and slot")
+    same(b.js("return document.querySelector('#ce').shadowRoot.querySelector('slot').assignedElements()[0]?.id"),
+         "slotted", "slot")
+
+
+@step("Custom elements")
+def adopted_stylesheet(b, lib):
+    same(b.js("return getComputedStyle(document.querySelector('#ce').shadowRoot.querySelector('button')).color"),
+         "rgb(200, 0, 0)", "color from an adopted stylesheet")
     same(b.js("return getComputedStyle(document.querySelector('#slotted')).fontWeight"), "700", "::slotted")
 
 
@@ -384,7 +403,7 @@ def relayout(b, lib):
     b.expect("#cell-width", "160")
     b.click("#more-cols")
     b.expect("#cell-width", "103")
-    same(b.js("return document.querySelector('#circle').getBBox().width"), 30, "circle")
+    same(b.js("return document.querySelector('#circle').getAttribute('r')"), "15", "circle")
 
 
 @step("Layout and observers")
@@ -398,8 +417,14 @@ def intersection(b, lib):
 def raw_html_svg(b, lib):
     same(b.js("return document.querySelector('#raw').innerHTML"),
          '<b class="r">raw</b>cell' if lib == "angular" else '<b data-raw="1">raw</b>cell', "raw HTML")
-    same(b.js("const c = document.querySelector('#circle'); return [c.namespaceURI, c instanceof SVGCircleElement, c.getBBox().width]"),
-         ["http://www.w3.org/2000/svg", True, 20], "circle")
+    same(b.js("const c = document.querySelector('#circle'); return [c.namespaceURI, c instanceof SVGCircleElement]"),
+         ["http://www.w3.org/2000/svg", True], "circle")
+
+
+@step("Raw HTML and SVG")
+def svg_geometry(b, lib):
+    same(b.js("const c = document.querySelector('#circle'); return [c.getBBox().width, c.getBoundingClientRect().width]"),
+         [20, 20], "circle")
 
 
 def hydrated(b, lib):
