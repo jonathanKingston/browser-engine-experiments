@@ -1108,10 +1108,18 @@ index bca44499cee8ff4202b8829ab01a6b105294690f..4038c7728a30a66d2cb228960331c92a
  where
      T: MallocSizeOf,
 diff --git a/components/paint/painter.rs b/components/paint/painter.rs
-index 5fd8092a71c99d882e9ade266013b3b1b1b59565..ed46f622fdc1c4ad001f14f1024b1fb77b998fd1 100644
+index 5fd8092a71c99d882e9ade266013b3b1b1b59565..bcd44f1a5c760f9b40ad0d471f142bc14e93b7dc 100644
 --- a/components/paint/painter.rs
 +++ b/components/paint/painter.rs
-@@ -68,6 +68,9 @@ use crate::web_content_animation::WebContentAnimator;
+@@ -6,6 +6,7 @@ use std::cell::{Cell, LazyCell};
+ use std::collections::hash_map::Entry;
+ use std::rc::Rc;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use crossbeam_channel::Sender;
+ use dpi::PhysicalSize;
+@@ -68,6 +69,9 @@ use crate::web_content_animation::WebContentAnimator;
  use crate::webrender_external_images::WebGLExternalImages;
  use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
  
@@ -1121,7 +1129,81 @@ index 5fd8092a71c99d882e9ade266013b3b1b1b59565..ed46f622fdc1c4ad001f14f1024b1fb7
  /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
  /// This holds all of the WebRender specific data structures and state necessary for painting
  /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
-@@ -717,7 +720,7 @@ impl Painter {
+@@ -96,6 +100,13 @@ pub(crate) struct Painter {
+     /// The number of frames that have ever been requested from WebRender.
+     requested_frames: Cell<usize>,
+ 
++    /// Whether the last frame that WebRender published is an offscreen one, which has nothing
++    /// to show in the window. The [`RenderNotifier`] sets this from another thread.
++    last_frame_is_offscreen: Arc<AtomicBool>,
++
++    /// Whether WebRender would draw an offscreen frame now.
++    current_frame_is_offscreen: Cell<bool>,
++
+     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
+     refresh_driver: Rc<BaseRefreshDriver>,
+ 
+@@ -235,9 +246,14 @@ impl Painter {
+         ));
+ 
+         let painter_id = PainterId::next();
++        let last_frame_is_offscreen = Arc::new(AtomicBool::new(false));
+         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
+             webrender_gl.clone(),
+-            Box::new(RenderNotifier::new(painter_id, paint.paint_proxy.clone())),
++            Box::new(RenderNotifier::new(
++                painter_id,
++                paint.paint_proxy.clone(),
++                last_frame_is_offscreen.clone(),
++            )),
+             webrender::WebRenderOptions {
+                 // We force the use of optimized shaders here because rendering is broken
+                 // on Android emulators with unoptimized shaders. This is due to a known
+@@ -288,6 +304,8 @@ impl Painter {
+             needs_repaint: Cell::default(),
+             pending_frames: Default::default(),
+             requested_frames: Default::default(),
++            last_frame_is_offscreen,
++            current_frame_is_offscreen: Default::default(),
+             screenshot_taker: ScreenshotTaker::new(paint.pending_callbacks.clone()),
+             refresh_driver,
+             animation_refresh_driver_observer,
+@@ -461,8 +479,18 @@ impl Painter {
+             None,
+             time_profiler_channel.clone(),
+             || {
+-                if let Some(renderer) = self.webrender_renderer.as_mut() {
+-                    renderer.update();
++                // An offscreen frame replaces the frame for the window in WebRender until the
++                // next one is ready. Draw the frame that WebRender already has until then.
++                if !self.last_frame_is_offscreen.load(Ordering::Acquire) {
++                    if let Some(renderer) = self.webrender_renderer.as_mut() {
++                        renderer.update();
++                    }
++                    self.current_frame_is_offscreen
++                        .set(self.last_frame_is_offscreen.load(Ordering::Acquire));
++                }
++                // The offscreen frame arrived during the update. Keep what the window shows.
++                if self.current_frame_is_offscreen.get() {
++                    return;
+                 }
+ 
+                 // Paint the scene.
+@@ -483,7 +511,12 @@ impl Painter {
+             self.set_needs_repaint(RepaintReason::FrameStart);
+         }
+ 
+-        self.screenshot_taker.maybe_take_screenshots(self);
++        // The next frame for the window triggers another repaint.
++        if !self.last_frame_is_offscreen.load(Ordering::Acquire) &&
++            !self.current_frame_is_offscreen.get()
++        {
++            self.screenshot_taker.maybe_take_screenshots(self);
++        }
+         self.send_pending_paint_metrics_messages_after_composite();
+     }
+ 
+@@ -717,7 +750,7 @@ impl Painter {
          // Every display list needs a pipeline, but we'd like to choose one that is unlikely
          // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
          // dummy pipeline, so we choose (0, 1).
@@ -1130,7 +1212,7 @@ index 5fd8092a71c99d882e9ade266013b3b1b1b59565..ed46f622fdc1c4ad001f14f1024b1fb7
          transaction.set_root_pipeline(root_pipeline);
  
          let mut builder = webrender_api::DisplayListBuilder::new(root_pipeline);
-@@ -1120,6 +1123,7 @@ impl Painter {
+@@ -1120,6 +1153,7 @@ impl Painter {
          );
          details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
  
@@ -1138,7 +1220,25 @@ index 5fd8092a71c99d882e9ade266013b3b1b1b59565..ed46f622fdc1c4ad001f14f1024b1fb7
          let epoch = display_list_info.epoch.into();
          let first_reflow = display_list_info.first_reflow;
          if details.first_paint_metric == PaintMetricState::Waiting &&
-@@ -1169,6 +1173,11 @@ impl Painter {
+@@ -1160,6 +1194,17 @@ impl Painter {
+             &self.web_content_animator,
+         );
+ 
++        // The display list for the page, which a capture replaces only for its offscreen frame.
++        // Other pages can cause a new frame before this page sends its next display list.
++        let page_display_list = if is_view_transition_capture {
++            details.display_list.clone()
++        } else {
++            if pref!(dom_view_transitions_enabled) {
++                details.display_list = Some((epoch, built_display_list.clone()));
++            }
++            None
++        };
++
+         let mut transaction = Transaction::new();
+         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
+         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
+@@ -1169,6 +1214,14 @@ impl Painter {
          transaction.set_display_list(epoch, (pipeline_id, built_display_list));
  
          self.update_transaction_with_all_scroll_offsets(&mut transaction);
@@ -1147,10 +1247,13 @@ index 5fd8092a71c99d882e9ade266013b3b1b1b59565..ed46f622fdc1c4ad001f14f1024b1fb7
 +            // WebRender reports offscreen frames in the same way as other frames.
 +            self.increment_pending_frames();
 +        }
++        if let Some((epoch, display_list)) = page_display_list {
++            transaction.set_display_list(epoch, (pipeline_id, display_list));
++        }
          self.send_transaction(transaction);
      }
  
-@@ -1237,6 +1246,8 @@ impl Painter {
+@@ -1237,6 +1290,8 @@ impl Painter {
                      self.frame_delayer.delete_image(key);
                      self.animation_image_cache.remove(&key);
                  },
@@ -1159,8 +1262,95 @@ index 5fd8092a71c99d882e9ade266013b3b1b1b59565..ed46f622fdc1c4ad001f14f1024b1fb7
                  ImageUpdate::UpdateImage(key, desc, data, epoch) => {
                      if let Some(epoch) = epoch {
                          self.frame_delayer.update_image(key, epoch);
+diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
+index 90e4e8e6c2943d371485d72c2bdc4e0d5aa7b934..4167f43fee2460b14c65d236d424927e757a8d67 100644
+--- a/components/paint/pipeline_details.rs
++++ b/components/paint/pipeline_details.rs
+@@ -12,7 +12,7 @@ use servo_base::Epoch;
+ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
+ use style_traits::CSSPixel;
+ use webrender_api::units::{DevicePixel, LayoutRect};
+-use webrender_api::{Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
++use webrender_api::{BuiltDisplayList, Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
+ 
+ use crate::painter::PaintMetricState;
+ use crate::web_content_animation::PipelineAnimations;
+@@ -73,6 +73,10 @@ pub(crate) struct PipelineDetails {
+     /// display list has been received.
+     pub display_list_epoch: Option<Epoch>,
+ 
++    /// The latest display list that is not for a view transition capture. This is only kept
++    /// when view transitions are enabled.
++    pub display_list: Option<(WebRenderEpoch, BuiltDisplayList)>,
++
+     /// Paint-driven animations associated with this [`PipelineDetails`]. Currently only text caret
+     /// is handled this way.
+     ///
+@@ -110,6 +114,7 @@ impl PipelineDetails {
+             container_timing_candidates: VecDeque::new(),
+             exited: PipelineExitSource::empty(),
+             display_list_epoch: None,
++            display_list: None,
+             animations: Default::default(),
+         }
+     }
+diff --git a/components/paint/render_notifier.rs b/components/paint/render_notifier.rs
+index de46c2332f217d7a1324b54f1fb69ccde931ee63..ef4856ca660023d6d79dc15a1416b0e55eae4c23 100644
+--- a/components/paint/render_notifier.rs
++++ b/components/paint/render_notifier.rs
+@@ -2,6 +2,9 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++
+ use paint_api::{PaintMessage, PaintProxy};
+ use servo_base::id::PainterId;
+ use webrender_api::{DocumentId, FramePublishId, FrameReadyParams};
+@@ -10,13 +13,20 @@ use webrender_api::{DocumentId, FramePublishId, FrameReadyParams};
+ pub(crate) struct RenderNotifier {
+     painter_id: PainterId,
+     paint_proxy: PaintProxy,
++    /// Whether the last frame that WebRender published is an offscreen one.
++    last_frame_is_offscreen: Arc<AtomicBool>,
+ }
+ 
+ impl RenderNotifier {
+-    pub(crate) fn new(painter_id: PainterId, paint_proxy: PaintProxy) -> RenderNotifier {
++    pub(crate) fn new(
++        painter_id: PainterId,
++        paint_proxy: PaintProxy,
++        last_frame_is_offscreen: Arc<AtomicBool>,
++    ) -> RenderNotifier {
+         RenderNotifier {
+             painter_id,
+             paint_proxy,
++            last_frame_is_offscreen,
+         }
+     }
+ }
+@@ -26,6 +36,7 @@ impl webrender_api::RenderNotifier for RenderNotifier {
+         Box::new(RenderNotifier::new(
+             self.painter_id,
+             self.paint_proxy.clone(),
++            self.last_frame_is_offscreen.clone(),
+         ))
+     }
+ 
+@@ -37,6 +48,10 @@ impl webrender_api::RenderNotifier for RenderNotifier {
+         _: FramePublishId,
+         frame_ready_params: &FrameReadyParams,
+     ) {
++        if frame_ready_params.render {
++            self.last_frame_is_offscreen
++                .store(!frame_ready_params.present, Ordering::Release);
++        }
+         self.paint_proxy.send(PaintMessage::NewWebRenderFrameReady(
+             self.painter_id,
+             document_id,
 diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
-index 0751c4504349f36ed83cf37ab1f0ab69122e5088..eae8b4ca3547f0a5671bcc1c065dc3bf643c15ce 100644
+index 7bf94eee4fad052d518fbcb88129aa10891c44d3..9921596d2a8a9610247950b6b24846acbc65cad0 100644
 --- a/components/script/dom/document/document.rs
 +++ b/components/script/dom/document/document.rs
 @@ -57,6 +57,7 @@ use net_traits::request::{
@@ -1191,7 +1381,7 @@ index 0751c4504349f36ed83cf37ab1f0ab69122e5088..eae8b4ca3547f0a5671bcc1c065dc3bf
      /// <https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions>
      rendering_suppressed_for_view_transition: Cell<bool>,
      /// <https://drafts.csswg.org/css-view-transitions-1/#document-update-callback-queue>
-@@ -2472,10 +2476,35 @@ impl Document {
+@@ -2481,10 +2485,35 @@ impl Document {
          }
      }
  
@@ -1228,7 +1418,7 @@ index 0751c4504349f36ed83cf37ab1f0ab69122e5088..eae8b4ca3547f0a5671bcc1c065dc3bf
              self.set_active_view_transition(cx.no_gc(), None);
              self.schedule_view_transition_frame();
          }
-@@ -5269,6 +5298,7 @@ impl Document {
+@@ -5278,6 +5307,7 @@ impl Document {
              viewport_scroll_generation: Cell::new(0),
              rendering_update_reasons: Default::default(),
              active_view_transition: Default::default(),
@@ -1349,7 +1539,7 @@ index 2aba0538fa91374ba0c3d80d6746004ff82d2fd5..46b96f2cda704d28b951802314e98fc1
          format!("-ua-view-transition-group-anim-{}", self.name)
      }
 diff --git a/components/script/dom/viewtransition/viewtransition.rs b/components/script/dom/viewtransition/viewtransition.rs
-index 85913c718552ec5588ddaea7164e5d7b5210c456..4c18fa7cdcc2c7eb530dc36ad3972e2414db6d89 100644
+index 9d1a6f18b8f4e200dbaf2edfacb7775abbd664b5..389df2c2d68a7cb409d629f77d1356530364a3d2 100644
 --- a/components/script/dom/viewtransition/viewtransition.rs
 +++ b/components/script/dom/viewtransition/viewtransition.rs
 @@ -2,7 +2,7 @@
@@ -1411,7 +1601,7 @@ index 85913c718552ec5588ddaea7164e5d7b5210c456..4c18fa7cdcc2c7eb530dc36ad3972e24
              }),
              window,
          )
-@@ -311,11 +320,38 @@ impl ViewTransition {
+@@ -315,11 +324,38 @@ impl ViewTransition {
                  return false;
              }
          }
@@ -1452,7 +1642,7 @@ index 85913c718552ec5588ddaea7164e5d7b5210c456..4c18fa7cdcc2c7eb530dc36ad3972e24
          true
      }
  
-@@ -337,7 +373,7 @@ impl ViewTransition {
+@@ -341,7 +377,7 @@ impl ViewTransition {
              if named_elements[index].new_element.is_some() {
                  return None;
              }
@@ -1461,7 +1651,7 @@ index 85913c718552ec5588ddaea7164e5d7b5210c456..4c18fa7cdcc2c7eb530dc36ad3972e24
          }
          Some(elements)
      }
-@@ -486,6 +522,15 @@ impl ViewTransition {
+@@ -490,6 +526,15 @@ impl ViewTransition {
              if element.is_fragmented {
                  return false;
              }
@@ -1477,7 +1667,7 @@ index 85913c718552ec5588ddaea7164e5d7b5210c456..4c18fa7cdcc2c7eb530dc36ad3972e24
              if captured.update_group_style(element, lock) &&
                  let Some(pseudo_elements) = &captured.pseudo_elements
              {
-@@ -537,14 +582,44 @@ impl ViewTransition {
+@@ -541,14 +586,44 @@ impl ViewTransition {
      }
  
      /// <https://drafts.csswg.org/css-view-transitions-1/#clear-view-transition>
