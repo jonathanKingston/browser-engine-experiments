@@ -105,6 +105,40 @@ Each cause has a page without a library in `servo/libraries/reduced.py`. Every p
 
 Element Click on an `<option>` fires a `change` event that does not bubble. React and jQuery listen on an ancestor and miss it. Choosing an option in the real menu fires events that bubble, so sites are not affected. WPT’s `webdriver/tests/classic/element_click/select.py` does not check this.
 
+## Work list, in order
+
+All 20 causes are here. Each item is done when its pages in `reduced.py` pass, and the matching steps or suite tests with them. Items without a WPT page need one of our own, since the WPT score will not show the change.
+
+First, check the work that is waiting. Run the named pages on a build with the change before writing anything new:
+
+1. **Hidden elements beside a counter.** `counterhidden` in #325. Our regression. Pages: `hide-block-beside-counter`, `hide-block-without-counter`. Needs a WPT page.
+2. **`getScreenCTM`.** `servo/pending/svgctm` on `main`. Our regression. Page: `svg-point-has-ctm`. Also run Speedometer’s `React-Stockcharts-SVG`.
+3. **Radio buttons and arrow keys.** `radioarrows` in #311. Page: `radio-arrow-key`.
+4. **Documents in `<frame>`.** `framenavigable` in #311. Page: `frame-document`.
+5. **`popstate` after a reload.** `restoredentries` in #360 changes this code but may not fix it. Page: `popstate-after-reload`. Needs a WPT page.
+
+Then the gaps that nobody has claimed, starting with those that break whole pages or every library:
+
+6. **Stylesheets whose `media` changes while they load.** Angular’s default production build loses its main stylesheet. Page: `media-changed-while-loading`. Needs a WPT page.
+7. **`Range.getClientRects()` inside one text node.** CodeMirror stops with an error. Page: `range-text-rect`.
+8. **`adoptedStyleSheets`.** The code exists behind a preference. Run the listed WPT pages with it on, then decide whether to add it to the experimental set. Page: `adopted-stylesheets`.
+9. **Number and range inputs with the keyboard.** Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
+10. **Closed `<select>` with the keyboard.** Pages: `select-type-letters`, `select-arrow-key`. Needs a WPT page.
+11. **Positions and hit testing of shapes inside `<svg>`.** Probably the largest item here. Pages: `svg-shape-rect`, `svg-shape-hit`.
+
+Then the gaps that one library or test suite showed:
+
+12. **`innerHTML` and `<noscript>`.** First of these because it can defeat a sanitizer. Page: `noscript-in-inner-html`. Needs a WPT page.
+13. **Nonces set with `script.nonce`.** Pages: `nonce-property`, `nonce-attribute`.
+14. **Computed width of `border-box` elements.** Fixes 9 jQuery tests. Page: `border-box-computed-width`.
+15. **A `<style>` added to a styled shadow tree.** Page: `style-added-to-styled-shadow`. Needs a WPT page.
+16. **Repeated headers in `getAllResponseHeaders()`.** Page: `repeated-response-header`.
+17. **`parsererror` from `DOMParser`.** Page: `xml-parse-error`.
+18. **Width of `<col span>`.** Page: `col-span-width`. Needs a WPT page.
+19. **`change` from a WebDriver click on an `<option>`.** Affects tests, not sites. Page: `webdriver-option-click-bubbles`.
+
+After items 1 to 11, run the whole trial again on the current series.
+
 ## Run it again
 
 ```sh
