@@ -1370,6 +1370,16 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1287. **Let tests grant capture automatically.** `dom_media_devices_testing_grant_permission` answers the prompts that the runner cannot. It is off by default and not part of the experimental configuration. Only `wpt-prefs.json` sets it.
 1288. **Name the site in permission prompts.** Pass the requesting origin to the embedder and show it in servoshell’s dialog. This covers every permission.
 1289. **Give each site its own device ids.** Replace the names that the media backend uses with random ids for each origin. They last as long as the process.
+1290. **Stop tracking when a parent first shows each frame.** This backs out stage 1059. Stage 1148 waits for the latest display list of every document in the WebView, including the parent, so the earlier wait has no effect. The change around `zoomiframe` was merged by hand.
+1291. **Keep a file system for each storage key.** The client storage thread stores the tree of files and directories in SQLite and names the contents on disk with generated ids, so no name from script becomes part of a path. Nothing uses it before `opfsdirectories`.
+1292. **Add navigator.storage.getDirectory() and directory handles.** The preference is `dom_origin_private_file_system_enabled`, which the experimental configuration turns on. Handles hold a path and every operation runs in the storage thread for the origin of its connection. Opaque origins get a `SecurityError`.
+1293. **Iterate over directory handles.** Add `entries()`, `keys()` and `values()`, and let the bindings generator accept asynchronous iterators over pairs. Each step asks for the first name after the last one, so entries can come and go in between.
+1294. **Add FileSystemFileHandle.getFile().** The storage thread registers the file with the file manager directly, in the same process. Content processes only receive the id of the resulting `File` and cannot register paths.
+1295. **Stop reading a sliced file at the end of the slice.** A slice of a file on disk returned everything after its start. Only files that a user picked could show this before `opfsgetfile`.
+1296. **Add FileSystemFileHandle.createWritable().** Writes go to a copy that replaces the contents when the stream closes. Writers share a lock that blocks removal and `createSyncAccessHandle()`, and writes count towards the quota of the origin.
+1297. **Set the origin and source of messageerror events on windows.** A page can then tell who sent a message that it could not read, such as a file system handle from another origin. A broadcast channel’s event gets the origin too, taken from the same patch in #405.
+1298. **Serialize file system handles.** They can be sent with `postMessage()` and stored in IndexedDB. A handle from another origin fails to deserialize.
+1299. **Add FileSystemFileHandle.createSyncAccessHandle().** Dedicated workers can read and write a file in place under an exclusive lock. Each call blocks the worker until the storage thread replies. See [the notes](notes/origin-private-file-system.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1745,6 +1755,8 @@ python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
 
 Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records it, and a pair or full run can't mix reports with and without it. Full runs still use the unmodified server, so that they compare with the earlier ones.
 
+Add `--multiprocess` to run pages in content processes. The report records it, and `scripts/servo_modes.py` compares runs of the two modes. See the [multiprocess notes](notes/multiprocess.md) for known differences and a short page list.
+
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
 ## Check rooting
@@ -1805,6 +1817,8 @@ Each entry needs a comparison or a batch that ends in one. Landing checks the de
 
 An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds. The focused table and dashboard identify the saved base. `python3 scripts/servo_results.py --measured-pair STAGE` prints the saved stage names. The build workflow uses `--pair STAGE` for the current replay instead. Both commands warn when the sources differ, even if the names agree. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
 
+On the last build of each batch, compare one process with several. Run the 404 pages in `servo/bench/multiprocess-urls.txt` twice in each mode and compare them with `scripts/servo_modes.py`. Run `servo/bench/webdriver-tabs.py` too. Together they take about four minutes. Commit the counts that `servo_modes.py --save batch` writes to `servo/results/multiprocess`. [Checking a batch](notes/multiprocess.md#checking-a-batch) has the commands and says what to do about a difference.
+
 Checking and landing report lost passes, missing assertions and new error outcomes for review. If a patch produces different trees on the same input trees, remeasure the affected pair. Keep runs with extra browser preferences in separate controls.
 
 To convert a branch that already appended stages, borrow the current scripts, park its first new stage, put the branch's own scripts back, commit, then merge:
@@ -1841,6 +1855,8 @@ Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and
 
 That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
 
+The Speed section compares Speedometer 3 times with unpatched Servo. It reads `speedometer-baseline.json` and the table beside it in [`bench/compare`](bench/compare/compare.md). The JSON file names the last stage in the timed build, so the page can say how many stages came later. Replace both files together after a new run. [The note](notes/speedometer-baseline.md) has the method.
+
 The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
 
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
@@ -1848,6 +1864,8 @@ The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
+
+The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
@@ -2078,4 +2096,6 @@ All 164 new errors repeated in both pairs, and none of those pages passed before
 
 ## Pending patches together
 
-A [Linux run of 115 patches](notes/pending-together.md) compared the series through `serviceworkers` with the same series plus every patch then pending. It passed 103,411 of 128,648 URLs, up from 102,894. Two repeats reproduced 581 gains and 67 losses. Of those losses, 31 came from SVG text that had matched a blank page. The totals are not comparable with the macOS runs above. The dashboard applies the repeated changes to its estimate with pending patches.
+A [macOS run of 63 patches](notes/pending-together-stage-1210.md) compared stage 1210 with the same stage plus every patch then pending. It passed 105,053 of 128,648 URLs, up from 104,767, and 88,956 of the 95,184 that Chrome and Safari both pass, up from 88,783. Two repeats reproduced 295 gains and five losses, none of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
+
+An earlier [Linux run of 115 patches](notes/pending-together.md) did the same for the series through `serviceworkers`. It passed 103,411 URLs, up from 102,894. Its totals are not comparable with the macOS runs.

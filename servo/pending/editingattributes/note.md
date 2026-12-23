@@ -1,0 +1,1 @@
+**Reflect spellcheck, writingSuggestions, autocapitalize and autocorrect.** Scripts can read and set the four attributes. Form controls inherit autocapitalize and autocorrect from their form. Servo has no spelling checker or suggestions yet, so only the attributes change.
