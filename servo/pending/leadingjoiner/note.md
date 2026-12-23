@@ -1,0 +1,1 @@
+**Shape a leading joiner with the letter after it.** A zero width joiner at the start of a text took the first font of the list, so the letter lost its joined form when it came from another one. Drop when upstream Servo picks one font for both.

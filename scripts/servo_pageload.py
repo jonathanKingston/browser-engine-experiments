@@ -21,7 +21,6 @@ import platform
 import re
 import shutil
 import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -33,6 +32,8 @@ import urllib.request
 import zipfile
 
 from servo_score import DATA, PINS, RESULTS
+# The sample of popular sites already talks to a WebDriver server.
+from servo_sites import command as send, free_port
 from setup import ROOT, git
 
 # The timing harness already knows how to start each browser for a measurement.
@@ -202,12 +203,6 @@ def mitmdump(version, pins, cache):
     return directory / app / "mitmdump"
 
 
-def free_port():
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        return server.getsockname()[1]
-
-
 def stop(process):
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -289,15 +284,8 @@ class Driver:
         self.session = ""
 
     def command(self, method, path, body=None, timeout=60):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
-        try:
-            connection.request(method, self.session + path, None if body is None else json.dumps(body),
-                               {"Content-Type": "application/json"})
-            response = connection.getresponse()
-            value = json.loads(response.read())["value"]
-        finally:
-            connection.close()
-        if response.status != 200:
+        status, value = send(self.port, method, self.session + path, body, timeout)
+        if status != 200:
             raise WebDriverError(value.get("error") or "unknown error", value.get("message"))
         return value
 
