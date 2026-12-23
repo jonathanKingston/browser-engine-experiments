@@ -4,10 +4,11 @@ The full run through stage 846 in [#235](https://github.com/jonathankingston/bro
 
 wptrunner records `CRASH` when Servo does not answer a window list request within two seconds of an external timeout. A blocked WebDriver command therefore looks like a crash after about 22 seconds, or 72 seconds for a long test. wptrunner closes leftover windows at the start of the next test, so the hang is charged to the page after the one that caused it. Tests are assigned to workers by a randomised hash, so a focused repeat does not run them in the same order.
 
-[webdriver-hangs.py](../bench/webdriver-hangs.py) reproduces two such hangs:
+[webdriver-hangs.py](../bench/webdriver-hangs.py) reproduces three such hangs:
 
 * `no-content`: starting a navigation aborts the old document, so its `load` event never fires. If the response is 204 or 205, the constellation still treats the window as loading and every later command for it waits up to 300 seconds. `navigationabort` fixes this.
 * `close-race`: a popup closes itself while the client switches to it. `navigationabort` does not fix this. Stage `webdriverclosed` in [#167](https://github.com/jonathankingston/browser-engine-experiments/pull/167) does. On stage 852 all four processes hung within 124 rounds. With `webdriverclosed` applied, 1,000 rounds passed. `wdcaret` and `navigationabort` still hang.
+* `removed-frame`: a page removes an iframe while the client clicks in it, so the rest of the click is never acknowledged. `exitpipelineinput` fixes this. See [WebDriver and removed frames](webdriver-removed-frames.md).
 
 The seven pending window and input stages from [#242](https://github.com/jonathankingston/browser-engine-experiments/pull/242) do not replace either fix. With them applied after `wdcaret`, both cases still hang and the `swap-continues-when-skipping-preview` crash below still occurs.
 
