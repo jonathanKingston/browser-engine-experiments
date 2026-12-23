@@ -1,1 +1,0 @@
-**Give media streams an id and active state.** Add `id`, `active`, `onaddtrack` and `onremovetrack` to `MediaStream`, add `MediaStreamTrackEvent`, and clone the tracks along with the stream. Nothing in Servo changes a page’s stream yet, so only pages fire these events.

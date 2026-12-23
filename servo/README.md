@@ -1109,7 +1109,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1026. **Encode video with GStreamer.** Give the media backend an interface for VP8, VP9, AV1 and H.264 encoders, and share the pipeline code with the decoder.
 1027. **Encode video.** Add `VideoEncoder`, with temporal layers for VP8 and VP9 and a quantizer for each frame for VP9 and AV1.
 1028. **Read the colors of VP9 and AV1 streams.** GStreamer's decoders ignore them, so frames had colors guessed from their height.
-1029. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
+1029. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. The dummy and GStreamer media backends both use it. `createDataChannel` throws when the backend fails.
 1030. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
 1031. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
 1032. **Support `no-clip` and the SVG boxes in `mask-clip` and `mask-origin`.** Stylo parsed these values only for Gecko. A CSS box uses its content box as `fill-box` and its border box as `stroke-box` and `view-box`. A `no-clip` mask covers everything the element and its descendants paint. Display list construction measures that area, because a shadow or outline can grow it without a new layout. Hit testing doesn't clip to a `no-clip` box.
@@ -1118,7 +1118,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1035. **Don't clip masked contents with the mask again.** WebRender forgets a stacking context's clips when it has opacity or a blend mode, then panics on an image mask it can only apply to a whole surface. The window hung on markup as plain as an `overflow: hidden` box around an element with `opacity` and a gradient mask or `polygon()` clip path. Only the masked element's own stacking context now applies the mask.
 1036. **Treat an opaque mask as a rectangular clip.** A color or gradient that is opaque over the whole mask needs no SVG image or extra surface. Text keeps its subpixel antialiasing and a backdrop filter on the same element still sees the page. A partly transparent mask on an element with a backdrop filter still needs `backdroproot`.
 1037. **Take a screenshot when an image stalls.** The readiness check waited for every image that layout had requested, with no limit, so a server that stalls also stalled the screenshot. Stop waiting after three seconds. Rasterization still has no limit.
-1038. **Hide local addresses from WebRTC candidates.** Give each candidate a random multicast DNS name and look up those of other peers. Without this, any page can read the address of the machine. Only the `rtc` backend does this.
+1038. **Hide local addresses from WebRTC candidates.** Give each candidate a random multicast DNS name and look up those of other peers. Without this, any page can read the address of the machine.
 1039. **Enable WebRTC with the other experimental features.** Turn on `dom_webrtc_enabled` in the configuration that the runs use. It stays off by default, and so do transceivers.
 1040. **Deny Cache Storage to opaque origins.** They have no storage key, so `has()`, `open()` and `delete()` reject with a `SecurityError`.
 1041. **Keep the URL list of a fetched `Response`.** Derive `redirected` from it, so that `clone()` keeps the value.
@@ -1291,6 +1291,85 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1208. **Expose `Atomics`.** Pages are never cross-origin isolated, so `SharedArrayBuffer` stays hidden and shared memory cannot leave its agent. See [the notes](notes/atomics.md).
 1209. **Add preferences for behavior that differs from specifications.** Turn off `compat_beacon_mixed_content_enabled` or `compat_drag_target_enabled` to follow the specification instead. [The list of differences](notes/specification-differences.md) names the rest.
 1210. **Skip an SVG `<image>` whose scaled size can’t be represented.** A width of 1e30 or 1e-45 made `usvg` panic, which ended the whole browser. `data:` images could already do this, and `svgimageload` let an image from any URL do it too.
+1211. **Support `scroll-padding` and `scroll-margin`.** Parse all of their longhands and shorthands. `scrollIntoView()`, focus and fragment navigation align to the region that the padding leaves clear and include the margin of the target. Page Up and Page Down move by the height of that region.
+1212. **Snap script scrolls to `scroll-snap-align` positions.** Collect the snap areas of each scroll container with its spatial tree and choose the end position there for `scrollTo()`, `scrollBy()`, `scrollIntoView()`, `scrollTop` and keyboard scrolls. The properties stay behind the `layout_css_scroll_snap_enabled` preference.
+1213. **Keep scroll containers snapped after layout changes.** Follow the same snap areas, or choose the closest ones if they are gone, and tell the renderer and script about the new offset. Focused and `:target` elements win when several areas are aligned.
+1214. **Snap when the user stops scrolling.** Wheel and touch scrolls move freely, then animate to a snap position after 100 ms without input and without a finger down. Keyboard scrolls in a snap container animate to the next position. `scrollend` waits for the snap.
+1215. **Reveal the rest of a focused element that is cut off.** Focus only scrolled to an element that was completely out of view on an axis. Scroll a partly visible one to its nearest edge if it fits.
+1216. **Scroll a text field into view when typing in it.** Editing an input or textarea that was scrolled away left it out of view.
+1217. **Add the ScrollTimeline and ViewTimeline interfaces.** Animations on these timelines use percentages for their times and can attach to a named range. Timelines are sampled once per frame from the last layout. This is behind `layout_css_scroll_driven_animations_enabled`, which is off by default. [Design, measurements and gaps](notes/scroll-driven-animations.md).
+1218. **Attach CSS animations to scroll and view progress timelines.** Parse `scroll-timeline`, `view-timeline` and `timeline-scope`, and resolve the names in `animation-timeline` after each layout. Script samples these animations instead of the native clock. [Design, measurements and gaps](notes/scroll-driven-animations.md).
+1219. **Position keyframes in named timeline ranges.** Accept offsets such as `entry 25%` in `@keyframes` rules and in script, and generate the missing first and last keyframes from the positions on the timeline. [Design, measurements and gaps](notes/scroll-driven-animations.md).
+1220. **Draw SVG shapes that script or a scroll timeline moves.** Take a new copy of the SVG fragment when a sample of `element.animate()` or a scroll-driven animation changes the transform of a shape in it. [Design, measurements and gaps](notes/scroll-driven-animations.md).
+1221. **Account for sticky positioning in view progress timelines.** Find the scroll offsets where an edge of the subject meets the scrollport while a sticky box, the subject or an ancestor, moves it. [Design, measurements and gaps](notes/scroll-driven-animations.md).
+1222. **Support the until-found state of the hidden attribute.** The element hides its contents with `content-visibility: hidden`, or with `display: none` when containment is off, and `hidden` reads as `"until-found"`.
+1223. **Do not focus skipped contents.** Neither script nor the Tab key can focus an element inside `content-visibility: hidden`.
+1224. **Open hidden ancestors of a fragment target.** Following a link into closed `details` or `hidden=until-found` content opens it and fires `beforematch`.
+1225. **Remember `noopener` when a popup changes script thread.** The popup got its opener back when it went to another site. It now also has its own browsing context group.
+1226. **Stop scrolling into view at a cross-origin parent page.** A frame could move the page around it, which let either side learn about the other.
+1227. **Hide the fragment directive from script.** The part of a URL after `:~:` stays on the session history entry, and `document.fragmentDirective` shows that text fragments are supported.
+1228. **Scroll to the text in a `#:~:text=` link.** The match opens closed `details` and `hidden=until-found` content, and a page of another origin cannot use it to search the text. The [rules and limits](notes/text-fragments.md) are in a separate note.
+1229. **Support the `force-load-at-top` document policy.** A page that sends it is not scrolled to a fragment or matching text when it loads.
+1230. **Fire `change` on `PermissionStatus` when a permission changes.** Prompts, `revoke()` and WebDriver update every status in the page and its dedicated workers. WebDriver now sets the state for all same-origin documents in the script thread, and new dedicated workers start with their owner's states.
+1231. **Add `document.hasStorageAccess()` and `requestStorageAccess()`.** Servo never blocks third-party cookies, so both report access in any secure frame that has an origin and may ask for it. The sandbox now recognizes `allow-storage-access-by-user-activation`. [What this leaves out](notes/storage-access.md).
+1232. **Open WebSockets over HTTP/2.** When a page already has an HTTP/2 connection to a `wss:` server that accepts WebSockets, open the socket as a stream of that connection with extended CONNECT (RFC 8441). Other sockets keep using HTTP/1.1. See [the notes](notes/websocket-http2.md).
+1233. **Connect WebSockets to a server one at a time.** Over HTTP/1.1, wait until earlier handshakes with the same address finish before connecting, as [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455#section-4.1) requires. Sockets that are already open do not hold up others. See [the notes](notes/websocket-http2.md).
+1234. **Hold tasks for a page that has just become inactive.** Check again before running each task, because an earlier message in the same batch can deactivate its page. A WebSocket closed in `pagehide` now fires `close` when the page returns from the back/forward cache. See [the notes](notes/websocket-http2.md).
+1235. **Let service workers control workers.** A dedicated or shared worker matches a registration by its own URL. One with a `blob:` URL inherits the service worker of its creator.
+1236. **Keep unpaired surrogates in cache names.** `DOMString` in Servo replaces them, so two names could open the same cache.
+1237. **Read the embedder policy of a response.** Documents and workers get `require-corp` from `Cross-Origin-Embedder-Policy`. Reports and the checks on frames and dedicated workers are missing.
+1238. **Check opaque responses that come from a cache.** `match()` and `matchAll()` reject when `Cross-Origin-Resource-Policy` or the embedder policy of the caller blocks one.
+1239. **Keep service workers out of insecure contexts.** An HTTPS frame inside an HTTP page, and the workers it creates, load from the network.
+1240. **Remember the credentials in a URL.** Later requests to the origin send them, unless the server refused them. Entries still have no realm.
+1241. **Reject registration with a `SecurityError` when a policy blocks the script.** The specification makes this a `TypeError`. Tests, Chrome and Firefox disagree with it.
+1242. **Support the `credentialless` embedder policy.** Cross-origin `no-cors` requests go without credentials, and need no `Cross-Origin-Resource-Policy` header then.
+1243. **Load blob workers in sandboxed documents.** Their opaque origin made a `blob:` URL count as mixed content on an HTTPS page.
+1244. **Report a blocked service worker script.** The violation event fires on the page that called `register()`.
+1245. **Apply the sandbox of a parent to navigations.** A frame inside a sandboxed document has an opaque origin, so no service worker handles its navigation.
+1246. **Name the directive that governs `eval()` in violations.** They report `script-src`, even if its source list comes from `default-src`.
+1247. **Cache responses to requests with credentials.** Reuse them only for the same `Authorization` header, and keep them off the disk, where the header would be saved too.
+1248. **Turn off three differences from specifications.** Each preference covers one: the `SecurityError` for a blocked service worker script, `blob:` URLs with an opaque origin, and forgetting refused credentials.
+1249. **Copy and cut through `execCommand()`.** The page needs user activation, and its `copy` and `cut` listeners can change the data. Script still cannot paste. [Causes, results and limits](notes/clipboard.md)
+1250. **Fill the clipboard before the `beforeinput` event of a cut.** Canceling that event now only keeps the content in the page.
+1251. **Store `dataTransfer` and the target ranges in `InputEvent`.** The constructor used to ignore both.
+1252. **Cut and paste text in editable content.** Both fire `beforeinput`, which can cancel the change, and `input`.
+1253. **Keep “select all” inside the editing host.** Ctrl+A in editable content used to select the whole page.
+1254. **Carry HTML on the clipboard.** Copying or cutting part of a page keeps its elements, and `paste` listeners can read them.
+1255. **Paste HTML in editable content.** Scripts, event handlers, frames and `javascript:` URLs are removed before the nodes reach the page.
+1256. **Paste without formatting.** Ctrl+Shift+V gives the page and the editing host only the text.
+1257. **Move the selection into an editing host when it is focused.** It used to stay where it was if anything else was selected.
+1258. **Add the `BarProp` objects such as `window.locationbar`.** `visible` is false in a popup, which `window.open()` now detects from its features. The flag follows the window to another script thread. `compat_window_bars_enabled` covers two places where WPT and the specification disagree. [Measurements and remaining failures](notes/window-bars.md).
+1259. **Fire the unload events when a frame is removed.** Removing a frame destroyed its documents silently. Ask each active document in the subtree to unload, parents first, before closing its pipelines. The events fire just after the removal, so removal still runs no script. Chrome, Firefox and Safari fire them during the removal. The specification fires none.
+1260. **Let blank windows fire `pagehide`.** The initial `about:blank` document never fires `pageshow`, so it was not marked as showing, and closing or removing it fired only `unload`.
+1261. **Deliver messages from a frame that has been removed.** `postMessage()` from the unload handlers of a frame in another event loop was dropped because its pipeline had closed. Send it with a null `source`.
+1262. **Do not reuse a window that is closing.** `window.open()` with the name of a window that had just been closed returned the old window.
+1263. **Add `document.onvisibilitychange`.** The event fired but the event handler attribute was missing.
+1264. **Add preferences for three differences from the policy specifications.** `styleerrorevent`, `javascripturltarget` and `prefetchpolicy` use them. [All such preferences](notes/specification-differences.md).
+1265. **Report resource timing for failed fetches.** A blocked request had no entry, and other failed requests had no start time. The entry only shows when the fetch started and ended.
+1266. **Check prefetches against the policy.** No policy blocked a prefetch. The URL must now match `default-src` or another directive that controls fetches, also after a redirect. [Details](notes/csp-violation-reports.md#prefetches).
+1267. **Fire `error` at a `<style>` element that a Content Security Policy blocks.** The violation was already reported, but the element stayed silent.
+1268. **Report an `<object>` or `<embed>` that has a type but no URL.** `object-src 'none'` or an empty list blocks it, although there is no request to check.
+1269. **Check policies for an `<embed>` whose type Servo cannot show.** The element still makes no request, but a policy that would have blocked it now reports a violation.
+1270. **Report a blocked frame to a parent in another script thread.** The new document looked for its parent in its own thread, so violations for `data:`, sandboxed and cross-site frames were lost.
+1271. **Carry the policies of the document that starts a navigation.** A page's `frame-src` now covers frames it navigates with `location`, `window.open()`, links and forms, and the new `about:blank` document inherits the policies.
+1272. **Inherit policies in `blob:` and `data:` documents.** They have no headers of their own, so a page could escape its policy by navigating a frame to one. `'self'` keeps standing for the origin the policy came from, although the new document's origin can be opaque.
+1273. **Choose the target of a violation event when it fires.** An element can move after its violation, for example out of the fragment that `innerHTML` parsed it in. If it is not in the document by then, the document gets the event.
+1274. **Check the policies of the document that a `javascript:` URL runs in.** Only the policies of the document that started the navigation applied, so a page could run script in a frame whose policy forbids it. [Pages that still time out](notes/csp-violation-reports.md).
+1275. **Add a web locks thread.** It keeps one lock manager per storage key and gives each lock to the connection that asked for it. When a connection closes, for any reason, its locks and requests go with it. See the [notes](notes/weblocks.md) for the authors of the work this adapts.
+1276. **Check the origin of a web locks connection in the constellation.** A content process cannot reach the web locks threads. The constellation refuses a connection for an origin that the process does not host, and keeps private browsing apart.
+1277. **Implement the Web Locks API.** Add `navigator.locks` to windows and workers behind `dom_web_locks_enabled`, and turn it on in the experimental configuration. A document that holds or waits for a lock is not kept for back/forward navigation.
+1278. **Count the locks of dedicated workers for their document.** A document whose worker holds or waits for a lock is not kept for back/forward navigation either.
+1279. **Keep unpaired surrogates in lock names.** `DOMString` replaces them, so two different names could share a lock. Take and return names as JavaScript values until it no longer does.
+1280. **Let pages stop, disable and clone tracks.** Add `stop()`, `readyState`, `enabled`, `muted`, `label` and the event handlers to `MediaStreamTrack`, and give every clone its own id and state. `enabled` does not silence the media yet, and `muted` is always false. A device closes when its last live track stops or its document unloads. The way the source leaves the pipeline is based on [servo#49989](https://github.com/servo/servo/pull/49989) by Mrinal Joshi. See [the notes](notes/media-capture.md).
+1281. **Give media streams an id and active state.** Add `id`, `active`, `onaddtrack` and `onremovetrack` to `MediaStream`, add `MediaStreamTrackEvent`, and clone the tracks along with the stream. Nothing in Servo changes a page’s stream yet, so only pages fire these events.
+1282. **Report basic track settings.** Add `getSettings()` and `getCapabilities()` to `MediaStreamTrack`. Canvas tracks report the size of their canvas, and capture tracks report nothing yet.
+1283. **Stop media streams from holding the load event.** A stream does not have to deliver a frame for the page to load. Before, `srcObject` set to a stream without frames delayed the event forever. `compat_media_stream_load_event_enabled` turns this off.
+1284. **Enable canvas capture with the other experimental features.** Turn on `dom_canvas_capture_enabled` in the configuration that the runs use. The tracks do not carry frames yet.
+1285. **Give `navigator.mediaDevices` its own preference.** `dom_media_devices_enabled` takes over from `dom_webrtc_enabled`. It is off by default and on in the experimental configuration. Hide the attribute on insecure pages too.
+1286. **Ask before opening the camera and microphone.** `getUserMedia` asks for each kind and rejects when it is denied, dismissed or unanswered, or when a device is missing. `enumerateDevices` shows names and ids only after a capture of that kind. Only frames that share the top-level origin can use either. Based on [servo#49989](https://github.com/servo/servo/pull/49989) by Mrinal Joshi. See [the notes](notes/media-capture.md).
+1287. **Let tests grant capture automatically.** `dom_media_devices_testing_grant_permission` answers the prompts that the runner cannot. It is off by default and not part of the experimental configuration. Only `wpt-prefs.json` sets it.
+1288. **Name the site in permission prompts.** Pass the requesting origin to the embedder and show it in servoshell’s dialog. This covers every permission.
+1289. **Give each site its own device ids.** Replace the names that the media backend uses with random ids for each origin. They last as long as the process.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1705,6 +1784,8 @@ Pending entries can merge in any order, before they are measured. The Servo work
 python3 scripts/land_servo.py --check --out .runs/servo STAGE
 ```
 
+Entries measured apart can change the same lines, so their patches then fit in only one order. Put `"lands_after": "NAME"` in the later entry's `stage.json`. Leave `after` alone, because it names the stage the entry was measured on.
+
 Until an entry has a comparison, it can list the pages it should change in `urls.txt`, one signed WPT URL per line:
 
 ```
@@ -1756,7 +1837,7 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a chart and table of the failing URLs by the year each test joined WPT, a burndown of the oldest ones, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a chart and table of the failing URLs by the year each test joined WPT, a burndown of the oldest ones, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up or gives a value and a link to a saved result. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
 
 That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
 
@@ -1765,6 +1846,8 @@ The first chart has a second line for the URLs that the newest Chrome Canary and
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
+
+The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
@@ -1945,6 +2028,53 @@ We reran all 61 URLs with a lost page, a lost assertion or a new severe status. 
 Ten of the 76 original assertion losses repeated in the first pair and eleven in the second. Six repeated in both. All six were names that the media query test stopped emitting after it detected a color display. Its 1,349 checks went from 1,306 to 1,330 passes in each repeat. Four additional runs of the canvas and single-byte decoding pages on stages 846, 889 and 894 found no single lost assertion that persisted across all four runs.
 
 The pen variant of `pointerevent_pointercapture_in_frame.html` timed out on stage 894 in the full run and the second repeat. Its first two assertions failed in both 61-page repeats. They passed in three smaller repeats at stage 894 and in both comparisons against stage 889. Stage 889 timed out in both of those comparisons. The page remains unreliable. The full score uses the original outcomes throughout.
+
+## Full run through stage 1210
+
+The [svgimagesize report](results/full/svgimagesize.json.xz) records 104,767 passes out of 128,648 URLs (81.44%), a net gain of 3,428 over stage 894. The Chrome and Safari priority group rose from 86,684 to 88,783 of 95,184 (93.28%). Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media. The build came from the series at `30c992ff`. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 104,767 | 3,456 | 28 | 23,881 |
+| Both Firefox and Safari | 94,029 | 88,432 | 1,923 | 5 | 5,597 |
+| Either Firefox or Safari | 112,894 | 102,174 | 2,887 | 13 | 10,720 |
+| Firefox | 109,281 | 100,135 | 2,552 | 10 | 9,146 |
+| Safari | 97,642 | 90,471 | 2,258 | 8 | 7,171 |
+| Both Chrome and Safari | 95,184 | 88,783 | 2,104 | 5 | 6,401 |
+
+The comparison spans 316 stages. The largest gains are 687 pages in `css/css-break`, 194 in `service-workers/service-worker`, 148 in `html/editing`, 137 in `css/css-multicol` and 129 in `css/css-masking`. The focused pairs also saw 3,328 of the 3,456 gains. Across all URLs, 20,060 assertions gained a pass and 72 lost one. The full run includes 1,360 timeouts, down from 1,575, 1,779 errors, down from 2,476, and 319 skips.
+
+One URL is recorded as `CRASH`, `multiple-append-mutated-in-unload.https.html`. It also was at stage 894 and [reloads an iframe forever](notes/webdriver-hangs-reported-as-crashes.md). The other nine left that status and none entered it.
+
+### Lost pages
+
+We ran the 43 pages that lost a pass or an assertion six times on each build, with a new browser for every page. Of the 28 lost pages, 25 failed all six rounds at stage 1210 and passed all six at stage 894. An asterisk marks pages that Chrome and Safari both pass.
+
+| Stages | Lost pages | Cause |
+|---|---|---|
+| `timingbodysizes` | `prefetch-blocked-by-default`, `prefetch-blocked-by-default-multiple-policies`, `prefetch-ignores-prefetch-src`, `prefetch-transfer-size-iframe` | Servo reported every body size as 0. The first three treat a size of 0 as a blocked prefetch, and Servo does not block them. [The last one](notes/service-worker-streams-and-preload.md) loads a 404 page. |
+| `svgimagedraw` | Four `density-corrected-image-svg` pages | [Nothing was drawn on either side](notes/svg-load-and-animation-timeouts.md). |
+| `highlightpaint` | `custom-highlight-font-metrics-003`, `custom-highlight-painting-below-grammar`, `custom-highlight-painting-user-select-none` | [Other missing features](notes/custom-highlights.md) |
+| `rtcenable` | `GUM-empty-option-param`\*, `GUM-unknownkey-option-param`\*, `MediaDevices-SecureContext` | [They passed because `navigator.mediaDevices` was missing](notes/webrtc-data-channels.md). |
+| `clippolygon` | `corner-shape-bevel-overflow`, `corner-shape-fill` | [Probably false passes](notes/pending-together.md). The references now draw their `polygon()` clip. |
+| `maskgeometry` to `screenshotimages` | `drawImage-from-bitmap-orientation-none`, `drawImage-from-element-orientation-none` | Lost in that pair. Probably from `orientationnone`. |
+| `gridlastbase`, `gridbaseside` | `grid-baseline-003`\*, `column-fill-reverse-justify-items-003` | The grid matches Chromium. The reference is a flex container with the old fault. |
+| `flexmincontent` | `row-008` | [Known cost](notes/single-line-flex-min-content.md) |
+| `fieldsizing` | `field-sizing-placeholder-stretch`\* | [Upstream's version of the patch expects the same loss](notes/patches-adapted-from-open-servo-pull-requests.md). |
+| `bodyoffsetflush` | `marker-text-transform-dynamic` | An older bug that now shows, see below. |
+| Not isolated | `canvas-filter-object-turbulence`, `edit-context-canvas-caret` | [Probably false passes](notes/pending-together.md). Both use APIs that Servo lacks. |
+
+`marker-text-transform-dynamic.html` changes `text-transform` on markers after reading `document.body.offsetLeft`. Until `bodyoffsetflush` that read did not cause a layout, so the test never made a dynamic change. The markers stay in lower case at stage 1210. With `getBoundingClientRect()` in its place, stage 894 renders the same wrong result.
+
+The other three are not real losses. `align-content-multicol.html` and `location-ancestor-origins.sub.html` passed every round on both builds. `for-await-resolution-and-error.test262.html`\* is unstable on both. In 18 rounds it passed 12 times at stage 894 and 11 at stage 1210.
+
+### Paired repeats, timeouts and errors
+
+We also reran all 279 URLs with a lost page, a lost assertion or a new severe status. The [first pair](results/batches/hoverretarget-svgimagesize.json.gz) lost 25 of the 28 pages again and the [second pair](results/batches/hoverretarget-svgimagesize-repeat2.json.gz), which ran stage 1210 first, lost 26. Neither lost another page or recorded a crash. Of the 72 lost assertions, 54 and 53 repeated.
+
+The full run has 74 new timeouts. Only `location-ancestor-origins.sub.html` passed before, and it passed in both pairs. The other 73 timed out again in both. The focused pairs link 48 of the 74 to later stages, among them 18 to `rtcenable`, 10 to `serviceworkers`, seven to `largestpaint` and four to `visualviewport`. These features now exist, so pages that used to fail at once wait for something that is still missing.
+
+All 164 new errors repeated in both pairs, and none of those pages passed before. The pairs link 96 to `rtcenable` and 37 to `largestpaint`. In 36 pages of soft navigation tests a callback reads `droppedEntriesCount` from an argument that Servo does not pass. Another 19 are WebCodecs pages, which the dummy media backend cannot encode. The full score uses the original outcomes throughout.
 
 ## Pending patches together
 
