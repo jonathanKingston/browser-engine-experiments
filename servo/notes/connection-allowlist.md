@@ -6,9 +6,9 @@ The three patches below are written and checked by hand. They are not parked yet
 
 ## Size
 
-The core is about 450 lines, a third of them tests, in two patches. `inertlinks` fixes an older bug that the checks showed. The rest of the proposal is left out for now:
+The core is about 340 lines, a third of them tests, in two patches. `inertlinks` fixes an older bug that the checks showed. The rest of the proposal is left out for now:
 
-* **Reports.** `Connection-Allowlist-Report-Only` and `report-to` block nothing, so Servo ignores them. Reports need a new body type, a message from the network thread, and the source document of a navigation. #350 rewrites that code for Content Security Policy, so this should follow it.
+* **Reports.** `Connection-Allowlist-Report-Only` and `report-to` block nothing, so Servo ignores them. Reports need a new body type, a message from the network thread, and the source document of a navigation.
 * **WebRTC.** The proposal blocks it unless the header has `webrtc=allow`. Servo does not block it yet. **With `dom_webrtc_enabled`, a page can still connect past its list.** Remote candidates can come from the session description as well as `addIceCandidate()`, so the block belongs at the media backend.
 * **History.** The proposal checks a history traversal against the page being left. Servo usually has the old document and connects to nothing. If it dropped the document, it reloads it with the policies of the page that first opened it.
 * **`iframe` requirements.** No browser passes the pages for the `connectionAllowlist` attribute.
@@ -32,13 +32,9 @@ These documents have no policies, so the requests also got past the page's Conte
 
 ## `connectionallowlistnavigation`
 
-Links, forms, `location`, `window.open()`, refreshes, the navigation API and a middle click now carry the list of the document that starts them. Before, only frames loaded from an `iframe` or `object` had the policies of their page.
+`navigationpolicy` gives links, forms, `location` and `window.open()` the policies of the document that starts them. It hides them from the request when the destination is `document`, because Content Security Policy's fetch directives do not cover top-level navigations. A connection allowlist does, so the request now keeps the allowlists. Without that, a page could navigate a window anywhere.
 
-Documents at `blob:`, `data:` and `about:blank` URLs inherit the list too. Otherwise a page could open one and connect from there.
-
-### Together with #350
-
-`localurlpolicy` and `navigationpolicy` in #350 change the same lines, so whichever lands second has to be redone. #350 gives these navigations the whole policy container, which replaces most of this patch. One thing must survive: `navigationpolicy` uses an empty container for a request with the destination `document`, because Content Security Policy does not check it. A connection allowlist does. That empty container needs to keep `connection_allowlists`, or a page can navigate anywhere. The `navigation-*` pages catch this.
+A middle click and the first `about:blank` page of a new window had no policies from the page that opened them. They now have all of them, as HTML says. Otherwise a page could open an empty window and connect from there.
 
 ## Checked by hand
 
