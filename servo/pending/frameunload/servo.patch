@@ -1,0 +1,222 @@
+Subject: [PATCH] servo: Fire the unload events when a frame is removed
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index a6535f0af5dbd17a9a8d2a8ea20af41ab2554ff2..48683395e60bfa39b90e25ea661d07ae756938e6 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -250,6 +250,9 @@ pub struct Preferences {
+     /// Keep an element as the drag target if it does not cancel `dragenter`, as other browsers do.
+     /// The specification replaces it with the body element.
+     pub compat_drag_target_enabled: bool,
++    /// Fire the unload events in a frame just after it is removed. Other browsers fire them during
++    /// the removal. The specification fires none.
++    pub compat_removed_frame_unload_enabled: bool,
+     pub fonts_default: String,
+     pub fonts_serif: String,
+     pub fonts_sans_serif: String,
+@@ -725,6 +728,7 @@ impl Preferences {
+             expensive_accessibility_test_assertions_enabled: false,
+             compat_beacon_mixed_content_enabled: true,
+             compat_drag_target_enabled: true,
++            compat_removed_frame_unload_enabled: true,
+             fonts_default: String::new(),
+             fonts_default_monospace_size: 13,
+             fonts_default_size: 16,
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 6d5f321574e3e8965f799609c21ede9414df59e4..88ef03d2574bc858ae6f7f81b86b08988152e02d 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -5848,7 +5848,7 @@ where
+                 },
+             };
+ 
+-        self.unload_document(old_pipeline_id);
++        self.unload_document(old_pipeline_id, DiscardBrowsingContext::No);
+ 
+         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
+             #[cfg(feature = "devtools")]
+@@ -6375,10 +6375,37 @@ where
+             .all_descendant_browsing_contexts_iter(browsing_context_id)
+             .flat_map(|browsing_context| browsing_context.pipelines.iter().cloned())
+             .collect();
++        // Browsers fire the unload events when a container is removed, although the
++        // specification only destroys the documents. Removal itself must not run script,
++        // so the events fire when the event loops handle these messages.
++        if pref!(compat_removed_frame_unload_enabled) {
++            for pipeline_id in self.active_descendant_pipelines(browsing_context_id) {
++                self.unload_document(pipeline_id, DiscardBrowsingContext::Yes);
++            }
++        }
+         self.close_browsing_context(webview_id, browsing_context_id);
+         result
+     }
+ 
++    /// The active documents at and beneath the given browsing context, parents before children.
++    fn active_descendant_pipelines(
++        &self,
++        browsing_context_id: BrowsingContextId,
++    ) -> Vec<PipelineId> {
++        let mut stack = vec![browsing_context_id];
++        let mut active = Vec::new();
++        while let Some(browsing_context_id) = stack.pop() {
++            let Some(browsing_context) = self.browsing_contexts.get(&browsing_context_id) else {
++                continue;
++            };
++            active.push(browsing_context.pipeline_id);
++            if let Some(pipeline) = self.pipelines.get(&browsing_context.pipeline_id) {
++                stack.extend(pipeline.children.iter().rev());
++            }
++        }
++        active
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn handle_create_canvas_paint_thread_msg(
+         &mut self,
+@@ -6714,7 +6741,7 @@ where
+             };
+ 
+         if let Some(old_pipeline_id) = old_pipeline_id {
+-            self.unload_document(old_pipeline_id);
++            self.unload_document(old_pipeline_id, DiscardBrowsingContext::No);
+         }
+ 
+         // A reload keeps the document state that same-document entries share, so it applies
+@@ -7270,12 +7297,12 @@ where
+ 
+     /// Send a message to script requesting the document associated with this pipeline runs the 'unload' algorithm.
+     #[servo_tracing::instrument(skip_all)]
+-    fn unload_document(&mut self, pipeline_id: PipelineId) {
++    fn unload_document(&mut self, pipeline_id: PipelineId, dbc: DiscardBrowsingContext) {
+         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+             pipeline.set_has_active_document(false);
+             let _ = pipeline
+                 .event_loop
+-                .send(ScriptThreadMessage::UnloadDocument(pipeline_id));
++                .send(ScriptThreadMessage::UnloadDocument(pipeline_id, dbc));
+         }
+     }
+ 
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 80fddf5bb372fd9463a458bce6b2d8623016fdb1..b725ce674d1800e6823ec59351d0ea8ded4ce464 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -2924,6 +2924,18 @@ impl Document {
+         }
+     }
+ 
++    /// Unload this document because its container, or one around it, was removed. In the
++    /// container's own event loop the browsing context has already been discarded.
++    pub(crate) fn unload_for_removal(&self, cx: &mut JSContext) {
++        if self.window_detached() {
++            return;
++        }
++        self.salvageable.set(false);
++        let window_proxy = self.window.window_proxy();
++        // The constellation asks each document in the subtree to unload, so do not recurse.
++        window_proxy.with_browsing_context_restored(|| self.unload(cx, true));
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
+     pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
+         if self.window_detached() {
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index 8faf22eace47e225e3535c022f9ca8174635c64f..0639bda107ce1c6869b9dff9073c4cb082f3ebaf 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -994,6 +994,16 @@ impl WindowProxy {
+         self.discarded.set(true);
+     }
+ 
++    /// Run `steps` as if the browsing context had not been discarded yet. Removing a container
++    /// discards it at once, but its document still has to fire the unload events.
++    pub(crate) fn with_browsing_context_restored(&self, steps: impl FnOnce()) {
++        let discarded = self.discarded.replace(false);
++        steps();
++        if discarded {
++            self.discarded.set(true);
++        }
++    }
++
+     pub(crate) fn is_browsing_context_discarded(&self) -> bool {
+         self.discarded.get()
+     }
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 047ca34fcb4e0d3dbfdf97a05eada79a3d7a0726..700a0c460e36f46fbb4e89eaa40d57ab5cd6c536 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1844,8 +1844,8 @@ impl ScriptThread {
+                 history_handling,
+                 target_snapshot_params,
+             ),
+-            ScriptThreadMessage::UnloadDocument(pipeline_id) => {
+-                self.handle_unload_document(cx, pipeline_id)
++            ScriptThreadMessage::UnloadDocument(pipeline_id, discard_browsing_context) => {
++                self.handle_unload_document(cx, pipeline_id, discard_browsing_context)
+             },
+             ScriptThreadMessage::ResizeInactive(id, new_size) => {
+                 self.handle_resize_inactive_msg(id, new_size)
+@@ -3280,10 +3280,18 @@ impl ScriptThread {
+         }
+     }
+ 
+-    fn handle_unload_document(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
++    fn handle_unload_document(
++        &self,
++        cx: &mut JSContext,
++        pipeline_id: PipelineId,
++        discard_browsing_context: DiscardBrowsingContext,
++    ) {
+         let document = self.documents.borrow().find_document(pipeline_id);
+         if let Some(document) = document {
+-            document.unload(cx, false);
++            match discard_browsing_context {
++                DiscardBrowsingContext::Yes => document.unload_for_removal(cx),
++                DiscardBrowsingContext::No => document.unload(cx, false),
++            }
+         }
+     }
+ 
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index eaa2606d710ee8b28768402a907e6a31a7cc2400..ee35ca64ed0803fc0b2572e0ede3b83e98b242ef 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -67,7 +67,7 @@ impl MixedMessage {
+                 ScriptThreadMessage::Resize(id, ..) => Some(*id),
+                 ScriptThreadMessage::UpdateWebViewState(..) => None,
+                 ScriptThreadMessage::ResizeInactive(id, ..) => Some(*id),
+-                ScriptThreadMessage::UnloadDocument(id) => Some(*id),
++                ScriptThreadMessage::UnloadDocument(id, ..) => Some(*id),
+                 ScriptThreadMessage::ExitPipeline(_webview_id, id, ..) => Some(*id),
+                 ScriptThreadMessage::ExitScriptThread => None,
+                 ScriptThreadMessage::SendInputEvent(_, id, _) => Some(*id),
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 34a112d947db6d5f6b34b3e817bbfdb5bc0cc4e1..c0aa56446b2d431cbb95687a75fc51987bc337b9 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -185,7 +185,7 @@ pub enum ScriptThreadMessage {
+     /// Window switched from fullscreen mode.
+     ExitFullScreen(PipelineId),
+     /// Notifies the script that the document associated with this pipeline should 'unload'.
+-    UnloadDocument(PipelineId),
++    UnloadDocument(PipelineId, DiscardBrowsingContext),
+     /// Notifies the script that a pipeline should be closed.
+     ExitPipeline(WebViewId, PipelineId, DiscardBrowsingContext),
+     /// Notifies the script that the whole thread should be closed.
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index ad2b349313d67b6a3a7504264a920eac91a59944..1a5303d9edd723273d1e464fbe1db2977f0da93c 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -58,7 +58,11 @@
+           "http-cache": ["network_http_cache_enabled"],
+           "more-experimental": [],
+           "user-agent": ["user_agent"],
+-          "web-compat": ["compat_beacon_mixed_content_enabled", "compat_drag_target_enabled"],
++          "web-compat": [
++            "compat_beacon_mixed_content_enabled",
++            "compat_drag_target_enabled",
++            "compat_removed_frame_unload_enabled",
++          ],
+       };
+ 
+       const userAgents = {
