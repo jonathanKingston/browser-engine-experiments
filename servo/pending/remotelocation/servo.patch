@@ -1,0 +1,311 @@
+Subject: [PATCH] servo: Navigate a window in another event loop through its Location
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 45909a16b40cbbad627fb113a2b139dbdbedb28e..bd801b907433dfc885cb84b06fff727d76bc8c35 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1792,6 +1792,22 @@ where
+                     target_snapshot_params,
+                 );
+             },
++            ScriptToConstellationMessage::NavigateRemoteBrowsingContext(
++                target,
++                load_data,
++                history_handling,
++                params,
++                response_sender,
++            ) => {
++                let allowed = self.handle_navigate_remote_browsing_context(
++                    source_pipeline_id,
++                    target,
++                    load_data,
++                    history_handling,
++                    params,
++                );
++                let _ = response_sender.send(allowed);
++            },
+             ScriptToConstellationMessage::AbortLoadUrl => {
+                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
+             },
+@@ -4901,10 +4917,52 @@ where
+         target
+     }
+ 
++    /// Ask the event loop of `target` to navigate it on behalf of another document.
++    /// Returns false if the source document is not allowed to navigate it.
++    /// <https://html.spec.whatwg.org/multipage/#navigate>
++    fn handle_navigate_remote_browsing_context(
++        &mut self,
++        source_pipeline_id: PipelineId,
++        target: BrowsingContextId,
++        load_data: LoadData,
++        history_handling: NavigationHistoryBehavior,
++        params: SourceSnapshotParams,
++    ) -> bool {
++        let Some(source) = self.pipelines.get(&source_pipeline_id) else {
++            return false;
++        };
++        // A closed target has nothing to navigate, which is not an error.
++        let Some(target_pipeline_id) = self
++            .browsing_contexts
++            .get(&target)
++            .map(|context| context.pipeline_id)
++        else {
++            return true;
++        };
++        let Some(target_pipeline) = self.pipelines.get(&target_pipeline_id) else {
++            return true;
++        };
++        // The opener is the one permitted sandboxed navigator of its popup.
++        if target_pipeline.opener != Some(source.browsing_context_id) &&
++            !self.allowed_by_sandboxing_to_navigate(source, target, params)
++        {
++            return false;
++        }
++        let msg = ScriptThreadMessage::NavigateFromRemoteDocument(
++            target_pipeline_id,
++            load_data,
++            history_handling,
++        );
++        if let Err(error) = target_pipeline.event_loop.send(msg) {
++            self.handle_send_error(target_pipeline_id, error.into());
++        }
++        true
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>
+     ///
+-    /// `target` is another browsing context in the same `WebView` as `source`, so the
+-    /// steps for the source itself and for an unrelated top-level traversable don't apply.
++    /// `target` is another browsing context than that of `source`, so the step for the
++    /// source itself doesn't apply. Callers check for a permitted sandboxed navigator.
+     fn allowed_by_sandboxing_to_navigate(
+         &self,
+         source: &Pipeline,
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index 514a5f9e9d056adf18c2474fd0deb6d38ab6b27c..d082992025b433d9869452331fff385ee66bef46 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -174,6 +174,9 @@ mod from_script {
+                 Self::GetChildBrowsingContextId(..) => target!("GetChildBrowsingContextId"),
+                 Self::LoadFinished { .. } => target!("LoadFinished"),
+                 Self::LoadUrl(..) => target!("LoadUrl"),
++                Self::NavigateRemoteBrowsingContext(..) => {
++                    target!("NavigateRemoteBrowsingContext")
++                },
+                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
+                 Self::PostMessage { .. } => target!("PostMessage"),
+                 Self::CheckNavigationTraversal(..) => target!("CheckNavigationTraversal"),
+diff --git a/components/script/dom/window/location.rs b/components/script/dom/window/location.rs
+index d539bb4b8041645f26d5b19d1f328e6e786a4a1c..2907b5807afd0873f9ba23d93636c5d8e42d112d 100644
+--- a/components/script/dom/window/location.rs
++++ b/components/script/dom/window/location.rs
+@@ -7,7 +7,11 @@ use js::context::JSContext;
+ use net_traits::request::Referrer;
+ use script_bindings::dom::MutNullableDom;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
++use servo_base::generic_channel;
++use servo_constellation_traits::{
++    LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
++    SourceSnapshotParams,
++};
+ use servo_url::ServoUrl;
+ 
+ use crate::dom::bindings::codegen::Bindings::LocationBinding::LocationMethods;
+@@ -131,6 +135,36 @@ impl Location {
+         navigate(cx, navigable, history_handling, false, load_data);
+     }
+ 
++    /// Navigate the browsing context of a document in another event loop.
++    /// <https://html.spec.whatwg.org/multipage/#location-object-navigate>
++    fn navigate_a_remote_location(
++        target: &DissimilarOriginWindow,
++        url: ServoUrl,
++        history_handling: NavigationHistoryBehavior,
++    ) -> ErrorResult {
++        let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
++        let source = incumbent_global.as_window();
++        let load_data = source.load_data_for_document(url, incumbent_global.pipeline_id());
++        let (sender, receiver) = generic_channel::channel().ok_or(Error::Operation(None))?;
++        source.send_to_constellation(ScriptToConstellationMessage::NavigateRemoteBrowsingContext(
++            target.window_proxy().browsing_context_id(),
++            load_data,
++            history_handling,
++            SourceSnapshotParams {
++                has_transient_activation: source.has_transient_activation(),
++                sandboxing_flags: source.Document().active_sandboxing_flag_set(),
++            },
++            sender,
++        ));
++        if receiver.recv().unwrap_or(true) {
++            Ok(())
++        } else {
++            Err(Error::Security(Some(
++                "The sandbox of this document does not allow it to navigate the window".into(),
++            )))
++        }
++    }
++
+     /// Navigate the relevant `Document`'s browsing context.
+     ///
+     /// This is ostensibly an implementation of
+@@ -372,8 +406,20 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-location-replace>
+     fn Replace(&self, cx: &mut JSContext, url: USVString) -> ErrorResult {
+-        // TODO: This should eventually support cross-origin operation.
+-        let window = self.window.same_origin_window()?;
++        let window = match &self.window {
++            LocationWindow::SameOrigin(window) => window,
++            LocationWindow::DissimilarOrigin(window) => {
++                let url = self
++                    .entry_settings_object()
++                    .encoding_parse_a_url(&url.0)
++                    .map_err(|e| Error::Syntax(Some(format!("Couldn't parse URL: {}", e))))?;
++                return Self::navigate_a_remote_location(
++                    window,
++                    url,
++                    NavigationHistoryBehavior::Replace,
++                );
++            },
++        };
+ 
+         // Step 1: If this Location object's relevant Document is null, then return.
+         if self.has_document() {
+@@ -481,7 +527,20 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#dom-location-href>
+     fn SetHref(&self, cx: &mut JSContext, value: USVString) -> ErrorResult {
+-        let window = self.window.same_origin_window()?;
++        let window = match &self.window {
++            LocationWindow::SameOrigin(window) => window,
++            LocationWindow::DissimilarOrigin(window) => {
++                let url = self
++                    .entry_settings_object()
++                    .encoding_parse_a_url(&value.0)
++                    .map_err(|e| Error::Syntax(Some(format!("Couldn't parse URL: {}", e))))?;
++                return Self::navigate_a_remote_location(
++                    window,
++                    url,
++                    NavigationHistoryBehavior::Auto,
++                );
++            },
++        };
+ 
+         // Step 1. If this's relevant Document is null, then return.
+         if self.has_document() {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 363126970c50911673b8f7a9856fe2abbe70e21c..bf6484f1b4f3701e25f41216e21b8d6f382e3c26 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -168,7 +168,7 @@ use crate::messaging::{
+     ScriptThreadReceivers, ScriptThreadSenders,
+ };
+ use crate::mime::{APPLICATION, CHARSET, MimeExt, TEXT, XML};
+-use crate::navigation::{InProgressLoad, NavigationListener};
++use crate::navigation::{InProgressLoad, NavigationListener, navigate_for_remote_document};
+ use crate::realms::enter_auto_realm;
+ use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoint};
+ use crate::runtime::script_runtime::{
+@@ -1795,6 +1795,16 @@ impl ScriptThread {
+             ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id) => {
+                 self.handle_stop_delaying_load_events_mode(pipeline_id)
+             },
++            ScriptThreadMessage::NavigateFromRemoteDocument(
++                pipeline_id,
++                load_data,
++                history_handling,
++            ) => {
++                let window = self.documents.borrow().find_window(pipeline_id);
++                if let Some(window) = window {
++                    navigate_for_remote_document(cx, &window, load_data, history_handling);
++                }
++            },
+             ScriptThreadMessage::NavigateIframe(
+                 parent_pipeline_id,
+                 browsing_context_id,
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index eaa2606d710ee8b28768402a907e6a31a7cc2400..f1dff09ff8d56ae794cad4c79e62b4ec2080d10b 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -77,6 +77,7 @@ impl MixedMessage {
+                 ScriptThreadMessage::GetDocumentOriginDetails(id, _) => Some(*id),
+                 ScriptThreadMessage::SetDocumentActivity(id, ..) => Some(*id),
+                 ScriptThreadMessage::SetThrottled(id, ..) => Some(*id),
++                ScriptThreadMessage::NavigateFromRemoteDocument(id, ..) => Some(*id),
+                 ScriptThreadMessage::NavigateIframe(id, ..) => Some(*id),
+                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
+                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index ec8ecbc35c717936a6db2b9b7e1070fe0c088e85..13282d8dc8fc097aea18a3278557e8bc7961f0f8 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -532,6 +532,32 @@ pub(crate) fn navigate(
+     );
+ }
+ 
++/// Navigate `window` on behalf of a document in another event loop, which does not know
++/// the state of the document that `window` shows.
++/// <https://html.spec.whatwg.org/multipage/#location-object-navigate>
++pub(crate) fn navigate_for_remote_document(
++    cx: &mut JSContext,
++    window: &Window,
++    mut load_data: LoadData,
++    history_handling: NavigationHistoryBehavior,
++) {
++    let document = window.Document();
++    load_data.about_base_url = document.about_base_url();
++    // The sandbox of the new document comes from the navigable that shows it.
++    load_data.creation_sandboxing_flag_set =
++        document.creation_sandboxing_flag_set_considering_parent_iframe();
++    if window.is_top_level() {
++        load_data.inherited_secure_context = None;
++        load_data.has_trustworthy_ancestor_origin = false;
++    }
++    let history_handling = if document.completely_loaded() {
++        history_handling
++    } else {
++        NavigationHistoryBehavior::Replace
++    };
++    navigate(cx, window, history_handling, false, load_data);
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#navigate>
+ pub(crate) fn navigate_with_source(
+     cx: &mut JSContext,
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 36604a73d04e573e28478243281a5ca85e330a70..206997cd3961e54054e1858166b6239f50e30b85 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -968,6 +968,16 @@ pub enum ScriptToConstellationMessage {
+     /// A new load has been requested, with an option to replace the current entry once loaded
+     /// instead of adding a new entry.
+     LoadUrl(LoadData, NavigationHistoryBehavior, TargetSnapshotParams),
++    /// Navigate a browsing context whose active document is in another event loop. The reply
++    /// says whether the source document is allowed to navigate it.
++    /// <https://html.spec.whatwg.org/multipage/#navigate>
++    NavigateRemoteBrowsingContext(
++        BrowsingContextId,
++        LoadData,
++        NavigationHistoryBehavior,
++        SourceSnapshotParams,
++        GenericSender<bool>,
++    ),
+     /// Abort loading after sending a LoadUrl message.
+     AbortLoadUrl,
+     /// Post a message to the currently active window of a given browsing context.
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 34a112d947db6d5f6b34b3e817bbfdb5bc0cc4e1..bf1c6d3b50953164749fbba9123c1df217e85b9f 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -212,6 +212,9 @@ pub enum ScriptThreadMessage {
+     SetDocumentActivity(PipelineId, DocumentActivity, Option<HistoryReactivation>),
+     /// Set whether to use less resources by running timers at a heavily limited rate.
+     SetThrottled(PipelineId, bool),
++    /// Navigate the window of this pipeline on behalf of a document in another event loop.
++    /// The constellation has checked that the document is allowed to do so.
++    NavigateFromRemoteDocument(PipelineId, LoadData, NavigationHistoryBehavior),
+     /// Notifies script thread that a url should be loaded in this iframe.
+     /// PipelineId is for the parent, BrowsingContextId is for the nested browsing context
+     NavigateIframe(
