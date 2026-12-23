@@ -1,0 +1,1133 @@
+Subject: [PATCH] servo: Add Clients.matchAll()
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 2245d1a0573ab03e3bef3ddf74c8a37373e12619..4fa05cb2cf0f8d84810042350c133be63ea31788 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -86,6 +86,7 @@
+ 
+ use std::borrow::ToOwned;
+ use std::cell::{Cell, OnceCell, RefCell};
++use std::cmp::Reverse;
+ use std::collections::hash_map::Entry;
+ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::marker::PhantomData;
+@@ -93,6 +94,7 @@ use std::mem::replace;
+ use std::rc::{Rc, Weak};
+ use std::sync::Arc;
+ use std::thread::JoinHandle;
++use std::time::Instant;
+ use std::{process, thread};
+ 
+ use accesskit::{ActionRequest, TreeId};
+@@ -171,11 +173,13 @@ use servo_constellation_traits::{
+     NavigationTraversalError, NavigationTraversalTarget, PaintMetricEvent, PortMessageTask,
+     PortTransferInfo, RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
+     ScriptToConstellationMessage, ScriptTraversalTarget, ScrollStateUpdate, ServiceWorkerAlgorithm,
+-    ServiceWorkerAlgorithmResult, ServiceWorkerClient, ServiceWorkerClientOwner,
+-    ServiceWorkerManagerFactory, ServiceWorkerMsg, SessionHistoryTraversalRequest,
+-    SharedWorkerClientMessage, SharedWorkerConnect, SharedWorkerManagerMessage,
+-    SourceSnapshotParams, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
+-    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
++    ServiceWorkerAlgorithmResult, ServiceWorkerClient, ServiceWorkerClientFrameType,
++    ServiceWorkerClientInfo, ServiceWorkerClientOwner, ServiceWorkerClientQuery,
++    ServiceWorkerClientType, ServiceWorkerManagerFactory, ServiceWorkerMsg,
++    ServiceWorkerWindowClientState, SessionHistoryTraversalRequest, SharedWorkerClientMessage,
++    SharedWorkerConnect, SharedWorkerManagerMessage, SourceSnapshotParams,
++    StructuredSerializedData, TargetSnapshotParams, TraversalDirection, UserContentManagerAction,
++    WindowSizeType, WorkerAnimationFrameTick,
+ };
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -426,6 +430,10 @@ pub struct Constellation<STF, SWF> {
+     /// A map of origin to sender to a Service worker manager.
+     sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerMsg>>,
+ 
++    /// Queries of the service worker managers, along with the origin of the manager.
++    service_worker_client_query_sender: Sender<(ImmutableOrigin, ServiceWorkerClientQuery)>,
++    service_worker_client_query_receiver: Receiver<(ImmutableOrigin, ServiceWorkerClientQuery)>,
++
+     /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
+     shared_worker_managers: HashMap<
+         (ImmutableOrigin, bool),
+@@ -676,6 +684,8 @@ where
+                     background_hang_monitor_ipc_receiver.route_preserving_errors();
+ 
+                 let (shared_worker_exit_sender, shared_worker_exit_receiver) = unbounded();
++                let (service_worker_client_query_sender, service_worker_client_query_receiver) =
++                    unbounded();
+ 
+                 // If we are in multiprocess mode,
+                 // a dedicated per-process hang monitor will be initialized later inside the content process.
+@@ -720,6 +730,8 @@ where
+                     shared_worker_manager_hosts: HashMap::new(),
+                     shared_worker_exit_sender,
+                     shared_worker_exit_receiver,
++                    service_worker_client_query_sender,
++                    service_worker_client_query_receiver,
+                     shared_worker_owner_activity: Default::default(),
+                     shared_worker_has_loading_document: false,
+                     namespace_receiver,
+@@ -1204,6 +1216,7 @@ where
+         #[derive(Debug)]
+         enum Request {
+             SharedWorkerManagerExited(ScriptEventLoopId),
++            ServiceWorkerClientQuery((ImmutableOrigin, ServiceWorkerClientQuery)),
+             PipelineNamespace(PipelineNamespaceRequest),
+             Script((WebViewId, PipelineId, ScriptToConstellationMessage)),
+             BackgroundHangMonitor(HangAlert),
+@@ -1228,6 +1241,7 @@ where
+         sel.recv(&self.background_hang_monitor_receiver);
+         sel.recv(&self.embedder_to_constellation_receiver);
+         sel.recv(&self.shared_worker_exit_receiver);
++        sel.recv(&self.service_worker_client_query_receiver);
+ 
+         #[cfg(feature = "multiprocess")]
+         self.process_manager.register(&mut sel);
+@@ -1260,9 +1274,13 @@ where
+                     oper.recv(&self.shared_worker_exit_receiver)
+                         .expect("Unexpected shared worker exit channel disconnect"),
+                 )),
++                5 => Ok(Request::ServiceWorkerClientQuery(
++                    oper.recv(&self.service_worker_client_query_receiver)
++                        .expect("Unexpected service worker client query channel disconnect"),
++                )),
+                 _ => {
+                     // This can only be a error reading on a closed lifeline receiver.
+-                    let process_index = index - 5;
++                    let process_index = index - 6;
+                     #[cfg(feature = "multiprocess")]
+                     let _ = oper.recv(self.process_manager.receiver_at(process_index));
+                     Ok(Request::RemoveProcess(process_index))
+@@ -1293,6 +1311,9 @@ where
+                     }
+                 }
+             },
++            Request::ServiceWorkerClientQuery((origin, query)) => {
++                self.handle_service_worker_client_query(origin, query);
++            },
+             Request::PipelineNamespace(message) => {
+                 self.handle_request_for_pipeline_namespace(message)
+             },
+@@ -2036,6 +2057,28 @@ where
+                     );
+                 }
+                 if let Some(mgr) = self.sw_managers.get(&origin) {
++                    let window_state = self
++                        .pipelines
++                        .get(&source_pipeline_id)
++                        .filter(|pipeline| {
++                            pipeline
++                                .service_worker_client
++                                .as_ref()
++                                .is_some_and(|window_client| window_client.id == client.id)
++                        })
++                        .and_then(|pipeline| self.service_worker_window_client_state(pipeline));
++                    let client_type = if window_state.is_some() {
++                        ServiceWorkerClientType::Window
++                    } else if client.owner == ServiceWorkerClientOwner::SharedWorker {
++                        ServiceWorkerClientType::SharedWorker
++                    } else {
++                        ServiceWorkerClientType::Worker
++                    };
++                    let client = ServiceWorkerClientInfo {
++                        client,
++                        client_type,
++                        window_state,
++                    };
+                     let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage {
+                         message,
+                         worker_id,
+@@ -2921,9 +2964,83 @@ where
+         }
+         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+             pipeline.service_worker_client = Some(client);
++            pipeline.activated_at = Some(Instant::now());
++        }
++    }
++
++    /// Answer a query of the service worker manager of an origin.
++    fn handle_service_worker_client_query(
++        &self,
++        origin: ImmutableOrigin,
++        query: ServiceWorkerClientQuery,
++    ) {
++        let Some(manager) = self.sw_managers.get(&origin) else {
++            return;
++        };
++        let clients = self.service_worker_clients(&origin);
++        if let Err(error) = manager.send(ServiceWorkerMsg::Clients(query, clients)) {
++            warn!("Failed to send clients to a service worker manager: {error}");
+         }
+     }
+ 
++    /// The window clients of an origin that are fully active, in the order of
++    /// <https://w3c.github.io/ServiceWorker/#clients-matchall>.
++    fn service_worker_clients(&self, origin: &ImmutableOrigin) -> Vec<ServiceWorkerClientInfo> {
++        let mut pipelines: Vec<_> = self
++            .pipelines
++            .values()
++            .filter(|pipeline| {
++                pipeline
++                    .service_worker_client
++                    .as_ref()
++                    .is_some_and(|client| client.url.origin() == *origin) &&
++                    self.get_activity(pipeline.id) == DocumentActivity::FullyActive
++            })
++            .collect();
++        // Step 2.6: Sort matchedClients such that:
++        // WindowClient objects whose browsing context has been focused are placed first,
++        // sorted in the most recently focused order, and the others are in creation order.
++        pipelines
++            .sort_by_key(|pipeline| (Reverse(pipeline.last_focused_at), pipeline.activated_at));
++        pipelines
++            .into_iter()
++            .filter_map(|pipeline| {
++                Some(ServiceWorkerClientInfo {
++                    client: pipeline.service_worker_client.clone()?,
++                    client_type: ServiceWorkerClientType::Window,
++                    window_state: Some(self.service_worker_window_client_state(pipeline)?),
++                })
++            })
++            .collect()
++    }
++
++    /// The part of <https://w3c.github.io/ServiceWorker/#capture-window-client>
++    /// that needs to know about browsing contexts.
++    fn service_worker_window_client_state(
++        &self,
++        pipeline: &Pipeline,
++    ) -> Option<ServiceWorkerWindowClientState> {
++        let browsing_context = self.browsing_contexts.get(&pipeline.browsing_context_id)?;
++        let webview = self.webviews.get(&pipeline.webview_id)?;
++        let frame_type = if !browsing_context.is_top_level() {
++            ServiceWorkerClientFrameType::Nested
++        } else if pipeline.opener.is_some() {
++            ServiceWorkerClientFrameType::Auxiliary
++        } else {
++            ServiceWorkerClientFrameType::TopLevel
++        };
++        Some(ServiceWorkerWindowClientState {
++            frame_type,
++            is_visible: !webview.hidden(),
++            // The result of running the has focus steps with the document.
++            is_focused: webview.has_system_focus() &&
++                self.ancestor_or_self_pipelines_of_browsing_context_iter(
++                    webview.focused_browsing_context_id,
++                )
++                .any(|focused_pipeline| focused_pipeline.id == pipeline.id),
++        })
++    }
++
+     /// <https://www.w3.org/TR/service-workers/#algorithms>
+     /// Algorithms invoked from in-parallel steps run on the service worker mananager,
+     /// per origin and routed by the constellation.
+@@ -3010,6 +3127,17 @@ where
+                 let (publisher_sender, publisher_receiver) =
+                     generic_channel::channel().expect("Failed to create IPC channel!");
+ 
++                // Bound to the origin here, so that the manager cannot name another one.
++                let query_sender = self.service_worker_client_query_sender.clone();
++                let query_origin = origin.clone();
++                let client_query_sender = GenericCallback::new(move |query| match query {
++                    Ok(query) => {
++                        let _ = query_sender.send((query_origin.clone(), query));
++                    },
++                    Err(error) => warn!("Failed to receive a client query: {error}"),
++                })
++                .expect("Failed to create callback");
++
+                 let sw_senders = SWManagerSenders {
+                     resource_threads: self.public_resource_threads.clone(),
+                     own_sender: own_sender.clone(),
+@@ -3019,6 +3147,7 @@ where
+                     paint_api: self.paint_proxy.cross_process_paint_api.clone(),
+                     system_font_service_sender: self.system_font_service.to_sender(),
+                     namespace_request_sender: self.namespace_ipc_sender.clone(),
++                    client_query_sender,
+                 };
+ 
+                 #[cfg(feature = "multiprocess")]
+@@ -6037,6 +6166,10 @@ where
+         }
+ 
+         let mut send_errors = Vec::new();
++        let focused_pipeline_id = self
++            .browsing_contexts
++            .get(&focused_browsing_context_id)
++            .map(|browsing_context| browsing_context.pipeline_id);
+ 
+         // > For each entry `entry` in `old chain`, in order, run these
+         // > substeps: [...]
+@@ -6091,6 +6224,10 @@ where
+             send_errors.push((pipeline.id, error));
+         }
+ 
++        if let Some(pipeline) = focused_pipeline_id.and_then(|id| self.pipelines.get_mut(&id)) {
++            pipeline.last_focused_at = Some(Instant::now());
++        }
++
+         for (pipeline_id, error) in send_errors {
+             self.handle_send_error(pipeline_id, error);
+         }
+diff --git a/components/constellation/constellation_webview.rs b/components/constellation/constellation_webview.rs
+index ef3d9a44cd807be99ff275154ddaf43dd58e6a33..bb35e01a9022f072aa0e1bc6eca2beabd363a186 100644
+--- a/components/constellation/constellation_webview.rs
++++ b/components/constellation/constellation_webview.rs
+@@ -177,6 +177,11 @@ impl ConstellationWebView {
+         old_has_system_focus != self.has_system_focus
+     }
+ 
++    /// Whether or not this [`ConstellationWebView`] has system focus.
++    pub(crate) fn has_system_focus(&self) -> bool {
++        self.has_system_focus
++    }
++
+     fn target_pipeline_id_for_input_event(
+         &self,
+         event: &ConstellationInputEvent,
+diff --git a/components/constellation/pipeline.rs b/components/constellation/pipeline.rs
+index 28dd195300481715ec24b81e0090b9e75b43ccc9..3e36b7c98fad42fae95d83aa341f96b66f128bd5 100644
+--- a/components/constellation/pipeline.rs
++++ b/components/constellation/pipeline.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::rc::Rc;
++use std::time::Instant;
+ 
+ use embedder_traits::{AnimationState, FocusSequenceNumber};
+ use layout_api::ScriptThreadFactory;
+@@ -68,6 +69,12 @@ pub struct Pipeline {
+     /// The service worker client of the document, once the document is active.
+     pub service_worker_client: Option<ServiceWorkerClient>,
+ 
++    /// When the document has become active for the first time.
++    pub activated_at: Option<Instant>,
++
++    /// When the document was last focused, if it has ever been.
++    pub last_focused_at: Option<Instant>,
++
+     /// The active history state for this pipeline.
+     pub history_state_id: Option<HistoryStateId>,
+ 
+@@ -146,6 +153,8 @@ impl Pipeline {
+             last_callbacks_active_sent_to_paint: false,
+             load_data,
+             service_worker_client: None,
++            activated_at: None,
++            last_focused_at: None,
+             history_state_id: None,
+             completely_loaded: false,
+             load_finished: false,
+diff --git a/components/script/dom/serviceworker/client.rs b/components/script/dom/serviceworker/client.rs
+index 0e24e0e9ec34cdb8f5f4018ac89fe74fa3e4a145..e2bef935626154af17f5d10a651c60dac147c801 100644
+--- a/components/script/dom/serviceworker/client.rs
++++ b/components/script/dom/serviceworker/client.rs
+@@ -11,9 +11,13 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::root::DomRoot;
+ use servo_base::generic_channel::GenericSender;
+ use servo_base::id::ServiceWorkerId;
+-use servo_constellation_traits::{ServiceWorkerClient, ServiceWorkerMsg};
++use servo_constellation_traits::{
++    ServiceWorkerClientFrameType, ServiceWorkerClientInfo, ServiceWorkerClientType,
++    ServiceWorkerMsg, ServiceWorkerWindowClientState,
++};
+ 
+ use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientMethods, FrameType};
++use crate::dom::bindings::codegen::Bindings::ClientsBinding::ClientType;
+ use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
+ use crate::dom::bindings::error::Error;
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -31,27 +35,22 @@ pub(crate) struct Client {
+     swmanager_sender: GenericSender<ServiceWorkerMsg>,
+ 
+     #[no_trace]
+-    client: ServiceWorkerClient,
+-
+-    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
+-    frame_type: FrameType,
++    info: ServiceWorkerClientInfo,
+ 
+     #[no_trace]
+     worker_id: ServiceWorkerId,
+ }
+ 
+ impl Client {
+-    fn new_inherited(
++    pub(crate) fn new_inherited(
+         swmanager_sender: GenericSender<ServiceWorkerMsg>,
+-        client: ServiceWorkerClient,
+-        frame_type: FrameType,
++        info: ServiceWorkerClientInfo,
+         worker_id: ServiceWorkerId,
+     ) -> Client {
+         Client {
+             reflector_: Reflector::new(),
+             swmanager_sender,
+-            client,
+-            frame_type,
++            info,
+             worker_id,
+         }
+     }
+@@ -60,22 +59,21 @@ impl Client {
+         cx: &mut JSContext,
+         global: &GlobalScope,
+         swmanager_sender: GenericSender<ServiceWorkerMsg>,
+-        client: ServiceWorkerClient,
+-        frame_type: FrameType,
++        info: ServiceWorkerClientInfo,
+         worker_id: ServiceWorkerId,
+     ) -> DomRoot<Client> {
+         reflect_dom_object(
+             cx,
+-            Box::new(Client::new_inherited(
+-                swmanager_sender,
+-                client,
+-                frame_type,
+-                worker_id,
+-            )),
++            Box::new(Client::new_inherited(swmanager_sender, info, worker_id)),
+             global,
+         )
+     }
+ 
++    /// The state of the client if it is a window, from when this object was created.
++    pub(crate) fn window_state(&self) -> Option<&ServiceWorkerWindowClientState> {
++        self.info.window_state.as_ref()
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+     fn post_message_impl(
+         &self,
+@@ -98,7 +96,7 @@ impl Client {
+             .send(ServiceWorkerMsg::ForwardWorkerMessage {
+                 data,
+                 source: self.worker_id,
+-                client: self.client.clone(),
++                client: self.info.client.clone(),
+                 origin: origin.immutable().clone(),
+             })
+             .map_err(|_| {
+@@ -136,16 +134,30 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
+ 
+     /// <https://w3c.github.io/ServiceWorker/#client-url-attribute>
+     fn Url(&self) -> USVString {
+-        USVString(self.client.url.as_str().to_owned())
++        USVString(self.info.client.url.as_str().to_owned())
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#client-frametype>
+     fn FrameType(&self) -> FrameType {
+-        self.frame_type
++        let window_state = self.info.window_state.as_ref();
++        window_state.map_or(FrameType::None, |state| match state.frame_type {
++            ServiceWorkerClientFrameType::Auxiliary => FrameType::Auxiliary,
++            ServiceWorkerClientFrameType::TopLevel => FrameType::Top_level,
++            ServiceWorkerClientFrameType::Nested => FrameType::Nested,
++        })
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#dom-client-type>
++    fn Type(&self) -> ClientType {
++        match self.info.client_type {
++            ServiceWorkerClientType::Window => ClientType::Window,
++            ServiceWorkerClientType::Worker => ClientType::Worker,
++            ServiceWorkerClientType::SharedWorker => ClientType::Sharedworker,
++        }
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#client-id>
+     fn Id(&self) -> DOMString {
+-        format!("{}", self.client.id).into()
++        format!("{}", self.info.client.id).into()
+     }
+ }
+diff --git a/components/script/dom/serviceworker/clients.rs b/components/script/dom/serviceworker/clients.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8c518c15eec3eceba2d846b6911f486861c5b5a
+--- /dev/null
++++ b/components/script/dom/serviceworker/clients.rs
+@@ -0,0 +1,145 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsval::JSVal;
++use js::realm::CurrentRealm;
++use rustc_hash::FxHashMap;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use script_bindings::root::DomRoot;
++use script_bindings::utils::to_frozen_array;
++use servo_base::id::ServiceWorkerId;
++use servo_constellation_traits::{
++    ServiceWorkerClientInfo, ServiceWorkerClientQuery, ServiceWorkerClientType, ServiceWorkerMsg,
++};
++
++use crate::dom::bindings::codegen::Bindings::ClientsBinding::{
++    ClientQueryOptions, ClientType, ClientsMethods,
++};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
++use crate::dom::{Promise, RootedPromise, TracedPromise};
++use crate::realms::enter_auto_realm;
++
++/// <https://w3c.github.io/ServiceWorker/#clients-interface>
++#[dom_struct]
++pub(crate) struct Clients {
++    reflector_: Reflector,
++
++    /// The promises that wait for an answer of the service worker manager.
++    pending_promises: DomRefCell<FxHashMap<u64, TracedPromise>>,
++
++    /// The key of the next promise in `pending_promises`.
++    next_promise_id: Cell<u64>,
++}
++
++impl Clients {
++    fn new_inherited() -> Clients {
++        Clients {
++            reflector_: Reflector::new(),
++            pending_promises: Default::default(),
++            next_promise_id: Default::default(),
++        }
++    }
++
++    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Clients> {
++        reflect_dom_object(cx, Box::new(Clients::new_inherited()), global)
++    }
++
++    /// Send a query, which gets the id of the worker and that of the promise,
++    /// to the service worker manager. The answer settles the promise.
++    fn send_query(
++        &self,
++        promise: &RootedPromise,
++        query: impl FnOnce(ServiceWorkerId, u64) -> ServiceWorkerClientQuery,
++    ) {
++        let promise_id = self.next_promise_id.get();
++        self.next_promise_id.set(promise_id + 1);
++        self.pending_promises
++            .borrow_mut()
++            .insert(promise_id, promise.to_traced());
++
++        let global = self.global();
++        let worker = global
++            .downcast::<ServiceWorkerGlobalScope>()
++            .expect("Clients is only exposed to service workers");
++        worker.send_to_manager(ServiceWorkerMsg::QueryClients(query(
++            worker.service_worker_id(),
++            promise_id,
++        )));
++    }
++
++    fn take_pending_promise(&self, cx: &JSContext, promise_id: u64) -> Option<RootedPromise> {
++        self.pending_promises
++            .borrow_mut()
++            .remove(&promise_id)
++            .map(|promise| promise.root(cx))
++    }
++
++    /// The end of <https://w3c.github.io/ServiceWorker/#clients-matchall>
++    pub(crate) fn handle_matched_clients(
++        &self,
++        cx: &mut JSContext,
++        promise_id: u64,
++        clients: Vec<ServiceWorkerClientInfo>,
++    ) {
++        let Some(promise) = self.take_pending_promise(cx, promise_id) else {
++            return;
++        };
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        let worker = global
++            .downcast::<ServiceWorkerGlobalScope>()
++            .expect("Clients is only exposed to service workers");
++
++        // Step 2.5: Queue a task to run the following steps on promise’s relevant settings
++        // object’s responsible event loop using the DOM manipulation task source:
++        // Note: we are in the task. The clients are sorted already.
++        let client_objects: Vec<_> = clients
++            .into_iter()
++            .map(|info| worker.create_client(cx, info))
++            .collect();
++
++        // Step 2.5.4: Resolve promise with a new frozen array of clientObjects in promise’s relevant Realm.
++        rooted!(&in(cx) let mut array: JSVal);
++        to_frozen_array(cx, &client_objects, array.handle_mut());
++        promise.resolve(cx, array.handle());
++    }
++}
++
++impl ClientsMethods<crate::DomTypeHolder> for Clients {
++    /// <https://w3c.github.io/ServiceWorker/#clients-matchall>
++    fn MatchAll(&self, realm: &mut CurrentRealm, options: &ClientQueryOptions) -> RootedPromise {
++        // Step 1: Let promise be a new promise.
++        let promise = Promise::new_in_realm(realm);
++
++        // Step 2: Run the following steps in parallel:
++        // Note: continues in the constellation and in the service worker manager.
++        let include_uncontrolled = options.includeUncontrolled;
++        let client_type = match options.type_ {
++            ClientType::Window => Some(ServiceWorkerClientType::Window),
++            ClientType::Worker => Some(ServiceWorkerClientType::Worker),
++            ClientType::Sharedworker => Some(ServiceWorkerClientType::SharedWorker),
++            ClientType::All => None,
++        };
++        self.send_query(&promise, |worker_id, promise_id| {
++            ServiceWorkerClientQuery::MatchAll {
++                worker_id,
++                promise_id,
++                include_uncontrolled,
++                client_type,
++            }
++        });
++
++        // Step 3: Return promise.
++        promise
++    }
++}
+diff --git a/components/script/dom/serviceworker/mod.rs b/components/script/dom/serviceworker/mod.rs
+index 2c110634e8716597b1740c49be056c930d139bef..425dffe2b82cdecc717b29117d9dcb99989c130b 100644
+--- a/components/script/dom/serviceworker/mod.rs
++++ b/components/script/dom/serviceworker/mod.rs
+@@ -6,6 +6,7 @@ pub(crate) use self::serviceworker::*;
+ pub(crate) mod cache;
+ pub(crate) mod cachestorage;
+ pub(crate) mod client;
++pub(crate) mod clients;
+ pub(crate) mod extendablecookiechangeevent;
+ pub(crate) mod extendableevent;
+ pub(crate) mod extendablemessageevent;
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index ca379c2ea5e9fa76f97695591f126ac3d52e6d52..57b21c05a601bb8b28efde8ae4843bd6f1a064b8 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -31,8 +31,9 @@ use servo_constellation_traits::{
+     ExtendableEventKind, Job, JobError, JobResult, JobResultValue, JobType,
+     NavigationPreloadOperation, NavigationPreloadResult, SWManagerSenders, ScopeThings,
+     ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerClient,
+-    ServiceWorkerClientOwner, ServiceWorkerInfo, ServiceWorkerManagerFactory, ServiceWorkerMsg,
+-    ServiceWorkerRegistrationInfo, ServiceWorkerScriptResult, ServiceWorkerState,
++    ServiceWorkerClientInfo, ServiceWorkerClientOwner, ServiceWorkerClientQuery,
++    ServiceWorkerClientQuerySender, ServiceWorkerInfo, ServiceWorkerManagerFactory,
++    ServiceWorkerMsg, ServiceWorkerRegistrationInfo, ServiceWorkerScriptResult, ServiceWorkerState,
+     ServiceWorkerUpdate, UpdateViaCacheMode,
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
+@@ -220,6 +221,8 @@ pub struct ServiceWorkerManager {
+     registration_publisher: RegistrationPublisher,
+     // own sender to send messages here
+     own_sender: GenericSender<ServiceWorkerMsg>,
++    // Asks the constellation for the clients of the origin of this manager.
++    client_query_sender: ServiceWorkerClientQuerySender,
+     // receiver to receive messages from constellation
+     own_port: RoutedReceiver<ServiceWorkerMsg>,
+     // to receive resource messages
+@@ -237,6 +240,7 @@ impl ServiceWorkerManager {
+     fn new(
+         registration_publisher: RegistrationPublisher,
+         own_sender: GenericSender<ServiceWorkerMsg>,
++        client_query_sender: ServiceWorkerClientQuerySender,
+         from_constellation_receiver: RoutedReceiver<ServiceWorkerMsg>,
+         resource_port: RoutedReceiver<ServiceWorkerFetch>,
+         font_context: Arc<FontContext>,
+@@ -257,6 +261,7 @@ impl ServiceWorkerManager {
+             pending_ready_promises: Vec::new(),
+             registration_publisher,
+             own_sender,
++            client_query_sender,
+             own_port: from_constellation_receiver,
+             resource_receiver: resource_port,
+             font_context,
+@@ -418,7 +423,7 @@ impl ServiceWorkerManager {
+                         message,
+                         source: PostMessageSource::Client(client.clone()),
+                     });
+-                    self.add_client(&client);
++                    self.add_client(&client.client);
+                 }
+             },
+             ServiceWorkerMsg::ForwardMessageBetweenWorkers {
+@@ -475,6 +480,16 @@ impl ServiceWorkerManager {
+                     worker.router_rules.extend(rules);
+                 }
+             },
++            ServiceWorkerMsg::QueryClients(query) => {
++                // Note: this waits for nothing. The constellation sends the answer as a message,
++                // which arrives after any message that a client has sent before.
++                if self.client_query_sender.send(query).is_err() {
++                    warn!("Failed to ask the constellation for service worker clients.");
++                }
++            },
++            ServiceWorkerMsg::Clients(query, clients) => {
++                self.handle_clients(query, clients);
++            },
+             ServiceWorkerMsg::WorkerExited(worker_id) => {
+                 self.handle_worker_exited(worker_id);
+             },
+@@ -860,6 +875,47 @@ impl ServiceWorkerManager {
+         }
+     }
+ 
++    /// Continue what a service worker has asked for, now that its possible clients are known.
++    fn handle_clients(
++        &mut self,
++        query: ServiceWorkerClientQuery,
++        clients: Vec<ServiceWorkerClientInfo>,
++    ) {
++        match query {
++            // <https://w3c.github.io/ServiceWorker/#clients-matchall>
++            ServiceWorkerClientQuery::MatchAll {
++                worker_id,
++                promise_id,
++                include_uncontrolled,
++                client_type,
++            } => {
++                let clients: Vec<_> = clients
++                    .into_iter()
++                    .filter(|info| {
++                        client_type.is_none_or(|client_type| info.client_type == client_type) &&
++                            (include_uncontrolled ||
++                                self.active_worker_of_client(info.client.id) ==
++                                    Some(worker_id))
++                    })
++                    .collect();
++                // They get the updates of the service workers that they can see from here on.
++                for info in &clients {
++                    self.add_client(&info.client);
++                }
++                if let Some(worker) = self.workers.get(&worker_id) {
++                    worker
++                        .send_message(ServiceWorkerScriptMsg::MatchedClients(promise_id, clients));
++                }
++            },
++        }
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-active-worker>
++    fn active_worker_of_client(&self, client_id: ServiceWorkerClientId) -> Option<ServiceWorkerId> {
++        let registration_id = self.used_registrations.get(&client_id)?;
++        self.registration_by_id(*registration_id)?.active_worker
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#dfn-use>
+     fn is_used_by_client(&self, registration: &ServiceWorkerRegistration) -> bool {
+         self.used_registrations
+@@ -1649,6 +1705,7 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+         let SWManagerSenders {
+             resource_threads,
+             own_sender,
++            client_query_sender,
+             receiver,
+             fetch_receiver,
+             publisher_receiver,
+@@ -1674,6 +1731,7 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
+             ServiceWorkerManager::new(
+                 registration_publisher,
+                 own_sender,
++                client_query_sender,
+                 from_constellation,
+                 resource_port,
+                 font_context,
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index 56ca6c310ab797901e8146976cd0b6632813f550..749714209aead4e1e7b5d342f22193f3e9360481 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -37,7 +37,7 @@ use servo_base::id::{
+ use servo_config::pref;
+ use servo_constellation_traits::{
+     DOMMessage, ExtendableEventKind, JobError, ScopeThings, ServiceWorkerAlgorithm,
+-    ServiceWorkerClient, ServiceWorkerInfo, ServiceWorkerMsg, ServiceWorkerRegistrationInfo,
++    ServiceWorkerClientInfo, ServiceWorkerInfo, ServiceWorkerMsg, ServiceWorkerRegistrationInfo,
+     ServiceWorkerScriptResult, ServiceWorkerState, ServiceWorkerUpdate, WorkerGlobalScopeInit,
+     WorkerScriptLoadOrigin,
+ };
+@@ -47,7 +47,6 @@ use stylo_atoms::Atom;
+ 
+ use crate::dom::abstractworker::WorkerScriptMsg;
+ use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
+-use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding;
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
+ use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
+@@ -59,6 +58,7 @@ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::structuredclone;
+ use crate::dom::bindings::trace::CustomTraceable;
+ use crate::dom::client::Client;
++use crate::dom::clients::Clients;
+ #[cfg(feature = "devtools")]
+ use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
+ use crate::dom::dedicatedworkerglobalscope::{AutoWorkerReset, fetch_a_classic_worker_script};
+@@ -72,6 +72,7 @@ use crate::dom::serviceworker::ServiceWorker;
+ use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
+ #[cfg(feature = "webgpu")]
+ use crate::dom::webgpu::identityhub::IdentityHub;
++use crate::dom::windowclient::WindowClient;
+ use crate::dom::worker::TrustedWorkerAddress;
+ use crate::dom::workerglobalscope::{
+     ImportedScript, WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
+@@ -85,7 +86,7 @@ use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
+ /// The sender of a message to a service worker.
+ #[derive(MallocSizeOf)]
+ pub(crate) enum PostMessageSource {
+-    Client(ServiceWorkerClient),
++    Client(ServiceWorkerClientInfo),
+     ServiceWorker(ServiceWorkerInfo),
+ }
+ 
+@@ -101,6 +102,8 @@ pub(crate) enum ServiceWorkerScriptMsg {
+     FireLifecycleEvent(ExtendableEventKind),
+     /// Resolve the promise of the first pending call to `skipWaiting()`.
+     SkipWaitingDone,
++    /// The answer to `clients.matchAll()`, along with the id of its promise.
++    MatchedClients(u64, Vec<ServiceWorkerClientInfo>),
+     /// Apply a change to the service worker objects of this global.
+     Update(ServiceWorkerUpdate),
+     /// Message common to all workers
+@@ -246,6 +249,9 @@ pub(crate) struct ServiceWorkerGlobalScope {
+     #[no_trace]
+     worker_id: ServiceWorkerId,
+ 
++    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-clients>
++    clients: MutNullableDom<Clients>,
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-registration>
+     registration: MutNullableDom<ServiceWorkerRegistration>,
+ 
+@@ -363,6 +369,7 @@ impl ServiceWorkerGlobalScope {
+             scope_url,
+             control_receiver,
+             worker_id,
++            clients: Default::default(),
+             registration: Default::default(),
+             scripts,
+             script_resource_map: Default::default(),
+@@ -653,14 +660,7 @@ impl ServiceWorkerGlobalScope {
+                 let origin = DOMString::from(message.origin.ascii_serialization());
+                 let source = match source {
+                     PostMessageSource::Client(client) => {
+-                        ClientOrServiceWorkerOrMessagePort::Client(Client::new(
+-                            cx,
+-                            scope.upcast(),
+-                            self.swmanager_sender.clone(),
+-                            client,
+-                            FrameType::None,
+-                            self.worker_id,
+-                        ))
++                        ClientOrServiceWorkerOrMessagePort::Client(self.create_client(cx, client))
+                     },
+                     PostMessageSource::ServiceWorker(info) => {
+                         ClientOrServiceWorkerOrMessagePort::ServiceWorker(
+@@ -708,6 +708,10 @@ impl ServiceWorkerGlobalScope {
+                     promise.resolve_native(cx, &());
+                 }
+             },
++            MatchedClients(promise_id, clients) => {
++                self.Clients(cx)
++                    .handle_matched_clients(cx, promise_id, clients);
++            },
+             Update(update) => {
+                 self.upcast::<GlobalScope>()
+                     .handle_service_worker_update(cx, update);
+@@ -729,6 +733,21 @@ impl ServiceWorkerGlobalScope {
+         }
+     }
+ 
++    /// Create an object for a client of this worker.
++    pub(crate) fn create_client(
++        &self,
++        cx: &mut JSContext,
++        info: ServiceWorkerClientInfo,
++    ) -> DomRoot<Client> {
++        let global = self.upcast::<GlobalScope>();
++        let sender = self.swmanager_sender.clone();
++        if info.window_state.is_some() {
++            DomRoot::upcast(WindowClient::new(cx, global, sender, info, self.worker_id))
++        } else {
++            Client::new(cx, global, sender, info, self.worker_id)
++        }
++    }
++
+     pub(crate) fn event_loop_sender(&self) -> ScriptEventLoopSender {
+         ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
+     }
+@@ -815,7 +834,7 @@ impl ServiceWorkerGlobalScope {
+         });
+     }
+ 
+-    fn send_to_manager(&self, msg: ServiceWorkerMsg) {
++    pub(crate) fn send_to_manager(&self, msg: ServiceWorkerMsg) {
+         if self.swmanager_sender.send(msg).is_err() {
+             warn!("Failed to send message to the service worker manager.");
+         }
+@@ -933,6 +952,12 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
+     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessageerror
+     event_handler!(messageerror, GetOnmessageerror, SetOnmessageerror);
+ 
++    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-clients>
++    fn Clients(&self, cx: &mut JSContext) -> DomRoot<Clients> {
++        self.clients
++            .or_init(|| Clients::new(cx, self.upcast::<GlobalScope>()))
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-registration>
+     fn Registration(&self) -> DomRoot<ServiceWorkerRegistration> {
+         // > The registration getter steps are to return the result of
+diff --git a/components/script/dom/serviceworker/windowclient.rs b/components/script/dom/serviceworker/windowclient.rs
+index 21ab770c92ff21fc936faddec66ed7932ab16528..b06629b7b16044919d824c145e0d203e2112a92c 100644
+--- a/components/script/dom/serviceworker/windowclient.rs
++++ b/components/script/dom/serviceworker/windowclient.rs
+@@ -4,11 +4,18 @@
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentVisibilityState;
+ use script_bindings::codegen::GenericBindings::WindowClientBinding::WindowClientMethods;
++use script_bindings::reflector::reflect_dom_object;
++use script_bindings::root::DomRoot;
+ use script_bindings::str::USVString;
++use servo_base::generic_channel::GenericSender;
++use servo_base::id::ServiceWorkerId;
++use servo_constellation_traits::{ServiceWorkerClientInfo, ServiceWorkerMsg};
+ 
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::client::Client;
++use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise};
+ 
+ #[dom_struct]
+@@ -16,7 +23,40 @@ pub(crate) struct WindowClient {
+     client: Client,
+ }
+ 
++impl WindowClient {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        swmanager_sender: GenericSender<ServiceWorkerMsg>,
++        info: ServiceWorkerClientInfo,
++        worker_id: ServiceWorkerId,
++    ) -> DomRoot<WindowClient> {
++        reflect_dom_object(
++            cx,
++            Box::new(WindowClient {
++                client: Client::new_inherited(swmanager_sender, info, worker_id),
++            }),
++            global,
++        )
++    }
++}
++
+ impl WindowClientMethods<crate::DomTypeHolder> for WindowClient {
++    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-visibilitystate>
++    fn VisibilityState(&self) -> DocumentVisibilityState {
++        match self.client.window_state() {
++            Some(state) if state.is_visible => DocumentVisibilityState::Visible,
++            _ => DocumentVisibilityState::Hidden,
++        }
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-focused>
++    fn Focused(&self) -> bool {
++        self.client
++            .window_state()
++            .is_some_and(|state| state.is_focused)
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-focus>
+     fn Focus(&self, cx: &mut JSContext) -> RootedPromise {
+         // TODO: Implement
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index a8c5fa13629840ee5dc583eef98cdf3b7ef5adba..ab15c4ba0d18ab49783c18c8c4616a046471a146 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -157,6 +157,10 @@ DOMInterfaces = {
+     'cx': ['PostMessage', 'PostMessage_'],
+ },
+ 
++'Clients': {
++    'realm': ['MatchAll'],
++},
++
+ 'Clipboard': {
+     'realm': ['ReadText', 'WriteText'],
+ },
+@@ -1984,7 +1988,7 @@ DOMInterfaces = {
+ },
+ 
+ 'ServiceWorkerGlobalScope': {
+-    'cx': ['CookieStore'],
++    'cx': ['Clients', 'CookieStore'],
+     'realm': ['SkipWaiting'],
+     'additionalTraits': ["crate::interfaces::HasOrigin"],
+ },
+diff --git a/components/script_bindings/webidls/Client.webidl b/components/script_bindings/webidls/Client.webidl
+index adb62f9836ab325d8bcc5e3f851c2d1e13b39d47..8a8ce40e901e304b013c0bb054b8e233a6c7e9e0 100644
+--- a/components/script_bindings/webidls/Client.webidl
++++ b/components/script_bindings/webidls/Client.webidl
+@@ -9,6 +9,7 @@ interface Client {
+   readonly attribute USVString url;
+   readonly attribute FrameType frameType;
+   readonly attribute DOMString id;
++  readonly attribute ClientType type;
+   [Throws] undefined postMessage(any message, sequence<object> transfer);
+   [Throws] undefined postMessage(any message, optional StructuredSerializeOptions options = {});
+ };
+diff --git a/components/script_bindings/webidls/Clients.webidl b/components/script_bindings/webidls/Clients.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..fafe732e5435f8ee08869e67ddc1f8c747ea7e1d
+--- /dev/null
++++ b/components/script_bindings/webidls/Clients.webidl
+@@ -0,0 +1,22 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/ServiceWorker/#clients-interface
++
++[Pref="dom_serviceworker_enabled", Exposed=ServiceWorker]
++interface Clients {
++  [NewObject] Promise</*FrozenArray<Client>*/any> matchAll(optional ClientQueryOptions options = {});
++};
++
++dictionary ClientQueryOptions {
++  boolean includeUncontrolled = false;
++  ClientType type = "window";
++};
++
++enum ClientType {
++  "window",
++  "worker",
++  "sharedworker",
++  "all"
++};
+diff --git a/components/script_bindings/webidls/ServiceWorkerGlobalScope.webidl b/components/script_bindings/webidls/ServiceWorkerGlobalScope.webidl
+index 963adffb5f79fd200568191cf238b47991e77ad6..a179ca1b5325f8f39666066a71b01fa2a2193021 100644
+--- a/components/script_bindings/webidls/ServiceWorkerGlobalScope.webidl
++++ b/components/script_bindings/webidls/ServiceWorkerGlobalScope.webidl
+@@ -9,7 +9,7 @@
+ interface ServiceWorkerGlobalScope : WorkerGlobalScope {
+   // A container for a list of Client objects that correspond to
+   // browsing contexts (or shared workers) that are on the origin of this SW
+-  //[SameObject] readonly attribute Clients clients;
++  [SameObject] readonly attribute Clients clients;
+   [SameObject] readonly attribute ServiceWorkerRegistration registration;
+   [SameObject] readonly attribute ServiceWorker serviceWorker;
+ 
+diff --git a/components/script_bindings/webidls/WindowClient.webidl b/components/script_bindings/webidls/WindowClient.webidl
+index f61e2a67b9c0b081436323c5a2a50d3c3d1aa658..79d986a8e7eceb4bca2876bb0736593c64a3e66a 100644
+--- a/components/script_bindings/webidls/WindowClient.webidl
++++ b/components/script_bindings/webidls/WindowClient.webidl
+@@ -6,8 +6,8 @@
+ 
+ [Pref="dom_serviceworker_enabled", Exposed=ServiceWorker]
+ interface WindowClient : Client {
+-  // readonly attribute VisibilityState visibilityState;
+-  // readonly attribute boolean focused;
++  readonly attribute DocumentVisibilityState visibilityState;
++  readonly attribute boolean focused;
+   // [SameObject] readonly attribute FrozenArray<USVString> any ancestorOrigins;
+   [NewObject] Promise<WindowClient> focus();
+   [NewObject] Promise<WindowClient?> navigate(USVString url);
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index ca95db190368b3ec565ba9c0fab5bc74cf41df69..a36f848004e30405440836a6dc7c33c777e9ea27 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -322,6 +322,27 @@ pub struct SWManagerSenders {
+     pub fetch_receiver: GenericReceiver<ServiceWorkerFetch>,
+     /// Receiver of the means to tell net about the registrations.
+     pub publisher_receiver: GenericReceiver<RegistrationPublisher>,
++    /// The means to ask the constellation for service worker clients.
++    pub client_query_sender: ServiceWorkerClientQuerySender,
++}
++
++/// Asks the constellation for the clients of a single origin, that of the service worker
++/// manager that has it. A manager cannot reach the clients of another origin.
++pub type ServiceWorkerClientQuerySender = GenericCallback<ServiceWorkerClientQuery>;
++
++/// What a service worker wants to know about its clients, or do with them.
++/// The constellation adds the clients, and sends it back to the service worker manager.
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub enum ServiceWorkerClientQuery {
++    /// <https://w3c.github.io/ServiceWorker/#clients-matchall>
++    MatchAll {
++        worker_id: ServiceWorkerId,
++        /// Identifies the promise in the global of the worker.
++        promise_id: u64,
++        include_uncontrolled: bool,
++        /// The type of the clients to match, or none for all of them.
++        client_type: Option<ServiceWorkerClientType>,
++    },
+ }
+ 
+ /// Messages sent to Service Worker Manager thread
+@@ -333,7 +354,7 @@ pub enum ServiceWorkerMsg {
+     ForwardDOMMessage {
+         message: DOMMessage,
+         worker_id: ServiceWorkerId,
+-        client: ServiceWorkerClient,
++        client: ServiceWorkerClientInfo,
+     },
+     /// Message sent by a service worker to another one, or to itself.
+     ForwardMessageBetweenWorkers {
+@@ -365,6 +386,11 @@ pub enum ServiceWorkerMsg {
+     /// Add to the list of router rules of a service worker.
+     /// <https://w3c.github.io/ServiceWorker/#register-router-method>
+     AddRouterRules(ServiceWorkerId, Vec<RouterRule>),
++    /// Sent by a service worker, to be passed on to the constellation.
++    QueryClients(ServiceWorkerClientQuery),
++    /// The answer of the constellation to a query: the clients of the origin of the manager,
++    /// in the order of <https://w3c.github.io/ServiceWorker/#clients-matchall>.
++    Clients(ServiceWorkerClientQuery, Vec<ServiceWorkerClientInfo>),
+     /// The thread of a service worker has ended, even if nobody asked it to.
+     WorkerExited(ServiceWorkerId),
+     /// The pipeline is gone, and with it the service worker clients that belong to it.
+@@ -466,6 +492,39 @@ pub struct ServiceWorkerClient {
+     pub callback: GenericCallback<ServiceWorkerAlgorithmResult>,
+ }
+ 
++/// <https://w3c.github.io/ServiceWorker/#enumdef-clienttype>
++#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub enum ServiceWorkerClientType {
++    Window,
++    Worker,
++    SharedWorker,
++}
++
++/// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
++#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub enum ServiceWorkerClientFrameType {
++    Auxiliary,
++    TopLevel,
++    Nested,
++}
++
++/// The state of a window client at the time when the constellation has looked it up.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct ServiceWorkerWindowClientState {
++    pub frame_type: ServiceWorkerClientFrameType,
++    pub is_visible: bool,
++    pub is_focused: bool,
++}
++
++/// What a service worker gets to know about a client.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct ServiceWorkerClientInfo {
++    pub client: ServiceWorkerClient,
++    pub client_type: ServiceWorkerClientType,
++    /// Only set if the client is a window.
++    pub window_state: Option<ServiceWorkerWindowClientState>,
++}
++
+ /// <https://w3c.github.io/ServiceWorker/#dfn-update-via-cache-mode>
+ #[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+ pub enum UpdateViaCacheMode {

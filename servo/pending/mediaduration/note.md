@@ -1,0 +1,1 @@
+**Ask for a missing media duration again.** GStreamer sometimes has no duration in its first media information. Servo then announced an endless resource and dropped the seek from a media fragment or a `loadedmetadata` handler. [Measurements and remaining failures](notes/media-elements.md).

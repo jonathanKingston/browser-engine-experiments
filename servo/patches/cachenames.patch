@@ -1,0 +1,260 @@
+Subject: [PATCH] servo: Keep unpaired surrogates in cache names
+
+diff --git a/components/script/dom/serviceworker/cachestorage.rs b/components/script/dom/serviceworker/cachestorage.rs
+index 45ab503c878b1e40f6a582cfd17a778655a0c2f5..586d76724e68a68c0068b984d23eefdb7ae1290a 100644
+--- a/components/script/dom/serviceworker/cachestorage.rs
++++ b/components/script/dom/serviceworker/cachestorage.rs
+@@ -4,15 +4,23 @@
+ 
+ use std::cell::RefCell;
+ use std::collections::VecDeque;
++use std::fmt::Write;
++use std::ptr;
+ use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use js::conversions::ToJSValConvertible;
++use js::jsapi::JSString;
++use js::jsval::StringValue;
++use js::rust::wrappers2::JS_NewUCStringCopyN;
++use js::rust::{HandleValue, MutableHandleValue};
+ use net_traits::request::RequestBuilder;
+ use net_traits::response::ResponseBody;
+ use net_traits::service_workers::{ServiceWorkerFetchResponse, ServiceWorkerResponseBody};
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::root::DomRoot;
++use script_bindings::str::js_string_to_code_units;
+ use servo_base::generic_channel::{GenericCallback, GenericSend};
+ use servo_url::ImmutableOrigin;
+ use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
+@@ -22,10 +30,11 @@ use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::{
+     CacheStorageMethods, MultiCacheQueryOptions,
+ };
+ use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
+-use crate::dom::bindings::error::Error;
++use crate::dom::bindings::error::{Error, Fallible};
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::root::AsHandleValue;
++use crate::dom::bindings::str::ConversionResult;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::serviceworker::cache::{Cache, storage_query_options};
+ use crate::dom::{Promise, RootedPromise, TracedPromise};
+@@ -223,12 +232,75 @@ impl CacheStorage {
+                     return;
+                 };
+                 // Step 2.2: Resolve promise with cacheKeys.
++                let cache_keys: Vec<_> = cache_keys
++                    .iter()
++                    .map(|key| CacheName::from_storage_key(key))
++                    .collect();
+                 promise.resolve_native(cx, &cache_keys);
+             },
+         }
+     }
+ }
+ 
++/// The code units of the name of a cache, which is a DOMString. The [`DOMString`] of Servo is of no
++/// use here, as it replaces unpaired surrogates, and so could make two names the same.
++///
++/// [`DOMString`]: crate::dom::bindings::str::DOMString
++struct CacheName(Vec<u16>);
++
++impl CacheName {
++    /// The key that the storage backend knows the cache named `name` by. This is the name itself,
++    /// except that it escapes a backslash as two of them, and an unpaired surrogate as a backslash
++    /// and its four hexadecimal digits. So there is one key per name.
++    fn to_storage_key(cx: &mut JSContext, name: HandleValue) -> Fallible<String> {
++        rooted!(&in(cx) let mut string = ptr::null_mut::<JSString>());
++        let code_units = match js_string_to_code_units(cx, name, string.handle_mut())? {
++            ConversionResult::String(name) => return Ok(name.replace('\\', r"\\")),
++            ConversionResult::CodeUnits(code_units) => code_units.0,
++        };
++        let mut key = String::with_capacity(code_units.len());
++        for character in char::decode_utf16(code_units) {
++            match character {
++                Ok('\\') => key.push_str(r"\\"),
++                Ok(character) => key.push(character),
++                Err(error) => write!(key, r"\{:04x}", error.unpaired_surrogate())
++                    .expect("Writing to a string cannot fail"),
++            }
++        }
++        Ok(key)
++    }
++
++    /// The reverse of [`CacheName::to_storage_key`].
++    fn from_storage_key(key: &str) -> CacheName {
++        let mut code_units = Vec::with_capacity(key.len());
++        let mut rest = key;
++        while let Some((literal, escaped)) = rest.split_once('\\') {
++            code_units.extend(literal.encode_utf16());
++            rest = if let Some(after) = escaped.strip_prefix('\\') {
++                code_units.push(u16::from(b'\\'));
++                after
++            } else {
++                let (digits, after) = escaped.split_at(4);
++                code_units.push(
++                    u16::from_str_radix(digits, 16).expect("The key has a surrogate escaped"),
++                );
++                after
++            };
++        }
++        code_units.extend(rest.encode_utf16());
++        CacheName(code_units)
++    }
++}
++
++impl ToJSValConvertible for CacheName {
++    #[expect(unsafe_code)]
++    fn to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
++        let string = unsafe { JS_NewUCStringCopyN(cx, self.0.as_ptr(), self.0.len()) };
++        assert!(!string.is_null(), "JS_NewUCStringCopyN failed");
++        rval.set(StringValue(unsafe { &*string }));
++    }
++}
++
+ /// <https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map>
+ fn relevant_name_to_cache_map(
+     global: &GlobalScope,
+@@ -341,6 +413,18 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         let global = self.global();
+         let promise = Promise::new(cx, &global);
+ 
++        let cache_name = if options.cacheName.get().is_undefined() {
++            None
++        } else {
++            match CacheName::to_storage_key(cx, options.cacheName.as_handle_value()) {
++                Ok(cache_name) => Some(cache_name),
++                Err(error) => {
++                    promise.reject_error(cx, error);
++                    return promise;
++                },
++            }
++        };
++
+         // Note: this is the start of the algorithm specified in match(request, options) method of
+         // Cache interface. The specification runs it once per cache, so not at all without a cache.
+         let request = match Cache::request_for_query(cx, &global, request, &options.parent) {
+@@ -367,7 +451,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         if global
+             .storage_threads()
+             .send(CacheStorageThreadMessage::MatchCaches {
+-                cache_name: options.cacheName.as_ref().map(|name| name.to_string()),
++                cache_name,
+                 request: Box::new(request),
+                 options: storage_query_options(&options.parent),
+                 callback,
+@@ -392,11 +476,18 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
+-    fn Has(&self, cx: &mut JSContext, cache_name: DOMString) -> RootedPromise {
++    fn Has(&self, cx: &mut JSContext, cache_name: HandleValue) -> RootedPromise {
+         let global = self.global();
+ 
+         // Step 1: Let promise be a new promise.
+         let promise = Promise::new(cx, &global);
++        let cache_name = match CacheName::to_storage_key(cx, cache_name) {
++            Ok(cache_name) => cache_name,
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
+ 
+         // Step 2: Run the following substeps in parallel:
+         let callback = self.get_or_setup_callback();
+@@ -411,7 +502,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         if global
+             .storage_threads()
+             .send(CacheStorageThreadMessage::HasCache {
+-                cache_name: cache_name.to_string(),
++                cache_name,
+                 callback,
+                 proxy: proxy_map,
+                 origin,
+@@ -433,10 +524,17 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-open>
+-    fn Open(&self, cx: &mut JSContext, cache_name: DOMString) -> RootedPromise {
++    fn Open(&self, cx: &mut JSContext, cache_name: HandleValue) -> RootedPromise {
+         // Step 1: Let promise be a new promise.
+         let global = self.global();
+         let promise = Promise::new(cx, &global);
++        let cache_name = match CacheName::to_storage_key(cx, cache_name) {
++            Ok(cache_name) => cache_name,
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
+ 
+         // Step 2: Run the following substeps in parallel:
+         let callback = self.get_or_setup_callback();
+@@ -451,7 +549,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         if global
+             .storage_threads()
+             .send(CacheStorageThreadMessage::OpenCache {
+-                cache_name: cache_name.to_string(),
++                cache_name,
+                 callback,
+                 proxy: proxy_map,
+                 origin,
+@@ -474,7 +572,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-delete>
+-    fn Delete(&self, cx: &mut JSContext, cache_name: DOMString) -> RootedPromise {
++    fn Delete(&self, cx: &mut JSContext, cache_name: HandleValue) -> RootedPromise {
+         // Step 1: Let promise be the result of running the algorithm specified in has(cacheName) method with cacheName.
+         // Step 2: Return the result of reacting to promise with a fulfillment handler that,
+         // when called with argument cacheExists, performs the following substeps:
+@@ -485,6 +583,13 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         // Step 2.2: Let cacheJobPromise be a new promise.
+         let global = self.global();
+         let promise = Promise::new(cx, &global);
++        let cache_name = match CacheName::to_storage_key(cx, cache_name) {
++            Ok(cache_name) => cache_name,
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
+ 
+         // Step 3: Run the following substeps in parallel:
+         let callback = self.get_or_setup_callback();
+@@ -499,7 +604,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+         if global
+             .storage_threads()
+             .send(CacheStorageThreadMessage::DeleteCache {
+-                cache_name: cache_name.to_string(),
++                cache_name,
+                 callback,
+                 proxy: proxy_map,
+                 origin,
+diff --git a/components/script_bindings/webidls/CacheStorage.webidl b/components/script_bindings/webidls/CacheStorage.webidl
+index 6846a6433e5c2ef92fb55b10fbee2f2a696713fd..079e2bc4e3b18aa733cff34ae7bf9eb387eb01a6 100644
+--- a/components/script_bindings/webidls/CacheStorage.webidl
++++ b/components/script_bindings/webidls/CacheStorage.webidl
+@@ -6,12 +6,14 @@
+ [Pref="dom_serviceworker_enabled", SecureContext, Exposed=(Window,Worker)]
+ interface CacheStorage {
+   [NewObject] Promise<(Response or undefined)> match(RequestInfo request, optional MultiCacheQueryOptions options = {});
+-  [NewObject] Promise<boolean> has(DOMString cacheName);
+-  [NewObject] Promise<Cache> open(DOMString cacheName);
+-  [NewObject] Promise<boolean> delete(DOMString cacheName);
++  // The cache names are DOMString in the specification. Script converts them itself, because the
++  // conversion to DOMString replaces unpaired surrogates.
++  [NewObject] Promise<boolean> has(any cacheName);
++  [NewObject] Promise<Cache> open(any cacheName);
++  [NewObject] Promise<boolean> delete(any cacheName);
+   [NewObject] Promise<sequence<DOMString>> keys();
+ };
+ 
+ dictionary MultiCacheQueryOptions : CacheQueryOptions {
+-  DOMString cacheName;
++  any cacheName;
+ };

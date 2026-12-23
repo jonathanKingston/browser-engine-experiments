@@ -1,0 +1,1231 @@
+Subject: [PATCH] servo: Drag and drop within a page
+
+diff --git a/components/script/dom/datatransfer/datatransfer.rs b/components/script/dom/datatransfer/datatransfer.rs
+index ecfc40a95f5ca842b33632626753cbee2e2b1fd8..5b3d16a3eb85a32c8cdcb189ca0bed7d1902d583 100644
+--- a/components/script/dom/datatransfer/datatransfer.rs
++++ b/components/script/dom/datatransfer/datatransfer.rs
+@@ -91,6 +91,19 @@ impl DataTransfer {
+     pub(crate) fn data_store(&self) -> Option<Ref<'_, DragDataStore>> {
+         Ref::filter_map(self.data_store.borrow(), |data_store| data_store.as_ref()).ok()
+     }
++
++    /// Set both effects, regardless of the mode of the drag data store.
++    pub(crate) fn set_effects(&self, drop_effect: &'static str, effect_allowed: &str) {
++        *self.drop_effect.borrow_mut() = DOMString::from_static(drop_effect).traced();
++        *self.effect_allowed.borrow_mut() = DOMString::from(effect_allowed).traced();
++    }
++
++    /// Break the association with the drag data store, once the event that exposed this object
++    /// has been dispatched.
++    pub(crate) fn disassociate_data_store(&self) -> Option<DragDataStore> {
++        self.items.invalidate_frozen_types();
++        self.data_store.borrow_mut().take()
++    }
+ }
+ 
+ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index d19a89e5c0a4da541308b15c71627e0ce1dc87fe..c79dbdfefcbb17b1e2334b4ff9e07a6ba732bf22 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -99,6 +99,8 @@ use crate::dom::types::{
+ use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
+ use crate::dom::window::windowproxy::WindowOpenType;
+ use crate::drag::drag_gesture::DragGesture;
++use crate::drag::drag_session::find_drag_source;
++use crate::event_loop::script_thread::ScriptThread;
+ use crate::messaging::CommonScriptMsg;
+ use crate::navigation::navigate;
+ use crate::realms::enter_auto_realm;
+@@ -530,17 +532,25 @@ impl DocumentEventHandler {
+         // event or fire events later. We have to make a good decision about what to
+         // return to the embedder when that happens.
+         let mut moves = coalesced_mouse_moves.into_iter().peekable();
++        let drag_and_drop = ScriptThread::drag_and_drop();
+         for (index, event) in pending_input_events.into_iter().enumerate() {
+             self.active_keyboard_modifiers
+                 .set(event.active_keyboard_modifiers);
+             let result = match event.event.event {
+                 InputEvent::MouseButton(mouse_button_event) => {
+-                    self.handle_native_mouse_button_event(
++                    if !drag_and_drop.handle_mouse_button_event(
+                         cx,
+-                        mouse_button_event,
++                        &self.window,
++                        &mouse_button_event,
+                         &event,
+-                        PointerSource::MOUSE,
+-                    );
++                    ) {
++                        self.handle_native_mouse_button_event(
++                            cx,
++                            mouse_button_event,
++                            &event,
++                            PointerSource::MOUSE,
++                        );
++                    }
+                     InputEventResult::default()
+                 },
+                 InputEvent::MouseMove(_) => {
+@@ -552,11 +562,23 @@ impl DocumentEventHandler {
+                         id: sample.id,
+                         result: InputEventResult::default(),
+                     }));
+-                    self.handle_native_mouse_move_event(cx, &event, samples);
++                    if !drag_and_drop.handle_mouse_move_event(cx, &self.window, &event) {
++                        self.handle_native_mouse_move_event(cx, &event, samples);
++                        drag_and_drop.maybe_start(cx, &self.window, &event);
++                    }
+                     InputEventResult::default()
+                 },
+                 InputEvent::MouseLeftViewport(mouse_leave_event) => {
+-                    self.handle_mouse_left_viewport_event(cx, &event, &mouse_leave_event);
++                    if drag_and_drop.handle_mouse_left_viewport_event(
++                        cx,
++                        &self.window,
++                        mouse_leave_event.focus_moving_to_another_iframe,
++                        &event,
++                    ) {
++                        self.current_cursor.set(None);
++                    } else {
++                        self.handle_mouse_left_viewport_event(cx, &event, &mouse_leave_event);
++                    }
+                     InputEventResult::default()
+                 },
+                 InputEvent::Touch(touch_event) => self.handle_touch_event(cx, touch_event, &event),
+@@ -569,8 +591,19 @@ impl DocumentEventHandler {
+                     );
+                     result
+                 },
+-                InputEvent::Keyboard(keyboard_event) => {
+-                    self.handle_keyboard_event(cx, keyboard_event)
++                InputEvent::Keyboard(ref keyboard_event) => {
++                    let is_escape_press = keyboard_event.event.state == KeyState::Down &&
++                        keyboard_event.event.key == Key::Named(NamedKey::Escape);
++                    if drag_and_drop.handle_keyboard_event(
++                        cx,
++                        &self.window,
++                        is_escape_press,
++                        &event,
++                    ) {
++                        InputEventResult::Consumed
++                    } else {
++                        self.handle_keyboard_event(cx, keyboard_event.clone())
++                    }
+                 },
+                 InputEvent::Ime(ime_event) => self.handle_ime_event(cx, ime_event),
+                 #[cfg(feature = "gamepad")]
+@@ -1486,6 +1519,14 @@ impl DocumentEventHandler {
+                 .on_mouse_down(mouse_button, hit_test_result.point_in_frame, &element);
+         }
+ 
++        // Find the element to drag before firing any events, because listeners can move or hide
++        // the node that was pressed.
++        let drag_source = (mouse_button_event.action == MouseButtonAction::Down &&
++            mouse_button == MouseButton::Primary &&
++            !is_compatibility_event_for_touch)
++            .then(|| find_drag_source(cx.no_gc(), &hit_test_result.node))
++            .flatten();
++
+         // From <https://w3c.github.io/pointerevents/#dfn-mousedown>
+         // and <https://w3c.github.io/pointerevents/#mouseup>:
+         //
+@@ -1585,6 +1626,17 @@ impl DocumentEventHandler {
+                     editing_context.handle_mousedown_event(cx, &mouse_event, &hit_test_result);
+                 }
+ 
++                // Canceling `mousedown` prevents a drag, but canceling `pointerdown` does not.
++                if drag_source.is_some() && (result || self.prevent_mouse_event.get()) {
++                    // Drag the element instead of selecting its text.
++                    *self.drag_gesture.borrow_mut() = None;
++                    ScriptThread::drag_and_drop().set_candidate(
++                        &self.window,
++                        drag_source.as_deref(),
++                        &hit_test_result,
++                    );
++                }
++
+                 // Step 8. If result is true and target is a focusable area
+                 // that is click focusable, then Run the focusing steps at target.
+                 if result {
+@@ -3439,6 +3491,122 @@ impl DocumentEventHandler {
+         pointer_event.upcast::<Event>().fire(cx, target.upcast());
+     }
+ 
++    /// Fire the events for the mouse pointer that follow a `dragstart` event at `source`, and
++    /// forget the button press that led to it. The drag suppresses the events for its release.
++    ///
++    /// <https://w3c.github.io/pointerevents/#the-pointercancel-event>
++    pub(crate) fn cancel_mouse_pointer_for_drag(&self, cx: &mut JSContext, source: &Node) {
++        let pointer_id = PointerId::Mouse as i32;
++        *self.drag_gesture.borrow_mut() = None;
++        self.unset_active_element(cx.no_gc());
++        self.hide_alt_image_tooltip();
++        {
++            let mut button_click_state = self.button_click_state.safe_borrow_mut(cx.no_gc());
++            button_click_state.take_mouse_down(MouseButton::Primary);
++            button_click_state.reset_all();
++        }
++
++        let capture_target = self.get_pointer_capture_target(pointer_id);
++        let target = capture_target.or_else(|| {
++            source
++                .inclusive_ancestors(ShadowIncluding::Yes)
++                .find_map(DomRoot::downcast::<Element>)
++        });
++        if let Some(target) = target {
++            self.fire_pointer_boundary_event(
++                cx,
++                "pointercancel",
++                EventBubbles::Bubbles,
++                pointer_id,
++                "mouse",
++                true,
++                &target,
++                None,
++            );
++        }
++        self.mouse_button_state.set(MouseButtons::empty());
++        self.prevent_mouse_event.set(false);
++
++        // The pointer is leaving, so releasing the capture must not make it enter the hover target.
++        let hover_target = self.current_hover_target.take();
++        self.implicit_release_pointer_capture(cx, pointer_id, "mouse", true);
++        self.current_hover_target.set(hover_target.as_deref());
++    }
++
++    /// Fire the `pointerout` and `pointerleave` events that follow `pointercancel`.
++    pub(crate) fn fire_pointer_leave_events_for_drag(&self, cx: &mut JSContext) {
++        let Some(hover_target) = self.current_hover_target.get() else {
++            return;
++        };
++        let targets = Self::inclusive_ancestor_elements(cx.no_gc(), &hover_target);
++        let fire = |cx: &mut JSContext, event_type, bubbles, target: &Element| {
++            self.fire_pointer_boundary_event(
++                cx,
++                event_type,
++                bubbles,
++                PointerId::Mouse as i32,
++                "mouse",
++                true,
++                target,
++                None,
++            );
++        };
++        fire(cx, "pointerout", EventBubbles::Bubbles, &hover_target);
++        for target in targets {
++            fire(cx, "pointerleave", EventBubbles::DoesNotBubble, &target);
++        }
++    }
++
++    /// Fire `mouseout` and `mouseleave` at the element that was hovered when a drag started. The
++    /// next mouse move then enters whatever is under the pointer.
++    pub(crate) fn fire_mouse_leave_events_after_drag(
++        &self,
++        cx: &mut JSContext,
++        input_event: &ConstellationInputEvent,
++    ) {
++        let point = self.most_recent_mousemove_point.take();
++        let Some(hover_target) = self.current_hover_target.take() else {
++            return;
++        };
++        hover_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), false);
++        if !self.window.Document().is_fully_active() {
++            return;
++        }
++        let Some(hit_test_result) = point.and_then(|point| {
++            self.window
++                .hit_test_from_point_in_viewport(cx, HitTestFlags::empty(), point)
++        }) else {
++            return;
++        };
++
++        let mut realm = enter_auto_realm(cx, &*self.window);
++        let cx = &mut realm.current_realm();
++        let targets = Self::inclusive_ancestor_elements(cx.no_gc(), &hover_target);
++        let fire = |cx: &mut JSContext, event_type, target: &Element| {
++            MouseEvent::new_for_platform_motion_event(
++                cx,
++                &self.window,
++                event_type,
++                &hit_test_result,
++                input_event,
++            )
++            .upcast::<Event>()
++            .fire(cx, target.upcast());
++        };
++        fire(cx, FireMouseEventType::Out, &hover_target);
++        for target in targets {
++            fire(cx, FireMouseEventType::Leave, &target);
++        }
++    }
++
++    fn inclusive_ancestor_elements(no_gc: &NoGC, element: &Element) -> Vec<DomRoot<Element>> {
++        element
++            .upcast::<Node>()
++            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
++            .filter_map(|node| node.downcast::<Element>().map(DomRoot::from_ref))
++            .collect()
++    }
++
+     /// Fire the pointer boundary events that accompany a pointer-capture
+     /// transition from `old_target` to `new_target` for hoverable pointers.
+     /// Per spec, only fired for pointer types that support hover (mouse, pen
+diff --git a/components/script/dom/event/dragevent.rs b/components/script/dom/event/dragevent.rs
+index 24366fdf8cce0c0dc8b2bc896efb8e8d3c395a6c..c45d0397c23b0b7ad5534db4aedf0d4bf9667778 100644
+--- a/components/script/dom/event/dragevent.rs
++++ b/components/script/dom/event/dragevent.rs
+@@ -3,9 +3,11 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use dom_struct::dom_struct;
++use embedder_traits::MouseButton;
+ use euclid::Point2D;
+ use js::context::JSContext;
+ use js::rust::HandleObject;
++use keyboard_types::Modifiers;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_traits::MouseButtons;
+ use style::Atom;
+@@ -18,6 +20,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::datatransfer::DataTransfer;
+ use crate::dom::event::{Event, EventBubbles, EventCancelable};
++use crate::dom::eventtarget::EventTarget;
+ use crate::dom::mouseevent::MouseEvent;
+ use crate::dom::window::Window;
+ 
+@@ -54,6 +57,42 @@ impl DragEvent {
+             proto,
+         )
+     }
++
++    /// Create an event for a drag-and-drop operation.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#fire-a-dnd-event>
++    #[expect(clippy::too_many_arguments)]
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        window: &Window,
++        event_type: Atom,
++        cancelable: EventCancelable,
++        client_point: Point2D<i32, CSSPixel>,
++        page_point: Point2D<i32, CSSPixel>,
++        modifiers: Modifiers,
++        buttons: MouseButtons,
++        related_target: Option<&EventTarget>,
++        data_transfer: &DataTransfer,
++    ) -> DomRoot<DragEvent> {
++        let event = Self::new_with_proto(cx, window, None, Some(data_transfer));
++        event.upcast::<MouseEvent>().initialize_mouse_event(
++            event_type,
++            EventBubbles::Bubbles,
++            cancelable,
++            Some(window),
++            0,
++            client_point, // TODO: Get real screen coordinates?
++            client_point,
++            page_point,
++            modifiers,
++            MouseButton::Primary,
++            buttons,
++            related_target,
++            None,
++        );
++        event.upcast::<Event>().set_composed(true);
++        event
++    }
+ }
+ 
+ impl DragEventMethods<crate::DomTypeHolder> for DragEvent {
+diff --git a/components/script/drag/drag_data_store.rs b/components/script/drag/drag_data_store.rs
+index e0386afd906c0df8313b8d2eb63cb539cbb69b7b..eaf04f091167c6d45930011795152a11574bf6d8 100644
+--- a/components/script/drag/drag_data_store.rs
++++ b/components/script/drag/drag_data_store.rs
+@@ -132,6 +132,14 @@ impl DragDataStore {
+         self.mode = mode;
+     }
+ 
++    pub(crate) fn allowed_effects_state(&self) -> &str {
++        &self.allowed_effects_state
++    }
++
++    pub(crate) fn set_allowed_effects_state(&mut self, allowed_effects_state: String) {
++        self.allowed_effects_state = allowed_effects_state;
++    }
++
+     pub(crate) fn set_bitmap(&mut self, image: Option<Arc<RasterImage>>, x: i32, y: i32) {
+         self.bitmap = Some(Bitmap { image, x, y });
+     }
+diff --git a/components/script/drag/drag_session.rs b/components/script/drag/drag_session.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c91349d9e4513858b4a6b1d938f2cd471326900
+--- /dev/null
++++ b/components/script/drag/drag_session.rs
+@@ -0,0 +1,816 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++
++use embedder_traits::{Cursor, MouseButton, MouseButtonAction, MouseButtonEvent, NamedCursor};
++use euclid::Point2D;
++use html5ever::local_name;
++use js::context::{JSContext, NoGC};
++use layout_api::HitTestFlags;
++use script_bindings::codegen::GenericBindings::DataTransferBinding::DataTransferMethods;
++use script_bindings::codegen::GenericBindings::HTMLImageElementBinding::HTMLImageElementMethods;
++use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
++use script_bindings::dom::MutNullableDom;
++use script_bindings::inheritance::Castable;
++use script_bindings::root::DomRoot;
++use script_bindings::str::DOMString;
++use script_traits::ConstellationInputEvent;
++use servo_base::id::WebViewId;
++use style_traits::CSSPixel;
++
++use crate::dom::event::{Event, EventCancelable};
++use crate::dom::html::form_controls::input_type::InputType;
++use crate::dom::inputevent::HitTestResult;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::types::{
++    DataTransfer, Document, DragEvent, Element, HTMLElement, HTMLImageElement, HTMLInputElement,
++    HTMLSelectElement, HTMLTextAreaElement, Window,
++};
++use crate::drag::drag_data_store::{DragDataStore, Mode};
++use crate::realms::enter_auto_realm;
++
++/// How far the pointer has to move with the primary button held down before a drag starts.
++/// The specification leaves this to the platform.
++const DRAG_START_DISTANCE: f32 = 5.0;
++
++/// <https://html.spec.whatwg.org/multipage/#current-drag-operation>
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++pub(crate) enum DragOperation {
++    #[default]
++    None,
++    Copy,
++    Link,
++    Move,
++}
++
++impl DragOperation {
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::None => "none",
++            Self::Copy => "copy",
++            Self::Link => "link",
++            Self::Move => "move",
++        }
++    }
++
++    fn from_drop_effect(drop_effect: &str) -> Self {
++        match drop_effect {
++            "copy" => Self::Copy,
++            "link" => Self::Link,
++            "move" => Self::Move,
++            _ => Self::None,
++        }
++    }
++
++    /// The initial `dropEffect` of `dragenter` and `dragover` events, given the value of
++    /// `effectAllowed`. `uninitialized` is the effect to use when a page did not set
++    /// `effectAllowed`, which depends on what is being dragged.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#fire-a-dnd-event>
++    fn initial(effect_allowed: &str, uninitialized: Self) -> Self {
++        match effect_allowed {
++            "copy" | "copyLink" | "copyMove" | "all" => Self::Copy,
++            "link" | "linkMove" => Self::Link,
++            "move" => Self::Move,
++            "uninitialized" => uninitialized,
++            _ => Self::None,
++        }
++    }
++
++    /// The operation that results from canceling a `dragover` event.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++    fn negotiate(effect_allowed: &str, drop_effect: &str) -> Self {
++        let operation = Self::from_drop_effect(drop_effect);
++        let allowed = match effect_allowed {
++            "uninitialized" | "all" => true,
++            "copyLink" => matches!(operation, Self::Copy | Self::Link),
++            "copyMove" => matches!(operation, Self::Copy | Self::Move),
++            "linkMove" => matches!(operation, Self::Link | Self::Move),
++            effect_allowed => effect_allowed == operation.as_str(),
++        };
++        if allowed { operation } else { Self::None }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++    /// > Update the drag feedback (e.g. the mouse cursor) to match the current drag operation
++    fn cursor(self) -> Cursor {
++        Cursor::Named(match self {
++            Self::None => NamedCursor::NoDrop,
++            Self::Copy => NamedCursor::Copy,
++            Self::Link => NamedCursor::Alias,
++            Self::Move => NamedCursor::Move,
++        })
++    }
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum DragEventType {
++    Start,
++    Drag,
++    Enter,
++    Over,
++    Leave,
++    Drop,
++    End,
++}
++
++impl DragEventType {
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::Start => "dragstart",
++            Self::Drag => "drag",
++            Self::Enter => "dragenter",
++            Self::Over => "dragover",
++            Self::Leave => "dragleave",
++            Self::Drop => "drop",
++            Self::End => "dragend",
++        }
++    }
++}
++
++/// The position of the pointer, relative to the document that an event is fired in.
++#[derive(Clone, Copy, Default)]
++struct EventPoint {
++    client: Point2D<i32, CSSPixel>,
++    page: Point2D<i32, CSSPixel>,
++}
++
++impl From<&HitTestResult> for EventPoint {
++    fn from(hit_test_result: &HitTestResult) -> Self {
++        Self {
++            client: hit_test_result.point_in_frame.to_i32(),
++            page: hit_test_result
++                .point_relative_to_initial_containing_block
++                .to_i32(),
++        }
++    }
++}
++
++/// What a page asked for while handling a drag event.
++#[derive(Default)]
++struct DragEventResult {
++    canceled: bool,
++    effect_allowed: String,
++    drop_effect: String,
++}
++
++/// The drag-and-drop operation of a `ScriptThread`. There is only one because there is only
++/// one mouse. It is not part of the `Document` because a drag can move between the documents
++/// of same-origin frames, and has to outlive a source document that navigates away.
++///
++/// Since this is always stored in the `ScriptThread`, it is always reachable by the GC.
++///
++/// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++#[derive(Default, JSTraceable)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct DragAndDrop {
++    /// The `WebView` that the button press and any following drag belong to.
++    #[no_trace]
++    webview_id: Cell<Option<WebViewId>>,
++    /// The node that will be dragged, if the pointer moves far enough before the primary
++    /// button is released.
++    candidate: MutNullableDom<Node>,
++    /// Where the primary button was pressed, relative to the viewport of the candidate.
++    #[no_trace]
++    start_point: Cell<Point2D<f32, CSSPixel>>,
++    /// <https://html.spec.whatwg.org/multipage/#source-node>
++    ///
++    /// This is only set during a drag-and-drop operation.
++    source: MutNullableDom<Node>,
++    /// Where to fire events at the source. This is not updated while the pointer is in
++    /// another document.
++    #[no_trace]
++    source_point: Cell<EventPoint>,
++    /// <https://html.spec.whatwg.org/multipage/#current-target-element>
++    current_target: MutNullableDom<Element>,
++    /// Where the pointer was in the document of the current target.
++    #[no_trace]
++    target_point: Cell<EventPoint>,
++    /// The document that was receiving mouse events when the drag started.
++    hover_document: MutNullableDom<Document>,
++    /// <https://html.spec.whatwg.org/multipage/#current-drag-operation>
++    #[no_trace]
++    operation: Cell<DragOperation>,
++    /// <https://html.spec.whatwg.org/multipage/#drag-data-store>
++    #[no_trace]
++    data_store: RefCell<Option<DragDataStore>>,
++    /// Whether an input event is being handled. A listener can spin a nested event loop.
++    is_handling_event: Cell<bool>,
++}
++
++impl DragAndDrop {
++    /// Remember the node to drag after a press of the primary mouse button.
++    pub(crate) fn set_candidate(
++        &self,
++        window: &Window,
++        source: Option<&Node>,
++        hit_test_result: &HitTestResult,
++    ) {
++        if self.is_handling_event.get() {
++            return;
++        }
++        // The `WebView` of an earlier drag can close before the drag ends.
++        self.clear();
++        self.webview_id.set(Some(window.webview_id()));
++        self.candidate.set(source);
++        self.start_point.set(hit_test_result.point_in_frame);
++        self.source_point.set(hit_test_result.into());
++    }
++
++    /// Return the node being dragged in the `WebView` of this [`Window`].
++    fn source_for_window(&self, window: &Window) -> Option<DomRoot<Node>> {
++        self.source
++            .get()
++            .filter(|_| self.webview_id.get() == Some(window.webview_id()))
++    }
++
++    /// Run `callback` if a drag is in progress. Returns whether the drag consumed the input event.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++    /// > From the moment that the user agent is to initiate the drag-and-drop operation, until
++    /// > the end of the drag-and-drop operation, device input events (e.g. mouse and keyboard
++    /// > events) must be suppressed.
++    fn with_drag(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        input_event: &ConstellationInputEvent,
++        ends_drag: bool,
++        callback: impl FnOnce(&mut JSContext, &Node),
++    ) -> bool {
++        let Some(source) = self.source_for_window(window) else {
++            return false;
++        };
++        if self.is_handling_event.replace(true) {
++            return true;
++        }
++        // The release of the button can go to another process or to another application.
++        let missed_release = !ends_drag && !input_event.primary_button_is_pressed();
++        if missed_release {
++            self.finish(cx, window, &source, false, input_event);
++        } else {
++            callback(cx, &source);
++        }
++        self.is_handling_event.set(false);
++        !missed_release
++    }
++
++    /// Returns whether the event was part of a drag, which means that no mouse or pointer
++    /// events should be fired.
++    pub(crate) fn handle_mouse_move_event(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        input_event: &ConstellationInputEvent,
++    ) -> bool {
++        if input_event.is_compatibility_event_for_touch() {
++            return false;
++        }
++        self.with_drag(cx, window, input_event, false, |cx, source| {
++            self.update(cx, window, source, input_event);
++        })
++    }
++
++    /// Returns whether the event was part of a drag, which means that no mouse or pointer
++    /// events should be fired.
++    pub(crate) fn handle_mouse_button_event(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        mouse_button_event: &MouseButtonEvent,
++        input_event: &ConstellationInputEvent,
++    ) -> bool {
++        if input_event.is_compatibility_event_for_touch() {
++            return false;
++        }
++        let is_primary = mouse_button_event.button == MouseButton::Primary;
++        let released = is_primary && mouse_button_event.action == MouseButtonAction::Up;
++        if is_primary {
++            self.candidate.set(None);
++        }
++        if is_primary && !released && !self.is_handling_event.get() {
++            // A second press means that the release was not seen.
++            if let Some(source) = self.source_for_window(window) {
++                self.is_handling_event.set(true);
++                self.finish(cx, window, &source, false, input_event);
++                self.is_handling_event.set(false);
++            }
++            return false;
++        }
++        self.with_drag(cx, window, input_event, released, |cx, source| {
++            if released && self.update(cx, window, source, input_event) {
++                self.finish(cx, window, source, true, input_event);
++            }
++        })
++    }
++
++    /// Returns whether the event was part of a drag, which means that no mouse or pointer
++    /// events should be fired.
++    pub(crate) fn handle_mouse_left_viewport_event(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        focus_moving_to_another_iframe: bool,
++        input_event: &ConstellationInputEvent,
++    ) -> bool {
++        self.with_drag(cx, window, input_event, false, |cx, _| {
++            // When entering another frame, the mouse move that follows changes the target.
++            if !focus_moving_to_another_iframe {
++                self.change_target(cx, None, EventPoint::default(), input_event);
++                self.operation.set(DragOperation::None);
++            }
++        })
++    }
++
++    /// Returns whether the event was part of a drag, which means that no keyboard events
++    /// should be fired.
++    pub(crate) fn handle_keyboard_event(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        is_escape_press: bool,
++        input_event: &ConstellationInputEvent,
++    ) -> bool {
++        self.with_drag(cx, window, input_event, false, |cx, source| {
++            if is_escape_press {
++                self.finish(cx, window, source, false, input_event);
++            }
++        })
++    }
++
++    /// Start to drag the candidate if the pointer moved far enough.
++    pub(crate) fn maybe_start(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        input_event: &ConstellationInputEvent,
++    ) {
++        if input_event.is_compatibility_event_for_touch() ||
++            self.webview_id.get() != Some(window.webview_id()) ||
++            self.is_handling_event.get()
++        {
++            return;
++        }
++        let Some(source) = self.candidate.get() else {
++            return;
++        };
++        if !input_event.primary_button_is_pressed() {
++            self.candidate.set(None);
++            return;
++        }
++        let Some(hit_test_result) = input_event.hit_test_result.as_ref() else {
++            return;
++        };
++        let source_document = source.owner_document();
++        let distance = (hit_test_result.point_in_viewport - self.start_point.get()).length();
++        if source_document == window.Document() && distance < DRAG_START_DISTANCE {
++            return;
++        }
++
++        self.candidate.set(None);
++        if source.is_connected() && source_document.is_fully_active() {
++            self.is_handling_event.set(true);
++            self.start(cx, window, &source, input_event);
++            self.is_handling_event.set(false);
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-initiation>
++    fn start(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        source: &Node,
++        input_event: &ConstellationInputEvent,
++    ) {
++        // Step 3. Create a drag data store. All the DND events fired subsequently by the steps
++        // in this section must use this drag data store.
++        let mut data_store = DragDataStore::new();
++
++        // Step 7. If the list of dragged nodes is not empty, then add the URLs of links and
++        // images to the drag data store.
++        if let Some(url) = url_for_drag(source) {
++            data_store.set_data(DOMString::from_static("text/uri-list"), url);
++        }
++
++        *self.data_store.borrow_mut() = Some(data_store);
++        self.operation.set(DragOperation::None);
++        self.source.set(Some(source));
++
++        // Step 9. Fire a DND event named dragstart at the source node.
++        let point = self.source_point.get();
++        let result = self.fire(cx, DragEventType::Start, source, None, point, input_event);
++
++        // > If the event is canceled, then the drag-and-drop operation should not occur; return.
++        if result.canceled {
++            self.clear();
++            return;
++        }
++
++        // Step 10. Fire a pointer event at the source node named pointercancel, and fire any other
++        // follow-up events as required by Pointer Events.
++        let document = window.Document();
++        self.hover_document.set(Some(&document));
++        source
++            .owner_document()
++            .event_handler()
++            .cancel_mouse_pointer_for_drag(cx, source);
++        document
++            .event_handler()
++            .fire_pointer_leave_events_for_drag(cx);
++
++        // Step 11. Initiate the drag-and-drop operation in a manner consistent with platform
++        // conventions, and as described below.
++        self.update(cx, window, source, input_event);
++    }
++
++    /// Run one iteration of the drag-and-drop operation. Unlike the specification, this only
++    /// happens in response to input and does not repeat while the pointer is still.
++    ///
++    /// Returns false if a listener ended the operation.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++    fn update(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        source: &Node,
++        input_event: &ConstellationInputEvent,
++    ) -> bool {
++        let document = window.Document();
++        let hit_test_result =
++            window.hit_test_from_input_event(cx, HitTestFlags::empty(), input_event);
++        let point = hit_test_result.as_ref().map(EventPoint::from);
++        if let Some(point) = point &&
++            source.owner_document() == document
++        {
++            self.source_point.set(point);
++        }
++
++        // Step 1. Fire a DND event named drag at the source node. If this event is canceled, the
++        // user agent must set the current drag operation to "none" (no drag operation).
++        let source_point = self.source_point.get();
++        if self
++            .fire(
++                cx,
++                DragEventType::Drag,
++                source,
++                None,
++                source_point,
++                input_event,
++            )
++            .canceled
++        {
++            self.finish(cx, window, source, false, input_event);
++            return false;
++        }
++
++        // Step 2. If the drag event was not canceled and the user has not ended the drag-and-drop
++        // operation, check the state of the drag-and-drop operation.
++        let new_target = hit_test_result.and_then(|hit_test_result| {
++            hit_test_result
++                .node
++                .inclusive_ancestors(ShadowIncluding::Yes)
++                .find_map(DomRoot::downcast::<Element>)
++        });
++        self.change_target(
++            cx,
++            new_target.as_deref(),
++            point.unwrap_or_default(),
++            input_event,
++        );
++
++        // Step 2.3. If the current target element is a DOM element, then fire a DND event named
++        // dragover at this current target element.
++        // > If the dragover event is not canceled, [...] reset the current drag operation to "none".
++        let operation = new_target
++            .map(|target| {
++                self.fire(
++                    cx,
++                    DragEventType::Over,
++                    target.upcast(),
++                    None,
++                    self.target_point.get(),
++                    input_event,
++                )
++            })
++            .filter(|result| result.canceled)
++            .map(|result| DragOperation::negotiate(&result.effect_allowed, &result.drop_effect))
++            .unwrap_or_default();
++        self.operation.set(operation);
++
++        // Step 2.4. Update the drag feedback (e.g. the mouse cursor) to match the current drag
++        // operation.
++        document
++            .event_handler()
++            .set_cursor(Some(operation.cursor()));
++        true
++    }
++
++    /// Fire `dragenter` and `dragleave` if the element under the pointer changed.
++    ///
++    /// In the specification, a target that does not cancel `dragenter` is replaced by the body
++    /// element. No browser does that, and pages rely on canceling only `dragover`.
++    fn change_target(
++        &self,
++        cx: &mut JSContext,
++        new_target: Option<&Element>,
++        point: EventPoint,
++        input_event: &ConstellationInputEvent,
++    ) {
++        let old_target = self.current_target.get();
++        let old_point = self.target_point.replace(point);
++        if old_target.as_deref() == new_target {
++            return;
++        }
++        self.current_target.set(new_target);
++
++        // Do not expose the elements of one document to another.
++        let in_same_document = old_target
++            .as_ref()
++            .zip(new_target)
++            .is_some_and(|(old, new)| old.owner_document() == new.owner_document());
++        if let Some(new_target) = new_target {
++            let related_target = old_target.as_deref().filter(|_| in_same_document);
++            self.fire(
++                cx,
++                DragEventType::Enter,
++                new_target.upcast(),
++                related_target.map(Castable::upcast),
++                point,
++                input_event,
++            );
++        }
++        if let Some(old_target) = old_target {
++            let related_target = new_target.filter(|_| in_same_document);
++            let point = if in_same_document { point } else { old_point };
++            self.fire(
++                cx,
++                DragEventType::Leave,
++                old_target.upcast(),
++                related_target.map(Castable::upcast),
++                point,
++                input_event,
++            );
++        }
++    }
++
++    /// End the drag-and-drop operation, either because the primary button was released or
++    /// because the user or the page canceled it.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++    fn finish(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        source: &Node,
++        released: bool,
++        input_event: &ConstellationInputEvent,
++    ) {
++        // > If the current drag operation is "none", [...] or, if the user ended the drag-and-drop
++        // > operation by canceling it, or if the current target element is null, then the drag
++        // > operation failed.
++        let target_point = self.target_point.get();
++        let target = self.current_target.get();
++        if !released || self.operation.get() == DragOperation::None {
++            self.operation.set(DragOperation::None);
++            if let Some(target) = target {
++                self.fire(
++                    cx,
++                    DragEventType::Leave,
++                    target.upcast(),
++                    None,
++                    target_point,
++                    input_event,
++                );
++            }
++        } else if let Some(target) = target {
++            let result = self.fire(
++                cx,
++                DragEventType::Drop,
++                target.upcast(),
++                None,
++                target_point,
++                input_event,
++            );
++            // The specification resets the operation if the event is not canceled. Browsers keep
++            // it, so that `dragend` reports what the last `dragover` event agreed to.
++            if result.canceled {
++                self.operation
++                    .set(DragOperation::from_drop_effect(&result.drop_effect));
++            }
++        }
++
++        // > Fire a DND event named dragend at the source node.
++        let source_point = self.source_point.get();
++        self.fire(
++            cx,
++            DragEventType::End,
++            source,
++            None,
++            source_point,
++            input_event,
++        );
++
++        let hover_document = self.hover_document.get();
++        self.clear();
++        window.Document().event_handler().set_cursor(None);
++        if let Some(hover_document) = hover_document {
++            hover_document
++                .event_handler()
++                .fire_mouse_leave_events_after_drag(cx, input_event);
++        }
++    }
++
++    fn clear(&self) {
++        self.source.set(None);
++        self.current_target.set(None);
++        self.hover_document.set(None);
++        self.operation.set(DragOperation::None);
++        *self.data_store.borrow_mut() = None;
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#fire-a-dnd-event>
++    fn fire(
++        &self,
++        cx: &mut JSContext,
++        event_type: DragEventType,
++        target: &Node,
++        related_target: Option<&Node>,
++        point: EventPoint,
++        input_event: &ConstellationInputEvent,
++    ) -> DragEventResult {
++        let document = target.owner_document();
++        // The document can navigate away during a drag.
++        if !document.is_fully_active() {
++            return Default::default();
++        }
++        let Some(mut data_store) = self.data_store.borrow_mut().take() else {
++            return Default::default();
++        };
++
++        // Step 4. Let window be the relevant global object of the Document object of the
++        // specified target element.
++        let window = document.window();
++        let mut realm = enter_auto_realm(cx, window);
++        let cx = &mut realm.current_realm();
++
++        // Step 5. If e is dragstart, then set the drag data store mode to the read/write mode and
++        // set dataDragStoreWasChanged to true. If e is drop, set the drag data store mode to the
++        // read-only mode.
++        data_store.set_mode(match event_type {
++            DragEventType::Start => Mode::ReadWrite,
++            DragEventType::Drop => Mode::ReadOnly,
++            _ => Mode::Protected,
++        });
++
++        // Step 6. Let dataTransfer be a newly created DataTransfer object associated with the
++        // given drag data store.
++        // Step 7. Set the effectAllowed attribute to the drag data store's drag data store allowed
++        // effects state.
++        // Step 8. Set the dropEffect attribute.
++        let effect_allowed = data_store.allowed_effects_state().to_owned();
++        let drop_effect = match event_type {
++            DragEventType::Start | DragEventType::Drag | DragEventType::Leave => {
++                DragOperation::None
++            },
++            DragEventType::Enter | DragEventType::Over => {
++                DragOperation::initial(&effect_allowed, self.uninitialized_effect())
++            },
++            DragEventType::Drop | DragEventType::End => self.operation.get(),
++        };
++        let data_transfer = DataTransfer::new(cx, window, Rc::new(RefCell::new(Some(data_store))));
++        data_transfer.set_effects(drop_effect.as_str(), &effect_allowed);
++
++        // Step 9. Let event be the result of creating an event using DragEvent.
++        // Step 10-14. Initialize the event.
++        let cancelable = match event_type {
++            DragEventType::Leave | DragEventType::End => EventCancelable::NotCancelable,
++            _ => EventCancelable::Cancelable,
++        };
++        let event = DragEvent::new(
++            cx,
++            window,
++            event_type.as_str().into(),
++            cancelable,
++            point.client,
++            point.page,
++            input_event.active_keyboard_modifiers,
++            input_event.pressed_mouse_buttons,
++            related_target.map(|related_target| related_target.upcast()),
++            &data_transfer,
++        );
++
++        // Step 15. Dispatch event at the specified target element.
++        let canceled = !event.upcast::<Event>().fire(cx, target.upcast());
++
++        // Step 16. Set the drag data store allowed effects state to the current value of
++        // dataTransfer's effectAllowed attribute. (It can only have changed value if e is
++        // dragstart.)
++        // Step 17-18. Set the drag data store mode back to the protected mode and break the
++        // association between dataTransfer and the drag data store.
++        let effect_allowed = data_transfer.EffectAllowed().to_string();
++        if let Some(mut data_store) = data_transfer.disassociate_data_store() {
++            data_store.set_allowed_effects_state(effect_allowed.clone());
++            data_store.set_mode(Mode::Protected);
++            *self.data_store.borrow_mut() = Some(data_store);
++        }
++
++        DragEventResult {
++            canceled,
++            effect_allowed,
++            drop_effect: data_transfer.DropEffect().to_string(),
++        }
++    }
++
++    /// The effect to offer when `effectAllowed` was not set.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#fire-a-dnd-event>
++    fn uninitialized_effect(&self) -> DragOperation {
++        match self.source.get() {
++            Some(source)
++                if source
++                    .downcast::<Element>()
++                    .is_some_and(|source| source.as_maybe_hyperlink().is_some()) =>
++            {
++                DragOperation::Link
++            },
++            _ => DragOperation::Copy,
++        }
++    }
++}
++
++/// Find the element to drag after a press of the primary mouse button on `node`.
++///
++/// <https://html.spec.whatwg.org/multipage/#drag-and-drop-initiation>
++/// > If it is a drag-and-drop operation [that was not] invoked on a selection, then it is the
++/// > first element, going up the ancestor chain, starting at the node that the user tried to
++/// > drag, that has the IDL attribute draggable set to true.
++pub(crate) fn find_drag_source(no_gc: &NoGC, node: &Node) -> Option<DomRoot<Node>> {
++    for ancestor in node.inclusive_ancestors_in_flat_tree_unrooted(no_gc) {
++        // Such as the `<img>` inside an image button.
++        if ancestor.is_in_ua_widget() {
++            continue;
++        }
++        let Some(element) = ancestor.downcast::<Element>() else {
++            continue;
++        };
++        if handles_mouse_drag(element) {
++            return None;
++        }
++        if is_draggable(element) {
++            return Some(ancestor.as_rooted());
++        }
++    }
++    None
++}
++
++/// Whether dragging the mouse in this element already does something else, such as selecting
++/// text or moving a slider.
++fn handles_mouse_drag(element: &Element) -> bool {
++    if let Some(input) = element.downcast::<HTMLInputElement>() {
++        return input.is_textual_or_password() ||
++            matches!(*input.input_type(), InputType::Range(_));
++    }
++    element.is::<HTMLTextAreaElement>() ||
++        element.is::<HTMLSelectElement>() ||
++        element.upcast::<Node>().is_editing_host()
++}
++
++/// <https://html.spec.whatwg.org/multipage/#dom-draggable>
++fn is_draggable(element: &Element) -> bool {
++    if element.is::<HTMLElement>() &&
++        let Some(value) = element.get_attribute_string_value(&local_name!("draggable"))
++    {
++        if value.eq_ignore_ascii_case("true") {
++            return true;
++        }
++        if value.eq_ignore_ascii_case("false") {
++            return false;
++        }
++    }
++
++    // In editable content, a drag that starts on a link selects text.
++    let is_link = element.as_maybe_hyperlink().is_some() &&
++        element.href_attribute().is_some() &&
++        !element.upcast::<Node>().is_editable_or_editing_host();
++    is_link || element.is::<HTMLImageElement>() && element.has_attribute(&local_name!("src"))
++}
++
++/// The URL that represents a dragged link or image.
++fn url_for_drag(source: &Node) -> Option<DOMString> {
++    let url = if let Some(image) = source.downcast::<HTMLImageElement>() {
++        image.CurrentSrc().0
++    } else {
++        let link = source.downcast::<Element>()?;
++        link.as_maybe_hyperlink()?;
++        link.full_href_url_for_user_interface()?.into_string()
++    };
++    (!url.is_empty()).then(|| DOMString::from(url))
++}
+diff --git a/components/script/drag/mod.rs b/components/script/drag/mod.rs
+index 48ed526a5218f80bd80078a81677a09e52fce871..851d077434fa4e4b1a9d857c398cf87b1764900f 100644
+--- a/components/script/drag/mod.rs
++++ b/components/script/drag/mod.rs
+@@ -5,3 +5,4 @@
+ pub(crate) mod document_selection_drag;
+ pub(crate) mod drag_data_store;
+ pub(crate) mod drag_gesture;
++pub(crate) mod drag_session;
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index f7e033dbf4754c8d75ccf1b2031ffa85c9231553..d8f1f38384da9bc6b9baa4dba048967622c5c1ca 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -155,6 +155,7 @@ use crate::dom::types::DebuggerGlobalScope;
+ use crate::dom::webgpu::identityhub::IdentityHub;
+ use crate::dom::window::Window;
+ use crate::dom::windowproxy::{CreatorBrowsingContextInfo, WindowProxy};
++use crate::drag::drag_session::DragAndDrop;
+ #[cfg(feature = "devtools")]
+ use crate::event_loop::devtools::{self, DevtoolsState};
+ use crate::event_loop::document_collection::DocumentCollection;
+@@ -359,6 +360,9 @@ pub struct ScriptThread {
+ 
+     mutation_observers: Rc<ScriptMutationObservers>,
+ 
++    /// The drag-and-drop operation in progress, if any.
++    drag_and_drop: Rc<DragAndDrop>,
++
+     /// A handle to the WebGL thread
+     #[no_trace]
+     #[cfg(feature = "webgl")]
+@@ -610,6 +614,10 @@ impl ScriptThread {
+         with_script_thread(|script_thread| script_thread.mutation_observers.clone())
+     }
+ 
++    pub(crate) fn drag_and_drop() -> Rc<DragAndDrop> {
++        with_script_thread(|script_thread| script_thread.drag_and_drop.clone())
++    }
++
+     pub(crate) fn shared_style_locks(&self) -> &SharedRwLocks {
+         &self.shared_style_locks
+     }
+@@ -1019,6 +1027,7 @@ impl ScriptThread {
+                     timer_scheduler: Default::default(),
+                     js_runtime: Rc::new(runtime),
+                     mutation_observers: Default::default(),
++                    drag_and_drop: Default::default(),
+                     system_font_service: SystemFontServiceProxy::new(&state.system_font_service),
+                     #[cfg(feature = "webgl")]
+                     webgl_chan: state.webgl_chan,
