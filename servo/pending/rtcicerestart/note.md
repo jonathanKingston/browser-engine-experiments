@@ -1,0 +1,1 @@
+**Add ICE restart.** `restartIce()` and the `iceRestart` option. A connected peer stays connected meanwhile. Patch `rtc-ice` to keep the selected pair in use until the restart has a new one. Drop that patch when `rtc` does this.
