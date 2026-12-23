@@ -1,0 +1,1 @@
+**Clip replaced contents to the curve of the content box.** With padding and a `border-radius`, images were rounded at the padding edge. HTML asks for `overflow-clip-margin: content-box`. Drop when upstream Servo has the same rule.

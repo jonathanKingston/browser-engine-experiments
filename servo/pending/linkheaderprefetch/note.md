@@ -1,0 +1,1 @@
+**Prefetch from a `Link` header.** Only `<link>` elements did. The HTML specification gives the header no steps, but Chrome and Firefox follow it, so `compat_link_header_prefetch_enabled=false` turns it off. [Causes and measurements](notes/headers-modules-and-canvases.md).

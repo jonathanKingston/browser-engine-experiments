@@ -18,7 +18,7 @@ The Fetch, HTML and Service Worker specifications could not be reached while wri
 `embedderpolicy` and `credentialless` apply the policy to subresources and to cached responses. They do not:
 
 * check the policy of a frame or a dedicated worker against that of its parent
-* check `Cross-Origin-Resource-Policy` on navigations
+* check `Cross-Origin-Resource-Policy` on navigations, which [`navigationcorp`](pending-assertion-losses.md) adds
 * read `Cross-Origin-Embedder-Policy-Report-Only`, or send any report
 
 Servo does not have `crossOriginIsolated`, so an incomplete policy does not unlock anything.
@@ -70,4 +70,4 @@ The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
 ## Clients
 
-A worker that a service worker controls tells the manager so, and tells it again when it ends. The manager does not hear when a shared worker ends, so shared workers do not. A registration can replace a worker that still controls one.
+A worker that a service worker controls tells the manager so, and tells it again when it ends. Shared workers did not, because the manager never heard when one ended. The pending entry `sharedworkeruse` lets them, now that [the constellation lists workers](service-worker-clients.md#workers-as-clients).

@@ -2,11 +2,32 @@
 
 `storagekeymove` to `partitionedcaches` give a cross-site frame its own service workers, shared workers and caches for each top-level site. They are pending, and apply after `weblocksnames`.
 
-On 3,240 pages, these five start to pass, and did so in all four runs: `cache-storage/cross-partition.https.tentative.html`, and `partitioned`, `partitioned-claim`, `partitioned-getRegistrations` and `partitioned-matchAll` under `service-workers/service-worker/`. A local page with 14 checks of redirects, inherited and sandboxed documents and workers goes from 5 passes to 14.
+Five pages start to pass: `cache-storage/cross-partition.https.tentative.html`, and `partitioned`, `partitioned-claim`, `partitioned-getRegistrations` and `partitioned-matchAll` under `service-workers/service-worker/`. A local page with 14 checks of redirects, inherited and sandboxed documents and workers goes from 5 passes to 14.
 
 One page stops passing, every time: `frame-ancestors-from-serviceworker-cross-site.https.sub.html`. Its last check expects a page of `a.com` inside `b.com` inside `a.com` to use the service worker of `a.com`. `partitioned.tentative.https.html` expects the opposite, and Chrome and Firefox behave that way and fail this page too. Safari passes it, but not `partitioned.tentative`.
 
-Lint then found two values that were not rooted, now fixed, and passes. Those runs used the patches before that fix, so the final patches are being measured again. In Servo's own tests, all of `servo-net-traits` and `servo-storage` pass, and 435 of 442 in `servo-net`. Three of the other seven pass when run one at a time, as they start a runtime that a process can only have once. Four need IPv6, which the test machine lacks. They were not run without the patches.
+## Measurements
+
+Release builds of `weblocksnames`, `partitionedworkers` and `partitionedcaches` ran on the same Linux x86_64 machine:
+
+| Pages | Runs per build | Order |
+|---|---:|---|
+| 369: all of `/service-workers/` and every page that had changed | 2 | One process, fixed order |
+| The 340 `/service-workers/` pages | 1 | One process, fixed order |
+| 45 that had changed | 3 | A new browser for each page |
+| 3,240 that use workers, storage or frames | 1 | Several processes |
+
+The five gains and the one loss are the same in every run that has those pages. `partitioned-claim` also passed 20 more times in a new browser on the last build.
+
+The saved comparisons, for [workers](../pending/partitionedworkers/focused.json.gz) and [caches](../pending/partitionedcaches/focused.json.gz), are the second run of the 369 pages. The reports named the builds `base0`, `fin-partitionedworkers` and `fin-partitionedcaches`. They were renamed to the stages with the same source trees before saving.
+
+The other differences also occur without these patches:
+
+* Checks in `clear-site-data/clear-cache.https.html` and `performance-timeline.https.html` vary from run to run on every build. `localstorage-about-blank-3P-iframe-opens-3P-window.partitioned.html` fails or times out on every build.
+* `fetch-event-within-sw`, `static-router-multiple-caches` and `static-router-subresource` fail on all three builds when they run after `fetch-cors-exposed-header-names`, which leaves its worker behind.
+* `partitioned-claim` times out after `embed-and-object-are-not-intercepted`. That page times out on every build before it removes its worker for `resources/`, and the worker then controls the frame of the next test.
+
+In Servo's own tests, all of `servo-net-traits` and `servo-storage` pass, and 435 of 442 in `servo-net`. Three of the other seven pass when run one at a time, as they start a runtime that a process can only have once. Four need IPv6, which the test machine lacks. They were not run without the patches. Lint passes on all six patches together.
 
 ## The storage key
 

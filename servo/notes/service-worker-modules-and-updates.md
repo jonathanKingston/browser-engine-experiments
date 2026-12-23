@@ -25,4 +25,4 @@ Every gained page also ran three more times on each build, with a new browser ev
 ## Still missing
 
 * The update check for workers older than a day (`update-after-oneday`).
-* One assertion in `update-import-scripts`. It expects a failed import during the check to be remembered, while the specification fetches it again.
+* One assertion in `update-import-scripts`. It expects a failed import during the check to be remembered. An earlier version of this note said that the specification fetches it again, which was wrong. [`workerimportfailed`](service-worker-lifecycle.md#updates-routes-and-clearing-data) remembers it.
