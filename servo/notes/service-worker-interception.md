@@ -1,6 +1,6 @@
 # What service workers intercept
 
-These entries follow `workerfetchbody`. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/cspevaldirective/focused.json.gz) compare `workerfetchbody` with `cspevaldirective` as one batch.
+These entries follow `workerfetchbody`. They cover which clients a service worker controls, and what the responses it hands on may be used for. The batch is being measured again without `redirectedorigin`, which `opaqueorigins` made redundant. The results below come from the earlier run, which included it.
 
 ## Where the patches differ from the specifications
 
@@ -9,7 +9,7 @@ The Fetch, HTML and Service Worker specifications could not be reached while wri
 * `workercsperror` rejects `register()` with a `SecurityError`. The specification treats a script blocked by Content Security Policy as a network error, which gives a `TypeError`.
 * `sandboxedblob` lets a `blob:` URL with an opaque origin past the mixed content check. The specification only allows URLs that are potentially trustworthy, and an opaque origin is not.
 * `authentry` skips credentials that the server answers with a 401. Entries are kept per origin, because Servo does not store a realm.
-* `redirectedorigin` compares a message’s origin with the final URL of the document. The script process reports that URL. The old check used the URL from before redirects, which script could not choose, so it was stricter against a compromised script process. The patch stands alone and can be dropped.
+* `opaqueorigins` compares a message’s origin with the final URL of the document, as `redirectedorigin` did in this batch. The script process reports that URL. The old check used the URL from before redirects, which script could not choose, so it was stricter against a compromised script process.
 
 ## What the embedder policy covers
 
@@ -21,7 +21,7 @@ The Fetch, HTML and Service Worker specifications could not be reached while wri
 
 Servo does not have `crossOriginIsolated`, so an incomplete policy does not unlock anything.
 
-`require-corp.https.html` loses “navigation CORP is checked for each redirect”. That frame always loaded. It reports over a `BroadcastChannel`, which the constellation refused to a document reached by a redirect until `redirectedorigin`. With `postMessage` instead, the assertion fails on both builds.
+`require-corp.https.html` loses “navigation CORP is checked for each redirect”. That frame always loaded. It reports over a `BroadcastChannel`, which the constellation refused to a document reached by a redirect until `opaqueorigins`. With `postMessage` instead, the assertion fails on both builds.
 
 ## Which patch gains which pages
 
@@ -34,7 +34,7 @@ Each gained page ran on the build after every patch. The builds were made before
 | `embedderpolicy` | 9 |
 | `cachecorp` | 1 |
 | `authentry` | 7 |
-| `redirectedorigin` | 1 |
+| `redirectedorigin`, now part of `opaqueorigins` | 1 |
 | `credentialless` | 13 |
 | `workercspreport` | 2 |
 | `cspevaldirective` | 6 |
