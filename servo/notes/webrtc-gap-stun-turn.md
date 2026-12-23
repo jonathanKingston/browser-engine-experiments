@@ -7,7 +7,7 @@ Servo ignored `iceServers`, so only peers that can reach each other directly con
 | `rtciceservers` | Passes the servers and later changes to libwebrtc. Gathers server-reflexive and relayed candidates, also with `iceTransportPolicy: "relay"` |
 | `rtcicecandidateerror` | Fires `icecandidateerror` when a server fails |
 
-They follow `rtcdtlsrole`. The default backend, `rtc`, keeps gathering host candidates only. See [what it would need](#what-rtc-would-need).
+They follow `streamencoder` and land after `rtclocaltracks`. The default backend, `rtc`, keeps gathering host candidates only. See [what it would need](#what-rtc-would-need).
 
 ## How it works
 
@@ -26,6 +26,8 @@ libwebrtc already uses `.local` names for host candidates and blanks the related
 * **Default address in a description.** libwebrtc repeats the address of one candidate in the `c=` line. If it is the local one, the line gets `0.0.0.0` and the port becomes 9.
 
 ## Tests
+
+The browser and WPT results below come from when the entries followed `rtcdtlsrole`. They are being measured again. On the new base, the tests of `components/webrtc` go from 60 to 70 with libwebrtc, and stay at 57 with `rtc`.
 
 `rtc-turn`, which `rtc` already depends on, has a TURN server without sockets. The tests of the crate give it sockets on this machine and count every datagram. It can pretend that clients are behind a NAT. Nothing is installed, and no public server is used.
 
@@ -52,10 +54,6 @@ The same checks ran in pages of a full build, headless on Linux x86_64:
 The default build was measured before and after both entries. It passes 103 pages each time, gains the same two assertions and loses none.
 
 `RTCPeerConnection-onicecandidateerror.https.html` fails until `addTrack()` works. After that, its first case will still fail, because it expects an address whenever the port is not 0, and both are null here. The second case lists four servers. A page with the same servers but a data channel got exactly the URLs that it expects.
-
-## Landing
-
-`rtclibplatforms` still applies after these entries. `rtctransceivers` and `rtclocaltracks` do not, because they also follow `rtcdtlsrole` and add lines in the same places. Whichever lands second needs a rebase and `lands_after`. Most conflicts are import lists and declarations next to each other. In `libwebrtc/driver.rs`, keep the longer version of the gathering state event, which notices when no candidate was found.
 
 ## What `rtc` would need
 
