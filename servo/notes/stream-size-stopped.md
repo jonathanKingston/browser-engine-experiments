@@ -40,3 +40,15 @@ These use `Error::to_jsval`, whose assertion `workerstopped` and `windowstopped`
 They need no further change.
 
 `enqueue` has a second assertion, after `enqueue_value_with_size` rejects a size such as `NaN`. No run reached it without an exception: 0 of 25 on each of the unpatched pin, `rtcdatachannels` and `streamstopped`. The check runs no script, and the `RangeError` is set just before the assertion. It is unchanged.
+
+## Comparison
+
+The saved pair is the first of two rounds over 2,135 pages: streams, fetch, workers, service workers, compression, encoding streams and Blob streams. It ran `windowstopped`, then `streamstopped`. The second round reversed the order. `windowstopped` passed 1,537 and 1,534 pages, and `streamstopped` passed 1,538 both times.
+
+No assertion was lost in both rounds. The saved pair lists 19 lost assertions, on `element-script.sub.html` and `element-meta-refresh.https.optional.sub.html`. Both pages timed out part way in that run and passed in full in the other five. The 16 pages that varied ran four more times on each build. The gains in the pair are also noise. `stale-css.html` passed 5 of 6 runs before and 3 of 6 after, and it fails now and then on both builds.
+
+Three pages recorded `CRASH` before the patch and one after. None logged a panic, and all of them ran again without a crash. The kernel killed a `windowstopped` process for memory in each round.
+
+`streams/readable-streams/bad-strategies.any.js` covers a `size()` callback that throws and one that returns an invalid size. It passes in a window and in all three kinds of worker on both builds.
+
+The container had no IPv6, so the runs left out the WebTransport server, and `fetch/local-network-access/webtransport.tentative.https.html` was not run. The rooting lint reports no errors.
