@@ -1,0 +1,453 @@
+Subject: [PATCH] servo: Use every line of an inline box as a containing block
+
+diff --git a/components/layout/display_list/paint_traversal.rs b/components/layout/display_list/paint_traversal.rs
+index 9fd222be9c309222b0505eeb6971963f9a8f9d65..d4b54e9074d1bd14607a6bca236e28213ab53d6b 100644
+--- a/components/layout/display_list/paint_traversal.rs
++++ b/components/layout/display_list/paint_traversal.rs
+@@ -463,9 +463,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
+                 self.handler.visit_text(state, line_box_rect, text_fragment);
+             },
+             Fragment::AbsoluteOrFixedPositionedPlaceholder(..) | Fragment::Float(..) => {},
+-            Fragment::Positioning(..) => {
+-                unreachable!("Unexpected direct descendant PositioningContext of inline.")
+-            },
++            // In an inline box, these only have absolutes from its earlier lines, which are
++            // painted at their placeholders.
++            Fragment::Positioning(..) => {},
+             Fragment::Image(..) | Fragment::IFrame(..) => {
+                 unreachable!("Unexpected replaced content direct descendant of inline.")
+             },
+diff --git a/components/layout/flow/inline/inline_box.rs b/components/layout/flow/inline/inline_box.rs
+index b315083515ecc15d29a036a632f5fdfa313d1c18..c31bc3b3839b4ac7da1d0ac3ed53dde2de63dd20 100644
+--- a/components/layout/flow/inline/inline_box.rs
++++ b/components/layout/flow/inline/inline_box.rs
+@@ -270,6 +270,9 @@ pub(super) struct InlineBoxContainerState {
+     /// the inline box is pending during the line layout phase of inline layout.
+     pub leading_edge_on_current_line: Cell<bool>,
+ 
++    /// Whether the line that is laid out is the last one with a part of the inline box.
++    pub ends_on_current_line: Cell<bool>,
++
+     /// True if the writing direction of this inline box is reversed from that of
+     /// the containing inline formatting context.
+     pub writing_direction_reversed: bool,
+@@ -301,6 +304,7 @@ impl InlineBoxContainerState {
+             base_fragment_info: inline_box.base.base_fragment_info,
+             pbm,
+             leading_edge_on_current_line: Cell::new(false),
++            ends_on_current_line: Cell::new(false),
+             writing_direction_reversed,
+         }
+     }
+diff --git a/components/layout/flow/inline/line.rs b/components/layout/flow/inline/line.rs
+index 407d0d9edf23e71c30a5e1cd281ab33587dfabc3..fd8dee5a6760799b8d18f178aa35facedcdbf481 100644
+--- a/components/layout/flow/inline/line.rs
++++ b/components/layout/flow/inline/line.rs
+@@ -30,7 +30,8 @@ use crate::containing_block::ContainingBlock;
+ use crate::flow::inline::text_run::{FontAndScriptInfo, SharedTextRunData};
+ use crate::fragment_tree::{
+     BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, FragmentAndLogicalRect,
+-    FragmentChildren, FragmentFlags, PhysicalBoxSides, TextFragment, WithLogicalRect,
++    FragmentChildren, FragmentFlags, PhysicalBoxSides, PositioningFragment, TextFragment,
++    WithLogicalRect,
+ };
+ use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalSize};
+ use crate::positioned::{
+@@ -559,6 +560,12 @@ impl LineItemLayout<'_, '_> {
+     }
+ 
+     pub(super) fn layout(&mut self, line_items: Vec<LineItem>) -> Vec<FragmentAndLogicalRect> {
++        for item in &line_items {
++            if let LineItem::InlineEndBoxPaddingBorderMargin(state) = item {
++                state.ends_on_current_line.set(true);
++            }
++        }
++
+         let line_item_iterator = self.reorder_line_items_for_bidi(line_items);
+         for item in line_item_iterator.into_iter().by_ref() {
+             // When preparing to lay out a new line item, start and end inline boxes, so that the current
+@@ -693,6 +700,107 @@ impl LineItemLayout<'_, '_> {
+         self.state_stack.push(outer_state);
+     }
+ 
++    /// Lay out the absolutes in an inline box that establishes their containing block. The box
++    /// can be on more than one line. Its containing block then starts at the start of the first
++    /// fragment and ends at the end of the last one, so the absolutes on earlier lines have to
++    /// wait for the last fragment. If the given fragment isn't that one, return the absolutes
++    /// that have to wait.
++    ///
++    /// <https://drafts.csswg.org/css-position-3/#def-cb>
++    fn layout_absolutes_in_inline_box(
++        &mut self,
++        state: &InlineBoxContainerState,
++        content_rect_in_ifc: &LogicalRect<Au>,
++        padding: &LogicalSides<Au>,
++        positioning_context: &mut PositioningContext,
++        fragment: &mut BoxFragment,
++    ) -> Option<PositioningContext> {
++        let layout_context = self.layout.layout_context;
++        let writing_mode = self.containing_block().style.writing_mode;
++        let padding_rect = content_rect_in_ifc.inflate(padding);
++        let Some(tag) = state.base_fragment_info.tag else {
++            positioning_context.layout_collected_children(layout_context, fragment);
++            return None;
++        };
++
++        if !state.ends_on_current_line.get() {
++            self.layout
++                .split_containing_blocks
++                .entry(tag)
++                .or_insert_with(|| SplitContainingBlock {
++                    start_corner: padding_rect.start_corner,
++                    waiting: Vec::new(),
++                });
++            return Some(mem::take(positioning_context));
++        }
++
++        let Some(split) = self.layout.split_containing_blocks.get_mut(&tag) else {
++            positioning_context.layout_collected_children(layout_context, fragment);
++            return None;
++        };
++        let start_corner = split.start_corner;
++        let end_corner = padding_rect.start_corner + padding_rect.size;
++        let containing_block_rect_in = |content_rect: &LogicalRect<Au>| {
++            LogicalRect {
++                start_corner: start_corner - content_rect.start_corner,
++                size: LogicalVec2 {
++                    inline: (end_corner.inline - start_corner.inline).max(Au::zero()),
++                    block: (end_corner.block - start_corner.block).max(Au::zero()),
++                },
++            }
++            .to_physical(writing_mode, content_rect.size)
++        };
++
++        let waiting = mem::take(&mut split.waiting);
++        let mut children = mem::take(&mut fragment.children);
++        positioning_context.layout_collected_children_into(
++            layout_context,
++            fragment,
++            Some(containing_block_rect_in(content_rect_in_ifc)),
++            &mut children,
++        );
++
++        // The position of an absolute is relative to the fragment with its placeholder.
++        for mut earlier in waiting {
++            let mut earlier_children = earlier.fragment.children.clone();
++            let old_length = earlier_children.len();
++            earlier.positioning_context.layout_collected_children_into(
++                layout_context,
++                &earlier.fragment,
++                Some(containing_block_rect_in(&earlier.content_rect_in_ifc)),
++                &mut earlier_children,
++            );
++            let rect = LogicalRect {
++                start_corner: earlier.content_rect_in_ifc.start_corner -
++                    content_rect_in_ifc.start_corner,
++                size: earlier.content_rect_in_ifc.size,
++            };
++            let absolutes = earlier_children.split_off(old_length);
++            if !absolutes.is_empty() {
++                let positioning_fragment =
++                    PositioningFragment::new_anonymous_with_physical_children(
++                        fragment.style().clone(),
++                        rect.size.to_physical_size(writing_mode),
++                        absolutes,
++                    );
++                positioning_fragment
++                    .base
++                    .set_rect(rect.to_physical(writing_mode, content_rect_in_ifc.size));
++                children.push(Fragment::Positioning(positioning_fragment));
++            }
++            earlier
++                .positioning_context
++                .adjust_static_position_of_hoisted_fragments(
++                    &rect,
++                    writing_mode,
++                    PositioningContextLength::zero(),
++                );
++            positioning_context.append(earlier.positioning_context);
++        }
++        fragment.children = children;
++        None
++    }
++
+     fn end_inline_box(&mut self) {
+         let outer_state = self.state_stack.pop().expect("Ended unknown inline box");
+         let inner_state = std::mem::replace(&mut self.current_state, outer_state);
+@@ -700,7 +808,7 @@ impl LineItemLayout<'_, '_> {
+ 
+         let identifier = inner_state.identifier.expect("Ended unknown inline box");
+         let inline_box_state =
+-            &*self.layout.inline_box_states[identifier.index_in_inline_boxes as usize];
++            &*self.layout.inline_box_states[identifier.index_in_inline_boxes as usize].clone();
+         let inline_box = self.layout.ifc.inline_boxes.get(&identifier);
+         let inline_box = &*(inline_box.borrow());
+ 
+@@ -770,10 +878,24 @@ impl LineItemLayout<'_, '_> {
+             fragment.base.flags.insert(FragmentFlags::DO_NOT_PAINT);
+         }
+ 
++        let content_rect_in_ifc = LogicalRect {
++            start_corner: LogicalVec2 {
++                inline: inner_state.content_box_offset_in_line.inline,
++                block: inner_state.content_box_offset_in_line.block +
++                    self.line_metrics.block_start_offset,
++            },
++            size: content_size,
++        };
++        let mut absolutes_for_last_fragment = None;
+         match inner_state.positioning_context_or_start_offset_in_parent {
+             Either::Left(mut positioning_context) => {
+-                positioning_context
+-                    .layout_collected_children(self.layout.layout_context, &mut fragment);
++                absolutes_for_last_fragment = self.layout_absolutes_in_inline_box(
++                    inline_box_state,
++                    &content_rect_in_ifc,
++                    &padding,
++                    &mut positioning_context,
++                    &mut fragment,
++                );
+                 positioning_context.adjust_static_position_of_hoisted_fragments(
+                     &content_rect,
+                     containing_block_writing_mode,
+@@ -794,7 +916,22 @@ impl LineItemLayout<'_, '_> {
+ 
+         self.current_state.inline_advance += inner_state.inline_advance + pbm_sums.inline_sum();
+ 
+-        let fragment = Fragment::Box(Arc::new(fragment));
++        let fragment = Arc::new(fragment);
++        if let Some(positioning_context) = absolutes_for_last_fragment &&
++            !positioning_context.is_empty() &&
++            let Some(split) = inline_box_state
++                .base_fragment_info
++                .tag
++                .and_then(|tag| self.layout.split_containing_blocks.get_mut(&tag))
++        {
++            split.waiting.push(WaitingAbsolutes {
++                positioning_context,
++                fragment: fragment.clone(),
++                content_rect_in_ifc,
++            });
++        }
++
++        let fragment = Fragment::Box(fragment);
+         inline_box.add_fragment(fragment.clone());
+         self.current_state
+             .fragments_and_logical_rect
+@@ -1337,6 +1474,22 @@ pub(super) struct BlockLevelLineItem {
+     pub positioning_context: PositioningContext,
+ }
+ 
++/// An inline box on more than one line that establishes a containing block for absolutes, while
++/// laying out these lines. The coordinates are relative to the inline formatting context.
++pub(super) struct SplitContainingBlock {
++    /// The start corner of the padding box of the first fragment.
++    start_corner: LogicalVec2<Au>,
++    /// The absolutes that wait for the last fragment.
++    waiting: Vec<WaitingAbsolutes>,
++}
++
++struct WaitingAbsolutes {
++    positioning_context: PositioningContext,
++    /// The fragment that they are in.
++    fragment: Arc<BoxFragment>,
++    content_rect_in_ifc: LogicalRect<Au>,
++}
++
+ impl BlockLevelLineItem {
+     /// The area of [`LineItemLayout::block_level_area`], relative to the line.
+     fn area_for_inline_boxes(
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 8c9f0a2b653991aab63c5be68b9e07987a42a3c8..3757015b940309c45e648c5ef8a124599ba52e0f 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -104,9 +104,10 @@ use inline_box::{InlineBox, InlineBoxContainerState, InlineBoxIdentifier, Inline
+ use layout_api::LayoutNode;
+ use line::{
+     AbsolutelyPositionedLineItem, AtomicLineItem, BlockLevelLineItem, FloatLineItem, LineItem,
+-    TextRunLineItem,
++    SplitContainingBlock, TextRunLineItem,
+ };
+ use malloc_size_of_derive::MallocSizeOf;
++use rustc_hash::FxHashMap;
+ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
+@@ -148,7 +149,7 @@ use crate::flow::{
+ };
+ use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
+ use crate::fragment_tree::{
+-    CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
++    CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment, Tag,
+     WithLogicalRect,
+ };
+ use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
+@@ -1164,6 +1165,9 @@ struct InlineFormattingContextLayout<'layout_data> {
+     /// Whether block-level boxes inside this inline formatting context should ignore their
+     /// margins for the purpose of stretching in the block axis.
+     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
++
++    /// The inline boxes on more than one line that establish a containing block for absolutes.
++    split_containing_blocks: FxHashMap<Tag, SplitContainingBlock>,
+ }
+ 
+ impl InlineFormattingContext {
+@@ -1540,6 +1544,13 @@ impl InlineFormattingContextLayout<'_> {
+ 
+         let start_positioning_context_length = self.positioning_context.len();
+ 
++        // The end of these boxes may not be on any line, for example when clamping lines.
++        if line_end == LineEnd::Last {
++            for inline_box_state in &self.inline_box_state_stack {
++                inline_box_state.ends_on_current_line.set(true);
++            }
++        }
++
+         let fragments = LineItemLayout::layout_line_items(
+             self,
+             line_to_layout.line_items,
+@@ -2665,6 +2676,7 @@ impl InlineFormattingContext {
+             white_space_collapse: style_text.white_space_collapse,
+             text_wrap_mode: style_text.text_wrap_mode,
+             ignore_block_margins_for_stretch,
++            split_containing_blocks: Default::default(),
+         };
+ 
+         let mut start = 0;
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index 1f0775295ddb613b87b75e9ba58e3a4018f80408..44e467e0b73d7893938a7691950fba14ffb79ee9 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -99,6 +99,22 @@ impl PositioningFragment {
+         )
+     }
+ 
++    /// Like [`PositioningFragment::new_anonymous`], but with children that already have their
++    /// physical position in it.
++    pub(crate) fn new_anonymous_with_physical_children(
++        style: ServoArc<ComputedValues>,
++        content_size: PhysicalSize<Au>,
++        children: Vec<Fragment>,
++    ) -> Arc<Self> {
++        Self::new_with_base_fragment_info(
++            BaseFragmentInfo::anonymous(),
++            style,
++            content_size,
++            children,
++            None,
++        )
++    }
++
+     pub fn new_empty(
+         base_fragment_info: BaseFragmentInfo,
+         content_size: PhysicalSize<Au>,
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index 424ce8608208a90303b62b07518c35ed9a08f468..902b935213471c60f50b7b0bd1e0f23eef1f9496 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -385,6 +385,23 @@ impl PositioningContext {
+         &mut self,
+         layout_context: &LayoutContext,
+         new_fragment: &mut BoxFragment,
++    ) {
++        // The children are moved out and then replaced later so that they can be borrowed mutably
++        // while a reference to the fragment is passed to `layout_many`.
++        let mut children = std::mem::take(&mut new_fragment.children);
++        self.layout_collected_children_into(layout_context, new_fragment, None, &mut children);
++        new_fragment.children = children;
++    }
++
++    /// Like [`PositioningContext::layout_collected_children()`], but add the new fragments to
++    /// `children`. If the containing block isn't only the given [`BoxFragment`], this also needs
++    /// its rectangle relative to the content box of that fragment.
++    pub(crate) fn layout_collected_children_into(
++        &mut self,
++        layout_context: &LayoutContext,
++        new_fragment: &BoxFragment,
++        containing_block_rect: Option<PhysicalRect<Au>>,
++        children: &mut Vec<Fragment>,
+     ) {
+         if self.absolutes.is_empty() {
+             return;
+@@ -411,10 +428,6 @@ impl PositioningContext {
+             &mut fixed_position_boxes_to_hoist,
+         );
+ 
+-        // The children are moved out and then replaced later so that it can be borrowed mutably
+-        // while a reference to the fragment is passed to `layout_many`.
+-        let mut children = std::mem::take(&mut new_fragment.children);
+-
+         // Laying out a `position: absolute` child (which only establishes a containing block for
+         // `position: absolute` descendants) can result in more `position: fixed` descendants
+         // collecting in `self.absolutes`. We need to loop here in order to keep either laying them
+@@ -424,9 +437,9 @@ impl PositioningContext {
+             HoistedAbsolutelyPositionedBox::layout_many(
+                 layout_context,
+                 std::mem::take(&mut boxes_to_layout),
+-                &mut children,
++                children,
+                 &mut self.absolutes,
+-                &AbsoluteContainingBlock::Fragment(new_fragment),
++                &AbsoluteContainingBlock::Fragment(new_fragment, containing_block_rect),
+             );
+ 
+             self.take_boxes_for_fragment(
+@@ -436,9 +449,6 @@ impl PositioningContext {
+             );
+         }
+ 
+-        // Replace the children as they were temporarily removed to satisfy the borrow checker.
+-        new_fragment.children = children;
+-
+         // We replace here instead of simply preserving these in `take_boxes_for_fragment`
+         // so that we don't have to continually re-iterate over them when laying out in the
+         // loop above.
+@@ -1503,14 +1513,16 @@ impl LayoutRootLayoutInputs {
+ }
+ 
+ enum AbsoluteContainingBlock<'a> {
+-    Fragment(&'a BoxFragment),
++    /// A fragment, and the rectangle of the containing block if that isn't only this fragment.
++    Fragment(&'a BoxFragment, Option<PhysicalRect<Au>>),
+     InitialContainingBlock(PhysicalSize<Au>, &'a ServoArc<ComputedValues>),
+ }
+ 
+ impl<'a> AbsoluteContainingBlock<'a> {
+     fn rect_for_item(&self, item_style: &ComputedValues) -> PhysicalRect<Au> {
+         match self {
+-            AbsoluteContainingBlock::Fragment(box_fragment) => {
++            AbsoluteContainingBlock::Fragment(_, Some(rect)) => *rect,
++            AbsoluteContainingBlock::Fragment(box_fragment, None) => {
+                 box_fragment.containing_block_rect_for_absolute(item_style)
+             },
+             AbsoluteContainingBlock::InitialContainingBlock(size, _) => {
+@@ -1521,14 +1533,14 @@ impl<'a> AbsoluteContainingBlock<'a> {
+ 
+     fn content_box_size(&self) -> PhysicalSize<Au> {
+         match self {
+-            AbsoluteContainingBlock::Fragment(box_fragment) => box_fragment.content_rect().size,
++            AbsoluteContainingBlock::Fragment(box_fragment, _) => box_fragment.content_rect().size,
+             AbsoluteContainingBlock::InitialContainingBlock(size, ..) => *size,
+         }
+     }
+ 
+     fn style(&self) -> RefOrAtomicRef<'_, ServoArc<ComputedValues>> {
+         match self {
+-            AbsoluteContainingBlock::Fragment(box_fragment) => {
++            AbsoluteContainingBlock::Fragment(box_fragment, _) => {
+                 RefOrAtomicRef::AtomicRef(box_fragment.style())
+             },
+             AbsoluteContainingBlock::InitialContainingBlock(_, style) => {
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index 85dfc2028ad7f1d0857a20fec5949b5e79946836..b51e17e0071dbfa8fa5f1d8877ad8cbfbaa3e8db 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -390,7 +390,7 @@ impl<'a> AnchorMap<'a> {
+         // block is outside the set of acceptable implicit anchors.
+         // <https://drafts.csswg.org/css-anchor-position-1/#acceptable-anchor-element>
+         // An ancestor takes precedence over later descendants with the same name.
+-        if let AbsoluteContainingBlock::Fragment(fragment) = cb &&
++        if let AbsoluteContainingBlock::Fragment(fragment, _) = cb &&
+             let Some(tag) = fragment.base.tag
+         {
+             let style = fragment.style();
