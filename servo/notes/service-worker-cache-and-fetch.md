@@ -25,7 +25,7 @@ The WebTransport server that the runner now starts needs IPv6, which this machin
 
 ## Remaining losses
 
-Navigations did not reach a service worker before these stages, so the network answered them and some tests passed without the feature they name.
+Navigations did not reach a service worker before these stages, so the network answered them and some tests passed without the feature they name. [Stages 1065–1077](service-worker-streams-and-preload.md) add navigation preload, and all five lost pages pass again.
 
 * 73 assertions on seven pages need navigation preload: `navigation-headers`, `navigation-sets-cookie`, `same-site-cookies`, and `chunked-encoding`, `content-encoding`, `samesite-cookies` and `samesite-iframe` under `navigation-preload`. These include all five lost pages. In the first three, the preload case stops the page, so the cases after it do not run.
 * Two need the Clients API: `controlled-iframe-postMessage.https.html` and the last case of `navigation-redirect.https.html?client`. Before, their frames loaded from the network.
@@ -33,4 +33,4 @@ Navigations did not reach a service worker before these stages, so the network a
 
 ## Request bodies
 
-`workerfetchbody` sends a request with a body to the network without asking the worker. The worker cannot see the body yet, so `respondWith(fetch(event.request))` sent a form submission without its data. The cost is that a worker cannot answer a POST itself. On the build without this patch, `fetch-response-xhr.https.html`, `invalid-blobtype.https.html` and `invalid-header.https.html` pass. Drop it once the worker can read request bodies.
+`workerfetchbody` sends a request with a body to the network without asking the worker. The worker cannot see the body yet, so `respondWith(fetch(event.request))` sent a form submission without its data. The cost is that a worker cannot answer a POST itself. On the build without this patch, `fetch-response-xhr.https.html`, `invalid-blobtype.https.html` and `invalid-header.https.html` pass. Stage 1077 replaces it: [the worker can read request bodies](service-worker-streams-and-preload.md).
