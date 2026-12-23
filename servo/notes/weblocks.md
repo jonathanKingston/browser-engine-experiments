@@ -36,7 +36,7 @@ These results are not counted:
 | `bfcache/contention.https.window.html`, three `context=shared-worker` variants | Chrome and Firefox evict a cached page when another page wants a lock its shared worker holds. Servo keeps the page. Never keeping such a page would lose `bfcache/sharedworker-multiple.tentative.https.html`. |
 | `bfcache/held.tentative.https.html`, `bfcache/release-across-thread.tentative.https.html` | They expect a page that holds a lock to be kept and evicted only on contention. Firefox fails both. |
 | `clientids.https.html` | Needs the service worker and the lock manager to report the same client ID. Each has its own. Chrome fails it too. |
-| `partitioned-web-locks.tentative.https.html` | Servo's storage keys are not partitioned by top-level site. Chrome and Firefox pass it. |
+| `partitioned-web-locks.tentative.https.html` | Servo's storage keys are not partitioned by top-level site. Chrome and Firefox pass it. [What it still needs](storage-partitioning.md#stores-that-should-follow) once the pending keys land. |
 | `storage-buckets.tentative.https.any.*`, four variants | Servo has no storage buckets. No browser passes them. |
 
 ## Checks outside WPT

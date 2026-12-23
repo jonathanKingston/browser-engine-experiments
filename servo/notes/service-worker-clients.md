@@ -21,7 +21,7 @@ Every gained page ran three more times on each build, with a new browser every t
 ## Still failing
 
 * `claim-shared-worker-fetch`, `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker`, `clients-matchall-client-types` and `clients-matchall-include-uncontrolled` need workers to be clients too. The pending [interception patches](service-worker-interception.md) let service workers control them. They must then be listed here.
-* `partitioned`, `partitioned-claim` and `partitioned-getRegistrations` need storage partitioned by top-level site.
+* `partitioned`, `partitioned-claim` and `partitioned-getRegistrations` need storage partitioned by top-level site. They pass with the pending [`partitionedworkers`](storage-partitioning.md).
 * `openWindow()`, `focus()` and `navigate()` always reject, and `ancestorOrigins` is missing.
 * A page reached through a cross-origin redirect is not listed, because the constellation still checks the first URL of the navigation.
 * A window opened with `noopener` is reported as `auxiliary`.

@@ -1,0 +1,57 @@
+# Storage partitioned by top-level site
+
+`storagekeymove` to `partitionedcaches` give a cross-site frame its own service workers, shared workers and caches for each top-level site. They are pending, and apply after `weblocksnames`.
+
+These five pages fail on `weblocksnames` and pass with all six entries, in one run each with a new browser per page: `cache-storage/cross-partition.https.tentative.html`, and `partitioned`, `partitioned-claim`, `partitioned-getRegistrations` and `partitioned-matchAll` under `service-workers/service-worker/`. A local page with 14 checks of redirects, inherited and sandboxed documents and workers goes from 5 passes to 14.
+
+A wider comparison for regressions, repeated runs, the unit tests, the lint and a build without the cache entries are still to come.
+
+## The storage key
+
+A storage key is an origin and, for some documents, the top-level site. The site is there if the document or any of its ancestors is not same-site with the top-level document, as in Chrome. So a page of `a.com` inside `b.com` inside `a.com` does not share storage with `a.com` itself. An auxiliary window is its own top level.
+
+The constellation records the ancestors of a pipeline when it creates it. Whether the document itself is same-site with them depends on its origin, so that is decided when the key is needed, after redirects. A document with an opaque origin has no key. A frame whose top-level document has an opaque origin gets a key that nothing else shares.
+
+* **Dedicated workers** use the key of their document, and so do workers nested in them.
+* **Shared workers** use the key of the document that started them. Each key has its own manager, so frames under different sites never connect to the same worker. Web Locks, `BroadcastChannel` and the other stores in such a worker still go by origin.
+* **Service workers** use the key they were registered with.
+
+Data on disk stays where it is. A key without a site has the same name in the registry as before, and service worker registrations and cache contents are only kept in memory.
+
+`compat_storage_partitioning_enabled` turns the partitioning off. Cache Storage requests go through the constellation either way.
+
+## Who decides the key
+
+Script used to send Cache Storage requests to the storage thread with an origin of its choice. The constellation now gives each content process a channel of its own, checks that the pipeline in a request belongs to that process, and works out the key itself. Shared and service workers can outlive their document, so their channel is bound to their key when they start. A request for another origin is refused.
+
+Two things are weaker than that:
+
+* **Navigations and worker scripts.** Script starts these fetches, and tells net which ancestors the new document or worker has. The constellation's own record would not help, because net can't tell which process sent a request. A compromised content process could name any origin and any ancestors, and read what that site's service worker answers to a navigation or a worker script. It could already do so for any origin. Now it can also choose the partition. It can't reach the caches or clients that way.
+* **The registry.** Content processes still ask it for storage by key, because IndexedDB does. It holds the names of caches, not their contents. A compromised process could create or delete such names for another key.
+
+A `Cache` object keeps a channel to its own cache. It only comes from opening that cache, and has no name or number that script could guess.
+
+The constellation can't tell that a response made its document's origin opaque through CSP `sandbox`. Script refuses storage to such a document before asking.
+
+## Stores that should follow
+
+| Store | What it needs | Pages that Chrome and Firefox pass |
+|---|---|---|
+| IndexedDB | Script talks to its thread directly, with an origin. It needs the same route through the constellation first. The registry already takes keys | `IndexedDB/idb-partitioned-basic.sub.html` |
+| `localStorage` and `sessionStorage` | The same. Storage events must also go by key | `localstorage-basic-partitioned`, `sessionStorage-basic-partitioned`, `localstorage-about-blank-3P-iframe-opens-3P-window.partitioned` |
+| `BroadcastChannel` | The constellation already routes the messages, and keeps the channels by origin | `webmessaging/broadcastchannel/cross-partition.https.tentative.html` |
+| Web Locks | The connection request has to name a pipeline, as cache requests do now. The lock thread already uses `StorageKey` | `web-locks/partitioned-web-locks.tentative.https.html` |
+| `navigator.storage` | The connection already gets its key from the constellation. Estimates should change together with IndexedDB, or a frame would be told about the wrong data | None. Chrome alone passes the three `partitioned-estimate-usage-details` pages |
+| Private file system, [#292](https://github.com/jonathanKingston/browser-engine-experiments/pull/292) | It uses the `navigator.storage` connection, so it follows with that | None |
+
+I would do `BroadcastChannel` and Web Locks first, as they are small and keep nothing on disk. IndexedDB and web storage need a decision about data that third-party frames have already saved: it stays with the first party, so those frames start empty.
+
+## Storage Access API
+
+[`storageaccess`](storage-access.md) treats every pair of sites as allowed, since Servo withholds nothing. `hasStorageAccess()` is about unpartitioned cookies, which these patches leave alone, so its answer stays right. It does not give a frame the first party's caches or service workers, and neither does `requestStorageAccess()` without arguments. Chrome's `requestStorageAccess({caches: true})` returns a handle with the unpartitioned storage. With these patches the constellation could hand out a cache channel bound to the key without a site, once it has checked the permission itself.
+
+## Not done
+
+* **Partitioned cookies** (`partitioned-cookies.tentative.https.html`, Chrome only). Servo's cookie jar ignores `Partitioned`. It would need a partition for each cookie, the top-level site in every request, `document.cookie` and `CookieStore` call, and credentialless frames, which the page also uses.
+* **Storage Buckets** (`cache-storage-buckets`, four pages, Chrome only). It is a new API: a manager with `open()`, `keys()` and `delete()`, and a bucket object with its own `caches`, `indexedDB`, `getDirectory()`, estimates and expiry. The registry allows one bucket for each origin, so its database also needs a migration. The four pages only use `caches`, which could come first.
+* **Credentialless frames** (`html/anonymous-iframe`, Chrome only) need a key that lasts as long as their page.

@@ -27,6 +27,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | 1267 `styleerrorevent` | HTML: a `<style>` element whose contents a policy blocks gets no event | Fires `error` at it | Other browsers and WPT | `compat_style_error_event_enabled` |
 | 1274 `javascripturltarget` | [CSP](https://www.w3.org/TR/CSP/#should-block-navigation-request): only the policies of the document that started the navigation apply to a `javascript:` URL | Also checks the policies of the document it runs in | Chrome and Safari do, and WPT tests it. See [whatwg/html#4651](https://github.com/whatwg/html/issues/4651) | `compat_javascript_url_target_policy_enabled` |
 | 1266 `prefetchpolicy` | [CSP](https://www.w3.org/TR/CSP/#does-resource-hint-violate-policy): the source list of `default-src` cannot allow a prefetch | Lets it | `default-src 'self'` would otherwise block every prefetch. WPT expects otherwise | `compat_prefetch_default_src_enabled` |
+| Pending `storagekeysites`, used by `partitionedsharedworkers`, `partitionedworkers` and `partitionedcaches` | [Storage](https://storage.spec.whatwg.org/#storage-keys): a storage key is the origin alone, which is expected to change | Adds the top-level site if the document or an ancestor is cross-site | Chrome and Firefox do, and WPT tests it | `compat_storage_partitioning_enabled` |
 
 `compatcsp` adds the preferences for `styleerrorevent`, `javascripturltarget` and `prefetchpolicy`. Turning them off was checked with small pages, not with WPT. `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
@@ -35,6 +36,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 `compatworkers` adds the service worker, `blob:` and credential ones. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build ([results](../results/focused/compatworkers.json.gz)). With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
 
 `blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
+
+`storagekeysites` adds the partitioning one. With it off, a local page of 14 checks gives the results of the build without these patches. The `/service-workers/` pages have not been run that way yet.
 
 ## Without a preference yet
 
