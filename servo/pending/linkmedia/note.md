@@ -1,0 +1,1 @@
+**Apply a `media` attribute that changes while a style sheet loads.** The sheet kept the media list from the start of its request. Angular’s production build loads its main sheet as `media="print"` and changes it from script. [Causes and measurements](notes/library-trial.md#first-patches).
