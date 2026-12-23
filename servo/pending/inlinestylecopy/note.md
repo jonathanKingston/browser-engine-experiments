@@ -1,1 +1,0 @@
-**Copy an inline style before changing it if another element shares it.** Two elements with equal inline styles can share one computed style, and with it the rules of the first. Script then changed the first element’s inline style in place, so the second lost its own the next time it was restyled. In upstream Servo too. See the [inline style note](notes/inline-style-sharing.md).

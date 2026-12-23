@@ -1,1 +1,0 @@
-**Leave markers out of the object bounding box.** Clip paths, masks and filters with `objectBoundingBox` units use the shape alone. The layer bounds still include the markers so they are painted in full. Drop when resvg makes the same distinction.

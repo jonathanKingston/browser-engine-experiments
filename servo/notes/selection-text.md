@@ -2,7 +2,7 @@
 
 `Selection.toString()` joined the text of the selected nodes, so copying `<p>line 1</p><p>line 2</p>` gave `line 1line 2`. It now gives `line 1`, a blank line, then `line 2`. Copying, cutting and dragging a selection use the same text.
 
-Three pending entries share one comparison, saved with `selectionspaces`:
+Three patches share one comparison, saved with `selectionspaces`:
 
 | Entry | Change |
 |---|---|

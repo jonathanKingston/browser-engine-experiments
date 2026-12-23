@@ -72,7 +72,7 @@ Each cause has a page without a library in `servo/libraries/reduced.py`. Every p
 | Cause | Seen in | WPT | Fix |
 | --- | --- | --- | --- |
 | Hiding an element leaves its box behind if the page has a numbered list or a CSS counter. `offsetWidth` keeps the old size. The counter pass from stage `counters` stops at a hidden element before it marks the path to it. | jQuery `toggle()`, `:visible` and `:hidden` (4 tests) | None found | `counterhidden` in [#325](https://github.com/jonathanKingston/browser-engine-experiments/pull/325). It works. |
-| `SVGSVGElement` has `createSVGPoint` since stage `svgfactory` but no `getScreenCTM`. Charting code checks for the first and then calls the second. | Speedometer `React-Stockcharts-SVG` | `svg/types/scripted/SVGGraphicsElement.getScreenCTM.html`, not on the list | `servo/pending/svgctm` on `main`. It works. |
+| `SVGSVGElement` has `createSVGPoint` since stage `svgfactory` but no `getScreenCTM`. Charting code checks for the first and then calls the second. | Speedometer `React-Stockcharts-SVG` | `svg/types/scripted/SVGGraphicsElement.getScreenCTM.html`, not on the list | `svgctm`, stage 1301. It works. |
 
 ### Gaps that affect all or most libraries
 
@@ -112,7 +112,7 @@ All 20 causes are here. Each item is done when its pages in `reduced.py` pass, a
 First, land the four fixes that are waiting. They work, as [the check below](#check-of-the-waiting-fixes) shows:
 
 1. **Hidden elements beside a counter.** `counterhidden` in #325. Our regression. Pages: `hide-block-beside-counter`, `hide-block-without-counter`. Needs a WPT page.
-2. **`getScreenCTM`.** `servo/pending/svgctm` on `main`. Our regression. Page: `svg-point-has-ctm`.
+2. **`getScreenCTM`.** Fixed by `svgctm`. Our regression. Page: `svg-point-has-ctm`.
 3. **Radio buttons and arrow keys.** `radioarrows` in #311. Page: `radio-arrow-key`.
 4. **Documents in `<frame>`.** `framenavigable` in #311. Page: `frame-document`.
 
@@ -120,7 +120,7 @@ Then the gaps that nobody has claimed, starting with those that break navigation
 
 5. **`popstate` after a reload.** Patched by `popstate`. `History::activate_state` fires the event only if the state ID changed. After a reload both IDs are empty for an entry with a null state. #360 does not change this. Page: `popstate-after-reload`. Needs a WPT page.
 6. **Stylesheets whose `media` changes while they load.** Patched by `linkmedia`. Angular’s default production build loses its main stylesheet. Page: `media-changed-while-loading`. Needs a WPT page.
-7. **`Range.getClientRects()` inside one text node.** Patched by `rangerects`. CodeMirror stops with an error. Page: `range-text-rect`.
+7. **`Range.getClientRects()` inside one text node.** Patched by `rangetextrects`. CodeMirror stops with an error. Page: `range-text-rect`.
 8. **`adoptedStyleSheets`.** Claimed by `adoptedstylesheets` (#432) in `servo/pending`. Not yet checked with our page. Page: `adopted-stylesheets`.
 9. **Number and range inputs with the keyboard.** Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
 10. **Closed `<select>` with the keyboard.** Pages: `select-type-letters`, `select-arrow-key`. Needs a WPT page.
@@ -181,7 +181,7 @@ A step fails if it fails three times in a row. The reduced pages, the two Speedo
 
 * **`popstate`:** the constellation only tells a document about a traversal that changes its entry, so the event now fires each time. We compared 18 sequences of loading, pushing, replacing, reloading and moving through history with Chromium, three of them in a frame. A first load or a plain reload fires no event. Only `history.state` right after a reload differs (item 20).
 * **`linkmedia`:** the sheet takes the current `media` attribute when it finishes loading. Twenty-three cases match Chromium. They change, remove or empty the attribute during and after the load, change `href` too, move or remove the link, or fail to load. This gap and the `popstate` one are also in the unpatched pin.
-* **`rangerects`:** ranges now have rectangles for selected text, and for selected elements whose parent is not selected. Ranges over elements used to include everything after the range. Three differences from Chromium remain:
+* **`rangetextrects`:** ranges now have rectangles for selected text, and for selected elements whose parent is not selected. Ranges over elements used to include everything after the range. Three differences from Chromium remain:
     * Text in `::first-letter` is left out.
     * A collapsed range in white space that is not rendered, or a range that holds only a line break, has no rectangle.
     * Each text node searches the fragments of its container. A range over 3,000 lines in one element took 460 ms, and 27 ms in Chromium.

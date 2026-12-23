@@ -40,7 +40,7 @@ The runner's `--enable-webtransport-h3` option needs IPv6, which this machine la
 
 ### Losses
 
-- `HTMLCollection-supported-property-indices.html` loses one assertion with `indexedsetter`. It passed by accident, through a property that an earlier subtest could wrongly define. The page already failed. The pending `indexeddelete` entry in pull request 311 makes the deletion throw. A build with an equivalent change passed the whole page.
+- `HTMLCollection-supported-property-indices.html` loses one assertion with `indexedsetter`. It passed by accident, through a property that an earlier subtest could wrongly define. The page already failed. `indexeddelete` makes the deletion throw. A build with an equivalent change passed the whole page.
 - Dummy: `resource-selection-source-media-env-change.html` and `video-loading-lazy-poster-when-visible.html` passed once before the change. They then failed 10 of 10 runs on all three builds. One assertion of `track-active-cues.html` passes at random, in 3 of 10 runs before and 1 of 10 after.
 - GStreamer: five pages were lost, four of them to the random crash below. The fifth, `video_loop_base.html`, times out at random: 5 of 8 runs before and 6 of 8 after.
 
