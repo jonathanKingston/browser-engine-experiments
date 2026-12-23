@@ -22,4 +22,10 @@ The saved pair also lists `scroll-marker-focus-scroll-crash.html` as lost. It we
 
 [`opaqueorigins`](../results/focused/opaqueorigins.json.gz) covers 549 URLs. Eight pages gained a pass, seven of them passed by both Chrome and Safari, with no page or assertion losses. All eight repeated.
 
-`fieldsizing` lets `<input>` and `<textarea>` size to their text. Its changed lines match [servo/servo#51042](https://github.com/servo/servo/pull/51042) and [servo/stylo#579](https://github.com/servo/stylo/pull/579). The upstream results expect both `field-sizing` parsing pages to pass and `field-sizing-placeholder-stretch.html`, which passes now, to fail. `field-sizing-input-number.html`, `field-sizing-input-text.html` and `field-sizing-textarea.html` still fail there because the text caret is taller than the placeholder. It has no comparison of its own yet.
+[`fieldsizing`](../pending/fieldsizing/focused.json.gz) lets `<input>` and `<textarea>` size to their text. Its changed lines match [servo/servo#51042](https://github.com/servo/servo/pull/51042) and [servo/stylo#579](https://github.com/servo/stylo/pull/579). Its pair covers 1,946 URLs. Both `field-sizing` parsing pages gained a pass and `field-sizing-placeholder-stretch.html` lost it. Chrome and Safari pass all three. The changes repeated in two more runs of both builds, and upstream expects the same results.
+
+The lost page now shows the whole placeholder, as it should. Its reference is an ordinary `<input>`, which Servo makes too narrow for the text: it takes 0.5em as the average character width instead of asking the font. Before, both sides were cut off at the same place, so they matched.
+
+`field-sizing-input-number.html`, `field-sizing-input-text.html` and `field-sizing-textarea.html` pass 48 more assertions between them. They still fail because the text caret is taller than the placeholder. The saved pair also lists `show-picker-does-not-focus.html` and `show-picker-disabled-readonly.html` as gained. They failed to run once without the patch and passed in the other two runs, so they are not gains.
+
+Changing `field-sizing` or the text from script gives the same sizes as a fresh page.
