@@ -70,6 +70,13 @@ Some passes prove less than their names suggest:
 | `navigation/pageswap-traverse-navigation-no-bfcache` | The test needs `navigator.locks` to keep a page out of the back/forward cache |
 | `navigation/no-view-transition-with-cross-origin-redirect` | After a redirect through another origin, reading a same-origin `window.opener` throws `SecurityError`. This also happens without these entries |
 
+## Differences from the specification
+
+Neither of these has a preference yet:
+
+- The old state is captured after all documents have painted in a rendering update. The specification captures it for each document before that. An image of a page would then show the previous frame of its iframes. The next refresh should add a `compat_*` preference and list it in [the differences](specification-differences.md).
+- The `ready` promise of the outgoing page's transition is marked as handled from the start. If `pageswap` skips the transition, the page therefore gets no `unhandledrejection` event. The next refresh should do this only when the page is replaced, which removes the difference.
+
 ## What I did not test
 
 - The whole WPT suite, or any platform other than headless Linux with software rendering
