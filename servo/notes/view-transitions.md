@@ -24,3 +24,37 @@ The pseudo-elements are `div`s in a closed user agent shadow root that belongs t
 A named element that takes part in a transition is painted into a WebRender snapshot instead of into the page. `::view-transition-old()` and `::view-transition-new()` show the snapshots as replaced elements. WebRender 0.70 can leave out a snapshot that an element shows in the same frame. The paint thread therefore sends the snapshots in an offscreen display list before each normal one. Scroll offsets are baked into that list. An iframe inside a named element keeps its own offsets, so its old image can show it unscrolled.
 
 Between pages, the old document captures its elements after `pageswap` and before `pagehide`. The new document gets the names, geometry and images, and starts the transition at `pagereveal`. This works only when both documents share a script thread.
+
+`viewtransitionname` landed `layout_css_view_transitions_enabled`, which turns on the property alone. Either preference now does that. Its style checks also cover elements that take part in a running transition.
+
+The pseudo-elements inherit the zoom of the root element, so the geometry that layout reports has it divided out.
+
+## Results
+
+@RESULTS@
+
+I compared screenshots of all 248 reftests that started to pass with their references. One is blank: `animation-name-ua-prefix.html` is white in both, correctly, because its box fades out.
+
+Some passes prove less than their names suggest:
+
+- `nested/` passes do not show that nesting works. `view-transition-group` is not implemented, and those pages look the same without it. `nested-group-display-none.html` has an invalid selector list, so it passes in any engine that drops the rule.
+- `scoped/shadow-roots-options.tentative.html` loses its assertion "Invalid shadowRoots values throw TypeError". It passed before because calling a missing method also throws a `TypeError`.
+- Most `navigation/` tests check events and styles, not pixels. I checked the old image of a scrolled page in a separate test.
+
+## What still fails
+
+| Pages | Cause |
+|---|---|
+| `clear-pseudo-elements-nested-style-update` | Servo has no `document.caretPositionFromPoint()` |
+| `transition-in-hidden-page`, `navigation/hide-before-reveal` | WebDriver cannot minimize a window |
+| `input-pointer-capture-while-render-blocked`, `input-targets-root-while-render-blocked` | Input that arrives while the update callback runs is not sent to the root element, so the callback times out |
+| `modify-style-via-cssom` | `document.adoptedStyleSheets` is behind another preference |
+| `content-visibility-auto-ancestor-skipped-after-finish`, `content-visibility-auto-shared-element` | Servo decides later than the specification whether `content-visibility: auto` skips an element |
+| `dialog-in-top-layer-during-transition-new`, `-old` | A named `::backdrop` is not captured |
+| `iframe-and-main-frame-transition-old-main-old-iframe` | The page is captured before its iframe has painted the first frame of its own transition |
+| `new-content-flat-transform-ancestor` | Servo's cumulative transforms do not flatten at a flat ancestor |
+| `fractional-translation-from-transform`, `new-content-subpixel-last-frame` | An image is snapped to whole pixels at a different step than its element |
+| `old-content-captures-clip-path` | The snapshot can be painted before WebRender has the polygon mask |
+| `navigation/pageswap-traverse-navigation-no-bfcache` | The test needs `navigator.locks` to keep a page out of the back/forward cache |
+| `navigation/no-view-transition-with-cross-origin-redirect` | The new page seems to run in the script thread of the redirecting host, so its `opener` is missing. I did not confirm this |
+@REST@
