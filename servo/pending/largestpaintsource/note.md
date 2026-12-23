@@ -1,0 +1,1 @@
+**Consider an image element again when it shows another image.** Largest Contentful Paint looked at each image node once, so a second `src` never gave an entry. Remember the URLs each node has shown instead. Showing the same URL again still gives no new entry.
