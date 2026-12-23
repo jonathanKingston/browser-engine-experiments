@@ -116,7 +116,7 @@ The script looks for changed patches that touch `components/webrtc` or the media
 | Build directory | 2.2 GB | The same |
 | Cache | None | Restoring one would take about as long as it saves |
 
-So expect about two minutes, and half a minute more for a second stack. The repository is public, and GitHub’s documentation says that standard runners are free there.
+On GitHub, the step took 2 minutes and 52 seconds for one stack on [#451](https://github.com/jonathanKingston/browser-engine-experiments/pull/451), with Rust 1.99.1. Cargo built for 1 minute and 42 seconds of that, and the tests took 8 seconds. The whole `verify` job took 16 minutes, most of it to replay the series, so its limit is now 30. Here, a second stack added about 25 seconds. The repository is public, and GitHub’s documentation says that standard runners are free there.
 
 The same test on macOS took 13.5 minutes on the runner’s 3 cores: 8.6 to replay the series and 4.6 to build and test, of which Cargo took 2.9. It would need a job of its own. Run it by hand when the archive or the build script changes.
 
