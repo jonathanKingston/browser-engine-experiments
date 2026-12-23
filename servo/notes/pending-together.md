@@ -22,7 +22,7 @@ Three more runs of the combined build each switched off one suspect. A page is c
 
 Four of the last eight are also false passes. The two `corner-shape` pages compare an unsupported property with a `polygon()` clip that used to be ignored. `canvas-filter-object-turbulence.html` and `edit-context-canvas-caret.tentative.html` use APIs Servo lacks. Reading their sources, the reference changed and the test did not. No build without the patch has confirmed these four.
 
-The other four are regressions. `row-008.html` is the known cost of [`flexmincontent`](single-line-flex-min-content.md). `view-transition-name-is-backdrop-filter-root.html` and `backdrop-filter-backdrop-root-animation-in-effect.html` need more triggers for a backdrop root. `pointerevent_touch-action-span-none-test_touch.html` no longer scrolls where it should.
+The other four are regressions. `row-008.html` is the known cost of [`flexmincontent`](single-line-flex-min-content.md). `view-transition-name-is-backdrop-filter-root.html` and `backdrop-filter-backdrop-root-animation-in-effect.html` need more triggers for a backdrop root. `pointerevent_touch-action-span-none-test_touch.html` no longer scrolls where it should. `touchactionboxes` fixes that one and one of the two pointer event timeouts below. See [the adapted patches](patches-adapted-from-open-servo-pull-requests.md).
 
 ## Timeouts, errors and assertions
 
