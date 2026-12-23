@@ -6,7 +6,7 @@ Every other WebRTC result comes from the dummy media backend. Real builds use GS
 * **Every lost pass is in media capture.** The machine has no camera or microphone, and the dummy backend pretends to have them.
 * **Two crashes were found and fixed**, in the entries `capturerange` and `streamencoder`. Both bugs are in upstream Servo.
 * **The `webrtcbin` controller can go.** Nothing uses it.
-* **No TLS or symbol conflict was found with `libwebrtc`**, but a browser with both has not been built.
+* **GStreamer and `libwebrtc` work in one browser.** It passes two pages more than with `rtc`, and nothing crashed. The runs found [a bug in the `libwebrtc` driver](#a-missing-connecting-state), which is not fixed yet and also happens without GStreamer.
 
 ## Results
 
@@ -68,7 +68,32 @@ A test page played a WebM and an MP4 video in turn, with a Web Audio oscillator.
 
 ## GStreamer and `libwebrtc`
 
-A browser with both needs clang 21.1, which was not installed. These checks used the archive that the feature downloads and all 273 installed plugins, with the 350 libraries they load.
+The browser was built at `streamencoder` with both, using LLVM 21.1.8 for the shim. These are the same 425 pages and four processes:
+
+| Build | Pages | Assertions | Timeouts | Errors | Crashes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GStreamer, `rtc` | 79 / 425 | 1,461 / 3,534 | 11 | 8 | 0 |
+| [GStreamer, `libwebrtc`](../results/controls/streamencoder-libwebrtc-gstreamer.json.gz) | 81 / 425 | 1,469 / 3,534 | 12 | 8 | 0 |
+| Dummy, `rtc` | 96 / 425 | 1,577 / 3,572 | 15 | 9 | 0 |
+| Dummy, `libwebrtc` | 98 / 425 | 1,585 / 3,572 | 16 | 9 | 0 |
+
+Each `libwebrtc` build ran twice. The dummy runs repeated exactly, and the second GStreamer run passed one more assertion. Changing to `libwebrtc` changes the same eight pages in the same way on both backends, so GStreamer adds nothing of its own. Seven of them are [known](webrtc-libwebrtc.md#transports-certificates-and-statistics). The eighth is the bug below.
+
+Those eight pages ran eight more times with GStreamer, without a crash. Only two varied: `RTCPeerConnection-connectionState.https.html`, from the bug, and `RTCDataChannel-worker-GC.html`, which lost its one passing assertion once. The cause of that was not looked for.
+
+[The page with video, Web Audio and a data channel](#gstreamer-and-rtc-at-the-same-time) finished in all 20 runs, and in 20 without the connections.
+
+### A missing `connecting` state
+
+With `libwebrtc`, `connectionState` often goes from `new` straight to `connected`. This happened in 28 of 40 connections with the dummy backend and 31 of 40 with GStreamer, and never with `rtc`. It fails an assertion of `RTCPeerConnection-connectionState.https.html` in 9 of 12 runs.
+
+**The cause is in `report_states()` of the driver.** While ICE restarts, it hides `connecting` and keeps the state that the page last saw. It does so whenever ICE and DTLS are connected. On a first connection, those two can be reported before `connecting` arrives, and then the state it keeps is `new`.
+
+In a trial, the driver did not hide `connecting` while the state was `new`. All 40 connections then reported it, and the page passed that assertion in 12 of 12 runs. The fix is not in the series yet. It belongs in `rtclibtransports`, or in an entry after it. The earlier comparisons on `libwebrtc` did not show the bug, probably because it depends on timing.
+
+### Symbols and libraries
+
+These checks came before the browser was built. They used the archive that the feature downloads and all 273 installed plugins, with the 350 libraries they load.
 
 * **BoringSSL and FFmpeg** have names that start with `LK_` in the archive, so they cannot clash with OpenSSL or `libavcodec`.
 * **Everything else is hidden**, except C++’s `operator new` and `operator delete`: 59,493 of 59,514 symbols. libsrtp, Opus, libvpx, OpenH264, dav1d and libaom are in both, but a plugin cannot find the archive’s copy.
@@ -76,7 +101,7 @@ A browser with both needs clang 21.1, which was not installed. These checks used
 
 A small C program linked the archive with `lld` and loaded every plugin. It created a BoringSSL connection. In the same process, GStreamer then encoded and decoded Opus, VP8 and H.264, and two `webrtcbin` elements connected through OpenSSL’s DTLS and exchanged a message. The dynamic linker’s log showed that plugins use nothing of the program but the two operators.
 
-The browser itself could still differ, for example in the order of its libraries. Build it before relying on this.
+The browser agrees: with `libwebrtc` it exports those two operators in all their forms and nothing else new, and it needs the same 18 shared libraries.
 
 ## The `webrtcbin` controller
 
@@ -96,4 +121,4 @@ This is a cleanup, so it is not an entry here. It is best sent upstream, because
 * An exact `frameRate` is ignored, because it goes into a caps field called `name`.
 * With test sources, `MediaStream-MediaElement-srcObject`, `MediaStream-removetrack` and `MediaStreamTrack-MediaElement-disabled-video-is-black` time out. The last one fails because a disabled track still shows its picture.
 * These belong to media capture. So does trying a real device.
-* Only Linux x86_64 with GStreamer 1.24.2 was tested, and no connection to another browser from a GStreamer build.
+* Only Linux x86_64 with GStreamer 1.24.2 was tested, and no connection to another browser from a GStreamer build. Streams from test sources were not tried with `libwebrtc`.
