@@ -2,12 +2,12 @@
 
 A first measurement of three suites outside the shared WPT list, and which of them are worth running again. It is a report. It adds no Servo patches, and its results are not part of the WPT score, the priority counts or the dashboard.
 
-Measured on 2026-12-23. **The `deqp` part of WebGL, 824 pages, is still running.**
+Measured on 2026-12-23.
 
 | Suite | Recommendation | Time per browser | What it finds that the WPT list does not |
 | --- | --- | --- | --- |
 | WebGL, outside `deqp` | Run regularly, with each full run | 14–17 minutes | WebGL 1 and 2 behavior. The scored list has no page under `/webgl/`. |
-| WebGL, `deqp` | Not decided yet | Hours in Servo | To follow. |
+| WebGL, `deqp` | Rarely, and on its own | About 2 hours in each Servo build | Low-level GLES 3 conformance, but timeouts dominate and the control is too weak here to trust. |
 | WebGPU sample | Now and then, and after a WebGPU change | 9–13 minutes | WebGPU behavior and crashes. The scored list has no page under `/webgpu/`. |
 | Real pages | Not as a separate run of live pages. Add the layout check to the recorded sample. | About 3 minutes for 10 pages in three browsers | Layout differences and script errors on whole pages. |
 
@@ -59,6 +59,25 @@ The Khronos suite as Servo carries it (`tests/wpt/webgl/tests`, Khronos commit `
 * **518 pages fail every time in both builds and pass every time in Chromium.** 389 of them stop at one gap. `texSubImage3D` and `copyTexSubImage3D` are commented out in Servo’s `WebGL2RenderingContext.webidl`, and `texImage3D` takes only arrays, not images, canvases or videos. Some of those pages will fail on something else once that is filled.
 * In both builds `unwritten-output-defaults-to-zero.html` crashes in some runs. `out-of-bounds-uniform-array-access.html` also varies in unpatched Servo.
 * One page that crashes Chromium’s GPU process makes it refuse WebGL to later pages. `servo_extra.py` passes the two switches that stop this. Without them the control lost dozens of pages.
+
+### `deqp`
+
+`deqp` is a separate 824-page block of low-level GLES 3 conformance. We ran all 824 once in each browser, then ran the 16 pages whose result differed between the two Servo builds three more times each.
+
+| Folder | Pages | Chromium | Unpatched | Patched |
+| --- | ---: | ---: | ---: | ---: |
+| `deqp/data` | 64 | 48 | 54 | 59 |
+| `deqp/functional` | 759 | 426 | 154 | 153 |
+| `deqp/framework` | 1 | 1 | 1 | 1 |
+| **All `deqp`** | **824** | **475** | **209** | **213** |
+
+First-run pass counts. The rest is mostly pages that never finish: in `deqp` Chromium timed out on 228 and crashed on 119, and each Servo build timed out on about 220 and crashed on 25.
+
+* **Chromium passes only 475 of the 824, 58%.** Software rendering on four cores is too slow for much of `deqp`, so most of the gap is the time limit, not an engine fault. With the control that weak, a Servo failure here rarely points to a Servo bug.
+* **The series neither gains nor loses a page.** Sixteen pages give a different verdict between the two builds, but every one is a page flapping between `OK` and `TIMEOUT` across the four runs; none is a real change, and `--changed` counts all sixteen as mixed.
+* **It is slow.** `deqp` took about two hours of compute in each Servo build, and as long again in Chromium, against the 14 to 17 minutes for the other 2,099 pages.
+
+So `deqp` earns a place only as an occasional run of its own, reported separately and never folded into the WebGL number above. Repeat any difference before trusting it.
 
 ## WebGPU
 
