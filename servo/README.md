@@ -1195,6 +1195,13 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1112. **Let a service worker outlive the document that registered it.** Remember the origin that was checked, so `BroadcastChannel` and storage keep working.
 1113. **Name the owner of a `ServiceWorker` object as the source of its messages.** A call into a frame used the caller's document instead.
 1114. **Do not prefetch resources for a controlled document.** The response of a service worker is not in the HTTP cache, so the worker got each request twice. [Measurements and remaining failures](notes/service-worker-clients.md).
+1115. **Establish and close WebTransport sessions.** Add the `WebTransport` constructor, `ready`, `closed`, `draining`, `close()`, application protocols and `WebTransportError`. The network process runs each session on its own HTTP/3 connection through `quinn`, and the request goes through fetch for CSP, mixed content and blocked ports. Sessions end with their document or worker. See [the notes](notes/webtransport.md).
+1116. **Add WebTransport streams.** Open and accept bidirectional and unidirectional streams using the existing Streams code. A script asks the network for each chunk and each incoming stream, and QUIC flow control limits a server that sends more.
+1117. **Add WebTransport datagrams.** Send and receive them through queues with a maximum age and length. The network delivers at most 256 that the script has not handled and drops older ones.
+1118. **Accept WebTransport servers by certificate hash.** `serverCertificateHashes` replaces the usual verification, so allow only X.509v3 certificates with a P-256 key that are valid now and for at most 14 days. A policy with `connect-src` must contain `'unsafe-webtransport-hashes'`.
+1119. **Add request and response headers to WebTransport.** Filter the `headers` option like the headers of a request, and expose `responseHeaders` without `Set-Cookie`.
+1120. **Schedule WebTransport streams by send group and order.** Map the order within each group to `quinn` stream priorities. Groups share the bandwidth only approximately.
+1121. **Report WebTransport session statistics.** `getStats()` returns the counters of the connection and of its datagrams, and keeps the last values after the session closes. The statistics of single streams are missing.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
