@@ -1,0 +1,192 @@
+Subject: [PATCH] servo: Run delayed SpiderMonkey tasks
+
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index 018be2cddebfb5160899739c949c41a4b8a9a601..1369d2a06b7d358a20970ed34c9eb6ab85bc2356 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -15,16 +15,17 @@ use std::ops::{Deref, DerefMut};
+ use std::os::raw::c_void;
+ use std::ptr::NonNull;
+ use std::rc::{Rc, Weak};
+-use std::time::Instant;
++use std::time::{Duration, Instant};
+ use std::{os, ptr};
+ 
+ use background_hang_monitor_api::ScriptHangAnnotation;
+ use js::context::JSContext;
+ use js::gc::StackGCVector;
+ use js::glue::{
+-    DispatchablePointer, RUST_js_GetErrorMessage, RegisterScriptEnvironmentPreparer,
+-    RunScriptEnvironmentPreparerClosure, SetBuildId, StreamConsumerConsumeChunk,
+-    StreamConsumerNoteResponseURLs, StreamConsumerStreamEnd, StreamConsumerStreamError,
++    DispatchToEventLoop, DispatchablePointer, EventLoopCallbackData, RUST_js_GetErrorMessage,
++    RegisterScriptEnvironmentPreparer, RunScriptEnvironmentPreparerClosure, SetBuildId,
++    StreamConsumerConsumeChunk, StreamConsumerNoteResponseURLs, StreamConsumerStreamEnd,
++    StreamConsumerStreamError,
+ };
+ use js::jsapi::{
+     AsmJSOption, BuildIdCharVector, CompilationType, Dispatchable_MaybeShuttingDown, GCDescription,
+@@ -39,12 +40,12 @@ use js::panic::wrap_panic;
+ use js::realm::CurrentRealm;
+ pub(crate) use js::rust::ThreadSafeJSContext;
+ use js::rust::wrappers2::{
+-    CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
+-    JS_AddExtraGCRootsTracer, JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback,
+-    JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N, JS_SetGCCallback, JS_SetGCParameter,
+-    JS_SetGlobalJitCompilerOption, JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks,
+-    SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
+-    SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
++    CollectServoSizes, ContextOptionsRef, DispatchableRun, InitAsyncTaskCallbacks,
++    InitConsumeStreamCallback, JS_AddExtraGCRootsTracer, JS_GetPromiseResult,
++    JS_InitDestroyPrincipalsCallback, JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N,
++    JS_SetGCCallback, JS_SetGCParameter, JS_SetGlobalJitCompilerOption,
++    JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks, SetDOMCallbacks,
++    SetGCSliceCallback, SetPreserveWrapperCallbacks, SetPromiseRejectionTrackerCallback,
+ };
+ use js::rust::{
+     Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, ParentRuntime,
+@@ -63,6 +64,7 @@ use servo_config::opts::{self, DiagnosticsLoggingOption};
+ use servo_config::pref;
+ use servo_url::ServoUrl;
+ use style::thread_state::{self, ThreadState};
++use timers::TimerEventRequest;
+ 
+ use crate::dom::bindings::codegen::Bindings::ResponseBinding::Response_Binding::ResponseMethods;
+ use crate::dom::bindings::codegen::Bindings::ResponseBinding::ResponseType as DOMResponseType;
+@@ -665,29 +667,29 @@ impl Runtime {
+                 return false;
+             };
+ 
+-            let runnable = Runnable(dispatchable);
+-            let task = task!(dispatch_to_event_loop_message: move |cx| {
+-                runnable.run(cx, Dispatchable_MaybeShuttingDown::NotShuttingDown);
+-            });
+-
+-            script_event_loop_sender
+-                .send(CommonScriptMsg::Task(
+-                    ScriptThreadEventCategory::NetworkEvent,
+-                    Box::new(task),
+-                    None, /* pipeline_id */
+-                    TaskSourceName::Networking,
+-                ))
+-                .is_ok()
++            Runnable(dispatchable).queue(
++                script_event_loop_sender,
++                ScriptThreadEventCategory::NetworkEvent,
++                TaskSourceName::Networking,
++            )
+         }
+ 
+         if have_event_loop_sender {
++            // `SetUpEventLoopDispatch` leaves out the callback for delayed tasks, which
++            // SpiderMonkey calls without a null check. This data is leaked because it needs
++            // to live as long as the JS runtime.
++            let callback_data = Box::leak(Box::new(EventLoopCallbackData {
++                dispatchCallback: Some(dispatch_to_event_loop),
++                closure: runtime_callback_data as *mut c_void,
++            }));
+             unsafe {
+-                SetUpEventLoopDispatch(
++                InitAsyncTaskCallbacks(
+                     cx,
+-                    Some(dispatch_to_event_loop),
++                    Some(dispatch_async_task),
++                    Some(dispatch_delayed_async_task),
+                     None,
+                     None,
+-                    runtime_callback_data as *mut c_void,
++                    callback_data as *mut EventLoopCallbackData as *mut c_void,
+                 );
+             }
+         }
+@@ -1428,6 +1430,63 @@ unsafe extern "C" fn invoke_script_environment_preparer(
+     });
+ }
+ 
++/// Run a SpiderMonkey task on the event loop of its runtime. This can be called from any thread.
++#[expect(unsafe_code)]
++unsafe extern "C" fn dispatch_async_task(
++    callback_data: *mut c_void,
++    dispatchable: *mut u8,
++) -> bool {
++    unsafe { DispatchToEventLoop(callback_data, dispatchable.cast()) }
++}
++
++/// Run a SpiderMonkey task after a delay in milliseconds. Only the timeout of
++/// `Atomics.waitAsync` uses this, so it is always called on the thread of the runtime.
++#[expect(unsafe_code)]
++unsafe extern "C" fn dispatch_delayed_async_task(
++    callback_data: *mut c_void,
++    dispatchable: *mut u8,
++    delay: u32,
++) -> bool {
++    unsafe extern "C" fn store_pointer(
++        slot: *mut c_void,
++        dispatchable: *mut DispatchablePointer,
++    ) -> bool {
++        unsafe { *(slot as *mut *mut DispatchablePointer) = dispatchable };
++        true
++    }
++
++    let callback_data = unsafe { &*(callback_data as *const EventLoopCallbackData) };
++    let runtime_callback_data = unsafe { &*(callback_data.closure as *const RuntimeCallbackData) };
++    let Some(sender) = runtime_callback_data.script_event_loop_sender.clone() else {
++        return false;
++    };
++
++    // Move the task out of the C++ smart pointer.
++    let mut pointer = ptr::null_mut();
++    let mut owner = EventLoopCallbackData {
++        dispatchCallback: Some(store_pointer),
++        closure: &raw mut pointer as *mut c_void,
++    };
++    unsafe { DispatchToEventLoop(&raw mut owner as *mut c_void, dispatchable.cast()) };
++    let runnable = Runnable(pointer);
++
++    // SAFETY: SpiderMonkey calls this on the thread of the runtime.
++    let mut cx = unsafe { JSContext::from_ptr(RustRuntime::get().unwrap()) };
++    let global = GlobalScope::from_current_realm(&mut CurrentRealm::assert(&mut cx));
++    global.schedule_timer(TimerEventRequest {
++        callback: Box::new(move || {
++            runnable.clone().queue(
++                &sender,
++                ScriptThreadEventCategory::TimerEvent,
++                TaskSourceName::Timer,
++            );
++        }),
++        duration: Duration::from_millis(delay.into()),
++    });
++    true
++}
++
++#[derive(Clone)]
+ pub(crate) struct Runnable(*mut DispatchablePointer);
+ 
+ #[expect(unsafe_code)]
+@@ -1442,6 +1501,26 @@ impl Runnable {
+             DispatchableRun(cx, self.0, maybe_shutting_down);
+         }
+     }
++
++    /// Queue a task that runs this. Returns false if the event loop has shut down.
++    fn queue(
++        self,
++        sender: &ScriptEventLoopSender,
++        category: ScriptThreadEventCategory,
++        task_source: TaskSourceName,
++    ) -> bool {
++        let task = task!(dispatch_to_event_loop_message: move |cx| {
++            self.run(cx, Dispatchable_MaybeShuttingDown::NotShuttingDown);
++        });
++        sender
++            .send(CommonScriptMsg::Task(
++                category,
++                Box::new(task),
++                None, /* pipeline_id */
++                task_source,
++            ))
++            .is_ok()
++    }
+ }
+ 
+ /// `introductionType` values in SpiderMonkey TransitiveCompileOptions.
