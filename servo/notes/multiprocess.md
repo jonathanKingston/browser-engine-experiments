@@ -87,7 +87,7 @@ It sends messages through IPC inside one process. The device ids matched there, 
 
 ## Isolation
 
-The mode gives sites separate processes, including frames and sandboxed frames, but does not yet protect one from another. From reading the code, not from an attack:
+The mode gives sites separate processes, including frames and sandboxed frames, but does not yet protect one from another. [Sandbox and site isolation](site-isolation.md) measures this, and what `--sandbox` does. From reading the code, not from an attack:
 
 * A content process names the origin or URL itself when it asks for cookies or `localStorage`. I found no check against the sites that the process holds.
 * Responses from other sites reach the process that asked, because there is no opaque-response blocking. [#425](https://github.com/jonathanKingston/browser-engine-experiments/pull/425) proposes it. That has not been run in this mode.
@@ -96,4 +96,4 @@ The mode gives sites separate processes, including frames and sandboxed frames, 
 
 ## Not tested
 
-Sandboxing, macOS and Windows, a real camera or microphone, a visible window, other media backends, and memory use. The large sample leaves out pages that failed before, so a failure that this mode fixes or changes would not show. WPT results for the pin cover only the 23 pages that differed or varied and the reference tests.
+macOS and Windows, a real camera or microphone, a visible window, other media backends, and memory use. The large sample leaves out pages that failed before, so a failure that this mode fixes or changes would not show. WPT results for the pin cover only the 23 pages that differed or varied and the reference tests.
