@@ -1,0 +1,1 @@
+**Find a new stylesheet's place from the end of the list.** `svgstyle` looked from the front and compared the new sheet's position with every sheet before it, although a new sheet usually goes last. The document and shadow roots now share one search that stops at the first sheet that comes earlier. Drop when upstream Servo searches from the end.
