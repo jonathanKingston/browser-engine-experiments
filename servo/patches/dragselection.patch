@@ -1,0 +1,664 @@
+Subject: [PATCH] servo: Drag selected text, and drop text in text fields
+
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index c79dbdfefcbb17b1e2334b4ff9e07a6ba732bf22..6bc39a998d5113f62417debe00946cf0fb853d6b 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -99,7 +99,7 @@ use crate::dom::types::{
+ use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
+ use crate::dom::window::windowproxy::WindowOpenType;
+ use crate::drag::drag_gesture::DragGesture;
+-use crate::drag::drag_session::find_drag_source;
++use crate::drag::drag_session::DragSource;
+ use crate::event_loop::script_thread::ScriptThread;
+ use crate::messaging::CommonScriptMsg;
+ use crate::navigation::navigate;
+@@ -342,6 +342,9 @@ pub(crate) struct DocumentEventHandler {
+     drag_gesture: DomRefCell<Option<DragGesture>>,
+ 
+     last_tooltip: DomRefCell<Option<String>>,
++    /// Whether the primary button was pressed on selected text. The selection collapses when
++    /// the button is released, unless the press turns into a drag.
++    collapse_selection_on_mouse_up: Cell<bool>,
+ }
+ 
+ impl DocumentEventHandler {
+@@ -370,6 +373,7 @@ impl DocumentEventHandler {
+             pointer_capture_target: Default::default(),
+             drag_gesture: Default::default(),
+             last_tooltip: Default::default(),
++            collapse_selection_on_mouse_up: Default::default(),
+         }
+     }
+ 
+@@ -1519,14 +1523,6 @@ impl DocumentEventHandler {
+                 .on_mouse_down(mouse_button, hit_test_result.point_in_frame, &element);
+         }
+ 
+-        // Find the element to drag before firing any events, because listeners can move or hide
+-        // the node that was pressed.
+-        let drag_source = (mouse_button_event.action == MouseButtonAction::Down &&
+-            mouse_button == MouseButton::Primary &&
+-            !is_compatibility_event_for_touch)
+-            .then(|| find_drag_source(cx.no_gc(), &hit_test_result.node))
+-            .flatten();
+-
+         // From <https://w3c.github.io/pointerevents/#dfn-mousedown>
+         // and <https://w3c.github.io/pointerevents/#mouseup>:
+         //
+@@ -1539,6 +1535,18 @@ impl DocumentEventHandler {
+             .click_count_for(mouse_button) +
+             1;
+ 
++        // Find what to drag before firing any events, because listeners can move or hide the node
++        // that was pressed. Another press on a selection changes the selection instead.
++        let drag_source = if mouse_button_event.action == MouseButtonAction::Down &&
++            mouse_button == MouseButton::Primary &&
++            !is_compatibility_event_for_touch
++        {
++            self.collapse_selection_on_mouse_up.set(false);
++            DragSource::find(cx, &document, &hit_test_result, click_count == 1)
++        } else {
++            None
++        };
++
+         let mouse_event = MouseEvent::for_platform_button_event(
+             cx,
+             mouse_event_type,
+@@ -1622,17 +1630,23 @@ impl DocumentEventHandler {
+                         .GetTarget()
+                         .and_then(DomRoot::downcast::<Node>)
+                 {
+-                    let editing_context = document.editing_context(cx, &node);
+-                    editing_context.handle_mousedown_event(cx, &mouse_event, &hit_test_result);
++                    if matches!(drag_source, Some(DragSource::Selection(_))) {
++                        self.collapse_selection_on_mouse_up.set(true);
++                    } else {
++                        let editing_context = document.editing_context(cx, &node);
++                        editing_context.handle_mousedown_event(cx, &mouse_event, &hit_test_result);
++                    }
+                 }
+ 
+                 // Canceling `mousedown` prevents a drag, but canceling `pointerdown` does not.
+-                if drag_source.is_some() && (result || self.prevent_mouse_event.get()) {
++                if let Some(drag_source) = drag_source &&
++                    (result || self.prevent_mouse_event.get())
++                {
+                     // Drag the element instead of selecting its text.
+                     *self.drag_gesture.borrow_mut() = None;
+                     ScriptThread::drag_and_drop().set_candidate(
+                         &self.window,
+-                        drag_source.as_deref(),
++                        drag_source,
+                         &hit_test_result,
+                     );
+                 }
+@@ -1720,6 +1734,19 @@ impl DocumentEventHandler {
+                         .dispatch(cx, mouseup_target.upcast(), false);
+                 }
+ 
++                if mouse_button_event.button == MouseButton::Primary &&
++                    self.collapse_selection_on_mouse_up.take() &&
++                    let Some(hit_test_result) = self.window.hit_test_from_input_event(
++                        cx,
++                        HitTestFlags::IncludeDomPosition,
++                        input_event,
++                    )
++                {
++                    document
++                        .editing_context(cx, &hit_test_result.node)
++                        .collapse_selection_after_click(cx, &hit_test_result);
++                }
++
+                 // Click counts should still work for other buttons even though they
+                 // do not trigger "click" and "dblclick" events, so we increment
+                 // even when those events are not fired.
+@@ -3491,6 +3518,11 @@ impl DocumentEventHandler {
+         pointer_event.upcast::<Event>().fire(cx, target.upcast());
+     }
+ 
++    /// Keep the selection when the primary button is released, because the press was not a click.
++    pub(crate) fn keep_selection_on_mouse_up(&self) {
++        self.collapse_selection_on_mouse_up.set(false);
++    }
++
+     /// Fire the events for the mouse pointer that follow a `dragstart` event at `source`, and
+     /// forget the button press that led to it. The drag suppresses the events for its release.
+     ///
+diff --git a/components/script/dom/document/editing.rs b/components/script/dom/document/editing.rs
+index 9371e15ad53b31fe9364cad6ddb4e30ca9aecb43..0ec1921bb3e2edb52acad4cf4fc88bb845baa5b1 100644
+--- a/components/script/dom/document/editing.rs
++++ b/components/script/dom/document/editing.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::RefCell;
++use std::cmp::Ordering;
+ use std::rc::Rc;
+ 
+ use embedder_traits::{
+@@ -30,7 +31,7 @@ use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+ use crate::dom::inputevent::HitTestResult;
+ use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
+ use crate::dom::text_control::TextControlElement;
+-use crate::dom::text_input::InputEventType;
++use crate::dom::text_input::{InputEventType, SelectionDirection};
+ use crate::dom::types::{
+     ClipboardEvent, DataTransfer, Event, EventTarget, HTMLInputElement, HTMLTextAreaElement,
+     MouseEvent, UIEvent,
+@@ -519,6 +520,13 @@ impl Document {
+     }
+ }
+ 
++/// What to do with the text of a drag that was dropped in a text control.
++pub(crate) struct TextDrop<'a> {
++    pub text: &'a str,
++    /// The text control that the text is moved from, if it is not copied.
++    pub move_from: Option<&'a EditingContext>,
++}
++
+ pub(crate) enum TextControlElementEditingContext {
+     TextArea(DomRoot<HTMLTextAreaElement>),
+     Input(DomRoot<HTMLInputElement>),
+@@ -730,6 +738,156 @@ impl EditingContext {
+         }
+     }
+ 
++    /// Return the node to drag when the primary mouse button is pressed on selected text.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-initiation>
++    /// > If it is invoked on a selection, then it is the Text node that the user started the
++    /// > drag on (typically the Text node that the user originally clicked).
++    pub(crate) fn find_dragged_selection(
++        &self,
++        cx: &mut JSContext,
++        hit_test_result: &HitTestResult,
++    ) -> Option<DomRoot<Node>> {
++        match self {
++            EditingContext::TextControl(element) => {
++                let text_control = element.text_control_element();
++                (self.copying_enabled() &&
++                    text_control
++                        .text_input()
++                        .selection_contains_hit_test_result(hit_test_result))
++                .then(|| DomRoot::from_ref(text_control.as_element().upcast()))
++            },
++            EditingContext::Document(document) => {
++                let position = hit_test_result.dom_position_for_selection.as_ref()?;
++                // The position is somewhere else when the pointer is next to the text.
++                if position.container != hit_test_result.node {
++                    return None;
++                }
++                let selection = document
++                    .selection()
++                    .filter(|selection| !selection.collapsed())?;
++                selection.active_range(cx)?;
++                let (start_node, start_offset) = selection.start_boundary(cx);
++                let (end_node, end_offset) = selection.end_boundary(cx);
++                let start =
++                    RootedSelectionBoundary::new_with_utf16_offset(start_node, start_offset);
++                let end = RootedSelectionBoundary::new_with_utf16_offset(end_node, end_offset);
++                (start.cmp(cx.no_gc(), position) != Ordering::Greater &&
++                    position.cmp(cx.no_gc(), &end) != Ordering::Greater)
++                    .then(|| hit_test_result.node.clone())
++            },
++        }
++    }
++
++    /// Collapse the selection after a click on selected text. A press alone does not do this,
++    /// because it can start a drag.
++    pub(crate) fn collapse_selection_after_click(
++        &self,
++        cx: &mut JSContext,
++        hit_test_result: &HitTestResult,
++    ) {
++        match self {
++            EditingContext::TextControl(element) => {
++                let text_control = element.text_control_element();
++                text_control
++                    .text_input_mut()
++                    .move_cursor_to_hit_test_result(hit_test_result);
++                text_control.maybe_update_shared_selection();
++            },
++            EditingContext::Document(document) => {
++                let boundary = hit_test_result
++                    .dom_position_for_selection
++                    .clone()
++                    .unwrap_or_else(|| RootedSelectionBoundary::start_of(&hit_test_result.node));
++                if let Some((boundary, _)) = adjust_anchor_for_user_select(cx, boundary) &&
++                    let Some(selection) = document.selection()
++                {
++                    selection.collapse_to_dom_position(cx, &boundary);
++                }
++            },
++        }
++    }
++
++    /// Whether both are the same text control.
++    pub(crate) fn is_same_text_control(&self, other: &Self) -> bool {
++        match (self, other) {
++            (EditingContext::TextControl(one), EditingContext::TextControl(other)) => {
++                one.text_control_element().as_element() == other.text_control_element().as_element()
++            },
++            _ => false,
++        }
++    }
++
++    /// Insert dropped text at the position of the pointer, and select it.
++    ///
++    /// Returns false if nothing was inserted, for example because a listener canceled it.
++    ///
++    /// <https://w3c.github.io/input-events/#interface-InputEvent-Attributes>
++    pub(crate) fn insert_dropped_text(
++        &self,
++        cx: &mut JSContext,
++        hit_test_result: &HitTestResult,
++        drop: TextDrop,
++    ) -> bool {
++        let EditingContext::TextControl(element) = self else {
++            // TODO: Add support for integration with contenteditable, together with pasting.
++            return false;
++        };
++        let text_control = element.text_control_element();
++        let mut offset = text_control
++            .text_input()
++            .utf16_offset_for_hit_test_result(hit_test_result);
++
++        if let Some(source) = drop.move_from &&
++            let EditingContext::TextControl(source_element) = source
++        {
++            let source_control = source_element.text_control_element();
++            let (start, end) = {
++                let text_input = source_control.text_input();
++                (
++                    text_input.selection_start_utf16(),
++                    text_input.selection_end_utf16(),
++                )
++            };
++            let is_same_text_control = source.is_same_text_control(self);
++            // Dropping the text on itself changes nothing.
++            if is_same_text_control && start <= offset && offset <= end {
++                return false;
++            }
++            if source_control.fire_beforeinput_event(cx, None, InputEventType::DeleteByDrag) {
++                return false;
++            }
++            source.remove_the_contents_of_the_selection(cx);
++            source_control.queue_input_event(None, InputEventType::DeleteByDrag);
++            if is_same_text_control && offset > end {
++                offset = offset.saturating_sub(end.saturating_sub(start));
++            }
++        }
++
++        if text_control.fire_beforeinput_event(cx, Some(drop.text), InputEventType::InsertFromDrop) ||
++            !self.pasting_enabled()
++        {
++            return false;
++        }
++        text_control.text_input_mut().set_selection_range_utf16(
++            offset,
++            offset,
++            SelectionDirection::None,
++        );
++        // Listeners can shorten the text, which limits the offset.
++        let offset = text_control.text_input().selection_start_utf16();
++        self.insert_content(cx, drop.text);
++        let end = text_control.text_input().selection_end_utf16();
++        text_control.text_input_mut().set_selection_range_utf16(
++            offset,
++            end,
++            SelectionDirection::Forward,
++        );
++        text_control.maybe_update_shared_selection();
++        text_control.queue_input_event(Some(drop.text.to_owned()), InputEventType::InsertFromDrop);
++        true
++    }
++
+     pub(crate) fn fire_paste_events(&self, text_content: &str) {
+         match self {
+             EditingContext::TextControl(element) => {
+diff --git a/components/script/dom/html/form_controls/text_input.rs b/components/script/dom/html/form_controls/text_input.rs
+index a7e869c42109681f1a6f0ad53709518118ae4b84..e715761ebc39af57b709e16987c76b12678d6444 100644
+--- a/components/script/dom/html/form_controls/text_input.rs
++++ b/components/script/dom/html/form_controls/text_input.rs
+@@ -182,7 +182,9 @@ pub enum InputEventType {
+     InsertLineBreak,
+     InsertFromPaste,
+     InsertCompositionText,
++    InsertFromDrop,
+     DeleteByCut,
++    DeleteByDrag,
+     DeleteContentBackward,
+     DeleteContentForward,
+ }
+@@ -193,8 +195,10 @@ impl InputEventType {
+             Self::InsertText => "insertText",
+             Self::InsertLineBreak => "insertLineBreak",
+             Self::InsertFromPaste => "insertFromPaste",
++            Self::InsertFromDrop => "insertFromDrop",
+             Self::InsertCompositionText => "insertCompositionText",
+             Self::DeleteByCut => "deleteByCut",
++            Self::DeleteByDrag => "deleteByDrag",
+             Self::DeleteContentBackward => "deleteContentBackward",
+             Self::DeleteContentForward => "deleteContentForward",
+         }
+@@ -747,6 +751,33 @@ impl<T: ClipboardProvider> TextInput<T> {
+             .unwrap_or_else(|| self.rope.last_index())
+     }
+ 
++    pub(crate) fn move_cursor_to_hit_test_result(&mut self, hit_test_result: &HitTestResult) {
++        self.clear_selection();
++        self.edit_point = self.edit_point_for_hit_test_result(hit_test_result);
++        self.selection_origin = Some(self.edit_point);
++        self.update_selection_direction();
++    }
++
++    /// The offset of the pointer in the text, for dropping text at that position.
++    pub(crate) fn utf16_offset_for_hit_test_result(
++        &self,
++        hit_test_result: &HitTestResult,
++    ) -> Utf16CodeUnits {
++        self.rope
++            .index_to_utf16_offset(self.edit_point_for_hit_test_result(hit_test_result))
++    }
++
++    /// Whether the pointer is on the selected text.
++    pub(crate) fn selection_contains_hit_test_result(
++        &self,
++        hit_test_result: &HitTestResult,
++    ) -> bool {
++        let index = self.edit_point_for_hit_test_result(hit_test_result);
++        self.has_uncollapsed_selection() &&
++            self.selection_start() <= index &&
++            index <= self.selection_end()
++    }
++
+     fn drag_moved(
+         &mut self,
+         cx: &mut JSContext,
+@@ -794,10 +825,7 @@ impl<T: ClipboardProvider> TextInput<T> {
+                 true
+             },
+             Some(MouseButtonSelectionAction::MoveCursor) => {
+-                self.clear_selection();
+-                self.edit_point = self.edit_point_for_hit_test_result(hit_test_result);
+-                self.selection_origin = Some(self.edit_point);
+-                self.update_selection_direction();
++                self.move_cursor_to_hit_test_result(hit_test_result);
+                 true
+             },
+             _ => false,
+diff --git a/components/script/drag/drag_session.rs b/components/script/drag/drag_session.rs
+index 6c91349d9e4513858b4a6b1d938f2cd471326900..706e07e7f912cac139093219252fda33566e824a 100644
+--- a/components/script/drag/drag_session.rs
++++ b/components/script/drag/drag_session.rs
+@@ -9,6 +9,7 @@ use embedder_traits::{Cursor, MouseButton, MouseButtonAction, MouseButtonEvent,
+ use euclid::Point2D;
+ use html5ever::local_name;
+ use js::context::{JSContext, NoGC};
++use keyboard_types::Modifiers;
+ use layout_api::HitTestFlags;
+ use script_bindings::codegen::GenericBindings::DataTransferBinding::DataTransferMethods;
+ use script_bindings::codegen::GenericBindings::HTMLImageElementBinding::HTMLImageElementMethods;
+@@ -21,6 +22,7 @@ use script_traits::ConstellationInputEvent;
+ use servo_base::id::WebViewId;
+ use style_traits::CSSPixel;
+ 
++use crate::dom::document::editing::{EditingContext, TextDrop};
+ use crate::dom::event::{Event, EventCancelable};
+ use crate::dom::html::form_controls::input_type::InputType;
+ use crate::dom::inputevent::HitTestResult;
+@@ -108,6 +110,33 @@ impl DragOperation {
+     }
+ }
+ 
++/// The node that is dragged, and whether the drag was invoked on a selection.
++///
++/// <https://html.spec.whatwg.org/multipage/#drag-and-drop-initiation>
++pub(crate) enum DragSource {
++    Element(DomRoot<Node>),
++    Selection(DomRoot<Node>),
++}
++
++impl DragSource {
++    /// Find what to drag after a press of the primary mouse button.
++    pub(crate) fn find(
++        cx: &mut JSContext,
++        document: &Document,
++        hit_test_result: &HitTestResult,
++        include_selection: bool,
++    ) -> Option<Self> {
++        let node = &hit_test_result.node;
++        if include_selection {
++            let editing_context = document.editing_context(cx, node);
++            if let Some(node) = editing_context.find_dragged_selection(cx, hit_test_result) {
++                return Some(Self::Selection(node));
++            }
++        }
++        find_drag_source(cx.no_gc(), node).map(Self::Element)
++    }
++}
++
+ #[derive(Clone, Copy, PartialEq)]
+ enum DragEventType {
+     Start,
+@@ -176,6 +205,8 @@ pub(crate) struct DragAndDrop {
+     /// The node that will be dragged, if the pointer moves far enough before the primary
+     /// button is released.
+     candidate: MutNullableDom<Node>,
++    /// Whether the drag was invoked on a selection.
++    drags_selection: Cell<bool>,
+     /// Where the primary button was pressed, relative to the viewport of the candidate.
+     #[no_trace]
+     start_point: Cell<Point2D<f32, CSSPixel>>,
+@@ -209,7 +240,7 @@ impl DragAndDrop {
+     pub(crate) fn set_candidate(
+         &self,
+         window: &Window,
+-        source: Option<&Node>,
++        source: DragSource,
+         hit_test_result: &HitTestResult,
+     ) {
+         if self.is_handling_event.get() {
+@@ -218,7 +249,12 @@ impl DragAndDrop {
+         // The `WebView` of an earlier drag can close before the drag ends.
+         self.clear();
+         self.webview_id.set(Some(window.webview_id()));
+-        self.candidate.set(source);
++        let (node, drags_selection) = match source {
++            DragSource::Element(node) => (node, false),
++            DragSource::Selection(node) => (node, true),
++        };
++        self.candidate.set(Some(&node));
++        self.drags_selection.set(drags_selection);
+         self.start_point.set(hit_test_result.point_in_frame);
+         self.source_point.set(hit_test_result.into());
+     }
+@@ -374,6 +410,7 @@ impl DragAndDrop {
+         }
+ 
+         self.candidate.set(None);
++        source_document.event_handler().keep_selection_on_mouse_up();
+         if source.is_connected() && source_document.is_fully_active() {
+             self.is_handling_event.set(true);
+             self.start(cx, window, &source, input_event);
+@@ -393,9 +430,16 @@ impl DragAndDrop {
+         // in this section must use this drag data store.
+         let mut data_store = DragDataStore::new();
+ 
++        // Step 6. If it is a selection, then add its text to the drag data store.
+         // Step 7. If the list of dragged nodes is not empty, then add the URLs of links and
+         // images to the drag data store.
+-        if let Some(url) = url_for_drag(source) {
++        if self.drags_selection.get() {
++            // A listener can remove the selection before the drag starts.
++            let Some(text) = editing_context_for(cx, source).selection_content(cx) else {
++                return;
++            };
++            data_store.set_data(DOMString::from_static("text/plain"), DOMString::from(text));
++        } else if let Some(url) = url_for_drag(source) {
+             data_store.set_data(DOMString::from_static("text/uri-list"), url);
+         }
+ 
+@@ -500,8 +544,13 @@ impl DragAndDrop {
+                     input_event,
+                 )
+             })
+-            .filter(|result| result.canceled)
+-            .map(|result| DragOperation::negotiate(&result.effect_allowed, &result.drop_effect))
++            .map(|result| {
++                if result.canceled {
++                    DragOperation::negotiate(&result.effect_allowed, &result.drop_effect)
++                } else {
++                    self.default_operation(cx, source, &result.effect_allowed, input_event)
++                }
++            })
+             .unwrap_or_default();
+         self.operation.set(operation);
+ 
+@@ -604,6 +653,8 @@ impl DragAndDrop {
+             if result.canceled {
+                 self.operation
+                     .set(DragOperation::from_drop_effect(&result.drop_effect));
++            } else {
++                self.drop_text(cx, window, source, input_event);
+             }
+         }
+ 
+@@ -628,6 +679,101 @@ impl DragAndDrop {
+         }
+     }
+ 
++    /// The operation that results from a `dragover` event that is not canceled.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++    /// > If the current target element is a text control [...] and the drag data store item list
++    /// > contains an item with the drag data item type string "text/plain" and the drag data item
++    /// > kind text, then set the current drag operation to either "copy" or "move", as
++    /// > appropriate given the platform conventions.
++    fn default_operation(
++        &self,
++        cx: &mut JSContext,
++        source: &Node,
++        effect_allowed: &str,
++        input_event: &ConstellationInputEvent,
++    ) -> DragOperation {
++        let accepts_text = self
++            .current_target
++            .get()
++            .is_some_and(|target| editing_context_for(cx, target.upcast()).pasting_enabled());
++        if !accepts_text || self.dragged_text().is_none() {
++            return DragOperation::None;
++        }
++        let can_move = self.drags_selection.get() &&
++            editing_context_for(cx, source).cutting_enabled() &&
++            !input_event
++                .active_keyboard_modifiers
++                .contains(Modifiers::CONTROL);
++        [
++            can_move.then_some(DragOperation::Move),
++            Some(DragOperation::Copy),
++        ]
++        .into_iter()
++        .flatten()
++        .find(|operation| {
++            DragOperation::negotiate(effect_allowed, operation.as_str()) == *operation
++        })
++        .unwrap_or_default()
++    }
++
++    /// Insert the dragged text in the text control under the pointer, if there is one.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#drag-and-drop-processing-model>
++    fn drop_text(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        source: &Node,
++        input_event: &ConstellationInputEvent,
++    ) {
++        let Some(text) = self.dragged_text() else {
++            return;
++        };
++        let Some(target) = self.current_target.get() else {
++            return;
++        };
++        let editing_context = editing_context_for(cx, target.upcast());
++        if !editing_context.pasting_enabled() {
++            return;
++        }
++        // The listeners of the `drop` event can move or remove the target.
++        let Some(hit_test_result) =
++            window.hit_test_from_input_event(cx, HitTestFlags::IncludeDomPosition, input_event)
++        else {
++            return;
++        };
++        if !editing_context.is_same_text_control(&editing_context_for(cx, &hit_test_result.node)) {
++            self.operation.set(DragOperation::None);
++            return;
++        }
++
++        let source_context = (self.operation.get() == DragOperation::Move &&
++            self.drags_selection.get())
++        .then(|| editing_context_for(cx, source))
++        .filter(EditingContext::cutting_enabled);
++        let inserted = editing_context.insert_dropped_text(
++            cx,
++            &hit_test_result,
++            TextDrop {
++                text: &text,
++                move_from: source_context.as_ref(),
++            },
++        );
++        if !inserted {
++            self.operation.set(DragOperation::None);
++        }
++    }
++
++    fn dragged_text(&self) -> Option<String> {
++        self.data_store
++            .borrow()
++            .as_ref()?
++            .find_matching_text(&DOMString::from_static("text/plain"))
++            .map(|text| text.to_string())
++            .filter(|text| !text.is_empty())
++    }
++
+     fn clear(&self) {
+         self.source.set(None);
+         self.current_target.set(None);
+@@ -733,6 +879,14 @@ impl DragAndDrop {
+     ///
+     /// <https://html.spec.whatwg.org/multipage/#fire-a-dnd-event>
+     fn uninitialized_effect(&self) -> DragOperation {
++        if self.drags_selection.get() {
++            // > "move" if what is being dragged is a selection from a text control, and "copy" if
++            // > it is any other selection.
++            return match self.source.get() {
++                Some(source) if source.is::<Element>() => DragOperation::Move,
++                _ => DragOperation::Copy,
++            };
++        }
+         match self.source.get() {
+             Some(source)
+                 if source
+@@ -752,7 +906,7 @@ impl DragAndDrop {
+ /// > If it is a drag-and-drop operation [that was not] invoked on a selection, then it is the
+ /// > first element, going up the ancestor chain, starting at the node that the user tried to
+ /// > drag, that has the IDL attribute draggable set to true.
+-pub(crate) fn find_drag_source(no_gc: &NoGC, node: &Node) -> Option<DomRoot<Node>> {
++fn find_drag_source(no_gc: &NoGC, node: &Node) -> Option<DomRoot<Node>> {
+     for ancestor in node.inclusive_ancestors_in_flat_tree_unrooted(no_gc) {
+         // Such as the `<img>` inside an image button.
+         if ancestor.is_in_ua_widget() {
+@@ -803,6 +957,10 @@ fn is_draggable(element: &Element) -> bool {
+     is_link || element.is::<HTMLImageElement>() && element.has_attribute(&local_name!("src"))
+ }
+ 
++fn editing_context_for(cx: &mut JSContext, node: &Node) -> EditingContext {
++    node.owner_document().editing_context(cx, node)
++}
++
+ /// The URL that represents a dragged link or image.
+ fn url_for_drag(source: &Node) -> Option<DOMString> {
+     let url = if let Some(image) = source.downcast::<HTMLImageElement>() {
