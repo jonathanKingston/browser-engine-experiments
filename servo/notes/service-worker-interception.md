@@ -74,9 +74,11 @@ A worker that a service worker controls tells the manager so, and tells it again
 
 ## Images and other subresources
 
-`cssimagecredentials` to `svgtarget` follow `weblocksnames`. They pass 39 more pages and lose none, in three runs of each changed page on both builds, with a new browser each time. Six are service worker pages, 32 are CSS shapes pages and one is a mask page. The comparison covers all of `/service-workers/`, Content Security Policy, fetch, forms, scripts, workers, messaging, SVG, and the CSS image and float pages.
+`cssimagecredentials` to `svgtarget` pass 39 more pages and lose none. Six are service worker pages, 32 are CSS shapes pages and one is a mask page. They fail three runs out of three on `opfssync` and pass three out of three with the entries. The comparison covers all of `/service-workers/`, Content Security Policy, fetch, forms, scripts, workers, messaging, SVG, and the CSS image and float pages.
 
-The saved comparison holds one full run of 9,021 pages on each build. It also shows one more gain, `unregister.https.html`, and three losses: `frame-src-same-document-meta.sub.html`, `huge-fetch.any.sharedworker.html` and `background-size-041.html`. Six repeats of each with a new browser pass on both builds, so none of them comes from these entries. `performance-timeline.https.html` and `inheritance/history.sub.html` fail on both builds, and the number of assertions that pass varies from run to run.
+The saved comparison holds one full run of 9,021 pages on each build. It also shows two more gains, `background-size-042.html` and `abort-after-receive.any.worker.html`, and five losses: `document-write-iframe.html`, `background-size-041.html`, `static-router-multiple-caches.https.html`, `send-redirect.htm` and `abort-during-headers-received.window.html`, which crashed. In six repeats of each, `send-redirect.htm` fails on both builds some of the time and the others always pass on both, so none of them comes from these entries. The crash left no message and its cause is not known. `performance-timeline.https.html` varies on both builds too.
+
+The entries were first measured on `weblocksnames`, with the same 39 gains. They have since been rebased onto `svgcsstransform` without changing what they do. On a build there, the 39 gained pages pass three runs out of three. The full comparison was not repeated.
 
 | Entry | Service worker page |
 |---|---|
