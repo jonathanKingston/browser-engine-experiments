@@ -201,7 +201,7 @@ The same 430 pages ran on both builds, with `rtc`. The three entries share one c
 
 The gain is `webrtc-priority/RTCPeerConnection-ondatachannel.html`, from `rtcpriority`. No page, assertion or status got worse. The other two entries fix cases that no page covers, so they rest on tests in `components/webrtc` and `rtc` that fail without them. A page of our own also reused an id, connected both peers, read the roles and moved a channel with a priority to a worker.
 
-All 56 tests in `components/webrtc` pass with `rtc`, including the one that was ignored because of the reset. The rooting lint reports no errors. The parts for libwebrtc [have not been compiled](webrtc-libwebrtc.md#not-checked).
+All 56 tests in `components/webrtc` pass with `rtc`, including the one that was ignored because of the reset. The rooting lint reports no errors. With libwebrtc, [50 pass and 6 are ignored](webrtc-libwebrtc.md#not-checked), against 49 and 6 before.
 
 ### Not worth a patch
 

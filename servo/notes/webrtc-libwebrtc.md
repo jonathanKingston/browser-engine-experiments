@@ -103,7 +103,7 @@ This is in libwebrtc’s ICE. The cause has not been confirmed in a Servo build.
 
 ## Not checked
 
-* `rtcpriority` and `rtcdtlsrole` also change this backend, but that code has not been compiled. No clang 21.1 was available.
+* Any page with `rtcreusedid`, `rtcpriority` and `rtcdtlsrole` on this backend. The tests in `components/webrtc` ran with them on `rtclibtransports` at stage 1210, with LLVM 21.1.8: 50 pass and 6 are ignored, against 49 and 6 before. The browser was not built.
 
 * A connection between two machines.
 * A build with GStreamer, which uses the same crate and so changes backend too, and any target but Linux x86_64.
