@@ -35,7 +35,7 @@ Each layered glyph is drawn opaquely in its own layer, which then fades. Two nei
 
 108 small canvases were compared with Chromium, in a page and in a worker. They cover fills, strokes, shadows, 15 composite operations, gradients, patterns, transforms, clips, `maxWidth`, and huge, tiny and empty text. With every layer using a palette color, 86 match within 3 of 255 levels. Four blurred or slanted cases differ by at most 6 levels. The others are older gaps that both builds have:
 
-* Canvas text draws no bitmap emoji at all, so the alpha bug cannot show there.
+* Canvas text draws no bitmap emoji at all. [Later entries](canvas-emoji.md) draw them and fade them the same way.
 * `letterSpacing` has no effect.
 * `maxWidth` uses a smaller font, where Chromium squeezes the text.
 * A pattern that does not repeat is limited to the canvas origin.
@@ -65,4 +65,4 @@ Each pair runs 4,306 pages: all of `html/canvas`, and pages for color fonts, emo
 
 The runs had no WebTransport server, because the machine has no IPv6.
 
-WPT has no page that catches these bugs. `colr-glyph-composition.html` passes, but only because its emoji is blank in both the page and its reference.
+WPT has no page that catches these bugs. `colr-glyph-composition.html` passes, but with these entries alone its emoji is blank in both the page and its reference. The [entries for bitmap emoji](canvas-emoji.md) make it paint one.

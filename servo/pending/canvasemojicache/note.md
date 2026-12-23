@@ -1,0 +1,1 @@
+**Share the decoded images of emoji in canvas text.** `glifo` decoded the PNG image again for each emoji it drew, and kept every copy until the canvas was painted. Each thread now keeps up to 16 MB of decoded images. Drop when `glifo` reuses decoded images without its glyph atlas. See [the notes](notes/canvas-emoji.md).

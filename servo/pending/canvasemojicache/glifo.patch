@@ -1,0 +1,185 @@
+Subject: [PATCH] glifo: Share the decoded images of bitmap glyphs
+
+Copyright 2025 the Vello Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+diff --git a/glifo/src/bitmap.rs b/glifo/src/bitmap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c755e5c4ca5f78319e46b6c84107e63d986576a
+--- /dev/null
++++ b/glifo/src/bitmap.rs
+@@ -0,0 +1,85 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Decoded images of bitmap glyphs.
++
++use crate::Pixmap;
++use crate::glyph::FontInfo;
++use alloc::sync::Arc;
++use core::cell::RefCell;
++use hashbrown::HashMap;
++
++std::thread_local! {
++    static IMAGES: RefCell<BitmapCache> = RefCell::default();
++}
++
++/// Identifies an image in a font. A glyph has one image for each strike.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct BitmapKey {
++    font_id: u64,
++    font_index: u32,
++    glyph_id: u32,
++    ppem_bits: u32,
++}
++
++/// The images used last on a thread.
++///
++/// Images start in `recent`. Once these take up half of the limit, they replace the ones
++/// in `older`, which are dropped unless they were used again in the meantime.
++#[derive(Default)]
++struct BitmapCache {
++    recent: HashMap<BitmapKey, Arc<Pixmap>>,
++    recent_bytes: usize,
++    older: HashMap<BitmapKey, Arc<Pixmap>>,
++}
++
++impl BitmapCache {
++    const MAX_BYTES: usize = 16 * 1024 * 1024;
++
++    fn get(&mut self, key: &BitmapKey) -> Option<Arc<Pixmap>> {
++        if let Some(pixmap) = self.recent.get(key) {
++            return Some(pixmap.clone());
++        }
++        let pixmap = self.older.remove(key)?;
++        self.insert(*key, pixmap.clone());
++        Some(pixmap)
++    }
++
++    fn insert(&mut self, key: BitmapKey, pixmap: Arc<Pixmap>) {
++        let bytes = size_of_val(pixmap.data());
++        if bytes > Self::MAX_BYTES / 2 {
++            return;
++        }
++        if self.recent_bytes + bytes > Self::MAX_BYTES / 2 {
++            self.older = core::mem::take(&mut self.recent);
++            self.recent_bytes = 0;
++        }
++        self.recent_bytes += bytes;
++        self.recent.insert(key, pixmap);
++    }
++}
++
++/// Decode the PNG image of a glyph, or return the image from an earlier call.
++///
++/// A renderer keeps the image of every glyph until it has drawn the scene, so sharing them
++/// saves memory as well as time.
++pub(crate) fn decode_png(
++    font_info: FontInfo,
++    glyph_id: u32,
++    ppem: f32,
++    data: &[u8],
++) -> Option<Arc<Pixmap>> {
++    let key = BitmapKey {
++        font_id: font_info.id,
++        font_index: font_info.index,
++        glyph_id,
++        ppem_bits: ppem.to_bits(),
++    };
++    IMAGES.with_borrow_mut(|images| {
++        images.get(&key).or_else(|| {
++            let pixmap = Arc::new(Pixmap::from_png(std::io::Cursor::new(data)).ok()?);
++            images.insert(key, pixmap.clone());
++            Some(pixmap)
++        })
++    })
++}
+diff --git a/glifo/src/glyph.rs b/glifo/src/glyph.rs
+index b0bea9fbd6b2d92fee74798d825c19716a14c7d4..a4d9b8a3800445106c46b34458e1a06828209bc4 100644
+--- a/glifo/src/glyph.rs
++++ b/glifo/src/glyph.rs
+@@ -618,17 +618,20 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
+ 
+             // ── Bitmap Glyphs ────────────────────────────────────────────
+             let mut bitmap_unavailable_reason = None;
+-            let bitmap_data: Option<(skrifa::bitmap::BitmapGlyph<'_>, Pixmap)> = bitmaps
++            let bitmap_data: Option<(skrifa::bitmap::BitmapGlyph<'_>, Arc<Pixmap>)> = bitmaps
+                 .glyph_for_size(Size::new(draw_props.font_size), glyph_id)
+                 .and_then(|g| match g.data {
+                     #[cfg(feature = "png")]
+-                    BitmapData::Png(data) => match Pixmap::from_png(std::io::Cursor::new(data)) {
+-                        Ok(pixmap) => Some((g, pixmap)),
+-                        Err(_) => {
+-                            bitmap_unavailable_reason = Some(GlyphSkipReason::BitmapDecodeFailed);
+-                            None
++                    BitmapData::Png(data) => {
++                        match crate::bitmap::decode_png(font_info, glyph.id, g.ppem_y, data) {
++                            Some(pixmap) => Some((g, pixmap)),
++                            None => {
++                                bitmap_unavailable_reason =
++                                    Some(GlyphSkipReason::BitmapDecodeFailed);
++                                None
++                            }
+                         }
+-                    },
++                    }
+                     #[cfg(not(feature = "png"))]
+                     BitmapData::Png(_) => {
+                         bitmap_unavailable_reason = Some(GlyphSkipReason::PngSupportDisabled);
+@@ -1318,7 +1321,7 @@ fn calculate_outline_transform(
+ ///
+ /// This wraps the pixmap in a `GlyphType::Bitmap` with its display area,
+ /// without any positioning information.
+-fn create_bitmap_glyph(pixmap: Pixmap) -> GlyphType<'static> {
++fn create_bitmap_glyph(pixmap: Arc<Pixmap>) -> GlyphType<'static> {
+     // Scale factor already accounts for ppem, so we can just draw in the size of the
+     // actual image
+     let area = Rect::new(
+@@ -1328,10 +1331,7 @@ fn create_bitmap_glyph(pixmap: Pixmap) -> GlyphType<'static> {
+         f64::from(pixmap.height()),
+     );
+ 
+-    GlyphType::Bitmap(GlyphBitmap {
+-        pixmap: Arc::new(pixmap),
+-        area,
+-    })
++    GlyphType::Bitmap(GlyphBitmap { pixmap, area })
+ }
+ 
+ /// Calculate transform for bitmap glyphs.
+diff --git a/glifo/src/lib.rs b/glifo/src/lib.rs
+index 0abad7ecf290b4c7fc9259d861f8eace7c35758f..7d8e8b26a7c6376346e9df124ee57ca2056193cd 100644
+--- a/glifo/src/lib.rs
++++ b/glifo/src/lib.rs
+@@ -48,6 +48,8 @@ use peniko::{self, color, kurbo};
+ use vello_common::pixmap::Pixmap;
+ 
+ pub mod atlas;
++#[cfg(feature = "png")]
++mod bitmap;
+ mod colr;
+ mod glyph;
+ mod interface;
