@@ -1,0 +1,1 @@
+**Import what variadic interface arguments need in every build.** The bindings for `Highlight` use `native_from_handlevalue` and `DomSlice`, which were only imported with the `testbinding` feature. Without it, `servo-script` did not compile. No page should change.
