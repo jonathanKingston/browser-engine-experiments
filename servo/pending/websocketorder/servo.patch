@@ -1,0 +1,123 @@
+diff --git a/components/net/tests/websocket_loader.rs b/components/net/tests/websocket_loader.rs
+index 30ea5cb9151698de611af248430c81725e342ace..90e5fd1a19b419f18943b1a23ed7ee19fa033526 100644
+--- a/components/net/tests/websocket_loader.rs
++++ b/components/net/tests/websocket_loader.rs
+@@ -315,3 +315,47 @@ fn test_websocket_uses_http1_without_support_for_http2() {
+     socket.assert_closes();
+     assert!(server.handshakes.is_empty());
+ }
++
++#[test]
++fn test_websockets_connect_to_a_server_in_turn() {
++    // This starts the async runtime.
++    let _ = create_generic_embedder_proxy::<()>();
++    let listener = spawn_blocking_task(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
++    let url = format!("http://{}/", listener.local_addr().unwrap());
++    let url = ServoUrl::parse(&url).unwrap();
++    let connecting = Arc::new(AtomicUsize::new(0));
++    let max_connecting = Arc::new(AtomicUsize::new(0));
++    let max = max_connecting.clone();
++    spawn_task(async move {
++        loop {
++            let (stream, _) = listener.accept().await.unwrap();
++            max.fetch_max(
++                connecting.fetch_add(1, Ordering::SeqCst) + 1,
++                Ordering::SeqCst,
++            );
++            let connecting = connecting.clone();
++            spawn_task(async move {
++                tokio::time::sleep(Duration::from_millis(50)).await;
++                connecting.fetch_sub(1, Ordering::SeqCst);
++                echo(accept_async(stream).await.unwrap()).await;
++            });
++        }
++    });
++
++    std::thread::scope(|scope| {
++        let sockets: Vec<_> = (0..4)
++            .map(|_| {
++                let url = url.clone();
++                scope.spawn(move || {
++                    let mut context = new_fetch_context(None, None, None);
++                    open_websocket(&mut context, url, &[])
++                })
++            })
++            .collect();
++        for socket in sockets {
++            // A WebSocket that is open does not hold up the others.
++            socket.join().unwrap().assert_opened(None);
++        }
++    });
++    assert_eq!(max_connecting.load(Ordering::SeqCst), 1);
++}
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 14be1dacb07c2cbcf3b0585159ed0aa8177fba70..35bf7325c6801189204638b98d3cf9fc99002c8d 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -11,8 +11,10 @@
+ //! over events from the network and events from the DOM, using async/await to avoid
+ //! the need for a dedicated thread per websocket.
+ 
+-use std::sync::Arc;
++use std::collections::HashMap;
++use std::net::SocketAddr;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, LazyLock};
+ 
+ use async_tungstenite::WebSocketStream;
+ use async_tungstenite::tokio::{TokioAdapter, client_async_tls_with_connector_and_config};
+@@ -32,12 +34,14 @@ use hyper_util::rt::TokioIo;
+ use log::{debug, trace, warn};
+ use net_traits::request::{RequestBuilder, RequestMode};
+ use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
++use parking_lot::Mutex;
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+ use servo_base::generic_channel::CallbackSetter;
+ use servo_url::ServoUrl;
+-use tokio::net::TcpStream;
++use tokio::net::{TcpStream, lookup_host};
+ use tokio::select;
+ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
++use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+ use tokio_rustls::TlsConnector;
+ use tungstenite::error::{Error, ProtocolError, SubProtocolError, UrlError};
+ use tungstenite::handshake::client::Response;
+@@ -312,6 +316,23 @@ async fn run_ws_loop<S: AsyncRead + AsyncWrite + Unpin>(
+     }
+ }
+ 
++/// The servers with a handshake over HTTP/1.1 in progress or waiting to start.
++static HANDSHAKES: LazyLock<Mutex<HashMap<SocketAddr, Arc<AsyncMutex<()>>>>> =
++    LazyLock::new(Default::default);
++
++/// Wait until no other WebSocket is connecting to `address`. The next one can start when
++/// the returned guard is dropped.
++/// <https://www.rfc-editor.org/rfc/rfc6455#section-4.1>
++async fn wait_for_other_handshakes(address: SocketAddr) -> OwnedMutexGuard<()> {
++    let handshake = {
++        let mut handshakes = HANDSHAKES.lock();
++        // Each WebSocket that is connecting, or waiting to, holds a reference.
++        handshakes.retain(|_, handshake| Arc::strong_count(handshake) > 1);
++        handshakes.entry(address).or_default().clone()
++    };
++    handshake.lock_owned().await
++}
++
+ type Http2Stream = TokioAdapter<TokioIo<Upgraded>>;
+ 
+ /// Open a WebSocket as a stream of an HTTP/2 connection that is already in use for the
+@@ -428,8 +449,12 @@ pub(crate) async fn start_websocket(
+             return Ok::<_, Error>((Either::Left(stream), response));
+         }
+ 
+-        let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
+-        let socket = try_socket.map_err(Error::Io)?;
++        let addresses: Vec<_> = lookup_host((&*domain.to_string(), port)).await?.collect();
++        let _handshake = match addresses.first() {
++            Some(address) => Some(wait_for_other_handshakes(*address).await),
++            None => None,
++        };
++        let socket = TcpStream::connect(&*addresses).await?;
+         let connector = TlsConnector::from(Arc::new(tls_config));
+ 
+         // TODO(pylbrecht): move request conversion to a separate function
