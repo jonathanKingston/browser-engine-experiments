@@ -1,6 +1,6 @@
 # What service workers intercept
 
-These entries follow `brokenbody`, stage 1125. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/cspevaldirective/focused.json.gz) compare `brokenbody` with `cspevaldirective` as one batch. `opaqueorigins`, which landed first, made `redirectedorigin` redundant, so the batch no longer has it.
+These entries follow `brokenbody`, stage 1125. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/authcache/focused.json.gz) compare `brokenbody` with `authcache` as one batch. `opaqueorigins`, which landed first, made `redirectedorigin` redundant, so the batch no longer has it.
 
 ## Where the patches differ from the specifications
 
@@ -41,23 +41,25 @@ Each gained page ran on the build after every patch. The builds were made before
 
 The batch now gains nine more pages, which timed out until [stages 1104–1114](service-worker-clients.md) added `clients.claim()` and `clients.matchAll()`. They are not in the table. Three of them, `secure-context`, `sandboxed-iframe-fetch-event` and `worker-in-sandboxed-iframe-by-csp-fetch-event`, test `insecureancestor`, `sandboxedblob` and `sandboxedparent`. `workercsperror` is needed by the pages that `workercspreport` gains.
 
-## Losses in the comparison
+## Results of the comparison
 
-The comparison covers 3,593 pages. Pages that changed ran twice more on both builds. 54 pages gained in all three runs and one lost.
+The comparison covers 3,593 pages. Pages that changed ran twice more on both builds. 54 pages gained in all three runs and none lost.
 
-Seven more pages passed in all three runs before the patches and failed at least once after them. They are `304-update.any.sharedworker`, `heuristic.any`, `heuristic.any.sharedworker`, `request-cache-default.any.sharedworker`, `request-cache-force-cache.any`, `request-cache-force-cache.any.sharedworker` and `update-no-cache-request-headers.https`.
+The saved pair also lists `credentials.tentative.any.html` as gained and `stale-css.html` as lost. `credentials.tentative.any.html` failed one of its three runs after the patches. `stale-css.html` passes one run in three on both builds.
 
-`registration-updateviacache.https.html`, the page that is always lost, and these seven have the same cause. `authentry` remembers a login and sends it with every later request to that origin, and `HttpCache` never stored a response to a request with an `Authorization` header. The pages pass on their own. They fail after a page that logs in to the same origin, such as `authentication-redirection-stored-credentials.window.html` or `fetch-cors-xhr.https.html`. The same order passes without the batch.
+Without `authcache`, the last entry, the other 12 gain the same 54 pages but lose eight. `registration-updateviacache.https.html` failed in four of five runs. Seven more failed at least once: `304-update.any.sharedworker`, `heuristic.any`, `heuristic.any.sharedworker`, `request-cache-default.any.sharedworker`, `request-cache-force-cache.any`, `request-cache-force-cache.any.sharedworker` and `update-no-cache-request-headers.https`. All eight pass in every run with it.
 
-`getregistration.https.html` also failed once after the patches. It passes after a login, and it failed without the batch in an earlier comparison, so it is unstable.
+They have one cause. `authentry` remembers a login and sends it with every later request to that origin, and `HttpCache` never stored a response to a request with an `Authorization` header. The pages pass on their own. They fail after a page that logs in to the same origin, such as `authentication-redirection-stored-credentials.window.html` or `fetch-cors-xhr.https.html`. The same order passes without the batch.
 
-`blob-url-in-main-window-self-navigate-inherits.sub.html` crashed after the patches and timed out before them. It crashes on both builds in both reruns.
+`getregistration.https.html` also failed once without `authcache`. It passes after a login, and it failed without the batch in an earlier comparison, so it is unstable.
+
+`blob-url-in-main-window-self-navigate-inherits.sub.html` crashed after the patches and timed out before them. It crashes on both builds in the reruns.
 
 The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
 ## Caching responses to requests with credentials
 
-`authcache` follows the batch and fixes those losses. The old rule is for shared caches, and a browser cache is private. The cache now stores these responses, with some limits:
+`authcache` fixes those losses. The old rule is for shared caches, and a browser cache is private. The cache now stores these responses, with some limits:
 
 * A response is only reused for a request with the same `Authorization` header. One without the header is only reused for a request without it. RFC 9111 allows more reuse, but servers often leave the header out of `Vary`.
 * The same check applies to ranges and to the response that a 304 refreshes.
