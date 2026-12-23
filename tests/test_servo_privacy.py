@@ -8,9 +8,10 @@ import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_privacy import (CATEGORIES, FIRST, HSTS, INSECURE, LEFT_OUT, LIVE, RESULTS_HOST, RESULTS_PORT, SECOND,
-                           UPGRADABLE, Front, Leaks, Quiet, Session, counts, outcome, reduce, route, summary,
-                           tracker_cookies)
+from servo_privacy import (CATEGORIES, FIRST, HSTS, INSECURE, LEFT_OUT, LIVE, RESULTS_HOST, RESULTS_PORT, SAVED,
+                           SECOND, UPGRADABLE, Front, Leaks, Quiet, Session, check, counts, encode, outcome, reduce,
+                           route, summary, tracker_cookies)
+from servo_score import DATA
 
 
 def raw(**categories):
@@ -150,6 +151,32 @@ class ResultTests(unittest.TestCase):
         self.assertIn("| Total | 1 of 2 (1 unsupported) | 2 of 2 (1 inconclusive) |", text)
         self.assertIn("| b | fail | pass |", text)
         self.assertNotIn("| a |", text)
+
+
+class SavedTests(unittest.TestCase):
+    def setUp(self):
+        self.text = SAVED.read_text()
+        self.data = json.loads(self.text)
+
+    def test_the_saved_run_is_complete_and_marked_preliminary(self):
+        check(self.data)
+        self.assertIs(self.data["preliminary"], True)
+        self.assertEqual(encode(self.data), self.text)
+
+    def test_the_note_has_the_saved_table(self):
+        table = summary(self.data).split("\n\n")[1].split("\n")[2:]
+        note = (DATA / "notes/privacy-checks.md").read_text()
+        for row in table:
+            self.assertIn(row, note)
+
+    def test_rejects_a_run_with_different_tests_or_flags(self):
+        del self.data["browsers"]["base"]["results"]["https"]["Upgradable image"]
+        with self.assertRaisesRegex(ValueError, "same tests"):
+            check(self.data)
+        self.data = json.loads(self.text)
+        self.data["browsers"]["servo"]["flags"] = ["--pref=a=false"]
+        with self.assertRaisesRegex(ValueError, "flags"):
+            check(self.data)
 
 
 if __name__ == "__main__":

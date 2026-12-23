@@ -4,6 +4,7 @@
       --browser servo=CHECKOUT/target/release/STAGE --browser base=CHECKOUT/target/release/base \\
       --browser chrome=/usr/bin/google-chrome --report run.json
   servo_privacy.py --summary run.json
+  servo_privacy.py --save STAGE run.json
 
 The first run fetches the pinned PrivacyTests revision and the packages its servers need. Its
 pages and servers run unchanged. The browsers send every request to a proxy here, which answers
@@ -12,8 +13,8 @@ chromedriver on the path. Any other name is a Servo build.
 
 The tests in LEFT_OUT need a real network, HTTP/3 or several machines, and are not run or counted.
 
-PrivacyTests asks people to contact its author before they publish results. Keep reports
-in .runs until then.
+A saved report names the patched build servo, the unpatched one base, and chrome. Its results
+are preliminary: servo/notes/privacy-checks.md says why.
 """
 import argparse
 from collections import Counter
@@ -40,13 +41,14 @@ import threading
 import time
 from urllib.parse import parse_qs, quote, urlsplit
 
-from servo_score import DATA
+from servo_score import DATA, PINS, RESULTS
 from servo_sites import command, free_port, launch, version
 
 SOURCE = "https://github.com/privacytests/privacytests.org.git"
 REVISION = "32a4bbe7820059061d48d74c46ea3097adc15862"
 PACKAGES = ("express@4.22.3", "cors@2.8.6", "uuid@8.3.2", "expiry-map@2.0.0", "idb-keyval@3.2.0")
 PRELOAD = DATA / "bench/privacy/local.js"
+SAVED = RESULTS / "privacy.json"
 
 FILES, LIVE, RESULTS_PORT = "files", 3333, 3335
 # The ports of the servers that end TLS themselves.
@@ -529,6 +531,43 @@ def summary(data):
     return "\n".join(lines)
 
 
+def encode(data):
+    """Write one test per line, so a new run reads as a list of changed tests."""
+    def tests(found):
+        return ",\n".join(f"     {json.dumps(name)}: {json.dumps(test)}" for name, test in found.items())
+
+    browsers = []
+    for name, browser in data["browsers"].items():
+        head = json.dumps({key: value for key, value in browser.items() if key != "results"})[1:-1]
+        rows = ",\n".join(f"    {json.dumps(category)}: {{\n{tests(found)}\n    }}"
+                          for category, found in browser["results"].items())
+        browsers.append(f'  {json.dumps(name)}: {{\n   {head},\n   "results": {{\n{rows}\n   }}\n  }}')
+    head = json.dumps({key: value for key, value in data.items() if key != "browsers"}, indent=1)
+    return head[:-2] + ',\n "browsers": {\n' + ",\n".join(browsers) + "\n }\n}\n"
+
+
+def check(data):
+    """Reject a report that isn't one run of the pinned tests in all three browsers."""
+    if data["browsers"].keys() != {"servo", "base", "chrome"}:
+        raise ValueError("A saved report needs the browsers servo, base and chrome")
+    if data["revision"] != REVISION:
+        raise ValueError(f"The report is not from PrivacyTests {REVISION}")
+    names = [{(category, test) for category in CATEGORIES for test in browser["results"][category]}
+             for browser in data["browsers"].values()]
+    if not names[0] or any(found != names[0] for found in names):
+        raise ValueError("The browsers did not run the same tests")
+    if any(browser["flags"] for browser in data["browsers"].values()):
+        raise ValueError("A saved report uses no extra flags")
+
+
+def save(path, stage, report):
+    if stage not in [patch["name"] for patch in PINS["patches"]]:
+        raise ValueError(f"No stage named {stage}")
+    data = {"preliminary": True, "stage": stage, **json.loads(report.read_text())}
+    check(data)
+    path.write_text(encode(data))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tests", type=Path, default=Path(".runs/privacytests"), help="PrivacyTests checkout")
@@ -538,12 +577,16 @@ def main():
     parser.add_argument("--limit", type=int, default=45, help="seconds to wait for a page's results")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--summary", type=Path, metavar="REPORT")
+    parser.add_argument("--save", nargs=2, metavar=("STAGE", "REPORT"))
     args = parser.parse_args()
+    if args.save:
+        save(SAVED, args.save[0], Path(args.save[1]))
+        return
     if args.summary:
         print(summary(json.loads(args.summary.read_text())))
         return
     if not args.browser or not args.report:
-        parser.error("give --browser and --report, or --summary")
+        parser.error("give --browser and --report, --summary or --save")
     for tool in ("node", "npm", "openssl"):
         if not shutil.which(tool):
             parser.error(f"{tool} is not on the path")
