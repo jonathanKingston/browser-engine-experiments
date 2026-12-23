@@ -22,7 +22,9 @@ I found no upstream Servo work to adapt. The pseudo-element parser follows Stylo
 
 The pseudo-elements are `div`s in a closed user agent shadow root that belongs to the transition, not to the document. Style and layout visit them after the children of the root element while the transition animates. A restyle of the root also restyles them. If the update callback replaces the root element, the new root hosts them. If the root leaves the page later, the transition is skipped.
 
-A named element that takes part in a transition is painted into a WebRender snapshot instead of into the page. `::view-transition-old()` and `::view-transition-new()` show the snapshots as replaced elements. WebRender 0.70 can leave out a snapshot that an element shows in the same frame. The paint thread therefore sends the snapshots in an offscreen display list before each normal one. Scroll offsets are baked into that list. An iframe inside a named element keeps its own offsets, so its old image can show it unscrolled.
+The old state is captured after every document has painted in that rendering update. An image of a page then includes the current frame of its iframes.
+
+A named element that takes part in a transition is painted into a WebRender snapshot instead of into the page. `::view-transition-old()` and `::view-transition-new()` show the snapshots as replaced elements. WebRender 0.70 can leave out a snapshot that an element shows in the same frame. The paint thread therefore sends the snapshots in an offscreen display list before each normal one. In the same transaction it puts back the last normal list, or a frame made for another page could show the blank capture list. It waits for the offscreen frame before it draws the page or takes a screenshot. Scroll offsets are baked into the offscreen list. An iframe inside a named element keeps its own offsets, so its old image can show it unscrolled.
 
 A page that waits for a `blocking=render` script is not revealed when a navigation starts, although Servo cancels the script then. It is revealed if the response turns out not to replace the page.
 
@@ -34,7 +36,17 @@ The pseudo-elements inherit the zoom of the root element, so the geometry that l
 
 ## Results
 
-The final comparison is still running.
+I compared 2,217 pages on one Linux build setup: all the view transition tests, plus Navigation API, HTML, CSS and Web Animations tests as controls. The base is `querytransition`.
+
+| Comparison | Entries | Pages gained | Pages lost |
+|---|---|---|---|
+| `viewtransitionpaint` | The first five | 324 | 1 |
+| `traversalswap` | The next five | 77 | 1 |
+| `viewtransitioninput` | The last | 3 | 0 |
+
+Of the 378 focus pages, 364 pass with all eleven. Four passed before. Over the whole set, 402 pages are gained and none are lost.
+
+@FLAKY@
 
 I compared screenshots of all 248 reftests that started to pass with their references. One is blank: `animation-name-ua-prefix.html` is white in both, correctly, because its box fades out.
 
@@ -53,7 +65,6 @@ Some passes prove less than their names suggest:
 | `modify-style-via-cssom` | `document.adoptedStyleSheets` is behind another preference |
 | `content-visibility-auto-ancestor-skipped-after-finish`, `content-visibility-auto-shared-element` | Servo decides later than the specification whether `content-visibility: auto` skips an element |
 | `dialog-in-top-layer-during-transition-new`, `-old` | A named `::backdrop` is not captured. Images belong to elements, not to their pseudo-elements |
-| `iframe-and-main-frame-transition-old-main-old-iframe` | The page is captured before its iframe has painted the first frame of its own transition |
 | `new-content-flat-transform-ancestor` | Servo's cumulative transforms do not flatten at a flat ancestor |
 | `fractional-translation-from-transform`, `new-content-subpixel-last-frame` | An image is snapped to whole pixels at a different step than its element |
 | `old-content-captures-clip-path` | The snapshot can be painted before WebRender has the polygon mask |
