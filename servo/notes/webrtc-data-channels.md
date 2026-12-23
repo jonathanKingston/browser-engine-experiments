@@ -76,14 +76,36 @@ The saved pairs were measured after stage 919. The same pages ran again on [buil
 
 The page changes are the same, with 49 gained and the same three lost. Two more assertions are lost. Both check that a plain object can be posted to a service worker, in `MediaStreamTrack-transfer-to-shared-and-service-workers.https.html` and `MediaStreamTrackHandle-transfer-to-shared-and-service-workers.https.html`. The other stages made them pass, but with WebRTC on, the pages get a track and then fail to clean it up, because `stop()` is missing. The harness stops there and never runs that check. 17 pages newly time out and two stop doing so. All lost and newly timed out pages gave the same results in two more runs on both builds. The connection to Chromium and the tests of the crate also pass on that build.
 
+## Faster connections and `bufferedAmount`
+
+Three pending entries follow `rtcenable`. They are step 1 of [the transports plan](webrtc-gap-transports.md#plan). The same 430 WebRTC and statistics pages ran on each build:
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtcenable` | 49 / 430 | 1,019 / 3,520 | 17 | 0 |
+| `rtcupdate` | 52 / 430 | 1,054 / 3,520 | 16 | 0 |
+| `rtcnomination` | 53 / 430 | 1,055 / 3,520 | 15 | 0 |
+| `rtcbuffer` | 54 / 430 | 1,076 / 3,520 | 14 | 0 |
+
+No page or assertion was lost at any step. A second run of each build passed the same pages and assertions. `enumerateDevices-with-navigation.https.html` timed out in only one of the two runs of `rtcenable`, so its change is not from these entries.
+
+* `rtcupdate` accepts offers whose media sections have different ICE credentials.
+* `rtcnomination` removes a wait of one second before each connection. `RTCDataChannel-close.html` no longer times out.
+* `rtcbuffer` lowers `bufferedAmount` when data is first sent. This needs a patch to `rtc-sctp`, which adds a test to that crate, too. `RTCDataChannel-bufferedAmount.html` no longer times out.
+
+The last build also connected to Chromium 159 on the same Linux machine, with each browser making the offer, and with Chromium’s local addresses hidden and visible. The messages described above arrived intact in both directions, and the channels closed on both sides.
+
+An unanswered DTLS handshake is given up after about 8 seconds. With the defaults of 0.21.5 it would take about three minutes, and the page would not see the failure until then.
+
+Using a peer-reflexive address at once may pick it before a better path is known. All runs were between peers on one machine. `rtc` 0.21.5 came out on 22 December 2026, so it has had little use.
+
 ## Known gaps
 
 * **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. Add a permission check, or a separate preference, before using this configuration with GStreamer.
-* **The GStreamer backend still shows local addresses.** It has its own ICE agent, which `rtclocaladdress` does not change. It has been compiled up to `rtcdatachannels` but not tested.
+* **GStreamer builds are untested.** At this pin Servo already connects the GStreamer media backend to `components/webrtc`, so it uses `rtc` and hides local addresses, too. Nothing uses its older `webrtcbin` controller. The stages were compiled with GStreamer up to `rtcdatachannels`, but no test ran.
 * The Content Security Policy directive `webrtc 'block'` and the connection allowlist have no effect on WebRTC.
 * There are no tracks, transceivers, statistics, ICE restarts or STUN and TURN servers.
-* `rtc` rejects an offer whose media sections have different ICE credentials. This accounts for 34 failures in `RTCPeerConnection-addIceCandidate.html`.
-* `rtc` counts data as sent when the peer acknowledges it, so `bufferedAmount` falls late. Messages over 64 KiB fail.
+* Messages over 64 KiB fail.
 * The local address is read when the connection is created. If the network changes before gathering, there is no candidate.
 * The comments cite steps of the WebRTC specification that have not been checked against its current text.
 * Only Linux x86_64 has been tested. macOS can block multicast until the user allows access to the local network. Firefox, Safari and connections between machines have not been tested.
