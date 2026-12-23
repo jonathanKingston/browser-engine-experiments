@@ -57,7 +57,7 @@ Any other text passes. A CSV file with the type `text/html` gets through, for ex
 
 ## Large and streamed responses
 
-The check never waits for more than it needs. A signature decides as soon as it matches, and otherwise 8,193 bytes do. Step 7 mostly needs one more character. Only JSON, or a text that is all comments so far, waits for the end. No copy of the body is made for this.
+The check waits for no more than it needs. It stops looking for a signature as soon as one matches or none can, which takes a few bytes for most files and 8,193 at most. That matters for `fetch()`, which would otherwise wait for the start of a slow response. Step 7 mostly needs one more character. Only JSON, or a text that is all comments so far, waits for the end. No copy of the body is made for this.
 
 Nobody reads a blocked response, so its download stops. The cache can’t use such a response again, and other requests that wait for it ask the network. Without `cancelledcache` they got an empty body. A page could have used that to break the same URL for another page.
 
@@ -65,7 +65,8 @@ Nobody reads a blocked response, so its download stops. The cache can’t use su
 
 * **Service workers:** the check runs on what the network gives the worker, not on what the worker gives the page. The state of a media request survives the worker.
 * **Preloads:** these are checked as what they are for, and a blocked one fires `error`.
-* **Prefetches:** `<link rel=prefetch>` is a request without CORS, so the HTML of another origin is blocked and not stored. The text makes no exception for it.
+* **Prefetches:** the text would block a prefetch of another origin’s HTML, which would then never get to the cache. Here the cache stores any prefetch, and the page only learns that it loaded. `preload/prefetch-events.html` expects this.
+* **Fonts:** a font needs CORS, so the check does not see it. A preload without `crossorigin` is checked, although no page can use the result. It passes, since a font does not start with anything that `opaquescripts` rules out. The text would block it. `preload/preload-font-crossorigin.html` expects it to load.
 * **Cache:** a stored response is checked again for each request. It keeps its body when a page gets an empty one.
 * **Media ranges:** the network code keeps the last 1,024 URLs that were recognized as media, with the page that loaded them. It does not learn when a page goes away, so old ones make room for new ones. A later range of a forgotten URL is probably blocked.
 * **Downloads:** a download goes to a file and not to the page, so it is not checked. The text has no such exception, because it does not expect a download to be a request without CORS.
@@ -77,3 +78,38 @@ Nobody reads a blocked response, so its download stops. The cache can’t use su
 * The check has no encoding from the page when the server gives none. It then accepts characters that could be the result of a wrong guess.
 * Pings from `<a ping>`, since Servo does not send them.
 * AVIF and JPEG XL images have no signature. Servo can’t show them.
+
+## Results
+
+The saved comparison has 4,718 pages: `fetch`, `mimesniff`, `content-security-policy`, `service-workers`, `preload`, `html/semantics/embedded-content`, `html/semantics/scripting-1` and seven smaller directories. It compares the series before `mediasignatures` with `opaquescripts`, on Linux with the dummy media backend. Pages that pass went from 3,384 to 3,393, and assertions from 33,260 to 33,355.
+
+In `fetch/corb` and `fetch/orb`, 28 of 42 pages pass instead of 23, and 210 assertions instead of 121. With the preference off, 24 pages and 129 assertions pass. Those eight assertions come from `opaquenosniff`, which has no preference.
+
+Six assertions on four other pages were lost. None is from the patches:
+
+| Page | Cause |
+|---|---|
+| `content-security-policy/inheritance/history.sub.html` | Times out in three of four repeats, on both builds. |
+| `html/cross-origin-embedder-policy/shared-workers.https.html` | Passes only if the second of three workers registers first. Both builds do both. |
+| `scripting-1/the-script-element/execution-timing/077.html` | Expects two `async` scripts from `data:` URLs to run in order. In a loop of 400, both builds got about 80 wrong. |
+| `service-workers/service-worker/static-router-subresource.https.html` | Passes the same 17 of 18 assertions in four repeats on both builds. |
+
+### Pages that still fail
+
+* `fetch/orb` expects a blocked `fetch()` to reject. The text gives it an empty body. This is most of the failures.
+* Two pages expect DASH, HLS and WebVTT files, or broken scripts with a JavaScript or SVG type, to be blocked. The text always lets those types pass.
+* `script-resource-with-nonsniffable-types` waits for an empty body where the text has an error, so it times out.
+* `known-mime-type` expects a font and the text `hello, world!` to be blocked as scripts. That needs a JavaScript parser.
+* `ping.optional` needs `<a ping>`, and `hls` needs HLS.
+
+### Audio and video
+
+The dummy backend plays nothing, so a GStreamer build loaded MP4, WebM and MP3 files from another origin and seeked in them. They had the right type or none, with the check on and off. All 2,800 loads worked, including later ranges. Ogg audio does not finish seeking with either setting.
+
+One thing changes, as the text says. A server that sends a video as `text/html` or another blocked type, and supports ranges, answers with status 206. That is now blocked. Without ranges the signature decides, and the video plays.
+
+### Not tested
+
+* macOS, Windows and Android
+* multiprocess mode
+* real sites
