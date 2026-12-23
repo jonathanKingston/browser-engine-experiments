@@ -75,3 +75,19 @@ These finish with failures:
 ## Overlap
 
 The patches in [#311](https://github.com/jonathanKingston/browser-engine-experiments/pull/311), [#316](https://github.com/jonathanKingston/browser-engine-experiments/pull/316), [#329](https://github.com/jonathanKingston/browser-engine-experiments/pull/329) and [#334](https://github.com/jonathanKingston/browser-engine-experiments/pull/334) that apply to stage 1087 on their own also apply after these. That checks the text of the patches only.
+
+# Dropping into editable content
+
+These entries build on the clipboard patches (`focusselection`). The size of each was planned before writing it.
+
+| Entry | Change | Planned lines |
+|---|---|---:|
+| `dropevents` | A drop fires its `input` events before `dragend`, and canceling `deleteByDrag` only keeps the dragged text | 30 |
+| `dropeditabletext` | Drop plain text in editable content: at the pointer, moving or copying, with `beforeinput` and `input` | 300 |
+| `drophtml` | Selections carry `text/html`, and a drop inserts it through the sanitizer for pasted HTML | 100 |
+
+Left out of the plan:
+
+* **Undo.** Servo's editing has no undo at all, so there is nothing to connect a drop to.
+* **`designMode`.** Servo has no `document.designMode`. The patches ask for the editing host of a node, so a drop will work there once `designMode` makes one.
+* **A caret at the drop position during the drag.** Layout paints the caret of the document's selection. A second caret would need its own state in layout, and moving the selection instead would lose what is being dragged.
