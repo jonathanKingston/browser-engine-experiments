@@ -16,6 +16,8 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 
 `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
+`compatworkers`, which has not landed, adds the other three. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build. With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
+
 ## Without a preference yet
 
 | Stage | Specification | What the patch does | Why |

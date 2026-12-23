@@ -41,7 +41,7 @@ Each gained page ran on the build after every patch. The builds were made before
 | `workercspreport` | 2 |
 | `cspevaldirective` | 6 |
 
-The batch now gains nine more pages, which timed out until [stages 1104–1114](service-worker-clients.md) added `clients.claim()` and `clients.matchAll()`. They are not in the table. Three of them, `secure-context`, `sandboxed-iframe-fetch-event` and `worker-in-sandboxed-iframe-by-csp-fetch-event`, test `insecureancestor`, `sandboxedblob` and `sandboxedparent`. `workercsperror` is needed by the pages that `workercspreport` gains.
+The batch now gains nine more pages, which timed out until [stages 1104–1114](service-worker-clients.md) added `clients.claim()` and `clients.matchAll()`. They are not in the table. Three of them, `secure-context`, `sandboxed-iframe-fetch-event` and `worker-in-sandboxed-iframe-by-csp-fetch-event`, test `insecureancestor`, `sandboxedblob` and `sandboxedparent`. `workercsperror` gains no page either. The pages that `workercspreport` gains ask for its `SecurityError`, but they finish at the violation event, before that check. They also pass with a `TypeError`.
 
 ## Results of the comparison
 
