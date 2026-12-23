@@ -34,6 +34,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | `linkheaderprefetch` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=prefetch` has no steps | Prefetches the resource | Chrome and Firefox do | `compat_link_header_prefetch_enabled` |
 | `linkheadermodulepreload` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=modulepreload` has no steps | Preloads the module | Chrome, Firefox and Safari do | `compat_link_header_modulepreload_enabled` |
 | `samesitelaxdefault` | [RFC 6265bis](https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-samesite-attribute-2): a cookie without a `SameSite` attribute is treated as `Lax` | Does not restrict it | Firefox and Safari don't either. [To be decided](samesite-cookies.md#to-decide-should-lax-be-the-default) | `network_cookie_lax_by_default_enabled`, which turns the difference off when it is on |
+| Pending `storagekeysites`, used by `partitionedsharedworkers`, `partitionedworkers` and `partitionedcaches` | [Storage](https://storage.spec.whatwg.org/#storage-keys): a storage key is the origin alone, which is expected to change | Adds the top-level site if the document or an ancestor is cross-site | Chrome and Firefox do, and WPT tests it | `compat_storage_partitioning_enabled` |
 
 `compatcsp` adds the preferences for `styleerrorevent`, `javascripturltarget` and `prefetchpolicy`. Turning them off was checked with small pages, not with WPT. `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
@@ -44,6 +45,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 `blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
 
 `linkheaderprefetch` and `linkheadermodulepreload` add their own preferences. See [their measurements](headers-modules-and-canvases.md).
+
+`storagekeysites` adds the partitioning one. With it off, a local page of 14 checks gives the results of the build without these patches. One run of the 340 `/service-workers/` pages that way lost none.
 
 ## Without a preference yet
 

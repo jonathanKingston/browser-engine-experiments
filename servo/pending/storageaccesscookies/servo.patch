@@ -1,0 +1,833 @@
+Subject: [PATCH] servo: Give frames with storage access their cookies
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 0c2a2639dcfed463ce8d1d746e20fde80e50d805..487095d83a16610016bf73941d545a048aafaf2a 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -5943,6 +5943,7 @@ where
+                 // Step 8. Otherwise, if entry's document state's ever populated is true, then set request's history-navigation flag.
+                 load_data.history_navigation = true;
+                 load_data.reload_navigation = false;
++                load_data.keeps_storage_access = false;
+ 
+                 let (webview_id, old_pipeline_id, parent_pipeline_id, viewport_details, is_private) =
+                     match self.browsing_contexts.get(&browsing_context_id) {
+diff --git a/components/net/tests/cookie.rs b/components/net/tests/cookie.rs
+index 061afed1adf8ca4b45000f2ceae1995bbd907771..babb4a238e6c4df509e6cb2d111870745e444f2d 100644
+--- a/components/net/tests/cookie.rs
++++ b/components/net/tests/cookie.rs
+@@ -937,3 +937,21 @@ fn test_third_party_cookies_are_withheld() {
+     let same_site = embedded_by(&["https://www.widget.example/", "https://widget.example/"]);
+     assert_eq!(cookies(&mut storage, &url, &same_site), "id=top");
+ }
++
++#[test]
++fn test_storage_access_gives_unpartitioned_cookies() {
++    let mut storage = CookieStorage::new(5);
++    let url = ServoUrl::parse("https://widget.example/").unwrap();
++    set_cookie(&mut storage, &url, &CookieContext::top_level(), "id=top");
++
++    let in_a = embedded_by(&["https://a.example/"]);
++    set_cookie(&mut storage, &url, &in_a, "in=a; Secure; Partitioned");
++    assert_eq!(cookies(&mut storage, &url, &in_a), "in=a");
++
++    // The partitioned cookies stay available.
++    let in_a = in_a.with_storage_access(true);
++    assert_eq!(cookies(&mut storage, &url, &in_a), "id=top; in=a");
++    set_cookie(&mut storage, &url, &in_a, "id=changed");
++    let top_level = CookieContext::top_level();
++    assert_eq!(cookies(&mut storage, &url, &top_level), "id=changed");
++}
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 9edea8cd4bd4a90364369d88c930b504750d9792..340b087bc4ad528609076c2806dee9c29239a95c 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -153,6 +153,7 @@ fn controlled_client(
+         has_trustworthy_ancestor_origin: true,
+         network_partition_key: None,
+         ancestor_sites: None,
++        has_storage_access: false,
+         service_worker_client_id: None,
+         service_worker_registration_id: Some(registration_id),
+     }
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 60321a7438517bd074b2421e5f423e152192ca73..9ccde0d15f36a1864098e2b6928329451d504a8a 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -32,7 +32,7 @@ use hyper::upgrade::Upgraded;
+ use hyper_util::rt::TokioIo;
+ use log::{debug, trace, warn};
+ use net_traits::cookie_context::CookieContext;
+-use net_traits::request::{RequestBuilder, RequestClient, RequestMode};
++use net_traits::request::{RequestBuilder, RequestMode};
+ use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
+ use parking_lot::Mutex;
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+@@ -117,7 +117,7 @@ pub fn create_handshake_request(
+     let cookie_context = request
+         .client
+         .as_ref()
+-        .map(RequestClient::cookie_context)
++        .map(|client| client.cookie_context_for_websocket(&request.url))
+         .unwrap_or_else(CookieContext::top_level);
+     if let Some(cookie_list) =
+         cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP, &cookie_context)
+diff --git a/components/script/dom/cookiestore/cookiestore.rs b/components/script/dom/cookiestore/cookiestore.rs
+index 04846034a9a70908c7496c3bdc8dc63a2a04272a..7c3b5d5f630b52389233032ced60078f43d1da21 100644
+--- a/components/script/dom/cookiestore/cookiestore.rs
++++ b/components/script/dom/cookiestore/cookiestore.rs
+@@ -171,7 +171,7 @@ impl CookieStore {
+             )),
+             global,
+         );
+-        store.setup_route();
++        store.set_up_listener();
+         store
+     }
+ 
+@@ -182,7 +182,9 @@ impl CookieStore {
+         self.in_flight.borrow_mut().clear();
+     }
+ 
+-    fn setup_route(&self) {
++    /// Listen for responses and changes. This replaces a previous listener, whose cookie context
++    /// may be outdated.
++    pub(crate) fn set_up_listener(&self) {
+         let global = self.global();
+         let (global_url, task_source) = if let Some(service_worker_global_scope) =
+             global.downcast::<ServiceWorkerGlobalScope>()
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 187554ef4c67d10d852eaaa2ce0b5f21cf136b06..4d455dd2b54dfcb2a26eeef9d96a2cb8faf827c2 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -76,7 +76,7 @@ use script_traits::{DocumentActivity, ProgressiveWebMetricType};
+ use selectors::matching::ElementSelectorFlags;
+ use servo_arc::Arc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+-use servo_base::generic_channel::GenericSend;
++use servo_base::generic_channel::{GenericCallback, GenericSend};
+ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, WebViewId};
+ use servo_base::{Epoch, generic_channel};
+ use servo_config::pref;
+@@ -126,7 +126,9 @@ use crate::dom::bindings::codegen::Bindings::NavigatorBinding::Navigator_Binding
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::NodeFilter;
+ use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
+-use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
++use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
++    PermissionName, PermissionState,
++};
+ use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
+ use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLOptions;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
+@@ -230,6 +232,10 @@ use crate::dom::pagetransitionevent::PageTransitionEvent;
+ use crate::dom::performance::performancecontainertiming::PerformanceContainerTiming;
+ use crate::dom::performance::performanceentry::PerformanceEntry;
+ use crate::dom::performance::performancepainttiming::PerformancePaintTiming;
++use crate::dom::permissions::{
++    AsyncPermissionRequest, descriptor_permission_state, record_permission_request_result,
++    request_permission_to_use_async,
++};
+ use crate::dom::processinginstruction::ProcessingInstruction;
+ use crate::dom::range::Range;
+ use crate::dom::resizeobserver::{ResizeObservationDepth, ResizeObserver};
+@@ -6946,6 +6952,32 @@ impl Document {
+             .blocks_unpartitioned_cookies(&self.cookie_url())
+     }
+ 
++    /// The "process permission state" steps of
++    /// <https://privacycg.github.io/storage-access/#dom-document-requeststorageaccess>
++    fn process_storage_access_state(&self, promise: &RootedPromise, state: PermissionState) {
++        let window = Trusted::new(self.window());
++        let promise = TrustedPromise::from(promise);
++        // Step 1. Queue a global task on the networking task source given global to:
++        self.owner_global()
++            .task_manager()
++            .networking_task_source()
++            .queue(task!(process_storage_access_state: move |cx| {
++                let window = window.root();
++                let promise = promise.root(cx);
++                if state == PermissionState::Granted {
++                    // Step 1.1.1. Set global's has storage access to true.
++                    window.set_has_storage_access(true);
++                    // Step 1.1.2. Resolve p with undefined.
++                    promise.resolve_native(cx, &());
++                } else {
++                    // Step 1.2.1. Consume user activation given global.
++                    window.consume_user_activation();
++                    // Step 1.2.2. Reject p with a "NotAllowedError" DOMException.
++                    promise.reject_error(cx, Error::NotAllowed(None));
++                }
++            }));
++    }
++
+     /// <https://fetch.spec.whatwg.org/#determine-the-network-partition-key>
+     pub(crate) fn determine_the_network_partition_key(&self) -> Option<Site> {
+         // Step 1. Let topLevelOrigin be environment’s top-level origin.
+@@ -9036,7 +9068,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         // Note: This is "allow" for every pair of sites if third-party cookies are not blocked.
+         // Step 10.3. Queue a global task on the networking task source given global to:
+         // Step 10.3.2. If explicitSetting is "allow", resolve p with true and abort these steps.
+-        // TODO: The permission is not supported, so a third-party document has no access.
++        // Steps 10.3.4-10.3.8 are part of this check. It is true for a document that is not in a
++        // third-party context, and otherwise if it has asked for access and still has it.
+         let has_access = self.has_unpartitioned_cookie_access();
+         self.owner_global()
+             .task_manager()
+@@ -9084,14 +9117,63 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         // Step 16.4. If explicitSetting is "allow", run process permission state with granted.
+         //
+         // Note: As in HasStorageAccess, this is "allow" if third-party cookies are not blocked.
+-        // TODO: The permission is not supported, so it can't be granted to a third-party document.
+-        let promise_task = TrustedPromise::from(&promise);
+-        let global = self.owner_global();
+-        let task_source = global.task_manager().networking_task_source();
+-        if self.has_unpartitioned_cookie_access() {
+-            task_source.queue(promise_task.resolve_task(()));
+-        } else {
+-            task_source.queue(promise_task.reject_task(Error::NotAllowed(None)));
++        // Step 16.6. If browsingContext is a top-level browsing context, run process permission
++        // state with granted.
++        // Step 16.7. If embeddedSite is same site with topLevelSite, run process permission state
++        // with granted.
++        let window = self.window();
++        let global = window.as_global_scope();
++        let (top_level_site, embedded_site) = global.storage_access_permission_key();
++        if self.has_unpartitioned_cookie_access() || top_level_site == embedded_site {
++            self.process_storage_access_state(&promise, PermissionState::Granted);
++            return promise;
++        }
++
++        // Step 16.8. Let previous permission state be the result of getting the current
++        // permission state given "storage-access" and global.
++        // Step 16.9. If previous permission state is not prompt, run process permission state with it.
++        let state = descriptor_permission_state(PermissionName::Storage_access, Some(global));
++        if state != PermissionState::Prompt {
++            self.process_storage_access_state(&promise, state);
++            return promise;
++        }
++
++        // Steps 16.10-16.11 are about FedCM, which is not implemented.
++        // Step 16.12. If has transient activation is false, run process permission state with
++        // denied.
++        if !window.has_transient_activation() {
++            self.process_storage_access_state(&promise, PermissionState::Denied);
++            return promise;
++        }
++
++        // Step 16.13. Let permissionState be the result of requesting permission to use
++        // "storage-access".
++        // Step 16.14. Run process permission state with permissionState.
++        let document = Trusted::new(self);
++        let task_source = global.task_manager().networking_task_source().to_sendable();
++        let mut trusted_promise = Some(TrustedPromise::from(&promise));
++        let callback = GenericCallback::new(move |response: Result<AllowOrDeny, _>| {
++            let Some(trusted_promise) = trusted_promise.take() else {
++                return;
++            };
++            let document = document.clone();
++            // An embedder that does not answer does not allow it.
++            let response = response.unwrap_or(AllowOrDeny::Deny);
++            task_source.queue(task!(storage_access_permission_response: move |cx| {
++                let document = document.root();
++                let state = record_permission_request_result(
++                    PermissionName::Storage_access,
++                    document.window().as_global_scope(),
++                    response,
++                );
++                document.process_storage_access_state(&trusted_promise.root(cx), state);
++            }));
++        })
++        .expect("Could not create callback in script.");
++        if let AsyncPermissionRequest::Settled(state) =
++            request_permission_to_use_async(PermissionName::Storage_access, global, callback)
++        {
++            self.process_storage_access_state(&promise, state);
+         }
+ 
+         // Step 17. Return p.
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 98dcb3b8801be6e0578ce84b83cac52a298e2829..3f574516e425c5fc9ed541bc5f5ecea3b29f54fd 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -2631,6 +2631,7 @@ impl GlobalScope {
+             has_trustworthy_ancestor_origin: false,
+             network_partition_key: None,
+             ancestor_sites: self.ancestor_sites().cloned(),
++            has_storage_access: false,
+             service_worker_client_id: self
+                 .downcast::<WorkerGlobalScope>()
+                 .and_then(|worker| worker.service_worker_client_id()),
+@@ -2771,7 +2772,11 @@ impl GlobalScope {
+ 
+     /// The context for the cookies that script in this global can use.
+     pub(crate) fn cookie_context(&self) -> CookieContext {
+-        CookieContext::with_ancestors(self.ancestor_sites().cloned())
++        // Note: Workers do not inherit the storage access of their owner.
++        CookieContext::with_ancestors(self.ancestor_sites().cloned()).with_storage_access(
++            self.downcast::<Window>()
++                .is_some_and(Window::has_storage_access),
++        )
+     }
+ 
+     /// Set the ancestors of a window that has just been created. They never change.
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 2200e5777f810cfd2e7f50f074cc21d52808a038..84ae83222b65178ac9d70bdd94e946002feeb6a4 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -132,6 +132,7 @@ use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
+ };
+ use crate::dom::bindings::codegen::Bindings::MediaQueryListBinding::MediaQueryList_Binding::MediaQueryListMethods;
+ use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
++use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionState;
+ use crate::dom::bindings::codegen::Bindings::ReportingObserverBinding::Report;
+ use crate::dom::bindings::codegen::Bindings::RequestBinding::{RequestInfo, RequestInit};
+ use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
+@@ -541,6 +542,9 @@ pub(crate) struct Window {
+     #[no_trace]
+     last_activation_timestamp: Cell<UserActivationTimestamp>,
+ 
++    /// <https://privacycg.github.io/storage-access/#environment-has-storage-access>
++    has_storage_access: Cell<bool>,
++
+     /// A flag to indicate whether the developer tools has requested
+     /// live updates from the window.
+     devtools_wants_updates: Cell<bool>,
+@@ -1197,6 +1201,7 @@ impl Window {
+             has_trustworthy_ancestor_origin,
+             network_partition_key,
+             ancestor_sites: self.as_global_scope().ancestor_sites().cloned(),
++            has_storage_access: self.has_storage_access(),
+             service_worker_client_id: self
+                 .navigator
+                 .get()
+@@ -4605,6 +4610,31 @@ impl Window {
+         self.last_history_action_activation_timestamp.get() != self.last_activation_timestamp.get()
+     }
+ 
++    /// Whether this third-party window has asked for and got access to unpartitioned cookies.
++    ///
++    /// <https://privacycg.github.io/storage-access/#environment-has-storage-access>
++    pub(crate) fn has_storage_access(&self) -> bool {
++        if !self.has_storage_access.get() {
++            return false;
++        }
++        // A site does not need the permission below itself, and access ends when it is revoked.
++        let key = self.as_global_scope().storage_access_permission_key();
++        key.0 == key.1 || ScriptThread::storage_access_permission(&key) == PermissionState::Granted
++    }
++
++    pub(crate) fn set_has_storage_access(&self, has_storage_access: bool) {
++        if self.has_storage_access.replace(has_storage_access) != has_storage_access {
++            self.storage_access_changed();
++        }
++    }
++
++    /// Tell the cookie store which changes this window can now see.
++    pub(crate) fn storage_access_changed(&self) {
++        if let Some(cookie_store) = self.cookie_store() {
++            cookie_store.set_up_listener();
++        }
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#transient-activation>
+     pub(crate) fn has_transient_activation(&self) -> bool {
+         // > When the current high resolution time given W is greater than or equal to the last activation timestamp in W, and less than the last activation
+@@ -4824,6 +4854,7 @@ impl Window {
+             has_changed_visual_viewport_dimension: Default::default(),
+             pending_media_query_evaluation: Default::default(),
+             last_activation_timestamp: Cell::new(UserActivationTimestamp::PositiveInfinity),
++            has_storage_access: Cell::new(false),
+             devtools_wants_updates: Default::default(),
+             has_dispatched_scroll_event: Cell::new(false),
+             has_dispatched_input_event: Cell::new(false),
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index a635d642b54c87003f891e8f409c0c385e51d5c1..0ad4d04389e3f3c97f9e03cf720161dc9771066e 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -71,6 +71,7 @@ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ use crate::dom::types::DebuggerGlobalScope;
+ #[cfg(feature = "webgpu")]
+ use crate::dom::webgpu::identityhub::IdentityHub;
++use crate::dom::window::Window;
+ use crate::dom::worker::{TrustedWorkerAddress, Worker};
+ use crate::dom::workerglobalscope::{
+     ScriptFetchContext, WorkerDevtoolsControlMsg, WorkerGlobalScope,
+@@ -463,6 +464,10 @@ impl DedicatedWorkerGlobalScope {
+             .clone();
+         let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
+         let is_secure_context = current_global.is_secure_context();
++        // Only the script of the worker is loaded with the storage access of its owner.
++        let has_storage_access = current_global
++            .downcast::<Window>()
++            .is_some_and(Window::has_storage_access);
+         let upgrade_insecure_navigations_set =
+             current_global.upgrade_insecure_navigations_set().clone();
+         let is_nested_browsing_context = current_global.is_nested_browsing_context();
+@@ -496,6 +501,7 @@ impl DedicatedWorkerGlobalScope {
+                     has_trustworthy_ancestor_origin: current_global_ancestor_trustworthy,
+                     network_partition_key: None,
+                     ancestor_sites: init.ancestor_sites.clone(),
++                    has_storage_access,
+                     service_worker_client_id: None,
+                     service_worker_registration_id: None,
+                 };
+diff --git a/components/script/dom/workers/sharedworkerglobalscope.rs b/components/script/dom/workers/sharedworkerglobalscope.rs
+index 15e0120dadf0aa502b7422e4667818d8e0d81d07..0776e905f4ffbb83010f648e44546bc13306a7a0 100644
+--- a/components/script/dom/workers/sharedworkerglobalscope.rs
++++ b/components/script/dom/workers/sharedworkerglobalscope.rs
+@@ -290,6 +290,7 @@ impl SharedWorkerGlobalScope {
+             has_trustworthy_ancestor_origin: creation.has_trustworthy_ancestor_origin,
+             network_partition_key: creation.top_level_site,
+             ancestor_sites: init.ancestor_sites.clone(),
++            has_storage_access: false,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
+         };
+diff --git a/components/script/dom/worklet/worklet.rs b/components/script/dom/worklet/worklet.rs
+index da0cd317a40febb704ec8090a2613fb686730394..988f1766e3056b164060fa952a9debc45c8c5698 100644
+--- a/components/script/dom/worklet/worklet.rs
++++ b/components/script/dom/worklet/worklet.rs
+@@ -780,6 +780,7 @@ impl WorkletThread {
+             has_trustworthy_ancestor_origin: global.has_trustworthy_ancestor_origin(),
+             network_partition_key: None,
+             ancestor_sites: global.ancestor_sites().cloned(),
++            has_storage_access: false,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
+         };
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index c95f6ad029c278484f8caca1f1c1e9607b388a23..1670e43381d854fc3d1b2907cd1eddda89224b2b 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -809,6 +809,7 @@ impl ScriptThread {
+                 let global = document.window().upcast::<GlobalScope>();
+                 if global.storage_access_permission_key() == key {
+                     global.set_own_permission_state(PermissionName::Storage_access, state);
++                    document.window().storage_access_changed();
+                 }
+             }
+         })
+@@ -3923,6 +3924,7 @@ impl ScriptThread {
+         // <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
+         // Step 3. Let creationURL be navigationParams's response's URL.
+         let creation_url = final_url.clone();
++        let has_storage_access = incomplete.has_storage_access(&metadata.final_url);
+         let activation = ActivationData::new(&origin, previous_document, &incomplete.load_data);
+         let window = match window_for_replacement(previous_document, &origin) {
+             Some(window) => {
+@@ -3969,6 +3971,7 @@ impl ScriptThread {
+         window
+             .as_global_scope()
+             .set_ancestor_sites(incomplete.ancestor_sites);
++        window.set_has_storage_access(has_storage_access);
+ 
+         self.post_create_realm(cx, incomplete.pipeline_id, &window);
+ 
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 4e7b349114c9658559c62fca71fbcd3b6c8b332c..661b508e0d2f56de09bb2eb8989c673681b14749 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -276,6 +276,16 @@ impl InProgressLoad {
+         self.webview_state.id
+     }
+ 
++    /// Whether the document has storage access from the start, if its final URL is this one.
++    ///
++    /// <https://privacycg.github.io/storage-access/#navigation>
++    pub(crate) fn has_storage_access(&self, url: &ServoUrl) -> bool {
++        self.load_data.keeps_storage_access &&
++            self.url_list
++                .iter()
++                .all(|other| other.origin() == url.origin())
++    }
++
+     pub(crate) fn request_builder(&mut self) -> RequestBuilder {
+         let client_origin = match self.load_data.load_origin {
+             LoadOrigin::Script(ref initiator_origin) => initiator_origin.immutable().clone(),
+@@ -312,6 +322,7 @@ impl InProgressLoad {
+             network_partition_key: None,
+             // Only the reserved client matters for a navigation.
+             ancestor_sites: None,
++            has_storage_access: false,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
+         };
+@@ -341,6 +352,7 @@ impl InProgressLoad {
+         request_builder.history_navigation = self.load_data.history_navigation;
+         request_builder.reserved_client_id = Some(self.reserved_client_id);
+         request_builder.reserved_client_ancestor_sites = self.ancestor_sites.clone();
++        request_builder.reserved_client_has_storage_access = self.load_data.keeps_storage_access;
+ 
+         // The storage key of a document with an opaque origin does not match any registration.
+         // Note: the flags of the target include those that a frame gets from its parent.
+@@ -607,6 +619,11 @@ pub(crate) fn navigate_with_source(
+     // TODO: Fully implement 'sourceSnaphotParams'. For now, we only store the parameters that we
+     // care about directly in 'LoadData'.
+     load_data.has_transient_activation = window.has_transient_activation();
++    // Note: The specification does not compare the origin of the document that navigates, which
++    // would give its access to another origin.
++    load_data.keeps_storage_access = load_data.creator_pipeline_id == Some(window.pipeline_id()) &&
++        window.has_storage_access() &&
++        *document.origin().immutable() == load_data.url.origin();
+     // The callers that can open a window have already checked this, before that used up the
+     // activation.
+     if let Some(source_window) = load_data
+diff --git a/components/servo/tests/storage_access.rs b/components/servo/tests/storage_access.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf487e6d31618d04dfe660618238cbd402f31942
+--- /dev/null
++++ b/components/servo/tests/storage_access.rs
+@@ -0,0 +1,142 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Tests for the question that the embedder gets from `document.requestStorageAccess()`.
++
++mod common;
++
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++
++use cookie::Cookie;
++use http_body_util::combinators::BoxBody;
++use hyper::body::{Bytes, Incoming};
++use hyper::{Request as HyperRequest, Response as HyperResponse};
++use net::test_util::{make_body, make_server};
++use servo::{
++    JSValue, MouseButton, PermissionRequest, Preferences, ServoUrl, WebView, WebViewBuilder,
++    WebViewDelegate,
++};
++use webrender_api::units::DevicePoint;
++
++use crate::common::{
++    ServoTest, click_at_point, evaluate_javascript, wait_for_webview_scene_to_be_up_to_date,
++};
++
++/// The top-level page is on 127.0.0.1, and embeds itself from localhost, which is another site.
++static PAGE: &str = "<!DOCTYPE html>
++<body style='margin: 0'>
++<script>
++if (location.hostname == '127.0.0.1') {
++    window.results = [];
++    window.onmessage = event => results.push(event.data);
++    const frame = document.createElement('iframe');
++    frame.style = 'border: 0; display: block; width: 400px; height: 400px';
++    frame.src = `http://localhost:${location.port}/`;
++    document.body.append(frame);
++} else {
++    const request = async () => {
++        const name = await document.requestStorageAccess().then(() => 'granted', error => error.name);
++        parent.postMessage(`${name} ${await document.hasStorageAccess()} ${document.cookie}`, '*');
++    };
++    // There is no user activation yet.
++    request();
++    document.documentElement.style.height = '100%';
++    document.documentElement.onclick = request;
++}
++</script>";
++
++#[derive(Default)]
++struct PermissionDelegate {
++    allow: Cell<bool>,
++    requests: RefCell<Vec<String>>,
++}
++
++impl WebViewDelegate for PermissionDelegate {
++    fn notify_new_frame_ready(&self, webview: WebView) {
++        webview.paint();
++    }
++
++    fn request_permission(&self, _webview: WebView, request: PermissionRequest) {
++        self.requests
++            .borrow_mut()
++            .push(format!("{:?} {}", request.feature(), request.origin()));
++        if self.allow.get() {
++            request.allow();
++        } else {
++            request.deny();
++        }
++    }
++}
++
++fn run_test(allow: bool, expected: &str) {
++    let servo_test = ServoTest::new_with_builder(|builder| {
++        let mut preferences = Preferences::default();
++        preferences.network_http_proxy_uri = String::new();
++        preferences.dom_storage_access_enabled = true;
++        builder.preferences(preferences)
++    });
++    let handler =
++        move |_: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            *response.body_mut() = make_body(PAGE.as_bytes().to_vec());
++        };
++    let (server, url) = make_server(handler);
++    let port = url.port().unwrap();
++    let embedded = format!("http://localhost:{port}");
++    servo_test.servo().site_data_manager().set_cookie_for_url(
++        ServoUrl::parse(&embedded).unwrap().into_url(),
++        Cookie::build(("id", "first-party")).path("/").build(),
++        None,
++    );
++
++    let delegate = Rc::new(PermissionDelegate::default());
++    delegate.allow.set(allow);
++    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
++        .delegate(delegate.clone())
++        .url(
++            ServoUrl::parse(&format!("http://127.0.0.1:{port}"))
++                .unwrap()
++                .into_url(),
++        )
++        .build();
++    let wait_for_result = |number: usize| loop {
++        let result = evaluate_javascript(
++            &servo_test,
++            webview.clone(),
++            format!("window.results?.[{number}] ?? null"),
++        );
++        match result {
++            Ok(JSValue::String(result)) => return result,
++            Ok(JSValue::Null) => {},
++            result => panic!("Unexpected result: {result:?}"),
++        }
++    };
++
++    assert_eq!(wait_for_result(0), "NotAllowedError false ");
++    assert!(delegate.requests.borrow().is_empty());
++
++    wait_for_webview_scene_to_be_up_to_date(&servo_test, &webview);
++    click_at_point(&webview, DevicePoint::new(50., 50.), MouseButton::Primary);
++    assert_eq!(wait_for_result(1), expected);
++    let request = format!("StorageAccess {embedded}");
++    assert_eq!(*delegate.requests.borrow(), [request.clone()]);
++
++    // The answer is remembered.
++    click_at_point(&webview, DevicePoint::new(50., 50.), MouseButton::Primary);
++    assert_eq!(wait_for_result(2), expected);
++    assert_eq!(*delegate.requests.borrow(), [request]);
++
++    let _ = server.close();
++}
++
++#[test]
++fn test_storage_access_allowed_by_embedder() {
++    run_test(true, "granted true id=first-party");
++}
++
++#[test]
++fn test_storage_access_denied_by_embedder() {
++    run_test(false, "NotAllowedError false ");
++}
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 2e85838ead5140e2ee477f102b84ac4ea2c777d1..ad80df0d28bb31551d30208eb33d9e2e7ccc9f15 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -190,6 +190,10 @@ pub struct LoadData {
+     pub is_initial_about_blank: bool,
+     /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-activation>
+     pub has_transient_activation: bool,
++    /// Whether the new document gets the storage access of the document that it replaces, unless
++    /// there is a cross-origin redirect. Only a navigation by that document itself sets this.
++    /// <https://privacycg.github.io/storage-access/#source-snapshot-params-has-storage-access>
++    pub keeps_storage_access: bool,
+     /// Whether the user took part in this navigation, or in one that led to it and has not
+     /// used a text directive yet.
+     /// <https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation>
+@@ -240,6 +244,7 @@ impl LoadData {
+             container_document_encoding: None,
+             is_initial_about_blank: false,
+             has_transient_activation: false,
++            keeps_storage_access: false,
+             text_directive_user_activation: false,
+         }
+     }
+diff --git a/components/shared/net/cookie_context.rs b/components/shared/net/cookie_context.rs
+index 75614a231dd5e60397449ba9373241bf0cc44d27..391e586b043dac96120e56ff7d2cbc387e40255d 100644
+--- a/components/shared/net/cookie_context.rs
++++ b/components/shared/net/cookie_context.rs
+@@ -34,6 +34,8 @@ impl CookiePartitionKey {
+ pub struct CookieContext {
+     /// The ancestors that a document at the URL has or would have. `None` at the top level.
+     ancestor_sites: Option<AncestorSites>,
++    /// Whether the user or a rule has granted access to unpartitioned cookies.
++    has_storage_access: bool,
+ }
+ 
+ impl CookieContext {
+@@ -46,7 +48,20 @@ impl CookieContext {
+     /// The context of a document with these ancestors, of its workers, and of the navigation that
+     /// loads it.
+     pub fn with_ancestors(ancestor_sites: Option<AncestorSites>) -> Self {
+-        Self { ancestor_sites }
++        Self {
++            ancestor_sites,
++            has_storage_access: false,
++        }
++    }
++
++    /// The same context, with or without access to unpartitioned cookies.
++    ///
++    /// <https://privacycg.github.io/storage-access/#environment-has-storage-access>
++    pub fn with_storage_access(self, has_storage_access: bool) -> Self {
++        Self {
++            has_storage_access,
++            ..self
++        }
+     }
+ 
+     /// Whether the cookies of `url` are used in a third-party context.
+@@ -61,7 +76,9 @@ impl CookieContext {
+     /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-third-party-cookies>
+     /// > user agents MAY enforce a cookie policy that restricts access to cookies
+     pub fn blocks_unpartitioned_cookies(&self, url: &ServoUrl) -> bool {
+-        pref!(network_third_party_cookie_blocking_enabled) && self.is_third_party(url)
++        pref!(network_third_party_cookie_blocking_enabled) &&
++            !self.has_storage_access &&
++            self.is_third_party(url)
+     }
+ 
+     /// The partition for the `Partitioned` cookies of `url`. `None` if there is none to use, because
+@@ -85,7 +102,7 @@ impl CookieContext {
+ }
+ 
+ /// The origin of a URL, with the HTTP scheme that a `ws` or `wss` URL is fetched with.
+-fn http_origin(url: &ServoUrl) -> ImmutableOrigin {
++pub(crate) fn http_origin(url: &ServoUrl) -> ImmutableOrigin {
+     match url.origin() {
+         ImmutableOrigin::Tuple(Scheme::Ws, host, port) => {
+             ImmutableOrigin::Tuple(Scheme::Http, host, port)
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index dd461d0117ea13c9c00592feef381065398733b5..2b34cf72e023312e72a9529fd60b6449fbb1077c 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -24,7 +24,7 @@ use uuid::Uuid;
+ 
+ use crate::ReferrerPolicy;
+ use crate::blob_url_store::UrlWithBlobClaim;
+-use crate::cookie_context::CookieContext;
++use crate::cookie_context::{CookieContext, http_origin};
+ use crate::policy_container::{PolicyContainer, RequestPolicyContainer};
+ use crate::pub_domains::{Site, is_same_site};
+ use crate::resource_fetch_timing::ResourceTimingType;
+@@ -285,6 +285,8 @@ pub struct RequestClient {
+     pub network_partition_key: NetworkPartitionKey,
+     /// The sites of the ancestors of this client. `None` if it is at the top level.
+     pub ancestor_sites: Option<AncestorSites>,
++    /// <https://privacycg.github.io/storage-access/#environment-has-storage-access>
++    pub has_storage_access: bool,
+     /// The id of this client, if it is controlled by a service worker.
+     pub service_worker_client_id: Option<ServiceWorkerClientId>,
+     /// The registration that contains the active service worker of this client:
+@@ -296,8 +298,8 @@ pub struct RequestClient {
+ }
+ 
+ impl RequestClient {
+-    /// The context for the cookies of the requests of this client.
+-    pub fn cookie_context(&self) -> CookieContext {
++    /// The context for the cookies of a request of this client that has been to these URLs.
++    pub fn cookie_context(&self, url_list: &[ServoUrl]) -> CookieContext {
+         let Origin::Origin(ref origin) = self.origin else {
+             unreachable!("Settings' origin is never a \"client\"");
+         };
+@@ -305,6 +307,28 @@ impl RequestClient {
+             origin,
+             self.ancestor_sites.as_ref(),
+         )))
++        // <https://privacycg.github.io/storage-access/#determine-the-initial-storage-access-eligibility>
++        // Only same-origin requests are eligible, and one cross-origin redirect ends that.
++        .with_storage_access(
++            self.has_storage_access && url_list.iter().all(|url| url.origin() == *origin),
++        )
++    }
++
++    /// The context for the cookies of a WebSocket handshake.
++    ///
++    /// The port of the server does not matter for these. It usually is another one, and cookies
++    /// do not have a port.
++    pub fn cookie_context_for_websocket(&self, url: &ServoUrl) -> CookieContext {
++        let has_storage_access = self.has_storage_access &&
++            match (&self.origin, http_origin(url)) {
++                (
++                    Origin::Origin(ImmutableOrigin::Tuple(scheme, host, _)),
++                    ImmutableOrigin::Tuple(url_scheme, url_host, _),
++                ) => *scheme == url_scheme && *host == url_host,
++                _ => false,
++            };
++        self.cookie_context(&[])
++            .with_storage_access(has_storage_access)
+     }
+ 
+     /// <https://w3c.github.io/webappsec-mixed-content/#categorize-settings-object>
+@@ -594,6 +618,9 @@ pub struct RequestBuilder {
+     pub reserved_client_id: Option<ServiceWorkerClientId>,
+     /// What the ancestors of the reserved client contribute to its storage key.
+     pub reserved_client_ancestor_sites: Option<AncestorSites>,
++    /// Whether the reserved client gets the storage access of the document that it replaces, unless
++    /// there is a cross-origin redirect.
++    pub reserved_client_has_storage_access: bool,
+     /// <https://fetch.spec.whatwg.org/#concept-request-destination>
+     pub destination: Destination,
+     pub priority: RequestPriority,
+@@ -688,6 +715,7 @@ impl RequestBuilder {
+             client: None,
+             reserved_client_id: None,
+             reserved_client_ancestor_sites: None,
++            reserved_client_has_storage_access: false,
+             policy_container: RequestPolicyContainer::default(),
+             referrer,
+             referrer_policy: ReferrerPolicy::EmptyString,
+@@ -923,6 +951,7 @@ impl RequestBuilder {
+         request.client = self.client;
+         request.reserved_client_id = self.reserved_client_id;
+         request.reserved_client_ancestor_sites = self.reserved_client_ancestor_sites;
++        request.reserved_client_has_storage_access = self.reserved_client_has_storage_access;
+         request.user_activation = self.user_activation;
+         request.policy_container = self.policy_container;
+         request.is_internal_request = self.is_internal_request;
+@@ -968,6 +997,9 @@ pub struct Request {
+     pub reserved_client_id: Option<ServiceWorkerClientId>,
+     /// What the ancestors of the reserved client contribute to its storage key.
+     pub reserved_client_ancestor_sites: Option<AncestorSites>,
++    /// Whether the reserved client gets the storage access of the document that it replaces, unless
++    /// there is a cross-origin redirect.
++    pub reserved_client_has_storage_access: bool,
+     /// <https://fetch.spec.whatwg.org/#concept-request-window>
+     pub traversable_for_user_prompts: TraversableForUserPrompts,
+     pub target_webview_id: Option<WebViewId>,
+@@ -1048,6 +1080,7 @@ impl Request {
+             client: None,
+             reserved_client_id: None,
+             reserved_client_ancestor_sites: None,
++            reserved_client_has_storage_access: false,
+             traversable_for_user_prompts: TraversableForUserPrompts::Client,
+             keep_alive: false,
+             service_workers_mode: ServiceWorkersMode::All,
+@@ -1121,11 +1154,23 @@ impl Request {
+         // which is what started it. Note: `<object>` and `<embed>` first fetch their resource for
+         // the document that they are in, without a reserved client.
+         if self.mode == RequestMode::Navigate && self.reserved_client_id.is_some() {
+-            return CookieContext::with_ancestors(self.reserved_client_ancestor_sites.clone());
++            return CookieContext::with_ancestors(self.reserved_client_ancestor_sites.clone())
++                .with_storage_access(
++                    self.reserved_client_has_storage_access &&
++                        self.url_list
++                            .iter()
++                            .all(|url| url.origin() == self.current_url().origin()),
++                );
+         }
+         self.client
+             .as_ref()
+-            .map(RequestClient::cookie_context)
++            .map(|client| {
++                if let RequestMode::WebSocket { .. } = self.mode {
++                    return client.cookie_context_for_websocket(&self.current_url());
++                }
++                let url_list: Vec<_> = self.url_list.iter().map(|url| url.url()).collect();
++                client.cookie_context(&url_list)
++            })
+             .unwrap_or_else(CookieContext::top_level)
+     }
+ 
