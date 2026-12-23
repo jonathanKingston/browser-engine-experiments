@@ -1,0 +1,1 @@
+**Treat animated properties like `will-change`.** While an animation or transition is in effect, form the stacking context, containing block or backdrop root that naming its properties in `will-change` would. This includes finished animations with a forwards fill.

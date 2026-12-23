@@ -387,9 +387,9 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [pipechunks](focused/pipechunks.json.gz) | 10 / 17 (58.82%) | 16 / 17 (94.12%) | 6 | 0 | 6 | 0 | 9 | 0 | 0 | 0 |
 | [wdactive](focused/wdactive.json.gz) | 6 / 9 (66.67%) | 8 / 9 (88.89%) | 2 | 0 | 1 | 0 | 3 | 0 | 0 | 0 |
 | [wdcaret](focused/wdcaret.json.gz) | 571 / 785 (72.74%) | 572 / 785 (72.87%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
-| [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,070 / 1,706 (62.72%) | 58 | 0 | 23 | 0 | 1,813 | 19 | 0 | 0 |
-| [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,070 / 1,706 (62.72%) | 1,070 / 1,706 (62.72%) | 1 | 1 | 1 | 1 | 20 | 53 | 0 | 0 |
-| [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,070 / 1,706 (62.72%) | 1,107 / 1,706 (64.89%) | 39 | 2 | 23 | 2 | 306 | 2 | 0 | 0 |
+| [webcodecschunks – webcodecsframedraw](focused/webcodecsframedraw.json.gz) | 1,012 / 1,706 (59.32%) | 1,069 / 1,706 (62.66%) | 58 | 1 | 23 | 1 | 1,813 | 38 | 0 | 0 |
+| [structuredcloneexposed](focused/structuredcloneexposed.json.gz) | 1,069 / 1,706 (62.66%) | 1,071 / 1,706 (62.78%) | 2 | 0 | 2 | 0 | 21 | 0 | 0 | 0 |
+| [webcodecsaudiodecoder](focused/webcodecsaudiodecoder.json.gz) | 1,071 / 1,706 (62.78%) | 1,108 / 1,706 (64.95%) | 38 | 1 | 22 | 1 | 313 | 3 | 0 | 0 |
 | [actionsource](focused/actionsource.json.gz) | 108 / 325 (33.23%) | 109 / 325 (33.54%) | 1 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
 | [svgfitwidth](focused/svgfitwidth.json.gz) | 273 / 472 (57.84%) | 274 / 472 (58.05%) | 2 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | [objectcrop](focused/objectcrop.json.gz) | 274 / 472 (58.05%) | 312 / 472 (66.10%) | 38 | 0 | 0 | 0 | 30 | 0 | 0 | 0 |
@@ -445,4 +445,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webrtcbackend](focused/webrtcbackend.json.gz) on `iteratorremoval` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcnegotiation](focused/rtcnegotiation.json.gz) on `webrtcbackend` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcdatachannels](focused/rtcdatachannels.json.gz) on `rtcnegotiation` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [maskgeometry – screenshotimages](focused/screenshotimages.json.gz) | 797 / 1,179 (67.60%) | 821 / 1,179 (69.64%) | 26 | 2 | 13 | 0 | 64 | 0 | 0 | 0 |
 | [wdframepaint – wdfileprompt](focused/wdfileprompt.json.gz) on `wdparentframe` (recorded trees) | 637 / 1,206 (52.82%) | 637 / 1,206 (52.82%) | 0 | 0 | 0 | 0 | 1 | 3 | 0 | 0 |
