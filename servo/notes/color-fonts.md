@@ -108,11 +108,19 @@ The same script builds a font with 86 glyphs that cover every kind of paint and 
 
 These differences remain:
 
-* A gradient to a transparent color. Servo interpolates premultiplied colors, as canvas text does. Chromium does not, so its middle colors are up to 52 of 255 away.
+* A gradient to a transparent color. Servo interpolates premultiplied colors, as the specification says and canvas text does. Chromium does not, so its middle colors are up to 52 of 255 away.
 * A radial gradient that starts with a negative radius. Chromium's colors are up to 22 of 255 away from the calculated ones.
 * Text in a scaled or rotated element has slightly softer edges, because the image is resampled.
 * Glyphs larger than 2,048 device pixels are blurry. So is text that is scaled by a pinch zoom, or by a transform outside of its frame.
 * Upright vertical text can be too high. Without a `VORG` table, `harfrust` works out the position from the box around the outline, and Noto's outlines are empty. Builds without these patches shape it the same way. Vertical writing modes are off by default.
+
+### Colors between gradient stops
+
+The specification asks for gradients in linear light with premultiplied alpha. Chromium uses the encoded sRGB values without premultiplying ([Skia's source](https://github.com/google/skia/blob/main/src/ports/SkFontHost_FreeType_common.cpp)). By default, Servo premultiplies but also uses the encoded values, so that fonts look like they do in Chromium. `compat_color_glyph_srgb_gradients_enabled=false` makes gradients in page text follow the specification in both. Canvas text uses encoded values too, and the preference does not change it.
+
+With the preference off, `vello_cpu` approximates the curve with straight pieces. In a gradient compared with calculated colors, almost all pixels are within 2 of 255, but one next to a stop with a dark channel is 21 away. The curves also cost more: the slowest hostile pages take 2.3 seconds instead of 1.1 and use up to 1,277 MB. 700,000 more glyphs from changed fonts did not make the painter panic.
+
+This is from the [working draft](https://github.com/googlefonts/colr-gradients-spec/blob/main/OFF_AMD2_WD.md) of the text for the standard, under “Interpolation of Colors”. The published [`CPAL` chapter](https://learn.microsoft.com/en-us/typography/opentype/spec/cpal) says the same according to search results, but it could not be opened from the build environment.
 
 ### Shadows
 
@@ -200,7 +208,7 @@ WPT hardly covers version 1. Each pair runs the same 3,476 pages: the 3,364 abov
 * `colrpaint` changes no page result.
 * `fonttech` fixes `at-supports-font-tech-001.html` and 10 more assertions: eight in `font-face-src-tech.html`, and one each in `CSS-supports-L5.html` and `import-conditions.html`.
 * `at-font-face-font-matching.html` changes on every run, as before.
-* `font-feature-settings-descriptor-01.html` is intermittent. In the saved runs it failed on the build without these entries and on the last one, and passed in between. In an earlier run of the same pages it passed on all three, and run alone it passed four times out of four on the first and last build.
+* `font-feature-settings-descriptor-01.html` is intermittent, also without these entries. In the saved runs it passes only with `fonttech`, but that is chance: other runs of the same pages gave other results, and run alone it passed four times out of four on the first and last build.
 
 The checks that matter for version 1 are outside of WPT. After 60 random sequences of 40 changes to text, size, color, palette and transform, 55 pages match a fresh one exactly. In the other five, some pixels are one color level away. A page with system bitmap emoji paints the same bytes as before. `servo_fuzz.py --relayout` gives the same results for 240 pages with and without the entries.
 
