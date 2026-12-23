@@ -10,8 +10,15 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 |---|---|---|---|---|
 | 1162 `beaconmixed` | [Beacon](https://w3c.github.io/beacon/#sendbeacon-method): `sendBeacon()` returns true once it starts a fetch | Returns false for a beacon blocked as mixed content | Chromium, Firefox and Safari do | `compat_beacon_mixed_content_enabled` |
 | 1180 `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
+| 1185 `servertiming` | [Server Timing](https://w3c.github.io/server-timing/#parse-a-server-timing-header-field): any text up to the next separator is a name or value | Accepts only an HTTP token or a complete quoted string, matches parameter names in any case, and rejects a duration with other text after it | WPT expects it, and Chromium 159 does it apart from the cases below | `compat_server_timing_enabled` |
 
 `compatprefs` adds both preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
+
+`compatservertiming` adds the one for `Server-Timing`. On [188 resource and server timing pages](../pending/compatservertiming/focused.json.gz), the default changes no result: 83 pass before and after. [With it off](../results/controls/compatservertiming-off.json.gz), only `server_timing_header-parsing` changes. It loses 36 assertions, because WPT expects the token rules there. On 428 fixed and random headers, turning it off gave the same results as a separate copy of the specified steps, while the default differed on 323.
+
+The specified steps never store a parameter’s value, although `duration` and `description` read it. The patch stores it. They also stay at the `=` after an empty or repeated name, so the next name starts there: `a;dur=1;dur=2;desc=x` has no description.
+
+Of the 27 fixed headers, Chromium 159 differs from the default on five. It reads `dur=+2` as 2 and `dur=1.` as 1, where Servo gives 0, and reads `dur=1e999` as infinity. It also ignores parameters after an empty one, as in `a;;dur=1` and `a;=x;dur=1`. The preference does not change these defaults. Firefox and Safari were not run.
 
 ## Without a preference yet
 
@@ -22,7 +29,6 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 | 1110 `workergonepostmessage` | Service Workers: has no check for a removed frame | `ServiceWorker.postMessage()` throws an `InvalidStateError` there | Other browsers do |
 | 1113 `workermessagesource` | Service Workers: the caller’s global is the source of a message | Names the client that the `ServiceWorker` object belongs to | Other browsers do |
 | 1115 `webtransport` | WebTransport: parse the URL against the page’s base URL | Rejects a relative URL | Other browsers and WPT |
-| 1185 `servertiming` | Server Timing: any text up to the next separator is a name or value | Accepts only an HTTP token or a complete quoted string | Other browsers do |
 
 This list comes from the comments in the patches. A patch that differs without saying so is not in it. The reasons are the patch authors’ own and were not checked again.
 
