@@ -1,6 +1,6 @@
 # Known crashes in Servo and Blitz
 
-We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Servo stages 895 to 898 and the Blitz [panics batch](../blitz/results/parity/panics/README.md) fix four of the Servo pages and all nine Blitz pages.
+We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Servo stages 895 to 898 and the Blitz [panics batch](../blitz/results/parity/panics/README.md) fix four of the Servo pages and all nine Blitz pages. Stages 958, 1001 and 1002 fix three more Servo pages.
 
 All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on `875075355c` unless noted. Blitz is `vertical/text-input-min-content`. Both are the builds before those fixes. All nine Servo pages below still panic at stage 848.
 
@@ -8,9 +8,9 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 
 | Page | Reported in | Where it panics | Fix |
 |---|---|---|---|
-| [scroll-tree](servo/scroll-tree.html) | [Issue 96](https://github.com/jonathanKingston/browser-engine-experiments/issues/96) | `layout/display_list.rs`, index out of bounds | `unrenderedboxes` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
-| [canvas-range](servo/canvas-range.html) | [Issue 102](https://github.com/jonathanKingston/browser-engine-experiments/issues/102) | `vello_common`, `util.rs:442` | `canvasrange` in [pull request 85](https://github.com/jonathanKingston/browser-engine-experiments/pull/85) |
-| [srcdoc-attribute](servo/srcdoc-attribute.html) | [Issue 108](https://github.com/jonathanKingston/browser-engine-experiments/issues/108) | `attr.rs`, value already borrowed | `attrborrow` in [pull request 167](https://github.com/jonathanKingston/browser-engine-experiments/pull/167) |
+| [scroll-tree](servo/scroll-tree.html) | [Issue 96](https://github.com/jonathanKingston/browser-engine-experiments/issues/96) | `layout/display_list.rs`, index out of bounds | [unrenderedboxes](../servo/patches/unrenderedboxes.patch), stage 1001 |
+| [canvas-range](servo/canvas-range.html) | [Issue 102](https://github.com/jonathanKingston/browser-engine-experiments/issues/102) | `vello_common`, `util.rs:442` | [canvasrange](../servo/patches/canvasrange.patch), stage 1002 |
+| [srcdoc-attribute](servo/srcdoc-attribute.html) | [Issue 108](https://github.com/jonathanKingston/browser-engine-experiments/issues/108) | `attr.rs`, value already borrowed | [attrborrow](../servo/patches/attrborrow.patch), stage 958 |
 | [anchor-length](servo/anchor-length.html) | [Issue 188](https://github.com/jonathanKingston/browser-engine-experiments/issues/188) | Stylo `length_percentage.rs` | [anchorside](../servo/patches/anchorside-stylo.patch), stage 895 |
 | [keyframes-append](servo/keyframes-append.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189) | `cssstylesheet.rs`, rules already borrowed | [keyframesappend](../servo/patches/keyframesappend.patch), stage 896 |
 | [font-feature-values](servo/font-feature-values.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189), under “Related” | `cssrule.rs`, not implemented | [fontfeaturerule](../servo/patches/fontfeaturerule.patch), stage 897 |
@@ -18,11 +18,11 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 | [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | None yet |
 | [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | None yet |
 
-With these fixes applied together, including those in the open pull requests, the first seven pages finish without a panic. The last two still panic.
+With these fixes applied together, the first seven pages finish without a panic. The last two still panic.
 
 We compared 3,414 related URLs with and without the fixes. Both builds passed 38,340 assertions. Five URLs differed: `anchor-inline-box-vrl.html`, `font-feature-settings-descriptor-01.html`, `caption-orthogonal-margin-in-table-block-axis.html`, `iframe-document-preserve.window.html` and `scroll-marker-focus-scroll-crash.html`. In four more runs of each build, no loss repeated consistently. The last one is a separate panic, described next.
 
-**WebDriver input sources.** That comparison turned up a panic that no issue here records, at `webdriver_server/actions.rs:429`. Run `css/css-overflow/scroll-markers/column-scroll-marker-hidden-event-target-crash.html` and then `scroll-marker-focus-scroll-crash.html` from the same directory in one session. At stage 824, the second test panicked with or without the proposed crash fixes. Servo keeps input sources by ID, so a keyboard source reuses the pointer source left by the first test. From [stage 882](../servo/patches/0882-actionsource.patch), Servo rejects the conflicting type with an invalid argument error. See the [WebDriver checks](../servo/README.md#webdriver-input-sources-at-stage-882).
+**WebDriver input sources.** That comparison turned up a panic that no issue here records, at `webdriver_server/actions.rs:429`. Run `css/css-overflow/scroll-markers/column-scroll-marker-hidden-event-target-crash.html` and then `scroll-marker-focus-scroll-crash.html` from the same directory in one session. At stage 824, the second test panicked with or without the proposed crash fixes. Servo keeps input sources by ID, so a keyboard source reuses the pointer source left by the first test. From [stage 890](../servo/patches/actionsource.patch), Servo rejects the conflicting type with an invalid argument error. See the [WebDriver checks](../servo/notes/webdriver-input-sources.md).
 
 Pages for issue 188 and the two issue 189 rows confirm panics that had only been traced through Servo's source. The `canvas-range` panic also happens in Servo without our patches.
 
@@ -39,7 +39,7 @@ wptrunner records `CRASH` whenever WebDriver stops answering, so the status alon
 | Test | Repeats | Cause |
 |---|---|---|
 | `dom/nodes/crashtests/multiple-append-mutated-in-unload.https.html` | `CRASH` in 5 of 5 | The test reloads its iframe forever. Servo stays responsive but never fires the page's `load` event. |
-| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` in 4 of 5, `ERROR` in 1 | `NavigateEvent.downloadRequest` is never set, so the test throws before `preventDefault()` and the page navigates away. The pending `downloadrequest` stage sets it, and the test passes. |
+| `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` in 4 of 5, `ERROR` in 1 | `NavigateEvent.downloadRequest` is never set, so the test throws before `preventDefault()` and the page navigates away. Stage 1009, `downloadrequest`, sets it, and the test passes. |
 | `content-security-policy/inheritance/blob-url-in-main-window-self-navigate-inherits.sub.html` | `CRASH` in 3 of 4, `TIMEOUT` in 1 | A blob document does not inherit the page's policy, so its `alert()` runs and blocks WebDriver. |
 | `html/cross-origin-opener-policy/reporting/navigation-reporting/report-only-four-reports.https.html` | OK in 4 of 4 | Did not repeat. |
 
