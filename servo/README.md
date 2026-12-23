@@ -1664,6 +1664,38 @@ git merge origin/main
 
 A branch cut before the last Servo rebase needs rebasing first.
 
+## Find the stages behind a test or file
+
+```sh
+python3 scripts/servo_index.py --url css/css-sizing/contain-intrinsic-size/animation/contain-intrinsic-size-interpolation.html
+python3 scripts/servo_index.py --file components/layout/flow/columns.rs
+python3 scripts/servo_index.py --expected > .runs/expected.tsv
+```
+
+`--url` lists the saved comparisons that ran a URL, oldest first, with its status before and after each. The last line is the newest saved status. `--file` lists the stages that patch a source file, in series order. `--expected` prints every saved URL with its newest status and the comparisons that changed it. A comparison shared by a batch is named `first..last`.
+
+Each status comes from the build and platform of its saved pair, so a current build can differ. For an assertion, use `servo_results.py --changes`.
+
+## Check drift from upstream
+
+```sh
+python3 scripts/servo_drift.py --out .runs/servo-drift
+```
+
+This fetches the pinned and current revisions of Servo, the Stylo commit that Servo main locks, and the file lists of WPT at its pin and at master. It applies the series to both Servo and Stylo revisions in a Git index. It checks nothing out and builds nothing. Use `--servo` or `--wpt` to name another revision.
+
+Each stage applies unchanged, needs a three-way merge, or conflicts. A conflicting stage is left out and the later ones are still tried. The report marks a conflict that patches a file an earlier conflict left out, because the first may be its only cause. A stage that applies can still depend on one that was left out, and a merge that succeeds can still be wrong. Only a build and its saved pair settle either.
+
+The report also covers:
+
+* The Rust toolchain, and patched crates whose locked version changed. Their patches are not tried on the new version.
+* Saved URLs whose Servo expectation file changed. Servo keeps one only for a test that does not fully pass. Where Servo removed it, upstream may have caught up with the stage that changed the URL.
+* Saved URLs whose WPT test file changed or was removed. Changes to references and shared resources are not traced to the tests that load them.
+
+`drift.json` keeps every row. `affected.txt` lists the URLs to run again on the new revisions. These are the URLs above, and those changed by a stage that patches a file upstream also changed.
+
+The [Servo drift workflow](../.github/workflows/servo-drift.yml) runs the check daily and for pull requests that change it. It shows the report in its run summary and keeps both files for 30 days. A conflict does not fail the run.
+
 ## Record full runs
 
 [Local runs](results/full/runs.json) start with the unpatched local `base`. Record new builds in patch order, after testing their separate focused pairs. Use all six shards from the same stage on the same platform. For a fresh series use a separate experiment checkout with an empty `servo/results/full` directory.
