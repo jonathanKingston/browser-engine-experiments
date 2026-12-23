@@ -95,11 +95,17 @@ def test(out, names):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, required=True, help="replay directory")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--out", type=Path, help="replay directory")
+    action.add_argument("--list", action="store_true", help="only print the stacks to test")
     parser.add_argument("--changed-since", metavar="COMMIT",
                         help="only test stacks with a patch that changed since this commit")
     args = parser.parse_args()
     runs = choose(args.changed_since)
+    if args.list:
+        for names in runs:
+            print(*(names or ["the end of the series"]))
+        return
     if not runs:
         print("No patch for components/webrtc changed")
         return

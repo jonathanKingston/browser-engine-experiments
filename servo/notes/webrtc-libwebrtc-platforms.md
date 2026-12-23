@@ -103,7 +103,7 @@ Today’s Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv
 
 The build script needs the archive and compiles the shim even for `cargo check`, so a job that only checks types saves little. `servo-webrtc` does not depend on SpiderMonkey, which keeps a full test cheap.
 
-A step in the `verify` job of `servo.yml` runs `scripts/servo_webrtc.py` on pull requests, on the series that the job has already replayed. `ubuntu-latest` has clang 21.1.8, so no other compiler is downloaded.
+A step in the `verify` job of `servo.yml` runs `scripts/servo_webrtc.py` on pull requests, on the series that the job has already replayed. `ubuntu-latest` has clang 21.1.8, so no other compiler is downloaded. FreeType’s development files come from Ubuntu’s archive, because a dependency of the media crates needs them.
 
 The script looks for changed patches that touch `components/webrtc` or the media crates that it uses, and does nothing if there are none. It then tests every stack of pending entries that holds a changed one. Stacks are tested apart because they can conflict until they are rebased. `rtclibtransports` is always included while it is pending, because the feature does not compile before it. After the entries land, a changed patch in the series tests the end of the series. If the feature is missing there, Cargo fails and says so.
 
