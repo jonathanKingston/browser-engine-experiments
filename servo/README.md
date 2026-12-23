@@ -1,6 +1,6 @@
 # Servo WPT experiments
 
-[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Upstream issues](upstream.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
+[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Upstream issues](upstream.md) · [Differences from specifications](notes/specification-differences.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
 
 Each full run scores Servo on the shared WPT inventory. The priority score counts the URLs that Chrome Stable and Safari Stable both pass. Start with those URLs. Within this group, try the ones Firefox Stable also passes first. The work queue uses the same ordering and scoring as Blitz.
 
@@ -1289,6 +1289,8 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1206. **Reject views on shared memory in the bindings.** Only `[AllowShared]` arguments may take one, and mozjs panics when it borrows one. `TextEncoder.encodeInto()` allows them, so it stores the bytes atomically.
 1207. **Give SpiderMonkey a way to run delayed tasks.** `Atomics.waitAsync()` with a timeout calls it without a null check.
 1208. **Expose `Atomics`.** Pages are never cross-origin isolated, so `SharedArrayBuffer` stays hidden and shared memory cannot leave its agent. See [the notes](notes/atomics.md).
+1209. **Add preferences for behavior that differs from specifications.** Turn off `compat_beacon_mixed_content_enabled` or `compat_drag_target_enabled` to follow the specification instead. [The list of differences](notes/specification-differences.md) names the rest.
+1210. **Skip an SVG `<image>` whose scaled size can’t be represented.** A width of 1e30 or 1e-45 made `usvg` panic, which ended the whole browser. `data:` images could already do this, and `svgimageload` let an image from any URL do it too.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
