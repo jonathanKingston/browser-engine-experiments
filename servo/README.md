@@ -1112,6 +1112,25 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1029. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
 1030. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
 1031. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
+1032. **Deny Cache Storage to opaque origins.** They have no storage key, so `has()`, `open()` and `delete()` reject with a `SecurityError`.
+1033. **Keep the URL list of a fetched `Response`.** Derive `redirected` from it, so that `clone()` keeps the value.
+1034. **Keep the internal response of an opaque `Response`.** Script still cannot read it, but it can be stored or used to answer a fetch.
+1035. **Implement `Cache.put()` and `Cache.delete()`.** The storage thread checks a whole batch before it changes anything.
+1036. **Implement `Cache.match()` and `Cache.matchAll()`.** Stored bodies are shared with the storage thread rather than copied.
+1037. **Implement `CacheStorage.match()`.** Look through the caches in the order they were made, or only through the named one.
+1038. **Implement `Cache.add()` and `Cache.addAll()`.** Store the responses together once every body has arrived.
+1039. **Leave a stream locked after reading all its bytes.** Releasing the reader let script read a body that `Response.text()` or `Cache.put()` had already used. [Measurements and remaining losses](notes/service-worker-cache-and-fetch.md).
+1040. **Bypass service workers for `importScripts()` in a service worker.** The worker is blocked during the import, so it could never answer its own fetch event.
+1041. **Send a service worker the whole request and accept a whole response.** Tell a fallback to the network from a network error.
+1042. **Add the `FetchEvent` interface.** Leave out `preloadResponse` and `replacesClientId` until there is something to return.
+1043. **Dispatch fetch events and accept a response from `respondWith()`.** Every fetch gets an answer, including when the event is canceled or the worker exits.
+1044. **Connect service worker managers to the network through the constellation.** A content process can no longer pose as the manager of another origin.
+1045. **Tell the network the service worker registrations of each origin.** It can then match a navigation to the longest scope without asking the manager.
+1046. **Let service workers handle navigations.** Check each redirect hop, and wait only for a worker that listens for fetch events.
+1047. **Set the controller of a document in the scope of a service worker.** It is set before parsing starts, so the first script can see it.
+1048. **Let the controller of a document handle its subresources.** Pages without a controller that listens for fetch events do not wait.
+1049. **Answer the fetches of a service worker that has crashed.** Requests in progress fail, and later ones use the network.
+1050. **Send requests with a body to the network instead of a service worker.** The worker cannot see the body yet, so `fetch(event.request)` would send a form submission without its data. [Measurements and remaining losses](notes/service-worker-cache-and-fetch.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
