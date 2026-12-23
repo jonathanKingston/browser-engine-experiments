@@ -1,0 +1,1 @@
+**Follow anchors that scroll or stick.** Add the scroll and sticky offsets between a positioned box and its default anchor to the anchor's position, and lay the box out again when they change. Other anchors only scroll along when they share the default anchor's scroll container. Position fallbacks see the scrolled position too.

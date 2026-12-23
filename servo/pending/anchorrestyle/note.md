@@ -1,0 +1,1 @@
+**Resolve anchors again after a restyle.** Layout stores the resolved insets and the chosen position option in the fragment's style. A change that only repaints, such as a new color, replaced them with the unresolved ones, which painting and `getComputedStyle()` then used.

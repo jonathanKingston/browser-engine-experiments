@@ -1,0 +1,1 @@
+**Measure position options with content-based sizes.** Such an option never counted as fitting. Lay it out to find out, and start from the static position when both insets are automatic. Each box has a limit of 256 measurements per layout, since every nesting level multiplies them.

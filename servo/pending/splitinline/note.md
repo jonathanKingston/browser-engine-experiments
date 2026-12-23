@@ -1,0 +1,1 @@
+**Position boxes in inlines that span lines.** The containing block runs from the start of the inline's first fragment to the end of its last. Absolutely positioned boxes wait for the last line. If a line clamp discards the end of the inline, they use the next containing block.

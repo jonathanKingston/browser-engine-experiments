@@ -1,0 +1,1 @@
+**Collect only the nodes in a range.** `Range.getClientRects()` returned the rest of the document for a range inside one node. It now has the elements and text that the range contains or starts and ends in.

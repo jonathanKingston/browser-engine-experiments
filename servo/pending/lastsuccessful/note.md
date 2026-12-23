@@ -1,0 +1,1 @@
+**Remember the last successful position option.** Keep a fallback until it stops fitting, as recorded at the last rendering update. A change to `position-try-fallbacks` or to a `@position-try` rule in use starts over.
