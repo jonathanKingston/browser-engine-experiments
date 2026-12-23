@@ -32,8 +32,10 @@ def read(paths, stage):
             raise ValueError(f"Wrong Servo stage or WPT revision in {path}")
         host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
         # A patched WPT checkout can change results without any engine change.
-        if "harness" in info:
-            host["harness"] = info["harness"]
+        # So can running pages in content processes.
+        for key in ("harness", "multiprocess"):
+            if key in info:
+                host[key] = info[key]
         if platform and host != platform:
             raise ValueError("Different platforms in the same run")
         platform = host
