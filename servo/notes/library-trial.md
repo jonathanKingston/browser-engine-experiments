@@ -1,0 +1,122 @@
+# Current web libraries in patched Servo
+
+This trial asks whether current web libraries work in patched Servo, and whether they show gaps that the WPT lists miss. It is a report. It adds no Servo patches, and its results are not part of the WPT score or the dashboard.
+
+We ran the end of the series at `9d52e8c99d` (1,143 stages) and unpatched Servo at `875075355c`, both headless on Linux x86-64 with experimental features on. Chromium 159 ran the same steps. A failure counts only if Chromium passes and Servo fails all three tries. Later stages have not been run.
+
+## Result
+
+All five libraries start, render, update, route and load modules on demand. The four that render on a server also hydrate. Nothing crashed or hung in the apps. With the libraries’ own test suites and Speedometer added, we found 19 browser causes and one WebDriver bug.
+
+* For 8 of the 19, WPT pages that cover or touch the cause are on the list. For 3 more, WPT has pages that are not on the list. We found no WPT page for the other 8.
+* Two of the 19 are regressions from our own series. Both already have a fix waiting.
+
+| Library | Patched | Unpatched | Chromium | What fails in patched Servo |
+| --- | ---: | ---: | ---: | --- |
+| React 19.3.1 | 33/41 | 32/41 | 41/41 | `adopted-stylesheet`, `number-arrow-keys`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `select-multiple`, `select-option`, `svg-geometry` |
+| React 19.3.1, development | 33/41 | 32/41 | 41/41 | `adopted-stylesheet`, `number-arrow-keys`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `select-multiple`, `select-option`, `svg-geometry` |
+| Vue 3.5.48 | 32/38 | 30/38 | 38/38 | `adopted-stylesheet`, `number-arrow-keys`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `svg-geometry` |
+| Vue 3.5.48, development | 32/38 | 30/38 | 38/38 | `adopted-stylesheet`, `number-arrow-keys`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `svg-geometry` |
+| Svelte 5.63.0 | 30/38 | 27/38 | 38/38 | `adopted-stylesheet`, `deep-link-reload`, `number-arrow-keys`, `own-custom-element`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `svg-geometry` |
+| Svelte 5.63.0, development | 30/38 | 27/38 | 38/38 | `adopted-stylesheet`, `deep-link-reload`, `number-arrow-keys`, `own-custom-element`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `svg-geometry` |
+| Angular 22.3.4 | 31/38 | 29/38 | 38/38 | `adopted-stylesheet`, `number-arrow-keys`, `radio-arrow-keys`, `range-input`, `relayout`, `select-keyboard`, `svg-geometry` |
+| Angular 22.3.4, development | 32/38 | 30/38 | 38/38 | `adopted-stylesheet`, `number-arrow-keys`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `svg-geometry` |
+| jQuery 4.1.0 | 25/34 | 25/34 | 34/34 | `adopted-stylesheet`, `deep-link-reload`, `number-arrow-keys`, `radio-arrow-keys`, `range-input`, `select-keyboard`, `select-multiple`, `select-option`, `svg-geometry` |
+
+Steps passed in patched Servo by feature, for the production builds:
+
+| Feature | React | Vue | Svelte | Angular | jQuery |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First render | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| Keyed lists | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
+| Controlled inputs | 5/7 | 5/7 | 5/7 | 5/7 | 5/7 |
+| Selects and forms | 4/8 | 6/8 | 6/8 | 6/8 | 4/8 |
+| Form actions | 1/1 | – | – | – | – |
+| Event delegation | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 |
+| Routing | 2/2 | 2/2 | 1/2 | 2/2 | 1/2 |
+| Lazy-loaded modules | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| Async loading | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| Portals and dialogs | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
+| Transitions | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| View transitions | 1/1 | – | – | – | – |
+| Deferred updates | 1/1 | – | – | – | – |
+| Scoped styles | 1/1 | 1/1 | 1/1 | 1/1 | – |
+| Custom elements | 1/2 | 2/3 | 1/3 | 2/3 | 1/2 |
+| Layout and observers | 2/2 | 2/2 | 2/2 | 1/2 | 2/2 |
+| Raw HTML and SVG | 1/2 | 1/2 | 1/2 | 1/2 | 1/2 |
+| Hydration | 2/2 | 1/1 | 1/1 | 2/2 | – |
+| Streamed HTML | 1/1 | – | – | – | – |
+| Animated list moves | – | 1/1 | 1/1 | – | – |
+
+Every failure in the first table happened in all three tries. The series fixes list animation and transitions in Svelte, transitions in React and Angular, going back in Vue Router, and clicking an option through WebDriver in Vue, Svelte and Angular.
+
+## Library test suites
+
+| Suite | Patched | Unpatched | Chromium |
+| --- | ---: | ---: | ---: |
+| jQuery 4.1.0 browser tests | 1,166 of 1,190 | 1,166 of 1,187 | 1,188 of 1,189 |
+| Vue 3.5.48 `e2e-browser` | 80–82 of 88 | 80 of 88 | 84 of 88 |
+| Speedometer 3.1 suites that finish without errors | 30 of 32 | 31 of 32 | 32 of 32 |
+
+* **jQuery:** the same 24 tests failed in all three patched runs. The second and third runs covered only the modules with failures. Of the 24, 22 count. `trac-10080` also times out in Chromium, and jQuery skips the `unload` test there. The unpatched and Chromium runs were single runs.
+* **Vue:** three tests need the DevTools protocol, which this setup lacks, so they were not tested. One more also fails in Chromium. Two others are not browser gaps. `dynamic name` compares the order of `class` and `style` in the HTML. `with scale` compares positions that differ by about a pixel because Servo keeps fractions in the default line height. Three tests failed in only some of the runs.
+* **Speedometer:** the two failures repeated in three more runs. The other 30 suites passed in one run. No speeds were recorded.
+* **Not run:** React’s own suite, because it uses jsdom instead of a browser.
+
+## Causes
+
+Each cause has a page without a library in `servo/libraries/reduced.py`. Every page fails three times out of three in patched Servo and passes three times out of three in Chromium. All except the two regressions also fail on the unpatched pin. “On the list” means the dashboard’s list of WPT work at `9d52e8c99d`.
+
+### Regressions from the series
+
+| Cause | Seen in | WPT | Fix |
+| --- | --- | --- | --- |
+| Hiding an element leaves its box behind if the page has a numbered list or a CSS counter. `offsetWidth` keeps the old size. The counter pass from stage `counters` stops at a hidden element before it marks the path to it. | jQuery `toggle()`, `:visible` and `:hidden` (4 tests) | None found | `counterhidden` in [#325](https://github.com/jonathanKingston/browser-engine-experiments/pull/325) describes and changes this code. Not run here. |
+| `SVGSVGElement` has `createSVGPoint` since stage `svgfactory` but no `getScreenCTM`. Charting code checks for the first and then calls the second. | Speedometer `React-Stockcharts-SVG` | `svg/types/scripted/SVGGraphicsElement.getScreenCTM.html`, not on the list | `servo/pending/svgctm` on `main`. Not run here. |
+
+### Gaps that affect all or most libraries
+
+| Cause | Seen in | WPT | Claimed |
+| --- | --- | --- | --- |
+| Up and Down do nothing in `<input type=number>` | All five apps | `input-events/input-events-arrow-key-on-number-input*.html`, not on the list | No |
+| Arrow keys do nothing in `<input type=range>` | All five apps | None found | No |
+| Arrow keys do not move between radio buttons | All five apps | `radio-focused-and-scrolled-into-view.html`, on the list | `radioarrows` in [#311](https://github.com/jonathanKingston/browser-engine-experiments/pull/311) |
+| Letters and arrow keys do nothing on a closed `<select>` | All five apps | Only pages for the customizable `<select>` | No |
+| `adoptedStyleSheets` is missing. It works with `--pref=dom_adoptedstylesheet_enabled=true`, but the experimental set leaves it off. | All five apps | About ten `css/cssom/CSSStyleSheet-constructable*` and `adoptedstylesheets-*` pages, on the list | No |
+| `getBoundingClientRect()` returns zeros for shapes inside `<svg>`, and `elementFromPoint()` finds only the `<svg>` | All five apps | `svg/interact/scripted/*hittest*` and `css/cssom-view/scrollIntoView-svg-*`, on the list. We did not check that this cause explains each page. | No |
+
+### Gaps that one library or suite showed
+
+| Cause | Seen in | WPT | Claimed |
+| --- | --- | --- | --- |
+| A stylesheet never applies if its `media` changes while it loads. Angular’s default production build loads its main stylesheet this way, with `media="print"` first. | Angular production build | None found | No |
+| After a reload, going back to an entry with a null state fires no `popstate` | Svelte and jQuery `deep-link-reload` | None found. `popstate_event.html` does not reload. | `restoredentries` in [#360](https://github.com/jonathanKingston/browser-engine-experiments/pull/360) changes this code. Not run here. |
+| A `<style>` added to a shadow tree that already has styles does not restyle it | Svelte custom element | None found | No |
+| `Range.getClientRects()` returns nothing for a range inside one text node | Speedometer `Editor-CodeMirror`, which stops with an error | `css/cssom-view/range-bounding-client-rect-with-nested-text.html` and three others, on the list | No |
+| `getComputedStyle()` gives the content width of a `box-sizing: border-box` element | 9 jQuery tests | `css/css-ui/box-sizing-027.html`, on the list | No |
+| CSP blocks a script whose nonce was set only with `script.nonce` | 3 jQuery tests, which time out | `content-security-policy/nonce-hiding/script-nonces-hidden.html`, on the list | No |
+| `getAllResponseHeaders()` joins repeated headers without `", "` | 1 jQuery test | `xhr/getallresponseheaders.htm`, on the list | No |
+| `DOMParser` adds no `parsererror` to malformed XML | 2 jQuery tests | `domparsing/DOMParser-parseFromString-xml-parsererror.html`, not on the list | No |
+| `<col span=2>` reports the width of one column | 1 jQuery test | None confirmed | No |
+| `innerHTML` parses the contents of `<noscript>` as elements even though script is on. Text that a sanitizer saw as inert can run. | 1 jQuery test | None confirmed for `innerHTML`. `html/syntax/parsing/noscript-template-querySelector.html` checks templates and is on the list. | No |
+| `<frame>` has no document | 1 jQuery test | `html/semantics/embedded-content/the-frame-element/*`, on the list | `framenavigable` in [#311](https://github.com/jonathanKingston/browser-engine-experiments/pull/311) |
+
+### WebDriver only
+
+Element Click on an `<option>` fires a `change` event that does not bubble. React and jQuery listen on an ancestor and miss it. Choosing an option in the real menu fires events that bubble, so sites are not affected. WPT’s `webdriver/tests/classic/element_click/select.py` does not check this.
+
+## Run it again
+
+```sh
+node servo/libraries/build.mjs --install
+python3 servo/libraries/run.py --browser servo=PATH --browser chromium=PATH
+python3 servo/libraries/reduced.py --browser servo=PATH --browser chromium=PATH
+```
+
+The built apps go to `.runs/libraries`. The results of this trial are in `servo/libraries/results.json`. No library code is in this repository. The libraries are under the MIT licence, except RxJS and TypeScript, which are under Apache 2.0.
+
+`suites.py` needs a checkout of each project:
+
+* **jQuery:** tag `4.1.0`, then `npm ci`, `npm run pretest` and `npm run build:main`.
+* **Vue:** tag `v3.5.48`, then `pnpm install --ignore-scripts`, `pnpm add -Dw @vitest/browser-preview@4.1.12` and `PATH=$PWD/node_modules/.bin:$PATH node scripts/build.js vue -f global -d`.
+* **Speedometer:** branch `release/3.1`. It needs no build.
