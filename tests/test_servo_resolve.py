@@ -10,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import servo_resolve
 from servo_resolve import (
-    AGENT, accept, ask, attempt, blocked, brief, command, conflicts, later_stages, open_stage,
-    stage_note, stopped, upstream_diff,
+    AGENT, CHECK, accept, ask, attempt, baseline, blocked, brief, command, conflicts, later_stages,
+    open_stage, stage_note, stopped, upstream_diff,
 )
 from setup import git
 from test_servo_drift import LINES, Fixture, edited
@@ -83,7 +83,12 @@ class ResolveTests(Fixture):
         # Opening again drops what the last run left.
         (servo / "stray").write_text("left\n")
         (self.checkout / "note.md").write_text("old\n")
-        open_stage(self.checkout, self.series, self.stage, self.sources, self.patches.__getitem__)
+        # The caller can check the series before the stage is applied.
+        seen = []
+        open_stage(self.checkout, self.series, self.stage, self.sources, self.patches.__getitem__,
+                   lambda pins: seen.append((pins["patches"][-1]["name"],
+                                             git(servo, "status", "--short"))))
+        self.assertEqual(seen, [("both", "M  kept\nM  merged")])
         self.assertFalse((servo / "stray").exists())
         self.assertEqual((self.checkout / "pinned/same.patch").read_bytes(),
                          self.patches["patches/same.patch"])
@@ -196,16 +201,22 @@ class ResolveTests(Fixture):
             entered.append((out, crates, pins["patches"][-1]["name"]))
             yield out / "stylo.toml"
 
-        check = self.checkout / "check"
-        check.write_text("#!/bin/sh\necho 'error[E0061]: missing argument'\nexit 101\n")
-        check.chmod(0o755)
+        failing = "#!/bin/sh\necho 'error[E0061]: missing argument'\nexit 101\n"
         with mock.patch.object(servo_resolve, "local_sources", sources):
-            _, saved, failures = self.run_command(edited(11, "ours"), check=True)
-            self.assertEqual(failures, ["`./check` fails:\n\n```\nerror[E0061]: missing argument\n```"])
-            check.write_text("#!/bin/sh\nexit 0\n")
-            self.assertEqual(self.run_command(edited(11, "ours"), check=True)[2], [])
-        self.assertEqual(entered, [(self.checkout, [], "both")] * 2)
+            with mock.patch.object(servo_resolve, "CHECK", failing):
+                _, saved, failures = self.run_command(edited(11, "ours"), check=True)
+                self.assertEqual(failures, ["`./check` fails:\n\n```\nerror[E0061]: missing "
+                                            "argument\n```"])
+                # A series that fails before the stage is not the command's to fix.
+                with self.assertRaisesRegex(SystemExit, "fails before same is applied.*--no-check"
+                                                        "(?s:.*)E0061"):
+                    baseline(self.checkout, self.opened, "same")
+            with mock.patch.object(servo_resolve, "CHECK", "#!/bin/sh\nexit 0\n"):
+                self.assertEqual(self.run_command(edited(11, "ours"), check=True)[2], [])
+                baseline(self.checkout, self.opened, "same")
+        self.assertEqual(entered, [(self.checkout, [], "both")] * 4)
         self.assertEqual(saved, ["same.patch"])
+        self.assertIn("./mach check --media-stack dummy -- --locked --config ../stylo.toml", CHECK)
 
 
 if __name__ == "__main__":

@@ -62,10 +62,26 @@ def stage_note(position, readme=None):
     return match[1] if match else ""
 
 
-def open_stage(checkout, series, stage, sources=None, read=read_patch):
+def checked_sources(checkout, pins):
+    """Let the type check read the checked-out Stylo, so the lock names no Stylo source."""
+    active = source_pins(pins)[pins["patches"][-1]["name"]] if pins["patches"] else {}
+    return local_sources(checkout, [key for key in CRATES if key in active], pins)
+
+
+def type_check(checkout):
+    """Return the end of the type check's output if it fails."""
+    (checkout / "check").write_text(CHECK)
+    (checkout / "check").chmod(0o755)
+    result = subprocess.run(["./check"], cwd=checkout, capture_output=True, text=True)
+    lines = (result.stdout + result.stderr).splitlines()[-TAIL:]
+    return "```\n" + "\n".join(lines) + "\n```" if result.returncode else ""
+
+
+def open_stage(checkout, series, stage, sources=None, read=read_patch, ready=None):
     """Check out the refreshed series and apply the stopped stage, unstaged, with its markers.
 
     The stage's patches for the pinned revision are copied beside the checkouts.
+    `ready` is called with the series checked out, before the stage is applied.
     """
     pins = json.loads((series / "pins.json").read_text())
     checkout.mkdir(parents=True, exist_ok=True)
@@ -75,6 +91,8 @@ def open_stage(checkout, series, stage, sources=None, read=read_patch):
             git(checkout / name, "restore", ".")
             git(checkout / name, "clean", "-fdq")
     prepare(checkout, sources, pins=pins, data=series)
+    if ready:
+        ready(pins)
     for name, file in stage["files"].items():
         git(checkout / name, "apply", "--whitespace=nowarn", series / "conflict" / file)
     (checkout / "note.md").unlink(missing_ok=True)
@@ -238,22 +256,26 @@ def attempt(out, checkout, stage, pins, text, before, revisions, options, accept
     """Run the command once and return the candidate with what is wrong with it."""
     with ExitStack() as stack:
         if options.check:
-            # The type check reads the checked-out Stylo, so the lock names no Stylo source.
-            active = source_pins(pins)[pins["patches"][-1]["name"]] if pins["patches"] else {}
-            stack.enter_context(local_sources(checkout, [key for key in CRATES if key in active],
-                                              pins))
+            stack.enter_context(checked_sources(checkout, pins))
         stopped_early = ask(options.agent, checkout, text, options.minutes,
                             getattr(options, "env", None))
-        compiled = (subprocess.run(["./check"], cwd=checkout, capture_output=True, text=True)
-                    if options.check and not stopped_early else None)
+        broken = type_check(checkout) if options.check and not stopped_early else ""
     if stopped_early:
         return None, [], [stopped_early]
     candidate, saved, failures = judge(out, checkout, stage, before, revisions, accepted, survey,
                                        read)
-    if compiled and compiled.returncode:
-        lines = (compiled.stdout + compiled.stderr).splitlines()[-TAIL:]
-        failures.append("`./check` fails:\n\n```\n" + "\n".join(lines) + "\n```")
+    if broken:
+        failures.append("`./check` fails:\n\n" + broken)
     return candidate, saved, failures
+
+
+def baseline(checkout, pins, name):
+    """Stop unless the series type-checks before the stage, so a failure after it is the stage's."""
+    with checked_sources(checkout, pins):
+        broken = type_check(checkout)
+    if broken:
+        raise SystemExit(f"`./mach check` fails before {name} is applied, so its work cannot be "
+                         f"type-checked. Fix that, or pass --no-check.\n\n{broken}")
 
 
 def accept(candidate, saved, checkout, stage, rebase=REBASE):
@@ -297,8 +319,9 @@ def main():
     parser.add_argument("--base-url",
                         help="server for Claude Code to use that speaks Claude's API, such as "
                              "LM Studio at http://localhost:1234")
-    parser.add_argument("--check", action="store_true",
-                        help="type-check each attempt with ./mach check, and let the command do so")
+    parser.add_argument("--no-check", dest="check", action="store_false",
+                        help="skip the type check with ./mach check. Nothing then compiles the "
+                             "work before it is saved")
     parser.add_argument("--attempts", type=int, default=2,
                         help="times to run the command on one stage, with the failures of the last")
     parser.add_argument("--stops", type=int, default=1, help="stages to resolve in one run")
@@ -340,12 +363,10 @@ def main():
         if args.pull_request and git(ROOT, "ls-remote", "--heads", "origin", branch(stage["name"])):
             print(f"{stage['name']} already has the branch {branch(stage['name'])}.")
             break
-        pins = open_stage(checkout, series, stage)
+        pins = open_stage(checkout, series, stage, ready=args.check and (
+            lambda pins: baseline(checkout, pins, stage["name"])))
         (checkout / "upstream.diff").write_bytes(
             upstream_diff(out / "drift", stage, PINS, report["upstream"]))
-        if args.check:
-            (checkout / "check").write_text(CHECK)
-            (checkout / "check").chmod(0o755)
         text = brief(stage, entry, position, report["upstream"], stage_note(position),
                      later_stages(stage, stages, patched_files()), args.check)
         for number in range(1, args.attempts + 1):
@@ -363,7 +384,8 @@ def main():
             break
         note = accept(candidate, saved, checkout, stage)
         done.append((stage["name"], note))
-        print(f"Resolved {stage['name']}: {', '.join(saved)}", flush=True)
+        print(f"Resolved {stage['name']}: {', '.join(saved)}" +
+              ". Nothing has compiled it" * (not args.check), flush=True)
     if done and args.pull_request:
         checked = ("applies after the series, leaves no more later stages failing, is formatted" +
                    " and type-checks" * args.check)
