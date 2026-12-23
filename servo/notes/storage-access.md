@@ -17,7 +17,7 @@ A state set through WebDriver reaches same-origin documents in the same script t
 
 ## What Servo does with third-party cookies
 
-Servo sends and exposes the same cookies in every frame. `components/net/cookie.rs` has TODOs for `SameSite` and partitioning, and storage is keyed by origin alone. Nothing is withheld from a third-party frame.
+Servo sends and exposes the same cookies in every frame. `components/net/cookie.rs` has TODOs for `SameSite` and partitioning, and storage is keyed by origin alone. Nothing is withheld from a third-party frame. The pending [storage partitioning](storage-partitioning.md#storage-access-api) changes that for service workers and Cache Storage, but not for cookies.
 
 The [Storage Access specification](https://privacycg.github.io/storage-access/) covers this case. When the browser's settings allow unpartitioned cookies for a pair of sites, `hasStorageAccess()` returns true and `requestStorageAccess()` resolves. Neither consults the permission or user activation. `storageaccess` treats every pair of sites as allowed. It still rejects documents that are not fully active, insecure contexts, opaque origins and sandboxed frames without `allow-storage-access-by-user-activation`. Permissions Policy is missing from Servo, so that check is a TODO. The preference `dom_storage_access_enabled` is off by default and on in the experimental configuration.
 
