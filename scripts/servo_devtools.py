@@ -719,8 +719,8 @@ def _(s):
 def _(s):
     s.run_to("doubled = value")
     frames = s.ask(s.thread, "frames", start=0, count=10)["frames"]
-    names = [f.get("displayName") for f in frames]
-    check(names[:2] == ["inner", "outer"], short(names))
+    seen = [(f.get("displayName"), f["where"]["line"]) for f in frames[:2]]
+    check(seen == [("inner", line("doubled = value")), ("outer", line("result = inner"))], short(seen))
 
 
 @feature("Debugger", "Show local variables")

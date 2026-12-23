@@ -80,7 +80,7 @@ class ResultTests(unittest.TestCase):
                 for reasons in features.values():
                     self.assertEqual(len(reasons), saved["repeat"])
         stages = {"base", *(stage["name"] for stage in PINS["patches"])}
-        self.assertLessEqual({"base"}, set(saved["browsers"]) & stages)
+        self.assertLessEqual(set(saved["browsers"]) - {"firefox"}, stages)
         self.assertEqual(counts(saved["browsers"]["firefox"])["All"], [len(names)] * 2)
 
 
