@@ -1,0 +1,1 @@
+**Live transform matrices.** Writing to `SVGTransform.matrix` turns the transform into a matrix and updates the attribute. A value that is not a finite float, or any write to a read-only transform, puts the old matrix back without an error. Clones and other `DOMMatrix` objects are unaffected. No WPT page covers this, so check it by hand. Drop with the transform lists.
