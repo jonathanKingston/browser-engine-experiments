@@ -29,6 +29,8 @@ Two of the gains, `element-meta-refresh.optional.sub.html` and `xmlhttprequest-t
 
 `websocketorder` was run as three reports, joined for the comparison. The base was one run.
 
+After both comparisons, two `use http` lines in `websocket_loader.rs` were merged for rustfmt. The entries record the trees with that edit. A new build of them kept the same Rust test results and the same 182 passes on the 219 HTTP/2 and target pages with the server that acknowledges data.
+
 The HTTP/3 server's startup check needs IPv6, which this machine lacks. Both builds ran without `--enable-webtransport-h3`, so the 237 HTTP/3 variants and `webtransport` were not tested.
 
 ## WPT's server stalls shared connections
