@@ -1,0 +1,1554 @@
+Subject: [PATCH] servo: Paint custom highlights
+
+diff --git a/components/layout/display_list/custom_highlight.rs b/components/layout/display_list/custom_highlight.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..48755fc5806f104ea91e37bc87b90f8e736d18d9
+--- /dev/null
++++ b/components/layout/display_list/custom_highlight.rs
+@@ -0,0 +1,479 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Painting of `::highlight()` pseudo-elements.
++//!
++//! <https://drafts.csswg.org/css-highlight-api-1/#painting>
++
++use std::ops::Range;
++use std::sync::Arc;
++
++use app_units::Au;
++use euclid::Box2D;
++use fonts::FontMetrics;
++use itertools::Itertools;
++use rustc_hash::FxHashMap;
++use servo_arc::Arc as ServoArc;
++use servo_base::text::Utf32CodeUnits;
++use style::Zero;
++use style::color::AbsoluteColor;
++use style::computed_value_flags::ComputedValueFlags;
++use style::computed_values::text_shadow::T as TextShadow;
++use style::dom::OpaqueNode;
++use style::properties::ComputedValues;
++use style::values::specified::text::TextDecorationLine;
++use style_traits::CSSPixel as StyloCSSPixel;
++use webrender_api::units::{LayoutRect, LayoutVector2D};
++use webrender_api::{self as wr, CommonItemProperties, GlyphInstance};
++
++use super::{
++    DisplayListBuilder, FragmentTextDecoration, TraversalState, resolve_underline_offset, rgba,
++};
++use crate::fragment_tree::TextFragment;
++use crate::geom::PhysicalRect;
++
++/// The custom highlights to paint, from bottom to top, for each text node that has any.
++pub(crate) type HighlightedTextMap = FxHashMap<OpaqueNode, Vec<TextHighlight>>;
++
++/// A custom highlight on a text node.
++pub(crate) struct TextHighlight {
++    pub style: ServoArc<ComputedValues>,
++    /// The highlighted characters of the text node. These are sorted and do not overlap.
++    pub ranges: Arc<[Range<Utf32CodeUnits>]>,
++}
++
++/// Whether the two highlights paint the same way on text that has not changed itself.
++impl PartialEq for TextHighlight {
++    fn eq(&self, other: &Self) -> bool {
++        self.ranges == other.ranges &&
++            (ServoArc::ptr_eq(&self.style, &other.style) ||
++                (self.has_color() == other.has_color() &&
++                    self.style.get_background() == other.style.get_background() &&
++                    self.style.get_text() == other.style.get_text() &&
++                    self.style.get_inherited_text() == other.style.get_inherited_text()))
++    }
++}
++
++impl TextHighlight {
++    fn has_color(&self) -> bool {
++        self.style
++            .flags
++            .contains(ComputedValueFlags::HIGHLIGHT_HAS_COLOR)
++    }
++}
++
++/// A part of a [`TextFragment`] where the same highlights apply.
++pub(super) struct HighlightedPart<'a> {
++    characters: Range<Utf32CodeUnits>,
++    /// The line-left and line-right edges, relative to the line-left edge of the fragment.
++    inline_range: Range<Au>,
++    /// Every highlight on the fragment, from bottom to top, and the color to use for its
++    /// `currentcolor`. This is `None` for the highlights that do not apply here.
++    layers: Vec<Option<(&'a ComputedValues, AbsoluteColor)>>,
++    /// The color of the topmost highlight that has one.
++    color: Option<AbsoluteColor>,
++}
++
++/// A stretch of one highlight on a [`TextFragment`].
++struct HighlightedStretch<'a> {
++    characters: Range<Utf32CodeUnits>,
++    inline_range: Range<Au>,
++    style: &'a ComputedValues,
++    color: AbsoluteColor,
++}
++
++/// Some text decorations, and the baseline of the text that has them.
++pub(super) type DecoratedBaseline = (Box2D<Au, StyloCSSPixel>, Vec<FragmentTextDecoration>);
++
++/// Merge adjacent items if `get_value` returns the same value for them. Items without a value are
++/// skipped. The value is returned with the characters and the inline range that it applies to.
++fn merge_parts<'part, 'a, T: PartialEq>(
++    parts: &'part [HighlightedPart<'a>],
++    get_value: impl Fn(&'part HighlightedPart<'a>) -> Option<T>,
++) -> Vec<(Range<Utf32CodeUnits>, Range<Au>, T)> {
++    parts
++        .iter()
++        .map(|part| {
++            let ranges = (part.characters.clone(), part.inline_range.clone());
++            (ranges, get_value(part))
++        })
++        .coalesce(|(ranges, value), (next_ranges, next_value)| {
++            if value != next_value {
++                return Err(((ranges, value), (next_ranges, next_value)));
++            }
++            let characters = ranges.0.start..next_ranges.0.end;
++            // The parts are in character order, which runs from right to left in some fragments.
++            let inline_range =
++                ranges.1.start.min(next_ranges.1.start)..ranges.1.end.max(next_ranges.1.end);
++            Ok(((characters, inline_range), value))
++        })
++        .filter_map(|((characters, inline_range), value)| Some((characters, inline_range, value?)))
++        .collect()
++}
++
++fn stretches<'a>(parts: &[HighlightedPart<'a>], layer: usize) -> Vec<HighlightedStretch<'a>> {
++    merge_parts(parts, |part| part.layers[layer].map(|(_, color)| color))
++        .into_iter()
++        .map(|(characters, inline_range, color)| {
++            let style = parts
++                .iter()
++                .find_map(|part| part.layers[layer])
++                .expect("A stretch has at least one part")
++                .0;
++            HighlightedStretch {
++                characters,
++                inline_range,
++                style,
++                color,
++            }
++        })
++        .collect()
++}
++
++impl HighlightedStretch<'_> {
++    fn decorations(&self) -> Option<FragmentTextDecoration> {
++        let line = *self.style.get_text_decoration_line();
++        (line != TextDecorationLine::NONE).then(|| FragmentTextDecoration {
++            line,
++            color: self
++                .style
++                .get_text_decoration_color()
++                .resolve_to_absolute(&self.color),
++            style: self.style.slow_clone_text_decoration_style(),
++            thickness: self.style.slow_clone_text_decoration_thickness(),
++            underline_offset: resolve_underline_offset(self.style),
++        })
++    }
++}
++
++impl TextFragment {
++    /// Split this fragment into parts with the same highlights, in character order. Returns an
++    /// empty list if there are no highlights on it.
++    pub(super) fn highlighted_parts<'a>(
++        &self,
++        highlights: &'a HighlightedTextMap,
++        inline_size: Au,
++    ) -> Vec<HighlightedPart<'a>> {
++        let run_data = &self.run_data;
++        let (Some((node, offset_in_node)), Some(shaped_text_slice)) =
++            (run_data.dom_text, self.shaped_text_slice.as_ref())
++        else {
++            return Vec::new();
++        };
++        let Some(highlights) = highlights.get(&node) else {
++            return Vec::new();
++        };
++
++        // Map DOM offsets to offsets in the text of this run. Offsets outside of the run end up
++        // at its edges.
++        let characters = &self.character_range_in_dom_node;
++        let map_offset = |offset: Utf32CodeUnits| {
++            let offset = offset.saturating_sub(offset_in_node);
++            run_data
++                .map_dom_range_to_transformed_range((offset..offset).into())
++                .start
++        };
++        let ranges_in_fragment = |highlight: &TextHighlight| -> Vec<Range<Utf32CodeUnits>> {
++            let first = highlight
++                .ranges
++                .partition_point(|range| map_offset(range.end) <= characters.start);
++            highlight.ranges[first..]
++                .iter()
++                .map(|range| {
++                    let start = map_offset(range.start).max(characters.start);
++                    start..map_offset(range.end).min(characters.end)
++                })
++                .take_while(|range| range.start < characters.end)
++                .filter(|range| range.start < range.end)
++                .collect()
++        };
++        let highlights = highlights
++            .iter()
++            .map(|highlight| (highlight, ranges_in_fragment(highlight)))
++            .filter(|(_, ranges)| !ranges.is_empty())
++            .collect_vec();
++        if highlights.is_empty() {
++            return Vec::new();
++        }
++
++        let is_rtl = shaped_text_slice.is_rtl();
++        let inline_offset = |offset: Utf32CodeUnits| {
++            // Use the edges of the fragment, so that a highlight covers what a background would.
++            if offset == characters.start {
++                if is_rtl { inline_size } else { Au::zero() }
++            } else if offset == characters.end {
++                if is_rtl { Au::zero() } else { inline_size }
++            } else {
++                self.inline_advance_of_selection_offset(offset)
++            }
++        };
++
++        let mut boundaries = vec![characters.start, characters.end];
++        for (_, ranges) in &highlights {
++            boundaries.extend(ranges.iter().flat_map(|range| [range.start, range.end]));
++        }
++        boundaries.sort_unstable();
++        boundaries.dedup();
++
++        boundaries
++            .into_iter()
++            .map(|offset| (offset, inline_offset(offset)))
++            .tuple_windows()
++            .map(|((start, inline_start), (end, inline_end))| {
++                let mut color = None;
++                let layers = highlights
++                    .iter()
++                    .map(|(highlight, ranges)| {
++                        let index = ranges.partition_point(|range| range.end <= start);
++                        if ranges.get(index).is_none_or(|range| range.start > start) {
++                            return None;
++                        }
++                        if highlight.has_color() {
++                            color = Some(*highlight.style.get_color());
++                        }
++                        let current_color = color.unwrap_or_else(|| *self.style().get_color());
++                        Some((&*highlight.style, current_color))
++                    })
++                    .collect();
++                HighlightedPart {
++                    characters: start..end,
++                    inline_range: inline_start.min(inline_end)..inline_start.max(inline_end),
++                    layers,
++                    color,
++                }
++            })
++            .collect()
++    }
++
++    /// The glyphs of `characters`. A glyph that only has some of its characters in there belongs
++    /// to the part that [`Self::inline_advance_of_selection_offset`] gives its advance to.
++    fn glyphs_for_characters(
++        &self,
++        glyphs: &[GlyphInstance],
++        characters: &Range<Utf32CodeUnits>,
++    ) -> Vec<GlyphInstance> {
++        let own_characters = &self.character_range_in_dom_node;
++        if characters == own_characters {
++            return glyphs.to_vec();
++        }
++        let Some(shaped_text_slice) = self.shaped_text_slice.as_ref() else {
++            return Vec::new();
++        };
++        let is_rtl = shaped_text_slice.is_rtl();
++        shaped_text_slice
++            .glyph_character_range_and_offsets(own_characters.start, self.justification_adjustment)
++            .zip(glyphs)
++            .filter(|((range, _), _)| {
++                if is_rtl {
++                    (characters.start == own_characters.start || range.start >= characters.start) &&
++                        range.start < characters.end
++                } else {
++                    (characters.start == own_characters.start || range.end > characters.start) &&
++                        range.end <= characters.end
++                }
++            })
++            .map(|(_, glyph)| *glyph)
++            .collect()
++    }
++
++    /// The glyphs to paint in each color.
++    pub(super) fn highlighted_glyphs(
++        &self,
++        parts: &[HighlightedPart],
++        glyphs: &[GlyphInstance],
++        fill_color: AbsoluteColor,
++    ) -> Vec<(Vec<GlyphInstance>, AbsoluteColor)> {
++        merge_parts(parts, |part| Some(part.color.unwrap_or(fill_color)))
++            .into_iter()
++            .map(|(characters, _, color)| (self.glyphs_for_characters(glyphs, &characters), color))
++            .collect()
++    }
++
++    fn baseline_part(
++        &self,
++        baseline: &Box2D<Au, StyloCSSPixel>,
++        inline_range: &Range<Au>,
++    ) -> Box2D<Au, StyloCSSPixel> {
++        let origin = self
++            .orientation
++            .line_left_and_line_over_corner(&baseline.to_rect());
++        Box2D::from_points([
++            origin +
++                self.orientation
++                    .line_right_advance_to_physical(inline_range.start),
++            origin +
++                self.orientation
++                    .line_right_advance_to_physical(inline_range.end),
++        ])
++    }
++
++    /// The decorations of the text itself and then those of the highlights, from bottom to top.
++    ///
++    /// <https://drafts.csswg.org/css-pseudo-4/#highlight-text>
++    pub(super) fn highlighted_decorations(
++        &self,
++        parts: &[HighlightedPart],
++        baseline: &Box2D<Au, StyloCSSPixel>,
++        text_decorations: &[FragmentTextDecoration],
++    ) -> Vec<DecoratedBaseline> {
++        // The decorations below a highlight take its color along with the text.
++        let mut result = merge_parts(parts, |part| Some(part.color))
++            .into_iter()
++            .map(|(_, inline_range, color)| {
++                let mut decorations = text_decorations.to_vec();
++                if let Some(color) = color {
++                    for decoration in &mut decorations {
++                        decoration.color = color;
++                    }
++                }
++                (self.baseline_part(baseline, &inline_range), decorations)
++            })
++            .collect_vec();
++        for layer in 0..parts[0].layers.len() {
++            result.extend(stretches(parts, layer).iter().filter_map(|stretch| {
++                Some((
++                    self.baseline_part(baseline, &stretch.inline_range),
++                    vec![stretch.decorations()?],
++                ))
++            }));
++        }
++        result
++    }
++
++    /// Paint what goes below highlighted text. That is the shadows of the text itself, and then the
++    /// background and shadows of every highlight.
++    ///
++    /// <https://drafts.csswg.org/css-pseudo-4/#highlight-painting>
++    #[expect(clippy::too_many_arguments)]
++    pub(super) fn build_highlight_layers(
++        &self,
++        builder: &mut DisplayListBuilder,
++        state: &TraversalState,
++        parts: &[HighlightedPart],
++        common: &CommonItemProperties,
++        glyph_bounds: LayoutRect,
++        baseline: &Box2D<Au, StyloCSSPixel>,
++        metrics: &FontMetrics,
++        fragment_rect: &PhysicalRect<Au>,
++    ) {
++        let style = self.style().clone();
++        let glyphs = builder.glyph_buffer.clone();
++        let decorations = [(*baseline, state.text_decorations.to_vec())];
++        self.build_text_shadows(
++            builder,
++            state,
++            common,
++            glyph_bounds,
++            &style.get_inherited_text().text_shadow,
++            style.get_color(),
++            &glyphs,
++            &decorations,
++            metrics,
++        );
++
++        for layer in 0..parts[0].layers.len() {
++            let stretches = stretches(parts, layer);
++            for stretch in &stretches {
++                let color = stretch
++                    .style
++                    .get_background()
++                    .background_color
++                    .resolve_to_absolute(&stretch.color);
++                if color.alpha == 0.0 {
++                    continue;
++                }
++                let rect = self.text_selection_rectangle(
++                    state,
++                    stretch.inline_range.start,
++                    stretch.inline_range.end,
++                    fragment_rect,
++                );
++                let common = builder.common_properties(state, rect, &style);
++                builder.wr().push_rect(&common, rect, rgba(color));
++            }
++            for stretch in &stretches {
++                let decorations = stretch.decorations().map(|decoration| {
++                    (
++                        self.baseline_part(baseline, &stretch.inline_range),
++                        vec![decoration],
++                    )
++                });
++                self.build_text_shadows(
++                    builder,
++                    state,
++                    common,
++                    glyph_bounds,
++                    &stretch.style.get_inherited_text().text_shadow,
++                    &stretch.color,
++                    &self.glyphs_for_characters(&glyphs, &stretch.characters),
++                    decorations.as_slice(),
++                    metrics,
++                );
++            }
++        }
++    }
++
++    /// Paint the shadows of some glyphs and decorations, but not the glyphs and decorations.
++    #[expect(clippy::too_many_arguments)]
++    fn build_text_shadows(
++        &self,
++        builder: &mut DisplayListBuilder,
++        state: &TraversalState,
++        common: &CommonItemProperties,
++        glyph_bounds: LayoutRect,
++        shadows: &TextShadow,
++        current_color: &AbsoluteColor,
++        glyphs: &[GlyphInstance],
++        decorations: &[DecoratedBaseline],
++        metrics: &FontMetrics,
++    ) {
++        if shadows.0.is_empty() {
++            return;
++        }
++        for shadow in shadows.0.iter().rev() {
++            builder.wr().push_shadow(
++                &wr::SpaceAndClipInfo {
++                    spatial_id: common.spatial_id,
++                    clip_chain_id: common.clip_chain_id,
++                },
++                wr::Shadow {
++                    offset: LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
++                    color: rgba(shadow.color.resolve_to_absolute(current_color)),
++                    blur_radius: shadow.blur.px(),
++                },
++                true, /* should_inflate */
++            );
++        }
++        // WebRender draws the shadows of transparent items.
++        for (baseline, decorations) in decorations {
++            let mut decorations = decorations.clone();
++            for decoration in &mut decorations {
++                decoration.color = AbsoluteColor::TRANSPARENT_BLACK;
++            }
++            for line in [
++                TextDecorationLine::UNDERLINE,
++                TextDecorationLine::OVERLINE,
++                TextDecorationLine::LINE_THROUGH,
++            ] {
++                self.build_text_decoration_line(
++                    state,
++                    builder,
++                    baseline,
++                    metrics,
++                    line,
++                    &decorations,
++                );
++            }
++        }
++        builder.wr().push_text(
++            common,
++            glyph_bounds,
++            glyphs,
++            self.font_key,
++            rgba(AbsoluteColor::TRANSPARENT_BLACK),
++            None,
++        );
++        builder.wr().pop_all_shadows();
++    }
++}
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index e8dcb39e0379e3a7d79d81203dad9a19424acadd..ee5845fcfe318bf9b020886483fda306ee13c519 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -82,6 +82,7 @@ mod background;
+ mod clip;
+ mod column_slice;
+ mod conversions;
++mod custom_highlight;
+ pub(crate) mod gradient;
+ mod hit_test;
+ mod mask;
+@@ -90,6 +91,7 @@ mod paint_traversal;
+ mod painted_region;
+ mod stacking_context;
+ 
++pub(crate) use custom_highlight::{HighlightedTextMap, TextHighlight};
+ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+ pub(crate) use paint_timing_handler::{
+     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+@@ -225,6 +227,9 @@ pub(crate) struct DisplayListBuilder<'a> {
+ 
+     /// Geometry for backgrounds and shadows sliced at column breaks.
+     column_slices: column_slice::ColumnSlices,
++
++    /// The custom highlights to paint.
++    highlighted_text: &'a HighlightedTextMap,
+ }
+ 
+ struct InspectorHighlight {
+@@ -277,6 +282,7 @@ impl DisplayListBuilder<'_> {
+         paint_timing_handler: &mut PaintTimingHandler,
+         reflow_statistics: &mut ReflowStatistics,
+         frame_focused: bool,
++        highlighted_text: &HighlightedTextMap,
+     ) -> BuiltDisplayList {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+@@ -326,6 +332,7 @@ impl DisplayListBuilder<'_> {
+             frame_focused,
+             glyph_buffer: Vec::new(),
+             column_slices: column_slice::ColumnSlices::new(&stacking_context_tree.column_fragments),
++            highlighted_text,
+         };
+ 
+         // Clear any caret color from previous display list constructions.
+@@ -1626,9 +1633,8 @@ impl Fragment {
+             })
+             .unwrap_or_default();
+ 
+-        Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
+-
+         let Some(shaped_text_slice) = shaped_text_slice else {
++            Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
+             return;
+         };
+ 
+@@ -1650,10 +1656,28 @@ impl Fragment {
+         let parent_style = fragment.style();
+         let common = builder.common_properties(state, glyph_bounds, &parent_style);
+ 
++        let highlighted_parts = fragment.highlighted_parts(builder.highlighted_text, inline_size);
++        let is_highlighted = !highlighted_parts.is_empty();
++        if is_highlighted {
++            fragment.build_highlight_layers(
++                builder,
++                state,
++                &highlighted_parts,
++                &common,
++                glyph_bounds,
++                &text_run_baseline,
++                metrics,
++                &rect,
++            );
++        }
++
++        Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
++
+         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
+-        // back).
++        // back). Those of highlighted text are already below the highlights.
+         let shadows = &parent_style.get_inherited_text().text_shadow;
+-        for shadow in shadows.0.iter().rev() {
++        let has_shadows = !is_highlighted && !shadows.0.is_empty();
++        for shadow in shadows.0.iter().rev().filter(|_| has_shadows) {
+             builder.wr().push_shadow(
+                 &wr::SpaceAndClipInfo {
+                     spatial_id: common.spatial_id,
+@@ -1668,19 +1692,45 @@ impl Fragment {
+             );
+         }
+ 
++        let highlighted_decorations = if is_highlighted {
++            fragment.highlighted_decorations(
++                &highlighted_parts,
++                &text_run_baseline,
++                &state.text_decorations,
++            )
++        } else {
++            Vec::new()
++        };
++        let build_decorations = |builder: &mut DisplayListBuilder, line| {
++            if !is_highlighted {
++                fragment.build_text_decoration_line(
++                    state,
++                    builder,
++                    &text_run_baseline,
++                    metrics,
++                    line,
++                    &state.text_decorations,
++                );
++            }
++            for (baseline, decorations) in &highlighted_decorations {
++                fragment.build_text_decoration_line(
++                    state,
++                    builder,
++                    baseline,
++                    metrics,
++                    line,
++                    decorations,
++                );
++            }
++        };
++
+         for decoration in [
+             TextDecorationLine::UNDERLINE,
+             TextDecorationLine::SPELLING_ERROR,
+             TextDecorationLine::GRAMMAR_ERROR,
+             TextDecorationLine::OVERLINE,
+         ] {
+-            fragment.build_text_decoration_line(
+-                state,
+-                builder,
+-                &text_run_baseline,
+-                metrics,
+-                decoration,
+-            );
++            build_decorations(builder, decoration);
+         }
+ 
+         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
+@@ -1688,14 +1738,31 @@ impl Fragment {
+         let glyph_fill_color =
+             parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
+ 
+-        builder.webrender_display_list_builder.push_text(
+-            &common,
+-            glyph_bounds,
+-            &builder.glyph_buffer,
+-            fragment.font_key,
+-            rgba(glyph_fill_color),
+-            None,
+-        );
++        if is_highlighted {
++            for (glyphs, color) in fragment.highlighted_glyphs(
++                &highlighted_parts,
++                &builder.glyph_buffer,
++                glyph_fill_color,
++            ) {
++                builder.wr().push_text(
++                    &common,
++                    glyph_bounds,
++                    &glyphs,
++                    fragment.font_key,
++                    rgba(color),
++                    None,
++                );
++            }
++        } else {
++            builder.webrender_display_list_builder.push_text(
++                &common,
++                glyph_bounds,
++                &builder.glyph_buffer,
++                fragment.font_key,
++                rgba(glyph_fill_color),
++                None,
++            );
++        }
+ 
+         if builder
+             .paint_timing_handler
+@@ -1736,15 +1803,9 @@ impl Fragment {
+             }
+         }
+ 
+-        fragment.build_text_decoration_line(
+-            state,
+-            builder,
+-            &text_run_baseline,
+-            metrics,
+-            TextDecorationLine::LINE_THROUGH,
+-        );
++        build_decorations(builder, TextDecorationLine::LINE_THROUGH);
+ 
+-        if !shadows.0.is_empty() {
++        if has_shadows {
+             builder.wr().pop_all_shadows();
+         }
+     }
+@@ -3257,8 +3318,9 @@ impl TextFragment {
+         baseline: &Box2D<Au, StyloCSSPixel>,
+         font_metrics: &FontMetrics,
+         text_decoration_line: TextDecorationLine,
++        text_decorations: &[FragmentTextDecoration],
+     ) {
+-        if state.text_decorations.is_empty() {
++        if text_decorations.is_empty() {
+             return;
+         }
+ 
+@@ -3288,7 +3350,7 @@ impl TextFragment {
+             }
+         };
+ 
+-        for text_decoration in state.text_decorations.iter() {
++        for text_decoration in text_decorations {
+             if !text_decoration.line.contains(text_decoration_line) {
+                 continue;
+             }
+diff --git a/components/layout/flow/inline/construct.rs b/components/layout/flow/inline/construct.rs
+index b3e998fb652cc10563cfb6bfa85ed6e2deb56048..c5caf4d9ead557f383361a0513ef90984a2a0a3e 100644
+--- a/components/layout/flow/inline/construct.rs
++++ b/components/layout/flow/inline/construct.rs
+@@ -14,7 +14,7 @@ use layout_api::LayoutNode;
+ use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits};
+ use style::computed_values::direction::T as Direction;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+-use style::dom::NodeInfo;
++use style::dom::{NodeInfo, OpaqueNode};
+ use style::selector_parser::PseudoElement;
+ use style::values::computed::UnicodeBidi;
+ use style::values::specified::box_::DisplayInside;
+@@ -401,10 +401,13 @@ impl InlineFormattingContextBuilder {
+                 .intersect((*first_letter_range_u32).clone().into())
+                 .map(|range| range.map(|offset| offset - first_letter_range_u32.start))
+         });
+-        self.push_text(
++        let dom_node = info.node.opaque();
++        self.push_text_run(
+             first_letter_text.into(),
+             &first_letter_info,
+             first_letter_selection_range,
++            Some((dom_node, first_letter_range_u32.start)),
++            None,
+         );
+         self.end_inline_box();
+         self.should_process_first_letter = false;
+@@ -421,6 +424,7 @@ impl InlineFormattingContextBuilder {
+             Cow::Borrowed(&text[first_letter_range.end..]).into(),
+             info,
+             remaining_selection_range,
++            Some((dom_node, first_letter_range_u32.end)),
+             Some(starts_at_word_boundary),
+         );
+ 
+@@ -433,7 +437,11 @@ impl InlineFormattingContextBuilder {
+         info: &NodeAndStyleInfo<'dom>,
+         selection: Option<RangeAny<Utf32CodeUnits>>,
+     ) {
+-        self.push_text_run(text, info, selection, None);
++        let dom_text = info
++            .node
++            .is_text_node()
++            .then(|| (info.node.opaque(), Utf32CodeUnits(0)));
++        self.push_text_run(text, info, selection, dom_text, None);
+     }
+ 
+     fn push_text_run<'dom>(
+@@ -441,6 +449,7 @@ impl InlineFormattingContextBuilder {
+         text: BoxTreeString<'dom>,
+         info: &NodeAndStyleInfo<'dom>,
+         selection: Option<RangeAny<Utf32CodeUnits>>,
++        dom_text: Option<(OpaqueNode, Utf32CodeUnits)>,
+         node_starts_at_word_boundary: Option<bool>,
+     ) {
+         let mut offset_map = self.offset_map.borrow_mut();
+@@ -522,6 +531,7 @@ impl InlineFormattingContextBuilder {
+                 text_content: self.text_content_slot.clone(),
+                 inline_styles: current_inline_styles,
+                 character_range_in_ifc_text: new_character_range,
++                dom_text,
+                 original_offset: original_size_before,
+                 selection: AtomicRefCell::new(selection),
+                 needs_caret_placeholder,
+diff --git a/components/layout/flow/inline/line_clamp.rs b/components/layout/flow/inline/line_clamp.rs
+index ccda5c4cf57ae504fd37a0e00cf06b3ac045d0d6..9ffd77332136a73da9cbe5a90c8da75935c5d5c4 100644
+--- a/components/layout/flow/inline/line_clamp.rs
++++ b/components/layout/flow/inline/line_clamp.rs
+@@ -82,6 +82,7 @@ impl InlineFormattingContextLayout<'_> {
+             text_content: Arc::new(OnceLock::from(text.to_owned())),
+             inline_styles: self.ifc.shared_inline_styles.clone(),
+             character_range_in_ifc_text: range.clone(),
++            dom_text: None,
+             original_offset: Utf32CodeUnits(0),
+             selection: Default::default(),
+             paints_caret: Default::default(),
+diff --git a/components/layout/flow/inline/text_run.rs b/components/layout/flow/inline/text_run.rs
+index d407ba2140bb819f889e9efc2f5c506bf70e1044..0e9f0f9294f3f24cfea22410363dc172ab65980b 100644
+--- a/components/layout/flow/inline/text_run.rs
++++ b/components/layout/flow/inline/text_run.rs
+@@ -23,6 +23,7 @@ use style::computed_values::font_kerning::T as FontKerning;
+ use style::computed_values::font_variant_position::T as FontVariantPosition;
+ use style::computed_values::text_rendering::T as TextRendering;
+ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
++use style::dom::OpaqueNode;
+ use style::font_face::FontLanguageOverride;
+ use style::properties::ComputedValues;
+ use style::values::computed::{
+@@ -394,6 +395,9 @@ pub(crate) struct SharedTextRunData {
+     /// of the `InlineFormattingContext` that owns this `TextRun`. These are counting
+     /// `char`s, *not* UTF-8 offsets.
+     pub character_range_in_ifc_text: Range<Utf32CodeUnits>,
++    /// The DOM text node that this `TextRun` shows, and the offset of its text in there. The text of
++    /// a node is split into several runs if some of it is a `::first-letter`.
++    pub dom_text: Option<(OpaqueNode, Utf32CodeUnits)>,
+     /// The original offset of this `TextRun` in the `InlineFormattingContext`'s input
+     /// text (untransformed by white space collapse and `text-transform`).
+     pub original_offset: Utf32CodeUnits,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 2987a3a59650d64d9d87febf48aa2b09947b6e44..62b8bbd57d2fc54ba5bc3bf5b050a552278b4900 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -23,12 +23,12 @@ use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
+ use icu_locale_core::subtags::Language;
+ use layout_api::{
+     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
+-    ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
+-    LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
+-    OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+-    ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, TextSegmentQuery, TrustedNodeAddress,
+-    with_layout_state,
++    ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags, HitTestResult,
++    IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode,
++    NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun,
++    ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
++    ReflowStatistics, ScrollContainerQueryFlags, ScrollContainerResponse, TextSegmentQuery,
++    TrustedNodeAddress, with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+@@ -44,7 +44,8 @@ use profile_traits::{path, time_profile};
+ use rustc_hash::FxHashMap;
+ use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
+ use script::layout_dom::{
+-    ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
++    HighlightStyleCache, ServoDangerousStyleDocument, ServoDangerousStyleElement,
++    ServoLayoutElement, ServoLayoutNode,
+ };
+ use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
+ use selectors::matching::ElementSelectorFlags;
+@@ -97,7 +98,8 @@ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, Accessi
+ use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, RememberedSizes};
+ use crate::counters::{CounterValues, affects_counters};
+ use crate::display_list::{
+-    DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
++    DisplayListBuilder, HighlightedTextMap, HitTest, PaintTimingHandler, StackingContextTree,
++    TextHighlight, TopLayerContents,
+ };
+ use crate::dom::NodeExt;
+ use crate::query::{
+@@ -347,6 +349,10 @@ pub struct LayoutThread {
+     /// Same-document paths may change independently of the boxes that reference them.
+     svg_path_clips: Arc<layout_api::SVGPathClips>,
+ 
++    /// The custom highlights to paint. These are kept out of the box tree, so that they can change
++    /// without layout.
++    highlighted_text: RefCell<HighlightedTextMap>,
++
+     /// Handler for all Paint Timings
+     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
+ 
+@@ -1140,6 +1146,7 @@ impl LayoutThread {
+             previously_highlighted_dom_node: Cell::new(None),
+             top_layer: Default::default(),
+             svg_path_clips: Default::default(),
++            highlighted_text: Default::default(),
+             paint_timing_handler: Default::default(),
+             pending_container_timing_records: Default::default(),
+             user_stylesheets: config.user_stylesheets,
+@@ -1361,6 +1368,11 @@ impl LayoutThread {
+             self.need_new_display_list.set(true);
+         }
+ 
++        // If there is a restyle, wait for the new styles.
++        if reflow_request.restyle.is_none() {
++            self.update_highlighted_text(&reflow_request);
++        }
++
+         if self.can_skip_reflow_request_entirely(&reflow_request) {
+             // We can skip layout, but we might need to update a scroll node.
+             return self
+@@ -1396,6 +1408,7 @@ impl LayoutThread {
+                 animation_timeline_value: reflow_request.animation_timeline_value,
+             });
+ 
++            let has_restyle = reflow_request.restyle.is_some();
+             let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
+                 .restyle_and_build_trees(
+                     &mut reflow_request,
+@@ -1405,6 +1418,10 @@ impl LayoutThread {
+                     accessibility_damage.as_mut(),
+                 );
+ 
++            if has_restyle {
++                self.update_highlighted_text(&reflow_request);
++            }
++
+             if self.build_stacking_context_tree_for_reflow(&reflow_request) {
+                 reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
+             }
+@@ -1477,6 +1494,45 @@ impl LayoutThread {
+         reflow_result
+     }
+ 
++    /// Style the custom highlights, and request a new display list if they look different now.
++    fn update_highlighted_text(&self, reflow_request: &ReflowRequest) {
++        let Some(highlighted_text) = &reflow_request.highlighted_text else {
++            return;
++        };
++        let new_highlighted_text = self.with_style_query(
++            reflow_request.document,
++            reflow_request.animations.clone(),
++            reflow_request.animation_timeline_value,
++            |context, _| {
++                let mut cache = HighlightStyleCache::default();
++                highlighted_text
++                    .iter()
++                    .filter_map(|text| {
++                        let node = unsafe { ServoLayoutNode::new(&text.node) };
++                        let parent = unsafe { node.dangerous_style_node() }.traversal_parent()?;
++                        let highlights: Vec<_> = text
++                            .highlights
++                            .iter()
++                            .filter_map(|(pseudo, ranges)| {
++                                Some(TextHighlight {
++                                    style: parent
++                                        .layout_element()
++                                        .highlight_style(context, *pseudo, &mut cache)?,
++                                    ranges: ranges.clone(),
++                                })
++                            })
++                            .collect();
++                        (!highlights.is_empty()).then(|| (node.opaque(), highlights))
++                    })
++                    .collect()
++            },
++        );
++        if *self.highlighted_text.borrow() != new_highlighted_text {
++            *self.highlighted_text.borrow_mut() = new_highlighted_text;
++            self.need_new_display_list.set(true);
++        }
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn prepare_stylist_for_reflow<'dom>(
+         &mut self,
+@@ -2002,6 +2058,7 @@ impl LayoutThread {
+             paint_timing_handler,
+             reflow_statistics,
+             reflow_request.frame_focused,
++            &self.highlighted_text.borrow(),
+         );
+ 
+         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
+diff --git a/components/script/dom/css/highlight.rs b/components/script/dom/css/highlight.rs
+index cdc986aec02500208174f52a7c0d864ff71e1300..c8f6da8734b9513bf40c10d4b69807c9cab83d6b 100644
+--- a/components/script/dom/css/highlight.rs
++++ b/components/script/dom/css/highlight.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::cell::Cell;
++use std::cell::{Cell, Ref};
+ 
+ use dom_struct::dom_struct;
+ use indexmap::IndexSet;
+@@ -15,6 +15,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+ use crate::dom::abstractrange::AbstractRange;
+ use crate::dom::bindings::codegen::Bindings::HighlightBinding::{HighlightMethods, HighlightType};
+ use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::css::highlightregistry::HighlightRegistry;
+ use crate::dom::window::Window;
+ 
+ /// <https://drafts.csswg.org/css-highlight-api-1/#highlight>
+@@ -28,6 +29,9 @@ pub(crate) struct Highlight {
+     priority: Cell<i32>,
+     /// <https://drafts.csswg.org/css-highlight-api-1/#dom-highlight-type>
+     type_: Cell<HighlightType>,
++    /// The registries that this is in, once for every name that it has there. The ranges only refer
++    /// back to this highlight while it is registered.
++    registries: DomRefCell<Vec<Dom<HighlightRegistry>>>,
+ }
+ 
+ impl Highlight {
+@@ -42,6 +46,43 @@ impl Highlight {
+             ),
+             priority: Cell::new(0),
+             type_: Cell::new(HighlightType::Highlight),
++            registries: Default::default(),
++        }
++    }
++
++    /// The live range set, in the order that the ranges were added.
++    pub(crate) fn ranges(&self) -> Ref<'_, IndexSet<Dom<AbstractRange>>> {
++        self.ranges.borrow()
++    }
++
++    /// Note that `registry` has this highlight under one more name.
++    pub(crate) fn add_registry(&self, registry: &HighlightRegistry) {
++        let was_registered = !self.registries.borrow().is_empty();
++        self.registries.borrow_mut().push(Dom::from_ref(registry));
++        if !was_registered {
++            for range in self.ranges.borrow().iter() {
++                range.add_highlight(self);
++            }
++        }
++    }
++
++    /// Note that `registry` has this highlight under one name less.
++    pub(crate) fn remove_registry(&self, registry: &HighlightRegistry) {
++        let mut registries = self.registries.borrow_mut();
++        if let Some(index) = registries.iter().position(|other| &**other == registry) {
++            registries.swap_remove(index);
++        }
++        if registries.is_empty() {
++            for range in self.ranges.borrow().iter() {
++                range.remove_highlight(self);
++            }
++        }
++    }
++
++    /// Repaint this highlight wherever it is registered.
++    pub(crate) fn set_dirty(&self) {
++        for registry in self.registries.borrow().iter() {
++            registry.set_dirty();
+         }
+     }
+ }
+@@ -69,7 +110,9 @@ impl HighlightMethods<crate::DomTypeHolder> for Highlight {
+ 
+     /// <https://drafts.csswg.org/css-highlight-api-1/#dom-highlight-priority>
+     fn SetPriority(&self, priority: i32) {
+-        self.priority.set(priority);
++        if self.priority.replace(priority) != priority {
++            self.set_dirty();
++        }
+     }
+ 
+     /// <https://drafts.csswg.org/css-highlight-api-1/#dom-highlight-type>
+@@ -103,9 +146,14 @@ impl Setlike for Highlight {
+     }
+ 
+     fn add(&self, cx: &mut JSContext, range: Self::Key) {
+-        self.ranges
++        let inserted = self
++            .ranges
+             .safe_borrow_mut(cx.no_gc())
+             .insert(range.as_traced());
++        if inserted && !self.registries.borrow().is_empty() {
++            range.add_highlight(self);
++            self.set_dirty();
++        }
+     }
+ 
+     fn has(&self, _cx: &mut JSContext, range: Self::Key) -> bool {
+@@ -113,12 +161,22 @@ impl Setlike for Highlight {
+     }
+ 
+     fn clear(&self, cx: &mut JSContext) {
++        for range in self.ranges.borrow().iter() {
++            range.remove_highlight(self);
++        }
+         self.ranges.safe_borrow_mut(cx.no_gc()).clear();
++        self.set_dirty();
+     }
+ 
+     fn delete(&self, cx: &mut JSContext, range: Self::Key) -> bool {
+-        self.ranges
++        let removed = self
++            .ranges
+             .safe_borrow_mut(cx.no_gc())
+-            .shift_remove(&range.as_traced())
++            .shift_remove(&range.as_traced());
++        if removed {
++            range.remove_highlight(self);
++            self.set_dirty();
++        }
++        removed
+     }
+ }
+diff --git a/components/script/dom/css/highlightregistry.rs b/components/script/dom/css/highlightregistry.rs
+index c683df6c231304e42ad49265c00c0516f1d7c8eb..3426aea4375770f4344028b42acac4b156d6c5d1 100644
+--- a/components/script/dom/css/highlightregistry.rs
++++ b/components/script/dom/css/highlightregistry.rs
+@@ -2,17 +2,37 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++use std::cmp::Ordering;
++use std::ops::Range;
++
+ use dom_struct::dom_struct;
+ use indexmap::IndexMap;
+-use js::context::JSContext;
++use itertools::Itertools;
++use js::context::{JSContext, NoGC};
++use layout_api::HighlightedText;
++use rustc_hash::FxBuildHasher;
+ use script_bindings::cell::DomRefCell;
++use script_bindings::dom::UnrootedDom;
+ use script_bindings::like::Maplike;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
++use servo_base::text::Utf32CodeUnits;
++use style::selector_parser::PseudoElement;
++use style::servo::selector_parser::HighlightNameSelector;
++use stylo_atoms::Atom;
+ 
++use crate::dom::abstractrange::AbstractRange;
++use crate::dom::bindings::codegen::Bindings::HighlightBinding::HighlightMethods;
+ use crate::dom::bindings::codegen::Bindings::HighlightRegistryBinding::HighlightRegistryMethods;
++use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
++use crate::dom::characterdata::CharacterData;
+ use crate::dom::css::highlight::Highlight;
++use crate::dom::document::Document;
++use crate::dom::iterators::ShadowIncluding;
++use crate::dom::node::Node;
++use crate::dom::text::Text;
+ use crate::dom::window::Window;
+ 
+ /// <https://drafts.csswg.org/css-highlight-api-1/#highlightregistry>
+@@ -22,14 +42,102 @@ pub(crate) struct HighlightRegistry {
+     /// The registered highlights, in the order their names were added.
+     #[custom_trace]
+     highlights: DomRefCell<IndexMap<DOMString, Dom<Highlight>>>,
++    /// Whether the registry, a highlight in it or one of their ranges changed since the last reflow.
++    dirty: Cell<bool>,
++    /// The version of the document in the last reflow. Any change to the document can move the
++    /// ranges or the text in them.
++    last_document_version: Cell<u64>,
+ }
+ 
++/// The ranges of one highlight in each text node.
++type RangesByTextNode<'a> = IndexMap<UnrootedDom<'a, Node>, Vec<Range<u32>>, FxBuildHasher>;
++
+ impl HighlightRegistry {
+     fn new_inherited() -> Self {
+         Self {
+             reflector_: Reflector::new(),
+             highlights: Default::default(),
++            dirty: Cell::new(false),
++            last_document_version: Cell::new(0),
++        }
++    }
++
++    fn highlight(&self, name: &DOMString) -> Option<DomRoot<Highlight>> {
++        self.highlights
++            .borrow()
++            .get(name)
++            .map(|highlight| highlight.as_rooted())
++    }
++
++    pub(crate) fn set_dirty(&self) {
++        self.dirty.set(true);
++    }
++
++    /// Whether the highlights may cover other text than in the last reflow.
++    pub(crate) fn is_dirty(&self, document: &Document) -> bool {
++        self.dirty.get() ||
++            (!self.highlights.borrow().is_empty() &&
++                self.last_document_version.get() !=
++                    document.upcast::<Node>().inclusive_descendants_version())
++    }
++
++    /// The highlighted text to paint after the next reflow, or `None` if that is the same as for
++    /// the last one. If there is a restyle, the highlights may get other styles, so they are only
++    /// skipped if there are none.
++    ///
++    /// <https://drafts.csswg.org/css-highlight-api-1/#painting>
++    pub(crate) fn highlighted_text_for_reflow(
++        &self,
++        no_gc: &NoGC,
++        document: &Document,
++        has_restyle: bool,
++    ) -> Option<Vec<HighlightedText>> {
++        let highlights = self.highlights.borrow();
++        if !self.is_dirty(document) && (!has_restyle || highlights.is_empty()) {
++            return None;
++        }
++        self.dirty.set(false);
++        self.last_document_version
++            .set(document.upcast::<Node>().inclusive_descendants_version());
++
++        // > If the custom highlights have the same priority, the one that was registered most
++        // > recently is above the other.
++        let mut highlights: Vec<_> = highlights.iter().collect();
++        highlights.sort_by_key(|(_, highlight)| highlight.Priority());
++
++        let mut highlighted_text =
++            IndexMap::<UnrootedDom<Node>, HighlightedText, FxBuildHasher>::default();
++        for (name, highlight) in highlights {
++            let mut ranges_by_text_node = RangesByTextNode::default();
++            for range in highlight.ranges().iter() {
++                add_ranges_in_text_nodes(no_gc, document, range, &mut ranges_by_text_node);
++            }
++            if ranges_by_text_node.is_empty() {
++                continue;
++            }
++            let pseudo = PseudoElement::Highlight(HighlightNameSelector::from_name(Atom::from(
++                &*name.str(),
++            )));
++            for (node, ranges) in ranges_by_text_node {
++                let ranges = to_disjoint_utf32_ranges(
++                    ranges,
++                    &node.downcast::<CharacterData>().unwrap().data(),
++                );
++                if ranges.is_empty() {
++                    continue;
++                }
++                let address = node.to_trusted_node_address();
++                highlighted_text
++                    .entry(node)
++                    .or_insert_with(|| HighlightedText {
++                        node: address,
++                        highlights: Vec::new(),
++                    })
++                    .highlights
++                    .push((pseudo, ranges.into()));
++            }
+         }
++        Some(highlighted_text.into_values().collect())
+     }
+ 
+     pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
+@@ -56,10 +164,7 @@ impl Maplike for HighlightRegistry {
+     }
+ 
+     fn get(&self, _cx: &mut JSContext, name: Self::Key) -> Option<Self::Value> {
+-        self.highlights
+-            .borrow()
+-            .get(&name)
+-            .map(|highlight| highlight.as_rooted())
++        self.highlight(&name)
+     }
+ 
+     fn size(&self, _cx: &mut JSContext) -> u32 {
+@@ -67,9 +172,15 @@ impl Maplike for HighlightRegistry {
+     }
+ 
+     fn set(&self, cx: &mut JSContext, name: Self::Key, highlight: Self::Value) {
++        let old_highlight = self.highlight(&name);
+         self.highlights
+             .safe_borrow_mut(cx.no_gc())
+             .insert(name, highlight.as_traced());
++        highlight.add_registry(self);
++        if let Some(old_highlight) = old_highlight {
++            old_highlight.remove_registry(self);
++        }
++        self.set_dirty();
+     }
+ 
+     fn has(&self, _cx: &mut JSContext, name: Self::Key) -> bool {
+@@ -77,13 +188,126 @@ impl Maplike for HighlightRegistry {
+     }
+ 
+     fn clear(&self, cx: &mut JSContext) {
++        for (_, highlight) in self.highlights.borrow().iter() {
++            highlight.remove_registry(self);
++        }
+         self.highlights.safe_borrow_mut(cx.no_gc()).clear();
++        self.set_dirty();
+     }
+ 
+     fn delete(&self, cx: &mut JSContext, name: Self::Key) -> bool {
++        let Some(highlight) = self.highlight(&name) else {
++            return false;
++        };
+         self.highlights
+             .safe_borrow_mut(cx.no_gc())
+-            .shift_remove(&name)
+-            .is_some()
++            .shift_remove(&name);
++        highlight.remove_registry(self);
++        self.set_dirty();
++        true
++    }
++}
++
++/// Add the parts of the text nodes in `document` that `range` contains.
++fn add_ranges_in_text_nodes<'a>(
++    no_gc: &'a NoGC,
++    document: &Document,
++    range: &AbstractRange,
++    ranges_by_text_node: &mut RangesByTextNode<'a>,
++) {
++    let (start, end) = (range.start(), range.end());
++    let (start_node, start_offset) = (start.node().get(), start.offset().0);
++    let (end_node, end_offset) = (end.node().get(), end.offset().0);
++
++    // A `StaticRange` does not have to be valid, and either may be out of the document.
++    let is_in_document =
++        |node: &Node| node.is_connected() && node.owner_doc_unrooted(no_gc) == *document;
++    if !is_in_document(&start_node) ||
++        !is_in_document(&end_node) ||
++        start_offset > start_node.len() ||
++        end_offset > end_node.len()
++    {
++        return;
++    }
++    let root = start_node.root_node_unrooted(no_gc);
++    if root != end_node.root_node_unrooted(no_gc) ||
++        start.partial_cmp(no_gc, end) != Some(Ordering::Less)
++    {
++        return;
++    }
++
++    let mut add_range = |node: UnrootedDom<'a, Node>, range: Range<u32>| {
++        if node.is::<Text>() && !range.is_empty() {
++            ranges_by_text_node.entry(node).or_default().push(range);
++        }
++    };
++    let start_unrooted = UnrootedDom::from_ref(&*start_node, no_gc);
++    let end_unrooted = UnrootedDom::from_ref(&*end_node, no_gc);
++    if start_node == end_node && start_node.is::<CharacterData>() {
++        add_range(start_unrooted, start_offset..end_offset);
++        return;
+     }
++    if start_node.is::<CharacterData>() {
++        add_range(start_unrooted, start_offset..start_node.len());
++    }
++    if end_node.is::<CharacterData>() {
++        add_range(end_unrooted.clone(), 0..end_offset);
++    }
++
++    // Every other text node between the two points is entirely in the range.
++    let node_after = |node: &Node, offset: u32| {
++        let child = (!node.is::<CharacterData>())
++            .then(|| node.children_unrooted(no_gc).nth(offset as usize))
++            .flatten();
++        child.or_else(|| {
++            node.following_nodes_unrooted(no_gc, &root, ShadowIncluding::No)
++                .next_skipping_children()
++        })
++    };
++    let last = if end_node.is::<CharacterData>() {
++        Some(end_unrooted)
++    } else {
++        node_after(&end_node, end_offset)
++    };
++    let mut next = node_after(&start_node, start_offset);
++    let mut following = next
++        .as_ref()
++        .map(|node| node.following_nodes_unrooted(no_gc, &root, ShadowIncluding::No));
++    while let Some(node) = next.filter(|node| Some(node) != last.as_ref()) {
++        let length = if node.is::<Text>() { node.len() } else { 0 };
++        add_range(node, 0..length);
++        next = following.as_mut().and_then(Iterator::next);
++    }
++}
++
++/// Merge ranges that touch, and convert them from UTF-16 to UTF-32 offsets in `text`.
++fn to_disjoint_utf32_ranges(mut ranges: Vec<Range<u32>>, text: &str) -> Vec<Range<Utf32CodeUnits>> {
++    ranges.sort_unstable_by_key(|range| range.start);
++    let ranges = ranges.into_iter().coalesce(|range, next| {
++        if next.start <= range.end {
++            Ok(range.start..range.end.max(next.end))
++        } else {
++            Err((range, next))
++        }
++    });
++
++    let mut characters = text.chars().peekable();
++    let (mut utf16_offset, mut utf32_offset) = (0, 0);
++    let is_ascii = text.is_ascii();
++    let mut to_utf32 = |target: u32| {
++        if is_ascii {
++            return Utf32CodeUnits(target);
++        }
++        while let Some(character) =
++            characters.next_if(|character| utf16_offset + character.len_utf16() as u32 <= target)
++        {
++            utf16_offset += character.len_utf16() as u32;
++            utf32_offset += 1;
++        }
++        Utf32CodeUnits(utf32_offset)
++    };
++    ranges
++        .map(|range| to_utf32(range.start)..to_utf32(range.end))
++        .filter(|range| !range.is_empty())
++        .collect()
+ }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d8d5fe6e9fa1cae97eb9a078ebe7b9ff0689c6b1..97cb9c76904467ea0fe6fa7cdcf06a76a3eeddd7 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -4035,6 +4035,9 @@ impl Document {
+         {
+             return true;
+         }
++        if self.window().custom_highlights_dirty() {
++            return true;
++        }
+ 
+         false
+     }
+diff --git a/components/script/dom/node/iterators.rs b/components/script/dom/node/iterators.rs
+index 10aa385a28561fb4a7c9313bb16329ebeff618e9..f30cea9364a095b4ee35819f4137a4915d91177b 100644
+--- a/components/script/dom/node/iterators.rs
++++ b/components/script/dom/node/iterators.rs
+@@ -111,6 +111,12 @@ impl<'b> UnrootedFollowingNodeIterator<'b> {
+ }
+ 
+ impl<'b> UnrootedFollowingNodeIterator<'b> {
++    /// Skips iterating the children of the current node
++    pub(crate) fn next_skipping_children(&mut self) -> Option<UnrootedDom<'b, Node>> {
++        let current = self.current.take()?;
++        self.next_skipping_children_impl(current)
++    }
++
+     fn next_skipping_children_impl(
+         &mut self,
+         current: UnrootedDom<'b, Node>,
+diff --git a/components/script/dom/range/abstractrange.rs b/components/script/dom/range/abstractrange.rs
+index c70e8caa83f11001e0d8d02b8d90f4b3a395f491..e9920ffffdb480595d806de5055f5992a130636a 100644
+--- a/components/script/dom/range/abstractrange.rs
++++ b/components/script/dom/range/abstractrange.rs
+@@ -8,12 +8,14 @@ use std::cmp::{Ord, Ordering, PartialEq};
+ use deny_public_fields::DenyPublicFields;
+ use dom_struct::dom_struct;
+ use js::context::NoGC;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::Reflector;
+ use servo_base::text::Utf16CodeUnits;
+ 
+ use crate::dom::bindings::codegen::Bindings::AbstractRangeBinding::AbstractRangeMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
+-use crate::dom::bindings::root::{DomRoot, MutDom};
++use crate::dom::bindings::root::{Dom, DomRoot, MutDom};
++use crate::dom::css::highlight::Highlight;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::node::Node;
+ 
+@@ -22,6 +24,8 @@ pub(crate) struct AbstractRange {
+     reflector_: Reflector,
+     start: BoundaryPoint,
+     end: BoundaryPoint,
++    /// The registered custom highlights that contain this range.
++    highlights: DomRefCell<Vec<Dom<Highlight>>>,
+ }
+ 
+ impl AbstractRange {
+@@ -35,6 +39,24 @@ impl AbstractRange {
+             reflector_: Reflector::new(),
+             start: BoundaryPoint::new(start_container, start_offset),
+             end: BoundaryPoint::new(end_container, end_offset),
++            highlights: Default::default(),
++        }
++    }
++
++    pub(crate) fn add_highlight(&self, highlight: &Highlight) {
++        self.highlights.borrow_mut().push(Dom::from_ref(highlight));
++    }
++
++    pub(crate) fn remove_highlight(&self, highlight: &Highlight) {
++        self.highlights
++            .borrow_mut()
++            .retain(|other| &**other != highlight);
++    }
++
++    /// Repaint the custom highlights that contain this range.
++    pub(crate) fn set_highlights_dirty(&self) {
++        for highlight in self.highlights.borrow().iter() {
++            highlight.set_dirty();
+         }
+     }
+ 
+diff --git a/components/script/dom/range/range.rs b/components/script/dom/range/range.rs
+index a70c6fd87b7ea051f8b0ee0d2e127b12c8684707..0f4f2e51e4f14d8d3c0c1cfcda1f9c4b584ddd09 100644
+--- a/components/script/dom/range/range.rs
++++ b/components/script/dom/range/range.rs
+@@ -328,6 +328,8 @@ impl Range {
+             return;
+         }
+ 
++        self.abstract_range.set_highlights_dirty();
++
+         // Clearing the selection might, in turn, call `Self::disassociate_selection`, so
+         // a `SmallVec` is necessary here to avoid a borrow hazard.
+         let selections: SmallVec<[DomRoot<Selection>; 1]> = self
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 0a52f2cbd65506892c38a9d15bde51c89a56d0a6..b7f6de034c2e500b74c6eb78b04eb2a0bd5abc37 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -2683,6 +2683,13 @@ impl Window {
+             .or_init(|| HighlightRegistry::new(cx, self))
+     }
+ 
++    /// Whether the custom highlights may cover other text than in the last reflow.
++    pub(crate) fn custom_highlights_dirty(&self) -> bool {
++        self.highlight_registry
++            .get()
++            .is_some_and(|registry| registry.is_dirty(&self.Document()))
++    }
++
+     pub(crate) fn clear_js_runtime(&self) {
+         self.clear_js_runtime_common();
+ 
+@@ -2983,6 +2990,10 @@ impl Window {
+                 None
+             };
+ 
++        let highlighted_text = self.highlight_registry.get().and_then(|registry| {
++            registry.highlighted_text_for_reflow(cx.no_gc(), &document, restyle.is_some())
++        });
++
+         // Send new document and relevant styles to layout.
+         let reflow = ReflowRequest {
+             document: document.upcast::<Node>().to_trusted_node_address(),
+@@ -3005,6 +3016,7 @@ impl Window {
+             accessibility,
+             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
+             svg_path_clips: document.svg_path_clips(cx.no_gc()),
++            highlighted_text,
+         };
+ 
+         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 46fa71d01cc3d3219ff8e707053bd5ab5af98cd0..06fbfbfeb123675c2d6d5a4dce392f1e882c0a6c 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -19,6 +19,7 @@ mod pseudo_element_chain;
+ mod writing_mode_ext;
+ 
+ use std::any::Any;
++use std::ops::Range;
+ use std::rc::Rc;
+ use std::sync::Arc;
+ use std::sync::atomic::AtomicIsize;
+@@ -915,6 +916,15 @@ pub struct ReflowRequestAccessibility {
+     pub rooted_nodes_for_integrity_check: Option<FxHashSet<OpaqueNode>>,
+ }
+ 
++/// The custom highlights on a text node.
++#[derive(Debug)]
++pub struct HighlightedText {
++    pub node: TrustedNodeAddress,
++    /// The highlights and the characters that they cover, in painting order. The ranges are not
++    /// empty, are sorted, and do not overlap others of the same highlight.
++    pub highlights: Vec<(PseudoElement, Arc<[Range<Utf32CodeUnits>]>)>,
++}
++
+ /// Information needed for a script-initiated reflow.
+ #[derive(Debug)]
+ pub struct ReflowRequest {
+@@ -959,6 +969,8 @@ pub struct ReflowRequest {
+     pub new_top_layer: Vec<OpaqueNode>,
+     /// Local SVG clip paths indexed by their resolved URLs.
+     pub svg_path_clips: SVGPathClips,
++    /// The text with custom highlights, or `None` if neither that nor its style changed.
++    pub highlighted_text: Option<Vec<HighlightedText>>,
+ }
+ 
+ impl ReflowRequest {

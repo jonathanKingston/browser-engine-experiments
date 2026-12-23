@@ -1,0 +1,1 @@
+**Paint custom highlights.** Paint the background, shadows, decorations and text color of each highlight on text in priority order. A change to a highlight or range repaints without layout. [Notes on custom highlights](notes/custom-highlights.md).
