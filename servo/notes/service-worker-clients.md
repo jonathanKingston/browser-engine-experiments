@@ -1,15 +1,15 @@
 # Service worker clients
 
-The `controlledprefetch` batch adds the service worker Clients API and what its pages depend on: message sources, workers that outlive the document that registered them, and immutable global prototypes. It builds on the [stream and preload stages](service-worker-streams-and-preload.md). The patches come from [#293](https://github.com/jonathanKingston/browser-engine-experiments/pull/293).
+Stages 1104–1114 add the service worker Clients API and what its pages depend on: message sources, workers that outlive the document that registered them, and immutable global prototypes. They build on the [stream and preload stages](service-worker-streams-and-preload.md). The patches come from [#293](https://github.com/jonathanKingston/browser-engine-experiments/pull/293).
 
 ## Comparison
 
-Two release builds ran 4,264 pages on Linux x86_64 with four processes: service workers, workers, Fetch, XHR, streams, messaging, cookie store, Web IDL, and history, iframe and window controls. Both were built on stage 1077, so the saved pair records its original source trees.
+Two release builds ran 4,264 pages on Linux x86_64 with four processes: service workers, workers, Fetch, XHR, streams, messaging, cookie store, Web IDL, and history, iframe and window controls. Both were built on stage 1077, before stages 1078–1103 landed, so the saved pair records its original source trees.
 
 | Build | Pages passing | Assertions passing | Timeouts | Crashes |
 |---|---:|---:|---:|---:|
 | `workerrequestbody` | 3,368 | 33,972 | 144 | 1 |
-| `controlledprefetch` ([pair](../pending/controlledprefetch/focused.json.gz)) | 3,409 | 34,193 | 97 | 0 |
+| `controlledprefetch` ([pair](../results/focused/controlledprefetch.json.gz)) | 3,409 | 34,193 | 97 | 0 |
 
 42 pages are gained and one is lost. The lost page and the two lost assertions are flaky on both builds:
 
