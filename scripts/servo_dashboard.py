@@ -1,7 +1,8 @@
 """Write a one-page HTML dashboard of the saved Servo WPT results.
 
 The page reads only files in this repository: the reference results, the full
-runs, the focused pairs, the patch notes and the recurring crash list.
+runs, the focused pairs, the patch notes, the recurring crash list and the
+saved Speedometer comparison.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -45,6 +46,13 @@ OLDEST = 100
 OLD = "2016"
 # The yearly Interop project's focus areas and their tests. scripts/servo_interop.py --save writes it.
 INTEROP = RESULTS / "interop.json.xz"
+# Features that a browser plans to remove, with their tests. notes/features-being-removed.md says how they were chosen.
+REMOVALS = DATA / "removals.json"
+# What a stable browser tracks, kept by hand, with how other browsers follow each check.
+READINESS = DATA / "readiness.json"
+ACID_PICTURES = {"acid/acid2/reftest.html", "acid/acid3/test.html"}
+# The newest saved Speedometer comparison. The table of suites has the same name, as CSV.
+SPEED = DATA / "bench" / "compare" / "speedometer-baseline.json"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -165,6 +173,70 @@ def by_focus_area(areas, inventory, priority, ahead, browsers):
     return {"areas": [row(*area) for area in areas], "totals": totals, "pages": [
         [test, [number for number, (_, _, tests) in enumerate(areas) if test in tests],
          [product for product in MAJOR if test in browsers[product]]] for test in sorted(every - ahead)]}
+
+
+def by_removal(data, inventory, priority, ahead, browsers):
+    """Count the tests of each feature that a browser plans to remove, and list the ones left."""
+    def row(tests):
+        return {"urls": len(tests), "expected": len(tests & ahead), "priority_left": len((tests & priority) - ahead),
+                **{product: len(tests & browsers[product]) for product in MAJOR}}
+
+    features = [(feature, set(feature["tests"]) & inventory) for feature in data["features"]]
+    every = set().union(*(tests for _, tests in features))
+    # A test can belong to two features, so the total counts it once.
+    return {"checked": data["checked"], "source": data["source"], "total": row(every),
+            "features": [{"name": feature["name"], "plan": feature["plan"], "links": feature["links"], **row(tests)}
+                         for feature, tests in features],
+            "pages": [[test, [number for number, (_, tests) in enumerate(features) if test in tests],
+                       [product for product in MAJOR if test in browsers[product]]]
+                      for test in sorted(every - ahead)]}
+
+
+def readiness(checklist, measures, modules, areas):
+    """Fill the checklist with the numbers the saved runs have.
+
+    A check names WPT directories or areas to add up, or one of the measures. A check
+    with neither has no saved result, unless its entry gives a value. The best browser
+    is the one that passes the most of a check's pages.
+    """
+    groups = []
+    for group in checklist:
+        checks = []
+        for check in group["checks"]:
+            check = dict(check)
+            if names := check.pop("directories", None):
+                counts = Counter()
+                for name in names:
+                    table = areas if "/" in name else modules
+                    if name not in table:
+                        raise ValueError(f"No WPT directory or area named {name}")
+                    counts.update(table[name])
+                check.update(passed=counts["latest"], urls=counts["urls"],
+                             browsers={product: counts[product] for product in MAJOR},
+                             best=max(MAJOR, key=lambda product: counts[product]))
+            elif key := check.pop("measure", None):
+                check.update(measures[key])
+            if not check.get("link", "https://").startswith("https://"):
+                check["link"] = REPOSITORY + check["link"]
+            checks.append(check)
+        groups.append({"name": group["name"], "checks": checks})
+    return groups
+
+
+def speed(index):
+    """Compare the patched build's Speedometer times with unpatched Servo's, slowest suite first."""
+    about = json.loads(SPEED.read_text())
+    with SPEED.with_suffix(".csv").open() as stream:
+        rows = [{"name": row["suite"], "slower": row["beyond_noise"] == "slower",
+                 **{key: float(row[f"{build}_median_ms"])
+                    for key, build in (("unpatched", "unpatched"), ("patched", "series"), ("chrome", "chromium"))},
+                 **{key: float(row[f"series_vs_unpatched{end}"])
+                    for key, end in (("ratio", ""), ("low", "_lo"), ("high", "_hi"))}}
+                for row in csv.DictReader(stream)]
+    # The last row is the geometric mean of the suites.
+    total = rows.pop()
+    return {**about, "note": REPOSITORY + about["note"], "number": index[about["stage"]], "total": total,
+            "suites": sorted(rows, key=lambda row: (-row["ratio"], row["name"]))}
 
 
 def counted(name, counts):
@@ -392,6 +464,28 @@ def build():
     # The media backends are shown side by side and never added to a score.
     media = servo_media.load(servo, browsers)
 
+    timed = speed(index)
+    focus = by_focus_area(focus_areas(), tests, priority, ahead, browsers)
+    numbered = full[-1][2]["acid/acid3/numbered-tests.html"][1]
+    measures = {
+        # Chrome and Safari pass all of these by definition, so Firefox is the one to compare with.
+        "priority": {"passed": last_full["priority"], "urls": len(priority), "best": "firefox",
+                     "browsers": {product: len(browsers[product] & priority) for product in MAJOR}},
+        # Acid3 counts its hundred numbered tests. Its picture and Acid2's are judged apart, as whole pages.
+        "acid3": {"value": "{} of {}".format(sum(status == "PASS" for _, status in numbered), len(numbered))},
+        "acid_rendering": {"passed": len(ACID_PICTURES & latest), "urls": len(ACID_PICTURES),
+                           "best": max(MAJOR, key=lambda product: len(ACID_PICTURES & browsers[product])),
+                           "browsers": {product: len(ACID_PICTURES & browsers[product]) for product in MAJOR}},
+        # Whole pages after the estimate, as in the table of focus areas.
+        "interop": {"passed": focus["totals"][0]["expected"], "urls": focus["totals"][0]["urls"], "estimated": True},
+        "crashes": {"count": last_full["crashes"], "unpatched": nightly["crashes"]},
+        "timeouts": {"count": last_full["timeouts"], "unpatched": nightly["timeouts"]},
+        "media": {key: sum(row[source] for row in media["areas"])
+                  for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
+        "patches": {"count": len(PINS["patches"])},
+        "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
+    }
+
     # Split the URLs at least two browsers pass by exactly which ones pass.
     combinations = defaultdict(Counter)
     for test in two:
@@ -434,8 +528,10 @@ def build():
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
         "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
         "burndown": old,
-        "focus": {**{key: interop()[key] for key in ("date", "wpt")},
-                  **by_focus_area(focus_areas(), tests, priority, ahead, browsers)},
+        "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
+        "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
+        "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
+        "speed": timed,
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],

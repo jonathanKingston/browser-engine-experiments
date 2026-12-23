@@ -14,6 +14,8 @@ Each group ran the same 2,082 pages: the pages from the triage, with preload, me
 | `htmllang`, `canvaslang` | 1,234 to 1,251 | 17 | 0 |
 | `linkheaderprefetch` | 1,251 to 1,252 | 2 | 1 |
 
+These runs used stage 1210. After stage 1289 landed, four patches were rebased. Only the places they touch moved, and the comparison was not repeated.
+
 Timeouts fell from 37 to 21. All ten pages that the triage named for these gaps now finish. There were no crashes.
 
 ### Losses
@@ -41,7 +43,7 @@ A header such as `Link: <>; rel=preload; as=style` stopped the page's script thr
 
 A module preload obeys the page's Content Security Policy.
 
-**Land `linkheaderprefetch` after `prefetchpolicy` in #350.** Servo's policy library never blocks a prefetch. Servo ignores prefetch headers today, so with this entry alone they would get past the page's policy, as `<link rel=prefetch>` already does. It is the last entry here so that the others don't have to wait for it.
+Prefetches from a header obey the policy too, because `prefetchpolicy` has landed. Before that, Servo never blocked a prefetch.
 
 A build with `failedfetchtiming` and `prefetchpolicy` obeys the policy. `default-src 'none'` blocks a prefetch header in the same response, whichever header comes first. `img-src 'self'` allows it, a redirect to a blocked host stops at the redirect, and a report-only policy blocks nothing. Blocked prefetches send a violation report and fire the event.
 
