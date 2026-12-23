@@ -468,3 +468,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [clientids – controlledprefetch](focused/controlledprefetch.json.gz) on `workerrequestbody` (recorded trees) | 3,368 / 4,264 (78.99%) | 3,409 / 4,264 (79.95%) | 42 | 1 | 36 | 0 | 224 | 3 | 1 | 0 |
 | [webtransport – webtransportstats](focused/webtransportstats.json.gz) on `workerrequestbody` (recorded trees) | 1,287 / 2,054 (62.66%) | 1,418 / 2,054 (69.04%) | 132 | 1 | 56 | 1 | 1,276 | 2 | 0 | 0 |
 | [moduleserviceworker – brokenbody](focused/brokenbody.json.gz) on `controlledprefetch` (recorded trees) | 3,409 / 4,264 (79.95%) | 3,443 / 4,264 (80.75%) | 37 | 3 | 29 | 2 | 127 | 39 | 0 | 0 |
+| [masktransform](focused/masktransform.json.gz) on `rtcenable` (recorded trees) | 620 / 864 (71.76%) | 620 / 864 (71.76%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [georgiandigit – querytransition](focused/querytransition.json.gz) on `masktransform` (recorded trees) | 10,911 / 13,596 (80.25%) | 10,962 / 13,596 (80.63%) | 51 | 0 | 47 | 0 | 73 | 0 | 0 | 0 |
