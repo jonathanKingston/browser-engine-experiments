@@ -20,7 +20,14 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 
 `compatserviceworkers`, `compatwebtransport` and `compatflexbox` add the others. On [a local page](../bench/compat-preferences.html), turning one off changes only its own result, and Chromium 159 agrees with the defaults.
 
-The [saved pair](../pending/compatflexbox/focused.json.gz) covers all 2,834 pages of `css-flexbox`, `css-sizing`, `service-workers` and `webtransport`. With the defaults, 2,321 pages pass before and 2,323 after. Each preference was then turned off once, and changed these pages:
+The [saved pair](../pending/compatflexbox/focused.json.gz) covers all 2,834 pages of `css-flexbox`, `css-sizing`, `service-workers` and `webtransport`. With the defaults, 2,321 pages pass before and 2,323 after. Seven pages differ, and none of those differences held up when repeated:
+
+- `flexbox-mbp-horiz-003`, `flexbox-mbp-horiz-003v` and `fetch-request-body-cancel` vary on both builds.
+- `getregistration`, `ready`, `static-router-main-resource` and `static-router-subresource` gave the same results on both builds in 18 more runs of each.
+
+One repeat with the patches lost the browser on `activation-after-registration`, which stopped responding without a panic. That page uses none of the changed code, and passed 100 more times on each build. The cause is unknown.
+
+Each preference was then turned off once, and changed these pages:
 
 | Preference | Pages run | Pages that change |
 |---|---:|---|
