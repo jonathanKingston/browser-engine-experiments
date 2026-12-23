@@ -238,7 +238,7 @@ def site_measures(saved):
         return {"sites": {}, "site_failures": {}}
     found = saved["counts"]
     rows = found["browsers"]
-    stuck = {name: row["crash"] + row["timeout"] for name, row in rows.items()}
+    stuck = {name: row["stuck"] for name, row in rows.items()}
     return {
         "sites": {"passed": rows["servo"]["shown"], "urls": found["reference"],
                   "browsers": {"chrome": found["reference"],
