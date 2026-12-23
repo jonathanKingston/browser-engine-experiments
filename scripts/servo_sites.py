@@ -327,11 +327,18 @@ def save(path, stage, report):
 
 
 def load(path=SAVED):
-    """Return the saved run with its counts, or None before the first run is saved."""
+    """Return the saved run with its counts, or None before the first run is saved.
+
+    Each site says whether Chrome reached it, and each visit whether it shows what Chrome shows.
+    """
     if not path.exists():
         return None
     data = json.loads(path.read_text())
     check(data)
+    for site in data["sites"]:
+        site["reached"] = reached(site)
+        for found in site["visits"].values():
+            found["shown"] = site["reached"] and shows(found, site["visits"]["chrome"])
     return {**data, "counts": counts(data)}
 
 
