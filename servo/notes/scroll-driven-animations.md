@@ -1,10 +1,12 @@
 # Scroll-driven animations
 
-The four stages from `scrolltimelines` to `stickytimelines` add [scroll-driven animations](https://drafts.csswg.org/scroll-animations-1/) and the parts of [Web Animations Level 2](https://drafts.csswg.org/web-animations-2/) they need. They are behind `layout_css_scroll_driven_animations_enabled`, which is off by default and on in Servo's experimental configuration.
+The five stages from `scrolltimelines` to `stickytimelines` add [scroll-driven animations](https://drafts.csswg.org/scroll-animations-1/) and the parts of [Web Animations Level 2](https://drafts.csswg.org/web-animations-2/) they need. They are behind `layout_css_scroll_driven_animations_enabled`, which is off by default and on in Servo's experimental configuration.
 
 ## Results
 
-The pair compares `workerfetchbody` with all four stages on Linux x86-64 with the dummy media backend. It covers all of `scroll-animations`, `web-animations`, `css-animations`, `css-transitions`, `cssom-view` and `resize-observer`, with the sticky positioning and typed OM property tests. Each build ran twice, and both runs of a build gave the same result for every assertion. The stages were built and measured only together. Each one also passes a type check with the rooting lint. The container has no IPv6, so the runner skipped the WebTransport server, which these pages do not use.
+These results are from before the stages moved onto the scroll snap entries, and before `scriptsvgtransforms` was added. After the move, `scroll-animations` gave the same result for every directory in one run. The rest of the group has not been measured again.
+
+The pair compares `workerfetchbody` with the other four stages on Linux x86-64 with the dummy media backend. It covers all of `scroll-animations`, `web-animations`, `css-animations`, `css-transitions`, `cssom-view` and `resize-observer`, with the sticky positioning and typed OM property tests. Each build ran twice, and both runs of a build gave the same result for every assertion. The stages were built and measured only together. Each one also passes a type check with the rooting lint. The container has no IPv6, so the runner skipped the WebTransport server, which these pages do not use.
 
 | Directory | `workerfetchbody` | `stickytimelines` | Pages |
 |---|---:|---:|---:|
@@ -28,8 +30,11 @@ One page is lost. `view-timelines/view-timeline-sticky-inline-ancestor.html` com
 - Names are looked up after each reflow, by walking the flat tree if any animation on the page uses a name. Pages without named timelines do not pay for this. A large page with them may need an index.
 - Progress ignores transforms, as the specification asks. Sticky boxes move the subject while it scrolls, so an edge can meet the scrollport over a range of offsets. These are found by bisection with the sticky positioning code that painting uses.
 - Keyframes such as `entry 25%` get their position when the timeline is sampled. If a rule has any, script also generates its missing first and last keyframes.
+- Servo draws an inline SVG from a copy of its markup, which includes the computed transforms. `scriptsvgtransforms` takes a new copy when a script sample moves a shape. Without it, neither a scroll-driven transform nor one from `element.animate()` was drawn.
 
 ## Where the specification and the tests differ
+
+Playing, no overflow and infinite iterations are also in the [list of differences](specification-differences.md). Turning off `layout_css_scroll_driven_animations_enabled` turns them off with the whole feature.
 
 - **The end of a timeline.** Web Animations Level 2 [includes both endpoints](https://drafts.csswg.org/web-animations-2/#at-timeline-boundary) of an effect at the boundary of its timeline. These stages follow it, like Firefox and Safari. `css/view-timeline-animation.html` agrees. Five tentative pages expect what Chrome does and fail: `block-view-timeline-current-time`, its `vertical-rl` variant, `block-view-timeline-nested-subject`, `inline-view-timeline-current-time` and `range-boundary`.
 - **Playing.** The specification stops the play procedure if the hold time is unresolved. An animation on a scroll timeline would then never get its start time, so that step is skipped for these timelines.
@@ -40,9 +45,9 @@ One page is lost. `view-timelines/view-timeline-sticky-inline-ancestor.html` com
 ## Known gaps
 
 - `animation-trigger`, `timeline-trigger` and `trigger-scope` are a separate feature and are not started. Their 60 pages are in the measured group, and nine passed already.
-- `view-timeline-inset: auto` should use `scroll-padding`, which Servo does not support. It counts as zero.
+- `view-timeline-inset: auto` should use `scroll-padding`, which `scrollpadding` adds. The two are not connected yet, so it counts as zero.
 - Servo drops the scroll offset of a box while it has `overflow: visible`, computes `overflow: clip` next to a scrollable axis to `hidden`, and does not support `position: sticky` on inline boxes.
-- SVG elements do not work as subjects of a view timeline.
+- SVG elements do not work as subjects of a view timeline. Inside an SVG, only animated transforms are drawn. An animated `fill`, for example, is not. This is the same for animations on the document timeline.
 - `animation-delay` as a percentage and the layout of a `fieldset` with a legend account for a few more failures.
 - `getCurrentTime()` with a range name is missing. No browser passes its test.
 - `timeline-scope` does not compare the tree of a name in a shadow tree.
@@ -52,6 +57,8 @@ One page is lost. `view-timelines/view-timeline-sticky-inline-ancestor.html` com
 
 - The layout fuzzer with `--relayout` gives the same result on both builds for 225 pages. One of them, `svg-24`, is intermittent and showed a stale layout in 6 of 10 repeats on each build.
 - A separate random test changed the styles, names, ranges and scroll offsets of nested scrollers, then compared each animation with one on a fresh copy of the final page. The final build ran 337 comparisons without a difference. Earlier runs of this test found two bugs, since fixed, and the finished animation described above. Pages where the scroll geometry itself was stale were left out.
+- After the move, the same test ran 497 comparisons with one difference, a finished animation that also differs on the older build.
+- SVG shapes moved by a scroll timeline, by `element.animate()` with a scroll timeline and by a paused animation that script seeks are drawn in the same place as shapes with a `transform` attribute. This holds on first load, after a change and after canceling.
 - Huge, tiny, empty and invalid lengths, ranges, durations and iteration counts do not crash or hang.
 - With the preference off, the interfaces and properties are absent.
 
