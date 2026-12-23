@@ -1,0 +1,1 @@
+**Put the end border of a bidi inline box on its last piece.** Reordering can split an inline box into several pieces on a line. The end margin, border and padding belong after the last one in visual order, even if the end of the content is elsewhere.

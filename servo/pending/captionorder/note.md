@@ -1,0 +1,1 @@
+**Paint table captions over the grid.** A caption with a negative margin went below the background and borders of the table. When the root element is a table, its grid no longer has a separate stacking context.

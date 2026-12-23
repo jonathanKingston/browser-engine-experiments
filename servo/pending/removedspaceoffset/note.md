@@ -1,0 +1,1 @@
+**Start a line at its text, not at removed spaces.** Moving the selection by lines counts characters from the start of the line. When spaces were removed there, layout mapped that start to before the spaces, or to whichever side a binary search found. Use the side with the text.

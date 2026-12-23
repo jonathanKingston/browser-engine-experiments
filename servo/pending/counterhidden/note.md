@@ -1,0 +1,1 @@
+**Drop the boxes of an element that a counter pass finds hidden.** The pass marks the path to the element it starts from, but it returned early when that element had `display: none`. Hiding the only list item or counter on a page left its boxes behind until another change.

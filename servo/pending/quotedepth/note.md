@@ -1,0 +1,1 @@
+**Nest quotes across elements.** Each box started again from the outermost quotation marks. Track the depth in the pass that already resolves counters, in document order and scoped by style containment. Pages that use `open-quote` or `close-quote` now run that pass.

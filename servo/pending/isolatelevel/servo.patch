@@ -1,0 +1,149 @@
+Subject: [PATCH] servo: Reorder isolated inline boxes with their isolate character
+
+diff --git a/components/layout/flow/inline/construct.rs b/components/layout/flow/inline/construct.rs
+index cb4a26926d939a26eab43c1d949acfa9a73ad758..1d6f072aede32e4b04aab163ba9a3357e433653a 100644
+--- a/components/layout/flow/inline/construct.rs
++++ b/components/layout/flow/inline/construct.rs
+@@ -331,6 +331,13 @@ impl InlineFormattingContextBuilder {
+             })
+             .unwrap_or_else(inline_box_creator);
+ 
++        let bidi_isolate = matches!(
++            inline_box.borrow().base.style.get_text().unicode_bidi,
++            UnicodeBidi::Isolate | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext
++        )
++        .then_some((self.current_text_offset, Level::ltr()));
++        inline_box.borrow_mut().bidi_isolate = bidi_isolate;
++
+         let borrowed_inline_box = inline_box.borrow();
+ 
+         let style = &borrowed_inline_box.base.style;
+diff --git a/components/layout/flow/inline/inline_box.rs b/components/layout/flow/inline/inline_box.rs
+index 648cd0434a17e5e99e5051ea0ffeecad51fa1a79..21de56e0d05019b0a3fc8459213652e8140c604a 100644
+--- a/components/layout/flow/inline/inline_box.rs
++++ b/components/layout/flow/inline/inline_box.rs
+@@ -12,6 +12,7 @@ use layout_api::LayoutNode;
+ use malloc_size_of_derive::MallocSizeOf;
+ use script::layout_dom::ServoLayoutNode;
+ use servo_arc::Arc as ServoArc;
++use servo_base::text::Utf8CodeUnits;
+ use style::Zero;
+ use style::computed_values::alignment_baseline::T as AlignmentBaseline;
+ use style::computed_values::baseline_source::T as BaselineSource;
+@@ -20,6 +21,7 @@ use style::context::SharedStyleContext;
+ use style::logical_geometry::WritingMode;
+ use style::properties::ComputedValues;
+ use style::values::computed::{BaselineShift, LengthPercentage};
++use unicode_bidi::Level;
+ 
+ use super::{
+     InlineContainerState, InlineContainerStateFlags, SharedInlineStyles,
+@@ -51,6 +53,9 @@ pub(crate) struct InlineBox {
+     pub breaks_shaping_at_start: bool,
+     /// Whether or not this [`InlineBox`] breaks shaping at the end.
+     pub breaks_shaping_at_end: bool,
++    /// If this [`InlineBox`] is a bidi isolate, the offset and the level of the control character
++    /// that starts it. The level is initialized during IFC shaping.
++    pub(super) bidi_isolate: Option<(Utf8CodeUnits, Level)>,
+     /// If this is a copy with the style for the first line, the [`InlineBox`] it comes from.
+     first_line_original: Option<ArcRefCell<InlineBox>>,
+ }
+@@ -67,6 +72,8 @@ impl InlineBox {
+             default_font: None,
+             breaks_shaping_at_start,
+             breaks_shaping_at_end,
++            // This will be assigned later, when the box is actually added to the IFC.
++            bidi_isolate: None,
+             first_line_original: None,
+         }
+     }
+@@ -91,6 +98,9 @@ impl InlineBox {
+             default_font: None,
+             breaks_shaping_at_start,
+             breaks_shaping_at_end,
++            bidi_isolate: original
++                .as_ref()
++                .and_then(|original| original.borrow().bidi_isolate),
+             first_line_original: original,
+         }
+     }
+diff --git a/components/layout/flow/inline/line.rs b/components/layout/flow/inline/line.rs
+index 17fa766bbdcdca5b19ebed3e7f282bfae808ee61..2bb4fc02637d52b6b7ac48cc707ace16aa71167e 100644
+--- a/components/layout/flow/inline/line.rs
++++ b/components/layout/flow/inline/line.rs
+@@ -427,8 +427,22 @@ impl LineItemLayout<'_, '_> {
+             LineItem::separate_trailing_white_space(&mut line_items, paragraph_level, justify);
+         let mut last_level = Level::ltr();
+         let mut levels = Vec::with_capacity(line_items.len());
++        // The control characters around a bidi isolate don't have an item, but their level keeps
++        // the isolate apart from what is next to it.
++        let mut control_character_indices = Vec::new();
++        let isolate_level = |state: &InlineBoxContainerState| {
++            let inline_box = self.layout.ifc.inline_boxes.get(&state.identifier);
++            let isolate_level = inline_box.borrow().bidi_isolate.map(|(_, level)| level);
++            isolate_level
++        };
+         let mut indices_for_pending_inline_parents = Vec::new();
+         for (index, item) in line_items.iter().enumerate() {
++            if let LineItem::InlineStartBoxPaddingBorderMargin(state) = item &&
++                let Some(level) = isolate_level(state)
++            {
++                control_character_indices.push(levels.len());
++                levels.push(level);
++            }
+             let explicit_level = match item {
+                 LineItem::TextRun(..) | LineItem::Tab { .. } if index >= trailing_start => {
+                     Some(paragraph_level)
+@@ -440,7 +454,7 @@ impl LineItemLayout<'_, '_> {
+                     // To do so, implicitly use the last level for now, but track the indices of
+                     // the inline-start items of the inline parent boxes which are pending to be
+                     // updated. If we later find some content, we can then update them.
+-                    indices_for_pending_inline_parents.push(index);
++                    indices_for_pending_inline_parents.push(levels.len());
+                     None
+                 },
+                 LineItem::InlineEndBoxPaddingBorderMargin(_) => {
+@@ -470,9 +484,28 @@ impl LineItemLayout<'_, '_> {
+             } else {
+                 levels.push(last_level);
+             }
++            if let LineItem::InlineEndBoxPaddingBorderMargin(state) = item &&
++                let Some(level) = isolate_level(state)
++            {
++                control_character_indices.push(levels.len());
++                levels.push(level);
++                last_level = level;
++            }
+         }
+ 
+-        sort_by_indices_in_place(&mut line_items, BidiInfo::reorder_visual(&levels));
++        let mut indices = BidiInfo::reorder_visual(&levels);
++        if !control_character_indices.is_empty() {
++            indices.retain_mut(
++                |index| match control_character_indices.binary_search(index) {
++                    Ok(_) => false,
++                    Err(control_characters_before) => {
++                        *index -= control_characters_before;
++                        true
++                    },
++                },
++            );
++        }
++        sort_by_indices_in_place(&mut line_items, indices);
+         self.move_inline_end_edges_to_last_piece(iterator(line_items).collect())
+             .into_iter()
+     }
+diff --git a/components/layout/flow/inline/mod.rs b/components/layout/flow/inline/mod.rs
+index 02c04ca4891cbee6bdc3080ce6751e41d7d05128..b1180b7431467662e738560fd2f3eea5db5ed9eb 100644
+--- a/components/layout/flow/inline/mod.rs
++++ b/components/layout/flow/inline/mod.rs
+@@ -2433,6 +2433,9 @@ impl InlineFormattingContext {
+                     ) {
+                         inline_box.default_font = Some(font);
+                     }
++                    if let Some((offset, level)) = &mut inline_box.bidi_isolate {
++                        *level = bidi_levels.level(usize::from(*offset));
++                    }
+ 
+                     spacing.enter(&inline_box.base.style, inline_box.default_font.as_ref());
+                     if inline_box.breaks_shaping_at_start {
