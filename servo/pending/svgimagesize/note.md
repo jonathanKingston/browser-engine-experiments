@@ -1,0 +1,1 @@
+**Skip an SVG `<image>` whose scaled size can’t be represented.** A width of 1e30 or 1e-45 made `usvg` panic, which ended the whole browser. `data:` images could already do this, and `svgimageload` let an image from any URL do it too.
