@@ -1,1 +1,0 @@
-**Inherit pseudo-element starting styles from the after-change style.** Keep the element’s style from before its new transitions start. A pseudo-element no longer starts a second transition for the same inherited property.
