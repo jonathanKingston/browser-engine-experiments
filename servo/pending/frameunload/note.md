@@ -1,0 +1,1 @@
+**Fire the unload events when a frame is removed.** Removing a frame destroyed its documents silently. Ask each active document in the subtree to unload, parents first, before closing its pipelines. The events fire just after the removal, so removal still runs no script. Chrome, Firefox and Safari fire them during the removal. The specification fires none.
