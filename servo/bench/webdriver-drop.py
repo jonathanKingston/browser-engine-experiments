@@ -26,7 +26,32 @@ import time
 LIMIT = 15  # Seconds before a command counts as hung.
 CONTROL = "\ue009"
 
-HELPERS = r"""
+MEASURE = r"""
+// The point just inside the start edge of a character, or on the end edge of the last one.
+// This measures a wrapper, because Servo ignores the offsets of a range inside a text node.
+window.at = (node, offset, dx = 1, dy = 0) => {
+  const page = node.ownerDocument;
+  const selection = page.getSelection();
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  const last = offset === node.length;
+  const { data, parentNode, nextSibling } = node;
+  const wrapper = page.createElement("span");
+  const character = last ? offset - 1 : offset;
+  wrapper.textContent = data[character];
+  node.data = data.slice(0, character);
+  parentNode.insertBefore(wrapper, nextSibling);
+  wrapper.after(data.slice(character + 1));
+  const rect = wrapper.getBoundingClientRect();
+  wrapper.nextSibling.remove();
+  wrapper.remove();
+  node.data = data;
+  // Restoring the selection of the document would clear the one in a text field.
+  if (anchorNode && !page.activeElement?.matches("input, textarea"))
+    selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+  return [last ? rect.right + 1 : rect.left + dx, rect.top + rect.height / 2 + dy];
+};
+"""
+HELPERS = MEASURE + r"""
 window.log = [];
 window.$ = selector => document.querySelector(selector);
 window.text = (selector, index = 0) => {
@@ -35,15 +60,6 @@ window.text = (selector, index = 0) => {
   let node;
   do node = walker.nextNode(); while (index--);
   return node;
-};
-// The point just inside the start edge of a character, or on the end edge of the last one.
-window.at = (node, offset, dx = 1, dy = 0) => {
-  const range = document.createRange();
-  const last = offset === node.length;
-  range.setStart(node, last ? offset - 1 : offset);
-  range.setEnd(node, last ? offset : offset + 1);
-  const rect = range.getBoundingClientRect();
-  return [last ? rect.right + 1 : rect.left + dx, rect.top + rect.height / 2 + dy];
 };
 window.center = selector => {
   const rect = (typeof selector === "string" ? $(selector) : selector).getBoundingClientRect();
@@ -147,14 +163,17 @@ CASES = {
     "image-in-host": dict(
         html="<p id=s>source</p><div id=a contenteditable>one<img id=i width=60 height=40 "
              "src='data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\"/>'></div>",
-        setup="select(text('#s'), 0, text('#s'), 6)", start="at(text('#s'), 1)", end="center('#i')"),
+        setup="select(text('#s'), 0, text('#s'), 6)",
+        start="at(text('#s'), 1)", end="center('#i')"),
     "placeholder": dict(
         html="<p id=s>source</p><div id=a contenteditable><p id=t><br></p></div>",
-        setup="select(text('#s'), 0, text('#s'), 6)", start="at(text('#s'), 1)", end="center('#t')"),
+        setup="select(text('#s'), 0, text('#s'), 6)",
+        start="at(text('#s'), 1)", end="center('#t')"),
     "empty-cell": dict(
         html="<p id=s>source</p><div id=a contenteditable><table border><tr>"
              "<td id=t width=90 height=40><td>x</table></div>",
-        setup="select(text('#s'), 0, text('#s'), 6)", start="at(text('#s'), 1)", end="center('#t')"),
+        setup="select(text('#s'), 0, text('#s'), 6)",
+        start="at(text('#s'), 1)", end="center('#t')"),
     "empty-host": dict(html="<p id=s>source</p><div id=a contenteditable></div>",
                        setup="select(text('#s'), 0, text('#s'), 6)",
                        start="at(text('#s'), 1)", end="center('#a')"),
@@ -270,7 +289,8 @@ CASES = {
         html="<p id=s draggable=true>source</p><iframe id=f></iframe>",
         setup="$('#f').src = `http://localhost:${location.port}/frame`; $('#s').ondragstart ="
               " event => event.dataTransfer.setData('text/html', '<b>bold</b><script>parent."
-              "postMessage(\\'ran\\', \\'*\\')</' + 'script><img src=x onerror=\"parent.postMessage("
+              "postMessage(\\'ran\\', \\'*\\')</' + 'script>"
+              "<img src=x onerror=\"parent.postMessage("
               "\\'ran\\', \\'*\\')\"><a href=\"javascript:1\">link</a>');"
               "onmessage = event => event.data === 'ran' ? ran = true : log.push(event.data);"
               "result = () => ''",
@@ -413,8 +433,15 @@ for (const [page, x, y] of frames) {
     selection.setBaseAndExtent(page.querySelector("#editable, #div1").firstChild, 0,
                                page.querySelector("#editable, #div1").firstChild, 6);
   if (!selection.isCollapsed) {
-    rect = selection.getRangeAt(0).getClientRects()[0];
+    const range = selection.getRangeAt(0);
     sourceNode = selection.anchorNode;
+    const inText = range.startContainer.nodeType === 3;
+    rect = inText || page.querySelector("svg text") ? null : range.getClientRects()[0];
+    if (inText && !source) {
+      const [left, top] = at(range.startContainer, range.startOffset, 12);
+      source = [x + left, y + top];
+    }
+    if (!rect && !source) rect = page.querySelector("svg text")?.getBoundingClientRect();
   } else if (control) {
     if (control.selectionStart === control.selectionEnd) control.select();
     rect = control.getBoundingClientRect();
@@ -424,8 +451,8 @@ for (const [page, x, y] of frames) {
     source = [x + rect.left + 12, y + rect.top + Math.min(rect.height / 2, 14)];
 }
 for (const [page, x, y] of frames) {
-  const targets = [...page.querySelectorAll(
-    "#div-target1, #b, #editable, [contenteditable]:not(:has(#editable))")];
+  const targets = [...page.querySelectorAll("#div-target1, #b, #editable, [contenteditable]")]
+    .filter(target => !target.querySelector("#editable"));
   const found = targets.filter(target => !target.contains(sourceNode)).pop() || targets.pop();
   if (!found) continue;
   const rect = found.getBoundingClientRect();
@@ -587,7 +614,9 @@ def run_page(browser, origin, path):
     browser.run("POST", "/window/rect", {"width": 1000, "height": 1600})
     browser.run("POST", "/url", {"url": origin + path})
     time.sleep(0.3)
-    start, end = browser.script(WPT_POINTS)
+    start, end = browser.script(MEASURE + WPT_POINTS)
+    if not start or not end:
+        return "The page shows no source or no target"
     browser.drag(start, end)
     return browser.script(WPT_RESULT)
 
