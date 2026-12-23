@@ -65,10 +65,22 @@ Text does not match if it is in an element with `display: none`, `visibility: hi
 
 The search takes time in proportion to the page, whatever the string is. On a page with 700,000 characters, the first search took about 0.4 s while the machine was busy, and later ones 3 to 7 ms. The text is kept until the next restyle. A page that changes something between searches pays about 14 ms each time.
 
-Two limits remain:
+### Sharing the search
 
-* Scrolling goes to the element around the match. In a very tall paragraph, the match itself can stay off screen.
-* Text fragments ([#354](https://github.com/jonathankingston/browser-engine-experiments/pull/354)) also search the page's text. The walk through elements here comes from that branch. Whichever lands second should share the code, and `find()` can then scroll to the exact text.
+`sharedtextsearch` and `findscroll` came later. [Text fragments](https://github.com/jonathankingston/browser-engine-experiments/pull/354) had a second copy of this search. `textsearch.rs` now has the only one, and `textdirective.rs` keeps the parsing and matching of directives. The two uses differ on purpose:
+
+| | `window.find()` | Text fragments |
+|---|---|---|
+| Case | An option, folded one character at a time | Ignored, folded in full |
+| Inert text and text of built-in widgets | Skipped, as it can't be selected | Searched |
+| `hidden=until-found` and closed `<details>` | Skipped | Searched, then revealed |
+| Images, controls and `<br>` | Separate the text around them | `<br>` counts as white space, the others are ignored |
+
+One result of `find()` changes. `wholeWord` uses the Unicode word rules that text fragments use, so `can` is not a word in `can't`.
+
+`findscroll` scrolls to the rectangles of the match. With a match in the middle of a paragraph of 20,000 words in a 300px column, the page stayed at the top before and shows the match after. The same goes for a match far down a scrolling box.
+
+The [saved comparison](../pending/findscroll/focused.json.gz) runs 793 pages: text fragments, selection, inert, focus, CSSOM View and the pages gained above. No page and no assertion changes with either stage. WPT has no page for these scroll positions or word rules, so local pages checked them on both builds. Searching 700,000 characters still takes 2 to 8 ms after the first search.
 
 ## Trusted clicks
 
