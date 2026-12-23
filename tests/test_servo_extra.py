@@ -47,6 +47,12 @@ class ExtraSuiteTests(unittest.TestCase):
                          ["api,operation", "api,operation", "util,texture"])
         self.assertTrue(picks[0][0].startswith("/_webgpu/webgpu/cts.https.html?q=webgpu:"))
 
+    def test_workers_can_import_the_script_beside_wpt_setup(self):
+        (self.root / "setup.py").write_text("raise ImportError('WPT setup')")
+        path = [str(self.root), str(Path(servo_extra.__file__).parent)]
+        subprocess.run([sys.executable, "-c", f"import sys; sys.path[:0] = {path}; import servo_extra"],
+                       check=True)
+
     def test_a_page_without_assertions_does_not_pass(self):
         self.assertEqual([r[0] for r in results.parse("OK 0/0;OK 2/2;OK 1/2;TIMEOUT 2/2")],
                          [False, True, False, False])

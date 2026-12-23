@@ -12,8 +12,6 @@ import resource
 import shlex
 import sys
 
-from servo_extra_results import group
-
 # Servo keeps both suites beside its WPT copy, at these addresses.
 SUITES = {"webgl": "/_webgl/", "webgpu": "/_webgpu/"}
 # Servo's own metadata sets the WebGPU preferences. We use none of its metadata,
@@ -56,6 +54,8 @@ def sample(page, count):
     Hashing the URL fixes the sample without anyone picking pages. Groups with
     fewer variants are taken whole. The suite's own examples are not tests.
     """
+    from servo_extra_results import group
+
     groups = defaultdict(list)
     for query in re.findall(r"<meta name=variant content='([^']+)'", page.read_text()):
         url = f"{SUITES['webgpu']}webgpu/{page.name}{query}"
@@ -104,6 +104,8 @@ def options(args, engine, wpt, meta):
 
 
 def main():
+    # wptrunner's workers import this file again, when WPT's own setup.py is on the path.
+    # Import our modules only inside functions.
     from servo_score import PINS
     from setup import check_wpt
 
