@@ -1,0 +1,199 @@
+Subject: [PATCH] servo: Run view transitions when history restores a page
+
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 6c349a1d8940fd6a97547dd7cf125494b408f498..8a9f38bc33a8c71c9abe9e9c888dd4a1a1db8705 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -5566,7 +5566,7 @@ where
+                 },
+             };
+ 
+-        self.unload_document(old_pipeline_id);
++        self.unload_document(old_pipeline_id, Some(new_pipeline_id));
+ 
+         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
+             #[cfg(feature = "devtools")]
+@@ -6408,7 +6408,7 @@ where
+             };
+ 
+         if let Some(old_pipeline_id) = old_pipeline_id {
+-            self.unload_document(old_pipeline_id);
++            self.unload_document(old_pipeline_id, None);
+         }
+ 
+         let Some(webview) = self.webviews.get_mut(&change.webview_id) else {
+@@ -6939,12 +6939,15 @@ where
+ 
+     /// Send a message to script requesting the document associated with this pipeline runs the 'unload' algorithm.
+     #[servo_tracing::instrument(skip_all)]
+-    fn unload_document(&mut self, pipeline_id: PipelineId) {
++    fn unload_document(&mut self, pipeline_id: PipelineId, replacement: Option<PipelineId>) {
+         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+             pipeline.set_has_active_document(false);
+             let _ = pipeline
+                 .event_loop
+-                .send(ScriptThreadMessage::UnloadDocument(pipeline_id));
++                .send(ScriptThreadMessage::UnloadDocument(
++                    pipeline_id,
++                    replacement,
++                ));
+         }
+     }
+ 
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 79c70026f0d61ef17aab08c3126d0d2c105f80e7..17e72bf22d107e8fdcdc8aceab12ee27f0a14622 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -3152,9 +3152,26 @@ impl Document {
+ 
+     /// Unload a document that another document in the same frame replaces. A replacement in this
+     /// script thread has already hidden the document in [`Self::hide_for_replacement`].
+-    pub(crate) fn unload_for_replacement(&self, cx: &mut JSContext) {
++    /// `replacement` is an existing document that a history traversal restores.
++    pub(crate) fn unload_for_replacement(
++        &self,
++        cx: &mut JSContext,
++        replacement: Option<&Document>,
++    ) {
+         if self.page_showing.get() && !self.window_detached() {
+-            self.fire_page_swap(cx, None, None);
++            if let Some(replacement) = replacement.filter(|replacement| {
++                replacement.origin().same_origin(&self.origin()) &&
++                    !replacement.is_initial_about_blank()
++            }) {
++                let started = Instant::now();
++                let activation = NavigationActivation::new_for_traversal(cx, self, replacement);
++                let transition = self.setup_outbound_view_transition(cx, false);
++                let params =
++                    self.swap_and_hide(cx, activation.as_deref(), transition.as_deref(), started);
++                replacement.set_inbound_view_transition(params);
++            } else {
++                self.fire_page_swap(cx, None, None);
++            }
+         }
+         self.unload(cx, false);
+     }
+diff --git a/components/script/dom/window/navigationactivation.rs b/components/script/dom/window/navigationactivation.rs
+index 5cbbc093b0a3e55cca6b757f55c2b0e0bf6bc595..f3d71a4d61da9bf2edc8fa747b587adb2d89a069 100644
+--- a/components/script/dom/window/navigationactivation.rs
++++ b/components/script/dom/window/navigationactivation.rs
+@@ -541,16 +541,52 @@ impl NavigationActivation {
+                 NavigationHistoryEntry::new(cx, window, Some(url), -1, data, false)
+             },
+         };
+-        Some(reflect_dom_object(
++        Some(Self::new_for_page_swap(
++            cx,
++            window,
++            navigation_type,
++            &from,
++            &entry,
++        ))
++    }
++
++    /// Like [`Self::new_for_replacement`], but for a traversal to an existing document.
++    pub(crate) fn new_for_traversal(
++        cx: &mut JSContext,
++        document: &Document,
++        replacement: &Document,
++    ) -> Option<DomRoot<Self>> {
++        let window = document.window();
++        let from = window.Navigation(cx).GetCurrentEntry(cx)?;
++        let PreviousEntry { url, data, .. } = PreviousEntry::current(replacement);
++        // TODO: Find the index of the entry.
++        let entry = NavigationHistoryEntry::new(cx, window, url, -1, data, false);
++        Some(Self::new_for_page_swap(
++            cx,
++            window,
++            NavigationType::Traverse,
++            &from,
++            &entry,
++        ))
++    }
++
++    fn new_for_page_swap(
++        cx: &mut JSContext,
++        window: &Window,
++        navigation_type: NavigationType,
++        from: &NavigationHistoryEntry,
++        entry: &NavigationHistoryEntry,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
+             cx,
+             Box::new(Self {
+                 reflector_: Reflector::new(),
+                 navigation_type: Cell::new(navigation_type),
+-                from: MutNullableDom::new(Some(&from)),
+-                entry: MutDom::new(&entry),
++                from: MutNullableDom::new(Some(from)),
++                entry: MutDom::new(entry),
+             }),
+             window,
+-        ))
++        )
+     }
+ 
+     pub(super) fn update(
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 2a6556021c3ec732c155f18dbbe8c3ba04e6f320..69e4b30a0be34e4c8dcc8dad1b527df997958732 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1812,8 +1812,8 @@ impl ScriptThread {
+                 history_handling,
+                 target_snapshot_params,
+             ),
+-            ScriptThreadMessage::UnloadDocument(pipeline_id) => {
+-                self.handle_unload_document(cx, pipeline_id)
++            ScriptThreadMessage::UnloadDocument(pipeline_id, replacement) => {
++                self.handle_unload_document(cx, pipeline_id, replacement)
+             },
+             ScriptThreadMessage::ResizeInactive(id, new_size) => {
+                 self.handle_resize_inactive_msg(id, new_size)
+@@ -3207,10 +3207,16 @@ impl ScriptThread {
+         }
+     }
+ 
+-    fn handle_unload_document(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
++    fn handle_unload_document(
++        &self,
++        cx: &mut JSContext,
++        pipeline_id: PipelineId,
++        replacement: Option<PipelineId>,
++    ) {
+         let document = self.documents.borrow().find_document(pipeline_id);
+         if let Some(document) = document {
+-            document.unload_for_replacement(cx);
++            let replacement = replacement.and_then(|id| self.documents.borrow().find_document(id));
++            document.unload_for_replacement(cx, replacement.as_deref());
+         }
+     }
+ 
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index eaa2606d710ee8b28768402a907e6a31a7cc2400..ee35ca64ed0803fc0b2572e0ede3b83e98b242ef 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -67,7 +67,7 @@ impl MixedMessage {
+                 ScriptThreadMessage::Resize(id, ..) => Some(*id),
+                 ScriptThreadMessage::UpdateWebViewState(..) => None,
+                 ScriptThreadMessage::ResizeInactive(id, ..) => Some(*id),
+-                ScriptThreadMessage::UnloadDocument(id) => Some(*id),
++                ScriptThreadMessage::UnloadDocument(id, ..) => Some(*id),
+                 ScriptThreadMessage::ExitPipeline(_webview_id, id, ..) => Some(*id),
+                 ScriptThreadMessage::ExitScriptThread => None,
+                 ScriptThreadMessage::SendInputEvent(_, id, _) => Some(*id),
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 34a112d947db6d5f6b34b3e817bbfdb5bc0cc4e1..7724d30476e94f395acea745cad13529e05a5c36 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -184,8 +184,9 @@ pub enum ScriptThreadMessage {
+     ResizeInactive(PipelineId, ViewportDetails),
+     /// Window switched from fullscreen mode.
+     ExitFullScreen(PipelineId),
+-    /// Notifies the script that the document associated with this pipeline should 'unload'.
+-    UnloadDocument(PipelineId),
++    /// Notifies the script that the document associated with this pipeline should 'unload'. A
++    /// history traversal also passes the pipeline whose existing document replaces it.
++    UnloadDocument(PipelineId, Option<PipelineId>),
+     /// Notifies the script that a pipeline should be closed.
+     ExitPipeline(WebViewId, PipelineId, DiscardBrowsingContext),
+     /// Notifies the script that the whole thread should be closed.
