@@ -1,10 +1,8 @@
 # Atomics, shared memory and the rest of test262
 
-Servo turned off SpiderMonkey's `sharedMemoryAndAtomics` realm option, which hides `Atomics` as well as `SharedArrayBuffer`. JavaScript always has `Atomics`. Only the `SharedArrayBuffer` constructor depends on cross-origin isolation. The entries `sharedviews`, `waitasynctimeout` and `atomics` share one matched pair, saved with `atomics`, against `rtcdatachannels`. `legacyregexp` has its own pair against `atomics`. All builds ran on Ubuntu 24.04 x86_64 with the dummy media backend.
+Servo turned off SpiderMonkey's `sharedMemoryAndAtomics` realm option, which hides `Atomics` as well as `SharedArrayBuffer`. JavaScript always has `Atomics`. Only the `SharedArrayBuffer` constructor depends on cross-origin isolation. The entries `sharedviews`, `waitasynctimeout` and `atomics` share one matched pair, saved with `atomics`, against `rtcdatachannels`. All builds ran on Ubuntu 24.04 x86_64 with the dummy media backend.
 
 The three shared memory entries gain 136 of 6,971 pages and lose none. That is all 108 `Atomics` pages Chrome and Safari passed, and 28 others in encoding, compression, WebAssembly, Web Crypto, web audio, structured cloning and navigation. By assertion they gain 492. Three assertions in `html/cross-origin-opener-policy/resource-popup.https.html` were lost. That page gives a different mix on nearly every run, on both builds. The URLs are the 232 test262 pages from the dashboard, every page that mentions shared memory or isolation, the directories for workers, messaging, isolation, WebAssembly, encoding and binary data, and a sample of the rest.
-
-The `legacyregexp` pair is still running.
 
 ## Shared memory
 
@@ -31,11 +29,14 @@ These are the other pages under `third_party/test262` that Chrome and Safari pas
 | 16 | SpiderMonkey: strict assignment to a binding that `with` has lost | [bug 605515](https://bugzilla.mozilla.org/show_bug.cgi?id=605515) |
 | 7 | SpiderMonkey: order of the lazy `name` and `length` properties of functions | [bug 1629803](https://bugzilla.mozilla.org/show_bug.cgi?id=1629803) |
 | 1 | SpiderMonkey: `sort()` keeps holes in an array of holes | [bug 2097956](https://bugzilla.mozilla.org/show_bug.cgi?id=2097956) |
+| 1 | SpiderMonkey build option: attributes of `RegExp.input` | Below |
 | 6 | Version gap: limits of `Iterator.prototype.take()` and `drop()` | Fixed in Firefox main, not in mozjs 153.8 or 153.9 |
 | 9 | Test harness race on unhandled rejections | Below |
 | 3 | Time zone of the recorded run | Below |
 
 A newer mozjs would fix only the six `Iterator` pages. They need a small change to the self-hosted `Iterator.js`, so a backport to the ESR branch would do as well. The replay cannot patch mozjs today. Its prebuilt library would have to be built from source, on every machine that replays the series. The other 105 need new work in SpiderMonkey.
+
+The attributes of `RegExp.input` and the other static properties are chosen when SpiderMonkey is compiled, and only Firefox Nightly gets the ones test262 expects. There is also a runtime preference, `Prefs_experimental_legacy_regexp_`. Setting it before the engine starts gained 20 other test262 pages out of 7,134 and lost none, but not this one. It makes the accessors throw for subclasses and other realms, which release versions of Firefox do not do. It is left out here.
 
 The nine pages are five of `import()` with a bad specifier, `Promise.allSettled` (2), `Promise.race` and `async-function/evaluation-body`. Each leaves a rejected promise unhandled on purpose. The WPT wrapper fails a test on `unhandledrejection` unless the page's `load` event has already ended it. HTML queues the rejection task first, on the same task source as the end of parsing. Servo, Firefox and Ladybird follow that order and fail. The wrapper is what needs fixing.
 
