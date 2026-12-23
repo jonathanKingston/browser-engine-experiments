@@ -1,1 +1,0 @@
-**Enable Largest Contentful Paint with the other experimental features.** Turn on `largest_contentful_paint_enabled` in the configuration that the runs use. `supportedEntryTypes` already listed the entry type while it was off. It stays off by default.

@@ -1,1 +1,0 @@
-**Size text fields to their content with `field-sizing`.** Let `<input>` and `<textarea>` use their text for their intrinsic size instead of `size`, `cols` and `rows`. Adapted from [servo/servo#51042](https://github.com/servo/servo/pull/51042) and [servo/stylo#579](https://github.com/servo/stylo/pull/579) by Oriol Brufau. Drop this when the change reaches the pin.

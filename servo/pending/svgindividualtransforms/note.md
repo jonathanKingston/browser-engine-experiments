@@ -1,1 +1,0 @@
-**Draw the `translate`, `rotate` and `scale` properties inside an SVG.** Combine them with `transform` in the copy that is drawn. [Measurements and remaining losses](notes/svg-load-and-animation-timeouts.md).

@@ -1,1 +1,0 @@
-**Draw the loaded image of an SVG `image` element.** The decoder of an inline SVG cannot fetch, so its copy gets the image as a `data:` URL. A new, broken or removed image redraws each SVG that shows it.

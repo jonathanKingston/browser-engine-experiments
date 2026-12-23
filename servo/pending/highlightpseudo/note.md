@@ -1,1 +1,0 @@
-**Style `::highlight()`.** Parse a name or `*`, inherit every highlight property from the same highlight on the parent and return the result from `getComputedStyle()`. [Notes on custom highlights](notes/custom-highlights.md).

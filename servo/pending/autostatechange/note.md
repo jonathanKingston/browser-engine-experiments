@@ -1,1 +1,0 @@
-**Fire `contentvisibilityautostatechange`.** Track whether each `content-visibility: auto` element is near the viewport, focused, selected or in the top layer. Layout still does not skip its contents. [Measurements and limits](notes/small-timeout-gaps.md).

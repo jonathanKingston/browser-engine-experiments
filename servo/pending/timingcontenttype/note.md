@@ -1,1 +1,0 @@
-**Add contentType to resource and navigation entries.** Minimize the MIME type, and hide it wherever the status is hidden. The list of image types moves next to the classifier so that both users share it.

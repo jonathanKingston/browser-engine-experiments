@@ -1,1 +1,0 @@
-**Add `Highlight` and `CSS.highlights`.** Keep the registered highlights and their ranges in insertion order. `highlightsFromPoint()` is still missing. [Notes on custom highlights](notes/custom-highlights.md).

@@ -1,1 +1,0 @@
-**Report input events dropped when a pipeline exits.** A page can remove an iframe while a click in it is still queued. The embedder was never told, so a WebDriver click waited forever. Inactive documents already reported these events.

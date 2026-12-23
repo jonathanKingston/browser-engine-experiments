@@ -1,1 +1,0 @@
-**Enable `CompositionEvent` with the other experimental features.** Turn on `dom_composition_event_enabled` in the configuration that the runs use. Text fields already fired these events, but the interface was hidden. It stays off by default.

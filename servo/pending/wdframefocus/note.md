@@ -1,1 +1,0 @@
-**Do not focus the document when WebDriver switches frames.** Switching ran `window.focus()` in the frame, so the page saw focus events that no user caused. A page that removed the frame in response also lost the next script result.
