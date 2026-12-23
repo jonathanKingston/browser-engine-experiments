@@ -1,0 +1,471 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9153445204da9f8bfc842c2eb3bc5b721bfb9e0c..c9d84c9308323a9557a253ea04bdf8e0ec57e447 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -285,6 +285,9 @@ pub struct Preferences {
+     /// Let the source list of `default-src` allow a prefetch, as other browsers do. The specification
+     /// only looks at the more specific directives.
+     pub compat_prefetch_default_src_enabled: bool,
++    /// Stop the service workers of an origin at once when it clears its storage with
++    /// `Clear-Site-Data`, as other browsers do. The specification waits for their clients and events.
++    pub compat_clear_service_workers_at_once_enabled: bool,
+     /// Reject the registration of a service worker with a `SecurityError` if its script is
+     /// redirected or blocked by Content Security Policy. The specification uses a `TypeError`.
+     pub compat_service_worker_security_error_enabled: bool,
+@@ -802,6 +805,7 @@ impl Preferences {
+             compat_media_stream_load_event_enabled: true,
+             compat_opaque_blob_enabled: true,
+             compat_prefetch_default_src_enabled: true,
++            compat_clear_service_workers_at_once_enabled: true,
+             compat_service_worker_security_error_enabled: true,
+             compat_empty_copy_enabled: true,
+             compat_window_bars_enabled: true,
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 471d298416c72de54843d388724ee90545f31404..1ce9d53d21339077b84696a8908c30da85a412a5 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -114,7 +114,8 @@ use crate::http_cache::{
+ };
+ use crate::resource_thread::{AuthCache, AuthCacheEntry};
+ use crate::service_workers::{
+-    ServiceWorkers, controller_for_request, handle_fetch, soft_update_after_navigation,
++    ServiceWorkers, clear_site_data, controller_for_request, handle_fetch,
++    soft_update_after_navigation,
+ };
+ use crate::websocket_loader::start_websocket;
+ #[cfg(feature = "webtransport")]
+@@ -2433,6 +2434,9 @@ async fn http_network_fetch(
+     // Step 15
+     if credentials_flag {
+         set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
++        // <https://w3c.github.io/webappsec-clear-site-data/#fetch-integration>
++        // Note: a response from a service worker does not get here, so it cannot clear anything.
++        clear_site_data(&url, &response.headers, context).await;
+     }
+     context
+         .state
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 01dcfd8fa3dd53d2b9cc5e6ed3258dbd7d4cc8d5..ede13d04b9b4397e45c75d29350dd5c731cb9e80 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -10,8 +10,9 @@ use std::sync::Arc;
+ use std::{future, mem};
+ 
+ use bytes::Bytes;
+-use http::{HeaderValue, Method};
++use http::{HeaderMap, HeaderValue, Method};
+ use log::warn;
++use net_traits::fetch::headers::get_decode_and_split_header_name;
+ use net_traits::request::{
+     Destination, Origin, Request, RequestBuilder, RequestId, ServiceWorkersMode,
+ };
+@@ -940,6 +941,43 @@ pub(crate) fn soft_update_after_navigation(
+     }
+ }
+ 
++/// The part of <https://w3c.github.io/webappsec-clear-site-data/#clear-response> that
++/// unregisters the service workers of the origin.
++/// TODO: clear everything else that the header names too.
++pub(crate) async fn clear_site_data(url: &ServoUrl, headers: &HeaderMap, context: &FetchContext) {
++    // Let types be the result of parsing response’s Clear-Site-Data header.
++    let clears_storage =
++        get_decode_and_split_header_name("clear-site-data", headers).is_some_and(|types| {
++            types
++                .iter()
++                .any(|type_| matches!(type_.as_str(), "\"storage\"" | "\"*\""))
++        });
++    // If response’s url is not an a priori authenticated URL, then break.
++    if !clears_storage || !is_url_potentially_trustworthy(&context.protocols, url) {
++        return;
++    }
++
++    let Some(manager) = context.state.service_workers.read().manager(&url.origin()) else {
++        return;
++    };
++    let (sender, receiver) = oneshot::channel();
++    let mut sender = Some(sender);
++    let done = GenericCallback::new(move |_| {
++        if let Some(sender) = sender.take() {
++            let _ = sender.send(());
++        }
++    });
++    // Note: wait for the manager, so that the data is cleared before the response is used.
++    // The sender is dropped if the manager goes away.
++    if let Ok(done) = done &&
++        manager
++            .send(ServiceWorkerNetMsg::ClearRegistrations(done))
++            .is_ok()
++    {
++        let _ = receiver.await;
++    }
++}
++
+ /// The clone of a request that is exposed to a service worker, see step 3.1 of
+ /// <https://fetch.spec.whatwg.org/#concept-http-fetch>.
+ fn request_for_service_worker(request: &Request) -> RequestBuilder {
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 13a0b504c91b3bcf9067921236e27d9fe6b97344..6a81dbd1108469311d1ed3ed06ca5a47e3828d21 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -13,8 +13,9 @@ use net::service_workers::ServiceWorkers;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::policy_container::{EmbedderPolicy, EmbedderPolicyValue, PolicyContainer};
+ use net_traits::request::{
+-    BodySource, Destination, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBody,
+-    RequestBuilder, RequestClient, RequestMode, create_request_body_with_content,
++    BodySource, CredentialsMode, Destination, InsecureRequestsPolicy, Origin, RedirectMode,
++    Referrer, RequestBody, RequestBuilder, RequestClient, RequestMode,
++    create_request_body_with_content,
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+@@ -29,7 +30,7 @@ use servo_base::id::{
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ 
+-use crate::{fetch_with_context, new_fetch_context};
++use crate::{fetch_with_context, make_server, new_fetch_context};
+ 
+ fn url(path: &str) -> ServoUrl {
+     ServoUrl::parse("https://example.com")
+@@ -715,3 +716,61 @@ fn test_credentialless_client_needs_response_without_credentials() {
+     assert!(credentialless_client_gets_response(false));
+     assert!(!credentialless_client_gets_response(true));
+ }
++
++/// Whether a response with the given `Clear-Site-Data` header clears the registrations of its
++/// origin.
++fn clears_registrations(header: &'static str, credentials_mode: CredentialsMode) -> bool {
++    let (server, url) = make_server(move |_, response| {
++        response
++            .headers_mut()
++            .insert("clear-site-data", HeaderValue::from_static(header));
++    });
++
++    let (manager, messages) = generic_channel::channel().unwrap();
++    let cleared = Arc::new(AtomicBool::new(false));
++    let manager_cleared = cleared.clone();
++    let manager_thread = std::thread::spawn(move || {
++        while let Ok(message) = messages.recv() {
++            if let ServiceWorkerNetMsg::ClearRegistrations(done) = message {
++                manager_cleared.store(true, Ordering::SeqCst);
++                done.send(()).unwrap();
++            }
++        }
++    });
++
++    let mut context = new_fetch_context(None, None, None);
++    context
++        .state
++        .service_workers
++        .write()
++        .add_manager(url.origin(), manager);
++    let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
++        .origin(url.origin())
++        .policy_container(Default::default())
++        .credentials_mode(credentials_mode)
++        .build();
++    let response = fetch_with_context(request, &mut context);
++    let _ = server.close();
++    assert!(!response.is_network_error());
++
++    // The fetch waits for the manager.
++    let cleared = cleared.load(Ordering::SeqCst);
++    drop(context);
++    manager_thread.join().unwrap();
++    cleared
++}
++
++#[test]
++fn test_clear_site_data_header() {
++    let include = CredentialsMode::Include;
++    assert!(clears_registrations("\"storage\"", include));
++    assert!(clears_registrations("\"cookies\", \"storage\"", include));
++    assert!(clears_registrations("\"*\"", include));
++    assert!(!clears_registrations("\"cookies\", \"cache\"", include));
++    // The types are quoted, and case-sensitive.
++    assert!(!clears_registrations("storage", include));
++    assert!(!clears_registrations("\"Storage\"", include));
++    assert!(!clears_registrations("", include));
++    // Only a request with credentials clears data.
++    assert!(!clears_registrations("\"storage\"", CredentialsMode::Omit));
++}
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 8461cf13945283eef68b9e0107b9951c6169f798..3aa5f63574e9199379edab4499bf0e01fd0aa864 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -32,6 +32,7 @@ use servo_base::id::{
+     PipelineId, PipelineNamespace, ServiceWorkerClientId, ServiceWorkerId,
+     ServiceWorkerRegistrationId,
+ };
++use servo_config::pref;
+ use servo_constellation_traits::{
+     ExtendableEventKind, Job, JobError, JobResult, JobResultValue, JobType,
+     NavigationPreloadOperation, NavigationPreloadResult, SWManagerSenders, ScopeThings,
+@@ -130,6 +131,14 @@ impl ServiceWorker {
+         self.send_event(ServiceWorkerScriptMsg::Fetch(fetch));
+     }
+ 
++    /// Whether a fetch is waiting for a response from this worker, or for the rest of one.
++    fn is_answering_fetches(&self) -> bool {
++        self.pending_events > 0 &&
++            self.sent_fetches
++                .iter()
++                .any(|response_sender| response_sender.strong_count() > 0)
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#terminate-service-worker>
+     ///
+     /// Returns the handle of the worker thread, which can take a while to stop: script is
+@@ -207,6 +216,21 @@ struct QueuedJob {
+     worker_id: Option<ServiceWorkerId>,
+ }
+ 
++impl QueuedJob {
++    /// Settle the promise of this job, and those of its equivalent jobs.
++    fn settle(&mut self, result: JobResult) {
++        self.settled = true;
++        for job in std::iter::once(&self.job).chain(&self.equivalent_jobs) {
++            if let Some(client) = &job.client {
++                send_to_client(
++                    client,
++                    ServiceWorkerAlgorithmResult::Job(job.promise_id, result.clone()),
++                );
++            }
++        }
++    }
++}
++
+ /// Whether a job is complete, or has to wait for a message from the worker that it started.
+ #[derive(PartialEq)]
+ enum JobStatus {
+@@ -312,6 +336,12 @@ impl ServiceWorkerManager {
+                         ServiceWorkerNetMsg::SoftUpdate(registration_id) => {
+                             self.schedule_soft_update(registration_id);
+                         },
++                        ServiceWorkerNetMsg::ClearRegistrations(done) => {
++                            self.unregister_all();
++                            if done.send(()).is_err() {
++                                warn!("Failed to tell net that the registrations are cleared.");
++                            }
++                        },
+                     }
+                     true
+                 },
+@@ -792,17 +822,8 @@ impl ServiceWorkerManager {
+     /// <https://w3c.github.io/ServiceWorker/#reject-job-promise>
+     /// <https://w3c.github.io/ServiceWorker/#resolve-job-promise>
+     fn settle_job_promise(&mut self, scope_url: &ServoUrl, result: JobResult) {
+-        let Some(queued_job) = self.running_job(scope_url) else {
+-            return;
+-        };
+-        queued_job.settled = true;
+-        for job in std::iter::once(&queued_job.job).chain(&queued_job.equivalent_jobs) {
+-            if let Some(client) = &job.client {
+-                send_to_client(
+-                    client,
+-                    ServiceWorkerAlgorithmResult::Job(job.promise_id, result.clone()),
+-                );
+-            }
++        if let Some(queued_job) = self.running_job(scope_url) {
++            queued_job.settle(result);
+         }
+     }
+ 
+@@ -822,6 +843,13 @@ impl ServiceWorkerManager {
+             return;
+         };
+         worker.pending_events -= 1;
++        if worker.info.state == ServiceWorkerState::Redundant {
++            // The registration was cleared while the worker was answering fetches.
++            if !worker.is_answering_fetches() {
++                self.terminate_worker(worker_id);
++            }
++            return;
++        }
+         let scope_url = worker.info.scope_url.clone();
+ 
+         match kind {
+@@ -873,6 +901,9 @@ impl ServiceWorkerManager {
+                 let _ = response_sender.send(ServiceWorkerFetchResponse::NetworkError);
+             }
+         }
++        if worker.info.state == ServiceWorkerState::Redundant {
++            self.terminate_worker(worker_id);
++        }
+     }
+ 
+     /// <https://w3c.github.io/ServiceWorker/#service-worker-has-no-pending-events>
+@@ -971,6 +1002,10 @@ impl ServiceWorkerManager {
+     /// Terminate a worker that is no longer part of its registration, and make it redundant.
+     fn discard_worker(&mut self, worker_id: ServiceWorkerId) {
+         self.update_worker_state(worker_id, ServiceWorkerState::Redundant);
++        self.terminate_worker(worker_id);
++    }
++
++    fn terminate_worker(&mut self, worker_id: ServiceWorkerId) {
+         let Some(worker) = self.workers.remove(&worker_id) else {
+             return;
+         };
+@@ -1420,6 +1455,70 @@ impl ServiceWorkerManager {
+         JobStatus::Finished
+     }
+ 
++    /// The part of <https://w3c.github.io/webappsec-clear-site-data/#clear-dom-accessible-storage>
++    /// about service workers.
++    fn unregister_all(&mut self) {
++        // <https://w3c.github.io/ServiceWorker/#unregister-service-workers>
++        if !pref!(compat_clear_service_workers_at_once_enabled) {
++            let scopes = self.registrations.keys().cloned().collect::<Vec<_>>();
++            for scope_url in scopes {
++                // Let job be the result of running Create Job with unregister, storage key,
++                // scope, null, null, and null.
++                // Invoke Schedule Job with job.
++                // Note: no unregister job looks at the script url or the referrer.
++                self.schedule_job(Job::create_job(
++                    JobType::Unregister,
++                    scope_url.clone(),
++                    scope_url.clone(),
++                    None,
++                    0,
++                    scope_url.clone(),
++                    None,
++                    scope_url.origin(),
++                ));
++            }
++            return;
++        }
++
++        // Note: this is not in the specification, where the workers stay until no client uses
++        // them and their events are done, and a job that never ends is never followed by the one
++        // to unregister. Tests expect the workers to be gone, and pending jobs to be aborted.
++        let mut registrations = self
++            .registrations
++            .drain()
++            .map(|(_, registration)| registration)
++            .collect::<Vec<_>>();
++        registrations.append(&mut self.unregistered);
++        self.publish_registrations();
++
++        let controlled_clients = std::mem::take(&mut self.used_registrations);
++        let jobs = std::mem::take(&mut self.job_queues);
++        for mut queued_job in jobs.into_values().flatten() {
++            if !queued_job.settled {
++                queued_job.settle(match queued_job.job.job_type {
++                    JobType::Unregister => {
++                        JobResult::ResolvePromise(JobResultValue::Unregister(true))
++                    },
++                    JobType::Register | JobType::Update => {
++                        JobResult::RejectPromise(JobError::AbortError)
++                    },
++                });
++                // A worker that has not evaluated its script is not in its registration yet.
++                if let Some(worker_id) = queued_job.worker_id {
++                    self.discard_worker(worker_id);
++                }
++            }
++        }
++        for registration in registrations {
++            self.clear_registration(registration);
++        }
++        for client_id in controlled_clients.keys() {
++            if let Some(client) = self.clients.get(client_id) {
++                send_to_client(client, ServiceWorkerAlgorithmResult::ControllerChange(None));
++            }
++        }
++    }
++
+     /// <https://w3c.github.io/ServiceWorker/#try-clear-registration-algorithm>
+     fn try_clear_registration(&mut self, index: usize) {
+         // Step 1: Invoke Clear Registration with registration if no service worker client is using
+@@ -1447,7 +1546,21 @@ impl ServiceWorkerManager {
+         registration.active_worker = None;
+         self.update_registration_state(&registration);
+         for worker_id in workers {
+-            self.discard_worker(worker_id);
++            self.update_worker_state(worker_id, ServiceWorkerState::Redundant);
++            let Some(worker) = self.workers.get_mut(&worker_id) else {
++                continue;
++            };
++            // The network can answer the fetches that the worker has not seen.
++            for fetch in worker.waiting_fetches.drain(..) {
++                let _ = fetch
++                    .response_sender
++                    .send(ServiceWorkerFetchResponse::Fallback);
++            }
++            // Note: a response that clears the data of its origin often passes through the worker.
++            // It would get lost if the worker stopped before it has handed it on.
++            if !worker.is_answering_fetches() {
++                self.terminate_worker(worker_id);
++            }
+         }
+     }
+ 
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index 4955977c834554a248d4305513c301660e0d095a..6ebfd93d9430f2d40b5763bdf78f41b13554aea4 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -180,6 +180,9 @@ impl ServiceWorkerContainer {
+                 JobError::SecurityError => {
+                     promise.reject_error(cx, Error::Security(None));
+                 },
++                JobError::AbortError => {
++                    promise.reject_error(cx, Error::Abort(None));
++                },
+             },
+             // <https://w3c.github.io/ServiceWorker/#resolve-job-promise>
+             JobResult::ResolvePromise(value) => {
+@@ -505,9 +508,13 @@ impl ServiceWorkerContainer {
+         let global = self.global();
+         let current = global.service_worker_controller();
+         let Some((controller, state)) = controller else {
+-            // The registration was cleared before the client could tell that it is using it.
++            // The registration was cleared, maybe before the client could tell that it is using it.
+             self.controller.set(None);
+             global.set_service_worker_controller(None);
++            if current.is_some() {
++                self.upcast::<EventTarget>()
++                    .fire_event(cx, Atom::from("controllerchange"));
++            }
+             return;
+         };
+         if current.is_some_and(|current| current.worker.id == controller.worker.id) {
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index e86007b73682d44680ec253288bac2c5054b0e9c..a24c205f4a5511f985cbfd78a6f649d691d8e886 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -487,6 +487,8 @@ pub enum JobError {
+     TypeError,
+     /// <https://w3c.github.io/ServiceWorker/#reject-job-promise>
+     SecurityError,
++    /// The data of the origin was cleared while the job was waiting or running.
++    AbortError,
+ }
+ 
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index f073230814051c0a55787a0ba717f0e97aa72f3e..e5556692bef0d5992b248065f981f5b64201b1bf 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -152,6 +152,9 @@ pub enum ServiceWorkerNetMsg {
+     Fetch(ServiceWorkerFetch),
+     /// Run <https://w3c.github.io/ServiceWorker/#soft-update-algorithm> with a registration.
+     SoftUpdate(ServiceWorkerRegistrationId),
++    /// Unregister all service workers of the origin, for a `Clear-Site-Data` header.
++    /// The callback is told when they no longer control anything.
++    ClearRegistrations(GenericCallback<()>),
+ }
+ 
+ /// The arguments of <https://w3c.github.io/ServiceWorker/#handle-fetch>,
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index 3da3734fbff1c583b1de7e75cd587d711651c47c..7d914d8d08dd3bbda08924edd4e809f0906ace9c 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -66,6 +66,7 @@
+               "compat_text_fragment_same_document_enabled",
+               "compat_forget_refused_credentials_enabled",
+               "compat_opaque_blob_enabled",
++              "compat_clear_service_workers_at_once_enabled",
+               "compat_service_worker_security_error_enabled",
+               "compat_empty_copy_enabled",
+               "compat_window_bars_enabled",
