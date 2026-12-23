@@ -1,0 +1,1 @@
+**Scroll to the text in a `#:~:text=` link.** The match opens closed `details` and `hidden=until-found` content, and a page of another origin cannot use it to search the text. The [rules and limits](notes/text-fragments.md) are in a separate note.
