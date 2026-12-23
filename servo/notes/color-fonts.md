@@ -31,7 +31,7 @@ A layer can use the text color instead of a palette entry. That works, including
 
 The alpha of the text color also applies to palette colors, so `color: transparent` hides the whole glyph. Chromium does this, and Servo already did it for bitmap emoji. [CSS Color](https://drafts.csswg.org/css-color-4/#the-color-property) says that `color` has no effect on palette colors. `compat_color_glyph_alpha_enabled` turns it off.
 
-With a partly transparent text color, or a partly transparent shadow, the overlap of two layers is darker than in Chromium, which blends the glyph as one image. `opacity` is not affected.
+With a partly transparent text color, or a partly transparent shadow, the color of an overlap differs from Chromium, which blends the glyph as one image. `opacity` is not affected.
 
 ## Broken and hostile fonts
 
@@ -51,7 +51,22 @@ Canvas text still has an older bug: an installed font with a palette index out o
 
 The two pairs run 3,364 pages: all of `css-fonts` and `css-text`, and pages for emoji, canvas text, text shadows and text colors.
 
-The final builds are still being measured.
+`colrlayers` changes no page result. The palette tests now paint real glyphs, but always in the default palette, so the 31 pages that expect a match still pass and the 16 that expect a mismatch still fail.
+
+`fontpalette` fixes 20 pages: those 16 and the four `palette-values-rule-*` pages that timed out. 171 more assertions pass. Two of the 31 matches were only passing because the palette was ignored, and now fail:
+
+| Page | Why it fails |
+|---|---|
+| `font-palette-mix.html` | Needs `palette-mix()` |
+| `font-palette-23b.html` | Uses a font-relative length to calculate a color's index. Stylo accepts only an index that it can work out while parsing |
+
+The assertions in `variations/at-font-face-font-matching.html` change on every run, also without these patches. The base build passed between 97 and 100 of 107.
+
+Four `canvas.2d.offscreen.worker.*` pages under `html/canvas/offscreen/manual/text` still time out, as before. They hand an offscreen canvas to a worker and do not use these features.
+
+In 60 random sequences of 40 changes to rules, stylesheets and properties, each page painted the same pixels as a fresh page with the same final state. Eleven palette cases also match Chromium pixel for pixel.
+
+Painting a page of 7,500 text fragments 200 times took a median of 14.0 seconds of CPU time before, 14.1 with `colrlayers` and 14.1 with `fontpalette`. Single runs varied between 13.5 and 15.6 seconds.
 
 ## Not done
 
