@@ -73,6 +73,8 @@ parameters come from the query string.
 | `jobs-prof.json` | long single-operation runs for `--profile-dir` |
 | `jobs-servobench.json`, `jobs-webkit.json`, `jobs-speedometer.json` | existing Servo benches, WebKit PerformanceTests and Speedometer 3 suites |
 
+[The Speedometer 3 baseline](../../notes/speedometer-baseline.md) compares the series with unpatched Servo.
+
 | Page | Measures |
 |---|---|
 | `inv-setattr.html` | attribute changes while looping over a live collection (#92) |

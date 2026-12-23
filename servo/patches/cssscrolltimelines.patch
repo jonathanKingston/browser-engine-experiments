@@ -1,0 +1,1519 @@
+Subject: [PATCH] script: Attach CSS animations to scroll and view progress timelines
+
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 0495fdf9b2..00ad944357 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -659,15 +659,23 @@ impl Layout for LayoutThread {
+     #[servo_tracing::instrument(skip_all)]
+     fn query_scroll_timeline_geometry(
+         &self,
+-        source: TrustedNodeAddress,
++        source: (TrustedNodeAddress, Option<PseudoElement>),
+         source_is_root: bool,
+-        subject: Option<TrustedNodeAddress>,
++        subject: Option<(TrustedNodeAddress, Option<PseudoElement>)>,
+     ) -> Option<ScrollTimelineGeometry> {
+         with_layout_state(|| {
+-            let source = unsafe { ServoLayoutNode::new(&source) };
+-            let subject = subject
+-                .as_ref()
+-                .map(|subject| unsafe { ServoLayoutNode::new(subject) });
++            let layout_node = |(node, pseudo): &(TrustedNodeAddress, Option<PseudoElement>)| {
++                let node = unsafe { ServoLayoutNode::new(node) };
++                match pseudo {
++                    Some(pseudo) => node.with_pseudo(*pseudo),
++                    None => Some(node),
++                }
++            };
++            let source = layout_node(&source)?;
++            let subject = match &subject {
++                Some(subject) => Some(layout_node(subject)?),
++                None => None,
++            };
+             let viewport_writing_mode = source_is_root
+                 .then(|| Some(self.box_tree.borrow().as_ref()?.writing_mode()))
+                 .flatten();
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index af4fdbb919..20c5e47b67 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -108,7 +108,11 @@ impl StackingContextTree {
+         {
+             return callback(&pieces.fragments);
+         }
+-        node.with_fragments(callback)
++        if node.pseudo_element_chain().is_empty() {
++            return node.with_fragments(callback);
++        }
++        node.with_layout_box_base(|base| callback(&base.fragments()))
++            .unwrap_or_else(|| callback(&[]))
+     }
+ }
+ 
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index 4781c93e7e..82797ad5e4 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1611,6 +1611,7 @@ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::BorderStyle);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::ContentDistribution);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontFeatureSettings);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontStyle);
++malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::AnimationTimeline);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontWeight);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontWidth);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantAlternates);
+@@ -1618,6 +1619,7 @@ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantLiga
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantNumeric);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantEastAsian);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::LengthPercentage);
++malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::TimelineName);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::TrackList);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::ViewTimelineInset);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::font::SingleFontFamily);
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 2b8d3a5412..6175a7c8cd 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -29,6 +29,7 @@ use style::animation::{AnimationCommit, ScriptOrder};
+ use style::logical_geometry::WritingMode;
+ use style::properties::PropertyDeclarationIdSet;
+ use style::selector_parser::PseudoElement;
++use style::values::computed::AnimationTimeline as StyleTimeline;
+ use stylo_atoms::Atom;
+ use time::Duration;
+ 
+@@ -60,6 +61,7 @@ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::iterators::ShadowIncluding;
+ use crate::dom::keyframeeffect::{AnimationPseudo, Keyframe};
++use crate::dom::namedtimeline::ResolvedTimeline;
+ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+@@ -183,6 +185,14 @@ pub(crate) struct StyleAnimation {
+     pub(crate) timing: SpecifiedTimingProperties,
+     pub(crate) composite: CompositeOperation,
+     pub(crate) keyframes: Vec<Keyframe>,
++    /// The declared value of `animation-timeline`.
++    #[no_trace]
++    pub(crate) timeline: StyleTimeline,
++    /// The declared values of `animation-range-start` and `animation-range-end`.
++    #[no_trace]
++    pub(crate) range: (ComputedRange, ComputedRange),
++    /// Whether the effect has been playing on the document timeline.
++    pub(crate) has_started: bool,
+ }
+ 
+ #[derive(JSTraceable, MallocSizeOf)]
+@@ -195,6 +205,11 @@ struct StyleAssociation {
+     #[no_trace]
+     pseudo: Option<PseudoElement>,
+     order: usize,
++    /// None once script has overridden animation-timeline.
++    #[no_trace]
++    timeline: Option<StyleTimeline>,
++    /// Script takes precedence over animation-range-start and animation-range-end.
++    range_overridden: [bool; 2],
+     /// None once a playback operation has overridden animation-play-state.
+     paused_by_style: Option<bool>,
+     /// The declarations now come from a script-modified effect.
+@@ -257,6 +272,8 @@ pub(crate) struct Animation {
+     /// Whether the start time follows the start or the end of the attachment range.
+     /// <https://drafts.csswg.org/web-animations-2/#auto-aligning-start-time>
+     auto_align_start_time: Cell<bool>,
++    /// The progress of a paused animation whose timeline name does not resolve.
++    unresolved_progress: Cell<Option<f64>>,
+ 
+     /// All animation times are in milliseconds, or in percent while the animation has a
+     /// progress-based timeline. An absent value is unresolved.
+@@ -307,6 +324,7 @@ impl Animation {
+             range_end: DomRefCell::new(RangeBoundary::End.normal()),
+             active_range: Cell::new((0., 100.)),
+             auto_align_start_time: Cell::new(false),
++            unresolved_progress: Default::default(),
+             start_time: Cell::new(None),
+             hold_time: Cell::new(None),
+             previous_current_time: Cell::new(None),
+@@ -347,8 +365,15 @@ impl Animation {
+         effect.set_style_timing(style.timing);
+         effect.set_associated_animation(Some(&animation));
+         animation.associated_effect.set(Some(effect));
+-        let timeline = owner.owner_document().Timeline();
+-        animation.timeline.set(Some(timeline.upcast()));
++        // A new animation is not associated with a progress-based timeline until the
++        // names in animation-timeline have been resolved.
++        let is_auto = style.timeline.is_auto();
++        let deferred = !is_auto && !style.has_started;
++        if !deferred {
++            let timeline = owner.owner_document().Timeline();
++            animation.timeline.set(Some(timeline.upcast()));
++        }
++        animation.set_ranges(style.range.0, style.range.1);
+         if style.canceled {
+             // A listener can be the first observer, after style has already
+             // dropped the effect. It is idle and no longer has an owner.
+@@ -363,16 +388,39 @@ impl Animation {
+                 pseudo,
+                 order: style.order,
+                 paused_by_style: Some(style.paused_at.is_some()),
+-                script_effect: false,
++                script_effect: !style.timeline.is_auto(),
++                timeline: Some(style.timeline),
++                range_overridden: [false; 2],
+                 effect_replaced: false,
+                 event_phase: style.event_phase,
+                 events_pending: false,
+             }));
++        if deferred {
++            animation.auto_align_start_time.set(true);
++            animation
++                .pending_task
++                .set(Some(if style.paused_at.is_some() {
++                    PendingTask::Pause
++                } else {
++                    PendingTask::Play(None)
++                }));
++            animation.update_finished_state(cx, false);
++            return animation;
++        }
+         // Both samples come from the native clock. Expose them at the same
+         // resolution as the document timeline.
+         let timestamp =
+             |seconds| *Duration::saturating_seconds_f64(seconds).to_dom_high_res_time_stamp();
+-        if let Some(time) = style.paused_at {
++        // A simultaneous change of the timeline applies before that of the play state.
++        // <https://github.com/w3c/csswg-drafts/issues/5653>
++        let just_paused = !is_auto &&
++            style.paused_at.is_some_and(|time| {
++                let now = owner.owner_document().current_animation_timeline_value();
++                (now - style.start - time).abs() < 1e-6
++            });
++        if let Some(time) = style.paused_at &&
++            !just_paused
++        {
+             animation.hold_time.set(Some(timestamp(time)));
+             animation.pending_task.set(Some(PendingTask::Pause));
+         } else {
+@@ -422,7 +470,93 @@ impl Animation {
+         }
+     }
+ 
+-    pub(crate) fn update_from_style(&self, cx: &mut JSContext, style: StyleAnimation) {
++    /// The element and the value that `animation-timeline` has to be resolved with, unless
++    /// script has set another timeline.
++    pub(crate) fn style_timeline(
++        &self,
++    ) -> Option<(DomRoot<Element>, Option<PseudoElement>, StyleTimeline)> {
++        let association = self.style_association.borrow();
++        let style = association.as_ref()?;
++        Some((
++            style.owner.as_rooted(),
++            style.pseudo,
++            style.timeline.clone()?,
++        ))
++    }
++
++    /// Update the timeline after a change of `animation-timeline`, or of the elements which
++    /// define its name.
++    /// <https://drafts.csswg.org/css-animations-2/#animation-timeline>
++    pub(crate) fn set_style_timeline(&self, cx: &mut JSContext, timeline: ResolvedTimeline) {
++        if !matches!(timeline, ResolvedTimeline::Document) {
++            // The native clock only samples effects on the document timeline.
++            self.override_style_effect(cx.no_gc());
++        }
++        match timeline {
++            ResolvedTimeline::Document => {
++                let document = self
++                    .style_association
++                    .borrow()
++                    .as_ref()
++                    .map(|style| style.document.as_rooted());
++                let Some(document) = document else {
++                    return;
++                };
++                let timeline = document.Timeline();
++                self.set_the_timeline(cx, Some(timeline.upcast()));
++            },
++            ResolvedTimeline::None => self.set_the_timeline(cx, None),
++            ResolvedTimeline::Progress(timeline) => {
++                self.set_the_timeline(cx, Some(timeline.upcast()));
++                return;
++            },
++            ResolvedTimeline::Unresolved => {
++                let play_state = self.play_state();
++                let progress = self.effect_progress();
++                self.set_the_timeline(cx, None);
++                if play_state != AnimationPlayState::Idle {
++                    // There is no effect without a timeline, unlike for `none`.
++                    // <https://github.com/w3c/csswg-drafts/issues/9256>
++                    let paused = play_state == AnimationPlayState::Paused;
++                    // A paused animation returns to its progress on another timeline.
++                    self.unresolved_progress.set(progress.filter(|_| paused));
++                    self.start_time.set(None);
++                    self.hold_time.set(None);
++                    self.schedule_task(
++                        cx,
++                        if paused {
++                            PendingTask::Pause
++                        } else {
++                            PendingTask::Play(None)
++                        },
++                    );
++                }
++                return;
++            },
++        }
++        // Without an earlier timeline, playback begins at zero.
++        if self.is_pending() && self.hold_time.get().is_none() && self.start_time.get().is_none() {
++            self.auto_align_start_time.set(false);
++            self.hold_time.set(Some(0.));
++            self.update_finished_state(cx, false);
++        }
++    }
++
++    /// Pause an animation that has just received its first timeline from style.
++    pub(crate) fn pause_from_style(&self, cx: &mut JSContext) {
++        if self.play_state() != AnimationPlayState::Paused {
++            self.schedule_task(cx, PendingTask::Pause);
++        }
++    }
++
++    /// Set the timeline declared by a changed style, which takes effect before a change
++    /// of the play state.
++    pub(crate) fn update_from_style(
++        &self,
++        cx: &mut JSContext,
++        style: StyleAnimation,
++        timeline: Option<ResolvedTimeline>,
++    ) {
+         let paused = style.paused_at.is_some();
+         let (changed_play_state, script_effect, effect_replaced) = {
+             let mut association = self.style_association.borrow_mut();
+@@ -433,6 +567,15 @@ impl Animation {
+                 return;
+             }
+             binding.order = style.order;
++            if let Some(timeline) = binding.timeline.as_mut() {
++                *timeline = style.timeline;
++            }
++            if !binding.range_overridden[0] {
++                *self.range_start.borrow_mut() = style.range.0;
++            }
++            if !binding.range_overridden[1] {
++                *self.range_end.borrow_mut() = style.range.1;
++            }
+             (
+                 binding
+                     .paused_by_style
+@@ -451,6 +594,10 @@ impl Animation {
+                 effect.update_style_keyframes(style.composite, style.keyframes);
+             }
+         }
++        if let Some(timeline) = timeline {
++            self.set_style_timeline(cx, timeline);
++        }
++        self.align_start_time();
+         if changed_play_state {
+             if !paused && self.has_progress_based_timeline() {
+                 // Resuming returns to the position of the timeline.
+@@ -563,7 +710,10 @@ impl Animation {
+         }
+         let previous = self.current_time();
+         let previous_state = self.play_state();
+-        let previous_progress = self.effect_progress();
++        let previous_progress = self
++            .unresolved_progress
++            .take()
++            .or_else(|| self.effect_progress());
+         let from_progress_based = self.has_progress_based_timeline();
+         if let Some(PendingTask::Play(Some(time))) = self.pending_task.get() {
+             let ready_time = old_timeline
+@@ -770,7 +920,10 @@ impl Animation {
+                 // scrolling back, so that it always remains current.
+                 // <https://drafts.csswg.org/web-animations-2/#current>
+                 let rate = self.effective_playback_rate();
+-                if self.has_progress_based_timeline() {
++                // The name of a timeline may be defined at a later time.
++                let has_unresolved_timeline =
++                    !self.timeline.is_some() && self.current_time().is_none();
++                if self.has_progress_based_timeline() || has_unresolved_timeline {
+                     if self.play_state() == AnimationPlayState::Idle {
+                         return None;
+                     }
+@@ -1241,10 +1394,14 @@ impl Animation {
+             },
+             Err(()) => return Err(Error::JSFailed),
+         };
+-        let slot = match boundary {
+-            RangeBoundary::Start => &self.range_start,
+-            RangeBoundary::End => &self.range_end,
++        self.flush_style(cx);
++        let (slot, index) = match boundary {
++            RangeBoundary::Start => (&self.range_start, 0),
++            RangeBoundary::End => (&self.range_end, 1),
+         };
++        if let Some(style) = self.style_association.borrow_mut().as_mut() {
++            style.range_overridden[index] = true;
++        }
+         *slot.safe_borrow_mut(cx.no_gc()) = range;
+         self.range_changed(cx);
+         Ok(())
+@@ -1852,7 +2009,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
+-    fn GetTimeline(&self) -> Option<DomRoot<AnimationTimeline>> {
++    fn GetTimeline(&self, cx: &mut JSContext) -> Option<DomRoot<AnimationTimeline>> {
++        self.flush_style(cx);
+         self.timeline.get()
+     }
+ 
+@@ -1860,11 +2018,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
+         // > Setting this attribute updates the object’s timeline using the procedure
+         // > to set the timeline of an animation.
++        self.flush_style(cx);
++        if let Some(style) = self.style_association.borrow_mut().as_mut() {
++            style.timeline = None;
++        }
+         self.set_the_timeline(cx, timeline);
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-2/#dom-animation-rangestart>
+     fn GetRangeStart(&self, cx: &mut JSContext, result: MutableHandleValue) -> Fallible<()> {
++        self.flush_style(cx);
+         range_to_jsval(cx, &self.global(), &self.range_start.borrow(), result)
+     }
+ 
+@@ -1875,6 +2038,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-2/#dom-animation-rangeend>
+     fn GetRangeEnd(&self, cx: &mut JSContext, result: MutableHandleValue) -> Fallible<()> {
++        self.flush_style(cx);
+         range_to_jsval(cx, &self.global(), &self.range_end.borrow(), result)
+     }
+ 
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index 2f6ffc0d08..c0da722006 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -250,7 +250,11 @@ impl SpecifiedTimingProperties {
+         };
+         Self {
+             start_delay: Finite::new(animation.delay * 1000.0).unwrap_or_default(),
+-            iteration_duration: IterationDurationOrAuto::Duration(animation.duration * 1000.0),
++            iteration_duration: if animation.has_auto_duration && !animation.timeline.is_auto() {
++                IterationDurationOrAuto::Auto
++            } else {
++                IterationDurationOrAuto::Duration(animation.duration * 1000.0)
++            },
+             end_delay: Default::default(),
+             fill_mode,
+             iteration_count,
+diff --git a/components/script/dom/animations/mod.rs b/components/script/dom/animations/mod.rs
+index 5ad9c7fbe3..255194fb19 100644
+--- a/components/script/dom/animations/mod.rs
++++ b/components/script/dom/animations/mod.rs
+@@ -10,5 +10,6 @@ pub(crate) mod cssanimation;
+ pub(crate) mod csstransition;
+ pub(crate) mod documenttimeline;
+ pub(crate) mod keyframeeffect;
++pub(crate) mod namedtimeline;
+ pub(crate) mod scrolltimeline;
+ pub(crate) mod viewtimeline;
+diff --git a/components/script/dom/animations/namedtimeline.rs b/components/script/dom/animations/namedtimeline.rs
+new file mode 100644
+index 0000000000..b3f30ce337
+--- /dev/null
++++ b/components/script/dom/animations/namedtimeline.rs
+@@ -0,0 +1,245 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use js::context::NoGC;
++use script_bindings::inheritance::Castable;
++use script_bindings::root::{Dom, DomRoot};
++use servo_arc::Arc as ServoArc;
++use style::properties::ComputedValues;
++use style::selector_parser::PseudoElement;
++use style::values::computed::{ScrollAxis, TimelineName, ViewTimelineInset};
++use style::values::specified::position::ScopedName;
++
++use crate::dom::bindings::root::UnrootedDom;
++use crate::dom::iterators::PrePostIteration;
++use crate::dom::node::{FlatTreeParent, Node};
++use crate::dom::types::{Document, Element, ScrollTimeline};
++
++/// The timeline that `animation-timeline` currently refers to.
++/// <https://drafts.csswg.org/css-animations-2/#animation-timeline>
++pub(crate) enum ResolvedTimeline {
++    Document,
++    None,
++    /// No element in scope defines the name.
++    Unresolved,
++    Progress(DomRoot<ScrollTimeline>),
++}
++
++#[derive(Clone, PartialEq)]
++pub(crate) enum NamedTimelineKind {
++    Scroll,
++    View(ViewTimelineInset),
++}
++
++/// A use of `scroll-timeline-name` or `view-timeline-name`.
++#[derive(Clone)]
++pub(crate) struct TimelineDefinition {
++    pub(crate) element: DomRoot<Element>,
++    pub(crate) pseudo: Option<PseudoElement>,
++    pub(crate) name: TimelineName,
++    pub(crate) axis: ScrollAxis,
++    pub(crate) kind: NamedTimelineKind,
++}
++
++/// The object for a named timeline that is in use, retained for its identity.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct NamedTimeline {
++    pub(crate) element: Dom<Element>,
++    #[no_trace]
++    pub(crate) pseudo: Option<PseudoElement>,
++    #[no_trace]
++    pub(crate) name: TimelineName,
++    pub(crate) is_view: bool,
++    pub(crate) timeline: Dom<ScrollTimeline>,
++}
++
++impl NamedTimeline {
++    pub(crate) fn matches(&self, definition: &TimelineDefinition) -> bool {
++        *self.element == *definition.element &&
++            self.pseudo == definition.pseudo &&
++            self.name == definition.name &&
++            self.is_view == matches!(definition.kind, NamedTimelineKind::View(_))
++    }
++}
++
++/// All of the named timelines in a document, in flat tree order.
++#[derive(Default)]
++pub(crate) struct NamedTimelines {
++    definitions: Vec<TimelineDefinition>,
++    /// Elements and pseudo-elements with a `timeline-scope`.
++    scopes: Vec<(DomRoot<Element>, Option<PseudoElement>, ScopedName)>,
++}
++
++impl NamedTimelines {
++    pub(crate) fn collect(no_gc: &NoGC, document: &Document) -> Self {
++        let mut timelines = Self::default();
++        let Some(root) = document.get_document_element_unrooted(no_gc) else {
++            return timelines;
++        };
++        timelines.collect_element(&root);
++        for node in root
++            .upcast::<Node>()
++            .following_flat_tree_nodes_unrooted(no_gc)
++        {
++            if let PrePostIteration::Enter(node) = node &&
++                let Some(element) = node.downcast::<Element>()
++            {
++                timelines.collect_element(element);
++            }
++        }
++        timelines
++    }
++
++    fn collect_element(&mut self, element: &Element) {
++        element.for_each_eager_style(|pseudo, style| self.collect_style(element, pseudo, style));
++    }
++
++    fn collect_style(
++        &mut self,
++        element: &Element,
++        pseudo: Option<PseudoElement>,
++        style: &ServoArc<ComputedValues>,
++    ) {
++        let ui = style.get_ui();
++        let scope = &ui.timeline_scope;
++        if !scope.is_none() {
++            self.scopes
++                .push((DomRoot::from_ref(element), pseudo, scope.clone()));
++        }
++        let mut define = |name: TimelineName, axis, kind| {
++            if !name.value.is_none() {
++                self.definitions.push(TimelineDefinition {
++                    element: DomRoot::from_ref(element),
++                    pseudo,
++                    name,
++                    axis,
++                    kind,
++                });
++            }
++        };
++        // > If multiple timelines have the same name on an element, scroll progress
++        // > timelines take precedence, and the last entry within each property.
++        for (index, name) in ui.view_timeline_name_iter().enumerate() {
++            let inset = ui.view_timeline_inset_mod(index);
++            define(
++                name,
++                ui.view_timeline_axis_mod(index),
++                NamedTimelineKind::View(inset),
++            );
++        }
++        for (index, name) in ui.scroll_timeline_name_iter().enumerate() {
++            define(
++                name,
++                ui.scroll_timeline_axis_mod(index),
++                NamedTimelineKind::Scroll,
++            );
++        }
++    }
++
++    fn is_scope(
++        &self,
++        element: &Element,
++        pseudo: Option<PseudoElement>,
++        name: &TimelineName,
++    ) -> bool {
++        self.scopes.iter().any(|(scope, scope_pseudo, names)| {
++            **scope == *element &&
++                *scope_pseudo == pseudo &&
++                names.value.contains(name.value.dashed_ident())
++        })
++    }
++
++    /// The nearest inclusive ancestor which limits the scope of a definition.
++    fn scope_of(
++        &self,
++        no_gc: &NoGC,
++        definition: &TimelineDefinition,
++    ) -> Option<(DomRoot<Element>, Option<PseudoElement>)> {
++        if self.scopes.is_empty() {
++            return None;
++        }
++        let TimelineDefinition {
++            element,
++            pseudo,
++            name,
++            ..
++        } = definition;
++        if pseudo.is_some() && self.is_scope(element, *pseudo, name) {
++            return Some((element.clone(), *pseudo));
++        }
++        flat_tree_ancestors(no_gc, element)
++            .find(|element| self.is_scope(element, None, name))
++            .map(|element| (element.as_rooted(), None))
++    }
++
++    /// Find the timeline that a name refers to on an animated element.
++    /// <https://drafts.csswg.org/scroll-animations-1/#timeline-scoping>
++    pub(crate) fn find(
++        &self,
++        no_gc: &NoGC,
++        element: &Element,
++        pseudo: Option<PseudoElement>,
++        name: &TimelineName,
++    ) -> Option<&TimelineDefinition> {
++        if self.definitions.is_empty() {
++            return None;
++        }
++        let trees = element.tree_scopes(name.scope);
++        // A name can refer to definitions in the same tree or in an outer one.
++        let candidates: Vec<_> = self
++            .definitions
++            .iter()
++            .filter(|definition| {
++                definition.name.value == name.value &&
++                    definition
++                        .element
++                        .tree_scopes(definition.name.scope)
++                        .first()
++                        .is_some_and(|tree| trees.contains(tree))
++            })
++            .collect();
++        if candidates.is_empty() {
++            return None;
++        }
++        if pseudo.is_some() {
++            let definition = candidates
++                .iter()
++                .rfind(|definition| *definition.element == *element && definition.pseudo == pseudo);
++            if definition.is_some() || self.is_scope(element, pseudo, name) {
++                return definition.copied();
++            }
++        }
++        for ancestor in flat_tree_ancestors(no_gc, element) {
++            if let Some(definition) = candidates.iter().rfind(|definition| {
++                *definition.element == **ancestor && definition.pseudo.is_none()
++            }) {
++                return Some(definition);
++            }
++            if self.is_scope(&ancestor, None, name) {
++                return candidates.into_iter().rfind(|definition| {
++                    self.scope_of(no_gc, definition)
++                        .is_some_and(|(scope, pseudo)| pseudo.is_none() && *scope == **ancestor)
++                });
++            }
++        }
++        candidates
++            .into_iter()
++            .rfind(|definition| self.scope_of(no_gc, definition).is_none())
++    }
++}
++
++fn flat_tree_ancestors<'a>(
++    no_gc: &'a NoGC,
++    element: &Element,
++) -> impl Iterator<Item = UnrootedDom<'a, Element>> + use<'a> {
++    let parent = move |element: &UnrootedDom<'a, Element>| match element
++        .upcast::<Node>()
++        .parent_in_flat_tree(no_gc)
++    {
++        FlatTreeParent::Parent(parent) => UnrootedDom::downcast::<Element>(parent),
++        _ => None,
++    };
++    std::iter::successors(Some(UnrootedDom::from_ref(element, no_gc)), parent)
++}
+diff --git a/components/script/dom/animations/scrolltimeline.rs b/components/script/dom/animations/scrolltimeline.rs
+index d4f4d5ecb3..49fce935f4 100644
+--- a/components/script/dom/animations/scrolltimeline.rs
++++ b/components/script/dom/animations/scrolltimeline.rs
+@@ -11,16 +11,23 @@ use js::rust::HandleObject;
+ use layout_api::{
+     QueryMsg, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry,
+ };
++use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::inheritance::Castable;
+-use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
++use script_bindings::reflector::{
++    reflect_weak_referenceable_dom_object, reflect_weak_referenceable_dom_object_with_proto,
++};
+ use script_bindings::root::{Dom, DomRoot};
+ use style::context::QuirksMode;
++use style::selector_parser::PseudoElement;
+ use style::values::computed::{Length, LengthPercentage, ViewTimelineInset};
+ use style::values::generics::length::GenericLengthPercentageOrAuto;
+-use style::values::specified::animation::TimelineRangeName;
++use style::values::specified::animation::{
++    ScrollAxis as StyleScrollAxis, ScrollFunction, Scroller, TimelineRangeName,
++};
+ 
++use crate::conversions::Convert;
+ use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::{
+     ScrollAxis, ScrollTimelineMethods, ScrollTimelineOptions,
+ };
+@@ -36,10 +43,23 @@ use crate::dom::window::Window;
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(super) enum TimelineSource {
+     Element(Option<Dom<Element>>),
++    /// The viewport of a document.
++    Root(Dom<Document>),
+     /// The nearest ancestor scroll container can change along with layout.
+     Nearest(Dom<Element>),
+ }
+ 
++impl Convert<ScrollAxis> for StyleScrollAxis {
++    fn convert(self) -> ScrollAxis {
++        match self {
++            StyleScrollAxis::Block => ScrollAxis::Block,
++            StyleScrollAxis::Inline => ScrollAxis::Inline,
++            StyleScrollAxis::X => ScrollAxis::X,
++            StyleScrollAxis::Y => ScrollAxis::Y,
++        }
++    }
++}
++
+ /// The box whose scroll position drives a timeline.
+ enum ScrollContainer {
+     Viewport(DomRoot<Document>),
+@@ -189,8 +209,12 @@ impl ScrollExtent {
+ #[dom_struct]
+ pub(crate) struct ScrollTimeline {
+     animation_timeline: AnimationTimeline,
+-    source: TimelineSource,
+-    axis: ScrollAxis,
++    source: DomRefCell<TimelineSource>,
++    /// The scroll container can be a pseudo-element, which is not exposed to script. The
++    /// nearest ancestor of a pseudo-element includes its originating element.
++    #[no_trace]
++    pseudo: Option<PseudoElement>,
++    axis: Cell<ScrollAxis>,
+     /// The state of the scroll container the last time that the current time was updated,
+     /// or `None` if the timeline was inactive.
+     #[no_trace]
+@@ -202,16 +226,76 @@ pub(crate) struct ScrollTimeline {
+ 
+ impl ScrollTimeline {
+     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+-    pub(super) fn new_inherited(source: TimelineSource, axis: ScrollAxis) -> Self {
++    pub(super) fn new_inherited(
++        source: TimelineSource,
++        pseudo: Option<PseudoElement>,
++        axis: ScrollAxis,
++    ) -> Self {
+         Self {
+             animation_timeline: AnimationTimeline::new_inherited(Default::default()),
+-            source,
+-            axis,
++            source: DomRefCell::new(source),
++            pseudo,
++            axis: Cell::new(axis),
+             extent: Cell::new(None),
+             animations: DOMTracker::new(),
+         }
+     }
+ 
++    /// Create the timeline of a `scroll()` function.
++    /// <https://drafts.csswg.org/scroll-animations-1/#scroll-notation>
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn new_for_function(
++        cx: &mut JSContext,
++        element: &Element,
++        pseudo: Option<PseudoElement>,
++        function: &ScrollFunction,
++    ) -> DomRoot<Self> {
++        let source = match function.scroller {
++            Scroller::Nearest => TimelineSource::Nearest(Dom::from_ref(element)),
++            Scroller::Root => TimelineSource::Root(Dom::from_ref(&*element.owner_document())),
++            Scroller::SelfElement => TimelineSource::Element(Some(Dom::from_ref(element))),
++        };
++        Self::new(cx, element, source, pseudo, function.axis.convert())
++    }
++
++    /// Create a timeline for `scroll-timeline-name`.
++    pub(crate) fn new_named(
++        cx: &mut JSContext,
++        element: &Element,
++        pseudo: Option<PseudoElement>,
++        axis: StyleScrollAxis,
++    ) -> DomRoot<Self> {
++        Self::new(
++            cx,
++            element,
++            TimelineSource::Element(Some(Dom::from_ref(element))),
++            pseudo,
++            axis.convert(),
++        )
++    }
++
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    fn new(
++        cx: &mut JSContext,
++        element: &Element,
++        source: TimelineSource,
++        pseudo: Option<PseudoElement>,
++        axis: ScrollAxis,
++    ) -> DomRoot<Self> {
++        let window = element.owner_window();
++        let timeline = reflect_weak_referenceable_dom_object(
++            cx,
++            Rc::new(Self::new_inherited(source, pseudo, axis)),
++            &*window,
++        );
++        timeline.attach_to_document(&window.Document());
++        timeline
++    }
++
++    pub(crate) fn set_axis(&self, axis: StyleScrollAxis) {
++        self.axis.set(axis.convert());
++    }
++
+     /// Register the timeline with the document that updates it every frame.
+     pub(super) fn attach_to_document(&self, document: &Document) {
+         self.upcast::<AnimationTimeline>().set_document(document);
+@@ -238,7 +322,7 @@ impl ScrollTimeline {
+     }
+ 
+     fn scroll_container(&self, _no_gc: &NoGC) -> Option<ScrollContainer> {
+-        match &self.source {
++        match &*self.source.borrow() {
+             TimelineSource::Element(element) => {
+                 let element = element.as_ref()?.as_rooted();
+                 Some(if element.is_root() {
+@@ -247,13 +331,13 @@ impl ScrollTimeline {
+                     ScrollContainer::Element(element)
+                 })
+             },
++            TimelineSource::Root(document) => Some(ScrollContainer::Viewport(document.as_rooted())),
+             TimelineSource::Nearest(element) => {
++                let mut flags = ScrollContainerQueryFlags::ForTimeline;
++                flags.set(ScrollContainerQueryFlags::Inclusive, self.pseudo.is_some());
+                 let response = element
+                     .owner_window()
+-                    .scroll_container_query_without_reflow(
+-                        Some(element.upcast()),
+-                        ScrollContainerQueryFlags::ForTimeline,
+-                    )?;
++                    .scroll_container_query_without_reflow(Some(element.upcast()), flags)?;
+                 match response {
+                     ScrollContainerResponse::Viewport(..) => {
+                         Some(ScrollContainer::Viewport(element.owner_document()))
+@@ -272,10 +356,16 @@ impl ScrollTimeline {
+     fn measure(&self, no_gc: &NoGC) -> Option<ScrollExtent> {
+         let view = self.downcast::<ViewTimeline>();
+         let subject = match view {
+-            Some(view) => Some(view.subject()),
++            Some(view) => Some(view.subject_node()),
+             None => None,
+         };
+-        let subject = subject.as_deref().map(Castable::upcast::<Node>);
++        let subject = subject
++            .as_ref()
++            .map(|(element, pseudo)| (element.upcast::<Node>(), *pseudo));
++        let source_pseudo = match &*self.source.borrow() {
++            TimelineSource::Element(_) => self.pseudo,
++            _ => None,
++        };
+         let query = |element: &Element, is_viewport| {
+             if !element.owner_document_unrooted(no_gc).is_active() {
+                 return None;
+@@ -284,6 +374,7 @@ impl ScrollTimeline {
+                 .owner_window()
+                 .scroll_timeline_geometry_query_without_reflow(
+                     element.upcast(),
++                    source_pseudo,
+                     is_viewport,
+                     subject,
+                 )
+@@ -306,7 +397,7 @@ impl ScrollTimeline {
+             Some(view) => Some(view.inset()),
+             None => None,
+         };
+-        ScrollExtent::new(&geometry, self.axis, inset)
++        ScrollExtent::new(&geometry, self.axis.get(), inset)
+     }
+ 
+     /// Update the current time at the start of a frame, along with the animations.
+@@ -399,6 +490,7 @@ impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
+             cx,
+             Rc::new(Self::new_inherited(
+                 TimelineSource::Element(source.as_deref().map(Dom::from_ref)),
++                None,
+                 options.axis,
+             )),
+             window,
+@@ -411,7 +503,7 @@ impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
+ 
+     /// <https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-source>
+     fn GetSource(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+-        if let TimelineSource::Element(element) = &self.source {
++        if let TimelineSource::Element(element) = &*self.source.borrow() {
+             return element.as_ref().map(Dom::as_rooted);
+         }
+         let document = self.upcast::<AnimationTimeline>().document()?;
+@@ -426,6 +518,6 @@ impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
+ 
+     /// <https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-axis>
+     fn Axis(&self) -> ScrollAxis {
+-        self.axis
++        self.axis.get()
+     }
+ }
+diff --git a/components/script/dom/animations/viewtimeline.rs b/components/script/dom/animations/viewtimeline.rs
+index 6ecac0f5d6..b0e1ad5361 100644
+--- a/components/script/dom/animations/viewtimeline.rs
++++ b/components/script/dom/animations/viewtimeline.rs
+@@ -8,16 +8,20 @@ use cssparser::Parser;
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::rust::HandleObject;
++use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::error::{Error, Fallible};
+ use script_bindings::inheritance::Castable;
+ use script_bindings::num::Finite;
+-use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
++use script_bindings::reflector::{
++    reflect_weak_referenceable_dom_object, reflect_weak_referenceable_dom_object_with_proto,
++};
+ use script_bindings::root::{Dom, DomRoot};
+ use style::parser::Parse;
++use style::selector_parser::PseudoElement;
+ use style::stylesheets::CssRuleType;
+ use style::values::computed::{
+-    LengthPercentageOrAuto as ComputedLengthPercentageOrAuto, ViewTimelineInset,
++    LengthPercentageOrAuto as ComputedLengthPercentageOrAuto, ScrollAxis, ViewTimelineInset,
+ };
+ use style::values::specified::{
+     LengthPercentageOrAuto, ViewTimelineInset as SpecifiedViewTimelineInset,
+@@ -26,6 +30,7 @@ use style_traits::ParsingMode;
+ 
+ use super::animationrange::parse_offset;
+ use super::scrolltimeline::{ScrollTimeline, TimelineSource};
++use crate::conversions::Convert;
+ use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
+ use crate::dom::bindings::codegen::Bindings::CSSKeywordValueBinding::CSSKeywordValueMethods;
+ use crate::dom::bindings::codegen::Bindings::ViewTimelineBinding::{
+@@ -35,6 +40,7 @@ use crate::dom::bindings::codegen::UnionTypes::{
+     CSSNumericValueOrCSSKeywordValue, StringOrCSSNumericValueOrCSSKeywordValueSequence,
+ };
+ use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::node::NodeTraits;
+ use crate::dom::types::{CSSNumericValue, CSSUnitValue, Element};
+ use crate::dom::window::Window;
+ 
+@@ -44,16 +50,52 @@ pub(crate) struct ViewTimeline {
+     scroll_timeline: ScrollTimeline,
+     subject: Dom<Element>,
+     #[no_trace]
+-    inset: ViewTimelineInset,
++    pseudo: Option<PseudoElement>,
++    #[no_trace]
++    inset: DomRefCell<ViewTimelineInset>,
+ }
+ 
+ impl ViewTimeline {
+-    pub(super) fn subject(&self) -> DomRoot<Element> {
+-        self.subject.as_rooted()
++    /// Create a timeline for `view-timeline-name` or for a `view()` function.
++    /// <https://drafts.csswg.org/scroll-animations-1/#view-notation>
++    pub(crate) fn new_for_style(
++        cx: &mut JSContext,
++        subject: &Element,
++        pseudo: Option<PseudoElement>,
++        axis: ScrollAxis,
++        inset: ViewTimelineInset,
++    ) -> DomRoot<Self> {
++        let window = subject.owner_window();
++        let timeline = reflect_weak_referenceable_dom_object(
++            cx,
++            Rc::new(Self {
++                scroll_timeline: ScrollTimeline::new_inherited(
++                    TimelineSource::Nearest(Dom::from_ref(subject)),
++                    pseudo,
++                    axis.convert(),
++                ),
++                subject: Dom::from_ref(subject),
++                pseudo,
++                inset: DomRefCell::new(inset),
++            }),
++            &*window,
++        );
++        timeline
++            .upcast::<ScrollTimeline>()
++            .attach_to_document(&window.Document());
++        timeline
++    }
++
++    pub(crate) fn set_inset(&self, inset: ViewTimelineInset) {
++        *self.inset.borrow_mut() = inset;
++    }
++
++    pub(super) fn subject_node(&self) -> (DomRoot<Element>, Option<PseudoElement>) {
++        (self.subject.as_rooted(), self.pseudo)
+     }
+ 
+     pub(super) fn inset(&self) -> ViewTimelineInset {
+-        self.inset.clone()
++        self.inset.borrow().clone()
+     }
+ 
+     /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-viewtimeline>
+@@ -132,10 +174,12 @@ impl ViewTimelineMethods<crate::DomTypeHolder> for ViewTimeline {
+             Rc::new(Self {
+                 scroll_timeline: ScrollTimeline::new_inherited(
+                     TimelineSource::Nearest(options.subject.clone()),
++                    None,
+                     options.axis,
+                 ),
+                 subject: options.subject.clone(),
+-                inset,
++                pseudo: None,
++                inset: DomRefCell::new(inset),
+             }),
+             window,
+             proto,
+@@ -148,7 +192,7 @@ impl ViewTimelineMethods<crate::DomTypeHolder> for ViewTimeline {
+ 
+     /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-subject>
+     fn Subject(&self) -> DomRoot<Element> {
+-        self.subject()
++        self.subject.as_rooted()
+     }
+ 
+     /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-startoffset>
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index de76248b69..e04007c39a 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -45,7 +45,7 @@ use style::properties::longhands::animation_composition::computed_value::single_
+ use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use style::properties::{LonghandId, PropertyDeclarationId};
+ use style::selector_parser::PseudoElement;
+-use style::values::computed::TimingFunction;
++use style::values::computed::{AnimationTimeline as StyleTimeline, TimingFunction};
+ use style::values::generics::easing::TimingKeyword;
+ use stylo_atoms::Atom;
+ use timers::TimerId;
+@@ -56,6 +56,7 @@ use crate::dom::animation::{
+ };
+ use crate::dom::animationeffect::{SpecifiedTimingProperties, StyleEventAction, StyleEventPhase};
+ use crate::dom::animationevent::AnimationEvent;
++use crate::dom::animationrange::RangeBoundary;
+ use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
+ use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
+ use crate::dom::bindings::codegen::Bindings::TransitionEventBinding::TransitionEventInit;
+@@ -68,6 +69,9 @@ use crate::dom::bindings::weakref::DOMTracker;
+ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::keyframeeffect::Keyframe;
++use crate::dom::namedtimeline::{
++    NamedTimeline, NamedTimelineKind, NamedTimelines, ResolvedTimeline,
++};
+ use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+ use crate::dom::svg::svgelement::SVGElement;
+@@ -75,7 +79,7 @@ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::transitionevent::TransitionEvent;
+ use crate::dom::types::{
+     Animation as WebAnimation, CSSAnimation, CSSTransition, Document, Element, KeyframeEffect,
+-    ScrollTimeline,
++    ScrollTimeline, ViewTimeline,
+ };
+ use crate::dom::window::Window;
+ use crate::event_loop::script_thread::with_script_thread;
+@@ -100,6 +104,9 @@ pub(crate) struct AnimationManager {
+     /// Every scroll and view progress timeline that is updated along with this document.
+     scroll_timelines: DOMTracker<ScrollTimeline>,
+ 
++    /// The objects for the named timelines that CSS animations are attached to.
++    named_timelines: DomRefCell<Vec<NamedTimeline>>,
++
+     /// Lazily allocated while script-triggered playback needs a frame.
+     web_animations: DomRefCell<Option<Box<IndexSet<Dom<WebAnimation>>>>>,
+ 
+@@ -208,6 +215,12 @@ impl StyleAnimation {
+                     ))
+                 })
+                 .collect(),
++            timeline: animation.timeline.clone(),
++            range: (
++                animation.range_start.0.clone(),
++                animation.range_end.0.clone(),
++            ),
++            has_started: animation.has_started,
+         }
+     }
+ 
+@@ -246,10 +259,19 @@ impl StyleAnimation {
+                     )
+                 })
+                 .collect(),
++            timeline: StyleTimeline::auto(),
++            range: (RangeBoundary::Start.normal(), RangeBoundary::End.normal()),
++            has_started: true,
+         }
+     }
+ }
+ 
++/// The named timelines of a document, only collected if an animation uses any.
++#[derive(Default)]
++struct TimelineResolver {
++    definitions: Option<NamedTimelines>,
++}
++
+ impl AnimationManager {
+     pub(crate) fn new() -> Self {
+         AnimationManager {
+@@ -257,6 +279,7 @@ impl AnimationManager {
+             animating_images: Default::default(),
+             has_running_animations: Cell::new(false),
+             scroll_timelines: DOMTracker::new(),
++            named_timelines: Default::default(),
+             web_animations: Default::default(),
+             replacement_targets: Default::default(),
+             style_objects: Default::default(),
+@@ -319,6 +342,7 @@ impl AnimationManager {
+         *self.web_animations.borrow_mut() = None;
+         *self.replacement_targets.borrow_mut() = None;
+         *self.style_objects.borrow_mut() = None;
++        self.named_timelines.borrow_mut().clear();
+         self.animating_images.write().node_to_state_map.clear();
+         self.rooted_animation_nodes.borrow_mut().clear();
+         self.rooted_image_nodes.borrow_mut().clear();
+@@ -492,10 +516,18 @@ impl AnimationManager {
+     ///  - Collect pending events for any animations that changed state.
+     ///  - Root any nodes with newly animating images
+     ///  - Schedule an image update for newly animating images
+-    pub(crate) fn do_post_reflow_update(&self, cx: &mut JSContext, window: &Window, now: f64) {
++    ///
++    /// Returns true if the timelines of any animations changed, which requires new styles.
++    pub(crate) fn do_post_reflow_update(
++        &self,
++        cx: &mut JSContext,
++        window: &Window,
++        now: f64,
++    ) -> bool {
+         let mut sets = self.sets.sets.write();
+         let pipeline_id = window.pipeline_id();
+         let mut changes = Vec::new();
++        let mut attached = Vec::new();
+         let has_objects = self.style_objects.borrow().is_some();
+         let mut have_running_animations = false;
+         let mut rooted_nodes = self.rooted_animation_nodes.borrow_mut();
+@@ -550,6 +582,11 @@ impl AnimationManager {
+             if has_objects {
+                 self.collect_style_changes(set, &mut changes);
+             }
++            if let Some(node) = rooted_nodes.get(&NoTrace(key.clone())) &&
++                let Some(element) = node.downcast::<Element>()
++            {
++                self.collect_progress_animations(element, key.pseudo_element, set, &mut attached);
++            }
+             self.handle_canceled_animations(key, set, now, pipeline_id);
+             self.handle_new_animations(key, set, now, pipeline_id);
+             have_running_animations = have_running_animations || set.needs_animation_ticks();
+@@ -577,13 +614,180 @@ impl AnimationManager {
+             self.maybe_schedule_image_animation_update(window, now);
+         }
+         drop(sets);
++
++        let mut resolver = TimelineResolver::default();
++        let mut changed_timelines = !attached.is_empty();
+         for (object, style) in changes {
+-            if let Some(style) = style {
+-                object.update_from_style(cx, style);
+-            } else {
++            let Some(style) = style else {
+                 object.canceled_by_style(cx);
++                continue;
++            };
++            let timeline = object
++                .style_timeline()
++                .filter(|(_, _, previous)| *previous != style.timeline)
++                .map(|(element, pseudo, _)| {
++                    self.resolve_timeline(cx, &mut resolver, &element, pseudo, &style.timeline)
++                });
++            // The effect is not a part of the styles until script has sampled it.
++            changed_timelines |= timeline.is_some() || object.has_progress_based_timeline();
++            object.update_from_style(cx, style, timeline);
++        }
++        for (target, pseudo, style) in attached {
++            let timeline =
++                self.resolve_timeline(cx, &mut resolver, &target, pseudo, &style.timeline);
++            let paused = style.paused_at.is_some();
++            let animation = self.reflect_style_animation(cx, &target, pseudo, style);
++            animation.set_style_timeline(cx, timeline);
++            if paused {
++                animation.pause_from_style(cx);
++            }
++        }
++        changed_timelines | self.update_named_timelines(cx, resolver)
++    }
++
++    /// The Web Animations clock samples every CSS animation that does not use the document
++    /// timeline. Reflect these even if script has not observed them.
++    fn collect_progress_animations(
++        &self,
++        target: &Element,
++        pseudo: Option<PseudoElement>,
++        set: &mut ElementAnimationSet,
++        pending: &mut Vec<(DomRoot<Element>, Option<PseudoElement>, StyleAnimation)>,
++    ) {
++        for (index, animation) in set.animations.iter_mut().enumerate() {
++            if animation.script_exposed ||
++                animation.timeline.is_auto() ||
++                animation.state == AnimationState::Canceled
++            {
++                continue;
++            }
++            self.ensure_style_id(&mut animation.script_id);
++            animation.script_exposed = true;
++            animation.script_effect = true;
++            pending.push((
++                DomRoot::from_ref(target),
++                pseudo,
++                StyleAnimation::from_animation(animation, index),
++            ));
++        }
++    }
++
++    /// <https://drafts.csswg.org/css-animations-2/#animation-timeline>
++    fn resolve_timeline(
++        &self,
++        cx: &mut JSContext,
++        resolver: &mut TimelineResolver,
++        element: &Element,
++        pseudo: Option<PseudoElement>,
++        timeline: &StyleTimeline,
++    ) -> ResolvedTimeline {
++        let name = match timeline {
++            StyleTimeline::Auto => return ResolvedTimeline::Document,
++            StyleTimeline::Timeline(name) if name.value.is_none() => {
++                return ResolvedTimeline::None;
++            },
++            StyleTimeline::Timeline(name) => name,
++            StyleTimeline::Scroll(function) => {
++                return ResolvedTimeline::Progress(ScrollTimeline::new_for_function(
++                    cx, element, pseudo, function,
++                ));
++            },
++            StyleTimeline::View(function) => {
++                return ResolvedTimeline::Progress(DomRoot::upcast(ViewTimeline::new_for_style(
++                    cx,
++                    element,
++                    pseudo,
++                    function.axis,
++                    function.inset.clone(),
++                )));
++            },
++        };
++        let definition = resolver
++            .definitions
++            .get_or_insert_with(|| NamedTimelines::collect(cx.no_gc(), &element.owner_document()))
++            .find(cx.no_gc(), element, pseudo, name)
++            .cloned();
++        let Some(definition) = definition else {
++            return ResolvedTimeline::Unresolved;
++        };
++        let existing = self
++            .named_timelines
++            .borrow()
++            .iter()
++            .find(|entry| entry.matches(&definition))
++            .map(|entry| entry.timeline.as_rooted());
++        let timeline = match (existing, &definition.kind) {
++            (Some(timeline), kind) => {
++                timeline.set_axis(definition.axis);
++                if let NamedTimelineKind::View(inset) = kind &&
++                    let Some(timeline) = timeline.downcast::<ViewTimeline>()
++                {
++                    timeline.set_inset(inset.clone());
++                }
++                return ResolvedTimeline::Progress(timeline);
++            },
++            (None, NamedTimelineKind::Scroll) => ScrollTimeline::new_named(
++                cx,
++                &definition.element,
++                definition.pseudo,
++                definition.axis,
++            ),
++            (None, NamedTimelineKind::View(inset)) => DomRoot::upcast(ViewTimeline::new_for_style(
++                cx,
++                &definition.element,
++                definition.pseudo,
++                definition.axis,
++                inset.clone(),
++            )),
++        };
++        self.named_timelines
++            .safe_borrow_mut(cx.no_gc())
++            .push(NamedTimeline {
++                element: Dom::from_ref(&*definition.element),
++                pseudo: definition.pseudo,
++                name: definition.name,
++                is_view: matches!(definition.kind, NamedTimelineKind::View(_)),
++                timeline: Dom::from_ref(&*timeline),
++            });
++        ResolvedTimeline::Progress(timeline)
++    }
++
++    /// A change to any element can affect which timeline a name refers to.
++    fn update_named_timelines(&self, cx: &mut JSContext, mut resolver: TimelineResolver) -> bool {
++        let named: Vec<_> = self
++            .style_objects
++            .borrow()
++            .iter()
++            .flat_map(|objects| objects.values())
++            .filter_map(|animation| {
++                let (element, pseudo, timeline) = animation.style_timeline()?;
++                matches!(&timeline, StyleTimeline::Timeline(name) if !name.value.is_none())
++                    .then(|| (animation.as_rooted(), element, pseudo, timeline))
++            })
++            .collect();
++        let mut changed = false;
++        for (animation, element, pseudo, timeline) in &named {
++            let resolved = self.resolve_timeline(cx, &mut resolver, element, *pseudo, timeline);
++            let is_current = match &resolved {
++                ResolvedTimeline::Progress(timeline) => animation.is_attached_to(timeline.upcast()),
++                _ => animation.timeline().is_none(),
++            };
++            if !is_current {
++                changed = true;
++                animation.set_style_timeline(cx, resolved);
+             }
+         }
++        if self.named_timelines.borrow().is_empty() {
++            return changed;
++        }
++        self.named_timelines
++            .safe_borrow_mut(cx.no_gc())
++            .retain(|entry| {
++                named
++                    .iter()
++                    .any(|(animation, ..)| animation.is_attached_to(entry.timeline.upcast()))
++            });
++        changed
+     }
+ 
+     fn collect_style_changes(
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 60f17717af..e9bb4303d9 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -6401,10 +6401,11 @@ impl Document {
+         &self.animation_manager
+     }
+ 
+-    pub(crate) fn update_animations_post_reflow(&self, cx: &mut JSContext) {
++    /// Returns true if styles have to be updated once more.
++    pub(crate) fn update_animations_post_reflow(&self, cx: &mut JSContext) -> bool {
+         let current_timeline_value = self.current_animation_timeline_value();
+         self.animation_manager
+-            .do_post_reflow_update(cx, &self.window, current_timeline_value);
++            .do_post_reflow_update(cx, &self.window, current_timeline_value)
+     }
+ 
+     pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 87150421fe..c7b4010d44 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -53,9 +53,11 @@ use selectors::parser::SelectorList;
+ use selectors::sink::Push;
+ use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+ use servo_url::ServoUrl;
++use smallvec::SmallVec;
+ use style::applicable_declarations::ApplicableDeclarationBlock;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_integer, parse_unsigned_integer};
+ use style::context::QuirksMode;
++use style::dom::OpaqueNode;
+ use style::invalidation::element::element_wrapper::ElementSnapshot;
+ use style::invalidation::element::restyle_hints::RestyleHint;
+ use style::properties::longhands::{
+@@ -66,7 +68,9 @@ use style::properties::{
+     parse_style_attribute,
+ };
+ use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
+-use style::selector_parser::{RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
++use style::selector_parser::{
++    PseudoElement, RestyleDamage, SelectorImpl, SelectorParser, Snapshot,
++};
+ use style::servo::selector_parser::SnapshotFlags;
+ use style::shared_lock::Locked;
+ use style::str::string_as_ascii_lowercase;
+@@ -1221,6 +1225,43 @@ impl Element {
+             .map_or(Zoom::ONE, |style| style.effective_zoom)
+     }
+ 
++    /// Visit the style of the element and of its eagerly resolved pseudo-elements after
++    /// the most recent layout.
++    pub(crate) fn for_each_eager_style(
++        &self,
++        mut callback: impl FnMut(Option<PseudoElement>, &ServoArc<ComputedValues>),
++    ) {
++        let style_data = self.style_data.borrow();
++        let Some(data) = style_data.as_ref().map(|data| data.element_data.borrow()) else {
++            return;
++        };
++        let Some(primary) = data.styles.get_primary() else {
++            return;
++        };
++        callback(None, primary);
++        for (index, style) in data.styles.pseudos.as_array().iter().enumerate() {
++            if let Some(style) = style {
++                callback(Some(PseudoElement::from_eager_index(index)), style);
++            }
++        }
++    }
++
++    /// The tree that a tree-scoped name in the style of this element belongs to, followed
++    /// by the trees which contain it. The document tree is `None`.
++    /// <https://drafts.csswg.org/css-shadow-1/#shadow-names>
++    #[expect(unsafe_code)]
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn tree_scopes(&self, level: CascadeLevel) -> SmallVec<[Option<OpaqueNode>; 1]> {
++        // SAFETY: The element is not rooted here, but the reference to self keeps it alive.
++        let element = Dom::from_ref(self);
++        with_layout_state(|| {
++            let element: LayoutDom<'_, _> = unsafe { element.to_layout() };
++            crate::layout_dom::ServoLayoutElement::from(element)
++                .anchor_tree_scopes(level)
++                .collect()
++        })
++    }
++
+     pub(crate) fn is_styled(&self) -> bool {
+         self.style_data.borrow().is_some()
+     }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index a9b4472ec0..7da2376643 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3008,6 +3008,7 @@ impl Window {
+ 
+         let restyle_reason = document.restyle_reason(cx.no_gc());
+         document.clear_restyle_reasons();
++        let is_query = matches!(reflow_goal, ReflowGoal::LayoutQuery(_));
+         let restyle = if restyle_reason.needs_restyle() {
+             debug!("Invalidating layout cache due to reflow condition {restyle_reason:?}",);
+             // Invalidate any existing cached layout values.
+@@ -3148,7 +3149,14 @@ impl Window {
+             document.update_embeds_post_reflow(cx);
+         }
+ 
+-        document.update_animations_post_reflow(cx);
++        // A query in the same task observes the effects at the current time of a timeline
++        // that they have just been attached to. The timeline is not sampled again.
++        if document.update_animations_post_reflow(cx) &&
++            is_query &&
++            document.restyle_reason(cx.no_gc()).needs_restyle()
++        {
++            self.reflow_for_non_flushing_update_the_rendering_queries(cx);
++        }
+ 
+         for scroll_id in reflow_result.resnapped_scroll_nodes {
+             document
+@@ -3697,8 +3705,9 @@ impl Window {
+     pub(crate) fn scroll_timeline_geometry_query_without_reflow(
+         &self,
+         source: &Node,
++        source_pseudo: Option<PseudoElement>,
+         source_is_root: bool,
+-        subject: Option<&Node>,
++        subject: Option<(&Node, Option<PseudoElement>)>,
+     ) -> Option<ScrollTimelineGeometry> {
+         let layout = self.layout.borrow();
+         layout.ensure_stacking_context_tree(
+@@ -3707,9 +3716,9 @@ impl Window {
+             self.scroll_snap_preferences(),
+         );
+         layout.query_scroll_timeline_geometry(
+-            source.to_trusted_node_address(),
++            (source.to_trusted_node_address(), source_pseudo),
+             source_is_root,
+-            subject.map(Node::to_trusted_node_address),
++            subject.map(|(node, pseudo)| (node.to_trusted_node_address(), pseudo)),
+         )
+     }
+ 
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index c555cfced9..1b2d5f867a 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -38,7 +38,7 @@ DOMInterfaces = {
+ 'Animation': {
+     'weakReferenceable': True,
+     'no_gc': ['Persist'],
+-    'cx': ['GetRangeStart', 'SetRangeStart', 'GetRangeEnd', 'SetRangeEnd', 'SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse', 'CommitStyles'],
++    'cx': ['GetTimeline', 'GetRangeStart', 'SetRangeStart', 'GetRangeEnd', 'SetRangeEnd', 'SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse', 'CommitStyles'],
+ },
+ 
+ 'AnimationEffect': {
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 00e866b541..40da152d32 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -546,9 +546,9 @@ pub trait Layout {
+     /// of a view progress timeline has no box.
+     fn query_scroll_timeline_geometry(
+         &self,
+-        source: TrustedNodeAddress,
++        source: (TrustedNodeAddress, Option<PseudoElement>),
+         source_is_root: bool,
+-        subject: Option<TrustedNodeAddress>,
++        subject: Option<(TrustedNodeAddress, Option<PseudoElement>)>,
+     ) -> Option<ScrollTimelineGeometry>;
+     /// Compute an animation's partial effect stack without changing live samples.
+     fn query_animation_commit(
