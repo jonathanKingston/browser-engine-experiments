@@ -59,6 +59,8 @@ The saved pair also lists five other lost pages and six more gains. They gave di
 
 One browser ran out of memory in the first run of each build. `request-cache-no-store.any.worker.html` was open when that happened after the patches. The 18 pages that started shortly before either kill ran twice more on both builds, with the same results on each.
 
+The pair was measured before `workerrequestbody` and the stages it needs landed. The 75 pages that changed ran again on the build of `workerrequestbody` with and without this batch. All 45 gains and the `registration-updateviacache` loss are the same there.
+
 The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
 ## Clients
