@@ -47,6 +47,7 @@ Each entry below was measured against the entry before it, on all 6,376 pages in
 * `leadingfloat` likewise prepares for `linestartspace`. Without it, `css/CSS2/floats-clear/below-float.html` would fail.
 * `quotedepth` also gained 33 page passes and lost none on 1,418 pages in `css-content`, `css-contain`, `css-counter-styles` and `css-lists`.
 * `inlineblockarea` loses `position-absolute-in-inline-001`, `position-absolute-dynamic-relayout-005` and `-006` in `css-position`. `splitinlineabspos` wins them back and gains 12 more pages there.
+* `inlineblockarea` doesn't add the area of the inline box to the scrollable overflow. Chromium 159 does, so a relatively positioned block gives a taller `scrollHeight` inside of a `span` than without it. `css-overflow/scrollable-overflow-relative-positioned-block-in-inline.html` wants the same height.
 * `floatnegativemargin` comes last and nothing depends on it. `floats-wrap-bfc-with-margin-001` and `-001a` want a box moved below a float when its negative margin is bigger than the space beside the float. The tentative `-006` and `-007` want such a box to stay beside it. Chromium 159 passes the first two and fails the others. No rule passes all four.
 * `positivedescender` only affects fonts loaded through FreeType, on Linux and Android.
 
@@ -68,4 +69,13 @@ These also happen without these entries. Only the first one is fixed here.
 
 ## The whole stack
 
-All entries together were also built on the series through `zoomtypedom`. On `css/CSS2` they take that build from 6,127 page passes to 6,229, with only the losses listed above. The 156 `zoom` pages keep their results. On 800 generated pages, changed from script and compared with a fresh layout, two are stale. Both are also stale without these entries.
+All entries together were also built on the series through `querytransition`, and compared with that series without them.
+
+| Pages | Before | After |
+|---|---:|---:|
+| `css/CSS2` (6,376) | 6,128 | 6,229 |
+| `css/css-position` (415) | 302 | 316 |
+| Anchor positioning, multicol and overflow (2,360) | 1,522 | 1,526 |
+| Other modules the changes touch (12,474) | 9,839 | 9,929 |
+
+The losses are those listed above, and pages that pass again when repeated. On generated pages, changed from script and compared with a fresh layout, every stale one is also stale without these entries.
