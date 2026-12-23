@@ -1,0 +1,212 @@
+Subject: [PATCH] servo: Look in the cache for static routes with a cache source
+
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index a2493bb688b2f86c8b2dd6bb5bdc7c6d17dca14f..1c54c2aac128b6b134c088c1cb79ef199465f574 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -392,21 +392,19 @@ pub(crate) async fn handle_fetch(
+         .read()
+         .router_source(request, controller)
+         .cloned();
+-    match source {
+-        // If source is "network": Return timingInfo.
+-        Some(RouterSource::Network) => return None,
+-        // TODO: look in the cache.
+-        Some(
+-            RouterSource::Cache { .. } |
+-            RouterSource::RaceNetworkAndFetchHandler |
+-            RouterSource::FetchEvent,
+-        ) |
+-        None => {},
++
++    // If source is "network": Return timingInfo.
++    if source == Some(RouterSource::Network) {
++        return None;
+     }
+ 
++    // Else if source is "cache", or source["cacheName"] exists, then:
++    // Note: the worker looks in the cache.
++    let is_cache = matches!(source, Some(RouterSource::Cache { .. }));
++
+     // Note: the first steps of Create Fetch Event and Dispatch return null if activeWorker’s
+     // set of event types to handle does not contain fetch.
+-    if !controller.worker.handles_fetch {
++    if !controller.worker.handles_fetch && !is_cache {
+         return None;
+     }
+ 
+@@ -415,8 +413,8 @@ pub(crate) async fn handle_fetch(
+         request.method == Method::GET)
+         .then(|| NetworkRace::start(request, context));
+ 
+-    // Note: a race resolves preloadResponse with undefined.
+-    let navigation_preload = if race.is_none() {
++    // Note: a race resolves preloadResponse with undefined, and the cache has no use for it.
++    let navigation_preload = if race.is_none() && !is_cache {
+         navigation_preload_request(request, controller, context)
+             .and_then(|request| start_navigation_preload(request, context))
+     } else {
+@@ -445,6 +443,7 @@ pub(crate) async fn handle_fetch(
+             request: Box::new(request_for_service_worker(request)),
+             client_id,
+             resulting_client_id: request.reserved_client_id,
++            router_source: source,
+             navigation_preload,
+             response_sender,
+         })
+diff --git a/components/script/dom/serviceworker/cachestorage.rs b/components/script/dom/serviceworker/cachestorage.rs
+index 59ec21f7ef21f31e0279c5baa6f0d9d5dbb3943a..45ab503c878b1e40f6a582cfd17a778655a0c2f5 100644
+--- a/components/script/dom/serviceworker/cachestorage.rs
++++ b/components/script/dom/serviceworker/cachestorage.rs
+@@ -4,9 +4,13 @@
+ 
+ use std::cell::RefCell;
+ use std::collections::VecDeque;
++use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
++use net_traits::request::RequestBuilder;
++use net_traits::response::ResponseBody;
++use net_traits::service_workers::{ServiceWorkerFetchResponse, ServiceWorkerResponseBody};
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ use script_bindings::root::DomRoot;
+ use servo_base::generic_channel::{GenericCallback, GenericSend};
+@@ -261,6 +265,67 @@ fn relevant_name_to_cache_map(
+     Ok(proxy_map)
+ }
+ 
++/// The part of <https://w3c.github.io/ServiceWorker/#handle-fetch> for a static route with
++/// "cache" as its source. The fetch goes to the network if there is no match.
++pub(crate) fn respond_from_cache(
++    global: &GlobalScope,
++    cache_name: Option<String>,
++    request: Box<RequestBuilder>,
++    response_sender: Arc<GenericCallback<ServiceWorkerFetchResponse>>,
++) {
++    let fall_back = |response_sender: &GenericCallback<_>| {
++        let _ = response_sender.send(ServiceWorkerFetchResponse::Fallback);
++    };
++
++    // Let caches be the result of running obtain a local storage bottle map with environment
++    // and "caches".
++    let origin = global.origin().immutable().clone();
++    let Ok(proxy) = relevant_name_to_cache_map(global, origin.clone()) else {
++        return fall_back(&response_sender);
++    };
++
++    let sender = response_sender.clone();
++    let callback = GenericCallback::new(move |message| {
++        let response = match message {
++            // Let requestResponse be the first element of requestResponses.
++            // Return response.
++            // Note: net does the cross-origin resource policy check.
++            Ok(CacheStorageThreadResponse::MatchCachesResult(Some(response))) => {
++                let body = match &*response.actual_response().body.lock() {
++                    ResponseBody::Done(body) => body.clone(),
++                    ResponseBody::Empty | ResponseBody::Receiving(_) => Vec::new(),
++                };
++                ServiceWorkerFetchResponse::new(
++                    *response,
++                    ServiceWorkerResponseBody::Complete(body),
++                )
++            },
++            // Return timingInfo.
++            _ => ServiceWorkerFetchResponse::Fallback,
++        };
++        let _ = sender.send(response);
++    });
++
++    // For each cacheName → cache of caches: Let requestResponses be the result of running Query
++    // Cache with request, a new CacheQueryOptions, and cache.
++    let is_sent = callback.is_ok_and(|callback| {
++        global
++            .storage_threads()
++            .send(CacheStorageThreadMessage::MatchCaches {
++                cache_name,
++                request,
++                options: Default::default(),
++                callback,
++                proxy,
++                origin,
++            })
++            .is_ok()
++    });
++    if !is_sent {
++        fall_back(&response_sender);
++    }
++}
++
+ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+     /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+     fn Match(
+diff --git a/components/script/dom/serviceworker/fetchevent.rs b/components/script/dom/serviceworker/fetchevent.rs
+index 90f7b5e1f0a5fc862713c692803d2d5c16b1c00d..5a7e507f4b12640d9bd6312148a7d186bb7539d4 100644
+--- a/components/script/dom/serviceworker/fetchevent.rs
++++ b/components/script/dom/serviceworker/fetchevent.rs
+@@ -13,7 +13,7 @@ use js::realm::CurrentRealm;
+ use js::rust::{HandleObject, HandleValue};
+ use net_traits::request::{RequestBuilder, RequestId};
+ use net_traits::service_workers::{
+-    ServiceWorkerBodyRequest, ServiceWorkerFetch, ServiceWorkerFetchResponse,
++    RouterSource, ServiceWorkerBodyRequest, ServiceWorkerFetch, ServiceWorkerFetchResponse,
+     ServiceWorkerResponseBody,
+ };
+ use net_traits::{
+@@ -53,6 +53,7 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+ use crate::dom::readablestream::ReadableStream;
+ use crate::dom::request::Request;
+ use crate::dom::response::Response;
++use crate::dom::serviceworker::cachestorage::respond_from_cache;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ use crate::dom::stream::readablestreamdefaultreader::{ReadRequest, ReadableStreamDefaultReader};
+ use crate::fetch::fetch::FetchCallState;
+@@ -67,6 +68,7 @@ pub(crate) struct FetchForWorker {
+     request: Box<RequestBuilder>,
+     client_id: Option<ServiceWorkerClientId>,
+     resulting_client_id: Option<ServiceWorkerClientId>,
++    router_source: Option<RouterSource>,
+     navigation_preload: Option<GenericCallback<GenericCallback<FetchResponseMsg>>>,
+     /// The service worker manager has a weak reference, so that it can answer if the
+     /// worker thread panics, since that does not drop anything that script owns.
+@@ -86,6 +88,7 @@ impl From<ServiceWorkerFetch> for FetchForWorker {
+             request: fetch.request,
+             client_id: fetch.client_id,
+             resulting_client_id: fetch.resulting_client_id,
++            router_source: fetch.router_source,
+             navigation_preload: fetch.navigation_preload,
+             response_sender: Arc::new(fetch.response_sender),
+         }
+@@ -211,9 +214,18 @@ impl FetchEvent {
+             request,
+             client_id,
+             resulting_client_id,
++            router_source,
+             navigation_preload,
+             response_sender,
+         } = fetch;
++
++        if let Some(RouterSource::Cache { cache_name }) = router_source {
++            // Note: this is not an event, but the manager waits for the end of one.
++            respond_from_cache(global, cache_name, request, response_sender);
++            worker.extendable_event_done(ExtendableEventKind::Other, true);
++            return;
++        }
++
+         let url = request.url.url();
+ 
+         // Let e be the result of creating an event with FetchEvent.
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index ff294957f33ddc559f23ec8e4b9f8fdd9f41c9e9..7af5cc5a4025a90bcfeaf7542493f79bb0b7c04e 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -157,6 +157,9 @@ pub struct ServiceWorkerFetch {
+     pub client_id: Option<ServiceWorkerClientId>,
+     /// <https://w3c.github.io/ServiceWorker/#fetch-event-resultingclientid>
+     pub resulting_client_id: Option<ServiceWorkerClientId>,
++    /// The source of the router rule that matched the request. The worker only looks in the
++    /// cache if that is the source, and does not dispatch an event.
++    pub router_source: Option<RouterSource>,
+     /// The response to the navigation preload request, if there is one. The worker sends the
+     /// callback that receives it. The request is canceled if this is dropped without that.
+     pub navigation_preload: Option<GenericCallback<GenericCallback<FetchResponseMsg>>>,
