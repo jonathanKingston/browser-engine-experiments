@@ -1,0 +1,607 @@
+Subject: [PATCH] servo: Add window.find()
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index d4982571a951eb2418e8b6fef4289efdd0558eeb..b08b4a244fbe802d0a483199ffa4c99e4db6a18d 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -538,6 +538,8 @@ pub struct Preferences {
+     pub dom_webxr_openxr_enabled: bool,
+     pub dom_webxr_sessionavailable: bool,
+     pub dom_webxr_unsafe_assume_user_intent: bool,
++    // feature: window.find() | | Web/API/Window/find
++    pub dom_window_find_enabled: bool,
+     pub dom_worklet_enabled: bool,
+     pub dom_worklet_blockingsleep_enabled: bool,
+     pub dom_worklet_testing_enabled: bool,
+@@ -861,6 +863,7 @@ impl Preferences {
+             dom_webxr_sessionavailable: false,
+             dom_webxr_test: false,
+             dom_webxr_unsafe_assume_user_intent: false,
++            dom_window_find_enabled: false,
+             dom_worklet_blockingsleep_enabled: false,
+             dom_worklet_enabled: false,
+             dom_worklet_testing_enabled: false,
+diff --git a/components/script/dom/document/mod.rs b/components/script/dom/document/mod.rs
+index 4ae2ea38ba1da1d531dc2926a286775c00523c62..1b66bf8c6c178978373878e80d8153ab9a7bd17e 100644
+--- a/components/script/dom/document/mod.rs
++++ b/components/script/dom/document/mod.rs
+@@ -21,6 +21,7 @@ pub(crate) mod fragmentdirective;
+ mod iframe_collection;
+ mod interactive_element_command;
+ pub(crate) mod textdirective;
++pub(crate) mod textsearch;
+ mod tree_ordered_index_map;
+ pub(crate) mod visibilitystateentry;
+ pub(crate) mod websocket;
+diff --git a/components/script/dom/document/textsearch.rs b/components/script/dom/document/textsearch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..92a2cfc4f83abce072f81c61b371b1c6fcb25a63
+--- /dev/null
++++ b/components/script/dom/document/textsearch.rs
+@@ -0,0 +1,369 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Finding text in a document, for `window.find()`.
++
++use html5ever::local_name;
++use js::context::NoGC;
++use rustc_hash::FxHashMap;
++use script_bindings::dom::UnrootedDom;
++use script_bindings::inheritance::Castable;
++use servo_base::text::Utf32CodeUnitsOrNodeOffset;
++use style::computed_values::visibility::T as Visibility;
++use style::values::computed::ContentVisibility;
++use style::values::specified::box_::DisplayOutside;
++
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::characterdata::CharacterData;
++use crate::dom::document::Document;
++use crate::dom::element::Element;
++use crate::dom::iterators::PrePostIteration;
++use crate::dom::node::{Node, NodeTraits};
++use crate::dom::selection_range::RootedSelectionBoundary;
++use crate::dom::text::Text;
++
++/// Separates the text of two blocks. White space is collapsed to U+0020, so no search string
++/// contains this.
++const BLOCK_BOUNDARY: char = '\n';
++
++/// The options of `window.find()` that change which text matches.
++#[derive(Clone, Copy)]
++pub(crate) struct TextSearchOptions {
++    pub(crate) case_sensitive: bool,
++    pub(crate) backwards: bool,
++    pub(crate) wrap_around: bool,
++    pub(crate) whole_word: bool,
++}
++
++/// The text of a document that a search can match, in flat tree order. Making this takes most of
++/// the time of a search, so a window keeps it until the next restyle.
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct SearchableText {
++    /// The text after collapsing white space.
++    characters: Vec<char>,
++    /// For each character, the index of its node in `nodes` and its offset there, in code points.
++    sources: Vec<(u32, u32)>,
++    nodes: Vec<Dom<Text>>,
++    /// The index in `nodes` of each node, by its address.
++    node_indices: FxHashMap<usize, u32>,
++}
++
++/// An element whose contents are being added.
++struct OpenElement {
++    /// Whether a search can match text directly inside the element.
++    is_searchable: bool,
++    is_block: bool,
++}
++
++impl SearchableText {
++    /// Get the text below `root`. Style must be up to date.
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(crate) fn new(root: &Node, no_gc: &NoGC) -> Self {
++        let mut text = Self::default();
++        let mut open: Vec<OpenElement> = Vec::new();
++        let mut traversal = root.following_flat_tree_nodes_unrooted(no_gc);
++        let mut skip_subtree = false;
++        loop {
++            let next = if skip_subtree {
++                traversal.next_skipping_subtree()
++            } else {
++                traversal.next()
++            };
++            skip_subtree = false;
++            match next {
++                Some(PrePostIteration::Enter(node)) => {
++                    let Some(element) = node.downcast::<Element>() else {
++                        // The selection cannot be in a user agent widget.
++                        if open.last().is_some_and(|parent| parent.is_searchable) &&
++                            !node.is_in_ua_widget() &&
++                            let Some(text_node) = node.downcast::<Text>()
++                        {
++                            text.push_text(text_node);
++                        }
++                        continue;
++                    };
++                    let Some(style) = element.style_without_reflow().or_else(|| {
++                        node.owner_window()
++                            .query_element_style(node.to_trusted_node_address(), None)
++                    }) else {
++                        open.push(OpenElement {
++                            is_searchable: false,
++                            is_block: false,
++                        });
++                        skip_subtree = true;
++                        continue;
++                    };
++                    let box_style = style.get_box();
++                    let display = box_style.display;
++                    let hides_contents = display.is_none() ||
++                        (box_style.content_visibility == ContentVisibility::Hidden &&
++                            !display.is_inline_flow() &&
++                            !display.is_contents()) ||
++                        does_not_render_children(element);
++                    let is_block = hides_contents && !display.is_none() ||
++                        !display.is_none() &&
++                            !display.is_contents() &&
++                            !matches!(
++                                display.outside(),
++                                DisplayOutside::Inline | DisplayOutside::InternalRuby
++                            );
++                    open.push(OpenElement {
++                        is_searchable: style.get_inherited_box().visibility ==
++                            Visibility::Visible &&
++                            !node.is_inert_without_reflow(),
++                        is_block,
++                    });
++                    if is_block {
++                        text.push_block_boundary();
++                    }
++                    skip_subtree = hides_contents;
++                },
++                Some(PrePostIteration::Leave(node)) => {
++                    if node.is::<Element>() && open.pop().is_some_and(|element| element.is_block) {
++                        text.push_block_boundary();
++                    }
++                    if &**node == root {
++                        break;
++                    }
++                },
++                None => break,
++            }
++        }
++        text
++    }
++
++    /// Add white space or a block boundary. Both are collapsed into any separator before them.
++    fn push_separator(&mut self, separator: char, source: (u32, u32)) {
++        match self.characters.last_mut() {
++            Some(last) if matches!(*last, ' ' | BLOCK_BOUNDARY) => {
++                if separator == BLOCK_BOUNDARY {
++                    *last = BLOCK_BOUNDARY;
++                }
++            },
++            _ => {
++                self.characters.push(separator);
++                self.sources.push(source);
++            },
++        }
++    }
++
++    fn push_block_boundary(&mut self) {
++        self.push_separator(BLOCK_BOUNDARY, (self.nodes.len() as u32, 0));
++    }
++
++    fn push_text(&mut self, node: &Text) {
++        let index = self.nodes.len() as u32;
++        for (offset, character) in node.upcast::<CharacterData>().data().chars().enumerate() {
++            let source = (index, offset as u32);
++            if character.is_whitespace() {
++                self.push_separator(' ', source);
++            } else if !is_ignored(character) {
++                self.characters.push(character);
++                self.sources.push(source);
++            }
++        }
++        self.nodes.push(Dom::from_ref(node));
++        self.node_indices
++            .insert(address_of(node.upcast::<Node>()), index);
++    }
++
++    /// The index of the first character that is not before a boundary, or `None` if the boundary
++    /// is not in the flat tree.
++    fn index_of(&self, no_gc: &NoGC, boundary: &RootedSelectionBoundary) -> Option<usize> {
++        let index_of_source =
++            |source: (u32, u32)| self.sources.partition_point(|&other| other < source);
++
++        let container = &*boundary.container;
++        if let Some(&node) = self.node_indices.get(&address_of(container)) {
++            return Some(index_of_source((node, boundary.utf32_offset().0)));
++        }
++
++        // Use the first node after the boundary that has searchable text.
++        let child = container
++            .children_unrooted(no_gc)
++            .nth(boundary.offset as usize);
++        let mut traversal = match &child {
++            Some(child) => child.following_flat_tree_nodes_unrooted(no_gc),
++            None => {
++                let mut traversal = container.following_flat_tree_nodes_unrooted(no_gc);
++                traversal.next_skipping_subtree();
++                traversal
++            },
++        };
++        let mut last: Option<UnrootedDom<Node>> = None;
++        for item in &mut traversal {
++            match item {
++                PrePostIteration::Enter(node) => {
++                    if let Some(&index) = self.node_indices.get(&address_of(&node)) {
++                        return Some(index_of_source((index, 0)));
++                    }
++                },
++                PrePostIteration::Leave(node) => last = Some(node),
++            }
++        }
++        // The traversal ends early at a node that is not in the flat tree.
++        last.is_some_and(|last| last.is::<Document>())
++            .then_some(self.characters.len())
++    }
++
++    /// Find the next match after a selection, or the previous one before it.
++    pub(crate) fn find(
++        &self,
++        no_gc: &NoGC,
++        string: &str,
++        selection: Option<(RootedSelectionBoundary, RootedSelectionBoundary)>,
++        options: TextSearchOptions,
++    ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
++        let mut needle: Vec<char> = Vec::new();
++        for character in string.chars() {
++            if !character.is_whitespace() {
++                if !is_ignored(character) {
++                    needle.push(character);
++                }
++            } else if needle.last() != Some(&' ') {
++                needle.push(' ');
++            }
++        }
++        if needle.is_empty() {
++            return None;
++        }
++
++        let length = self.characters.len();
++        let from = selection.and_then(|(start, end)| {
++            self.index_of(no_gc, if options.backwards { &start } else { &end })
++        });
++        let start = match from {
++            Some(from) if options.backwards => self.find_in(0, from, needle.clone(), options),
++            Some(from) => self.find_in(from, length, needle.clone(), options),
++            None => self.find_in(0, length, needle.clone(), options),
++        };
++        let start = start.or_else(|| {
++            (options.wrap_around && from.is_some())
++                .then(|| self.find_in(0, length, needle.clone(), options))
++                .flatten()
++        })?;
++
++        let boundary = |index: usize, end: u32| {
++            let (node, offset) = self.sources[index];
++            RootedSelectionBoundary::new_with_utf32_offset(
++                DomRoot::from_ref(self.nodes[node as usize].upcast::<Node>()),
++                Utf32CodeUnitsOrNodeOffset(offset + end),
++            )
++        };
++        Some((boundary(start, 0), boundary(start + needle.len() - 1, 1)))
++    }
++
++    /// Find the first match between two indices, or the last one if searching backwards, and
++    /// return the index of its start. This is the algorithm of Knuth, Morris and Pratt. Its time
++    /// does not depend on the length of the string, also for text that repeats itself.
++    fn find_in(
++        &self,
++        start: usize,
++        end: usize,
++        mut needle: Vec<char>,
++        options: TextSearchOptions,
++    ) -> Option<usize> {
++        if options.backwards {
++            needle.reverse();
++        }
++        if !options.case_sensitive {
++            needle
++                .iter_mut()
++                .for_each(|character| *character = fold_case(*character));
++        }
++
++        // For each length of a partial match, the length of the longest shorter one that is a
++        // suffix of it.
++        let mut fallbacks = vec![0; needle.len()];
++        let mut matched = 0;
++        for index in 1..needle.len() {
++            while matched > 0 && needle[index] != needle[matched] {
++                matched = fallbacks[matched - 1];
++            }
++            if needle[index] == needle[matched] {
++                matched += 1;
++            }
++            fallbacks[index] = matched;
++        }
++
++        let mut matched = 0;
++        for step in 0..end - start {
++            let index = if options.backwards {
++                end - 1 - step
++            } else {
++                start + step
++            };
++            let mut character = self.characters[index];
++            if !options.case_sensitive {
++                character = fold_case(character);
++            }
++            while matched > 0 && character != needle[matched] {
++                matched = fallbacks[matched - 1];
++            }
++            if character == needle[matched] {
++                matched += 1;
++            }
++            if matched == needle.len() {
++                let match_start = if options.backwards {
++                    index
++                } else {
++                    index + 1 - needle.len()
++                };
++                if !options.whole_word ||
++                    (self.is_word_boundary(match_start) &&
++                        self.is_word_boundary(match_start + needle.len()))
++                {
++                    return Some(match_start);
++                }
++                matched = fallbacks[matched - 1];
++            }
++        }
++        None
++    }
++
++    fn is_word_boundary(&self, index: usize) -> bool {
++        let is_in_word = |index: Option<usize>| {
++            index
++                .and_then(|index| self.characters.get(index))
++                .is_some_and(|&character| character.is_alphanumeric() || character == '_')
++        };
++        !is_in_word(index.checked_sub(1)) || !is_in_word(Some(index))
++    }
++}
++
++/// Whether to match text as if this character is not there. A soft hyphen is usually not visible.
++fn is_ignored(character: char) -> bool {
++    character == '\u{AD}'
++}
++
++/// Fold the case of a character, unless that makes it longer.
++fn fold_case(character: char) -> char {
++    if character.is_ascii() {
++        return character.to_ascii_lowercase();
++    }
++    let mut folded = character.to_lowercase();
++    match (folded.next(), folded.next()) {
++        (Some(folded), None) => folded,
++        _ => character,
++    }
++}
++
++fn address_of(node: &Node) -> usize {
++    node as *const Node as usize
++}
++
++/// Whether the children of this element are not part of the page. This is the case for replaced
++/// elements and for controls whose value is not text of the page.
++fn does_not_render_children(element: &Element) -> bool {
++    if !element.is_html_element() {
++        return false;
++    }
++    match &**element.local_name() {
++        "audio" | "br" | "canvas" | "embed" | "hr" | "iframe" | "img" | "input" | "meter" |
++        "object" | "progress" | "textarea" | "video" => true,
++        "select" => !element.has_attribute(&local_name!("multiple")),
++        _ => false,
++    }
++}
+diff --git a/components/script/dom/selection.rs b/components/script/dom/selection.rs
+index 32dafa561def9cdd9ec1fa4bdf47c624a8902822..1dcd9379d78e0ebfa4c1e9b43464cedc989b1f22 100644
+--- a/components/script/dom/selection.rs
++++ b/components/script/dom/selection.rs
+@@ -532,6 +532,15 @@ impl Selection {
+         self.visible_selection_dirty.set(true);
+     }
+ 
++    /// The start and end of this selection in tree order, which may be in different shadow trees.
++    pub(crate) fn composed_start_and_end(
++        &self,
++    ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
++        let range = self.range.borrow();
++        let range = range.as_ref()?;
++        Some((range.start.rooted(), range.end.rooted()))
++    }
++
+     pub(crate) fn composed_anchor_position(&self) -> Option<RootedSelectionBoundary> {
+         let range = self.range.borrow();
+         let range = range.as_ref()?;
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 89df95b1f01e08e785083639e326a89c7496f2bc..94ca095f2038d23fbdcb6f2f8a139303d99cfb4e 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -136,6 +136,7 @@ use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
+ };
+ use crate::dom::bindings::codegen::Bindings::MediaQueryListBinding::MediaQueryList_Binding::MediaQueryListMethods;
+ use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
++use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+ use crate::dom::bindings::codegen::Bindings::ReportingObserverBinding::Report;
+ use crate::dom::bindings::codegen::Bindings::RequestBinding::{RequestInfo, RequestInit};
+ use crate::dom::bindings::codegen::Bindings::RequestIdleCallbackBinding::{
+@@ -170,6 +171,7 @@ use crate::dom::css::cssstyleproperties::CSSStyleProperties;
+ use crate::dom::css::highlightregistry::HighlightRegistry;
+ use crate::dom::customelementregistry::CustomElementRegistry;
+ use crate::dom::document::focus::{FocusableArea, FocusableAreaKind};
++use crate::dom::document::textsearch::{SearchableText, TextSearchOptions};
+ use crate::dom::document::{
+     AbortReason, AnimationFrameCallback, Document, LocalDescendantNavigablesIterator,
+ };
+@@ -199,7 +201,7 @@ use crate::dom::promise::RootedPromise;
+ use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
+ use crate::dom::reporting::reportingobserver::ReportingObserver;
+ use crate::dom::scheduling::scheduler::Scheduler;
+-use crate::dom::scrolling_box::ScrollAxisState;
++use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
+ use crate::dom::selection::Selection;
+ use crate::dom::selection_range::RootedSelectionBoundary;
+ use crate::dom::serviceworker::cachestorage::CacheStorage;
+@@ -455,6 +457,9 @@ pub(crate) struct Window {
+     #[no_trace]
+     pending_image_callbacks: DomRefCell<FxHashMap<PendingImageId, Vec<PendingImageCallback>>>,
+ 
++    /// The text that `find()` searches, until the next restyle.
++    searchable_text: DomRefCell<Option<Box<SearchableText>>>,
++
+     /// The callbacks passed to `requestIdleCallback()`.
+     idle_callbacks: IdleCallbacks,
+ 
+@@ -1489,6 +1494,71 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+             .or_init(|| CacheStorage::new(cx, self.as_global_scope()))
+     }
+ 
++    /// <https://developer.mozilla.org/en-US/docs/Web/API/Window/find>
++    ///
++    /// No specification defines this. Like in other browsers, it selects the match and scrolls
++    /// to it, and it leaves the selection alone if there is none.
++    fn Find(
++        &self,
++        cx: &mut JSContext,
++        string: DOMString,
++        case_sensitive: bool,
++        backwards: bool,
++        wrap_around: bool,
++        whole_word: bool,
++        _search_in_frames: bool,
++        _show_dialog: bool,
++    ) -> bool {
++        let document = self.Document();
++        if string.is_empty() || !document.is_fully_active() {
++            return false;
++        }
++        let Some(selection) = document.GetSelection(cx) else {
++            return false;
++        };
++
++        self.layout_reflow(cx, QueryMsg::StyleQuery);
++        if self.searchable_text.borrow().is_none() {
++            *self.searchable_text.borrow_mut() =
++                Some(Box::new(SearchableText::new(document.upcast(), cx.no_gc())));
++        }
++        let options = TextSearchOptions {
++            case_sensitive,
++            backwards,
++            wrap_around,
++            whole_word,
++        };
++        let found = self.searchable_text.borrow().as_ref().and_then(|text| {
++            text.find(
++                cx.no_gc(),
++                &string.str(),
++                selection.composed_start_and_end(),
++                options,
++            )
++        });
++        let Some((start, end)) = found else {
++            return false;
++        };
++
++        selection.set_anchor_and_focus(cx, &start, &end);
++        if let Some(element) = start.container.GetParentElement() {
++            let scroll_axis = ScrollAxisState {
++                position: ScrollLogicalPosition::Center,
++                requirement: ScrollRequirement::IfNotVisible,
++                is_explicit: false,
++            };
++            element.scroll_into_view_with_options(
++                cx,
++                ScrollBehavior::Auto,
++                scroll_axis,
++                scroll_axis,
++                None,
++                None,
++            );
++        }
++        true
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-confirm>
+     fn Confirm(&self, mut message: DOMString) -> bool {
+         // Step 1: If we cannot show simple dialogs for this, then return false.
+@@ -2858,6 +2928,7 @@ impl Window {
+         // prevent the window from being GCed.
+         self.pending_image_callbacks.borrow_mut().clear();
+         self.idle_callbacks.clear();
++        self.searchable_text.take();
+     }
+ 
+     /// Scroll the viewport to a position that doesn't depend on the current one.
+@@ -3124,6 +3195,7 @@ impl Window {
+             debug!("Invalidating layout cache due to reflow condition {restyle_reason:?}",);
+             // Invalidate any existing cached layout values.
+             self.layout_marker.borrow().set(false);
++            self.searchable_text.take();
+             // Create a new layout caching token.
+             *self.layout_marker.borrow_mut() = Rc::new(Cell::new(true));
+ 
+@@ -4935,6 +5007,7 @@ impl Window {
+             #[cfg(feature = "webxr")]
+             webxr_registry,
+             pending_image_callbacks: Default::default(),
++            searchable_text: Default::default(),
+             idle_callbacks: Default::default(),
+             pending_layout_images: Default::default(),
+             pending_images_for_rasterization: Default::default(),
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 9742da8c2f46e76c9efd69ef9b74f477d63701d8..491df2f423a6355d5b21cee9fca6da6647b8f3b4 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2502,6 +2502,7 @@ DOMInterfaces = {
+         'Event',
+         'Focus',
+         'FetchLater',
++        'Find',
+         'GetComputedStyle',
+         'GetLocalStorage',
+         'GetSelection',
+diff --git a/components/script_bindings/webidls/Window.webidl b/components/script_bindings/webidls/Window.webidl
+index 665db2a6f34d2d58e7a0e685227039110250457a..96329348143c3069a2599c34c2b23dd157b54861 100644
+--- a/components/script_bindings/webidls/Window.webidl
++++ b/components/script_bindings/webidls/Window.webidl
+@@ -60,6 +60,13 @@
+   boolean confirm(optional DOMString message = "");
+   DOMString? prompt(optional DOMString message = "", optional DOMString default = "");
+   //void print();
++
++  // https://developer.mozilla.org/en-US/docs/Web/API/Window/find
++  [Pref="dom_window_find_enabled"]
++  boolean find(optional DOMString string = "", optional boolean caseSensitive = false,
++               optional boolean backwards = false, optional boolean wrapAround = false,
++               optional boolean wholeWord = false, optional boolean searchInFrames = false,
++               optional boolean showDialog = false);
+   //any showModalDialog(DOMString url, optional any argument);
+ 
+   [Throws, CrossOriginCallable]
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index e7b82b6fbb7f12806e7d640acf52390d37ae59ed..b005b0aaae3a56bcc49518b16b78d9a6ac5fd756 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -62,6 +62,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_webgpu_enabled",
+     "dom_webrtc_enabled",
+     "dom_webtransport_enabled",
++    "dom_window_find_enabled",
+     "largest_contentful_paint_enabled",
+     "layout_css_anchor_positioning_enabled",
+     "layout_css_animation_range_enabled",
