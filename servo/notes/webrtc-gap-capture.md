@@ -4,6 +4,8 @@ This is an investigation of the media capture pages that fail with WebRTC on. No
 
 `getUserMedia` never asks for permission. Servo already has what a check needs, and an open upstream draft, [servo#49989](https://github.com/servo/servo/pull/49989), adds one. Do not use this configuration with real devices until a check lands.
 
+Steps 1 to 3 of the plan are now pending stages. See [Media capture](media-capture.md) for their results.
+
 ## What was measured
 
 The baseline is `rtcenable` on Ubuntu 24.04 x86_64 with the dummy media backend. A new build gave exactly the saved outcomes for all 118 failing pages in `mediacapture-streams`, `mediacapture-fromelement`, `mediacapture-image`, `mediacapture-extensions`, `mediacapture-handle`, `mediacapture-region`, `screen-capture` and `audio-output`.
