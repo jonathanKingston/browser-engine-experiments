@@ -1,0 +1,1 @@
+**Use STUN and TURN servers with libwebrtc.** `iceServers` had no effect, so only peers that can reach each other directly connected. Gather server-reflexive and relayed candidates, and hide the local address in all of them. The default build does not change. See [the details](notes/webrtc-gap-stun-turn.md).
