@@ -1109,7 +1109,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1026. **Encode video with GStreamer.** Give the media backend an interface for VP8, VP9, AV1 and H.264 encoders, and share the pipeline code with the decoder.
 1027. **Encode video.** Add `VideoEncoder`, with temporal layers for VP8 and VP9 and a quantizer for each frame for VP9 and AV1.
 1028. **Read the colors of VP9 and AV1 streams.** GStreamer's decoders ignore them, so frames had colors guessed from their height.
-1029. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. Only the dummy media backend uses it. `createDataChannel` throws when the backend fails.
+1029. **Connect WebRTC data channels without GStreamer.** Drive the [`rtc` crate](https://github.com/webrtc-rs/rtc) behind Servo’s existing backend interface. The dummy and GStreamer media backends both use it. `createDataChannel` throws when the backend fails.
 1030. **Exchange WebRTC descriptions and candidates.** Add the operations chain, pending and current descriptions, rollback, negotiation events and the connection state. Compare this stage with the peer connection work in upstream Servo first when rebasing, and keep only what is missing there.
 1031. **Complete RTCDataChannel.** Add channel ids, the closing state, `bufferedAmount`, `binaryType` and the option checks. Drop the parts that upstream Servo adds.
 1032. **Support `no-clip` and the SVG boxes in `mask-clip` and `mask-origin`.** Stylo parsed these values only for Gecko. A CSS box uses its content box as `fill-box` and its border box as `stroke-box` and `view-box`. A `no-clip` mask covers everything the element and its descendants paint. Display list construction measures that area, because a shadow or outline can grow it without a new layout. Hit testing doesn't clip to a `no-clip` box.
@@ -1118,7 +1118,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1035. **Don't clip masked contents with the mask again.** WebRender forgets a stacking context's clips when it has opacity or a blend mode, then panics on an image mask it can only apply to a whole surface. The window hung on markup as plain as an `overflow: hidden` box around an element with `opacity` and a gradient mask or `polygon()` clip path. Only the masked element's own stacking context now applies the mask.
 1036. **Treat an opaque mask as a rectangular clip.** A color or gradient that is opaque over the whole mask needs no SVG image or extra surface. Text keeps its subpixel antialiasing and a backdrop filter on the same element still sees the page. A partly transparent mask on an element with a backdrop filter still needs `backdroproot`.
 1037. **Take a screenshot when an image stalls.** The readiness check waited for every image that layout had requested, with no limit, so a server that stalls also stalled the screenshot. Stop waiting after three seconds. Rasterization still has no limit.
-1038. **Hide local addresses from WebRTC candidates.** Give each candidate a random multicast DNS name and look up those of other peers. Without this, any page can read the address of the machine. Only the `rtc` backend does this.
+1038. **Hide local addresses from WebRTC candidates.** Give each candidate a random multicast DNS name and look up those of other peers. Without this, any page can read the address of the machine.
 1039. **Enable WebRTC with the other experimental features.** Turn on `dom_webrtc_enabled` in the configuration that the runs use. It stays off by default, and so do transceivers.
 1040. **Deny Cache Storage to opaque origins.** They have no storage key, so `has()`, `open()` and `delete()` reject with a `SecurityError`.
 1041. **Keep the URL list of a fetched `Response`.** Derive `redirected` from it, so that `clone()` keeps the value.
@@ -1846,6 +1846,8 @@ The first chart has a second line for the URLs that the newest Chrome Canary and
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
+
+The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
