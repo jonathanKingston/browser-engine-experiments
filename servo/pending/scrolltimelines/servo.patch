@@ -1,0 +1,2739 @@
+Subject: [PATCH] script: Add ScrollTimeline and ViewTimeline
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index df27d7b15c..b73aab917e 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -140,6 +140,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.shapes.enabled",
+         preferences.layout_css_shapes_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.scroll-driven-animations.enabled",
++        preferences.layout_css_scroll_driven_animations_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.starting-style-at-rules.enabled",
+         preferences.layout_css_starting_style_at_rules_enabled
+@@ -483,6 +487,9 @@ pub struct Preferences {
+     pub layout_css_masking_enabled: bool,
+     pub layout_css_motion_path_enabled: bool,
+     pub layout_css_nth_child_of_enabled: bool,
++    /// Enable `ScrollTimeline`, `ViewTimeline` and the CSS properties that
++    /// attach animations to them.
++    pub layout_css_scroll_driven_animations_enabled: bool,
+     pub layout_css_shapes_enabled: bool,
+     pub layout_css_starting_style_at_rules_enabled: bool,
+     pub layout_css_text_autospace_enabled: bool,
+@@ -772,6 +779,7 @@ impl Preferences {
+             layout_css_masking_enabled: false,
+             layout_css_motion_path_enabled: false,
+             layout_css_nth_child_of_enabled: false,
++            layout_css_scroll_driven_animations_enabled: false,
+             layout_css_shapes_enabled: false,
+             layout_css_starting_style_at_rules_enabled: false,
+             layout_css_text_autospace_enabled: false,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 2987a3a596..fd993d37f7 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -27,8 +27,8 @@ use layout_api::{
+     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
+     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, TextSegmentQuery, TrustedNodeAddress,
+-    with_layout_state,
++    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry, TextSegmentQuery,
++    TrustedNodeAddress, with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+@@ -107,7 +107,8 @@ use crate::query::{
+     process_current_css_zoom_query, process_effective_overflow_query,
+     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+     process_resolved_font_style_query, process_resolved_style_request,
+-    process_scroll_container_query, resolve_style_for_unstyled_node,
++    process_scroll_container_query, process_scroll_timeline_geometry_query,
++    resolve_style_for_unstyled_node,
+ };
+ use crate::selection::PositionInInlineFormattingContext;
+ use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
+@@ -624,6 +625,31 @@ impl Layout for LayoutThread {
+         .unwrap_or_default()
+     }
+ 
++    #[servo_tracing::instrument(skip_all)]
++    fn query_scroll_timeline_geometry(
++        &self,
++        source: TrustedNodeAddress,
++        source_is_root: bool,
++        subject: Option<TrustedNodeAddress>,
++    ) -> Option<ScrollTimelineGeometry> {
++        with_layout_state(|| {
++            let source = unsafe { ServoLayoutNode::new(&source) };
++            let subject = subject
++                .as_ref()
++                .map(|subject| unsafe { ServoLayoutNode::new(subject) });
++            let viewport_writing_mode = source_is_root
++                .then(|| Some(self.box_tree.borrow().as_ref()?.writing_mode()))
++                .flatten();
++            process_scroll_timeline_geometry_query(
++                self,
++                self.stacking_context_tree.borrow().as_ref()?,
++                source,
++                viewport_writing_mode,
++                subject,
++            )
++        })
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn query_scroll_container(
+         &self,
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index 972c27e1ef..7bdb6ca5e7 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -16,7 +16,7 @@ use euclid::{Point2D, Rect, Size2D};
+ use layout_api::{
+     AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
+     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
+-    ScrollContainerResponse,
++    ScrollContainerResponse, ScrollTimelineGeometry,
+ };
+ use paint_api::display_list::ScrollTree;
+ use script::layout_dom::ServoLayoutNode;
+@@ -51,10 +51,13 @@ use style::values::specified::GenericGridTemplateComponent;
+ use style::values::specified::box_::DisplayInside;
+ use style::values::specified::text::TextTransformCase;
+ use style_traits::{CSSPixel, CssWriter, ParsingMode, ToCss};
++use webrender_api::ExternalScrollId;
+ use webrender_api::units::LayoutPixel;
+ 
+ use crate::cell::RefOrAtomicRef;
+-use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
++use crate::display_list::{
++    ClosestFragmentSearch, StackingContextTree, ToWebRender, au_rect_to_length_rect,
++};
+ use crate::dom::NodeExt;
+ use crate::flow::inline::text_transform::TextTransformationIterator;
+ use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, FragmentTree, Tag};
+@@ -1059,7 +1062,9 @@ pub(crate) fn process_scroll_container_query(
+         current_box = ancestor;
+     }
+ 
+-    if current_position_value == Position::Fixed {
++    if current_position_value == Position::Fixed &&
++        !query_flags.contains(ScrollContainerQueryFlags::ForTimeline)
++    {
+         // A viewport-fixed subtree can be moved into view if its default
+         // anchor tracks viewport scrolling. Keep scrollParent and wheel
+         // event queries based on the actual containing block.
+@@ -1083,6 +1088,66 @@ pub(crate) fn process_scroll_container_query(
+     ))
+ }
+ 
++/// Collect the geometry that progress is calculated from. If `viewport_writing_mode` is
++/// set, `source` is the root element and the scroll container is the viewport.
++/// <https://drafts.csswg.org/scroll-animations-1/#progress>
++pub(crate) fn process_scroll_timeline_geometry_query(
++    layout_thread: &LayoutThread,
++    stacking_context_tree: &StackingContextTree,
++    source: ServoLayoutNode<'_>,
++    viewport_writing_mode: Option<WritingMode>,
++    subject: Option<ServoLayoutNode<'_>>,
++) -> Option<ScrollTimelineGeometry> {
++    let source_style = source.with_layout_box_base(|base| base.style.clone())?;
++    let paint_info = &stacking_context_tree.paint_info;
++    let external_id = if viewport_writing_mode.is_some() {
++        ExternalScrollId(0, paint_info.pipeline_id)
++    } else {
++        ExternalScrollId(
++            stacking_context_tree
++                .with_box_fragments(source, |fragments| fragments.first()?.base()?.tag)?
++                .to_display_list_fragment_id(),
++            paint_info.pipeline_id,
++        )
++    };
++    let info = paint_info.scroll_tree.scroll_node_info(external_id)?;
++    let scrollport = info.clip_rect.size();
++
++    let subject = match subject {
++        Some(subject) => {
++            let origin = if viewport_writing_mode.is_some() {
++                info.clip_rect.min
++            } else {
++                let padding_box = process_box_area_request(
++                    layout_thread,
++                    stacking_context_tree,
++                    source,
++                    BoxAreaType::Padding,
++                    BoxAreaInclusion::empty(),
++                )?;
++                padding_box.to_webrender().min
++            };
++            let border_box = process_box_area_request(
++                layout_thread,
++                stacking_context_tree,
++                subject,
++                BoxAreaType::Border,
++                BoxAreaInclusion::Inlines,
++            )?;
++            Some(border_box.to_webrender().translate(-origin.to_vector()))
++        },
++        None => None,
++    };
++
++    Some(ScrollTimelineGeometry {
++        scroll_offset: info.offset,
++        scroll_range: info.scroll_range(),
++        scrollport,
++        writing_mode: viewport_writing_mode.unwrap_or(source_style.writing_mode),
++        subject,
++    })
++}
++
+ /// <https://html.spec.whatwg.org/multipage/#get-the-text-steps>
+ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
+     // Step 1: If element is not being rendered or if the user agent is a non-CSS user agent, then
+diff --git a/components/malloc_size_of/lib.rs b/components/malloc_size_of/lib.rs
+index bca44499ce..4781c93e7e 100644
+--- a/components/malloc_size_of/lib.rs
++++ b/components/malloc_size_of/lib.rs
+@@ -1619,7 +1619,14 @@ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantNume
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantEastAsian);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::LengthPercentage);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::TrackList);
++malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::ViewTimelineInset);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::font::SingleFontFamily);
++malloc_size_of_is_stylo_malloc_size_of!(
++    style::values::generics::animation::GenericAnimationRangeValue<
++        style::values::computed::LengthPercentage,
++    >
++);
++malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::ViewTimelineInset);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::align::AlignFlags);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::angle::AngleUnit);
+ malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::box_::Overflow);
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index a3522dc25e..2b8d3a5412 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -4,11 +4,14 @@
+ 
+ use std::cell::Cell;
+ use std::cmp::Ordering;
++use std::rc::Rc;
+ 
+ use cssparser::ToCss;
+ use dom_struct::dom_struct;
+ use js::context::{JSContext, NoGC};
+-use js::rust::HandleObject;
++use js::conversions::{ConversionResult, FromJSValConvertible};
++use js::gc::MutableHandleValue;
++use js::rust::{HandleObject, HandleValue};
+ use layout_api::QueryMsg;
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+@@ -18,7 +21,7 @@ use script_bindings::error::{Error, Fallible};
+ use script_bindings::inheritance::Castable;
+ use script_bindings::num::Finite;
+ use script_bindings::refcounted::Trusted;
+-use script_bindings::reflector::reflect_dom_object_with_proto;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
+ use script_bindings::root::{Dom, DomRoot};
+ use script_bindings::str::DOMString;
+ use smallvec::SmallVec;
+@@ -35,10 +38,10 @@ use crate::dom::animationeffect::{
+     StyleEventPhase, StyleEventTiming,
+ };
+ use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
++use crate::dom::animationrange::{ComputedRange, RangeBoundary, range_to_jsval};
+ use crate::dom::bindings::codegen::Bindings::AnimationBinding::{
+     AnimationMethods, AnimationPlayState, AnimationReplaceState,
+ };
+-use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+ use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
+     CompositeOperation, KeyframeEffectMethods,
+@@ -46,7 +49,10 @@ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
+ use crate::dom::bindings::codegen::Bindings::MathMLElementBinding::MathMLElementMethods;
+ use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
+ use crate::dom::bindings::codegen::Bindings::SVGElementBinding::SVGElementMethods;
+-use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
++use crate::dom::bindings::codegen::UnionTypes::{
++    DoubleOrCSSNumericValue as CSSNumberish,
++    TimelineRangeOffsetOrCSSNumericValueOrCSSKeywordValueOrString as AnimationRange,
++};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::event::Event;
+@@ -59,7 +65,7 @@ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::types::{
+     AnimationTimeline, CSSAnimation, CSSStyleDeclaration, CSSTransition, Document, Element,
+-    HTMLElement, KeyframeEffect, MathMLElement, SVGElement,
++    HTMLElement, KeyframeEffect, MathMLElement, SVGElement, ScrollTimeline,
+ };
+ use crate::dom::window::Window;
+ use crate::realms::enter_auto_realm;
+@@ -238,7 +244,22 @@ pub(crate) struct Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#animation-associated-effect>
+     associated_effect: MutNullableDom<AnimationEffect>,
+ 
+-    /// All animation times are in milliseconds. An absent value is unresolved.
++    /// The animation attachment range, which only applies to progress-based timelines.
++    /// <https://drafts.csswg.org/web-animations-2/#animation-attachment-range>
++    #[no_trace]
++    range_start: DomRefCell<ComputedRange>,
++    #[no_trace]
++    range_end: DomRefCell<ComputedRange>,
++    /// The attachment range while the timeline was last active. The associated effect end
++    /// must not change under a hold time once the timeline becomes inactive.
++    active_range: Cell<(f64, f64)>,
++
++    /// Whether the start time follows the start or the end of the attachment range.
++    /// <https://drafts.csswg.org/web-animations-2/#auto-aligning-start-time>
++    auto_align_start_time: Cell<bool>,
++
++    /// All animation times are in milliseconds, or in percent while the animation has a
++    /// progress-based timeline. An absent value is unresolved.
+     start_time: Cell<Option<f64>>,
+     hold_time: Cell<Option<f64>>,
+     previous_current_time: Cell<Option<f64>>,
+@@ -282,6 +303,10 @@ impl Animation {
+             id: DomRefCell::new(DOMString::default().traced()),
+             timeline: Default::default(),
+             associated_effect: Default::default(),
++            range_start: DomRefCell::new(RangeBoundary::Start.normal()),
++            range_end: DomRefCell::new(RangeBoundary::End.normal()),
++            active_range: Cell::new((0., 100.)),
++            auto_align_start_time: Cell::new(false),
+             start_time: Cell::new(None),
+             hold_time: Cell::new(None),
+             previous_current_time: Cell::new(None),
+@@ -427,6 +452,10 @@ impl Animation {
+             }
+         }
+         if changed_play_state {
++            if !paused && self.has_progress_based_timeline() {
++                // Resuming returns to the position of the timeline.
++                self.auto_align_start_time.set(true);
++            }
+             let task = if paused {
+                 PendingTask::Pause
+             } else {
+@@ -510,7 +539,20 @@ impl Animation {
+         global: &GlobalScope,
+         proto: Option<HandleObject>,
+     ) -> DomRoot<Self> {
+-        reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited()), global, proto)
++        reflect_weak_referenceable_dom_object_with_proto(
++            cx,
++            Rc::new(Self::new_inherited()),
++            global,
++            proto,
++        )
++    }
++
++    fn effect_progress(&self) -> Option<f64> {
++        let time = self.current_time()?;
++        Some(match self.effect_end() {
++            0. => 0.,
++            end => time / end,
++        })
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-timeline-of-an-animation>
+@@ -520,6 +562,9 @@ impl Animation {
+             return;
+         }
+         let previous = self.current_time();
++        let previous_state = self.play_state();
++        let previous_progress = self.effect_progress();
++        let from_progress_based = self.has_progress_based_timeline();
+         if let Some(PendingTask::Play(Some(time))) = self.pending_task.get() {
+             let ready_time = old_timeline
+                 .as_deref()
+@@ -528,10 +573,41 @@ impl Animation {
+             self.pending_task.set(Some(PendingTask::Play(ready_time)));
+         }
+         self.timeline.set(timeline);
++        if let Some(timeline) = timeline.and_then(Castable::downcast::<ScrollTimeline>) {
++            timeline.attach_animation(cx.no_gc(), self);
++            self.active_range.set((0., 100.));
++            // The native clock can not sample the effect of a CSS animation anymore.
++            self.override_style_effect(cx.no_gc());
++            self.apply_pending_playback_rate();
++            self.auto_align_start_time.set(true);
++            self.start_time.set(None);
++            self.hold_time.set(None);
++            match previous_state {
++                AnimationPlayState::Finished | AnimationPlayState::Running => {
++                    self.schedule_task(cx, PendingTask::Play(None));
++                },
++                AnimationPlayState::Paused => {
++                    self.hold_time
++                        .set(previous_progress.map(|progress| progress * self.effect_end()));
++                },
++                AnimationPlayState::Idle => {},
++            }
++            self.sync_style_playback(cx.no_gc());
++        } else if from_progress_based && let Some(progress) = previous_progress {
++            let end = self.effect_end();
++            let time = if progress == 0. { 0. } else { progress * end };
++            self.auto_align_start_time.set(false);
++            self.silently_set_current_time(time);
++            self.complete_seek(cx, Some(time));
++        }
+         if self.start_time.get().is_some() {
+             self.hold_time.set(None);
+         }
+-        if previous.is_some() && self.current_time().is_none() {
++        // A pending play waits for the next sample of a progress-based timeline.
++        if previous.is_some() &&
++            self.current_time().is_none() &&
++            !(self.is_pending() && self.has_progress_based_timeline())
++        {
+             self.update_style_events(previous);
+         }
+         self.update_finished_state(cx, false);
+@@ -565,16 +641,20 @@ impl Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#replaceable-animation>
+     fn is_replaceable(&self, no_gc: &NoGC) -> bool {
+-        // The only timelines exposed here are monotonic document timelines.
+         self.style_association.borrow().is_none() &&
+-            self.timeline.get_unrooted(no_gc).is_some() &&
++            self.timeline
++                .get_unrooted(no_gc)
++                .is_some_and(|timeline| !timeline.is_progress_based()) &&
+             self.play_state() == AnimationPlayState::Finished &&
+             self.replace_state.get() != AnimationReplaceState::Removed &&
+             self.associated_effect
+                 .get_unrooted(no_gc)
+                 .is_some_and(|effect| {
+                     self.current_time().is_some_and(|time| {
+-                        effect.is_in_effect(time, self.effective_playback_rate())
++                        effect.is_in_effect(
++                            time,
++                            self.endpoints_for_rate(self.effective_playback_rate()),
++                        )
+                     })
+                 })
+     }
+@@ -686,9 +766,19 @@ impl Animation {
+             .get_unrooted(no_gc)
+             .filter(|_| self.replace_state.get() != AnimationReplaceState::Removed)
+             .and_then(|effect| {
+-                if !effect
+-                    .is_current_or_in_effect(self.current_time()?, self.effective_playback_rate())
+-                {
++                // An effect with a progress-based timeline can be played again by
++                // scrolling back, so that it always remains current.
++                // <https://drafts.csswg.org/web-animations-2/#current>
++                let rate = self.effective_playback_rate();
++                if self.has_progress_based_timeline() {
++                    if self.play_state() == AnimationPlayState::Idle {
++                        return None;
++                    }
++                } else if !effect.is_current_or_in_effect(
++                    self.current_time()?,
++                    rate,
++                    self.endpoints_for_rate(rate),
++                ) {
+                     return None;
+                 }
+                 effect.downcast::<KeyframeEffect>()?.GetTarget()
+@@ -841,7 +931,7 @@ impl Animation {
+         let Some(sample) = self.current_time().and_then(|time| {
+             effect.sample(
+                 time,
+-                IncludedEndpoints::for_rate(self.effective_playback_rate()),
++                self.endpoints_for_rate(self.effective_playback_rate()),
+             )
+         }) else {
+             self.remove_script_sample(no_gc);
+@@ -920,7 +1010,13 @@ impl Animation {
+         let rate = self.effective_playback_rate();
+         let current = self.current_time();
+         let end = self.effect_end();
+-        let seek = if rate >= 0.0 && current.is_none_or(|time| time < 0.0 || time >= end) {
++        let progress_based = self.has_progress_based_timeline();
++        let seek = if progress_based {
++            // The start time will be aligned with the attachment range instead.
++            self.auto_align_start_time.set(true);
++            self.hold_time.set(current);
++            (rate == 0.0 && current.is_none()).then_some(0.0)
++        } else if rate >= 0.0 && current.is_none_or(|time| time < 0.0 || time >= end) {
+             Some(0.0)
+         } else if rate < 0.0 && current.is_none_or(|time| time <= 0.0 || time > end) {
+             if end.is_infinite() {
+@@ -939,16 +1035,19 @@ impl Animation {
+             // An effect started in a frame callback can be presented in that
+             // frame. Keep the sampled timeline time until the pending play
+             // task runs, without resolving the ready promise synchronously.
+-            if let Some(timeline) = self.timeline.get() &&
++            if !progress_based &&
++                let Some(timeline) = self.timeline.get() &&
+                 let Some(document) = timeline.document() &&
+                 document.is_running_animation_frame_callbacks() &&
+                 document.is_active()
+             {
+                 ready_time = Some(timeline.current_time_in_milliseconds());
+             }
+-        } else if self.pending_task.get() != Some(PendingTask::Pause) &&
++        } else if !progress_based &&
++            self.pending_task.get() != Some(PendingTask::Pause) &&
+             self.pending_playback_rate.get().is_none()
+         {
++            // The start time still has to be aligned with a progress-based timeline.
+             return Ok(());
+         }
+         self.schedule_task(cx, PendingTask::Play(ready_time));
+@@ -982,10 +1081,17 @@ impl Animation {
+         let Some(style) = association.as_ref() else {
+             return;
+         };
+-        let Some(time) = self.current_time() else {
++        // A progress-based timeline leaves the native animation paused.
++        let progress_based = self.has_progress_based_timeline();
++        let time = if progress_based {
++            0.
++        } else if let Some(time) = self.current_time() {
++            time
++        } else {
+             return;
+         };
+-        let paused = self.start_time.get().is_none() || *self.playback_rate.get() != 1.0;
++        let paused =
++            progress_based || self.start_time.get().is_none() || *self.playback_rate.get() != 1.0;
+         style.document.animation_manager().update_style_playback(
+             no_gc,
+             style.owner.upcast(),
+@@ -999,8 +1105,158 @@ impl Animation {
+         );
+     }
+ 
++    pub(crate) fn timeline(&self) -> Option<DomRoot<AnimationTimeline>> {
++        self.timeline.get()
++    }
++
+     fn timeline_time(&self) -> Option<f64> {
+-        self.timeline.get()?.GetCurrentTime().map(|time| *time)
++        self.timeline.get()?.sampled_time()
++    }
++
++    /// <https://drafts.csswg.org/web-animations-2/#progress-based-timeline>
++    pub(crate) fn has_progress_based_timeline(&self) -> bool {
++        self.timeline
++            .get()
++            .is_some_and(|timeline| timeline.is_progress_based())
++    }
++
++    pub(crate) fn is_attached_to(&self, timeline: &AnimationTimeline) -> bool {
++        self.timeline == Some(timeline)
++    }
++
++    /// The start and end of the attachment range as percentages of the timeline.
++    /// <https://drafts.csswg.org/web-animations-2/#animation-attachment-range>
++    fn progress_range(&self) -> Option<(f64, f64)> {
++        let timeline = self.timeline.get()?;
++        let timeline = timeline.downcast::<ScrollTimeline>()?;
++        if timeline.current_percentage().is_none() {
++            return Some(self.active_range.get());
++        }
++        let resolve = |range: &ComputedRange, normal| {
++            if range.name.is_normal() {
++                return normal;
++            }
++            timeline
++                .range_percentage(range.name, &range.lp)
++                .unwrap_or(normal)
++        };
++        self.active_range.set((
++            resolve(&self.range_start.borrow(), 0.),
++            resolve(&self.range_end.borrow(), 100.),
++        ));
++        Some(self.active_range.get())
++    }
++
++    /// The percentage of a progress-based timeline that is covered by the animation.
++    pub(super) fn progress_range_length(&self) -> Option<f64> {
++        let (start, end) = self.progress_range()?;
++        Some((end - start).max(0.))
++    }
++
++    /// <https://drafts.csswg.org/web-animations-2/#calculating-an-auto-aligned-start-time>
++    fn align_start_time(&self) {
++        if !self.auto_align_start_time.get() || self.timeline_time().is_none() {
++            return;
++        }
++        let Some((start, end)) = self.progress_range() else {
++            return;
++        };
++        match self.play_state() {
++            AnimationPlayState::Idle => return,
++            AnimationPlayState::Paused if self.hold_time.get().is_some() => return,
++            _ => {},
++        }
++        self.start_time
++            .set(Some(if self.effective_playback_rate() >= 0. {
++                start
++            } else {
++                end
++            }));
++        self.apply_pending_playback_rate();
++        self.hold_time.set(None);
++        // An aligned animation does not hold a time past the end of an earlier range.
++        self.previous_current_time.set(None);
++    }
++
++    /// <https://drafts.csswg.org/web-animations-2/#at-timeline-boundary>
++    fn endpoints_for_rate(&self, rate: f64) -> IncludedEndpoints {
++        if self.is_at_timeline_boundary() {
++            return IncludedEndpoints::Both;
++        }
++        IncludedEndpoints::for_rate(rate)
++    }
++
++    /// The specification compares the timeline time with its minimum and maximum. These are
++    /// the ends of a timeline as well as the ends of the scroll range that it is a part of.
++    fn is_at_timeline_boundary(&self) -> bool {
++        let Some(timeline) = self.timeline.get() else {
++            return false;
++        };
++        let Some(timeline) = timeline.downcast::<ScrollTimeline>() else {
++            return false;
++        };
++        let Some(time) = self.timeline_time() else {
++            return false;
++        };
++        if time != 0. && time != 100. && !timeline.is_at_scroll_limit() {
++            return false;
++        }
++        // The timeline is past the end of the effect if the current time is limited to it.
++        let Some(hold_time) = self.hold_time.get() else {
++            return true;
++        };
++        self.start_time.get().is_some_and(|start| {
++            let unlimited = (time - start) * *self.playback_rate.get();
++            (unlimited - hold_time).abs() < 1e-6
++        })
++    }
++
++    pub(super) fn included_endpoints(&self) -> IncludedEndpoints {
++        self.endpoints_for_rate(*self.playback_rate.get())
++    }
++
++    /// Expose an animation time in the units of the timeline.
++    fn to_numberish(&self, cx: &mut JSContext, time: f64) -> Option<CSSNumberish> {
++        match self.timeline.get() {
++            Some(timeline) => timeline.to_numberish(cx, time),
++            None => Finite::new(time).map(CSSNumberish::Double),
++        }
++    }
++
++    pub(crate) fn set_ranges(&self, start: ComputedRange, end: ComputedRange) {
++        *self.range_start.borrow_mut() = start;
++        *self.range_end.borrow_mut() = end;
++    }
++
++    fn set_range(
++        &self,
++        cx: &mut JSContext,
++        boundary: RangeBoundary,
++        value: HandleValue,
++    ) -> Fallible<()> {
++        let range = match AnimationRange::from_jsval(cx, value, ()) {
++            Ok(ConversionResult::Success(range)) => boundary.parse(&range)?,
++            Ok(ConversionResult::Failure(message)) => {
++                return Err(Error::Type(message.into_owned()));
++            },
++            Err(()) => return Err(Error::JSFailed),
++        };
++        let slot = match boundary {
++            RangeBoundary::Start => &self.range_start,
++            RangeBoundary::End => &self.range_end,
++        };
++        *slot.safe_borrow_mut(cx.no_gc()) = range;
++        self.range_changed(cx);
++        Ok(())
++    }
++
++    /// Move the start time along with the attachment range and sample the effect with
++    /// its new timing.
++    fn range_changed(&self, cx: &mut JSContext) {
++        if self.has_progress_based_timeline() {
++            self.align_start_time();
++            self.update_finished_state(cx, false);
++        }
+     }
+ 
+     fn effect_end(&self) -> f64 {
+@@ -1009,7 +1265,7 @@ impl Animation {
+             .map_or(0.0, |effect| effect.end_time())
+     }
+ 
+-    fn is_pending(&self) -> bool {
++    pub(crate) fn is_pending(&self) -> bool {
+         self.pending_task.get().is_some()
+     }
+ 
+@@ -1038,7 +1294,16 @@ impl Animation {
+         Some((self.timeline_time()? - start) * *self.playback_rate.get())
+     }
+ 
+-    fn time_in_milliseconds(value: CSSNumberish) -> Fallible<f64> {
++    /// <https://drafts.csswg.org/web-animations-2/#validating-a-css-numberish-time>
++    fn time_from_numberish(&self, value: CSSNumberish) -> Fallible<f64> {
++        if self.has_progress_based_timeline() {
++            return match value {
++                CSSNumberish::Double(_) => None,
++                CSSNumberish::CSSNumericValue(value) => value.to_animation_percentage(),
++            }
++            .map(|time| *time)
++            .ok_or_else(|| Error::Type(c"Expected a percentage".to_owned()));
++        }
+         match value {
+             CSSNumberish::Double(number) => Ok(*number),
+             CSSNumberish::CSSNumericValue(value) => value
+@@ -1105,6 +1370,7 @@ impl Animation {
+     /// Only sample after pending tasks have completed so that intermediate
+     /// seeks during one frame cannot produce spurious events.
+     fn update_style_events(&self, canceled_at: Option<f64>) {
++        let progress_based = self.has_progress_based_timeline();
+         let mut association = self.style_association.borrow_mut();
+         let Some(style) = association.as_mut() else {
+             return;
+@@ -1119,7 +1385,7 @@ impl Animation {
+         let rate = *self.playback_rate.get();
+         let mut timing = self.associated_effect.get().map_or_else(
+             || StyleEventTiming::without_effect(time),
+-            |effect| effect.style_event_timing(time, rate),
++            |effect| effect.style_event_timing(time, self.included_endpoints()),
+         );
+         if canceled_at.is_some() {
+             timing.phase = StyleEventPhase::Idle;
+@@ -1191,7 +1457,8 @@ impl Animation {
+                 self.style_order(style),
+                 action,
+                 name,
+-                elapsed / 1000.,
++                // Percentages do not correspond to a time in seconds.
++                if progress_based { 0. } else { elapsed / 1000. },
+                 scheduled,
+             );
+         });
+@@ -1248,6 +1515,15 @@ impl Animation {
+     }
+ 
+     fn needs_tick(&self) -> bool {
++        if self.has_progress_based_timeline() {
++            // The timeline updates its animations when the current time changes.
++            return self.timeline_time().is_some() &&
++                (self.is_pending() ||
++                    self.style_association
++                        .borrow()
++                        .as_ref()
++                        .is_some_and(|style| style.events_pending));
++        }
+         if !self.is_pending() {
+             let rate = *self.playback_rate.get();
+             if self.start_time.get().is_none() || self.hold_time.get().is_some() || rate == 0. {
+@@ -1348,11 +1624,13 @@ impl Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#waiting-for-the-associated-effect>
+     pub(crate) fn tick(&self, cx: &mut JSContext) {
++        self.align_start_time();
+         let changed_playback = self.pending_task.get() == Some(PendingTask::Pause) ||
+             self.hold_time.get().is_some() ||
+             self.pending_playback_rate.get().is_some();
+         if let Some(task) = self.pending_task.get() &&
+-            let Some(now) = self.timeline_time()
++            let Some(now) = self.timeline_time() &&
++            (self.start_time.get().is_some() || self.hold_time.get().is_some())
+         {
+             let rate = *self.playback_rate.get();
+             self.pending_task.set(None);
+@@ -1463,9 +1741,7 @@ impl Animation {
+ 
+     fn queue_playback_event(&self, cx: &mut JSContext, kind: PlaybackEvent) {
+         let timeline = self.timeline.get();
+-        let timeline_time = timeline
+-            .as_ref()
+-            .and_then(|timeline| timeline.GetCurrentTime());
++        let timeline_time = self.timeline_time().and_then(Finite::new);
+         let (name, current, event_time) = match kind {
+             PlaybackEvent::Finish => {
+                 let rate = *self.playback_rate.get();
+@@ -1497,6 +1773,8 @@ impl Animation {
+             ),
+         };
+         let global = self.global();
++        let current = current.and_then(|time| self.to_numberish(cx, *time));
++        let timeline_time = timeline_time.and_then(|time| self.to_numberish(cx, *time));
+         let event =
+             AnimationPlaybackEvent::new(cx, global.as_window(), name, current, timeline_time);
+         if let Some(timeline) = timeline &&
+@@ -1585,18 +1863,38 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+         self.set_the_timeline(cx, timeline);
+     }
+ 
++    /// <https://drafts.csswg.org/web-animations-2/#dom-animation-rangestart>
++    fn GetRangeStart(&self, cx: &mut JSContext, result: MutableHandleValue) -> Fallible<()> {
++        range_to_jsval(cx, &self.global(), &self.range_start.borrow(), result)
++    }
++
++    /// <https://drafts.csswg.org/web-animations-2/#dom-animation-rangestart>
++    fn SetRangeStart(&self, cx: &mut JSContext, value: HandleValue) -> Fallible<()> {
++        self.set_range(cx, RangeBoundary::Start, value)
++    }
++
++    /// <https://drafts.csswg.org/web-animations-2/#dom-animation-rangeend>
++    fn GetRangeEnd(&self, cx: &mut JSContext, result: MutableHandleValue) -> Fallible<()> {
++        range_to_jsval(cx, &self.global(), &self.range_end.borrow(), result)
++    }
++
++    /// <https://drafts.csswg.org/web-animations-2/#dom-animation-rangeend>
++    fn SetRangeEnd(&self, cx: &mut JSContext, value: HandleValue) -> Fallible<()> {
++        self.set_range(cx, RangeBoundary::End, value)
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
+     fn GetStartTime(&self, cx: &mut JSContext) -> Option<CSSNumberish> {
+         self.flush_style(cx);
+-        self.start_time
+-            .get()
+-            .and_then(Finite::new)
+-            .map(CSSNumberish::Double)
++        self.to_numberish(cx, self.start_time.get()?)
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-start-time-of-an-animation>
+     fn SetStartTime(&self, cx: &mut JSContext, start: Option<CSSNumberish>) -> Fallible<()> {
+-        let start = start.map(Self::time_in_milliseconds).transpose()?;
++        let start = start
++            .map(|time| self.time_from_numberish(time))
++            .transpose()?;
++        self.auto_align_start_time.set(false);
+         self.flush_style(cx);
+         let was_paused = self.play_state() == AnimationPlayState::Paused;
+         if start.is_some() && self.timeline_time().is_none() {
+@@ -1621,15 +1919,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-currenttime>
+     fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<CSSNumberish> {
+         self.flush_style(cx);
+-        self.current_time()
+-            .and_then(Finite::new)
+-            .map(CSSNumberish::Double)
++        self.to_numberish(cx, self.current_time()?)
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-current-time-of-an-animation>
+     fn SetCurrentTime(&self, cx: &mut JSContext, time: Option<CSSNumberish>) -> Fallible<()> {
+-        let time = time.map(Self::time_in_milliseconds).transpose()?;
++        let time = time
++            .map(|time| self.time_from_numberish(time))
++            .transpose()?;
+         if let Some(time) = time {
++            self.auto_align_start_time.set(false);
+             self.silently_set_current_time(time);
+         } else if self.current_time().is_some() {
+             return Err(Error::Type(
+@@ -1647,9 +1946,22 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#set-the-playback-rate-of-an-animation>
+     fn SetPlaybackRate(&self, cx: &mut JSContext, rate: Finite<f64>) {
++        let previous_rate = self.effective_playback_rate();
+         self.pending_playback_rate.set(None);
+         let previous = self.current_time();
+         self.playback_rate.set(rate);
++        if self.has_progress_based_timeline() {
++            let end = self.effect_end();
++            if (previous_rate < 0.0) != (*rate < 0.0) &&
++                end.is_finite() &&
++                let Some(start) = self.start_time.get()
++            {
++                self.start_time.set(Some(end - start));
++                self.align_start_time();
++            }
++            self.update_finished_state(cx, true);
++            return;
++        }
+         if let Some(previous) = previous &&
+             self.timeline.is_some()
+         {
+@@ -1765,7 +2077,11 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             self.override_play_state(cx.no_gc());
+             return Ok(());
+         }
+-        if self.current_time().is_none() {
++        if self.has_progress_based_timeline() {
++            if self.current_time().is_none() {
++                self.auto_align_start_time.set(true);
++            }
++        } else if self.current_time().is_none() {
+             let seek = if *self.playback_rate.get() < 0.0 {
+                 self.effect_end()
+             } else {
+@@ -1793,6 +2109,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
+             return Err(Error::InvalidState(None));
+         }
+         self.apply_pending_playback_rate();
++        self.auto_align_start_time.set(false);
+         self.silently_set_current_time(limit);
+         if self.start_time.get().is_none() &&
+             let Some(now) = self.timeline_time()
+diff --git a/components/script/dom/animations/animationeffect.rs b/components/script/dom/animations/animationeffect.rs
+index 708ce66661..2f6ffc0d08 100644
+--- a/components/script/dom/animations/animationeffect.rs
++++ b/components/script/dom/animations/animationeffect.rs
+@@ -9,10 +9,6 @@ use cssparser::Parser;
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::cell::DomRefCell;
+-use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
+-    AnimationEffectMethods, ComputedEffectTiming, EffectTiming, FillMode, OptionalEffectTiming,
+-    PlaybackDirection,
+-};
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::error::{Error, Fallible};
+ use script_bindings::num::Finite;
+@@ -32,8 +28,14 @@ use style::values::specified::TimingFunction as SpecifiedTimingFunction;
+ use style_traits::{ParsingMode, ToCss};
+ 
+ use crate::css::css::parser_context_for_document;
+-use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
+-use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
++use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::{
++    AnimationEffectMethods, ComputedEffectTiming, EffectTiming, FillMode, OptionalEffectTiming,
++    PlaybackDirection,
++};
++use crate::dom::bindings::codegen::UnionTypes::{
++    DoubleOrCSSNumericValue as CSSNumberish, UnrestrictedDoubleOrCSSNumericValue,
++    UnrestrictedDoubleOrCSSNumericValueOrString as Duration,
++};
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::types::Animation;
+ use crate::dom::{Document, Window};
+@@ -116,6 +118,8 @@ pub(crate) struct SpecifiedTimingProperties {
+ 
+ /// Normal playback includes the start or the end depending on direction.
+ /// commitStyles() includes both so finish() can be committed without filling.
++/// Both are also included at the boundaries of a progress-based timeline, as
++/// an animation could not reach a time beyond them.
+ /// <https://drafts.csswg.org/web-animations-1/#endpoint-inclusive-active-interval>
+ #[derive(Clone, Copy, PartialEq)]
+ pub(super) enum IncludedEndpoints {
+@@ -271,6 +275,37 @@ impl SpecifiedTimingProperties {
+         }
+     }
+ 
++    /// Convert to percentages of a progress-based timeline, given the length of the
++    /// animation attachment range.
++    /// <https://drafts.csswg.org/web-animations-2/#normalize-specified-timing>
++    fn normalized(&self, range_length: f64) -> Self {
++        let mut timing = self.clone();
++        // A zero or infinite count leaves no time for a single iteration.
++        let iteration_duration = if self.iteration_count == 0. {
++            0.
++        } else {
++            range_length / self.iteration_count
++        };
++        let end_time = self.end_time();
++        let (start_delay, end_delay, duration) = match self.iteration_duration {
++            IterationDurationOrAuto::Auto => (0., 0., iteration_duration),
++            _ if end_time == 0. => (0., 0., 0.),
++            _ if end_time.is_infinite() => (0., 0., iteration_duration),
++            IterationDurationOrAuto::Duration(duration) => {
++                let scale = range_length / end_time;
++                (
++                    *self.start_delay * scale,
++                    *self.end_delay * scale,
++                    duration * scale,
++                )
++            },
++        };
++        timing.start_delay = Finite::new(start_delay).unwrap_or_default();
++        timing.end_delay = Finite::new(end_delay).unwrap_or_default();
++        timing.iteration_duration = IterationDurationOrAuto::Duration(duration);
++        timing
++    }
++
+     /// <https://drafts.csswg.org/web-animations-1/#active-duration>
+     fn active_duration(&self) -> f64 {
+         let duration = self.iteration_duration.computed_value();
+@@ -459,48 +494,74 @@ impl AnimationEffect {
+         }
+     }
+ 
++    /// Run a function with the timing in the units of the animation's timeline.
++    fn with_timing<T>(&self, function: impl FnOnce(&SpecifiedTimingProperties) -> T) -> T {
++        let range_length = self
++            .associated_animation
++            .get()
++            .and_then(|animation| animation.progress_range_length());
++        let timing = self.specified_timing_properties.borrow();
++        match range_length {
++            Some(length) => function(&timing.normalized(length)),
++            None => function(&timing),
++        }
++    }
++
+     pub(super) fn end_time(&self) -> f64 {
+-        self.specified_timing_properties.borrow().end_time()
++        self.with_timing(|timing| timing.end_time())
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#in-effect>
+-    pub(super) fn is_in_effect(&self, time: f64, rate: f64) -> bool {
+-        let timing = self.specified_timing_properties.borrow();
+-        timing
+-            .active_time(time, timing.phase(time, IncludedEndpoints::for_rate(rate)))
+-            .is_some()
++    pub(super) fn is_in_effect(&self, time: f64, interval: IncludedEndpoints) -> bool {
++        self.with_timing(|timing| {
++            timing
++                .active_time(time, timing.phase(time, interval))
++                .is_some()
++        })
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#animation-effect-phases-and-states>
+-    pub(super) fn is_current_or_in_effect(&self, time: f64, rate: f64) -> bool {
+-        let timing = self.specified_timing_properties.borrow();
+-        let phase = timing.phase(time, IncludedEndpoints::for_rate(rate));
+-        (phase == EffectPhase::Before && rate > 0.0) ||
+-            (phase == EffectPhase::After && rate < 0.0) ||
+-            timing.active_time(time, phase).is_some()
++    pub(super) fn is_current_or_in_effect(
++        &self,
++        time: f64,
++        rate: f64,
++        interval: IncludedEndpoints,
++    ) -> bool {
++        self.with_timing(|timing| {
++            let phase = timing.phase(time, interval);
++            (phase == EffectPhase::Before && rate > 0.0) ||
++                (phase == EffectPhase::After && rate < 0.0) ||
++                timing.active_time(time, phase).is_some()
++        })
+     }
+ 
+-    pub(super) fn style_event_timing(&self, time: f64, rate: f64) -> StyleEventTiming {
+-        let timing = self.specified_timing_properties.borrow();
+-        let delay = *timing.start_delay;
+-        let duration = timing.active_duration();
+-        let phase = match timing.phase(time, IncludedEndpoints::for_rate(rate)) {
+-            EffectPhase::Before => StyleEventPhase::Before,
+-            EffectPhase::After => StyleEventPhase::After,
+-            EffectPhase::Active => {
+-                let (iteration, _) = timing.iteration_position(time - delay, EffectPhase::Active);
+-                StyleEventPhase::Active(iteration)
+-            },
+-        };
+-        StyleEventTiming {
+-            phase,
+-            delay,
+-            active_time: (time - delay).max(0.).min(duration),
+-            interval_start: (-delay).max(0.).min(duration),
+-            interval_end: (timing.end_time() - delay).max(0.).min(duration),
+-            iteration_start: *timing.iteration_start,
+-            duration: timing.iteration_duration.computed_value(),
+-        }
++    pub(super) fn style_event_timing(
++        &self,
++        time: f64,
++        interval: IncludedEndpoints,
++    ) -> StyleEventTiming {
++        self.with_timing(|timing| {
++            let delay = *timing.start_delay;
++            let duration = timing.active_duration();
++            let phase = match timing.phase(time, interval) {
++                EffectPhase::Before => StyleEventPhase::Before,
++                EffectPhase::After => StyleEventPhase::After,
++                EffectPhase::Active => {
++                    let (iteration, _) =
++                        timing.iteration_position(time - delay, EffectPhase::Active);
++                    StyleEventPhase::Active(iteration)
++                },
++            };
++            StyleEventTiming {
++                phase,
++                delay,
++                active_time: (time - delay).max(0.).min(duration),
++                interval_start: (-delay).max(0.).min(duration),
++                interval_end: (timing.end_time() - delay).max(0.).min(duration),
++                iteration_start: *timing.iteration_start,
++                duration: timing.iteration_duration.computed_value(),
++            }
++        })
+     }
+ 
+     pub(super) fn script_sample(
+@@ -509,10 +570,7 @@ impl AnimationEffect {
+         interval: IncludedEndpoints,
+         accumulate: bool,
+     ) -> Option<ScriptSample> {
+-        let sample = self
+-            .specified_timing_properties
+-            .borrow()
+-            .iteration_progress(time, interval)?;
++        let sample = self.with_timing(|timing| timing.iteration_progress(time, interval))?;
+         Some(ScriptSample {
+             progress: *sample.progress,
+             before: sample.before,
+@@ -580,14 +638,16 @@ impl AnimationEffect {
+             .duration
+             .as_ref()
+             .map(|duration| match duration {
+-                UnrestrictedDoubleOrString::UnrestrictedDouble(double) => {
++                Duration::UnrestrictedDouble(double) => {
+                     if *double < 0.0 || double.is_nan() {
+                         Err(())
+                     } else {
+                         Ok(IterationDurationOrAuto::Duration(*double))
+                     }
+                 },
+-                UnrestrictedDoubleOrString::String(string) => {
++                // Percentages are only used for computed durations.
++                Duration::CSSNumericValue(_) => Err(()),
++                Duration::String(string) => {
+                     if string == "auto" {
+                         Ok(IterationDurationOrAuto::Auto)
+                     } else {
+@@ -681,10 +741,6 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-getcomputedtiming>
+     fn GetComputedTiming(&self, cx: &mut JSContext) -> ComputedEffectTiming {
+         let mut parent = self.GetTiming(cx);
+-        let timing = self.specified_timing_properties.borrow();
+-        parent.duration = UnrestrictedDoubleOrString::UnrestrictedDouble(
+-            timing.iteration_duration.computed_value(),
+-        );
+         if parent.fill == FillMode::Auto {
+             parent.fill = FillMode::None;
+         }
+@@ -692,21 +748,51 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+         let animation = self.associated_animation.get();
+         let local_time = animation
+             .as_ref()
+-            .and_then(|animation| animation.current_time())
+-            .and_then(Finite::new);
+-        let progress = animation.as_ref().and_then(|animation| {
+-            timing.iteration_progress(
+-                *local_time?,
+-                IncludedEndpoints::for_rate(*animation.PlaybackRate()),
++            .and_then(|animation| animation.current_time());
++        let (duration, end_time, active_duration, progress) = self.with_timing(|timing| {
++            let progress = animation.as_ref().and_then(|animation| {
++                timing.iteration_progress(local_time?, animation.included_endpoints())
++            });
++            (
++                timing.iteration_duration.computed_value(),
++                timing.end_time(),
++                timing.active_duration(),
++                progress,
+             )
+         });
+ 
++        // Times are percentages while the animation has a progress-based timeline.
++        // <https://drafts.csswg.org/web-animations-2/#the-computedeffecttiming-dictionary>
++        let timeline = animation
++            .and_then(|animation| animation.timeline())
++            .filter(|timeline| timeline.is_progress_based());
++        let mut to_time = |time: f64| match &timeline {
++            Some(timeline) => timeline.to_numberish(cx, time),
++            None => Finite::new(time).map(CSSNumberish::Double),
++        };
++        let start_time = to_time(0.);
++        let local_time = local_time.and_then(&mut to_time);
++        let mut to_duration = |time: f64| match to_time(time) {
++            Some(CSSNumberish::CSSNumericValue(value)) => {
++                UnrestrictedDoubleOrCSSNumericValue::CSSNumericValue(value)
++            },
++            _ => UnrestrictedDoubleOrCSSNumericValue::UnrestrictedDouble(time),
++        };
++        parent.duration = match to_duration(duration) {
++            UnrestrictedDoubleOrCSSNumericValue::CSSNumericValue(value) => {
++                Duration::CSSNumericValue(value)
++            },
++            UnrestrictedDoubleOrCSSNumericValue::UnrestrictedDouble(duration) => {
++                Duration::UnrestrictedDouble(duration)
++            },
++        };
++
+         ComputedEffectTiming {
+             parent,
+             // A top-level effect starts at zero, independent of its delay.
+-            startTime: Some(Finite::default()),
+-            endTime: Some(timing.end_time()),
+-            activeDuration: Some(timing.active_duration()),
++            startTime: start_time,
++            endTime: Some(to_duration(end_time)),
++            activeDuration: Some(to_duration(active_duration)),
+             localTime: Some(local_time),
+             progress: Some(progress.as_ref().map(|sample| sample.progress)),
+             currentIteration: Some(progress.map(|sample| sample.iteration)),
+@@ -717,6 +803,15 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
+     fn UpdateTiming(&self, cx: &mut JSContext, timing: &OptionalEffectTiming) -> Fallible<()> {
+         // > Updates the specified timing properties of this animation effect by performing the procedure
+         // > to update the timing properties of an animation effect passing the timing parameter as input.
++        if timing.iterations.is_some_and(f64::is_infinite) &&
++            self.associated_animation
++                .get()
++                .is_some_and(|animation| animation.has_progress_based_timeline())
++        {
++            return Err(Error::Type(
++                c"A progress-based timeline requires a finite iteration count".to_owned(),
++            ));
++        }
+         self.update_the_timing_properties(timing)?;
+         if let Some(animation) = self.associated_animation.get() {
+             let changed = TimingOverrides::from(timing);
+@@ -746,15 +841,11 @@ impl IterationDurationOrAuto {
+     }
+ }
+ 
+-impl From<IterationDurationOrAuto> for UnrestrictedDoubleOrString {
++impl From<IterationDurationOrAuto> for Duration {
+     fn from(value: IterationDurationOrAuto) -> Self {
+         match value {
+-            IterationDurationOrAuto::Auto => {
+-                UnrestrictedDoubleOrString::String(DOMString::from_static("auto"))
+-            },
+-            IterationDurationOrAuto::Duration(double) => {
+-                UnrestrictedDoubleOrString::UnrestrictedDouble(double)
+-            },
++            IterationDurationOrAuto::Auto => Duration::String(DOMString::from_static("auto")),
++            IterationDurationOrAuto::Duration(double) => Duration::UnrestrictedDouble(double),
+         }
+     }
+ }
+diff --git a/components/script/dom/animations/animationrange.rs b/components/script/dom/animations/animationrange.rs
+index 3a6ff16850..83076af90c 100644
+--- a/components/script/dom/animations/animationrange.rs
++++ b/components/script/dom/animations/animationrange.rs
+@@ -3,18 +3,33 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use cssparser::Parser;
+-use script_bindings::error::{Error, ErrorResult, Fallible};
++use js::context::JSContext;
++use js::conversions::ToJSValConvertible;
++use js::gc::MutableHandleValue;
++use script_bindings::error::{Error, Fallible};
+ use style::parser::Parse;
+ use style::stylesheets::CssRuleType;
+-use style::values::specified::animation::TimelineRangeName;
++use style::values::computed::{LengthPercentage as ComputedLengthPercentage, Percentage};
++use style::values::generics::animation::AnimationRangeValue as GenericAnimationRangeValue;
++use style::values::specified::animation::{AnimationRangeValue, TimelineRangeName};
+ use style::values::specified::{AnimationRangeEnd, AnimationRangeStart, LengthPercentage};
+-use style_traits::ParsingMode;
++use style_traits::{ParsingMode, ToCss};
+ 
+ use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
++use crate::dom::bindings::codegen::Bindings::AnimatableBinding::TimelineRangeOffset;
+ use crate::dom::bindings::codegen::Bindings::CSSKeywordValueBinding::CSSKeywordValueMethods;
++use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericValueMethods;
+ use crate::dom::bindings::codegen::UnionTypes::TimelineRangeOffsetOrCSSNumericValueOrCSSKeywordValueOrString as AnimationRange;
++use crate::dom::bindings::root::Dom;
++use crate::dom::bindings::str::{DOMString, USVString};
++use crate::dom::globalscope::GlobalScope;
+ use crate::dom::types::CSSNumericValue;
+ 
++/// One end of an animation attachment range.
++/// <https://drafts.csswg.org/web-animations-2/#animation-attachment-range>
++pub(crate) type ComputedRange = GenericAnimationRangeValue<ComputedLengthPercentage>;
++
++#[derive(Clone, Copy)]
+ pub(crate) enum RangeBoundary {
+     Start,
+     End,
+@@ -24,7 +39,8 @@ fn invalid_range() -> Error {
+     Error::Type(c"Invalid animation attachment range".to_owned())
+ }
+ 
+-fn parse_offset(value: &CSSNumericValue) -> Fallible<LengthPercentage> {
++/// Parse a `CSSNumericValue` as `<length-percentage>`.
++pub(super) fn parse_offset(value: &CSSNumericValue) -> Fallible<LengthPercentage> {
+     // A CSSUnitValue with unit "number" is not a length, even when zero.
+     let context = parser_context_for_anonymous_content(
+         CssRuleType::Style,
+@@ -37,51 +53,82 @@ fn parse_offset(value: &CSSNumericValue) -> Fallible<LengthPercentage> {
+ }
+ 
+ impl RangeBoundary {
++    pub(crate) fn normal(self) -> ComputedRange {
++        ComputedRange::normal(self.default_offset())
++    }
++
++    /// The offset of a range which only specifies a name.
++    fn default_offset(self) -> ComputedLengthPercentage {
++        ComputedLengthPercentage::new_percent(Percentage(match self {
++            Self::Start => 0.,
++            Self::End => 1.,
++        }))
++    }
++
+     /// <https://drafts.csswg.org/web-animations-2/#the-animatable-interface-mixin>
+-    pub(crate) fn validate(self, range: &AnimationRange) -> ErrorResult {
+-        let offset = match range {
++    pub(crate) fn parse(self, range: &AnimationRange) -> Fallible<ComputedRange> {
++        let (name, offset) = match range {
+             AnimationRange::String(text) => {
+                 let text = text.str();
+-                if text.eq_ignore_ascii_case("normal") {
+-                    return Ok(());
+-                }
+                 let context = parser_context_for_anonymous_content(
+                     CssRuleType::Style,
+                     ParsingMode::DEFAULT,
+                     &ANONYMOUS_CONTENT_URL_DATA,
+                 );
+-                Parser::new(&text)
++                let AnimationRangeValue { name, lp } = Parser::new(&text)
+                     .parse_entirely(|input| match self {
+-                        Self::Start => AnimationRangeStart::parse(&context, input).map(|v| v.0.lp),
+-                        Self::End => AnimationRangeEnd::parse(&context, input).map(|v| v.0.lp),
++                        Self::Start => AnimationRangeStart::parse(&context, input).map(|v| v.0),
++                        Self::End => AnimationRangeEnd::parse(&context, input).map(|v| v.0),
+                     })
+-                    .map_err(|_| invalid_range())?
++                    .map_err(|_| invalid_range())?;
++                (name, lp)
+             },
+             AnimationRange::CSSKeywordValue(value) => {
+                 if value.Value().eq_ignore_ascii_case("normal") {
+-                    return Ok(());
++                    return Ok(self.normal());
+                 }
+                 return Err(invalid_range());
+             },
+-            AnimationRange::CSSNumericValue(value) => parse_offset(value)?,
++            AnimationRange::CSSNumericValue(value) => {
++                (TimelineRangeName::None, parse_offset(value)?)
++            },
+             AnimationRange::TimelineRangeOffset(range) => {
+-                if let Some(Some(name)) = &range.rangeName {
+-                    Parser::new(&name.str())
++                let name = match &range.rangeName {
++                    Some(Some(name)) => Parser::new(&name.str())
+                         .parse_entirely(TimelineRangeName::parse)
+-                        .map_err(|_| invalid_range())?;
+-                }
++                        .map_err(|_| invalid_range())?,
++                    _ => TimelineRangeName::None,
++                };
+                 let Some(offset) = range.offset.as_deref() else {
+-                    return Ok(());
++                    return Ok(ComputedRange::new(name, self.default_offset()));
+                 };
+-                parse_offset(offset)?
++                (name, parse_offset(offset)?)
+             },
+         };
+ 
+         // Unlike a CSS declaration, this value has no element to resolve
+         // relative units against. Check every leaf, including nested calc().
+-        offset
+-            .compute_without_context()
+-            .map(|_| ())
+-            .ok_or_else(invalid_range)
++        let offset = offset.compute_without_context().ok_or_else(invalid_range)?;
++        Ok(ComputedRange::new(name, offset))
++    }
++}
++
++/// <https://drafts.csswg.org/web-animations-2/#dom-animation-rangestart>
++pub(super) fn range_to_jsval(
++    cx: &mut JSContext,
++    global: &GlobalScope,
++    range: &ComputedRange,
++    result: MutableHandleValue,
++) -> Fallible<()> {
++    if range.name.is_normal() {
++        DOMString::from_static("normal").to_jsval(cx, result);
++        return Ok(());
+     }
++    let offset = CSSNumericValue::Parse(cx, global, USVString(range.lp.to_css_string()))?;
++    let mut dictionary = TimelineRangeOffset::empty();
++    dictionary.rangeName =
++        (!range.name.is_none()).then(|| Some(DOMString::from(range.name.to_css_string()).into()));
++    dictionary.offset = Some(Dom::from_ref(&*offset));
++    dictionary.to_jsval(cx, result);
++    Ok(())
+ }
+diff --git a/components/script/dom/animations/animationtimeline.rs b/components/script/dom/animations/animationtimeline.rs
+index 66ad90af5e..a2ce50996d 100644
+--- a/components/script/dom/animations/animationtimeline.rs
++++ b/components/script/dom/animations/animationtimeline.rs
+@@ -5,6 +5,8 @@
+ use std::cell::Cell;
+ 
+ use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::inheritance::Castable;
+ use script_bindings::num::Finite;
+ use script_bindings::reflector::Reflector;
+ use script_bindings::root::Dom;
+@@ -12,9 +14,10 @@ use time::Duration;
+ 
+ use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+ use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as CSSNumberish;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+-use crate::dom::types::Document;
++use crate::dom::types::{CSSUnitValue, Document, ScrollTimeline};
+ 
+ /// <https://drafts.csswg.org/web-animations-1/#animationtimeline>
+ #[dom_struct]
+@@ -61,6 +64,33 @@ impl AnimationTimeline {
+         self.document.set(Some(document));
+     }
+ 
++    /// Whether times are percentages of a finite range instead of durations.
++    /// <https://drafts.csswg.org/web-animations-2/#progress-based-timeline>
++    pub(crate) fn is_progress_based(&self) -> bool {
++        self.is::<ScrollTimeline>()
++    }
++
++    /// The current time in milliseconds, or as a percentage for a progress-based timeline.
++    pub(super) fn sampled_time(&self) -> Option<f64> {
++        if let Some(timeline) = self.downcast::<ScrollTimeline>() {
++            return timeline.current_percentage();
++        }
++        if !self.document()?.is_active() {
++            return None;
++        }
++        Some(self.current_time_in_milliseconds())
++    }
++
++    /// Expose a time on this timeline to script.
++    pub(super) fn to_numberish(&self, cx: &mut JSContext, time: f64) -> Option<CSSNumberish> {
++        let time = Finite::new(time)?;
++        if !self.is_progress_based() {
++            return Some(CSSNumberish::Double(time));
++        }
++        let value = CSSUnitValue::new_percentage(cx, &self.global(), time);
++        Some(CSSNumberish::CSSNumericValue(DomRoot::upcast(value)))
++    }
++
+     pub(crate) fn document(&self) -> Option<DomRoot<Document>> {
+         self.default_timeline
+             .as_deref()
+@@ -71,6 +101,9 @@ impl AnimationTimeline {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#convert-timeline-times-to-origin-relative-time>
+     pub(super) fn origin_relative_time(&self, time: f64) -> Option<Finite<f64>> {
++        if self.is_progress_based() {
++            return None;
++        }
+         Finite::new(time + *self.origin_time)
+     }
+ 
+@@ -110,16 +143,14 @@ impl AnimationTimeline {
+ 
+ impl AnimationTimelineMethods<crate::DomTypeHolder> for AnimationTimeline {
+     /// <https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime>
+-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
+-        if !self.document()?.is_active() {
+-            return None;
+-        }
+-        Finite::new(self.current_time_in_milliseconds())
++    fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<CSSNumberish> {
++        self.to_numberish(cx, self.sampled_time()?)
+     }
+ 
+     /// <https://drafts.csswg.org/web-animations-2/#dom-animationtimeline-duration>
+-    fn GetDuration(&self) -> Option<CSSNumberish> {
++    fn GetDuration(&self, cx: &mut JSContext) -> Option<CSSNumberish> {
+         // Document timelines have no fixed duration.
+-        None
++        self.is_progress_based()
++            .then(|| self.to_numberish(cx, 100.))?
+     }
+ }
+diff --git a/components/script/dom/animations/cssanimation.rs b/components/script/dom/animations/cssanimation.rs
+index 4f81b65ca7..f2e8da1d33 100644
+--- a/components/script/dom/animations/cssanimation.rs
++++ b/components/script/dom/animations/cssanimation.rs
+@@ -2,10 +2,12 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::rc::Rc;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::domstring::TracedDOMString;
+-use script_bindings::reflector::reflect_dom_object;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object;
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
+ use stylo_atoms::Atom;
+@@ -27,9 +29,9 @@ impl CSSAnimation {
+     }
+ 
+     pub(super) fn new(cx: &mut JSContext, window: &Window, animation_name: Atom) -> DomRoot<Self> {
+-        reflect_dom_object(
++        reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(Self {
++            Rc::new(Self {
+                 animation: Animation::new_inherited(),
+                 animation_name,
+             }),
+diff --git a/components/script/dom/animations/csstransition.rs b/components/script/dom/animations/csstransition.rs
+index a044d53087..5d732e3c70 100644
+--- a/components/script/dom/animations/csstransition.rs
++++ b/components/script/dom/animations/csstransition.rs
+@@ -2,10 +2,12 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::rc::Rc;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::domstring::TracedDOMString;
+-use script_bindings::reflector::reflect_dom_object;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object;
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
+ use stylo_atoms::Atom;
+@@ -31,9 +33,9 @@ impl CSSTransition {
+         window: &Window,
+         transition_property: Atom,
+     ) -> DomRoot<Self> {
+-        reflect_dom_object(
++        reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(Self {
++            Rc::new(Self {
+                 animation: Animation::new_inherited(),
+                 transition_property,
+             }),
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index d407c3369e..d787865069 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -23,7 +23,6 @@ use js::rust::{
+ };
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+-use script_bindings::codegen::GenericBindings::AnimationEffectBinding::OptionalEffectTiming;
+ use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
+     BaseKeyframe, BasePropertyIndexedKeyframe, CompositeOperation, CompositeOperationOrAuto,
+     IterationCompositeOperation,
+@@ -32,7 +31,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+ use script_bindings::codegen::GenericUnionTypes::{
+     CompositeOperationOrAutoOrCompositeOperationOrAutoSequence as CompositeList,
+     DoubleOrString as Offset, DoubleOrStringOrDoubleOrStringOrNullSequence as OffsetList,
+-    StringOrStringSequence, UnrestrictedDoubleOrKeyframeEffectOptions, UnrestrictedDoubleOrString,
++    StringOrStringSequence,
+ };
+ use script_bindings::conversions::StringificationBehavior;
+ use script_bindings::error::{Error, Fallible};
+@@ -65,7 +64,11 @@ use stylo_atoms::Atom;
+ use crate::css::css::parser_context_for_document;
+ use crate::dom::Document;
+ use crate::dom::animationeffect::{AnimationEffect, IncludedEndpoints};
++use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::OptionalEffectTiming;
+ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
++use crate::dom::bindings::codegen::UnionTypes::{
++    UnrestrictedDoubleOrCSSNumericValueOrString, UnrestrictedDoubleOrKeyframeEffectOptions,
++};
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::element::Element;
+ use crate::dom::window::Window;
+@@ -363,7 +366,9 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         let timing = match options {
+             UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
+                 OptionalEffectTiming {
+-                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(duration)),
++                    duration: Some(
++                        UnrestrictedDoubleOrCSSNumericValueOrString::UnrestrictedDouble(duration),
++                    ),
+                     ..OptionalEffectTiming::empty()
+                 }
+             },
+diff --git a/components/script/dom/animations/mod.rs b/components/script/dom/animations/mod.rs
+index 72569eecfc..5ad9c7fbe3 100644
+--- a/components/script/dom/animations/mod.rs
++++ b/components/script/dom/animations/mod.rs
+@@ -10,3 +10,5 @@ pub(crate) mod cssanimation;
+ pub(crate) mod csstransition;
+ pub(crate) mod documenttimeline;
+ pub(crate) mod keyframeeffect;
++pub(crate) mod scrolltimeline;
++pub(crate) mod viewtimeline;
+diff --git a/components/script/dom/animations/scrolltimeline.rs b/components/script/dom/animations/scrolltimeline.rs
+new file mode 100644
+index 0000000000..d4f4d5ecb3
+--- /dev/null
++++ b/components/script/dom/animations/scrolltimeline.rs
+@@ -0,0 +1,431 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::rc::Rc;
++
++use dom_struct::dom_struct;
++use js::context::{JSContext, NoGC};
++use js::rust::HandleObject;
++use layout_api::{
++    QueryMsg, ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry,
++};
++use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
++use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
++use script_bindings::inheritance::Castable;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
++use script_bindings::root::{Dom, DomRoot};
++use style::context::QuirksMode;
++use style::values::computed::{Length, LengthPercentage, ViewTimelineInset};
++use style::values::generics::length::GenericLengthPercentageOrAuto;
++use style::values::specified::animation::TimelineRangeName;
++
++use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::{
++    ScrollAxis, ScrollTimelineMethods, ScrollTimelineOptions,
++};
++use crate::dom::bindings::weakref::DOMTracker;
++use crate::dom::node::{Node, NodeTraits, from_untrusted_node_address};
++use crate::dom::types::{
++    Animation, AnimationTimeline, Document, Element, HTMLElement, ViewTimeline,
++};
++use crate::dom::window::Window;
++
++/// The element which provides the scroll container of a timeline.
++#[derive(JSTraceable, MallocSizeOf, PartialEq)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(super) enum TimelineSource {
++    Element(Option<Dom<Element>>),
++    /// The nearest ancestor scroll container can change along with layout.
++    Nearest(Dom<Element>),
++}
++
++/// The box whose scroll position drives a timeline.
++enum ScrollContainer {
++    Viewport(DomRoot<Document>),
++    Element(DomRoot<Element>),
++}
++
++/// The scroll offsets at which an edge of the subject coincides with an edge of the view
++/// progress visibility range. These do not depend on the scroll offset, and may lie outside
++/// of the offsets that can be scrolled to.
++#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
++struct ViewExtent {
++    start_enters: f64,
++    end_enters: f64,
++    start_exits: f64,
++    end_exits: f64,
++}
++
++/// A sample of a scroll container along the axis of a timeline. Every value is in CSS
++/// pixels and grows in the direction of scrolling, whatever the writing mode.
++#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
++pub(super) struct ScrollExtent {
++    offset: f64,
++    scroll_length: f64,
++    view: Option<ViewExtent>,
++}
++
++impl ScrollExtent {
++    fn new(
++        geometry: &ScrollTimelineGeometry,
++        axis: ScrollAxis,
++        inset: Option<ViewTimelineInset>,
++    ) -> Option<Self> {
++        let horizontal = match axis {
++            ScrollAxis::X => true,
++            ScrollAxis::Y => false,
++            ScrollAxis::Block => geometry.writing_mode.is_vertical(),
++            ScrollAxis::Inline => !geometry.writing_mode.is_vertical(),
++        };
++        let (min, max) = geometry.scroll_range;
++        let (min, max, offset, scrollport) = if horizontal {
++            let offset = geometry.scroll_offset.x;
++            (min.x, max.x, offset, geometry.scrollport.width)
++        } else {
++            let offset = geometry.scroll_offset.y;
++            (min.y, max.y, offset, geometry.scrollport.height)
++        };
++        // Without any overflow both positions of 0% and 100% coincide.
++        let scroll_length = f64::from(max - min);
++        if scroll_length <= 0. && geometry.subject.is_none() {
++            return None;
++        }
++
++        // The initial scroll position is at the far edge in a reversed flow, for
++        // example in the inline axis of `direction: rtl`.
++        let writing_mode = geometry.writing_mode;
++        let reversed = if scroll_length > 0. {
++            max <= 0.
++        } else if horizontal {
++            writing_mode.is_vertical_rl() ||
++                (writing_mode.is_horizontal() && !writing_mode.is_bidi_ltr())
++        } else {
++            writing_mode.is_vertical() && !writing_mode.is_inline_tb()
++        };
++        let view = geometry.subject.map(|subject| {
++            let (start, end) = if horizontal {
++                (subject.min.x, subject.max.x)
++            } else {
++                (subject.min.y, subject.max.y)
++            };
++            let (start, end) = if reversed {
++                (scrollport - end, scrollport - start)
++            } else {
++                (start, end)
++            };
++            // TODO: `auto` corresponds to `scroll-padding`, which is not supported yet.
++            let resolve = |inset: &GenericLengthPercentageOrAuto<LengthPercentage>| match inset {
++                GenericLengthPercentageOrAuto::Auto => 0.,
++                GenericLengthPercentageOrAuto::LengthPercentage(inset) => {
++                    f64::from(inset.resolve(Length::new(scrollport)).px())
++                },
++            };
++            let (start, end) = (f64::from(start), f64::from(end));
++            let visibility_start = inset.as_ref().map_or(0., |inset| resolve(&inset.start));
++            let visibility_end =
++                f64::from(scrollport) - inset.as_ref().map_or(0., |inset| resolve(&inset.end));
++
++            ViewExtent {
++                start_enters: start - visibility_end,
++                end_enters: end - visibility_end,
++                start_exits: start - visibility_start,
++                end_exits: end - visibility_start,
++            }
++        });
++        let extent = Self {
++            offset: offset.abs().into(),
++            scroll_length,
++            view,
++        };
++        let (start, end) = extent.timeline_range();
++        (start != end).then_some(extent)
++    }
++
++    /// The scroll offsets at both ends of a named range. These may lie outside of the
++    /// offsets that can be scrolled to.
++    /// <https://drafts.csswg.org/scroll-animations-1/#view-timelines-ranges>
++    fn named_range(&self, name: TimelineRangeName) -> (f64, f64) {
++        let Some(view) = &self.view else {
++            // The names are only defined for view progress timelines.
++            return (0., self.scroll_length);
++        };
++        let cover = (view.start_enters, view.end_exits);
++        // A subject smaller than the visibility range is contained between its complete
++        // entry and the beginning of its exit. A larger one covers the visibility range
++        // in the reverse order.
++        let contain = (
++            view.end_enters.min(view.start_exits),
++            view.end_enters.max(view.start_exits),
++        );
++        match name {
++            TimelineRangeName::Normal | TimelineRangeName::None | TimelineRangeName::Cover => cover,
++            TimelineRangeName::Contain => contain,
++            TimelineRangeName::Entry => (cover.0, contain.0),
++            TimelineRangeName::Exit => (contain.1, cover.1),
++            TimelineRangeName::EntryCrossing => (cover.0, view.end_enters),
++            TimelineRangeName::ExitCrossing => (view.start_exits, cover.1),
++            TimelineRangeName::Scroll => (0., self.scroll_length),
++        }
++    }
++
++    /// The scroll offsets which correspond to a progress of 0% and 100%.
++    pub(super) fn timeline_range(&self) -> (f64, f64) {
++        self.named_range(TimelineRangeName::Normal)
++    }
++
++    fn percentage(&self, offset: f64) -> f64 {
++        let (start, end) = self.timeline_range();
++        (offset - start) / (end - start) * 100.
++    }
++
++    /// Whether anything other than the scroll offset is different.
++    fn has_same_range(&self, other: &Self) -> bool {
++        self.scroll_length == other.scroll_length && self.view == other.view
++    }
++}
++
++/// <https://drafts.csswg.org/scroll-animations-1/#scrolltimeline>
++#[dom_struct]
++pub(crate) struct ScrollTimeline {
++    animation_timeline: AnimationTimeline,
++    source: TimelineSource,
++    axis: ScrollAxis,
++    /// The state of the scroll container the last time that the current time was updated,
++    /// or `None` if the timeline was inactive.
++    #[no_trace]
++    extent: Cell<Option<ScrollExtent>>,
++    /// The animations attached to this timeline, including ones that have moved to
++    /// another timeline since the last update.
++    animations: DOMTracker<Animation>,
++}
++
++impl ScrollTimeline {
++    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
++    pub(super) fn new_inherited(source: TimelineSource, axis: ScrollAxis) -> Self {
++        Self {
++            animation_timeline: AnimationTimeline::new_inherited(Default::default()),
++            source,
++            axis,
++            extent: Cell::new(None),
++            animations: DOMTracker::new(),
++        }
++    }
++
++    /// Register the timeline with the document that updates it every frame.
++    pub(super) fn attach_to_document(&self, document: &Document) {
++        self.upcast::<AnimationTimeline>().set_document(document);
++        document.animation_manager().track_scroll_timeline(self);
++    }
++
++    pub(super) fn attach_animation(&self, no_gc: &NoGC, animation: &Animation) {
++        self.animations.retain(no_gc, |other| other != animation);
++        self.animations.track(animation);
++    }
++
++    /// Bring the timeline up to date for the first time. Script can read the current time
++    /// immediately after creating a timeline, before the next frame.
++    pub(super) fn sample_after_reflow(&self, cx: &mut JSContext) {
++        let Some(document) = self.upcast::<AnimationTimeline>().document() else {
++            return;
++        };
++        if document.is_active() {
++            document
++                .window()
++                .layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
++            self.extent.set(self.measure(cx.no_gc()));
++        }
++    }
++
++    fn scroll_container(&self, _no_gc: &NoGC) -> Option<ScrollContainer> {
++        match &self.source {
++            TimelineSource::Element(element) => {
++                let element = element.as_ref()?.as_rooted();
++                Some(if element.is_root() {
++                    ScrollContainer::Viewport(element.owner_document())
++                } else {
++                    ScrollContainer::Element(element)
++                })
++            },
++            TimelineSource::Nearest(element) => {
++                let response = element
++                    .owner_window()
++                    .scroll_container_query_without_reflow(
++                        Some(element.upcast()),
++                        ScrollContainerQueryFlags::ForTimeline,
++                    )?;
++                match response {
++                    ScrollContainerResponse::Viewport(..) => {
++                        Some(ScrollContainer::Viewport(element.owner_document()))
++                    },
++                    ScrollContainerResponse::Element(address, ..) => {
++                        #[expect(unsafe_code)]
++                        let node = unsafe { from_untrusted_node_address(address) };
++                        DomRoot::downcast(node).map(ScrollContainer::Element)
++                    },
++                }
++            },
++        }
++    }
++
++    /// Query the state of the scroll container after the most recent layout.
++    fn measure(&self, no_gc: &NoGC) -> Option<ScrollExtent> {
++        let view = self.downcast::<ViewTimeline>();
++        let subject = match view {
++            Some(view) => Some(view.subject()),
++            None => None,
++        };
++        let subject = subject.as_deref().map(Castable::upcast::<Node>);
++        let query = |element: &Element, is_viewport| {
++            if !element.owner_document_unrooted(no_gc).is_active() {
++                return None;
++            }
++            element
++                .owner_window()
++                .scroll_timeline_geometry_query_without_reflow(
++                    element.upcast(),
++                    is_viewport,
++                    subject,
++                )
++        };
++        let geometry = match self.scroll_container(no_gc)? {
++            ScrollContainer::Viewport(document) => query(&*document.GetDocumentElement()?, true)?,
++            ScrollContainer::Element(element) => query(&element, false).or_else(|| {
++                // In quirks mode the body element represents the viewport, unless it
++                // is a scroll container by itself.
++                let document = element.owner_document();
++                if document.quirks_mode() != QuirksMode::Quirks ||
++                    document.GetBody().as_deref() != element.downcast::<HTMLElement>()
++                {
++                    return None;
++                }
++                query(&*document.GetDocumentElement()?, true)
++            })?,
++        };
++        let inset = match view {
++            Some(view) => Some(view.inset()),
++            None => None,
++        };
++        ScrollExtent::new(&geometry, self.axis, inset)
++    }
++
++    /// Update the current time at the start of a frame, along with the animations.
++    /// <https://drafts.csswg.org/scroll-animations-1/#avoiding-cycles>
++    pub(crate) fn update(&self, cx: &mut JSContext) {
++        let extent = self.measure(cx.no_gc());
++        self.set_extent(cx, extent);
++    }
++
++    /// Update the current time once more in the same frame if the timeline's range has
++    /// changed after style and layout. A scroll offset that was changed in the meantime
++    /// only takes effect in the next frame. Returns whether the timeline was stale.
++    /// <https://drafts.csswg.org/scroll-animations-1/#event-loop>
++    pub(crate) fn update_if_stale(&self, cx: &mut JSContext) -> bool {
++        let extent = self.measure(cx.no_gc());
++        let stale = match (extent, self.extent.get()) {
++            (Some(new), Some(old)) => !new.has_same_range(&old),
++            (new, old) => new.is_some() != old.is_some(),
++        };
++        if stale {
++            self.set_extent(cx, extent);
++        }
++        stale
++    }
++
++    fn set_extent(&self, cx: &mut JSContext, extent: Option<ScrollExtent>) {
++        let changed = self.extent.replace(extent) != extent;
++        let mut animations = Vec::new();
++        self.animations.retain(cx.no_gc(), |animation| {
++            let attached = animation.is_attached_to(self.upcast());
++            if attached && (changed || animation.is_pending()) {
++                animations.push(DomRoot::from_ref(animation));
++            }
++            attached
++        });
++        for animation in animations {
++            animation.tick(cx);
++        }
++    }
++
++    /// The current time as a percentage from 0 to 100, or `None` if the timeline is
++    /// inactive. A view progress timeline can be outside of that range.
++    pub(super) fn current_percentage(&self) -> Option<f64> {
++        let extent = self.extent.get()?;
++        Some(extent.percentage(extent.offset))
++    }
++
++    /// Resolve a point of an animation attachment range to a percentage of the timeline.
++    /// <https://drafts.csswg.org/scroll-animations-1/#named-timeline-range>
++    pub(super) fn range_percentage(
++        &self,
++        name: TimelineRangeName,
++        offset: &LengthPercentage,
++    ) -> Option<f64> {
++        let extent = self.extent.get()?;
++        let (start, end) = extent.named_range(name);
++        let offset = match offset.to_percentage() {
++            Some(percentage) => (end - start) * f64::from(percentage.0),
++            None => f64::from(offset.resolve(Length::new((end - start) as f32)).px()),
++        };
++        Some(extent.percentage(start + offset))
++    }
++
++    /// Whether the source can not be scrolled any further in one of the directions.
++    pub(super) fn is_at_scroll_limit(&self) -> bool {
++        self.extent
++            .get()
++            .is_some_and(|extent| extent.offset <= 0. || extent.offset >= extent.scroll_length)
++    }
++
++    pub(super) fn extent(&self) -> Option<ScrollExtent> {
++        self.extent.get()
++    }
++}
++
++impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-scrolltimeline>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        options: &ScrollTimelineOptions,
++    ) -> DomRoot<Self> {
++        // > If source is not present, then use the scrolling element of the document.
++        let source = match &options.source {
++            Some(source) => source.as_ref().map(|source| source.as_rooted()),
++            None => window.Document().GetScrollingElement(cx),
++        };
++        let timeline = reflect_weak_referenceable_dom_object_with_proto(
++            cx,
++            Rc::new(Self::new_inherited(
++                TimelineSource::Element(source.as_deref().map(Dom::from_ref)),
++                options.axis,
++            )),
++            window,
++            proto,
++        );
++        timeline.attach_to_document(&window.Document());
++        timeline.sample_after_reflow(cx);
++        timeline
++    }
++
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-source>
++    fn GetSource(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
++        if let TimelineSource::Element(element) = &self.source {
++            return element.as_ref().map(Dom::as_rooted);
++        }
++        let document = self.upcast::<AnimationTimeline>().document()?;
++        document
++            .window()
++            .layout_reflow(cx, QueryMsg::ScrollParentQuery);
++        match self.scroll_container(cx.no_gc())? {
++            ScrollContainer::Viewport(document) => document.GetScrollingElement(cx),
++            ScrollContainer::Element(element) => Some(element),
++        }
++    }
++
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-axis>
++    fn Axis(&self) -> ScrollAxis {
++        self.axis
++    }
++}
+diff --git a/components/script/dom/animations/viewtimeline.rs b/components/script/dom/animations/viewtimeline.rs
+new file mode 100644
+index 0000000000..6ecac0f5d6
+--- /dev/null
++++ b/components/script/dom/animations/viewtimeline.rs
+@@ -0,0 +1,165 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::rc::Rc;
++
++use cssparser::Parser;
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::rust::HandleObject;
++use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
++use script_bindings::error::{Error, Fallible};
++use script_bindings::inheritance::Castable;
++use script_bindings::num::Finite;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
++use script_bindings::root::{Dom, DomRoot};
++use style::parser::Parse;
++use style::stylesheets::CssRuleType;
++use style::values::computed::{
++    LengthPercentageOrAuto as ComputedLengthPercentageOrAuto, ViewTimelineInset,
++};
++use style::values::specified::{
++    LengthPercentageOrAuto, ViewTimelineInset as SpecifiedViewTimelineInset,
++};
++use style_traits::ParsingMode;
++
++use super::animationrange::parse_offset;
++use super::scrolltimeline::{ScrollTimeline, TimelineSource};
++use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
++use crate::dom::bindings::codegen::Bindings::CSSKeywordValueBinding::CSSKeywordValueMethods;
++use crate::dom::bindings::codegen::Bindings::ViewTimelineBinding::{
++    ViewTimelineMethods, ViewTimelineOptions,
++};
++use crate::dom::bindings::codegen::UnionTypes::{
++    CSSNumericValueOrCSSKeywordValue, StringOrCSSNumericValueOrCSSKeywordValueSequence,
++};
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::types::{CSSNumericValue, CSSUnitValue, Element};
++use crate::dom::window::Window;
++
++/// <https://drafts.csswg.org/scroll-animations-1/#viewtimeline>
++#[dom_struct]
++pub(crate) struct ViewTimeline {
++    scroll_timeline: ScrollTimeline,
++    subject: Dom<Element>,
++    #[no_trace]
++    inset: ViewTimelineInset,
++}
++
++impl ViewTimeline {
++    pub(super) fn subject(&self) -> DomRoot<Element> {
++        self.subject.as_rooted()
++    }
++
++    pub(super) fn inset(&self) -> ViewTimelineInset {
++        self.inset.clone()
++    }
++
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-viewtimeline>
++    fn parse_inset(
++        inset: &StringOrCSSNumericValueOrCSSKeywordValueSequence,
++    ) -> Fallible<ViewTimelineInset> {
++        let invalid_inset = || Error::Type(c"Invalid view timeline inset".to_owned());
++        // Relative units are not allowed.
++        // <https://github.com/w3c/csswg-drafts/issues/13852>
++        let compute = |value: LengthPercentageOrAuto| match value {
++            LengthPercentageOrAuto::Auto => Ok(ComputedLengthPercentageOrAuto::Auto),
++            LengthPercentageOrAuto::LengthPercentage(value) => value
++                .compute_without_context()
++                .map(ComputedLengthPercentageOrAuto::LengthPercentage)
++                .ok_or_else(invalid_inset),
++        };
++        let values = match inset {
++            StringOrCSSNumericValueOrCSSKeywordValueSequence::String(text) => {
++                let context = parser_context_for_anonymous_content(
++                    CssRuleType::Style,
++                    ParsingMode::DEFAULT,
++                    &ANONYMOUS_CONTENT_URL_DATA,
++                );
++                let inset = Parser::new(&text.str())
++                    .parse_entirely(|input| SpecifiedViewTimelineInset::parse(&context, input))
++                    .map_err(|_| invalid_inset())?;
++                return Ok(ViewTimelineInset {
++                    start: compute(inset.start)?,
++                    end: compute(inset.end)?,
++                });
++            },
++            StringOrCSSNumericValueOrCSSKeywordValueSequence::CSSNumericValueOrCSSKeywordValueSequence(values) => values,
++        };
++        let parse = |value: &CSSNumericValueOrCSSKeywordValue| match value {
++            CSSNumericValueOrCSSKeywordValue::CSSNumericValue(value) => {
++                parse_offset(value).map(LengthPercentageOrAuto::LengthPercentage)
++            },
++            CSSNumericValueOrCSSKeywordValue::CSSKeywordValue(value)
++                if value.Value().eq_ignore_ascii_case("auto") =>
++            {
++                Ok(LengthPercentageOrAuto::Auto)
++            },
++            CSSNumericValueOrCSSKeywordValue::CSSKeywordValue(_) => Err(invalid_inset()),
++        };
++        let (start, end) = match values.as_slice() {
++            [both] => (both, both),
++            [start, end] => (start, end),
++            _ => return Err(invalid_inset()),
++        };
++        Ok(ViewTimelineInset {
++            start: compute(parse(start)?)?,
++            end: compute(parse(end)?)?,
++        })
++    }
++
++    fn pixels(&self, cx: &mut JSContext, offset: Option<f64>) -> Option<DomRoot<CSSNumericValue>> {
++        Some(DomRoot::upcast(CSSUnitValue::new_pixels(
++            cx,
++            &self.global(),
++            Finite::new(offset?)?,
++        )))
++    }
++}
++
++impl ViewTimelineMethods<crate::DomTypeHolder> for ViewTimeline {
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-viewtimeline>
++    fn Constructor(
++        cx: &mut JSContext,
++        window: &Window,
++        proto: Option<HandleObject>,
++        options: &ViewTimelineOptions,
++    ) -> Fallible<DomRoot<Self>> {
++        let inset = Self::parse_inset(&options.inset)?;
++        let timeline = reflect_weak_referenceable_dom_object_with_proto(
++            cx,
++            Rc::new(Self {
++                scroll_timeline: ScrollTimeline::new_inherited(
++                    TimelineSource::Nearest(options.subject.clone()),
++                    options.axis,
++                ),
++                subject: options.subject.clone(),
++                inset,
++            }),
++            window,
++            proto,
++        );
++        let scroll_timeline = timeline.upcast::<ScrollTimeline>();
++        scroll_timeline.attach_to_document(&window.Document());
++        scroll_timeline.sample_after_reflow(cx);
++        Ok(timeline)
++    }
++
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-subject>
++    fn Subject(&self) -> DomRoot<Element> {
++        self.subject()
++    }
++
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-startoffset>
++    fn GetStartOffset(&self, cx: &mut JSContext) -> Option<DomRoot<CSSNumericValue>> {
++        let extent = self.scroll_timeline.extent();
++        self.pixels(cx, extent.map(|extent| extent.timeline_range().0))
++    }
++
++    /// <https://drafts.csswg.org/scroll-animations-1/#dom-viewtimeline-endoffset>
++    fn GetEndOffset(&self, cx: &mut JSContext) -> Option<DomRoot<CSSNumericValue>> {
++        let extent = self.scroll_timeline.extent();
++        self.pixels(cx, extent.map(|extent| extent.timeline_range().1))
++    }
++}
+diff --git a/components/script/dom/css/cssnumericvalue.rs b/components/script/dom/css/cssnumericvalue.rs
+index bd12fede74..cc2b007c20 100644
+--- a/components/script/dom/css/cssnumericvalue.rs
++++ b/components/script/dom/css/cssnumericvalue.rs
+@@ -355,6 +355,11 @@ impl CSSNumericValue {
+         self.convert(unit)
+     }
+ 
++    /// On a progress-based animation timeline, all times are percentages.
++    pub(crate) fn to_animation_percentage(&self) -> Option<Finite<f64>> {
++        self.convert(Unit::Percent)
++    }
++
+     pub(super) fn convert(&self, target: Unit) -> Option<Finite<f64>> {
+         if let Some((unit, value)) = self.single_term() {
+             return unit.convert(value, target);
+diff --git a/components/script/dom/css/cssunitvalue.rs b/components/script/dom/css/cssunitvalue.rs
+index c0ea5a2954..785e726f17 100644
+--- a/components/script/dom/css/cssunitvalue.rs
++++ b/components/script/dom/css/cssunitvalue.rs
+@@ -166,6 +166,22 @@ impl CSSUnitValue {
+         )
+     }
+ 
++    pub(crate) fn new_pixels(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        value: Finite<f64>,
++    ) -> DomRoot<Self> {
++        Self::new(cx, global, None, value, Unit::Length(LengthUnit::Px))
++    }
++
++    pub(crate) fn new_percentage(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        value: Finite<f64>,
++    ) -> DomRoot<Self> {
++        Self::new(cx, global, None, value, Unit::Percent)
++    }
++
+     pub(super) fn unit(&self) -> Unit {
+         self.unit
+     }
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 61291d7a09..e4752e1320 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -62,6 +62,7 @@ use crate::dom::bindings::num::Finite;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::trace::NoTrace;
++use crate::dom::bindings::weakref::DOMTracker;
+ use crate::dom::event::Event;
+ use crate::dom::eventtarget::EventTarget;
+ use crate::dom::keyframeeffect::Keyframe;
+@@ -71,12 +72,13 @@ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ use crate::dom::transitionevent::TransitionEvent;
+ use crate::dom::types::{
+     Animation as WebAnimation, CSSAnimation, CSSTransition, Document, Element, KeyframeEffect,
++    ScrollTimeline,
+ };
+ use crate::dom::window::Window;
+ use crate::event_loop::script_thread::with_script_thread;
+ 
+ /// The set of animations for a document.
+-#[derive(Default, JSTraceable, MallocSizeOf)]
++#[derive(JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) struct AnimationManager {
+     /// The map of nodes to their animation states.
+@@ -92,6 +94,9 @@ pub(crate) struct AnimationManager {
+     /// Whether or not we have animations that are running.
+     has_running_animations: Cell<bool>,
+ 
++    /// Every scroll and view progress timeline that is updated along with this document.
++    scroll_timelines: DOMTracker<ScrollTimeline>,
++
+     /// Lazily allocated while script-triggered playback needs a frame.
+     web_animations: DomRefCell<Option<Box<IndexSet<Dom<WebAnimation>>>>>,
+ 
+@@ -245,6 +250,7 @@ impl AnimationManager {
+             sets: Default::default(),
+             animating_images: Default::default(),
+             has_running_animations: Cell::new(false),
++            scroll_timelines: DOMTracker::new(),
+             web_animations: Default::default(),
+             replacement_targets: Default::default(),
+             style_objects: Default::default(),
+@@ -260,6 +266,39 @@ impl AnimationManager {
+         }
+     }
+ 
++    pub(crate) fn track_scroll_timeline(&self, timeline: &ScrollTimeline) {
++        self.scroll_timelines.track(timeline);
++    }
++
++    /// Weakly referenced timelines can not be collected while they are updated.
++    fn live_scroll_timelines(&self) -> Vec<DomRoot<ScrollTimeline>> {
++        let mut timelines = Vec::new();
++        self.scroll_timelines
++            .for_each(|timeline| timelines.push(timeline));
++        timelines
++    }
++
++    /// Sample every progress-based timeline at the start of a frame.
++    pub(crate) fn update_scroll_timelines(&self, cx: &mut JSContext) {
++        for timeline in self.live_scroll_timelines() {
++            timeline.update(cx);
++        }
++    }
++
++    /// Sample the timelines whose range changed during style and layout once more.
++    /// <https://drafts.csswg.org/scroll-animations-1/#event-loop>
++    pub(crate) fn update_stale_scroll_timelines(&self, cx: &mut JSContext, document: &Document) {
++        if self.live_scroll_timelines().is_empty() {
++            return;
++        }
++        document
++            .window()
++            .reflow_for_non_flushing_update_the_rendering_queries(cx);
++        for timeline in self.live_scroll_timelines() {
++            timeline.update_if_stale(cx);
++        }
++    }
++
+     pub(crate) fn animating_images(&self) -> Arc<RwLock<AnimatingImages>> {
+         self.animating_images.clone()
+     }
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d8d5fe6e9f..373975b866 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -6184,6 +6184,7 @@ impl Document {
+         self.animation_manager
+             .update_for_new_timeline_value(&self.window, current_timeline_value);
+         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
++        self.animation_manager.update_scroll_timelines(cx);
+         self.animation_manager.update_web_animations(cx, self);
+ 
+         // > 2. Remove replaced animations for doc.
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 05eb9a9eb5..f91196263a 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -5627,12 +5627,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         let target = self;
+ 
+         // Keep a supplied timeline rooted while the keyframe getters can run script.
++        let mut ranges = None;
+         let timeline = match &options {
+             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => {
+-                // Attachment ranges have no effect on a time-based timeline, but
+-                // their syntax and units must still be valid.
+-                RangeBoundary::Start.validate(&opts.rangeStart)?;
+-                RangeBoundary::End.validate(&opts.rangeEnd)?;
++                ranges = Some((
++                    RangeBoundary::Start.parse(&opts.rangeStart)?,
++                    RangeBoundary::End.parse(&opts.rangeEnd)?,
++                ));
+                 opts.timeline
+                     .as_ref()
+                     .map(|inner| inner.as_ref().map(Dom::as_rooted))
+@@ -5689,6 +5690,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+             animation.SetId(id);
+         }
+ 
++        // <https://drafts.csswg.org/web-animations-2/#the-animatable-interface-mixin>
++        // > Assign the attachment range from options.
++        if let Some((start, end)) = ranges {
++            animation.set_ranges(start, end);
++        }
++
+         // Step 6. Play the animation with auto-rewind enabled.
+         animation.Play(cx)?;
+ 
+diff --git a/components/script/dom/event/animationplaybackevent.rs b/components/script/dom/event/animationplaybackevent.rs
+index f73105bc78..ba2b2f9787 100644
+--- a/components/script/dom/event/animationplaybackevent.rs
++++ b/components/script/dom/event/animationplaybackevent.rs
+@@ -57,8 +57,8 @@ impl AnimationPlaybackEvent {
+         cx: &mut JSContext,
+         window: &Window,
+         type_: Atom,
+-        current_time: Option<Finite<f64>>,
+-        timeline_time: Option<Finite<f64>>,
++        current_time: Option<CSSNumberish>,
++        timeline_time: Option<CSSNumberish>,
+     ) -> DomRoot<Self> {
+         let init = AnimationPlaybackEventInit {
+             parent: EventInit {
+@@ -66,8 +66,8 @@ impl AnimationPlaybackEvent {
+                 cancelable: false,
+                 composed: false,
+             },
+-            currentTime: current_time.map(CSSNumberish::Double),
+-            timelineTime: timeline_time.map(CSSNumberish::Double),
++            currentTime: current_time,
++            timelineTime: timeline_time,
+         };
+         Self::new_with_proto(cx, window, None, type_, &init)
+     }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 249428f641..f773b684f8 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -50,8 +50,8 @@ use layout_api::{
+     LayoutImageDestination, PendingImage, PendingImageState, PendingRasterizationImage,
+     PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TextSegmentQuery,
+-    TrustedNodeAddress, combine_id_with_fragment_type,
++    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollTimelineGeometry, SegmentGranularity,
++    TextSegmentQuery, TrustedNodeAddress, combine_id_with_fragment_type,
+ };
+ use malloc_size_of::MallocSizeOf;
+ use media::WindowGLContext;
+@@ -3506,6 +3506,33 @@ impl Window {
+             .query_scroll_container(node.map(Node::to_trusted_node_address), flags)
+     }
+ 
++    pub(crate) fn scroll_container_query_without_reflow(
++        &self,
++        node: Option<&Node>,
++        flags: ScrollContainerQueryFlags,
++    ) -> Option<ScrollContainerResponse> {
++        self.layout
++            .borrow()
++            .query_scroll_container(node.map(Node::to_trusted_node_address), flags)
++    }
++
++    /// Query the geometry of a scroll or view progress timeline from the most recent
++    /// layout. Timelines are only sampled at specific points of a frame.
++    pub(crate) fn scroll_timeline_geometry_query_without_reflow(
++        &self,
++        source: &Node,
++        source_is_root: bool,
++        subject: Option<&Node>,
++    ) -> Option<ScrollTimelineGeometry> {
++        let layout = self.layout.borrow();
++        layout.ensure_stacking_context_tree(self.viewport_details.get());
++        layout.query_scroll_timeline_geometry(
++            source.to_trusted_node_address(),
++            source_is_root,
++            subject.map(Node::to_trusted_node_address),
++        )
++    }
++
+     #[expect(unsafe_code)]
+     pub(crate) fn scrolling_box_query(
+         &self,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index f7e033dbf4..fe4c4d4332 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1280,6 +1280,16 @@ impl ScriptThread {
+             //  (the resize observer substeps are contained within this step)
+             document.run_the_resize_observer_steps(cx);
+ 
++            // <https://drafts.csswg.org/scroll-animations-1/#event-loop>
++            // > If any new scroll or view progress timelines were created or changed their
++            // > range during style and layout, update their current time and recalculate
++            // > styles and layout once more.
++            if !document.window().throttled() {
++                document
++                    .animation_manager()
++                    .update_stale_scroll_timelines(cx, &document);
++            }
++
+             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
+             // > For each doc of docs, if the focused area of doc is not a focusable area, then run the
+             // > focusing steps for doc's viewport, and set doc's relevant global object's navigation API's
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 31a3e77226..dbc2878e1e 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -36,14 +36,19 @@ DOMInterfaces = {
+ },
+ 
+ 'Animation': {
++    'weakReferenceable': True,
+     'no_gc': ['Persist'],
+-    'cx': ['SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse', 'CommitStyles'],
++    'cx': ['GetRangeStart', 'SetRangeStart', 'GetRangeEnd', 'SetRangeEnd', 'SetEffect', 'SetTimeline', 'GetCurrentTime', 'SetCurrentTime', 'GetStartTime', 'SetStartTime', 'PlayState', 'GetOverallProgress', 'Pending', 'SetPlaybackRate', 'Ready', 'Finished', 'Cancel', 'Finish', 'Play', 'Pause', 'UpdatePlaybackRate', 'Reverse', 'CommitStyles'],
+ },
+ 
+ 'AnimationEffect': {
+     'cx': ['GetComputedTiming', 'GetTiming', 'UpdateTiming'],
+ },
+ 
++'AnimationTimeline': {
++    'cx': ['GetCurrentTime', 'GetDuration'],
++},
++
+ 'Attr': {
+     'implicitCxSetters': True,
+ },
+@@ -217,6 +222,10 @@ DOMInterfaces = {
+     ],
+ },
+ 
++'CSSAnimation': {
++    'weakReferenceable': True,
++},
++
+ 'CSSContainerRule': {
+     'cx': ['Conditions'],
+ },
+@@ -334,6 +343,10 @@ DOMInterfaces = {
+     'cx': ['SetLength'],
+ },
+ 
++'CSSTransition': {
++    'weakReferenceable': True,
++},
++
+ 'CSSTransformComponent': {
+     'cx': ['ToMatrix'],
+ },
+@@ -1941,6 +1954,11 @@ DOMInterfaces = {
+     'cx': ['AllowElement'],
+ },
+ 
++'ScrollTimeline': {
++    'weakReferenceable': True,
++    'cx': ['GetSource'],
++},
++
+ 'Selection': {
+     'cx': [
+         'AnchorOffset',
+@@ -2541,6 +2559,11 @@ DOMInterfaces = {
+     'cx': ['BorderBoxSize', 'ContentBoxSize', 'DevicePixelContentBoxSize'],
+ },
+ 
++'ViewTimeline': {
++    'weakReferenceable': True,
++    'cx': ['GetStartOffset', 'GetEndOffset'],
++},
++
+ 'VisibilityStateEntry': {
+     'cx': ['StartTime', 'Duration'],
+ },
+diff --git a/components/script_bindings/webidls/Animation.webidl b/components/script_bindings/webidls/Animation.webidl
+index 711912ce90..5d30102cff 100644
+--- a/components/script_bindings/webidls/Animation.webidl
++++ b/components/script_bindings/webidls/Animation.webidl
+@@ -11,6 +11,13 @@ interface Animation : EventTarget {
+               attribute DOMString                id;
+               attribute AnimationEffect?         effect;
+               attribute AnimationTimeline?       timeline;
++  // https://drafts.csswg.org/web-animations-2/#dom-animation-rangestart
++  // The type is (TimelineRangeOffset or CSSNumericValue or CSSKeywordValue or DOMString),
++  // but WebIDL does not allow a dictionary here.
++  [Pref="layout_css_scroll_driven_animations_enabled", Throws]
++              attribute any                      rangeStart;
++  [Pref="layout_css_scroll_driven_animations_enabled", Throws]
++              attribute any                      rangeEnd;
+   [SetterThrows] attribute CSSNumberish?         startTime;
+   [SetterThrows] attribute CSSNumberish?         currentTime;
+               attribute double                   playbackRate;
+diff --git a/components/script_bindings/webidls/AnimationEffect.webidl b/components/script_bindings/webidls/AnimationEffect.webidl
+index 16e9749115..8e8ffa7f33 100644
+--- a/components/script_bindings/webidls/AnimationEffect.webidl
++++ b/components/script_bindings/webidls/AnimationEffect.webidl
+@@ -17,7 +17,8 @@ dictionary EffectTiming {
+   FillMode                           fill = "auto";
+   double                             iterationStart = 0.0;
+   unrestricted double                iterations = 1.0;
+-  (unrestricted double or DOMString) duration = "auto";
++  // https://drafts.csswg.org/web-animations-2/#dom-effecttiming-duration
++  (unrestricted double or CSSNumericValue or DOMString) duration = "auto";
+   PlaybackDirection                  direction = "normal";
+   DOMString                          easing = "linear";
+ };
+@@ -28,7 +29,7 @@ dictionary OptionalEffectTiming {
+   FillMode                           fill;
+   double                             iterationStart;
+   unrestricted double                iterations;
+-  (unrestricted double or DOMString) duration;
++  (unrestricted double or CSSNumericValue or DOMString) duration;
+   PlaybackDirection                  direction;
+   DOMString                          easing;
+ };
+@@ -41,10 +42,11 @@ enum PlaybackDirection { "normal", "reverse", "alternate", "alternate-reverse" }
+ 
+ // https://drafts.csswg.org/web-animations-1/#the-computedeffecttiming-dictionary
+ dictionary ComputedEffectTiming : EffectTiming {
+-  double               startTime;
+-  unrestricted double  endTime;
+-  unrestricted double  activeDuration;
+-  double?              localTime;
++  // https://drafts.csswg.org/web-animations-2/#the-computedeffecttiming-dictionary
++  CSSNumberish         startTime;
++  (unrestricted double or CSSNumericValue) endTime;
++  (unrestricted double or CSSNumericValue) activeDuration;
++  CSSNumberish?        localTime;
+   double?              progress;
+   unrestricted double? currentIteration;
+ };
+diff --git a/components/script_bindings/webidls/AnimationTimeline.webidl b/components/script_bindings/webidls/AnimationTimeline.webidl
+index 32c59406c9..48eb60f149 100644
+--- a/components/script_bindings/webidls/AnimationTimeline.webidl
++++ b/components/script_bindings/webidls/AnimationTimeline.webidl
+@@ -5,7 +5,8 @@
+ // https://drafts.csswg.org/web-animations-1/#animationtimeline
+ [Exposed=Window]
+ interface AnimationTimeline {
+-  readonly attribute double? currentTime;
++  // https://drafts.csswg.org/web-animations-2/#dom-animationtimeline-currenttime
++  readonly attribute CSSNumberish? currentTime;
+   // https://drafts.csswg.org/web-animations-2/#dom-animationtimeline-duration
+   readonly attribute CSSNumberish? duration;
+ };
+diff --git a/components/script_bindings/webidls/ScrollTimeline.webidl b/components/script_bindings/webidls/ScrollTimeline.webidl
+new file mode 100644
+index 0000000000..8ebd84e74a
+--- /dev/null
++++ b/components/script_bindings/webidls/ScrollTimeline.webidl
+@@ -0,0 +1,18 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/scroll-animations-1/#scrolltimeline-interface
++enum ScrollAxis { "block", "inline", "x", "y" };
++
++dictionary ScrollTimelineOptions {
++  Element? source;
++  ScrollAxis axis = "block";
++};
++
++[Exposed=Window, Pref="layout_css_scroll_driven_animations_enabled"]
++interface ScrollTimeline : AnimationTimeline {
++  constructor(optional ScrollTimelineOptions options = {});
++  readonly attribute Element? source;
++  readonly attribute ScrollAxis axis;
++};
+diff --git a/components/script_bindings/webidls/ViewTimeline.webidl b/components/script_bindings/webidls/ViewTimeline.webidl
+new file mode 100644
+index 0000000000..235603161c
+--- /dev/null
++++ b/components/script_bindings/webidls/ViewTimeline.webidl
+@@ -0,0 +1,18 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://drafts.csswg.org/scroll-animations-1/#viewtimeline-interface
++dictionary ViewTimelineOptions {
++  required Element subject;
++  ScrollAxis axis = "block";
++  (DOMString or sequence<(CSSNumericValue or CSSKeywordValue)>) inset = "auto";
++};
++
++[Exposed=Window, Pref="layout_css_scroll_driven_animations_enabled"]
++interface ViewTimeline : ScrollTimeline {
++  [Throws] constructor(ViewTimelineOptions options);
++  readonly attribute Element subject;
++  readonly attribute CSSNumericValue? startOffset;
++  readonly attribute CSSNumericValue? endOffset;
++};
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 46fa71d01c..61d2548e46 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -98,7 +98,7 @@ use style::values::computed::ui::CursorImage;
+ use style::values::specified::length::LengthPercentage;
+ use style_traits::CSSPixel;
+ use uuid::Uuid;
+-use webrender_api::units::{LayoutPoint, LayoutVector2D};
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+ use webrender_api::{ExternalScrollId, ImageKey};
+ 
+ pub use crate::writing_mode_ext::WritingModeExt;
+@@ -506,6 +506,16 @@ pub trait Layout {
+         node: Option<TrustedNodeAddress>,
+         flags: ScrollContainerQueryFlags,
+     ) -> Option<ScrollContainerResponse>;
++    /// Query the geometry of a scroll progress timeline. The scroll container is the
++    /// viewport, rather than the box of `source`, if `source` is the root element. This
++    /// returns `None` if the source is not a scroll container, or if the given subject
++    /// of a view progress timeline has no box.
++    fn query_scroll_timeline_geometry(
++        &self,
++        source: TrustedNodeAddress,
++        source_is_root: bool,
++        subject: Option<TrustedNodeAddress>,
++    ) -> Option<ScrollTimelineGeometry>;
+     /// Compute an animation's partial effect stack without changing live samples.
+     fn query_animation_commit(
+         &self,
+@@ -685,6 +695,9 @@ bitflags! {
+         const ForScrollParent = 1 << 0;
+         /// Whether or not to consider the original element's scroll box for the return value.
+         const Inclusive = 1 << 1;
++        /// Whether the query is for an animation timeline. The viewport is an ancestor
++        /// scroll container of a box with a fixed position, though it does not scroll it.
++        const ForTimeline = 1 << 2;
+     }
+ }
+ 
+@@ -732,6 +745,21 @@ pub enum ScrollContainerResponse {
+     Element(UntrustedNodeAddress, AxesOverflow, WritingMode),
+ }
+ 
++/// The geometry from which scroll and view progress timelines are sampled. Positions
++/// ignore transforms and are relative to the scrollport when nothing has been scrolled.
++/// <https://drafts.csswg.org/scroll-animations-1/#progress>
++#[derive(Clone, Debug)]
++pub struct ScrollTimelineGeometry {
++    pub scroll_offset: LayoutVector2D,
++    /// The offsets of the scroll container's furthest scroll positions. The minimum
++    /// is negative in an axis that scrolls towards its physical start edge.
++    pub scroll_range: (LayoutVector2D, LayoutVector2D),
++    pub scrollport: LayoutSize,
++    pub writing_mode: WritingMode,
++    /// The border box of a view progress timeline's subject, without sticky offsets.
++    pub subject: Option<LayoutRect>,
++}
++
+ #[derive(Debug, PartialEq)]
+ pub enum QueryMsg {
+     BoxArea,
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index 4e1c9b141c..dc84cab00b 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -268,7 +268,8 @@ pub struct ScrollableNodeInfo {
+ }
+ 
+ impl ScrollableNodeInfo {
+-    fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
++    /// The minimum and maximum scroll offsets of this node.
++    pub fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+         scroll_range_for_scrolling_area_and_scrollport(&self.content_rect, &self.clip_rect)
+     }
+ 
+@@ -700,7 +701,8 @@ impl ScrollTree {
+         }))
+     }
+ 
+-    fn scroll_node_info(&self, id: ExternalScrollId) -> Option<&ScrollableNodeInfo> {
++    /// Get the scroll frame data of the node with the given [`ExternalScrollId`].
++    pub fn scroll_node_info(&self, id: ExternalScrollId) -> Option<&ScrollableNodeInfo> {
+         self.nodes.iter().find_map(|node| match &node.info {
+             SpatialTreeNodeInfo::Scroll(info) if info.external_id == id => Some(info),
+             _ => None,
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 33ad6a1d54..625a827048 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -70,6 +70,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_masking_enabled",
+     "layout_css_motion_path_enabled",
+     "layout_css_nth_child_of_enabled",
++    "layout_css_scroll_driven_animations_enabled",
+     "layout_css_shapes_enabled",
+     "layout_css_starting_style_at_rules_enabled",
+     "layout_css_text_autospace_enabled",

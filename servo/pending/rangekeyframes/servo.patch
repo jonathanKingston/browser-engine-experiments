@@ -1,0 +1,876 @@
+Subject: [PATCH] script: Support keyframes in named timeline ranges
+
+diff --git a/components/script/dom/animations/animation.rs b/components/script/dom/animations/animation.rs
+index 6175a7c8cd..f82016702a 100644
+--- a/components/script/dom/animations/animation.rs
++++ b/components/script/dom/animations/animation.rs
+@@ -185,6 +185,9 @@ pub(crate) struct StyleAnimation {
+     pub(crate) timing: SpecifiedTimingProperties,
+     pub(crate) composite: CompositeOperation,
+     pub(crate) keyframes: Vec<Keyframe>,
++    /// The values for generated keyframes, whose position depends on the timeline if any
++    /// keyframe uses a named timeline range.
++    pub(crate) generated_keyframe: Option<Keyframe>,
+     /// The declared value of `animation-timeline`.
+     #[no_trace]
+     pub(crate) timeline: StyleTimeline,
+@@ -360,6 +363,7 @@ impl Animation {
+             pseudo,
+             style.composite,
+             style.keyframes,
++            style.generated_keyframe,
+         );
+         let effect = effect.upcast::<AnimationEffect>();
+         effect.set_style_timing(style.timing);
+@@ -591,7 +595,11 @@ impl Animation {
+         if !effect_replaced && let Some(effect) = self.associated_effect.get() {
+             effect.set_style_timing(style.timing);
+             if let Some(effect) = effect.downcast::<KeyframeEffect>() {
+-                effect.update_style_keyframes(style.composite, style.keyframes);
++                effect.update_style_keyframes(
++                    style.composite,
++                    style.keyframes,
++                    style.generated_keyframe,
++                );
+             }
+         }
+         if let Some(timeline) = timeline {
+@@ -1060,6 +1068,9 @@ impl Animation {
+         let Some(effect) = effect.downcast::<KeyframeEffect>() else {
+             return;
+         };
++        if effect.update_range_offsets() {
++            self.remove_script_sample(no_gc);
++        }
+         // A finished animation holds its current time while retaining a start
+         // time. Defer the complete eligibility check until all timelines have
+         // advanced. A single effect with properties cannot be covered.
+@@ -1300,6 +1311,20 @@ impl Animation {
+         Some(self.active_range.get())
+     }
+ 
++    /// The position of a point on the timeline within the attachment range.
++    pub(super) fn keyframe_offset(&self, position: &ComputedRange) -> Option<f64> {
++        let timeline = self.timeline.get()?;
++        let position = timeline
++            .downcast::<ScrollTimeline>()?
++            .range_percentage(position.name, &position.lp)?;
++        let (start, end) = self.progress_range()?;
++        Some(if start < end {
++            (position - start) / (end - start)
++        } else {
++            f64::NAN
++        })
++    }
++
+     /// The percentage of a progress-based timeline that is covered by the animation.
+     pub(super) fn progress_range_length(&self) -> Option<f64> {
+         let (start, end) = self.progress_range()?;
+diff --git a/components/script/dom/animations/keyframeeffect.rs b/components/script/dom/animations/keyframeeffect.rs
+index d787865069..2fe8bfc7cf 100644
+--- a/components/script/dom/animations/keyframeeffect.rs
++++ b/components/script/dom/animations/keyframeeffect.rs
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::cmp::Ordering;
+ use std::collections::BTreeMap;
+ use std::ffi::{CStr, CString};
+ use std::ops::ControlFlow;
+@@ -23,24 +24,15 @@ use js::rust::{
+ };
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+-use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
+-    BaseKeyframe, BasePropertyIndexedKeyframe, CompositeOperation, CompositeOperationOrAuto,
+-    IterationCompositeOperation,
+-};
+ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+-use script_bindings::codegen::GenericUnionTypes::{
+-    CompositeOperationOrAutoOrCompositeOperationOrAutoSequence as CompositeList,
+-    DoubleOrString as Offset, DoubleOrStringOrDoubleOrStringOrNullSequence as OffsetList,
+-    StringOrStringSequence,
+-};
+ use script_bindings::conversions::StringificationBehavior;
+ use script_bindings::error::{Error, Fallible};
+ use script_bindings::inheritance::Castable;
+ use script_bindings::js::{GetPropertyKeys, JS_IdToValue, JS_NewObject};
+-use script_bindings::num::Finite;
+ use script_bindings::reflector::reflect_dom_object_with_proto;
+ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
++use script_bindings::trace::RootedTraceableBox;
+ use script_bindings::utils::define_dictionary_property;
+ use style::animation::{ScriptKeyframe, ScriptSample};
+ use style::parser::{Parse, ParserContext};
+@@ -54,23 +46,35 @@ use style::properties::{
+ };
+ use style::selector_parser::PseudoElement;
+ use style::stylesheets::CssRuleType;
++use style::stylesheets::keyframes_rule::KeyframeSelector;
+ use style::values::CustomIdent;
+-use style::values::computed::TimingFunction;
++use style::values::computed::{LengthPercentage, Percentage, TimingFunction};
+ use style::values::generics::easing::TimingKeyword;
+ use style::values::specified::NumberOrPercentage;
++use style::values::specified::animation::TimelineRangeName;
+ use style_traits::{CssWriter, ParsingMode, ToCss};
+ use stylo_atoms::Atom;
+ 
+ use crate::css::css::parser_context_for_document;
+ use crate::dom::Document;
+ use crate::dom::animationeffect::{AnimationEffect, IncludedEndpoints};
++use crate::dom::animationrange::{ComputedRange, range_to_jsval};
++use crate::dom::bindings::codegen::Bindings::AnimatableBinding::TimelineRangeOffset;
+ use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::OptionalEffectTiming;
+-use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::KeyframeEffectMethods;
++use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
++    BaseKeyframe, BasePropertyIndexedKeyframe, CompositeOperation, CompositeOperationOrAuto,
++    IterationCompositeOperation, KeyframeEffectMethods,
++};
+ use crate::dom::bindings::codegen::UnionTypes::{
+-    UnrestrictedDoubleOrCSSNumericValueOrString, UnrestrictedDoubleOrKeyframeEffectOptions,
++    CompositeOperationOrAutoOrCompositeOperationOrAutoSequence as CompositeList,
++    DoubleOrCSSNumericValueOrTimelineRangeOffsetOrString as Offset,
++    DoubleOrCSSNumericValueOrTimelineRangeOffsetOrStringOrDoubleOrCSSNumericValueOrTimelineRangeOffsetOrStringSequence as OffsetList,
++    StringOrStringSequence, UnrestrictedDoubleOrCSSNumericValueOrString,
++    UnrestrictedDoubleOrKeyframeEffectOptions,
+ };
+ use crate::dom::bindings::root::MutNullableDom;
+ use crate::dom::element::Element;
++use crate::dom::types::CSSNumericValue;
+ use crate::dom::window::Window;
+ 
+ /// A valid effect target need not currently generate a box. Keep named
+@@ -160,6 +164,10 @@ pub(crate) struct KeyframeEffect {
+ 
+     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
+     keyframes: DomRefCell<Vec<Keyframe>>,
++    /// The source of `keyframes` for a CSS animation that uses named timeline ranges.
++    style_range_keyframes: DomRefCell<Option<Box<StyleRangeKeyframes>>>,
++    /// Whether the position of any keyframe depends on the timeline.
++    has_range_offsets: Cell<bool>,
+     /// Avoid scanning the keyframes or creating style state for timing-only effects.
+     has_properties: Cell<bool>,
+     /// Script can take over the keyframes and composition independently.
+@@ -196,11 +204,13 @@ impl KeyframeEffect {
+             CompositeOperation::Add => AnimationComposition::Add,
+             CompositeOperation::Accumulate => AnimationComposition::Accumulate,
+         };
+-        self.keyframes
++        let mut keyframes: Vec<_> = self
++            .keyframes
+             .borrow()
+             .iter()
+             .filter(|frame| !frame.declarations.is_empty())
+-            .map(|frame| {
++            .filter_map(|frame| Some((frame, frame.resolved_offset()?)))
++            .map(|(frame, offset)| {
+                 let mut declarations = PropertyDeclarationBlock::new();
+                 for property in &frame.declarations {
+                     for declaration in property.block.normal_declaration_iter() {
+@@ -208,7 +218,7 @@ impl KeyframeEffect {
+                     }
+                 }
+                 ScriptKeyframe {
+-                    offset: *frame.computed_offset,
++                    offset,
+                     easing: frame.easing_function.clone(),
+                     composition: match frame.composite {
+                         CompositeOperationOrAuto::Auto => default_composition,
+@@ -219,7 +229,47 @@ impl KeyframeEffect {
+                     declarations,
+                 }
+             })
+-            .collect()
++            .collect();
++        // <https://drafts.csswg.org/css-animations-2/#used-keyframe-order>
++        if self.has_range_offsets.get() {
++            keyframes.sort_by(|a, b| a.offset.total_cmp(&b.offset));
++        }
++        keyframes
++    }
++
++    /// Position the keyframes that are attached to a named timeline range. Returns true if
++    /// this changed any keyframe.
++    /// <https://drafts.csswg.org/scroll-animations-1/#named-range-keyframes>
++    pub(super) fn update_range_offsets(&self) -> bool {
++        if !self.has_range_offsets.get() {
++            return false;
++        }
++        let animation = self.animationeffect.associated_animation();
++        let mut changed = false;
++        let mut update = |frames: &mut [Keyframe]| {
++            for frame in frames {
++                let KeyframeOffset::Range(range) = &frame.offset else {
++                    continue;
++                };
++                let offset = animation
++                    .as_ref()
++                    .and_then(|animation| animation.keyframe_offset(range));
++                if offset.map(f64::to_bits) != frame.computed_offset.map(f64::to_bits) {
++                    frame.computed_offset = offset;
++                    changed = true;
++                }
++            }
++        };
++        match self.style_range_keyframes.borrow_mut().as_mut() {
++            Some(style) => {
++                update(&mut style.keyframes);
++                if changed {
++                    *self.keyframes.borrow_mut() = style.generate();
++                }
++            },
++            None => update(&mut self.keyframes.borrow_mut()),
++        }
++        changed
+     }
+ 
+     fn keyframes_changed(&self, no_gc: &NoGC) {
+@@ -287,6 +337,8 @@ impl KeyframeEffect {
+             composite: Cell::new(CompositeOperation::Replace),
+             iteration_composite: Cell::new(IterationCompositeOperation::Replace),
+             keyframes: Default::default(),
++            style_range_keyframes: Default::default(),
++            has_range_offsets: Cell::new(false),
+             has_properties: Cell::new(false),
+             follows_style_keyframes: Cell::new(false),
+             follows_style_composite: Cell::new(false),
+@@ -300,13 +352,14 @@ impl KeyframeEffect {
+         pseudo: Option<PseudoElement>,
+         composite: CompositeOperation,
+         keyframes: Vec<Keyframe>,
++        generated_keyframe: Option<Keyframe>,
+     ) -> DomRoot<Self> {
+         let effect = Self::new_with_proto(cx, window, None);
+         effect.target_element.set(Some(target));
+         *effect.target_pseudo.borrow_mut() = pseudo.map(AnimationPseudo::Style);
+         effect.follows_style_keyframes.set(true);
+         effect.follows_style_composite.set(true);
+-        effect.update_style_keyframes(composite, keyframes);
++        effect.update_style_keyframes(composite, keyframes, generated_keyframe);
+         effect
+     }
+ 
+@@ -314,13 +367,25 @@ impl KeyframeEffect {
+         &self,
+         composite: CompositeOperation,
+         keyframes: Vec<Keyframe>,
++        generated_keyframe: Option<Keyframe>,
+     ) {
+         if self.follows_style_composite.get() {
+             self.composite.set(composite);
+         }
+         if self.follows_style_keyframes.get() {
+             self.has_properties.set(!keyframes.is_empty());
+-            *self.keyframes.borrow_mut() = keyframes;
++            self.has_range_offsets.set(generated_keyframe.is_some());
++            let style = generated_keyframe.map(|generated| {
++                Box::new(StyleRangeKeyframes {
++                    keyframes: keyframes.clone(),
++                    generated,
++                })
++            });
++            *self.keyframes.borrow_mut() = match &style {
++                Some(style) => style.generate(),
++                None => keyframes,
++            };
++            *self.style_range_keyframes.borrow_mut() = style;
+         }
+     }
+ 
+@@ -514,6 +579,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         {
+             animation.flush_style(cx);
+         }
++        self.update_range_offsets();
+         let keyframes = self.keyframes.borrow();
+ 
+         // Step 3. For each keyframe in keyframes perform the following steps:
+@@ -530,7 +596,20 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+                 c"easing",
+                 &keyframe.easing_function.to_css_string(),
+             )?;
+-            define_keyframe_property(cx, output, c"offset", &keyframe.offset)?;
++            match &keyframe.offset {
++                KeyframeOffset::Auto => {
++                    define_keyframe_property(cx, output, c"offset", &None::<f64>)?;
++                },
++                KeyframeOffset::Number(offset) => {
++                    define_keyframe_property(cx, output, c"offset", offset)?;
++                },
++                KeyframeOffset::Range(range) => {
++                    rooted!(&in(cx) let mut value = UndefinedValue());
++                    range_to_jsval(cx, window.as_global_scope(), range, value.handle_mut())?;
++                    define_dictionary_property(cx, output, c"offset", value.handle())
++                        .map_err(|()| Error::JSFailed)?;
++                },
++            }
+ 
+             // Step 3.3 For each animation property-value pair declaration in keyframe, perform the following steps:
+             for property_value_pair in &keyframe.declarations {
+@@ -601,6 +680,12 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+         self.follows_style_keyframes.set(false);
+         self.has_properties
+             .set(keyframes.iter().any(|frame| !frame.declarations.is_empty()));
++        self.has_range_offsets.set(
++            keyframes
++                .iter()
++                .any(|frame| matches!(frame.offset, KeyframeOffset::Range(_))),
++        );
++        *self.style_range_keyframes.safe_borrow_mut(cx.no_gc()) = None;
+         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
+         self.keyframes_changed(cx.no_gc());
+         Ok(())
+@@ -680,14 +765,21 @@ fn process_a_keyframes_argument(
+ 
+ /// <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>
+ fn compute_missing_offsets(keyframes: &mut [Keyframe]) -> Fallible<()> {
++    // The timeline determines the position of a keyframe in a named range.
++    let mut keyframes: Vec<_> = keyframes
++        .iter_mut()
++        .filter(|frame| !matches!(frame.offset, KeyframeOffset::Range(_)))
++        .collect();
+     let count = keyframes.len();
+     let Some(first) = keyframes.first_mut() else {
+         return Ok(());
+     };
+-    first.computed_offset = first
+-        .offset
+-        .unwrap_or_else(|| Finite::wrap(if count == 1 { 1.0 } else { 0.0 }));
+-    let mut previous = *first.computed_offset;
++    let mut previous = match first.offset {
++        KeyframeOffset::Number(offset) => offset,
++        _ if count == 1 => 1.0,
++        _ => 0.0,
++    };
++    first.computed_offset = Some(previous);
+     if !(0.0..=1.0).contains(&previous) {
+         return Err(Error::Type(c"Keyframe offset out of range".to_owned()));
+     }
+@@ -695,9 +787,9 @@ fn compute_missing_offsets(keyframes: &mut [Keyframe]) -> Fallible<()> {
+     let mut start = 0;
+     for end in 1..count {
+         let next = match keyframes[end].offset {
+-            Some(offset) => *offset,
+-            None if end + 1 == count => 1.0,
+-            None => continue,
++            KeyframeOffset::Number(offset) => offset,
++            _ if end + 1 == count => 1.0,
++            _ => continue,
+         };
+         if !(previous..=1.0).contains(&next) {
+             return Err(Error::Type(c"Invalid keyframe offset or order".to_owned()));
+@@ -706,20 +798,31 @@ fn compute_missing_offsets(keyframes: &mut [Keyframe]) -> Fallible<()> {
+         let span = (end - start) as f64;
+         for (index, frame) in keyframes[start + 1..end].iter_mut().enumerate() {
+             let fraction = (index + 1) as f64 / span;
+-            frame.computed_offset = Finite::wrap(previous + (next - previous) * fraction);
++            frame.computed_offset = Some(previous + (next - previous) * fraction);
+         }
+-        keyframes[end].computed_offset = Finite::wrap(next);
++        keyframes[end].computed_offset = Some(next);
+         previous = next;
+         start = end;
+     }
+     Ok(())
+ }
+ 
++/// <https://drafts.csswg.org/web-animations-2/#keyframe-offset-type>
++#[derive(Clone, JSTraceable, MallocSizeOf)]
++enum KeyframeOffset {
++    /// The keyframe is spaced between its neighbors.
++    Auto,
++    Number(f64),
++    Range(#[no_trace] ComputedRange),
++}
++
+ /// <https://drafts.csswg.org/web-animations-1/#keyframe>
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+ pub(crate) struct Keyframe {
+-    offset: Option<Finite<f64>>,
+-    computed_offset: Finite<f64>,
++    offset: KeyframeOffset,
++    /// None if the timeline does not define the position. It is NaN if the animation has an
++    /// empty attachment range.
++    computed_offset: Option<f64>,
+     #[no_trace]
+     easing_function: TimingFunction,
+     composite: CompositeOperationOrAuto,
+@@ -730,12 +833,20 @@ impl Keyframe {
+     /// Retain the computed endpoints supplied by style, including resolved
+     /// variables. Retargeting the effect must not change these values.
+     pub(crate) fn from_style<'a>(
+-        offset: f64,
++        selector: KeyframeSelector,
+         easing_function: TimingFunction,
+         composite: CompositeOperationOrAuto,
+         values: impl IntoIterator<Item = &'a AnimationValue>,
+     ) -> Self {
+-        let computed_offset = Finite::wrap(offset);
++        let percentage = selector.percentage.0;
++        let (offset, computed_offset) = if selector.range_name.is_none() {
++            let offset = f64::from(percentage);
++            (KeyframeOffset::Number(offset), Some(offset))
++        } else {
++            let offset = LengthPercentage::new_percent(Percentage(percentage));
++            let range = ComputedRange::new(selector.range_name, offset);
++            (KeyframeOffset::Range(range), None)
++        };
+         let declarations = values
+             .into_iter()
+             .map(|value| {
+@@ -749,7 +860,7 @@ impl Keyframe {
+             })
+             .collect();
+         Self {
+-            offset: Some(computed_offset),
++            offset,
+             computed_offset,
+             easing_function,
+             composite,
+@@ -758,6 +869,72 @@ impl Keyframe {
+     }
+ }
+ 
++impl Keyframe {
++    /// The position of a keyframe that is not ignored.
++    fn resolved_offset(&self) -> Option<f64> {
++        self.computed_offset.filter(|offset| !offset.is_nan())
++    }
++
++    fn has_property(&self, property: &PropertyId) -> bool {
++        self.declarations
++            .iter()
++            .any(|declaration| declaration.property_id == *property)
++    }
++}
++
++/// The keyframes of a CSS animation that uses named timeline ranges.
++#[derive(JSTraceable, MallocSizeOf)]
++struct StyleRangeKeyframes {
++    /// The declared keyframes. Those with a range name follow the sorted percentages.
++    keyframes: Vec<Keyframe>,
++    /// A keyframe with the computed values of every animated property.
++    generated: Keyframe,
++}
++
++impl StyleRangeKeyframes {
++    /// Generate initial and final keyframes and sort the result.
++    /// <https://drafts.csswg.org/css-animations-2/#keyframe-processing>
++    fn generate(&self) -> Vec<Keyframe> {
++        let generate = |position: f64, covers: &dyn Fn(f64) -> bool| {
++            let mut frame = self.generated.clone();
++            frame.offset = KeyframeOffset::Number(position);
++            frame.computed_offset = Some(position);
++            frame.declarations.retain(|declaration| {
++                let mut animated = false;
++                let covered = self
++                    .keyframes
++                    .iter()
++                    .filter(|frame| frame.has_property(&declaration.property_id))
++                    .filter_map(Keyframe::resolved_offset)
++                    .any(|offset| {
++                        animated = true;
++                        covers(offset)
++                    });
++                animated && !covered
++            });
++            (!frame.declarations.is_empty()).then_some(frame)
++        };
++        let percentages = self
++            .keyframes
++            .partition_point(|frame| matches!(frame.offset, KeyframeOffset::Number(_)));
++        let (percentages, ranges) = self.keyframes.split_at(percentages);
++        let mut ranges = ranges.to_vec();
++        if ranges.iter().all(|frame| frame.resolved_offset().is_some()) {
++            ranges.sort_by(|a, b| {
++                a.computed_offset
++                    .partial_cmp(&b.computed_offset)
++                    .unwrap_or(Ordering::Equal)
++            });
++        }
++        generate(0., &|offset| offset <= 0.)
++            .into_iter()
++            .chain(percentages.iter().cloned())
++            .chain(generate(1., &|offset| offset >= 1.))
++            .chain(ranges)
++            .collect()
++    }
++}
++
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+ struct KeyframePropertyDeclaration {
+     #[no_trace]
+@@ -768,30 +945,71 @@ struct KeyframePropertyDeclaration {
+     block: PropertyDeclarationBlock,
+ }
+ 
+-/// <https://drafts.csswg.org/web-animations-2/#dom-basekeyframe-offset>
++fn invalid_offset() -> Error {
++    Error::Type(c"Invalid keyframe offset".to_owned())
++}
++
++fn parse_offset(document: &Document, offset: &Offset) -> Fallible<KeyframeOffset> {
++    match offset {
++        Offset::Double(value) => Ok(KeyframeOffset::Number(**value)),
++        Offset::CSSNumericValue(value) => parse_numeric_offset(value).map(KeyframeOffset::Number),
++        Offset::TimelineRangeOffset(range) => parse_range_offset(range),
++        Offset::String(text) => parse_offset_string(document, &text.str()),
++    }
++}
++
++fn parse_numeric_offset(value: &CSSNumericValue) -> Fallible<f64> {
++    value
++        .to_animation_percentage()
++        .map(|percentage| *percentage / 100.)
++        .ok_or_else(invalid_offset)
++}
++
++fn parse_range_offset(range: &TimelineRangeOffset) -> Fallible<KeyframeOffset> {
++    let name = range.rangeName.as_ref().and_then(Option::as_ref);
++    match (name, &range.offset) {
++        (None, None) => Ok(KeyframeOffset::Auto),
++        (None, Some(offset)) => parse_numeric_offset(offset).map(KeyframeOffset::Number),
++        (Some(_), None) => Err(invalid_offset()),
++        (Some(name), Some(offset)) => {
++            let name = Parser::new(&name.str())
++                .parse_entirely(TimelineRangeName::parse)
++                .map_err(|_| invalid_offset())?;
++            let offset = Percentage(parse_numeric_offset(offset)? as f32);
++            let offset = LengthPercentage::new_percent(offset);
++            Ok(KeyframeOffset::Range(ComputedRange::new(name, offset)))
++        },
++    }
++}
++
++/// <https://drafts.csswg.org/web-animations-2/#keyframe-offset-type>
+ /// Use the CSS numeric grammar for strings, including math expressions.
+ /// Numeric inputs and plain decimal strings retain WebIDL double precision.
+-fn parse_offset(document: &Document, offset: Offset) -> Fallible<Finite<f64>> {
+-    let text = match offset {
+-        Offset::Double(value) => return Ok(value),
+-        Offset::String(text) => text,
+-    };
+-    let value = text.str();
++fn parse_offset_string(document: &Document, value: &str) -> Fallible<KeyframeOffset> {
+     if let Ok(number) = value.trim_ascii().parse::<f64>() &&
+-        let Some(number) = Finite::new(number)
++        number.is_finite()
+     {
+-        return Ok(number);
++        return Ok(KeyframeOffset::Number(number));
+     }
+     let url = document.url().into_url().into();
+     let context =
+         parser_context_for_document(document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
+-    Parser::new(&value)
++    if let Ok(selector) =
++        Parser::new(value).parse_entirely(|input| KeyframeSelector::parse(&context, input)) &&
++        !selector.range_name.is_none()
++    {
++        let offset = LengthPercentage::new_percent(Percentage(selector.percentage.0));
++        let range = ComputedRange::new(selector.range_name, offset);
++        return Ok(KeyframeOffset::Range(range));
++    }
++    Parser::new(value)
+         .parse_entirely(|input| NumberOrPercentage::parse(&context, input))
+         .ok()
+         .and_then(|number| number.to_number())
+         .and_then(|number| number.resolve())
+-        .and_then(|number| Finite::new(f64::from(number)))
+-        .ok_or_else(|| Error::Type(c"Invalid keyframe offset".to_owned()))
++        .filter(|number| number.is_finite())
++        .map(|number| KeyframeOffset::Number(number.into()))
++        .ok_or_else(invalid_offset)
+ }
+ 
+ /// <https://drafts.csswg.org/web-animations-1/#process-a-keyframe-like-object>
+@@ -801,7 +1019,7 @@ fn process_a_keyframe_like_object(
+     keyframe_input: HandleValue,
+ ) -> Fallible<(Keyframe, DOMString)> {
+     // Step 1. Convert the keyframe metadata before reading animation properties.
+-    let metadata = match BaseKeyframe::from_jsval(cx, keyframe_input, ()) {
++    let metadata = match RootedTraceableBox::<BaseKeyframe>::from_jsval(cx, keyframe_input, ()) {
+         Ok(ConversionResult::Success(value)) => value,
+         Ok(ConversionResult::Failure(message)) => return Err(Error::Type(message.into_owned())),
+         Err(()) => return Err(Error::JSFailed),
+@@ -809,9 +1027,11 @@ fn process_a_keyframe_like_object(
+     let mut keyframe_output = Keyframe {
+         offset: metadata
+             .offset
+-            .map(|offset| parse_offset(document, offset))
+-            .transpose()?,
+-        computed_offset: Finite::default(),
++            .as_ref()
++            .map_or(Ok(KeyframeOffset::Auto), |offset| {
++                parse_offset(document, offset)
++            })?,
++        computed_offset: None,
+         easing_function: TimingFunction::Keyword(TimingKeyword::Linear),
+         composite: metadata.composite,
+         declarations: Vec::new(),
+@@ -819,7 +1039,7 @@ fn process_a_keyframe_like_object(
+ 
+     // Step 2. If keyframe input is null or undefined, return keyframe output.
+     if keyframe_input.is_null_or_undefined() {
+-        return Ok((keyframe_output, metadata.easing));
++        return Ok((keyframe_output, metadata.easing.clone()));
+     }
+ 
+     rooted!(&in(cx) let object = keyframe_input.to_object());
+@@ -827,7 +1047,7 @@ fn process_a_keyframe_like_object(
+         keyframe_output.declarations.extend(declaration);
+     })?;
+ 
+-    Ok((keyframe_output, metadata.easing))
++    Ok((keyframe_output, metadata.easing.clone()))
+ }
+ 
+ /// The non-iterable branch of
+@@ -837,11 +1057,14 @@ fn process_property_indexed_keyframe(
+     document: &Document,
+     input: HandleValue,
+ ) -> Fallible<Vec<Keyframe>> {
+-    let metadata = match BasePropertyIndexedKeyframe::from_jsval(cx, input, ()) {
+-        Ok(ConversionResult::Success(value)) => value,
+-        Ok(ConversionResult::Failure(message)) => return Err(Error::Type(message.into_owned())),
+-        Err(()) => return Err(Error::JSFailed),
+-    };
++    let mut metadata =
++        match RootedTraceableBox::<BasePropertyIndexedKeyframe>::from_jsval(cx, input, ()) {
++            Ok(ConversionResult::Success(value)) => value,
++            Ok(ConversionResult::Failure(message)) => {
++                return Err(Error::Type(message.into_owned()));
++            },
++            Err(()) => return Err(Error::JSFailed),
++        };
+ 
+     // Each property has its own evenly spaced offsets. Merge declarations at
+     // matching offsets before applying the author's offsets to the combined list.
+@@ -866,20 +1089,22 @@ fn process_property_indexed_keyframe(
+         },
+     )?;
+ 
+-    let offsets = match metadata.offset.flatten() {
+-        Some(OffsetList::Double(value)) => vec![Some(value)],
+-        Some(OffsetList::String(text)) => vec![Some(parse_offset(document, Offset::String(text))?)],
+-        Some(OffsetList::DoubleOrStringOrNullSequence(values)) => values
+-            .into_iter()
+-            .map(|value| {
+-                value
+-                    .map(|offset| parse_offset(document, offset))
+-                    .transpose()
+-            })
+-            .collect::<Fallible<Vec<_>>>()?,
++    let offsets = match &metadata.offset {
++        Some(OffsetList::Double(value)) => vec![KeyframeOffset::Number(**value)],
++        Some(OffsetList::CSSNumericValue(value)) => {
++            vec![KeyframeOffset::Number(parse_numeric_offset(value)?)]
++        },
++        Some(OffsetList::TimelineRangeOffset(range)) => vec![parse_range_offset(range)?],
++        Some(OffsetList::String(text)) => vec![parse_offset_string(document, &text.str())?],
++        Some(OffsetList::DoubleOrCSSNumericValueOrTimelineRangeOffsetOrStringSequence(values)) => {
++            values
++                .iter()
++                .map(|offset| parse_offset(document, offset))
++                .collect::<Fallible<Vec<_>>>()?
++        },
+         None => Vec::new(),
+     };
+-    let composites = match metadata.composite {
++    let composites = match metadata.composite.take() {
+         Some(CompositeList::CompositeOperationOrAuto(value)) => vec![value],
+         Some(CompositeList::CompositeOperationOrAutoSequence(values)) => values,
+         None => Vec::new(),
+@@ -890,8 +1115,8 @@ fn process_property_indexed_keyframe(
+         .enumerate()
+         .map(|(index, declarations)| Keyframe {
+             declarations,
+-            offset: offsets.get(index).copied().flatten(),
+-            computed_offset: Finite::default(),
++            offset: offsets.get(index).cloned().unwrap_or(KeyframeOffset::Auto),
++            computed_offset: None,
+             composite: composites.next().unwrap_or(CompositeOperationOrAuto::Auto),
+             easing_function: TimingFunction::Keyword(TimingKeyword::Linear),
+         })
+@@ -899,7 +1124,7 @@ fn process_property_indexed_keyframe(
+     compute_missing_offsets(&mut keyframes)?;
+ 
+     // Validate *all* specified easings, including any beyond the keyframe list.
+-    let easings = match metadata.easing {
++    let easings = match metadata.easing.take() {
+         Some(StringOrStringSequence::String(value)) => vec![value],
+         Some(StringOrStringSequence::StringSequence(values)) => values,
+         None => Vec::new(),
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 074babd1e3..98d72a6b7d 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -43,8 +43,10 @@ use style::logical_geometry::WritingMode;
+ use style::properties::longhands::animation_composition::computed_value::single_value::T as AnimationComposition;
+ use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use style::selector_parser::PseudoElement;
++use style::stylesheets::keyframes_rule::{KeyframePercentage, KeyframeSelector};
+ use style::values::computed::{AnimationTimeline as StyleTimeline, TimingFunction};
+ use style::values::generics::easing::TimingKeyword;
++use style::values::specified::animation::TimelineRangeName;
+ use stylo_atoms::Atom;
+ use timers::TimerId;
+ 
+@@ -159,6 +161,17 @@ struct PendingStyleSources {
+     transitions: FxHashMap<u64, NoTrace<Transition>>,
+ }
+ 
++fn convert_keyframe_composition(
++    composition: Option<AnimationComposition>,
++) -> CompositeOperationOrAuto {
++    match composition {
++        None => CompositeOperationOrAuto::Auto,
++        Some(AnimationComposition::Replace) => CompositeOperationOrAuto::Replace,
++        Some(AnimationComposition::Add) => CompositeOperationOrAuto::Add,
++        Some(AnimationComposition::Accumulate) => CompositeOperationOrAuto::Accumulate,
++    }
++}
++
+ impl StyleAnimation {
+     fn from_animation(animation: &Animation, index: usize) -> Self {
+         let iteration = animation.elapsed_iterations();
+@@ -191,24 +204,50 @@ impl StyleAnimation {
+                 .computed_keyframes()
+                 .iter()
+                 .filter_map(|frame| {
+-                    let mut values = frame.values().peekable();
+-                    values.peek()?;
+-                    let composite = match frame.composition {
+-                        None => CompositeOperationOrAuto::Auto,
+-                        Some(AnimationComposition::Replace) => CompositeOperationOrAuto::Replace,
+-                        Some(AnimationComposition::Add) => CompositeOperationOrAuto::Add,
+-                        Some(AnimationComposition::Accumulate) => {
+-                            CompositeOperationOrAuto::Accumulate
+-                        },
++                    let values: Vec<_> = if animation.range_keyframes.is_some() {
++                        frame.specified_values().collect()
++                    } else {
++                        frame.values().collect()
+                     };
++                    if values.is_empty() {
++                        return None;
++                    }
+                     Some(Keyframe::from_style(
+-                        frame.start_percentage,
++                        KeyframeSelector {
++                            range_name: TimelineRangeName::None,
++                            percentage: KeyframePercentage::new(frame.start_percentage as f32),
++                        },
+                         frame.timing_function.clone(),
+-                        composite,
++                        convert_keyframe_composition(frame.composition),
+                         values,
+                     ))
+                 })
++                .chain(
++                    animation
++                        .range_keyframes
++                        .iter()
++                        .flat_map(|keyframes| keyframes.steps.iter())
++                        .map(|frame| {
++                            Keyframe::from_style(
++                                frame.selector,
++                                frame.timing_function.clone(),
++                                convert_keyframe_composition(frame.composition),
++                                frame.values.iter(),
++                            )
++                        }),
++                )
+                 .collect(),
++            generated_keyframe: animation.range_keyframes.as_ref().map(|keyframes| {
++                Keyframe::from_style(
++                    KeyframeSelector {
++                        range_name: TimelineRangeName::None,
++                        percentage: KeyframePercentage::new(0.),
++                    },
++                    keyframes.timing_function.clone(),
++                    CompositeOperationOrAuto::Replace,
++                    keyframes.underlying.iter(),
++                )
++            }),
+             timeline: animation.timeline.clone(),
+             range: (
+                 animation.range_start.0.clone(),
+@@ -246,13 +285,17 @@ impl StyleAnimation {
+                 .enumerate()
+                 .map(|(index, value)| {
+                     Keyframe::from_style(
+-                        index as f64,
++                        KeyframeSelector {
++                            range_name: TimelineRangeName::None,
++                            percentage: KeyframePercentage::new(index as f32),
++                        },
+                         TimingFunction::Keyword(TimingKeyword::Linear),
+                         CompositeOperationOrAuto::Auto,
+                         [value],
+                     )
+                 })
+                 .collect(),
++            generated_keyframe: None,
+             timeline: StyleTimeline::auto(),
+             range: (RangeBoundary::Start.normal(), RangeBoundary::End.normal()),
+             has_started: true,
+diff --git a/components/script_bindings/conversions.rs b/components/script_bindings/conversions.rs
+index 8e7ef31c18..cfe0e28374 100644
+--- a/components/script_bindings/conversions.rs
++++ b/components/script_bindings/conversions.rs
+@@ -527,6 +527,26 @@ where
+     }
+ }
+ 
++impl<T> FromJSValConvertible for RootedTraceableBox<Vec<T>>
++where
++    Vec<T>: FromJSValConvertible + JSTraceable,
++{
++    type Config = <Vec<T> as FromJSValConvertible>::Config;
++
++    fn from_jsval(
++        cx: &mut JSContext,
++        value: HandleValue,
++        config: Self::Config,
++    ) -> Result<ConversionResult<Self>, ()> {
++        Vec::from_jsval(cx, value, config).map(|result| match result {
++            ConversionResult::Success(inner) => {
++                ConversionResult::Success(RootedTraceableBox::new(inner))
++            },
++            ConversionResult::Failure(msg) => ConversionResult::Failure(msg),
++        })
++    }
++}
++
+ /// Returns whether `value` is an array-like object (Array, FileList,
+ /// HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection,
+ /// NodeList, DOMTokenList).
+diff --git a/components/script_bindings/webidls/KeyframeEffect.webidl b/components/script_bindings/webidls/KeyframeEffect.webidl
+index e8d075eb5f..214a602474 100644
+--- a/components/script_bindings/webidls/KeyframeEffect.webidl
++++ b/components/script_bindings/webidls/KeyframeEffect.webidl
+@@ -31,14 +31,18 @@ enum CompositeOperationOrAuto { "replace", "add", "accumulate", "auto" };
+ // https://drafts.csswg.org/web-animations-2/#enumdef-iterationcompositeoperation
+ enum IterationCompositeOperation { "replace", "accumulate" };
+ 
++// https://drafts.csswg.org/web-animations-2/#keyframe-offset-type
++// A union with a dictionary can not be nullable. A null value converts to an empty dictionary.
++typedef (double or CSSNumericValue or TimelineRangeOffset or DOMString) KeyframeOffset;
++
+ // Necessary for https://drafts.csswg.org/web-animations-1/#process-a-keyframe-like-object
+ dictionary BasePropertyIndexedKeyframe {
+-   (double or DOMString or sequence<(double or DOMString)?>)? offset;
++   (KeyframeOffset or sequence<KeyframeOffset>) offset;
+    (DOMString or sequence<DOMString>) easing;
+    (CompositeOperationOrAuto or sequence<CompositeOperationOrAuto>) composite;
+ };
+ dictionary BaseKeyframe {
+-   (double or DOMString)?   offset = null;
++   KeyframeOffset           offset;
+    DOMString                easing = "linear";
+    CompositeOperationOrAuto composite = "auto";
+ };

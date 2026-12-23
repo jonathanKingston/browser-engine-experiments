@@ -1,0 +1,277 @@
+Subject: [PATCH] layout: Account for sticky positioning in view progress timelines
+
+diff --git a/components/layout/query.rs b/components/layout/query.rs
+index d5ccd31eb7..eda9c5541e 100644
+--- a/components/layout/query.rs
++++ b/components/layout/query.rs
+@@ -1117,7 +1117,7 @@ pub(crate) fn process_scroll_timeline_geometry_query(
+     let info = paint_info.scroll_tree.scroll_node_info(external_id)?;
+     let scrollport = info.clip_rect.size();
+ 
+-    let subject = match subject {
++    let (subject, sticky_ancestors) = match subject {
+         Some(subject) => {
+             let origin = if viewport_writing_mode.is_some() {
+                 info.clip_rect.min
+@@ -1138,9 +1138,15 @@ pub(crate) fn process_scroll_timeline_geometry_query(
+                 BoxAreaType::Border,
+                 BoxAreaInclusion::Inlines,
+             )?;
+-            Some(border_box.to_webrender().translate(-origin.to_vector()))
++            let sticky_ancestors = stacking_context_tree
++                .with_box_fragments(subject, |fragments| fragments.first()?.spatial_tree_node())
++                .map(|node| paint_info.scroll_tree.sticky_ancestors(node, external_id));
++            (
++                Some(border_box.to_webrender().translate(-origin.to_vector())),
++                sticky_ancestors.unwrap_or_default(),
++            )
+         },
+-        None => None,
++        None => (None, Vec::new()),
+     };
+ 
+     Some(ScrollTimelineGeometry {
+@@ -1149,6 +1155,7 @@ pub(crate) fn process_scroll_timeline_geometry_query(
+         scrollport,
+         writing_mode: viewport_writing_mode.unwrap_or(source_style.writing_mode),
+         subject,
++        sticky_ancestors,
+     })
+ }
+ 
+diff --git a/components/script/dom/animations/scrolltimeline.rs b/components/script/dom/animations/scrolltimeline.rs
+index 49fce935f4..99e323ae47 100644
+--- a/components/script/dom/animations/scrolltimeline.rs
++++ b/components/script/dom/animations/scrolltimeline.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ use std::rc::Rc;
+ 
++use app_units::Au;
+ use dom_struct::dom_struct;
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+@@ -26,6 +27,7 @@ use style::values::generics::length::GenericLengthPercentageOrAuto;
+ use style::values::specified::animation::{
+     ScrollAxis as StyleScrollAxis, ScrollFunction, Scroller, TimelineRangeName,
+ };
++use webrender_api::units::LayoutVector2D;
+ 
+ use crate::conversions::Convert;
+ use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::{
+@@ -67,14 +69,55 @@ enum ScrollContainer {
+ }
+ 
+ /// The scroll offsets at which an edge of the subject coincides with an edge of the view
+-/// progress visibility range. These do not depend on the scroll offset, and may lie outside
+-/// of the offsets that can be scrolled to.
++/// progress visibility range. There is a range of them where a sticky-positioned box holds
++/// the subject in place.
++#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
++struct EdgeOffsets {
++    earliest: f64,
++    latest: f64,
++}
++
++/// The offsets of a view progress timeline. These do not depend on the scroll offset, and
++/// may lie outside of the offsets that can be scrolled to.
+ #[derive(Clone, Copy, MallocSizeOf, PartialEq)]
+ struct ViewExtent {
+-    start_enters: f64,
+-    end_enters: f64,
+-    start_exits: f64,
+-    end_exits: f64,
++    start_enters: EdgeOffsets,
++    end_enters: EdgeOffsets,
++    start_exits: EdgeOffsets,
++    end_exits: EdgeOffsets,
++}
++
++impl EdgeOffsets {
++    /// Find where the distance of an edge from its destination is zero. `distance` is for a
++    /// box without any sticky offset and `sticky_offset` never grows faster than the scroll
++    /// offset, so the edge does not move away from its destination.
++    fn new(distance: f64, sticky_limit: f64, sticky_offset: &dyn Fn(f64) -> f64) -> Self {
++        // This is less than the precision of layout.
++        const TOLERANCE: f64 = 1e-3;
++        if sticky_limit == 0. {
++            return Self {
++                earliest: distance,
++                latest: distance,
++            };
++        }
++        let find = |tolerance: f64| {
++            let (mut before, mut after) =
++                (distance - sticky_limit - 1., distance + sticky_limit + 1.);
++            while after - before > TOLERANCE {
++                let offset = (before + after) / 2.;
++                if distance + sticky_offset(offset) - offset <= tolerance {
++                    after = offset;
++                } else {
++                    before = offset;
++                }
++            }
++            Au::from_f64_px(after).to_f64_px()
++        };
++        Self {
++            earliest: find(TOLERANCE),
++            latest: find(-TOLERANCE),
++        }
++    }
+ }
+ 
+ /// A sample of a scroll container along the axis of a timeline. Every value is in CSS
+@@ -146,11 +189,34 @@ impl ScrollExtent {
+             let visibility_end =
+                 f64::from(scrollport) - inset.as_ref().map_or(0., |inset| resolve(&inset.end));
+ 
++            let direction = if reversed { -1. } else { 1. };
++            let sticky_limit = geometry
++                .sticky_ancestors
++                .iter()
++                .map(|(node, _)| {
++                    let bounds = if horizontal {
++                        &node.horizontal_offset_bounds
++                    } else {
++                        &node.vertical_offset_bounds
++                    };
++                    f64::from(bounds.min.abs().max(bounds.max.abs()))
++                })
++                .sum();
++            let sticky_offset = |offset: f64| {
++                let offset = (offset * direction) as f32;
++                direction *
++                    f64::from(if horizontal {
++                        geometry.sticky_offset(LayoutVector2D::new(offset, 0.)).x
++                    } else {
++                        geometry.sticky_offset(LayoutVector2D::new(0., offset)).y
++                    })
++            };
++            let offsets = |distance: f64| EdgeOffsets::new(distance, sticky_limit, &sticky_offset);
+             ViewExtent {
+-                start_enters: start - visibility_end,
+-                end_enters: end - visibility_end,
+-                start_exits: start - visibility_start,
+-                end_exits: end - visibility_start,
++                start_enters: offsets(start - visibility_end),
++                end_enters: offsets(end - visibility_end),
++                start_exits: offsets(start - visibility_start),
++                end_exits: offsets(end - visibility_start),
+             }
+         });
+         let extent = Self {
+@@ -170,21 +236,21 @@ impl ScrollExtent {
+             // The names are only defined for view progress timelines.
+             return (0., self.scroll_length);
+         };
+-        let cover = (view.start_enters, view.end_exits);
++        let cover = (view.start_enters.latest, view.end_exits.earliest);
+         // A subject smaller than the visibility range is contained between its complete
+         // entry and the beginning of its exit. A larger one covers the visibility range
+         // in the reverse order.
+         let contain = (
+-            view.end_enters.min(view.start_exits),
+-            view.end_enters.max(view.start_exits),
++            view.end_enters.earliest.min(view.start_exits.earliest),
++            view.end_enters.latest.max(view.start_exits.latest),
+         );
+         match name {
+             TimelineRangeName::Normal | TimelineRangeName::None | TimelineRangeName::Cover => cover,
+             TimelineRangeName::Contain => contain,
+             TimelineRangeName::Entry => (cover.0, contain.0),
+             TimelineRangeName::Exit => (contain.1, cover.1),
+-            TimelineRangeName::EntryCrossing => (cover.0, view.end_enters),
+-            TimelineRangeName::ExitCrossing => (view.start_exits, cover.1),
++            TimelineRangeName::EntryCrossing => (cover.0, view.end_enters.earliest),
++            TimelineRangeName::ExitCrossing => (view.start_exits.latest, cover.1),
+             TimelineRangeName::Scroll => (0., self.scroll_length),
+         }
+     }
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index c3f4625cdd..58098b3eb6 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -57,7 +57,7 @@ use net_traits::image_cache::{
+ };
+ use net_traits::request::{CorsSettings, InternalRequest};
+ use paint_api::CrossProcessPaintApi;
+-use paint_api::display_list::PaintTimingInfo;
++use paint_api::display_list::{PaintTimingInfo, StickyNodeInfo};
+ use parking_lot::RwLock;
+ use pixels::{RasterImage, Repeat};
+ use profile_traits::mem::Report;
+@@ -758,6 +758,20 @@ pub struct ScrollTimelineGeometry {
+     pub writing_mode: WritingMode,
+     /// The border box of a view progress timeline's subject, without sticky offsets.
+     pub subject: Option<LayoutRect>,
++    /// The sticky-positioned boxes that move the subject, starting from the outermost, and
++    /// the scrollport in the coordinates of each.
++    pub sticky_ancestors: Vec<(StickyNodeInfo, LayoutRect)>,
++}
++
++impl ScrollTimelineGeometry {
++    /// The displacement of the subject by sticky positioning at a scroll offset.
++    pub fn sticky_offset(&self, scroll_offset: LayoutVector2D) -> LayoutVector2D {
++        self.sticky_ancestors
++            .iter()
++            .fold(LayoutVector2D::zero(), |offset, (node, scrollport)| {
++                offset + node.calculate_sticky_offset(&(offset - scroll_offset), scrollport)
++            })
++    }
+ }
+ 
+ #[derive(Debug, PartialEq)]
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index dc84cab00b..bb9f93c979 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -125,7 +125,7 @@ impl StickyNodeInfo {
+     /// sticky positioning from its ancestors.
+     ///
+     /// This is originally taken from WebRender `SpatialTree` implementation.
+-    fn calculate_sticky_offset(
++    pub fn calculate_sticky_offset(
+         &self,
+         viewport_scroll_offset: &LayoutVector2D,
+         viewport_rect: &LayoutRect,
+@@ -728,6 +728,40 @@ impl ScrollTree {
+         ))
+     }
+ 
++    /// The sticky nodes between a node and the scroll node with the given id, starting from
++    /// the outermost. Each has the scrollport of that scroll node in its own coordinates.
++    pub fn sticky_ancestors(
++        &self,
++        node_id: ScrollTreeNodeId,
++        scroll_id: ExternalScrollId,
++    ) -> Vec<(StickyNodeInfo, LayoutRect)> {
++        let mut nodes = Vec::new();
++        let mut maybe_node = Some(self.get_node(node_id));
++        while let Some(node) = maybe_node {
++            match &node.info {
++                SpatialTreeNodeInfo::Sticky(info) => {
++                    nodes.push((info.clone(), LayoutRect::zero()));
++                },
++                SpatialTreeNodeInfo::ReferenceFrame(info) => {
++                    for (_, viewport) in &mut nodes {
++                        *viewport = viewport.translate(-info.origin.to_vector());
++                    }
++                },
++                SpatialTreeNodeInfo::Scroll(info) if info.external_id == scroll_id => {
++                    for (_, viewport) in &mut nodes {
++                        *viewport = info.clip_rect.translate(viewport.min.to_vector());
++                    }
++                    nodes.reverse();
++                    return nodes;
++                },
++                // The offset does not depend on the given scroll node.
++                SpatialTreeNodeInfo::Scroll(_) => nodes.clear(),
++            }
++            maybe_node = node.parent.map(|id| self.get_node(id));
++        }
++        Vec::new()
++    }
++
+     /// Find a transformation that can convert a point in the node coordinate system to a
+     /// point in the root coordinate system.
+     pub fn cumulative_node_to_root_transform(
