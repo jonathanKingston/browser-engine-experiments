@@ -1,0 +1,1 @@
+**Recognize more audio and video files.** MP3 without ID3 tags, AAC in ADTS, MPEG transport streams, FLAC, HLS playlists and the MP4 brands of iPhones and older phones now sniff as media. This follows [a pull request for the MIME Sniffing Standard](https://github.com/whatwg/mimesniff/pull/219). An MP4 whose first box is smaller than 16 bytes no longer panics.
