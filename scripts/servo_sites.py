@@ -49,11 +49,13 @@ STATUSES = ("load", "timeout", "crash", "error")
 GRACE = 10  # Seconds past the limit before a browser that hasn't answered counts as hung.
 DRIVERS = {"chrome": "chromedriver", "firefox": "geckodriver"}
 # What the page holds once loading stops. The text is what a reader could select.
-# Servo answers a failed load with a page of its own, where Chrome and Firefox answer with an error.
-STATS = """const text = document.body ? document.body.innerText : "";
+# Servo answers a failed load with a page of its own, and so does Chrome for some failures.
+# Firefox answers those with an error.
+STATS = r"""const text = document.body ? document.body.innerText : "";
 const root = document.documentElement;
 const failed = "Could not load the requested page: ";
-const failure = document.title == "Error loading page" && text.startsWith(failed) ? text.slice(failed.length)
+const failure = location.protocol == "chrome-error:" ? "net::" + (/ERR_\w+/.exec(text) || ["ERR_FAILED"])[0]
+    : document.title == "Error loading page" && text.startsWith(failed) ? text.slice(failed.length)
     : document.title == "Certificate error" && document.getElementById("allow") ? "certificate" : null;
 return {elements: document.getElementsByTagName("*").length, text: text.length,
         height: root ? root.scrollHeight : 0, host: location.host, failure};"""
