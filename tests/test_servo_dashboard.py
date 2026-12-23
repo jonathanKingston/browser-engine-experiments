@@ -136,6 +136,13 @@ class DashboardTests(unittest.TestCase):
         for side in ("css", "other"):
             self.assertEqual(points[latest["name"]][side], sum(row[side]["misses"] for row in old))
             self.assertEqual(points["pending"][side], sum(row[side]["left"] for row in old))
+        focus = data["focus"]
+        self.assertEqual(focus["totals"][0]["left"], len(focus["pages"]))
+        self.assertEqual(focus["totals"][0]["priority_left"],
+                         sum({"chrome", "safari"} <= set(browsers) for _, _, browsers in focus["pages"]))
+        for number, row in enumerate(focus["areas"]):
+            self.assertEqual(row["left"], sum(number in areas for _, areas, _ in focus["pages"]))
+            self.assertEqual(row["urls"], row["expected"] + row["left"])
         # The dates cover exactly the pages both browsers pass at the pinned WPT revision.
         self.assertEqual(len(first_added()), totals["priority"])
         for rows in (data["areas"], data["tops"]):
