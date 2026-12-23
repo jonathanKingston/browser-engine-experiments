@@ -1,0 +1,1 @@
+**Fire `change` on `PermissionStatus` when a permission changes.** Prompts, `revoke()` and WebDriver update every status in the page and its dedicated workers. WebDriver now sets the state for all same-origin documents in the script thread, and new dedicated workers start with their owner's states.

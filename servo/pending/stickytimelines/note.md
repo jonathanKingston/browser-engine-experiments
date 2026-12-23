@@ -1,0 +1,1 @@
+**Account for sticky positioning in view progress timelines.** Find the scroll offsets where an edge of the subject meets the scrollport while a sticky box, the subject or an ancestor, moves it. [Design, measurements and gaps](notes/scroll-driven-animations.md).
