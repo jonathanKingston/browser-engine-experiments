@@ -16,6 +16,7 @@ import subprocess
 
 from blitz_overlap import STAGE
 from parity import area, changes
+import servo_advisories
 import servo_combined
 import servo_latest
 import servo_media
@@ -246,6 +247,12 @@ def site_measures(saved):
         "site_failures": {"count": stuck["servo"],
                           **({"unpatched": stuck["nightly"]} if "nightly" in stuck else {})},
     }
+
+
+def advisory_measure(saved):
+    """Give the known vulnerabilities in Servo's Rust crates, with the patches and without."""
+    found = servo_advisories.counts(saved)["vulnerability"]
+    return {"count": found["patched"], "unpatched": found["base"]}
 
 
 def release_measure(saved):
@@ -547,6 +554,7 @@ def build():
         "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
+        "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
     }
