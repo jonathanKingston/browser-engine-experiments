@@ -1,1 +1,1 @@
-**Reflect the draggable attribute.** Images and links with an address are draggable by default. Servo does not start drags yet.
+**Reflect the draggable attribute.** Images and links with an address are draggable by default. Drags started by the user read the same attribute, but keep their own rules for links and images that lack it.
