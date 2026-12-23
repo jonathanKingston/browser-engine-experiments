@@ -1,1 +1,0 @@
-**Treat an opaque mask as a rectangular clip.** A color or gradient that is opaque over the whole mask needs no SVG image or extra surface. Text keeps its subpixel antialiasing and a backdrop filter on the same element still sees the page. A partly transparent mask on an element with a backdrop filter still needs `backdroproot`.

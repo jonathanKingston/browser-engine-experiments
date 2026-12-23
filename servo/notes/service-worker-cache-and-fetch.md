@@ -1,10 +1,10 @@
 # Service worker cache and fetch events
 
-Stages 1032–1039 add the `Cache` methods and stages 1040–1050 let a service worker answer navigations and subresource requests. They build on the [lifecycle stages](service-worker-lifecycle.md). The patches come from [#284](https://github.com/jonathanKingston/browser-engine-experiments/pull/284).
+Stages 1038–1045 add the `Cache` methods and stages 1046–1056 let a service worker answer navigations and subresource requests. They build on the [lifecycle stages](service-worker-lifecycle.md). The patches come from [#284](https://github.com/jonathanKingston/browser-engine-experiments/pull/284).
 
 ## Comparison
 
-Three release builds ran the 1,587 pages used for stage 919 on Linux x86_64 with four processes. All three were built on stage 936, before stages 937–1031 landed, so each saved pair records its original source trees. No build crashed.
+Three release builds ran the 1,587 pages used for stage 919 on Linux x86_64 with four processes. All three were built on stage 936, before stages 937–1037 landed, so each saved pair records its original source trees. No build crashed.
 
 | Build | Pages passing | Assertions passing | Timeouts |
 |---|---:|---:|---:|
@@ -17,9 +17,9 @@ The 139 pages with a changed page result, a changed harness status or a lost ass
 * **`streamlocked`** ([first](../results/batches/workerimports-streamlocked-control-1.json.gz), [second](../results/batches/workerimports-streamlocked-control-2.json.gz), [third](../results/batches/workerimports-streamlocked-control-3.json.gz)): all 38 gains repeat. The lost page, `getregistration.https.html`, and all five lost assertions pass on both builds. They fail only in the full run, most likely because of a worker that an earlier page left behind.
 * **`workerfetchbody`** ([first](../results/batches/streamlocked-workerfetchbody-control-1.json.gz), [second](../results/batches/streamlocked-workerfetchbody-control-2.json.gz), [third](../results/batches/streamlocked-workerfetchbody-control-3.json.gz)): 66 of the 67 gains repeat. The other is `getregistration.https.html` again. Five of the six lost pages and 77 of the 87 lost assertions repeat. `installing.https.html` passes on both builds.
 
-## On the current series
+## With later stages underneath
 
-Stage 1050 then [ran the same pages](../results/batches/workerfetchbody-1050.json.gz) with stages 937–1031 underneath. It passed 1,002 pages and 14,449 assertions, with 95 timeouts and no crash. The eight pages that differed from the older build ran three more times on both, with a new browser for every page. Neither of the two pages lost in the full run fails there. `streams/idlharness.any.serviceworker.html` and `readable-streams/from.any.serviceworker.html` pass only on stage 1050, and three pages no longer time out.
+The same 19 patches on top of stage 1031 (`rtcdatachannels`) then [ran the same pages](../results/batches/workerfetchbody-after-rtcdatachannels.json.gz). The six mask stages, 1032–1037, landed after that run and are not in it. It passed 1,002 pages and 14,449 assertions, with 95 timeouts and no crash. The eight pages that differed from the older build ran three more times on both, with a new browser for every page. Neither of the two pages lost in the full run fails there. `streams/idlharness.any.serviceworker.html` and `readable-streams/from.any.serviceworker.html` pass only on that build, and three pages no longer time out.
 
 The WebTransport server that the runner now starts needs IPv6, which this machine lacks, so this run used the runner from before that change.
 
@@ -29,7 +29,7 @@ Navigations did not reach a service worker before these stages, so the network a
 
 * 73 assertions on seven pages need navigation preload: `navigation-headers`, `navigation-sets-cookie`, `same-site-cookies`, and `chunked-encoding`, `content-encoding`, `samesite-cookies` and `samesite-iframe` under `navigation-preload`. These include all five lost pages. In the first three, the preload case stops the page, so the cases after it do not run.
 * Two need the Clients API: `controlled-iframe-postMessage.https.html` and the last case of `navigation-redirect.https.html?client`. Before, their frames loaded from the network.
-* Two are in `fetch-event.https.html`. Its case for a reload through history traversal now times out, so the two after it do not run. Stage 1050 passes both again.
+* Two are in `fetch-event.https.html`. Its case for a reload through history traversal now times out, so the two after it do not run. Both pass again on top of stage 1031.
 
 ## Request bodies
 
