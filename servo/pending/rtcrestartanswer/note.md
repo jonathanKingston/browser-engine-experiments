@@ -1,0 +1,1 @@
+**Restart ICE with the answer, not with the offer.** Rolling back an offer that restarts ICE left a connection that said “connected” but was dead, and a peer that waited five seconds for the answer became disconnected. Patch `rtc` and `rtc-ice` to keep the session until then. Drop the patches when `rtc` does this.
