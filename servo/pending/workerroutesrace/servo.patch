@@ -1,0 +1,294 @@
+Subject: [PATCH] servo: Race the network with the fetch handler for static routes
+
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index e3692ac6150a6eda1b6261ffc9acea989540f5d7..a2493bb688b2f86c8b2dd6bb5bdc7c6d17dca14f 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -6,8 +6,8 @@
+ //! publish it, so that a fetch only has to wait for a manager if a worker has to handle it.
+ 
+ use std::collections::HashMap;
+-use std::mem;
+ use std::sync::Arc;
++use std::{future, mem};
+ 
+ use bytes::Bytes;
+ use http::{HeaderValue, Method};
+@@ -23,8 +23,8 @@ use net_traits::service_workers::{
+     ServiceWorkerResponseBody,
+ };
+ use net_traits::{
+-    ChannelFetchTaskTarget, FetchResponseMsg, NetworkError, ResourceAttribute, ResourceFetchTiming,
+-    ResourceFetchTimingContainer,
++    ChannelFetchTaskTarget, DiscardFetch, FetchResponseMsg, NetworkError, ResourceAttribute,
++    ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue,
+ };
+ use parking_lot::Mutex;
+ use servo_arc::Arc as ServoArc;
+@@ -36,8 +36,9 @@ use tokio::sync::oneshot;
+ use urlpattern::{UrlPattern, UrlPatternInit, UrlPatternMatchInput, UrlPatternOptions};
+ 
+ use crate::async_runtime::spawn_task;
++use crate::fetch::fetch_params::FetchParams;
+ use crate::fetch::methods::{
+-    CancellationListener, Data, DoneChannel, FetchContext, fetch, is_null_body_status,
++    CancellationListener, Data, DoneChannel, FetchContext, fetch, is_null_body_status, main_fetch,
+ };
+ use crate::http_loader::HttpState;
+ use crate::protocols::is_url_potentially_trustworthy;
+@@ -394,7 +395,7 @@ pub(crate) async fn handle_fetch(
+     match source {
+         // If source is "network": Return timingInfo.
+         Some(RouterSource::Network) => return None,
+-        // TODO: look in the cache, and race the network with the worker.
++        // TODO: look in the cache.
+         Some(
+             RouterSource::Cache { .. } |
+             RouterSource::RaceNetworkAndFetchHandler |
+@@ -409,13 +410,25 @@ pub(crate) async fn handle_fetch(
+         return None;
+     }
+ 
+-    let navigation_preload = navigation_preload_request(request, controller, context)
+-        .and_then(|request| start_navigation_preload(request, context));
++    // Else if source is "race-network-and-fetch-handler", and request’s method is `GET` then:
++    let mut race = (source == Some(RouterSource::RaceNetworkAndFetchHandler) &&
++        request.method == Method::GET)
++        .then(|| NetworkRace::start(request, context));
++
++    // Note: a race resolves preloadResponse with undefined.
++    let navigation_preload = if race.is_none() {
++        navigation_preload_request(request, controller, context)
++            .and_then(|request| start_navigation_preload(request, context))
++    } else {
++        None
++    };
+ 
+-    let cancellation = context
+-        .cancellation_listener
+-        .clone()
+-        .cancellation_notified();
++    let mut cancellation = Box::pin(
++        context
++            .cancellation_listener
++            .clone()
++            .cancellation_notified(),
++    );
+     let (sender, mut receiver) = unbounded_channel();
+     let response_sender = GenericCallback::new(move |response| {
+         if let Ok(response) = response &&
+@@ -447,19 +460,43 @@ pub(crate) async fn handle_fetch(
+         return None;
+     }
+ 
+-    let response = tokio::select! {
+-        // The sender is dropped if the worker or its manager goes away.
+-        response = receiver.recv() => response.unwrap_or(ServiceWorkerFetchResponse::NetworkError),
+-        _ = cancellation => {
+-            receiver.close();
+-            while let Ok(response) = receiver.try_recv() {
+-                cancel_body(response);
+-            }
+-            return Some(Response::network_error(NetworkError::LoadCancelled));
+-        },
++    // Note: without a race, this only waits for the worker. With one, the network wins if its
++    // response has an ok status and comes first.
++    let mut network_response = None;
++    let response = loop {
++        let response = tokio::select! {
++            // The sender is dropped if the worker or its manager goes away.
++            response = receiver.recv() => {
++                break response.unwrap_or(ServiceWorkerFetchResponse::NetworkError);
++            },
++            response = wait_for_race(&mut race), if network_response.is_none() => response,
++            _ = &mut cancellation => {
++                cancel_responses(receiver);
++                return Some(Response::network_error(NetworkError::LoadCancelled));
++            },
++        };
++        if response.is_ok() {
++            cancel_responses(receiver);
++            return race.map(|race| race.finish(response, timing_info, done_chan, context));
++        }
++        network_response = Some(response);
+     };
+     match response {
+-        ServiceWorkerFetchResponse::Fallback => None,
++        ServiceWorkerFetchResponse::Fallback => {
++            // Note: this does not repeat the request if there was a race. The fetch gets the
++            // response from the network, whatever its status is.
++            race.as_ref()?;
++            let response = match network_response {
++                Some(response) => response,
++                None => tokio::select! {
++                    response = wait_for_race(&mut race) => response,
++                    _ = &mut cancellation => {
++                        return Some(Response::network_error(NetworkError::LoadCancelled));
++                    },
++                },
++            };
++            race.map(|race| race.finish(response, timing_info, done_chan, context))
++        },
+         ServiceWorkerFetchResponse::Response(mut response) => {
+             let body = mem::replace(
+                 &mut response.body,
+@@ -505,6 +542,159 @@ pub(crate) async fn handle_fetch(
+     }
+ }
+ 
++/// Stop the bodies of all responses that the service worker sends from now on, and of those that
++/// nothing has received yet.
++fn cancel_responses(mut receiver: UnboundedReceiver<ServiceWorkerFetchResponse>) {
++    receiver.close();
++    while let Ok(response) = receiver.try_recv() {
++        cancel_body(response);
++    }
++}
++
++/// The response from the network in a race with a service worker.
++struct NetworkResponse {
++    response: Response,
++    done_chan: DoneChannel,
++}
++
++impl NetworkResponse {
++    /// <https://fetch.spec.whatwg.org/#ok-status>
++    fn is_ok(&self) -> bool {
++        !self.response.is_network_error() && self.response.actual_response().status.is_success()
++    }
++}
++
++/// The request to the network for the source "race-network-and-fetch-handler" of
++/// <https://w3c.github.io/ServiceWorker/#handle-fetch>. It is canceled when this is dropped.
++struct NetworkRace {
++    receiver: oneshot::Receiver<NetworkResponse>,
++    timing_info: ResourceFetchTimingContainer,
++    cancellation_listener: Arc<CancellationListener>,
++    is_finished: bool,
++}
++
++impl NetworkRace {
++    fn start(request: &Request, context: &FetchContext) -> Self {
++        let mut request = request.clone();
++        request.service_workers_mode = ServiceWorkersMode::None;
++
++        let timing_info =
++            ResourceFetchTimingContainer::from(ResourceFetchTiming::new(request.timing_type()));
++        timing_info.set_attributes(&[
++            ResourceAttribute::FetchStart,
++            ResourceAttribute::StartTime(ResourceTimeValue::FetchStart),
++        ]);
++
++        let cancellation_listener = Arc::new(CancellationListener::default());
++        let context = FetchContext {
++            cancellation_listener: cancellation_listener.clone(),
++            ..context.clone()
++        };
++        let (sender, receiver) = oneshot::channel();
++        let mut fetch_params = FetchParams::new(request, timing_info.clone());
++        spawn_task(async move {
++            let mut done_chan = None;
++            let response = main_fetch(
++                &mut fetch_params,
++                true,
++                &mut DiscardFetch,
++                &mut done_chan,
++                &context,
++            )
++            .await;
++            let _ = sender.send(NetworkResponse {
++                response,
++                done_chan,
++            });
++        });
++        Self {
++            receiver,
++            timing_info,
++            cancellation_listener,
++            is_finished: false,
++        }
++    }
++
++    /// Let the fetch have the response from the network, and its body.
++    fn finish(
++        mut self,
++        response: NetworkResponse,
++        timing_info: &ResourceFetchTimingContainer,
++        done_chan: &mut DoneChannel,
++        context: &FetchContext,
++    ) -> Response {
++        self.is_finished = true;
++        {
++            let mut timing_info = timing_info.inner();
++            let start_time = timing_info.start_time;
++            let fetch_start = timing_info.fetch_start;
++            *timing_info = self.timing_info.inner().clone();
++            timing_info.start_time = start_time;
++            timing_info.fetch_start = fetch_start;
++        }
++
++        let NetworkResponse {
++            response,
++            done_chan: network_done_chan,
++        } = response;
++        // Note: the sender has to stay, since the end of the messages is a message.
++        if let Some((network_sender, mut network_receiver)) = network_done_chan {
++            let (sender, receiver) = unbounded_channel();
++            *done_chan = Some((sender.clone(), receiver));
++            let timing_info = timing_info.clone();
++            let mut cancellation = Box::pin(
++                context
++                    .cancellation_listener
++                    .clone()
++                    .cancellation_notified(),
++            );
++            spawn_task(async move {
++                let _network_sender = network_sender;
++                loop {
++                    let data = tokio::select! {
++                        data = network_receiver.recv() => data.unwrap_or(Data::Cancelled),
++                        _ = &mut cancellation => Data::Cancelled,
++                        _ = sender.closed() => Data::Cancelled,
++                    };
++                    let is_end = matches!(data, Data::Done | Data::Cancelled | Data::Error(_));
++                    if is_end {
++                        timing_info.set_attribute(ResourceAttribute::ResponseEnd);
++                    }
++                    if matches!(data, Data::Cancelled) {
++                        self.cancellation_listener.cancel();
++                    }
++                    let _ = sender.send(data);
++                    if is_end {
++                        return;
++                    }
++                }
++            });
++        }
++        response
++    }
++}
++
++impl Drop for NetworkRace {
++    fn drop(&mut self) {
++        if !self.is_finished {
++            self.cancellation_listener.cancel();
++        }
++    }
++}
++
++/// Wait for the response from the network, forever if there is no race.
++async fn wait_for_race(race: &mut Option<NetworkRace>) -> NetworkResponse {
++    let Some(race) = race else {
++        return future::pending().await;
++    };
++    (&mut race.receiver)
++        .await
++        .unwrap_or_else(|_| NetworkResponse {
++            response: Response::network_error(NetworkError::LoadCancelled),
++            done_chan: None,
++        })
++}
++
+ /// The preload request of <https://w3c.github.io/ServiceWorker/#handle-fetch>, if the
+ /// registration has navigation preload enabled and the request is one that can use it.
+ fn navigation_preload_request(
