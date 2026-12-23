@@ -5,11 +5,11 @@ Servo parsed the `SameSite` attribute and ignored it. Every request carried ever
 | Entry | What it does | Preference |
 |---|---|---|
 | `samesitecookies` | Enforces `Strict`, `Lax` and `None` when a cookie says so | None |
-| `samesitelaxdefault` | Treats a cookie without the attribute as `Lax` | `network_cookie_lax_by_default_enabled`, off |
+| `samesitelaxdefault` | Treats a cookie without the attribute as `Lax` | `network_cookie_lax_by_default_enabled`, on |
 
-## To decide: should `Lax` be the default?
+## `Lax` is the default
 
-I recommend turning `network_cookie_lax_by_default_enabled` on. It stays off until Jonathan decides, so that `samesitelaxdefault` changes nothing by itself.
+Jonathan decided on 23 December 2026 that a cookie without the attribute counts as `Lax`. Turning `network_cookie_lax_by_default_enabled` off removes the restriction again.
 
 | | Default |
 |---|---|
@@ -71,6 +71,8 @@ A compromised process can lie about each. It could already ask for the cookies o
 
 ## Measurements
 
+These numbers are from before `Lax` became the default and before the last change to `cookiecontext`. They are being measured again.
+
 Each entry was compared on the same 1,701 pages on Linux, just after `cookiecontext`, so without the blocking of third-party cookies. The pages cover cookies, Cookie Store, fetch, service workers, workers, navigation, history, forms, WebSockets, XHR, beacons, storage access, Content Security Policy and WebDriver.
 
 | Build | Pages passed | Assertions passed |
@@ -88,14 +90,14 @@ The entries were also built together with all of the entries for third-party coo
 
 ## WPT pages that still fail
 
-With the default off, the rest of `/cookies/samesite/` fails only because of cookies without the attribute. Firefox and Safari fail the same assertions. With it on, these are left:
+With the preference off, the rest of `/cookies/samesite/` fails only because of cookies without the attribute. Firefox and Safari fail the same assertions. With it on, as it is by default, these are left:
 
 | Page | Why |
 |---|---|
 | `form-post-blank.https.html` and its reload page | The two-minute exception above. Chrome, Firefox and Safari fail them |
 | `get_all_cookies-default-samesite.html`, `get_named_cookie-default-samesite.html` | WebDriver should report `Lax` for a cookie without the attribute. Only Chrome does |
 
-Turning the default on also costs one page that passes now, `/websockets/cookies/cross-origin-cookie-set.html`. It wants a cookie without the attribute to be stored from a cross-site WebSocket. Chrome fails it too. `third-party-cookie-accepted.https.html` in the same directory wants the opposite, and starts to pass.
+The default also costs one page that passes without it, `/websockets/cookies/cross-origin-cookie-set.html`. It wants a cookie without the attribute to be stored from a cross-site WebSocket. Chrome fails it too. `third-party-cookie-accepted.https.html` in the same directory wants the opposite, and starts to pass.
 
 ## Known gaps
 
@@ -110,7 +112,7 @@ Turning the default on also costs one page that passes now, `/websockets/cookies
 
 ```sh
 python3 scripts/servo_samesite.py servo=target/release/STAGE chrome=/path/to/chrome \
-  --pref network_cookie_lax_by_default_enabled=true --allow-differences
+  --allow-differences
 ```
 
-Add `--webdriver` for reloads by the user and WebDriver's cookie commands, and `--multiprocess` for content processes.
+Add `--pref network_cookie_lax_by_default_enabled=false` to check explicit attributes only, `--webdriver` for reloads by the user and WebDriver's cookie commands, and `--multiprocess` for content processes.
