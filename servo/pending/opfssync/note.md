@@ -1,0 +1,1 @@
+**Add FileSystemFileHandle.createSyncAccessHandle().** Dedicated workers can read and write a file in place under an exclusive lock. Each call blocks the worker until the storage thread replies. See [the notes](notes/origin-private-file-system.md).

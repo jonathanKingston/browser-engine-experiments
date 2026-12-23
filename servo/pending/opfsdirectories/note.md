@@ -1,0 +1,1 @@
+**Add navigator.storage.getDirectory() and directory handles.** The preference is `dom_origin_private_file_system_enabled`, which the experimental configuration turns on. Handles hold a path and every operation runs in the storage thread for the origin of its connection. Opaque origins get a `SecurityError`.
