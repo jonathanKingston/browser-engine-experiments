@@ -44,9 +44,9 @@ Where to look first:
 
 An earlier version of this note gave the unpatched times for inline SVG and form validity as 0 ms, because it looked for single function names. Unpatched Servo does both kinds of work. In the SVG case the compiler had merged the function into its caller. The figures now count all such work in both builds.
 
-## A suite that no longer finishes
+## A suite that did not finish
 
-`React-Stockcharts-SVG` finishes in unpatched Servo and in Chromium, and times out with the series. Stage 419, `svgfactory`, adds `createSVGPoint`. The charting library takes that as a sign that `getScreenCTM` exists too. The pending entry [`svgctm`](../pending/svgctm) adds it. The suite is left out of the figures above.
+`React-Stockcharts-SVG` finishes in unpatched Servo and in Chromium, and timed out from stage 419 to stage 1300. Stage 419, `svgfactory`, adds `createSVGPoint`. The charting library takes that as a sign that `getScreenCTM` exists too. [`svgctm`](../patches/svgctm.patch), stage 1301, adds it. With it, the suite finished in three out of three runs, in about three seconds each. Stage 1299 timed out after 300 seconds. The suite is left out of the figures above.
 
 ## How it was measured
 

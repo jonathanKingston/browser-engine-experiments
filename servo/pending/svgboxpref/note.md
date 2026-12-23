@@ -1,1 +1,0 @@
-**Keep the `transform-box` of CSS inside an SVG when the preference is off.** Without `layout.css.transform-box.enabled`, the computed value is always `view-box`. Since `svgcomputedtransform`, that replaced a `fill-box` in the SVG's own CSS, which the renderer does support, so the shape was drawn in the wrong place. The computed value is now only used with the preference on.

@@ -1,1 +1,0 @@
-**Run a worker’s animation frames when the page doesn’t paint.** If the page already had an animation loop that drew nothing, `requestAnimationFrame()` in a worker never fired. [Causes and measurements](notes/headers-modules-and-canvases.md).

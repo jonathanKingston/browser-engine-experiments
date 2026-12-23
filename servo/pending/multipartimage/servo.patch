@@ -1,0 +1,400 @@
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index be0f449df..d6efefa4a 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -11,7 +11,9 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
+ use bytes::Bytes;
+ use dom_struct::dom_struct;
+ use euclid::Point2D;
++use headers::ContentType;
+ use html5ever::{LocalName, Prefix, QualName, local_name, ns};
++use hyper_serde::Serde;
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+ use layout_api::BoxAreaType;
+@@ -19,6 +21,7 @@ use mime::{self, Mime};
+ use net_traits::image_cache::{
+     Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+ };
++use net_traits::multipart_image::{BodyPart, FirstBodyPart};
+ use net_traits::request::{CorsSettings, Destination, Initiator, RequestId};
+ use net_traits::{
+     FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy, ResourceFetchTiming,
+@@ -205,6 +208,39 @@ struct ImageContext {
+     element: Trusted<HTMLImageElement>,
+     /// Whether this fetch was initiated by an image button's internal image.
+     is_image_input: bool,
++    /// The response and the reader of its first image, until that image is complete, if this
++    /// is a `multipart/x-mixed-replace` response.
++    multipart: Option<(FetchMetadata, FirstBodyPart)>,
++    /// Whether the image cache got an image of a multipart response.
++    has_body_part: bool,
++}
++
++impl ImageContext {
++    /// Give an image of a multipart response to the image cache, as if it was the response.
++    /// The metadata of that response decides whether the page may read the image.
++    fn process_body_part(
++        &mut self,
++        request_id: RequestId,
++        mut metadata: FetchMetadata,
++        part: BodyPart,
++    ) {
++        let (FetchMetadata::Unfiltered(response) |
++        FetchMetadata::Filtered {
++            unsafe_: response, ..
++        }) = &mut metadata;
++        response.content_type = part
++            .content_type
++            .map(|content_type| Serde(ContentType::from(content_type)));
++        self.has_body_part = true;
++        self.image_cache.notify_pending_response(
++            self.id,
++            FetchResponseMsg::ProcessResponse(request_id, Ok(metadata)),
++        );
++        self.image_cache.notify_pending_response(
++            self.id,
++            FetchResponseMsg::ProcessResponseChunk(request_id, part.body.into()),
++        );
++    }
+ }
+ 
+ impl FetchResponseListener for ImageContext {
+@@ -228,8 +264,14 @@ impl FetchResponseListener for ImageContext {
+         {
+             let mime: Mime = content_type.clone().into_inner().into();
+             if mime.type_() == mime::MULTIPART && mime.subtype().as_str() == "x-mixed-replace" {
+-                // The image decoder cannot consume a multipart stream. Stop the
+-                // fetch, but still deliver EOF to release pending image listeners.
++                // The image decoder cannot consume a multipart stream, so give it the first
++                // image.
++                // TODO: Show the images that follow.
++                if let Some(first_part) = FirstBodyPart::new(&mime) {
++                    self.multipart = Some((fetch_metadata.clone(), first_part));
++                    return;
++                }
++                // Stop the fetch, but still deliver EOF to release pending image listeners.
+                 self.status = Err(NetworkError::LoadCancelled);
+                 if let Some(controller) = global.fetch_group_mut().fetch_controller(&request_id) {
+                     controller.abort();
+@@ -246,10 +288,25 @@ impl FetchResponseListener for ImageContext {
+     fn process_response_chunk(
+         &mut self,
+         _: &mut JSContext,
+-        _: &GlobalScope,
++        global: &GlobalScope,
+         request_id: RequestId,
+         payload: Bytes,
+     ) {
++        if self.has_body_part {
++            return;
++        }
++        if let Some((_, first_part)) = self.multipart.as_mut() {
++            if let Some(part) = first_part.push(&payload) &&
++                let Some((metadata, _)) = self.multipart.take()
++            {
++                self.process_body_part(request_id, metadata, part);
++                // The rest of the response may never end.
++                if let Some(controller) = global.fetch_group_mut().fetch_controller(&request_id) {
++                    controller.abort();
++                }
++            }
++            return;
++        }
+         if self.status.is_ok() {
+             self.image_cache.notify_pending_response(
+                 self.id,
+@@ -259,7 +316,7 @@ impl FetchResponseListener for ImageContext {
+     }
+ 
+     fn process_response_eof(
+-        self,
++        mut self,
+         cx: &mut JSContext,
+         global: &GlobalScope,
+         request_id: RequestId,
+@@ -267,7 +324,19 @@ impl FetchResponseListener for ImageContext {
+         timing: ResourceFetchTiming,
+     ) {
+         // The response may already be queued when cancellation reaches the network.
+-        let response = response.and(self.status.clone());
++        let mut response = response.and(self.status.clone());
++        if let Some((metadata, first_part)) = self.multipart.take() &&
++            response.is_ok()
++        {
++            match first_part.finish() {
++                Some(part) => self.process_body_part(request_id, metadata, part),
++                None => response = Err(NetworkError::LoadCancelled),
++            }
++        }
++        if self.has_body_part {
++            // The fetch was cancelled after the image.
++            response = Ok(());
++        }
+         self.image_cache.notify_pending_response(
+             self.id,
+             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
+@@ -290,7 +359,7 @@ impl FetchResponseListener for ImageContext {
+     }
+ 
+     fn process_content_length(&mut self, request_id: RequestId, size: usize) {
+-        if self.status.is_err() {
++        if self.status.is_err() || self.multipart.is_some() || self.has_body_part {
+             return;
+         }
+         self.image_cache.notify_pending_response(
+@@ -396,6 +465,8 @@ impl HTMLImageElement {
+             is_image_input: self
+                 .ua_widget_host()
+                 .is_some_and(|host| host.local_name() == &local_name!("input")),
++            multipart: None,
++            has_body_part: false,
+         };
+ 
+         // https://html.spec.whatwg.org/multipage/#update-the-image-data steps 17-20
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index 368572a50..18c682fec 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -63,6 +63,7 @@ pub mod filemanager_thread;
+ pub mod http_status;
+ pub mod image_cache;
+ pub mod mime_classifier;
++pub mod multipart_image;
+ pub mod policy_container;
+ pub mod pub_domains;
+ pub mod quality;
+diff --git a/components/shared/net/multipart_image.rs b/components/shared/net/multipart_image.rs
+new file mode 100644
+index 000000000..12e2ccb7b
+--- /dev/null
++++ b/components/shared/net/multipart_image.rs
+@@ -0,0 +1,123 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Reads the first image of a `multipart/x-mixed-replace` response.
++
++use mime::Mime;
++
++/// A body part of a multipart response.
++#[derive(Debug, PartialEq)]
++pub struct BodyPart {
++    pub content_type: Option<Mime>,
++    pub body: Vec<u8>,
++}
++
++/// Collects a multipart response until its first body part is complete.
++///
++/// Like other browsers, this accepts a response that does not start with a delimiter, and
++/// delimiters that do not start a line. Cameras are known to send both.
++pub struct FirstBodyPart {
++    delimiter: Vec<u8>,
++    data: Vec<u8>,
++    /// How much of the body was searched for the delimiter already.
++    searched: usize,
++}
++
++impl FirstBodyPart {
++    /// Returns `None` if `content_type` has no boundary.
++    pub fn new(content_type: &Mime) -> Option<Self> {
++        let boundary = content_type.get_param(mime::BOUNDARY)?.as_str();
++        if boundary.is_empty() {
++            return None;
++        }
++        // Some servers include the leading dashes in the parameter.
++        let dashes = if boundary.starts_with("--") { "" } else { "--" };
++        Some(Self {
++            delimiter: format!("{dashes}{boundary}").into_bytes(),
++            data: Vec::new(),
++            searched: 0,
++        })
++    }
++
++    /// Add data to the response. Returns the first body part once a delimiter ends it.
++    pub fn push(&mut self, data: &[u8]) -> Option<BodyPart> {
++        self.data.extend_from_slice(data);
++        self.take(false)
++    }
++
++    /// The response is complete, which also ends the first body part.
++    pub fn finish(mut self) -> Option<BodyPart> {
++        self.take(true)
++    }
++
++    fn take(&mut self, finished: bool) -> Option<BodyPart> {
++        let mut data = self.data.as_slice();
++        while let Some(rest) = strip_newline(data) {
++            data = rest;
++        }
++        let delimiter = self.delimiter.as_slice();
++        if let Some(rest) = data.strip_prefix(delimiter).or_else(|| {
++            // The parameter had leading dashes, and the delimiter has two more.
++            data.strip_prefix(b"--")?.strip_prefix(delimiter)
++        }) {
++            // This is the closing delimiter, so there are no parts.
++            if rest.starts_with(b"--") {
++                return None;
++            }
++            data = strip_newline(rest).unwrap_or(rest);
++        }
++
++        let (headers, body) = split_headers(data)?;
++        let end = find(&body[self.searched..], delimiter).map(|index| self.searched + index);
++        let body = match end {
++            Some(end) => {
++                let body = &body[..end];
++                // The line break before a delimiter belongs to the delimiter.
++                body.strip_suffix(b"\r\n")
++                    .or_else(|| body.strip_suffix(b"\n"))
++                    .unwrap_or(body)
++            },
++            None if finished => body,
++            None => {
++                self.searched = body.len().saturating_sub(delimiter.len() - 1);
++                return None;
++            },
++        };
++        Some(BodyPart {
++            content_type: content_type(headers),
++            body: body.to_vec(),
++        })
++    }
++}
++
++fn strip_newline(data: &[u8]) -> Option<&[u8]> {
++    data.strip_prefix(b"\r\n")
++        .or_else(|| data.strip_prefix(b"\n"))
++}
++
++fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
++    data.windows(needle.len())
++        .position(|window| window == needle)
++}
++
++/// Split a body part after the empty line that ends its headers.
++fn split_headers(data: &[u8]) -> Option<(&[u8], &[u8])> {
++    let mut end = 0;
++    loop {
++        if let Some(body) = strip_newline(&data[end..]) {
++            return Some((&data[..end], body));
++        }
++        end += find(&data[end..], b"\n")? + 1;
++    }
++}
++
++fn content_type(headers: &[u8]) -> Option<Mime> {
++    headers.split(|byte| *byte == b'\n').find_map(|line| {
++        let (name, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
++        if !name.eq_ignore_ascii_case("content-type") {
++            return None;
++        }
++        value.trim().parse().ok()
++    })
++}
+diff --git a/components/shared/net/tests/multipart_image.rs b/components/shared/net/tests/multipart_image.rs
+new file mode 100644
+index 000000000..3fdd941fe
+--- /dev/null
++++ b/components/shared/net/tests/multipart_image.rs
+@@ -0,0 +1,99 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use net_traits::multipart_image::{BodyPart, FirstBodyPart};
++
++fn first_part(content_type: &str) -> FirstBodyPart {
++    FirstBodyPart::new(&content_type.parse().unwrap()).unwrap()
++}
++
++/// The first part of `data`, which must not depend on how the network splits it.
++fn read(boundary: &str, data: &[u8]) -> Option<BodyPart> {
++    let content_type = format!("multipart/x-mixed-replace; boundary={boundary}");
++    let mut results = (1..=data.len().max(1)).map(|size| {
++        let mut part = first_part(&content_type);
++        for chunk in data.chunks(size) {
++            if let Some(result) = part.push(chunk) {
++                return Some(result);
++            }
++        }
++        part.finish()
++    });
++    let first = results.next().unwrap();
++    assert!(results.all(|result| result == first));
++    first
++}
++
++fn png(body: &[u8]) -> Option<BodyPart> {
++    Some(BodyPart {
++        content_type: Some(mime::IMAGE_PNG),
++        body: body.to_vec(),
++    })
++}
++
++#[test]
++fn test_first_part_ends_at_the_delimiter() {
++    let data = b"--b\r\nContent-Type: image/png\r\nX: y\r\n\r\none\r\n\r\n--b\r\n\r\ntwo\r\n--b--";
++    assert_eq!(read("b", data), png(b"one\r\n"));
++    let data = b"\r\n--b\ncontent-type:image/png\n\none\n--b--";
++    assert_eq!(read("\"b\"", data), png(b"one"));
++}
++
++#[test]
++fn test_part_is_complete_before_the_response() {
++    let mut part = first_part("multipart/x-mixed-replace; boundary=b");
++    assert_eq!(
++        part.push(b"--b\r\nContent-Type: image/png\r\n\r\none\r\n--"),
++        None
++    );
++    assert_eq!(part.push(b"b"), png(b"one"));
++}
++
++#[test]
++fn test_missing_delimiters_and_line_breaks() {
++    let data = b"Content-Type: image/png\r\n\r\none--bContent-Type: image/png\r\n\r\ntwo--b";
++    assert_eq!(read("b", data), png(b"one"));
++    assert_eq!(
++        read("b", b"--b\r\nContent-Type: image/png\r\n\r\none"),
++        png(b"one")
++    );
++}
++
++#[test]
++fn test_boundary_parameter_with_dashes() {
++    let data = b"--b\r\nContent-Type: image/png\r\n\r\none\r\n--b--";
++    assert_eq!(read("--b", data), png(b"one"));
++    let data = b"----b\r\nContent-Type: image/png\r\n\r\none";
++    assert_eq!(read("--b", data), png(b"one"));
++}
++
++#[test]
++fn test_part_without_content_type() {
++    let part = |body: &[u8]| {
++        Some(BodyPart {
++            content_type: None,
++            body: body.to_vec(),
++        })
++    };
++    assert_eq!(read("b", b"--b\r\n\r\none\r\n--b--"), part(b"one"));
++    assert_eq!(
++        read("b", b"--b\r\nContent-Type: ?\r\n\r\none--b"),
++        part(b"one")
++    );
++    assert_eq!(read("b", b"--b\r\n\r\n--b--"), part(b""));
++}
++
++#[test]
++fn test_no_parts() {
++    for data in [
++        b"".as_slice(),
++        b"--b",
++        b"--b--\r\n\r\n",
++        b"--b\r\nContent-Type: image/png\r\n",
++    ] {
++        assert_eq!(read("b", data), None);
++    }
++    let content_type = "multipart/x-mixed-replace".parse().unwrap();
++    assert!(FirstBodyPart::new(&content_type).is_none());
++}

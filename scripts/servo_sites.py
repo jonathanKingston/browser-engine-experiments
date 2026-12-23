@@ -306,26 +306,25 @@ def shows(found, chrome):
 
 
 def reached(site):
-    """Whether the site let Chrome in when it was recorded, and Chrome loads it with text to compare.
-
-    A recording has no body for a first page that moves on at once, so such a site comes back empty.
-    """
+    """Whether the site let Chrome in when it was recorded, and Chrome loads it with text to compare."""
     status = site.get("recorded", {"status": 200})["status"]
     chrome = site["visits"]["chrome"]
     return chrome["status"] == "load" and chrome.get("text", 0) > 0 and status is not None and status < 400
 
 
 def counts(data):
-    """Count each browser's outcomes, and the sites where it shows what Chrome shows.
+    """Count each browser's outcomes, and the sites where it shows what Chrome shows or gets stuck.
 
     Chrome is the reference. A site it can't load from this machine says nothing about the others.
+    A recording of a site that kept Chrome out can redirect to itself, so a hang on it isn't the site's.
     """
     reference = [site["visits"] for site in data["sites"] if reached(site)]
     rows = {}
     for name in data["browsers"]:
         statuses = Counter(site["visits"][name]["status"] for site in data["sites"])
         rows[name] = {**{status: statuses[status] for status in STATUSES},
-                      "shown": sum(shows(visits[name], visits["chrome"]) for visits in reference)}
+                      "shown": sum(shows(visits[name], visits["chrome"]) for visits in reference),
+                      "stuck": sum(visits[name]["status"] in ("crash", "timeout") for visits in reference)}
     return {"sites": len(data["sites"]), "reference": len(reference), "browsers": rows}
 
 
