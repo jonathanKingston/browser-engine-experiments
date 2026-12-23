@@ -1,0 +1,162 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 411b6564f168ba9a0d598ed57fb764f9eeea5731..68c99f905cf5a4ddb24059ca03e181cffd1489f8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9228,6 +9228,7 @@ dependencies = [
+  "servo-webxr-api",
+  "stylo",
+  "tracing",
++ "uuid",
+ ]
+ 
+ [[package]]
+diff --git a/components/constellation/Cargo.toml b/components/constellation/Cargo.toml
+index ac09cba700bfb8274cde4f4abf130b8aff021c10..76653581d8155d4c3897d6940f49756e945407e9 100644
+--- a/components/constellation/Cargo.toml
++++ b/components/constellation/Cargo.toml
+@@ -64,6 +64,7 @@ servo-url = { workspace = true }
+ storage_traits = { workspace = true }
+ stylo = { workspace = true }
+ tracing = { workspace = true, optional = true }
++uuid = { workspace = true }
+ webgpu = { workspace = true, optional = true }
+ webgpu_traits = { workspace = true, optional = true }
+ webxr-api = { workspace = true }
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index a6e5124b72388c812f60a555dcfaa54d5e0fef00..3ef45a39dd18567c12b254cc047d50c3da291922 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -190,6 +190,7 @@ use storage_traits::client_storage::{ClientStorageThreadMessage, StorageKey};
+ use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
+ use storage_traits::weblocks::{NewWebLocksConnection, WebLocksConnect};
+ use storage_traits::webstorage_thread::{WebStorageThreadMsg, WebStorageType};
++use uuid::Uuid;
+ #[cfg(feature = "webgpu")]
+ use webgpu::canvas_context::WebGpuExternalImageMap;
+ #[cfg(feature = "webgpu")]
+@@ -501,6 +502,10 @@ pub struct Constellation<STF, SWF> {
+     /// <https://w3c.github.io/webdriver/#dfn-webdriver-active-flag>
+     pub(crate) webdriver_active: bool,
+ 
++    /// The ids that pages see for media devices, by origin, kind and the media backend's id. They
++    /// are kept here because pages of an origin can be in different processes.
++    media_device_ids: FxHashMap<(ImmutableOrigin, String, String), Uuid>,
++
+     /// Senders to notify WebDriver of navigation events, keyed by webview.
+     webdriver_load_status_senders: FxHashMap<WebViewId, GenericSender<WebDriverLoadStatusMessage>>,
+ 
+@@ -802,6 +807,7 @@ where
+                     mem_profiler_chan: state.mem_profiler_chan.clone(),
+                     phantom: PhantomData,
+                     webdriver_active: false,
++                    media_device_ids: Default::default(),
+                     webdriver_load_status_senders: Default::default(),
+                     webdriver_navigating_webviews: Default::default(),
+                     #[cfg(feature = "webgpu")]
+@@ -2095,6 +2101,20 @@ where
+                     warn!("Sending reply to get document activity failed ({error:?}).");
+                 }
+             },
++            ScriptToConstellationMessage::GetMediaDeviceId(
++                origin,
++                kind,
++                backend_id,
++                response_sender,
++            ) => {
++                let id = self
++                    .media_device_ids
++                    .entry((origin, kind, backend_id))
++                    .or_insert_with(Uuid::new_v4);
++                if let Err(e) = response_sender.send(id.simple().to_string()) {
++                    warn!("Sending reply to get media device id failed ({e:?}).");
++                }
++            },
+             ScriptToConstellationMessage::GetDocumentOrigin(pipeline_id, response_sender) => {
+                 self.send_message_to_pipeline(
+                     pipeline_id,
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index fb4d3e5ed289c314d78463818fc9ba5d67a561a3..09789acdf860a55fcfa5da86d768d59572bb679b 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -168,6 +168,7 @@ mod from_script {
+                     target!("HasOtherBrowsingContextsInGroup")
+                 },
+                 Self::GetBrowsingContextInfo(..) => target!("GetBrowsingContextInfo"),
++                Self::GetMediaDeviceId(..) => target!("GetMediaDeviceId"),
+                 Self::GetDocumentOrigin(..) => target!("GetDocumentOrigin"),
+                 Self::IsCurrentlyFullyActive(..) => target!("IsCurrentlyFullyActive"),
+                 Self::GetDocumentOriginDetails(..) => {
+diff --git a/components/script/dom/media/mediadeviceinfo.rs b/components/script/dom/media/mediadeviceinfo.rs
+index 1f41ce5fce7ec8f2c9b3ad8c5d693bb72b809726..e65ed1ac8d3869c7c9ee836b1da8222c3980ff05 100644
+--- a/components/script/dom/media/mediadeviceinfo.rs
++++ b/components/script/dom/media/mediadeviceinfo.rs
+@@ -2,16 +2,13 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::collections::HashMap;
+-use std::sync::{LazyLock, Mutex};
+-
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::domstring::TracedDOMString;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
++use servo_base::generic_channel;
++use servo_constellation_traits::ScriptToConstellationMessage;
+ use servo_media::streams::device_monitor::MediaDeviceKind as ServoMediaDeviceKind;
+-use servo_url::ImmutableOrigin;
+-use uuid::Uuid;
+ 
+ use crate::conversions::Convert;
+ use crate::dom::bindings::codegen::Bindings::MediaDeviceInfoBinding::{
+@@ -21,12 +18,6 @@ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::globalscope::GlobalScope;
+ 
+-/// An origin, the kind of the device and the media backend's id for it.
+-type DeviceKey = (ImmutableOrigin, &'static str, String);
+-
+-/// The ids that pages see. They last as long as the process.
+-static DEVICE_IDS: LazyLock<Mutex<HashMap<DeviceKey, Uuid>>> = LazyLock::new(Default::default);
+-
+ /// The id of a device for the pages of an origin. It is random, because the media backend's own id
+ /// is the same for every site.
+ ///
+@@ -36,14 +27,15 @@ pub(crate) fn device_id_for_origin(
+     kind: MediaDeviceKind,
+     backend_id: &str,
+ ) -> String {
+-    let origin = global.origin().immutable().clone();
+-    DEVICE_IDS
+-        .lock()
+-        .unwrap()
+-        .entry((origin, kind.as_str(), backend_id.to_owned()))
+-        .or_insert_with(Uuid::new_v4)
+-        .simple()
+-        .to_string()
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    let message = ScriptToConstellationMessage::GetMediaDeviceId(
++        global.origin().immutable().clone(),
++        kind.as_str().to_owned(),
++        backend_id.to_owned(),
++        sender,
++    );
++    let _ = global.script_to_constellation_chan().send(message);
++    receiver.recv().unwrap_or_default()
+ }
+ 
+ #[dom_struct]
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index e86007b73682d44680ec253288bac2c5054b0e9c..1b4da10645731f71ba1ef603066173d8436d720b 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -1122,6 +1122,9 @@ pub enum ScriptToConstellationMessage {
+         usize,
+         GenericSender<Option<BrowsingContextId>>,
+     ),
++    /// Get the id that pages of an origin see for a media device, from its kind and the media
++    /// backend's id for it.
++    GetMediaDeviceId(ImmutableOrigin, String, String, GenericSender<String>),
+     /// Get the origin of the document corresponding to the given pipeline
+     GetDocumentOrigin(PipelineId, GenericSender<Option<OriginSnapshot>>),
+     /// If the document corresponding to the given pipeline is fully active

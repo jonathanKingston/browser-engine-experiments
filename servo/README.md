@@ -1746,6 +1746,8 @@ python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
 
 Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records it, and a pair or full run can't mix reports with and without it. Full runs still use the unmodified server, so that they compare with the earlier ones.
 
+Add `--multiprocess` to run pages in content processes. The report records it, and `scripts/servo_modes.py` compares runs of the two modes. See the [multiprocess notes](notes/multiprocess.md) for known differences and a short page list.
+
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
 ## Check rooting
@@ -1805,6 +1807,8 @@ python3 scripts/land_servo.py --out .runs/servo STAGE...
 Each entry needs a comparison or a batch that ends in one. Landing checks the destination filenames, appends the stages in dependency order and replays them. If a move, table update or replay fails, the script restores the original files.
 
 An entry can land behind stages that its comparison did not include. `recorded_sources` in `pins.json` then keeps the two measured builds. The focused table and dashboard identify the saved base. `python3 scripts/servo_results.py --measured-pair STAGE` prints the saved stage names. The build workflow uses `--pair STAGE` for the current replay instead. Both commands warn when the sources differ, even if the names agree. Patches that apply cleanly can still affect each other, so check them together with the build workflow or the next full run.
+
+On the last build of each batch, compare one process with several. Run the 404 pages in `servo/bench/multiprocess-urls.txt` twice in each mode and compare them with `scripts/servo_modes.py`. Run `servo/bench/webdriver-tabs.py` too. Together they take about four minutes. Commit the counts that `servo_modes.py --save batch` writes to `servo/results/multiprocess`. [Checking a batch](notes/multiprocess.md#checking-a-batch) has the commands and says what to do about a difference.
 
 Checking and landing report lost passes, missing assertions and new error outcomes for review. If a patch produces different trees on the same input trees, remeasure the affected pair. Keep runs with extra browser preferences in separate controls.
 
