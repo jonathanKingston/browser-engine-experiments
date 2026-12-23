@@ -1,0 +1,402 @@
+Subject: [PATCH] net: Cache responses to requests with credentials
+
+diff --git a/components/net/disk_cache.rs b/components/net/disk_cache.rs
+index 94f993cecefbd92ed8a4168f74d73b9abbf13fe5..eadcae02368457f9c7ea7edd7ef811447c6a143f 100644
+--- a/components/net/disk_cache.rs
++++ b/components/net/disk_cache.rs
+@@ -211,13 +211,16 @@ impl DiskCache {
+         Some(deserialized_vec_cached_response)
+     }
+ 
+-    /// Stores a [`CacheEntry`]` to disk.
++    /// Stores a [`CacheEntry`]` to disk, without responses to requests with an `Authorization`
++    /// header. The request headers are stored too, and the disk must not hold passwords.
+     #[servo_tracing::instrument(skip(self))]
+     pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
+         let entry = entry.read().await;
+         let data_to_serialize: Vec<&CachedResource> = entry
+             .iter()
+-            .filter(|cached_resource| cached_resource.is_done())
++            .filter(|cached_resource| {
++                cached_resource.is_done() && !cached_resource.is_authenticated()
++            })
+             .collect();
+         let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
+             error!("Could not deserialize value");
+diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
+index 2c03f9742856a62f67194742f9dc6f7460b33785..3a37f4e7116158fbb3057cc3fc3e196a223660a3 100644
+--- a/components/net/http_cache.rs
++++ b/components/net/http_cache.rs
+@@ -164,13 +164,16 @@ impl CachedResource {
+     ///
+     /// 1. The resource is not for an aborted load.
+     /// 2. The fields named in the `Vary` header match those of the `Request`.
+-    /// 3. It is not a partial (206) response or the request has a `Range` header. When the request
++    /// 3. It was requested with the same credentials.
++    /// 4. It is not a partial (206) response or the request has a `Range` header. When the request
+     ///    has a `Range` header the caller is expected to decide which part of the resource to use.
+     fn can_be_used_to_answer(&self, request: &Request) -> bool {
+         if self.aborted.load(Ordering::Acquire) {
+             return false;
+         }
+-        if !self.vary_header_matches(&request.headers) {
++        if !self.vary_header_matches(&request.headers) ||
++            !self.authorization_matches(&request.headers)
++        {
+             return false;
+         }
+         if request.headers.typed_get::<Range>().is_some() {
+@@ -223,6 +226,21 @@ impl CachedResource {
+         true
+     }
+ 
++    /// Whether the request for this resource had an `Authorization` header.
++    pub(crate) fn is_authenticated(&self) -> bool {
++        self.request_headers.contains_key(header::AUTHORIZATION)
++    }
++
++    /// Whether the given request headers have the same `Authorization` header as the cached
++    /// resource's request headers, or neither has one.
++    ///
++    /// Note: This is stricter than the specification, which lets a private cache reuse a response
++    /// for other credentials unless the `Vary` header names the field. Servers often leave it out.
++    fn authorization_matches(&self, request_headers: &HeaderMap) -> bool {
++        request_headers.get_all(header::AUTHORIZATION) ==
++            self.request_headers.get_all(header::AUTHORIZATION)
++    }
++
+     #[cfg(feature = "test-util")]
+     #[expect(missing_docs)]
+     pub fn body(&self) -> Arc<ParkingLotMutex<ResponseBody>> {
+@@ -1215,15 +1233,6 @@ impl<'a> CachedResourcesOrGuard<'a> {
+             // Only Get requests are cached.
+             return;
+         }
+-        if request.headers.contains_key(header::AUTHORIZATION) {
+-            // https://tools.ietf.org/html/rfc7234#section-3.1
+-            // A shared cache MUST NOT use a cached response
+-            // to a request with an Authorization header field
+-            //
+-            // TODO: unless a cache directive that allows such
+-            // responses to be stored is present in the response.
+-            return;
+-        };
+         let Ok(metadata): Result<Metadata, _> = response.metadata().map(Into::into) else {
+             return;
+         };
+@@ -1258,10 +1267,13 @@ impl<'a> CachedResourcesOrGuard<'a> {
+             CachedResourcesOrGuard::Value(mut cached_resources) => {
+                 // Ensure that any existing complete response is replaced by the new
+                 // complete response if the two responses match according to the fields
+-                // named in the `Vary` header.
++                // named in the `Vary` header. A response to a request with credentials also
++                // replaces one for other credentials, but not one for a request without any.
+                 if response.status == StatusCode::OK {
++                    let is_authenticated = request.headers.contains_key(header::AUTHORIZATION);
+                     cached_resources.retain(|cached_resource| {
+                         cached_resource.status != StatusCode::OK ||
++                            cached_resource.is_authenticated() != is_authenticated ||
+                             !cached_resource.is_done() ||
+                             !cached_resource.vary_header_matches(&request.headers)
+                     });
+diff --git a/components/net/tests/disk_cache.rs b/components/net/tests/disk_cache.rs
+index 0fd0205ed2c7375b408487c22310a19a0987aa87..165d8373ae23f9e852b29e793c384f19daad1967 100644
+--- a/components/net/tests/disk_cache.rs
++++ b/components/net/tests/disk_cache.rs
+@@ -8,19 +8,22 @@ use std::time::{Duration, Instant};
+ 
+ use bytes::Bytes;
+ use crossbeam_channel::Sender;
+-use http::header::CACHE_CONTROL;
++use http::header::{AUTHORIZATION, CACHE_CONTROL};
+ use http::{HeaderValue, Method, StatusCode};
+ use http_body_util::combinators::BoxBody;
+ use hyper::body::Incoming;
+ use hyper::{Request as HyperRequest, Response as HyperResponse};
+ use net::async_runtime::{self, spawn_task};
+-use net::http_cache::CacheKey;
++use net::http_cache::{CacheKey, HttpCache, HttpCacheAssignment};
+ use net::test_util::{make_body, make_server};
++use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{CacheMode, Referrer, RequestBuilder};
+-use net_traits::response::ResponseBody;
++use net_traits::response::{Response, ResponseBody};
++use net_traits::{ResourceFetchTiming, ResourceTimingType};
+ use parking_lot::Mutex;
+ use servo_base::id::TEST_PIPELINE_ID;
+ use servo_config::prefs::Preferences;
++use servo_url::ServoUrl;
+ 
+ use crate::{fetch_with_context, new_fetch_context_with_cache};
+ 
+@@ -140,6 +143,52 @@ fn simple_disk_restore() {
+         .expect("Timeout");
+ }
+ 
++#[tokio::test]
++async fn test_responses_with_credentials_are_not_stored_to_disk() {
++    let disk_cache_folder = tempfile::tempdir().unwrap();
++    servo_config::prefs::set(Preferences {
++        network_http_disk_cache_enabled: true,
++        ..Default::default()
++    });
++    let cache = HttpCache::new(HttpCacheAssignment::Public(
++        disk_cache_folder.path().to_owned(),
++    ));
++
++    let url = ServoUrl::parse("https://servo.org").unwrap();
++    let mut request = RequestBuilder::new(
++        None,
++        UrlWithBlobClaim::new(url.clone(), None),
++        Referrer::NoReferrer,
++    )
++    .pipeline_id(Some(TEST_PIPELINE_ID))
++    .origin(url.origin())
++    .build();
++    for body in [b"none", b"user"] {
++        let mut response = Response::new(
++            url.clone(),
++            ResourceFetchTiming::new(ResourceTimingType::Navigation),
++        );
++        response
++            .headers
++            .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=36000"));
++        *response.body.lock() = ResponseBody::Done(body.to_vec());
++        cache.store(&request, &response).await;
++        request.headers.insert(
++            AUTHORIZATION,
++            HeaderValue::from_static("Basic dXNlcjp0ZXN0"),
++        );
++    }
++
++    cache.drain_to_disk().await;
++    let mut restored = cache.get_or_guard(CacheKey::from_url(url)).await;
++    let resources = restored.try_as_mut().unwrap();
++    assert_eq!(resources.len(), 1);
++    assert_eq!(
++        *resources[0].body().lock(),
++        ResponseBody::Done(b"none".to_vec())
++    );
++}
++
+ fn find_current_serialized_cache_size(body_size: usize, sender: Sender<usize>) {
+     servo_config::prefs::set(Preferences {
+         network_http_cache_size: 1,
+diff --git a/components/net/tests/http_cache.rs b/components/net/tests/http_cache.rs
+index ba0088b9a094db3102ad344acca16d672100d0a7..6e780060459f9a3b40738bccfd6bf34bdfc97e4c 100644
+--- a/components/net/tests/http_cache.rs
++++ b/components/net/tests/http_cache.rs
+@@ -2,11 +2,13 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, EXPIRES, HeaderValue, RANGE};
++use http::header::{
++    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, EXPIRES, HeaderValue, RANGE, VARY,
++};
+ use http::{HeaderMap, StatusCode};
+ use net::http_cache::{CacheKey, HttpCache, HttpCacheAssignment, ValidationStatus, refresh};
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+-use net_traits::request::{Referrer, RequestBuilder};
++use net_traits::request::{Referrer, Request, RequestBuilder};
+ use net_traits::response::{Response, ResponseBody};
+ use net_traits::{ResourceFetchTiming, ResourceTimingType};
+ use servo_base::id::TEST_PIPELINE_ID;
+@@ -349,3 +351,136 @@ async fn http_cache_do_not_evict_unfinished_requests() {
+     println!("cache {:?}", cache);
+     assert!(result.is_some());
+ }
++
++fn build_request_with_authorization(authorization: Option<&'static str>) -> Request {
++    let mut request = build_stale_while_revalidate_test_request();
++    if let Some(authorization) = authorization {
++        request
++            .headers
++            .insert(AUTHORIZATION, HeaderValue::from_static(authorization));
++    }
++    request
++}
++
++/// Store a response to a request with the given `Authorization` header.
++async fn store_with_authorization(
++    cache: &HttpCache,
++    authorization: Option<&'static str>,
++    headers: HeaderMap,
++    body: &[u8],
++) {
++    let request = build_request_with_authorization(authorization);
++    let timing = ResourceFetchTiming::new(ResourceTimingType::Navigation);
++    let mut response = Response::new(request.url(), timing);
++    response.headers = headers;
++    *response.body.lock() = ResponseBody::Done(body.to_vec());
++    cache.store(&request, &response).await;
++}
++
++/// The body that the cache has for a request with the given `Authorization` header.
++async fn cached_body(cache: &HttpCache, authorization: Option<&'static str>) -> Option<Vec<u8>> {
++    let request = build_request_with_authorization(authorization);
++    let response = cache.construct_response(&request, &mut None).await?;
++    let ResponseBody::Done(body) = &*response.body.lock() else {
++        return None;
++    };
++    Some(body.clone())
++}
++
++fn cacheable_headers() -> HeaderMap {
++    HeaderMap::from_iter([(CACHE_CONTROL, HeaderValue::from_static("max-age=36000"))])
++}
++
++const FIRST_USER: Option<&str> = Some("Basic Zmlyc3Q6dGVzdA==");
++const SECOND_USER: Option<&str> = Some("Basic c2Vjb25kOnRlc3Q=");
++
++#[tokio::test]
++async fn test_response_with_credentials_is_only_reused_for_the_same_credentials() {
++    let cache = HttpCache::new(HttpCacheAssignment::Private);
++    store_with_authorization(&cache, FIRST_USER, cacheable_headers(), b"first").await;
++
++    assert_eq!(cached_body(&cache, FIRST_USER).await.unwrap(), b"first");
++    assert_eq!(cached_body(&cache, SECOND_USER).await, None);
++    assert_eq!(cached_body(&cache, None).await, None);
++}
++
++#[tokio::test]
++async fn test_response_without_credentials_is_not_reused_for_a_request_with_them() {
++    let cache = HttpCache::new(HttpCacheAssignment::Private);
++    store_with_authorization(&cache, None, cacheable_headers(), b"none").await;
++    assert_eq!(cached_body(&cache, FIRST_USER).await, None);
++
++    // Each kind of response stays available after the other is stored.
++    store_with_authorization(&cache, FIRST_USER, cacheable_headers(), b"first").await;
++    assert_eq!(cached_body(&cache, None).await.unwrap(), b"none");
++    assert_eq!(cached_body(&cache, FIRST_USER).await.unwrap(), b"first");
++}
++
++#[tokio::test]
++async fn test_response_for_new_credentials_replaces_the_one_for_old_credentials() {
++    let cache = HttpCache::new(HttpCacheAssignment::Private);
++    store_with_authorization(&cache, FIRST_USER, cacheable_headers(), b"first").await;
++    store_with_authorization(&cache, SECOND_USER, cacheable_headers(), b"second").await;
++
++    assert_eq!(cached_body(&cache, SECOND_USER).await.unwrap(), b"second");
++    assert_eq!(cached_body(&cache, FIRST_USER).await, None);
++}
++
++#[tokio::test]
++async fn test_partial_response_with_credentials_is_only_reused_for_the_same_credentials() {
++    let cache = HttpCache::new(HttpCacheAssignment::Private);
++    store_with_authorization(&cache, FIRST_USER, cacheable_headers(), b"first").await;
++
++    for (authorization, is_reused) in [(FIRST_USER, true), (SECOND_USER, false), (None, false)] {
++        let mut request = build_request_with_authorization(authorization);
++        request
++            .headers
++            .insert(RANGE, HeaderValue::from_static("bytes=0-1"));
++        let response = cache.construct_response(&request, &mut None).await;
++        assert_eq!(response.is_some(), is_reused);
++    }
++}
++
++#[tokio::test]
++async fn test_not_modified_response_only_refreshes_the_response_for_the_same_credentials() {
++    let cache = HttpCache::new(HttpCacheAssignment::Private);
++    store_with_authorization(&cache, FIRST_USER, cacheable_headers(), b"first").await;
++
++    for (authorization, is_refreshed) in [(SECOND_USER, false), (None, false), (FIRST_USER, true)] {
++        let request = build_request_with_authorization(authorization);
++        let timing = ResourceFetchTiming::new(ResourceTimingType::Navigation);
++        let mut response = Response::new(request.url(), timing);
++        response.status = StatusCode::NOT_MODIFIED.into();
++        let mut resources = cache.get_or_guard(CacheKey::new(&request)).await;
++        let refreshed = refresh(
++            &request,
++            response,
++            &mut None,
++            resources.try_as_mut().unwrap(),
++        );
++        assert_eq!(refreshed.is_some(), is_refreshed);
++    }
++}
++
++#[tokio::test]
++async fn test_no_store_and_vary_apply_to_responses_with_credentials() {
++    let cache = HttpCache::new(HttpCacheAssignment::Private);
++    let no_store = HeaderMap::from_iter([(CACHE_CONTROL, HeaderValue::from_static("no-store"))]);
++    store_with_authorization(&cache, FIRST_USER, no_store, b"no-store").await;
++    assert_eq!(cached_body(&cache, FIRST_USER).await, None);
++
++    let mut vary = cacheable_headers();
++    vary.insert(VARY, HeaderValue::from_static("x-test"));
++    store_with_authorization(&cache, FIRST_USER, vary, b"vary").await;
++    assert_eq!(cached_body(&cache, FIRST_USER).await.unwrap(), b"vary");
++    let mut request = build_request_with_authorization(FIRST_USER);
++    request
++        .headers
++        .insert("x-test", HeaderValue::from_static("other"));
++    assert!(
++        cache
++            .construct_response(&request, &mut None)
++            .await
++            .is_none()
++    );
++}
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+index 83961700bd6e9439c52b1acd8f63242fd950e266..1780c443748ca3034b8eb0e32fc950031b064f29 100644
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -1687,6 +1687,56 @@ fn test_refused_credentials_in_url_are_not_remembered() {
+     );
+ }
+ 
++#[test]
++fn test_cached_response_is_not_reused_after_the_credentials_change() {
++    let request_count = Arc::new(AtomicUsize::new(0));
++    let request_count_clone = request_count.clone();
++    let handler =
++        move |request: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            request_count_clone.fetch_add(1, Ordering::SeqCst);
++            let credentials = request.headers().typed_get::<Authorization<Basic>>();
++            response.headers_mut().insert(
++                header::CACHE_CONTROL,
++                HeaderValue::from_static("max-age=36000"),
++            );
++            let user = credentials.as_ref().map_or("", |basic| basic.username());
++            *response.body_mut() = make_body(user.as_bytes().to_vec());
++        };
++    let (server, url) = make_server(handler);
++    let mut context = new_fetch_context(None, None, None);
++    let mut fetch = |user: &str, credentials_mode| {
++        context.state.auth_cache.write().entries.insert(
++            url.origin().ascii_serialization().into_owned(),
++            AuthCacheEntry {
++                user_name: user.to_owned(),
++                password: "test".to_owned(),
++            },
++        );
++        let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
++            .origin(url.origin())
++            .credentials_mode(credentials_mode)
++            .policy_container(Default::default())
++            .build();
++        let response = fetch_with_context(request, &mut context);
++        let ResponseBody::Done(body) = &*response.actual_response().body.lock() else {
++            panic!("The response has no body");
++        };
++        String::from_utf8(body.clone()).unwrap()
++    };
++
++    assert_eq!(fetch("first", CredentialsMode::Include), "first");
++    assert_eq!(fetch("first", CredentialsMode::Include), "first");
++    assert_eq!(request_count.load(Ordering::SeqCst), 1);
++    assert_eq!(fetch("first", CredentialsMode::Omit), "");
++    assert_eq!(fetch("first", CredentialsMode::Omit), "");
++    assert_eq!(request_count.load(Ordering::SeqCst), 2);
++    assert_eq!(fetch("second", CredentialsMode::Include), "second");
++    assert_eq!(fetch("first", CredentialsMode::Omit), "");
++    assert_eq!(request_count.load(Ordering::SeqCst), 3);
++    server.close();
++}
++
+ #[test]
+ fn test_auth_ui_needs_www_auth() {
+     let handler =

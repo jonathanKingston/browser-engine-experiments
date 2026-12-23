@@ -1,6 +1,6 @@
 # Servo WPT experiments
 
-[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Upstream issues](upstream.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
+[Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Upstream issues](upstream.md) · [Differences from specifications](notes/specification-differences.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
 
 Each full run scores Servo on the shared WPT inventory. The priority score counts the URLs that Chrome Stable and Safari Stable both pass. Start with those URLs. Within this group, try the ones Firefox Stable also passes first. The work queue uses the same ordering and scoring as Blitz.
 
@@ -1224,6 +1224,73 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1141. **Look up custom elements in the registry of the parser's insertion parent.** Tell the tree sink where the next element goes before creating it. Scoped constructors now run during parsing, before the attributes are added.
 1142. **Decide what new objects represent before firing load.** Lay out newly connected objects once when nothing else delays the load event, so that a rendered image can delay it.
 1143. **Start transitions from the style before container size queries.** Rounds of style and layout for size queries belong to one style change. Restore the transitions and the earlier style before each repeated round.
+1144. **Close both branches of a teed byte stream when one holds part of an element.** Closing such a branch throws after erroring it, which the specification asserts cannot happen. Both kinds of tee read panicked. Leave that branch errored and close the other one. See [the page](../crashes/servo/byte-tee-close.html) and [servo#49223](https://github.com/servo/servo/issues/49223). Drop this when upstream handles the exception.
+1145. **Move a stylesheet with its element.** `moveBefore()` left the sheet of a `<style>` or `<link>` in its old list, so it kept its old cascade order and removing the element from a shadow tree panicked. Take the sheet out before the move and add it back afterwards, without loading or parsing it again. See [the page](../crashes/servo/style-move.html) and [servo#50379](https://github.com/servo/servo/issues/50379). Drop this when upstream moves the sheet itself.
+1146. **Let script stop during a stream's size callback.** `enqueue` asserted that a failed `size()` callback always leaves an exception to error the stream with. There is none when Servo quits or a worker is terminated. Leave the stream alone in that case, and don't throw `undefined` into script from a transform stream. A missing exception still fails while script may run. Windows also need `windowstopped`, because the binding asserts the same thing after `enqueue` returns. See [the page](../crashes/servo/quit-during-stream-size.html) and [the counts](notes/stream-size-stopped.md). Drop this when upstream Servo handles script stopped without an exception.
+1147. **Size text fields to their content with `field-sizing`.** Let `<input>` and `<textarea>` use their text for their intrinsic size instead of `size`, `cols` and `rows`. Adapted from [servo/servo#51042](https://github.com/servo/servo/pull/51042) and [servo/stylo#579](https://github.com/servo/stylo/pull/579) by Oriol Brufau. Drop this when the change reaches the pin.
+1148. **Wait for the latest changes to be rendered before sending pointer input.** Hit tests pick the frame from the last rendered display lists, so input sent just after a frame was shown, hidden, moved or covered could reach the wrong document. Ask every document in the WebView for the epoch of its latest display list, then wait until WebRender has rendered those.
+1149. **Return from input commands when an event handler opens a dialog.** Actions, Element Click, Element Clear and Element Send Keys waited for the page, but `alert()`, `confirm()` and `prompt()` block it until a later command closes the dialog, so the session hung forever. Stop waiting and leave the dialog to the next command.
+1150. **Report input events dropped when a pipeline exits.** A page can remove an iframe while a click in it is still queued. The embedder was never told, so a WebDriver click waited forever. Inactive documents already reported these events.
+1151. **Do not focus the document when WebDriver switches frames.** Switching ran `window.focus()` in the frame, so the page saw focus events that no user caused. A page that removed the frame in response also lost the next script result.
+1152. **Parse `RTCIceCandidate` strings.** The attributes repeat what the page can already read in the string, so our own candidates show a `.local` name.
+1153. **Report `canTrickleIceCandidates`.** It follows the remote description. Our own descriptions now have the `trickle` option.
+1154. **Add the `RTCPeerConnectionIceErrorEvent` constructor.** Nothing fires the event yet, because there are no ICE servers to fail.
+1155. **Let `RTCPeerConnectionIceEvent` bubble.** Its constructor ignored `bubbles` and `cancelable`.
+1156. **Allow `iceCandidatePoolSize` to change before `setLocalDescription`.** The size has no effect yet.
+1157. **Add `certificates` to `RTCConfiguration`.** The list has to be empty until there is an `RTCCertificate` to put in it.
+1158. **Refuse remote descriptions with invalid ICE credentials or without `rtcp-mux`.** Rejected media sections are exempt.
+1159. **Implement TaskSignal and TaskController.** They extend the abort signal and controller with a priority that can change, and share their code for dependent signals. Both are behind `dom_scheduler_enabled`, which the experimental configuration turns on.
+1160. **Implement scheduler.postTask().** Each scheduler keeps its own queues and puts at most one task on the event loop. That task runs the most urgent posted task, then goes to the back of the queue. Priorities therefore only order posted tasks, and input, rendering and other tasks keep their place.
+1161. **Fire `contentvisibilityautostatechange`.** Track whether each `content-visibility: auto` element is near the viewport, focused, selected or in the top layer. Layout still does not skip its contents. [Measurements and limits](notes/small-timeout-gaps.md).
+1162. **Return false from `sendBeacon()` for mixed content.** The network blocks an `http:` beacon from an `https:` page, but Servo still returned `true`. The Beacon specification says to return `true` here, while Chromium, Firefox and Safari all return `false`. [Measurements and limits](notes/small-timeout-gaps.md).
+1163. **Load a script-created `FontFace` when text needs it.** A face added to `document.fonts` stayed `unloaded` until the page called `load()`. Layout and canvas text now start the load for the best matching faces. [Measurements and limits](notes/small-timeout-gaps.md).
+1164. **Return undefined for a missing maplike entry.** The generated `get()` returned null. [Notes on custom highlights](notes/custom-highlights.md).
+1165. **Add `Highlight` and `CSS.highlights`.** Keep the registered highlights and their ranges in insertion order. `highlightsFromPoint()` is still missing. [Notes on custom highlights](notes/custom-highlights.md).
+1166. **Style `::highlight()`.** Parse a name or `*`, inherit every highlight property from the same highlight on the parent and return the result from `getComputedStyle()`. [Notes on custom highlights](notes/custom-highlights.md).
+1167. **Paint custom highlights.** Paint the background, shadows, decorations and text color of each highlight on text in priority order. A change to a highlight or range repaints without layout. [Notes on custom highlights](notes/custom-highlights.md).
+1168. **SVG transform lists.** Add `SVGTransform`, `SVGTransformList` and `SVGAnimatedTransformList` for `transform`, `gradientTransform`, `patternTransform` and the clip path's `transform`, with the two `createSVGTransform` methods. The lists share the existing reflected list code. One strict parser reads the attribute, and invalid text gives an empty list. Drop when Servo exposes these lists itself.
+1169. **Live transform matrices.** Writing to `SVGTransform.matrix` turns the transform into a matrix and updates the attribute. A value that is not a finite float, or any write to a read-only transform, puts the old matrix back without an error. Clones and other `DOMMatrix` objects are unaffected. No WPT page covers this, so check it by hand. Drop with the transform lists.
+1170. **Serialize an SVG from an inert copy.** Each redraw cloned the `svg` in its own document, so every copied `image`, `img` and handler loaded or ran again. Copies now belong to an inert document.
+1171. **Fire `load` at each outermost `svg` in a document.** Like Chromium and WebKit, do it just before the window’s `load`. Nested `svg` elements and other SVG elements get none.
+1172. **Start and end SVG animations with any DOM event.** `begin` and `end` accept every event name, on any element with that ID or on the target itself. Only `beginEvent`, `endEvent` and `repeatEvent` worked, and only with an ID.
+1173. **Load the image of an SVG `image` element.** `load` and `error` report the real result, `decode()` works, and removing `href` drops the image. Drawing is unchanged.
+1174. **Draw the loaded image of an SVG `image` element.** The decoder of an inline SVG cannot fetch, so its copy gets the image as a `data:` URL. A new, broken or removed image redraws each SVG that shows it.
+1175. **Keep CSS animations and transitions on elements inside an SVG.** They have no layout box, so they were canceled as not rendered. An animated transform now redraws the SVG.
+1176. **Draw the `translate`, `rotate` and `scale` properties inside an SVG.** Combine them with `transform` in the copy that is drawn. [Measurements and remaining losses](notes/svg-load-and-animation-timeouts.md).
+1177. **Let scripts set `dataTransfer.effectAllowed`.** The setter changed `dropEffect` instead.
+1178. **Return one URL from `dataTransfer.getData("url")`.** It skips the comments and later URLs of a `text/uri-list`.
+1179. **Add `DragEvent`.** Scripts can construct it, or create it with `document.createEvent("DragEvent")`.
+1180. **Drag elements, links and images with the mouse within a page.** This sends the drag events, and `pointercancel` when a drag starts. [Design, results and limits](notes/drag-and-drop.md).
+1181. **Drag selected text, and drop text in text fields.** A press on selected text keeps the selection until the button is released. Builds on `dragsession`.
+1182. **Send `select` after the mouse selects text in a text field.** It was only sent when a script changed the selection.
+1183. **Send resource entries that do not fit the buffer to observers.** The buffer limit now applies only to the buffer. The early return came from upstream.
+1184. **Record resource timing for event sources.** Their entries were dropped along with the kinds of request that have no initiator.
+1185. **Add serverTiming to resource and navigation entries.** Parse `Server-Timing` headers as other browsers do. Only secure contexts see them, and a failed timing check hides them.
+1186. **Keep the other entries of a document when its current one is replaced.** A replacement after `pushState()` or a fragment change also replaced the document's older entries, so going back changed the URL and loaded nothing.
+1187. **Add responseStatus to resource and navigation entries.** Opaque responses, and navigations to or through another origin, report 0.
+1188. **Add contentType to resource and navigation entries.** Minimize the MIME type, and hide it wherever the status is hidden. The list of image types moves next to the classifier so that both users share it.
+1189. **Record resource timing for HTTP(S) requests only.** `data:` and `blob:` URLs no longer create entries. [Causes, measurements and remaining failures](notes/resource-timing.md).
+1190. **Scroll the top element of a shadow tree.** `scroll()`, `scrollTo()` and `scrollBy()` took it for the document's root element and scrolled the window.
+1191. **Leave the far edges out of `elementFromPoint()`.** A point exactly on the right or bottom edge found elements outside the viewport, so WebDriver clicked them without scrolling.
+1192. **Follow navigation redirects to URLs with credentials.** The check meant for CORS responses stopped them, and the frame never fired `load`.
+1193. **Ignore the case of a preload link's `as` attribute.** `as="IMAGE"` loaded nothing and fired no event.
+1194. **Select a source after `moveBefore()` into a `picture`.** Moving an `img` or `source` out of a `picture` already did this.
+1195. **Update style for `offsetTop` and `offsetLeft` on the body.** They returned 0 without a style update, so a transition that relied on it never started.
+1196. **Name the event `evt` in SVG event handler attributes.** These handlers threw a `ReferenceError`.
+1197. **Finish the `XMLHttpRequest` error events after `open()`.** Calling `open()` from an `abort` handler on `upload` dropped the request's own `abort` and `loadend`.
+1198. **Open links with dangling markup in `target` in a new window.** The invalid name was dropped before that check, so the link replaced the current page. [Causes and measurements](notes/timeout-triage.md).
+1199. **Enable Largest Contentful Paint with the other experimental features.** Turn on `largest_contentful_paint_enabled` in the configuration that the runs use. `supportedEntryTypes` already listed the entry type while it was off. It stays off by default.
+1200. **Consider an image element again when it shows another image.** Largest Contentful Paint looked at each image node once, so a second `src` never gave an entry. Remember the URLs each node has shown instead. Showing the same URL again still gives no new entry.
+1201. **Enable Container Timing with the other experimental features.** Turn on `container_timing_enabled` in the configuration that the runs use. The API is still a proposal. It stays off by default.
+1202. **Enable `visualViewport` with the other experimental features.** Turn on `dom_visual_viewport_enabled` in the configuration that the runs use. It reports pinch zoom and its scroll offset. It stays off by default.
+1203. **Enable `-webkit-text-fill-color` with the other experimental features.** Turn on `layout_css_webkit_text_fill_color_enabled` in the configuration that the runs use. Text already painted with this color once the property parsed. It stays off by default.
+1204. **Enable `CompositionEvent` with the other experimental features.** Turn on `dom_composition_event_enabled` in the configuration that the runs use. Text fields already fired these events, but the interface was hidden. It stays off by default.
+1205. **Keep a new image request's URL when an empty `src` came first.** An empty `src` queues a task that clears the URL. If the page set another `src` before it ran, the new image lost its URL. The task now checks that no later update has started. This one also applies without the experimental features.
+1206. **Reject views on shared memory in the bindings.** Only `[AllowShared]` arguments may take one, and mozjs panics when it borrows one. `TextEncoder.encodeInto()` allows them, so it stores the bytes atomically.
+1207. **Give SpiderMonkey a way to run delayed tasks.** `Atomics.waitAsync()` with a timeout calls it without a null check.
+1208. **Expose `Atomics`.** Pages are never cross-origin isolated, so `SharedArrayBuffer` stays hidden and shared memory cannot leave its agent. See [the notes](notes/atomics.md).
+1209. **Add preferences for behavior that differs from specifications.** Turn off `compat_beacon_mixed_content_enabled` or `compat_drag_target_enabled` to follow the specification instead. [The list of differences](notes/specification-differences.md) names the rest.
+1210. **Skip an SVG `<image>` whose scaled size can’t be represented.** A width of 1e30 or 1e-45 made `usvg` panic, which ended the whole browser. `data:` images could already do this, and `svgimageload` let an image from any URL do it too.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1577,7 +1644,7 @@ python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
 
-The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above, and an IPv6 socket for its startup check. Reports recorded before this option cannot show gains on those pages.
+The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
 Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
@@ -1590,6 +1657,14 @@ The `--changes` command prints saved URL and subtest changes as JSON lines. Occu
 The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes and newly crashed pages in the run summary and keeps both reports for a week. Neither fails the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
+
+WPT's HTTP/2 server stalls once a page, or a connection shared by several pages, has sent it 65,535 bytes. Which pages then time out depends on the order of the run. New focused comparisons should use the [server fix](harness/README.md#http2-uploads-that-stall) on both sides, as the build workflow does:
+
+```sh
+python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
+```
+
+Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records it, and a pair or full run can't mix reports with and without it. Full runs still use the unmodified server, so that they compare with the earlier ones.
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
@@ -1681,7 +1756,17 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a chart and table of the failing URLs by the year each test joined WPT, a burndown of the oldest ones, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+
+That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
+
+The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
+
+The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
+
+It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
+
+The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
 ### First 22 patches
 
