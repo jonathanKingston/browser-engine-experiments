@@ -39,6 +39,8 @@ FIRST_ADDED = RESULTS / "first-added.tsv.xz"
 AGES = (("to 2012", "2012"), ("2013–14", "2014"), ("2015–16", "2016"), ("2017–18", "2018"),
         ("2019–21", "2021"), ("2022–24", "2024"), ("2025 on", "9999"))
 OLDEST = 100
+# The burndown follows pages whose tests joined WPT by the end of this year.
+OLD = "2016"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -112,6 +114,15 @@ def by_age(dates, priority, latest, ahead, firefox):
     return {"rows": rows, "oldest": {
         "css": [row for row in left if row[1].startswith("css/")][:OLDEST],
         "other": [row for row in left if not row[1].startswith("css/")][:OLDEST]}}
+
+
+def burndown(dates, priority, points):
+    """Count the old priority pages that Servo misses at each full run, then after each estimate."""
+    old = {test for test in priority if dates.get(test, "unknown")[:4] <= OLD}
+    css = {test for test in old if test.startswith("css/")}
+    return {"until": OLD, "css": len(css), "other": len(old - css), "points": [
+        {"name": name, "stage": stage, "css": len(css - passed), "other": len(old - css - passed)}
+        for name, stage, passed in points]}
 
 
 def counted(name, counts):
@@ -260,6 +271,10 @@ def build():
     landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
     claimed, ahead = run_summary("pending", landed, browsers, groups, landed_passed)
 
+    dates = first_added()
+    old = burndown(dates, priority, [*((name, index[name], passed) for name, passed in passes.items()),
+                                     ("landed", len(PINS["patches"]), landed_passed), ("pending", None, ahead)])
+
     fixed, dropped = priority_changes(priority, latest, ahead)
     modules = defaultdict(Counter)
     areas = defaultdict(Counter)
@@ -369,7 +384,8 @@ def build():
             {"name": name, "patches": batches[name], "gains": len(plus), "losses": len(minus), "measured": paired,
              "areas": sorted(Counter(map(area, plus)).items(), key=lambda item: (-item[1], item[0]))[:3]}
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
-        "ages": by_age(first_added(), priority, latest, ahead, browsers["firefox"]),
+        "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
+        "burndown": old,
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
