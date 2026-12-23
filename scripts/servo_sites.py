@@ -108,17 +108,22 @@ def replay(folder, url, temp):
                 "connection_strategy": "lazy", "upstream_cert": "false"}
     # mitmdump is often installed beside this interpreter, in a virtual environment.
     mitmdump = shutil.which("mitmdump", path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
+    tally = Path(settings["tally"])
+    tally.unlink(missing_ok=True)
     process = subprocess.Popen([mitmdump, "-q", "--listen-host", "127.0.0.1", "-p", str(port), "-s", str(REPLAY),
                                 *(part for item in settings.items() for part in ("--set", "{}={}".format(*item)))],
                                stdin=subprocess.DEVNULL)
-    for _ in range(150):
+    # The proxy listens before it has read the recording, and writes its tally once it has.
+    for _ in range(600):
         with socket.socket() as probe:
-            if process.poll() is None and probe.connect_ex(("127.0.0.1", port)):
-                time.sleep(0.2)
-                continue
-        break
+            if process.poll() is not None or tally.exists() and not probe.connect_ex(("127.0.0.1", port)):
+                break
+        time.sleep(0.2)
+    else:
+        process.kill()
+        process.wait()
     if process.poll() is not None:
-        raise RuntimeError(f"mitmdump stopped while starting for {url}")
+        raise RuntimeError(f"mitmdump can't replay {url}")
     return process, (port, settings["confdir"] / "mitmproxy-ca-cert.pem")
 
 
