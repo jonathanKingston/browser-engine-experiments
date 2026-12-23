@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
     READINESS, REMOVALS, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
-    run_summary, site_measures, write,
+    multiprocess_measure, run_summary, site_measures, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -121,6 +121,21 @@ class DashboardTests(unittest.TestCase):
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
                                  "site_failures": {"count": 4}})
+
+    def test_a_landing_check_does_not_replace_the_wide_comparison(self):
+        self.assertEqual(multiprocess_measure({}), {})
+        wide = {"stage": "a", "number": 1289, "pages": 4047, "results": 87201, "differs": [None] * 17,
+                "tabs": {"cases": 21, "known": ["w", "x", "y", "z"], "wrong": ["v"]}}
+        found = multiprocess_measure({"wide": wide})
+        self.assertEqual(found["value"], "17 of 87,201 differ")
+        self.assertIn("4,047 pages at stage 1,289 (a). 5 of 21 tab test cases failed.", found["note"])
+        self.assertIn("No landing round", found["note"])
+        batch = {"stage": "b", "number": 1300, "pages": 404, "results": 3663, "differs": [],
+                 "tabs": {"cases": 21, "known": ["w", "x", "y", "z"], "wrong": []}}
+        found = multiprocess_measure({"wide": wide, "batch": batch})
+        self.assertEqual(found["value"], "17 of 87,201 differ")
+        self.assertIn("0 of 3,663 differ, on 404 pages at stage 1,300 (b). Its pages leave out the known differences. "
+                      "4 of 21 tab test cases failed.", found["note"])
 
     def test_saved_results_add_up(self):
         data = build()
