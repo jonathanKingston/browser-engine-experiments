@@ -1,0 +1,1 @@
+**Measure transformed children of a `no-clip` mask.** `maskgeometry` applied their transform in the coordinates of the containing block instead of from the corner of their own border box, so the mask cut off children that were rotated, scaled or moved along an `offset-path`.

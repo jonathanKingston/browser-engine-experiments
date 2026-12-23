@@ -1,6 +1,6 @@
 # Corrections to earlier stages
 
-`pseudosibling` was dropped on 23 December 2026. The landed `pseudosiblings` sets the same flag wherever it did, and also for lazily resolved pseudo-elements. The other 17 stages now sit on `rtcenable`. Only the context of `parserregistry`, `objectloaddelay` and `querytransition` changed. The comparisons below include `pseudosibling`.
+`pseudosibling` was dropped on 23 December 2026. The landed `pseudosiblings` sets the same flag wherever it did, and also for lazily resolved pseudo-elements. The other 17 stages now follow `masktransform`. Only the context of `parserregistry`, `objectloaddelay` and `querytransition` changed. `motioncoordbox` also passes the containing boxes to the mask bounds that `maskgeometry` added. The comparisons below include `pseudosibling`.
 
 ## Mac comparison after column layout
 
