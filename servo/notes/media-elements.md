@@ -65,6 +65,7 @@ CPU use as a percentage of one core, with the interval set to 500 ms (before), 1
 | One paused video | 0.9 | 0.8 | 0.9 | 0.0 | 0.0 | 0.0 |
 | One video, background tab | 12.6 | 12.8 | 13.7 | 1.2 | 1.5 | 2.6 |
 | Six videos, background tab | 34.1 | 36.5 | 41.8 | 3.0 | 4.0 | 7.8 |
+| One audio element | 2.1 | 2.3 | 3.3 | 0.1 | 0.4 | 1.5 |
 
 Each figure is the mean of four 10-second samples. Whole-process figures vary by several points between runs, so small differences there are noise. The update threads vary by about one point.
 
@@ -72,7 +73,7 @@ Each figure is the mean of four 10-second samples. Whole-process figures vary by
 - **100 ms costs about 0.2 to 0.3% of a core for each video.** It keeps the page gains: in three rounds of 213 cue and playback pages, only `track-cues-add-new-track.html` needed less than 500 ms, and it passed every time at 100, 50 and 20 ms.
 - The price of 100 ms is that a cue can start or end up to 100 ms late. The HTML specification suggests 20 ms.
 
-One test binary read the interval from an environment variable, so nothing else differed. It was a headless build at optimization level 1 with software rendering, on a 2.30 GHz Xeon with four cores. The videos were `movie_300.webm`, muted. Power use and wakeups were not measured.
+One test binary read the interval from an environment variable, so nothing else differed. It was a headless build at optimization level 1 with software rendering, on a 2.30 GHz Xeon with four cores. The videos were `movie_300.webm`, muted. The audio was `sound_5.mp3`, muted and looping. Power use and wakeups were not measured.
 
 ## Pages that still fail with GStreamer
 
