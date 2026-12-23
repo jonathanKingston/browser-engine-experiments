@@ -1710,7 +1710,7 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
 
-[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately.
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. Both Acid pictures fail for [causes outside the series](notes/acid-reference-pictures.md).
 
 ## Replay a patch
 
@@ -1732,6 +1732,8 @@ python3 scripts/servo_results.py --compare selectors "$out/base.json" "$out/sele
 python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
+
+Add `--raw-log FILE` to keep the screenshots of each reftest that fails. `python3 scripts/servo_pictures.py FILE --out DIR` then writes each test picture, its reference and their difference, and prints how many pixels differ, by how much and where.
 
 The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
@@ -1859,13 +1861,15 @@ The Speed section compares Speedometer 3 times with unpatched Servo. It reads `s
 
 The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
 
+A chart beside the other browsers follows each of them over a year, with our latest full run above the newest Servo nightly. It takes a public run of each browser about every thirty days, and counts only the URLs that all of those runs include, so a line rises when a browser passes more of the same tests and not when WPT gains tests. For now that leaves out the test262 suite, which the public runs gained between April and May 2026. The runs and the URLs are saved in `results/history.json.xz`. `python3 scripts/servo_latest.py --history` rewrites that file with the year up to today. Do that about once a month and after the reference results change.
+
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 
-The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
+The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows text on it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. A recording has no body for a first page that moves on at once with a script, so such a site comes back empty in every browser and doesn't count. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 

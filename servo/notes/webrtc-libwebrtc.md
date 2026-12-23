@@ -130,6 +130,7 @@ This is in libwebrtc’s ICE. The cause has not been confirmed in a Servo build.
 * Any page with `rtcreusedid`, `rtcpriority` and `rtcdtlsrole` on this backend. The tests in `components/webrtc` ran with them on `rtclibtransports` at stage 1210, with LLVM 21.1.8: 50 pass and 6 are ignored, against 49 and 6 before. The browser was not built.
 
 * A connection between two machines.
-* A build with GStreamer, which uses the same crate and so changes backend too, and any target but Linux x86_64.
+* A browser with GStreamer, which uses the same crate and so changes backend too. [Checks of the library and the plugins](webrtc-gstreamer.md#gstreamer-and-libwebrtc) found no conflict.
+* Any target but Linux x86_64.
 * The licence position. The archive has notices that a distributed build must include, and [codecs need a check](webrtc-gap-tracks.md#libwebrtc) before step 5.
 * The first results come from builds on `workerfetchbody`. Those of `rtclibtransports` come from the end of the series.

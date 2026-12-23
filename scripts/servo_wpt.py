@@ -9,6 +9,7 @@ import resource
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 TEST_TYPES = ["testharness", "reftest", "crashtest", "wdspec", "test262"]
@@ -124,6 +125,9 @@ def main():
     parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])],
                         required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--raw-log", type=Path,
+                        help="also keep wptrunner's raw log, which holds the screenshots of "
+                             "each reftest with an unexpected result")
     parser.add_argument("--processes", type=int)
     parser.add_argument("--multiprocess", action="store_true",
                         help="run pages in content processes, and keep the browser's output beside the report")
@@ -146,6 +150,8 @@ def main():
     for path in [args.report, *([log] if args.multiprocess else [])]:
         if path.exists():
             parser.error(f"Report already exists at {path}")
+    if args.raw_log and args.raw_log.exists():
+        parser.error(f"Raw log already exists at {args.raw_log}")
     prefs = stage_prefs(out, args.stage, source_pins()[args.stage]["servo"])
     meta = out / "meta"
     meta.mkdir(exist_ok=True)
@@ -166,6 +172,8 @@ def main():
     ]
     if args.multiprocess:
         options += ["--binary-arg=--multiprocess", "--log-raw", str(log)]
+    if args.raw_log:
+        options += ["--log-raw", str(args.raw_log.resolve())]
     if args.urls:
         if not args.urls.read_text().strip():
             parser.error("Empty URL list")
@@ -205,14 +213,19 @@ def main():
     if not dual_stack():
         from webtransport.h3 import webtransport_h3_server
         webtransport_h3_server._connect_to_server = connect_over_ipv4
-    sys.argv[1:] = options
-    if not args.multiprocess:
-        return wptrunner.main()
-    watch = Watch(binary)
-    watch.start()
-    status = wptrunner.main()
-    watch.done.set()
-    watch.join()
+    with tempfile.TemporaryDirectory() as downloads:
+        # Builds with this option save the downloads of tests, by default in the user's folder.
+        usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if b"--download-dir" in usage.stdout:
+            options.insert(-1, f"--binary-arg=--download-dir={downloads}")
+        sys.argv[1:] = options
+        if not args.multiprocess:
+            return wptrunner.main()
+        watch = Watch(binary)
+        watch.start()
+        status = wptrunner.main()
+        watch.done.set()
+        watch.join()
     for panic, times in panics(log).most_common():
         print(f"Panicked {times} times: {panic}", file=sys.stderr)
     if not watch.most:

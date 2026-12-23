@@ -100,14 +100,16 @@ class SitesTests(unittest.TestCase):
             # The site answered Chrome with an error when it was recorded, so nobody is counted.
             ("https://c.example/", (("load", 50), ("load", 50), ("load", 50)), {"recorded": {"status": 403}}),
             ("https://d.example/", (("crash", 0), ("load", 10), ("error", 0)), {"recorded": {"status": 200}}),
-            ("https://e.example/", (("load", 5), ("load", 5), ("load", 5)), {"recorded": {"status": None}}))
+            ("https://e.example/", (("load", 5), ("load", 5), ("load", 5)), {"recorded": {"status": None}}),
+            # The recording lost the page, so it comes back empty and there is no text to compare.
+            ("https://f.example/", (("load", 0), ("load", 0), ("load", 0)), {"recorded": {"status": 200}}))
         found = counts(data)
-        self.assertEqual((found["sites"], found["reference"]), (5, 2))
-        self.assertEqual(found["browsers"]["servo"], {"load": 4, "timeout": 0, "crash": 1, "error": 0, "shown": 1})
-        self.assertEqual(found["browsers"]["nightly"], {"load": 4, "timeout": 1, "crash": 0, "error": 0, "shown": 0})
+        self.assertEqual((found["sites"], found["reference"]), (6, 2))
+        self.assertEqual(found["browsers"]["servo"], {"load": 5, "timeout": 0, "crash": 1, "error": 0, "shown": 1})
+        self.assertEqual(found["browsers"]["nightly"], {"load": 5, "timeout": 1, "crash": 0, "error": 0, "shown": 0})
         self.assertEqual(found["browsers"]["chrome"]["shown"], 2)
         text = summary(data)
-        self.assertIn("| servo | Servo 1 | 4 | 0 | 1 | 0 | 1 of 2 |", text)
+        self.assertIn("| servo | Servo 1 | 5 | 0 | 1 | 0 | 1 of 2 |", text)
         self.assertIn("| https://b.example/ | load 400 | 1000 |", text)
         self.assertNotIn("| https://c.example/", text)
 
