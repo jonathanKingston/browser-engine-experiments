@@ -6,7 +6,7 @@ On 3,240 pages, these five start to pass, and did so in all four runs: `cache-st
 
 One page stops passing, every time: `frame-ancestors-from-serviceworker-cross-site.https.sub.html`. Its last check expects a page of `a.com` inside `b.com` inside `a.com` to use the service worker of `a.com`. `partitioned.tentative.https.html` expects the opposite, and Chrome and Firefox behave that way and fail this page too. Safari passes it, but not `partitioned.tentative`.
 
-Those runs used the patches before one line in `preferences.html` moved. The final patches are being measured again, each entry built by itself, and the lint and unit tests are still to come.
+Lint then found two values that were not rooted, now fixed, and passes. Those runs used the patches before that fix, so the final patches are being measured again. In Servo's own tests, all of `servo-net-traits` and `servo-storage` pass, and 435 of 442 in `servo-net`. Three of the other seven pass when run one at a time, as they start a runtime that a process can only have once. Four need IPv6, which the test machine lacks. They were not run without the patches.
 
 ## The storage key
 
@@ -54,6 +54,6 @@ I would do `BroadcastChannel` and Web Locks first, as they are small and keep no
 
 ## Not done
 
-* **Partitioned cookies** (`partitioned-cookies.tentative.https.html`, Chrome only). Servo's cookie jar ignores `Partitioned`. It would need a partition for each cookie, the top-level site in every request, `document.cookie` and `CookieStore` call, and credentialless frames, which the page also uses.
+* **Partitioned cookies.** Chrome, Firefox and Safari pass `cookies/partitioned-cookies/partitioned-cookies.tentative.https.html`. Only Chrome passes the service worker page, `partitioned-cookies.tentative.https.html`. [#439](https://github.com/jonathanKingston/browser-engine-experiments/pull/439) works on them. Servo's cookie jar ignores `Partitioned`. It would need a partition for each cookie, the top-level site in every request, `document.cookie` and `CookieStore` call, and credentialless frames, which the page also uses.
 * **Storage Buckets** (`cache-storage-buckets`, four pages, Chrome only). It is a new API: a manager with `open()`, `keys()` and `delete()`, and a bucket object with its own `caches`, `indexedDB`, `getDirectory()`, estimates and expiry. The registry allows one bucket for each origin, so its database also needs a migration. The four pages only use `caches`, which could come first.
 * **Credentialless frames** (`html/anonymous-iframe`, Chrome only) need a key that lasts as long as their page.

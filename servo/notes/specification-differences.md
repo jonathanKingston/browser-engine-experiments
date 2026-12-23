@@ -45,7 +45,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 
 `linkheaderprefetch` and `linkheadermodulepreload` add their own preferences. See [their measurements](headers-modules-and-canvases.md).
 
-`storagekeysites` adds the partitioning one. With it off, a local page of 14 checks gives the results of the build without these patches. The `/service-workers/` pages have not been run that way yet.
+`storagekeysites` adds the partitioning one. With it off, a local page of 14 checks gives the results of the build without these patches. One run of the 340 `/service-workers/` pages that way lost none.
 
 ## Without a preference yet
 
