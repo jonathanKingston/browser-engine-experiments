@@ -1,0 +1,1 @@
+**Link libwebrtc on macOS and Linux arm64.** Add checksums and link settings for three more targets of the optional backend. The default build does not change. See [the platforms](notes/webrtc-libwebrtc-platforms.md).
