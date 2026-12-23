@@ -9,7 +9,7 @@ We ran the end of the series at `9d52e8c99d` (1,143 stages) and unpatched Servo 
 All five libraries start, render, update, route and load modules on demand. The four that render on a server also hydrate. Nothing crashed or hung in the apps. With the libraries’ own test suites and Speedometer added, we found 19 browser causes and one WebDriver bug.
 
 * For 8 of the 19, WPT pages that cover or touch the cause are on the list. For 3 more, WPT has pages that are not on the list. We found no WPT page for the other 8.
-* Two of the 19 are regressions from our own series. Both already have a fix waiting.
+* Two of the 19 are regressions from our own series. Both have a waiting fix that works.
 
 | Library | Patched | Unpatched | Chromium | What fails in patched Servo |
 | --- | ---: | ---: | ---: | --- |
@@ -71,8 +71,8 @@ Each cause has a page without a library in `servo/libraries/reduced.py`. Every p
 
 | Cause | Seen in | WPT | Fix |
 | --- | --- | --- | --- |
-| Hiding an element leaves its box behind if the page has a numbered list or a CSS counter. `offsetWidth` keeps the old size. The counter pass from stage `counters` stops at a hidden element before it marks the path to it. | jQuery `toggle()`, `:visible` and `:hidden` (4 tests) | None found | `counterhidden` in [#325](https://github.com/jonathanKingston/browser-engine-experiments/pull/325) describes and changes this code. Not run here. |
-| `SVGSVGElement` has `createSVGPoint` since stage `svgfactory` but no `getScreenCTM`. Charting code checks for the first and then calls the second. | Speedometer `React-Stockcharts-SVG` | `svg/types/scripted/SVGGraphicsElement.getScreenCTM.html`, not on the list | `servo/pending/svgctm` on `main`. Not run here. |
+| Hiding an element leaves its box behind if the page has a numbered list or a CSS counter. `offsetWidth` keeps the old size. The counter pass from stage `counters` stops at a hidden element before it marks the path to it. | jQuery `toggle()`, `:visible` and `:hidden` (4 tests) | None found | `counterhidden` in [#325](https://github.com/jonathanKingston/browser-engine-experiments/pull/325). It works. |
+| `SVGSVGElement` has `createSVGPoint` since stage `svgfactory` but no `getScreenCTM`. Charting code checks for the first and then calls the second. | Speedometer `React-Stockcharts-SVG` | `svg/types/scripted/SVGGraphicsElement.getScreenCTM.html`, not on the list | `servo/pending/svgctm` on `main`. It works. |
 
 ### Gaps that affect all or most libraries
 
@@ -90,7 +90,7 @@ Each cause has a page without a library in `servo/libraries/reduced.py`. Every p
 | Cause | Seen in | WPT | Claimed |
 | --- | --- | --- | --- |
 | A stylesheet never applies if its `media` changes while it loads. Angular’s default production build loads its main stylesheet this way, with `media="print"` first. | Angular production build | None found | No |
-| After a reload, going back to an entry with a null state fires no `popstate` | Svelte and jQuery `deep-link-reload` | None found. `popstate_event.html` does not reload. | `restoredentries` in [#360](https://github.com/jonathanKingston/browser-engine-experiments/pull/360) changes this code. Not run here. |
+| After a reload, going back to an entry with a null state fires no `popstate` | Svelte and jQuery `deep-link-reload` | None found. `popstate_event.html` does not reload. | No. `restoredentries` in [#360](https://github.com/jonathanKingston/browser-engine-experiments/pull/360) does not fix it. |
 | A `<style>` added to a shadow tree that already has styles does not restyle it | Svelte custom element | None found | No |
 | `Range.getClientRects()` returns nothing for a range inside one text node | Speedometer `Editor-CodeMirror`, which stops with an error | `css/cssom-view/range-bounding-client-rect-with-nested-text.html` and three others, on the list | No |
 | `getComputedStyle()` gives the content width of a `box-sizing: border-box` element | 9 jQuery tests | `css/css-ui/box-sizing-027.html`, on the list | No |
@@ -109,16 +109,16 @@ Element Click on an `<option>` fires a `change` event that does not bubble. Reac
 
 All 20 causes are here. Each item is done when its pages in `reduced.py` pass, and the matching steps or suite tests with them. Items without a WPT page need one of our own, since the WPT score will not show the change.
 
-First, check the work that is waiting. Run the named pages on a build with the change before writing anything new:
+First, land the four fixes that are waiting. They work, as [the check below](#check-of-the-waiting-fixes) shows:
 
 1. **Hidden elements beside a counter.** `counterhidden` in #325. Our regression. Pages: `hide-block-beside-counter`, `hide-block-without-counter`. Needs a WPT page.
-2. **`getScreenCTM`.** `servo/pending/svgctm` on `main`. Our regression. Page: `svg-point-has-ctm`. Also run Speedometer’s `React-Stockcharts-SVG`.
+2. **`getScreenCTM`.** `servo/pending/svgctm` on `main`. Our regression. Page: `svg-point-has-ctm`.
 3. **Radio buttons and arrow keys.** `radioarrows` in #311. Page: `radio-arrow-key`.
 4. **Documents in `<frame>`.** `framenavigable` in #311. Page: `frame-document`.
-5. **`popstate` after a reload.** `restoredentries` in #360 changes this code but may not fix it. Page: `popstate-after-reload`. Needs a WPT page.
 
-Then the gaps that nobody has claimed, starting with those that break whole pages or every library:
+Then the gaps that nobody has claimed, starting with those that break navigation, whole pages or every library:
 
+5. **`popstate` after a reload.** `History::activate_state` fires the event only if the state ID changed. After a reload both IDs are empty for an entry with a null state. #360 does not change this. Page: `popstate-after-reload`. Needs a WPT page.
 6. **Stylesheets whose `media` changes while they load.** Angular’s default production build loses its main stylesheet. Page: `media-changed-while-loading`. Needs a WPT page.
 7. **`Range.getClientRects()` inside one text node.** CodeMirror stops with an error. Page: `range-text-rect`.
 8. **`adoptedStyleSheets`.** The code exists behind a preference. Run the listed WPT pages with it on, then decide whether to add it to the experimental set. Page: `adopted-stylesheets`.
@@ -138,6 +138,21 @@ Then the gaps that one library or test suite showed:
 19. **`change` from a WebDriver click on an `<option>`.** Affects tests, not sites. Page: `webdriver-option-click-bubbles`.
 
 After items 1 to 11, run the whole trial again on the current series.
+
+### Check of the waiting fixes
+
+The control is `main` at `ec6c57b` (1,210 stages). It fails the same steps and pages as the trial did, so the newer stages closed none of these gaps. The other build adds the first four fixes and the pending entries they build on, 43 in all. Every row was the same in three runs.
+
+| Check | Control | With the fixes |
+| --- | --- | --- |
+| `hide-block-beside-counter`, and the 4 jQuery tests that hide elements | Fail | Pass |
+| `svg-point-has-ctm`, and Speedometer’s `React-Stockcharts-SVG` | Fail | Pass |
+| `radio-arrow-key`, and the `radio-arrow-keys` step in all five libraries | Fail | Pass |
+| `frame-document`, and jQuery’s `<frame>` test | Fail | Pass |
+
+No page, app step or test in jQuery’s `css`, `effects` and `traversing` modules passed in the control and failed with the fixes. The other jQuery modules, Vue’s tests and WPT were not run on these builds.
+
+`restoredentries` does not compile on that series, because the stage `replacedentry` changed the same history code. We ran it with the two entries before it on the trial’s 1,143 stages, where every page and app step gave the same result as without it.
 
 ## Run it again
 
