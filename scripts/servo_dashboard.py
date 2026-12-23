@@ -16,10 +16,14 @@ import subprocess
 
 from blitz_overlap import STAGE
 from parity import area, changes
+import servo_advisories
 import servo_combined
 import servo_latest
 import servo_media
 import servo_modes
+import servo_pageload
+import servo_releases
+import servo_site_reports
 import servo_sites
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
@@ -199,7 +203,7 @@ def readiness(checklist, measures, modules, areas):
 
     A check names WPT directories or areas to add up, or one of the measures. A check
     with neither has no saved result, unless its entry gives a value. A measure is empty
-    until its run is saved. The best browser is the one that passes the most of a check's pages.
+    until its run is saved. A check whose state is absent is for something Servo has not built. The best browser is the one that passes the most of a check's pages.
     """
     groups = []
     for group in checklist:
@@ -243,6 +247,22 @@ def site_measures(saved):
         "site_failures": {"count": stuck["servo"],
                           **({"unpatched": stuck["nightly"]} if "nightly" in stuck else {})},
     }
+
+
+def advisory_measure(saved):
+    """Give the known vulnerabilities in Servo's Rust crates, with the patches and without."""
+    found = servo_advisories.counts(saved)["vulnerability"]
+    return {"count": found["patched"], "unpatched": found["base"]}
+
+
+def release_measure(saved):
+    """Give the days in the last 90 on which upstream published a nightly build."""
+    return {"value": "{} of 90 days".format(saved["nightlies"]["built"]["90"])}
+
+
+def site_report_measure(saved):
+    """Give the new upstream reports of broken sites in a week."""
+    return {"value": "{:.1f} new a week".format(servo_site_reports.rate(saved)["weekly"])}
 
 
 def multiprocess_measure(saved):
@@ -532,6 +552,11 @@ def build():
         **site_measures(sampled := servo_sites.load()),
         "multiprocess": multiprocess_measure(servo_modes.load()),
         "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
+        # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
+        "pageload": servo_pageload.load(),
+        "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
+        "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
+        "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
     }
 
     # Split the URLs at least two browsers pass by exactly which ones pass.

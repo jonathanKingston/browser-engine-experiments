@@ -1,1 +1,0 @@
-**Preload modules from a `Link` header.** Chrome, Firefox and Safari do, though the HTML specification gives the header no steps. Turn it off with `compat_link_header_modulepreload_enabled=false`. [Causes and measurements](notes/headers-modules-and-canvases.md).
