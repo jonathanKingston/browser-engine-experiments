@@ -10,8 +10,9 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 |---|---|---|---|---|
 | 1162 `beaconmixed` | [Beacon](https://w3c.github.io/beacon/#sendbeacon-method): `sendBeacon()` returns true once it starts a fetch | Returns false for a beacon blocked as mixed content | Chromium, Firefox and Safari do | `compat_beacon_mixed_content_enabled` |
 | 1180 `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
+| `gradientborderslices` (pending) | [CSS Backgrounds](https://drafts.csswg.org/css-backgrounds-3/#valdef-border-image-width-auto): `border-image-width: auto` uses the border width for an image without a natural size | Uses the slice size for gradients and colors | Blink and WebKit do, and a WPT page expects it | `compat_border_image_auto_width_enabled` |
 
-`compatprefs` adds both preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
+`compatprefs` adds the first two preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
 ## Without a preference yet
 
