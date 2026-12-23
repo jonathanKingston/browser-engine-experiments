@@ -1,0 +1,1 @@
+**Throw for indexed writes to read-only lists in strict mode.** Interfaces with an indexed getter and no indexed setter ignored `list[0] = x`. Reject it in the generated bindings, as Web IDL requires.

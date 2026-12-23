@@ -1,0 +1,1 @@
+**Select default tracks after the parser finishes a media element.** Honor the user's preferences when a media element leaves the parser's stack of open elements, and wait until then. Turn on default chapters and metadata tracks as hidden. [Measurements and remaining failures](notes/media-elements.md).
