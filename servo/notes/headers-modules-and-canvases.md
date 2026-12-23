@@ -26,6 +26,10 @@ A `WebAssembly.Module` can be cloned within its agent cluster: in the same windo
 
 Setting `onmessage` on a port delivers waiting messages at once. If the page sets `onmessageerror` on the next line, it can miss an error. Servo already did this, and it is not fixed here.
 
+## `workerframetick`
+
+A worker's `requestAnimationFrame()` callback never ran if the page already had an animation loop that drew nothing. The painter starts a frame when a page becomes active, and this page already was. The worker now asks for a frame when it joins. Frames drawn on a moved canvas wait for the same callback, so they could be lost too. The fault is in Servo without these patches.
+
 ## `placeholderframe` and `offscreentransfer`
 
 The canvas element now keeps its own bitmap, which is replaced when the page or worker updates its rendering. This lets the other canvas live on another thread. Upstream tracks the transfer in [servo/servo#37882](https://github.com/servo/servo/issues/37882).
