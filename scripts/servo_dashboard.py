@@ -19,6 +19,7 @@ from parity import area, changes
 import servo_combined
 import servo_latest
 import servo_media
+import servo_sites
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
@@ -196,8 +197,8 @@ def readiness(checklist, measures, modules, areas):
     """Fill the checklist with the numbers the saved runs have.
 
     A check names WPT directories or areas to add up, or one of the measures. A check
-    with neither has no saved result, unless its entry gives a value. The best browser
-    is the one that passes the most of a check's pages.
+    with neither has no saved result, unless its entry gives a value. A measure is empty
+    until its run is saved. The best browser is the one that passes the most of a check's pages.
     """
     groups = []
     for group in checklist:
@@ -221,6 +222,26 @@ def readiness(checklist, measures, modules, areas):
             checks.append(check)
         groups.append({"name": group["name"], "checks": checks})
     return groups
+
+
+def site_measures(saved):
+    """Give the readiness checks the saved visit to the sampled sites, if there is one.
+
+    Chrome loads every site in the share by definition, as with the pages Chrome and Safari pass.
+    """
+    if not saved:
+        return {"sites": {}, "site_failures": {}}
+    found = saved["counts"]
+    rows = found["browsers"]
+    stuck = {name: row["crash"] + row["timeout"] for name, row in rows.items()}
+    return {
+        "sites": {"passed": rows["servo"]["shown"], "urls": found["reference"],
+                  "browsers": {"chrome": found["reference"],
+                               **{name: rows[name]["shown"] for name in ("firefox",) if name in rows}},
+                  **({"best": "firefox"} if "firefox" in rows else {})},
+        "site_failures": {"count": stuck["servo"],
+                          **({"unpatched": stuck["nightly"]} if "nightly" in stuck else {})},
+    }
 
 
 def speed(index):
@@ -483,6 +504,7 @@ def build():
         "media": {key: sum(row[source] for row in media["areas"])
                   for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
         "patches": {"count": len(PINS["patches"])},
+        **site_measures(sampled := servo_sites.load()),
         "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
     }
 
@@ -531,6 +553,7 @@ def build():
         "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
+        "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
         "speed": timed,
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
