@@ -36,17 +36,25 @@ The pseudo-elements inherit the zoom of the root element, so the geometry that l
 
 ## Results
 
-I compared 2,217 pages on one Linux build setup: all the view transition tests, plus Navigation API, HTML, CSS and Web Animations tests as controls. The base is `svgimagesize`. The entries are being moved to stage 1504, `svgcsstransform`, and will be measured again there.
+I compared 2,217 pages on one Linux build setup: all the view transition tests, plus Navigation API, HTML, CSS and Web Animations tests as controls. The base is stage 1504, `svgcsstransform`.
 
 | Comparison | Entries | Pages gained | Pages lost |
 |---|---|---|---|
-| `viewtransitionpaint` | The first five | 323 | 0 |
-| `traversalswap` | The next five | 75 | 0 |
-| `viewtransitioninput` | The last | 4 | 0 |
+| `viewtransitionpaint` | The first five | 325 | 0 |
+| `traversalswap` | The next five | 76 | 2, both unstable |
+| `viewtransitioninput` | The last | 3 | 1, unstable |
+| All together | All eleven | 401 | 0 |
 
-Of the 378 focus pages, 365 pass with all eleven entries. Four passed before.
+Of the 378 focus pages, 363 passed in this run with all eleven entries, and 365 did in another run of the focus pages alone. Four passed before. The two extra pages are unstable:
 
-`old-content-captures-clip-path` is one of the 365, but it is unstable. The snapshot can be painted before WebRender has the polygon mask. `html/semantics/scripting-1/the-script-element/execution-timing/077.html` and `html/browsers/history/the-history-interface/001.html` sometimes fail with and without these entries.
+- `old-content-captures-clip-path` passed 3 of 6 repeats. The snapshot can be painted before WebRender has the polygon mask, and the element is then missing.
+- `new-content-is-inline` passed 5 of 6 repeats. Its reference page measures text while the Ahem font loads. The base draws the same wrong reference in 2 of 9 runs.
+
+The third unstable page, `navigation/chromium-paint-holding-timeout`, tests a timeout that only Chromium has. It is not a focus page. It passed once with the first five entries and failed both repeats.
+
+I also compared 1,264 other pages with and without all eleven entries: scroll snap, scroll-driven animations, HTML browsing, color fonts, and samples of anchor positioning and canvas. Four differed, all in `html/browsers/browsing-the-web/`. In six repeats, `navigation-unload-same-origin-fragment` and `unloading-documents/005` failed every time and `unload/004` passed every time on both builds. `same-document-traversal-cross-document-traversal` failed every time on the base and passed once with the entries.
+
+`html/semantics/scripting-1/the-script-element/execution-timing/077.html` and `html/browsers/history/the-history-interface/001.html` sometimes fail with and without these entries.
 
 On an earlier base, I compared screenshots of all 248 reftests that started to pass with their references. One is blank: `animation-name-ua-prefix.html` is white in both, correctly, because its box fades out.
 
@@ -67,7 +75,7 @@ Some passes prove less than their names suggest:
 | `dialog-in-top-layer-during-transition-new`, `-old` | A named `::backdrop` is not captured. Images belong to elements, not to their pseudo-elements |
 | `new-content-flat-transform-ancestor` | Servo's cumulative transforms do not flatten at a flat ancestor |
 | `fractional-translation-from-transform`, `new-content-subpixel-last-frame` | An image is snapped to whole pixels at a different step than its element |
-| `navigation/pageswap-traverse-navigation-no-bfcache` | `navigation.back()` rejects when Servo no longer has the document of the entry, which the test makes sure of. This is part of the Navigation API |
+| `navigation/pageswap-traverse-navigation-no-bfcache` | `navigation.back()` rejects when Servo no longer has the document of the entry, which the test makes sure of. This is part of the Navigation API and also happens without these entries |
 | `navigation/no-view-transition-with-cross-origin-redirect` | After a redirect through another origin, reading a same-origin `window.opener` throws `SecurityError`. This also happens without these entries |
 
 ## Differences from the specification
