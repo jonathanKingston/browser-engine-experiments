@@ -1,0 +1,1 @@
+**Keep the zoom out of registered custom properties.** Properties that use them through `var()` apply their own zoom. Reading one back divided it by a zoom it never had. Lengths inside `<image>` values can still include it.

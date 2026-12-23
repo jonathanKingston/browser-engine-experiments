@@ -4,8 +4,8 @@ This run measured the 115 patches in `servo/pending` at `1a09b917a2` as one buil
 
 | Build | Pages passed | Chrome and Safari set | Timeouts | Crashes |
 |---|---:|---:|---:|---:|
-| `serviceworkers` | 102,894 | 87,657 | 1,689 | 7 |
-| With 115 patches | 103,411 | 88,086 | 1,571 | 4 |
+| `serviceworkers` | 102,894 (79.98%) | 87,657 (92.09%) | 1,689 | 7 |
+| With 115 patches | 103,411 (80.38%) | 88,086 (92.54%) | 1,571 | 4 |
 
 The pair gained 593 pages and lost 76. Both builds then ran all 815 pages with a changed result twice more, in opposite orders. Every repeat reproduced 581 gains and 67 losses. Of the 130 pages that stopped timing out, 124 did so every time. Neither of the two new crashes came back. One was a service worker left over from an earlier trusted-types page, which also crashes the build without the patches.
 
@@ -29,6 +29,21 @@ The other four are regressions. `row-008.html` is the known cost of [`flexmincon
 Seven pages time out only with the patches, in every run. Two wait on a mask that is still loading, two are pointer event pages, and three are WebCodecs flush pages. Another 21 pages change to `ERROR` every time. None of them passed before. Nineteen are WebCodecs pages that now reach the dummy media backend, which has no codecs.
 
 Some pages lost assertions without losing a pass. The ones with no switch above are eight in `nested-query-containers.html`, two in `cross-origin-objects.html` and one in COEP `require-corp.https.html`. Two in `signatures/tentative/inline.html` passed only because scripts inside SVG never ran.
+
+## Fixes
+
+Status on 23 December 2026. Each fix was measured on its own set of pages, so none of them is in the scores above.
+
+| Problem | Fix | Result | Status |
+|---|---|---|---|
+| CSS zoom, 22 pages | [#300](https://github.com/jonathanKingston/browser-engine-experiments/pull/300) | 21 pass again. `scrollTo-zoom.html` still fails. | Draft |
+| Masks, six pages and two timeouts | [#306](https://github.com/jonathanKingston/browser-engine-experiments/pull/306) | All eight pass. It also fixes a hang that no WPT page showed: opacity with an image mask or `polygon()` clip inside a clipping ancestor. | Merged as pending, landing in [#309](https://github.com/jonathanKingston/browser-engine-experiments/pull/309) |
+| Backdrop roots, two pages | [#301](https://github.com/jonathanKingston/browser-engine-experiments/pull/301) | Both pass | Draft |
+| Touch actions, one page and two timeouts | [#303](https://github.com/jonathanKingston/browser-engine-experiments/pull/303) | The page and one timeout pass. `pointerevent_pointercapture_in_frame.html?pen` needs pointer capture across frames. | Draft |
+| Worker crash | `workerstopped`, then [#297](https://github.com/jonathanKingston/browser-engine-experiments/pull/297) for windows | No crash in 25 rounds | Landed, and merged as pending |
+| Assertions lost in three pages | None yet | Being traced | Open |
+
+`row-008.html`, the four likely false passes and the three WebCodecs timeouts have no fix planned. `dictionary-registration.tentative.https.html` crashed once with the patches and in neither repeat. Its cause is unknown.
 
 ## The estimate
 
