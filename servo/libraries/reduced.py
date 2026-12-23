@@ -33,6 +33,13 @@ def keys(*pressed):
     return run
 
 
+def choose_with_keys(b):
+    b.js("document.querySelector('#x').focus()")
+    b.keys("Down")
+    time.sleep(0.3)
+    return b.js("return [x.value, x.matches(':valid')]")
+
+
 def click_option(b):
     b.click("option[value=plum]")
     time.sleep(0.2)
@@ -60,6 +67,8 @@ PAGES = {
     "radio-arrow-key": ("<input type=radio name=n value=a><input id=x type=radio name=n value=b checked>", keys("Left"), "a"),
     "select-type-letters": (SELECT, keys("p", "l"), "plum"),
     "select-arrow-key": (SELECT, keys("Down"), "plum"),
+    "select-choice-is-valid": ("<select id=x required><option value=''>none<option>a</select>",
+                               choose_with_keys, ["a", True]),
     "webdriver-option-click-bubbles": (SELECT, click_option, ["plum", ["change"]]),
     "adopted-stylesheets": ("", "return ['adoptedStyleSheets' in document, 'adoptedStyleSheets' in ShadowRoot.prototype]", [True, True]),
     "svg-shape-rect": ("<body style=margin:0><svg width=40 height=40><circle id=x cx=20 cy=20 r=10 /></svg>",
