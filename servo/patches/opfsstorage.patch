@@ -1,0 +1,890 @@
+Subject: [PATCH] servo: Keep a file system for each storage key
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 411b6564f168ba9a0d598ed57fb764f9eeea5731..ecabffbdbce9f349fef49ec7c551458d1174a666 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8407,6 +8407,7 @@ dependencies = [
+  "libsqlite3-sys",
+  "smallvec",
+  "sqlite-wasm-rs",
++ "uuid",
+ ]
+ 
+ [[package]]
+diff --git a/components/shared/storage/client_storage/connection.rs b/components/shared/storage/client_storage/connection.rs
+index 1a48e8c4db7ef740eadeae30c6ac2e27994bd4fb..81b7db3c38edf8c883bef2f18cd3fe696db3693a 100644
+--- a/components/shared/storage/client_storage/connection.rs
++++ b/components/shared/storage/client_storage/connection.rs
+@@ -7,6 +7,7 @@
+ //! This specializes the generic connection mechanism in [`crate::connection`]
+ //! with client-storage-specific request and response types.
+ 
++use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+ 
+ pub use crate::connection::RequestId;
+@@ -32,11 +33,13 @@ pub type ToClient = connection::ToClient<ClientStorageProtocol>;
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum Request {
++    FileSystem(FileSystemRequest),
+     StorageManager(StorageManagerRequest),
+ }
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum Response {
++    FileSystem(Result<FileSystemResponse, FileSystemError>),
+     StorageManager(StorageManagerResponse),
+ }
+ 
+@@ -55,3 +58,63 @@ pub enum StorageManagerResponse {
+     /// Usage and quota.
+     Estimate(Result<(u64, u64), String>),
+ }
++
++/// The location of a file or directory in the bucket file system: the names
++/// that lead to it from the root, which itself has none.
++///
++/// The names are the ones that script uses. They are not paths on disk.
++pub type FileSystemPath = Vec<String>;
++
++/// <https://fs.spec.whatwg.org/#enumdef-filesystemhandlekind>
++#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub enum FileSystemEntryKind {
++    File,
++    Directory,
++}
++
++/// Requests for the [bucket file system] of the connection's storage key.
++///
++/// [bucket file system]: https://fs.spec.whatwg.org/#sandboxed-filesystem
++#[derive(Debug, Deserialize, Serialize)]
++pub enum FileSystemRequest {
++    /// Finds the entry at `path`, and creates it first if `create` is set and
++    /// it doesn't exist.
++    GetEntry {
++        path: FileSystemPath,
++        kind: FileSystemEntryKind,
++        create: bool,
++    },
++    /// Finds the child of `directory` whose name follows `after`, or the first
++    /// one.
++    NextEntry {
++        directory: FileSystemPath,
++        after: Option<String>,
++    },
++    RemoveEntry {
++        path: FileSystemPath,
++        recursive: bool,
++    },
++}
++
++#[derive(Debug, Deserialize, PartialEq, Serialize)]
++pub enum FileSystemResponse {
++    Done,
++    /// The name and kind of the next child, or `None` after the last one.
++    NextEntry(Option<(String, FileSystemEntryKind)>),
++}
++
++#[derive(Debug, Deserialize, PartialEq, Serialize)]
++pub enum FileSystemError {
++    /// A name is not a [valid file name].
++    ///
++    /// [valid file name]: https://fs.spec.whatwg.org/#valid-file-name
++    InvalidName,
++    /// The directory still has children.
++    NotEmpty,
++    NotFound,
++    QuotaExceeded,
++    /// The entry is a file rather than a directory, or the other way round.
++    TypeMismatch,
++    /// Something went wrong in the storage backend.
++    Internal(String),
++}
+diff --git a/components/storage/Cargo.toml b/components/storage/Cargo.toml
+index 50b90cdbd8654fff32e27e87d8d63d49e7bc8baa..fb051d37a029980e621458bfb80e1dff4e0b23f1 100644
+--- a/components/storage/Cargo.toml
++++ b/components/storage/Cargo.toml
+@@ -26,7 +26,7 @@ net_traits = { workspace = true }
+ parking_lot = { workspace = true }
+ postcard = { workspace = true }
+ profile_traits = { workspace = true }
+-rusqlite = { workspace = true }
++rusqlite = { workspace = true, features = ["uuid"] }
+ rustc-hash = { workspace = true }
+ sea-query = { workspace = true }
+ sea-query-rusqlite = { workspace = true }
+diff --git a/components/storage/client_storage/file_system.rs b/components/storage/client_storage/file_system.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ead4aab5ad4d09dec65aa93cf392873b12fecdaf
+--- /dev/null
++++ b/components/storage/client_storage/file_system.rs
+@@ -0,0 +1,623 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! File system requests on client storage connections.
++//!
++//! <https://fs.spec.whatwg.org/#sandboxed-filesystem>
++//!
++//! The tree of files and directories of a storage key is kept in a SQLite
++//! database. The contents of each file are in a file on disk next to it, whose
++//! name is a generated id. The names that script chooses are only ever values
++//! in the database, so they can't lead to anything else on disk, whatever they
++//! contain.
++
++use std::fs::{self, File};
++use std::io;
++use std::path::PathBuf;
++
++use log::warn;
++use rusqlite::{Connection, OptionalExtension, params};
++use rustc_hash::FxHashSet;
++use storage_traits::client_storage::StorageIdentifier;
++use storage_traits::client_storage::connection::{
++    FileSystemEntryKind, FileSystemError, FileSystemRequest, FileSystemResponse,
++};
++use uuid::Uuid;
++use vedro::{RegistryEngine, Shed};
++
++use super::origin::OriginState;
++use crate::shared::{DB_INIT_PRAGMAS, DB_PRAGMAS, is_sqlite_disk_full_error};
++
++const DATABASE_NAME: &str = "tree.sqlite";
++
++/// The id of the root directory, which has no row of its own.
++const ROOT: i64 = 0;
++
++/// The entries in the tree below the entry `?1`, including itself.
++const SUBTREE: &str = "WITH RECURSIVE subtree(id) AS (
++    VALUES (?1) UNION ALL
++    SELECT entries.id FROM entries JOIN subtree ON entries.parent = subtree.id
++)";
++
++fn internal_error(error: impl ToString) -> FileSystemError {
++    FileSystemError::Internal(error.to_string())
++}
++
++fn database_error(error: rusqlite::Error) -> FileSystemError {
++    if is_sqlite_disk_full_error(&error) {
++        FileSystemError::QuotaExceeded
++    } else {
++        internal_error(error)
++    }
++}
++
++fn io_error(error: io::Error) -> FileSystemError {
++    match error.kind() {
++        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => FileSystemError::QuotaExceeded,
++        _ => internal_error(error),
++    }
++}
++
++/// <https://fs.spec.whatwg.org/#valid-file-name>
++fn is_valid_file_name(name: &str) -> bool {
++    !matches!(name, "" | "." | "..") && !name.contains(std::path::is_separator)
++}
++
++/// <https://fs.spec.whatwg.org/#entry>
++struct Entry {
++    id: i64,
++    /// The name of the file on disk with the contents, or `None` for a
++    /// directory.
++    content: Option<Uuid>,
++}
++
++impl Entry {
++    fn kind(&self) -> FileSystemEntryKind {
++        match self.content {
++            Some(_) => FileSystemEntryKind::File,
++            None => FileSystemEntryKind::Directory,
++        }
++    }
++}
++
++/// The bucket file system of a storage key.
++pub(super) struct FileSystem {
++    connection: Connection,
++    /// Holds the database and the contents of the files.
++    directory: PathBuf,
++    /// How many more bytes fit in the storage key's quota.
++    available: u64,
++}
++
++impl FileSystem {
++    /// Opens the bucket file system of `origin`, creating it if needed.
++    fn open<E: RegistryEngine>(engine: &mut E, origin: &str) -> Result<Self, FileSystemError> {
++        let internal_error = |error| FileSystemError::Internal(format!("{error:?}"));
++        let bottle_id = engine
++            .obtain_a_storage_bottle_map(Shed::Local, StorageIdentifier::FileSystem, origin)
++            .map_err(internal_error)?;
++        let (directory, _) = engine
++            .create_database(bottle_id, "default".to_owned())
++            .map_err(internal_error)?;
++        let (usage, quota) = engine.estimate(origin).map_err(FileSystemError::Internal)?;
++        Self::open_directory(directory, quota.saturating_sub(usage))
++    }
++
++    fn open_directory(directory: PathBuf, available: u64) -> Result<Self, FileSystemError> {
++        let connection = Connection::open(directory.join(DATABASE_NAME)).map_err(database_error)?;
++        for pragma in DB_INIT_PRAGMAS.iter().chain(&DB_PRAGMAS) {
++            connection.execute_batch(pragma).map_err(database_error)?;
++        }
++        connection
++            .execute_batch(
++                "CREATE TABLE IF NOT EXISTS entries (
++                    id INTEGER PRIMARY KEY AUTOINCREMENT,
++                    parent INTEGER NOT NULL,
++                    name TEXT NOT NULL,
++                    content BLOB UNIQUE,
++                    UNIQUE (parent, name)
++                );",
++            )
++            .map_err(database_error)?;
++        let file_system = FileSystem {
++            connection,
++            directory,
++            available,
++        };
++        file_system.delete_unused_contents()?;
++        Ok(file_system)
++    }
++
++    /// Deletes files on disk that no entry uses, which are left behind if
++    /// Servo stops at the wrong time.
++    fn delete_unused_contents(&self) -> Result<(), FileSystemError> {
++        let mut statement = self
++            .connection
++            .prepare("SELECT content FROM entries WHERE content IS NOT NULL;")
++            .map_err(database_error)?;
++        let used = statement
++            .query_map([], |row| row.get(0))
++            .and_then(Iterator::collect::<Result<FxHashSet<Uuid>, _>>)
++            .map_err(database_error)?;
++        for file in fs::read_dir(&self.directory).map_err(io_error)? {
++            let name = file.map_err(io_error)?.file_name();
++            if let Some(content) = name.to_str().and_then(|name| Uuid::parse_str(name).ok()) &&
++                !used.contains(&content)
++            {
++                self.delete_content(content);
++            }
++        }
++        Ok(())
++    }
++
++    fn content_path(&self, content: Uuid) -> PathBuf {
++        self.directory.join(content.to_string())
++    }
++
++    fn create_content(&self) -> Result<(Uuid, File), FileSystemError> {
++        let content = Uuid::new_v4();
++        let file = File::options()
++            .read(true)
++            .write(true)
++            .create_new(true)
++            .open(self.content_path(content))
++            .map_err(io_error)?;
++        Ok((content, file))
++    }
++
++    /// Deletes contents that no entry uses anymore. If that fails, it is tried
++    /// again when the file system is next opened.
++    fn delete_content(&self, content: Uuid) {
++        if let Err(error) = fs::remove_file(self.content_path(content)) {
++            warn!("Failed to delete the contents of a removed file: {error:?}");
++        }
++    }
++
++    fn reserve(&mut self, bytes: u64) -> Result<(), FileSystemError> {
++        self.available = self
++            .available
++            .checked_sub(bytes)
++            .ok_or(FileSystemError::QuotaExceeded)?;
++        Ok(())
++    }
++
++    fn child(&self, parent: i64, name: &str) -> Result<Option<Entry>, FileSystemError> {
++        self.connection
++            .prepare_cached("SELECT id, content FROM entries WHERE parent = ?1 AND name = ?2;")
++            .and_then(|mut statement| {
++                statement
++                    .query_row(params![parent, name], |row| {
++                        Ok(Entry {
++                            id: row.get(0)?,
++                            content: row.get(1)?,
++                        })
++                    })
++                    .optional()
++            })
++            .map_err(database_error)
++    }
++
++    /// Returns the id of the directory at `path`.
++    fn directory(&self, path: &[String]) -> Result<i64, FileSystemError> {
++        let mut directory = ROOT;
++        for name in path {
++            let entry = self
++                .child(directory, name)?
++                .filter(|entry| entry.kind() == FileSystemEntryKind::Directory)
++                .ok_or(FileSystemError::NotFound)?;
++            directory = entry.id;
++        }
++        Ok(directory)
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getfilehandle>
++    /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getdirectoryhandle>
++    fn get_entry(
++        &mut self,
++        path: &[String],
++        kind: FileSystemEntryKind,
++        create: bool,
++    ) -> Result<(), FileSystemError> {
++        let Some((name, parent)) = path.split_last() else {
++            return match kind {
++                FileSystemEntryKind::Directory => Ok(()),
++                FileSystemEntryKind::File => Err(FileSystemError::TypeMismatch),
++            };
++        };
++        // If name is not a valid file name, reject result with a TypeError.
++        if !is_valid_file_name(name) {
++            return Err(FileSystemError::InvalidName);
++        }
++        let parent = self.directory(parent)?;
++        // For each child of entry’s children, if child’s name equals name:
++        if let Some(child) = self.child(parent, name)? {
++            // If child is of the other kind, reject result with a "TypeMismatchError".
++            return if child.kind() == kind {
++                Ok(())
++            } else {
++                Err(FileSystemError::TypeMismatch)
++            };
++        }
++        // If options["create"] is false, reject result with a "NotFoundError".
++        if !create {
++            return Err(FileSystemError::NotFound);
++        }
++        // Let child be a new file or directory entry, and append it to entry’s children.
++        self.reserve(name.len() as u64)?;
++        let content = match kind {
++            FileSystemEntryKind::File => Some(self.create_content()?.0),
++            FileSystemEntryKind::Directory => None,
++        };
++        if let Err(error) = self.connection.execute(
++            "INSERT INTO entries (parent, name, content) VALUES (?1, ?2, ?3);",
++            params![parent, name, content],
++        ) {
++            if let Some(content) = content {
++                self.delete_content(content);
++            }
++            return Err(database_error(error));
++        }
++        Ok(())
++    }
++
++    /// <https://fs.spec.whatwg.org/#ref-for-dfn-get-the-next-iteration-result>
++    fn next_entry(
++        &self,
++        directory: &[String],
++        after: Option<&str>,
++    ) -> Result<Option<(String, FileSystemEntryKind)>, FileSystemError> {
++        let directory = self.directory(directory)?;
++        // No name is empty, so all of them follow the empty string.
++        self.connection
++            .prepare_cached(
++                "SELECT name, content IS NULL FROM entries WHERE parent = ?1 AND name > ?2
++                 ORDER BY name LIMIT 1;",
++            )
++            .and_then(|mut statement| {
++                statement
++                    .query_row(params![directory, after.unwrap_or_default()], |row| {
++                        let kind = if row.get(1)? {
++                            FileSystemEntryKind::Directory
++                        } else {
++                            FileSystemEntryKind::File
++                        };
++                        Ok((row.get(0)?, kind))
++                    })
++                    .optional()
++            })
++            .map_err(database_error)
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-removeentry>
++    fn remove_entry(&mut self, path: &[String], recursive: bool) -> Result<(), FileSystemError> {
++        // The root can't be removed.
++        let (name, parent) = path.split_last().ok_or(FileSystemError::InvalidName)?;
++        // If name is not a valid file name, reject result with a TypeError.
++        if !is_valid_file_name(name) {
++            return Err(FileSystemError::InvalidName);
++        }
++        let parent = self.directory(parent)?;
++        // If no child has that name, reject result with a "NotFoundError".
++        let entry = self.child(parent, name)?.ok_or(FileSystemError::NotFound)?;
++
++        // If child is a directory entry, its children are not empty and options["recursive"] is
++        // false, reject result with an "InvalidModificationError".
++        let mut statement = self
++            .connection
++            .prepare_cached(&format!(
++                "{SUBTREE} SELECT content FROM entries WHERE id IN subtree;"
++            ))
++            .map_err(database_error)?;
++        let contents = statement
++            .query_map([entry.id], |row| row.get(0))
++            .and_then(Iterator::collect::<Result<Vec<Option<Uuid>>, _>>)
++            .map_err(database_error)?;
++        if !recursive && contents.len() > 1 {
++            return Err(FileSystemError::NotEmpty);
++        }
++
++        // Remove child from entry’s children.
++        self.connection
++            .execute(
++                &format!("{SUBTREE} DELETE FROM entries WHERE id IN subtree;"),
++                [entry.id],
++            )
++            .map_err(database_error)?;
++        drop(statement);
++        for content in contents.into_iter().flatten() {
++            self.available +=
++                fs::metadata(self.content_path(content)).map_or(0, |metadata| metadata.len());
++            self.delete_content(content);
++        }
++        Ok(())
++    }
++}
++
++pub(super) fn handle_file_system_request<E: RegistryEngine>(
++    engine: &mut E,
++    origin: &OriginState,
++    request: FileSystemRequest,
++) -> Result<FileSystemResponse, FileSystemError> {
++    let mut file_system = origin.file_system.borrow_mut();
++    let file_system = match &mut *file_system {
++        Some(file_system) => file_system,
++        None => file_system.insert(FileSystem::open(engine, &origin.serialized_origin)?),
++    };
++    match request {
++        FileSystemRequest::GetEntry { path, kind, create } => file_system
++            .get_entry(&path, kind, create)
++            .map(|()| FileSystemResponse::Done),
++        FileSystemRequest::NextEntry { directory, after } => file_system
++            .next_entry(&directory, after.as_deref())
++            .map(FileSystemResponse::NextEntry),
++        FileSystemRequest::RemoveEntry { path, recursive } => file_system
++            .remove_entry(&path, recursive)
++            .map(|()| FileSystemResponse::Done),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::fs;
++
++    use storage_traits::client_storage::connection::{FileSystemEntryKind, FileSystemError};
++    use vedro::SqliteEngine;
++
++    use super::{DATABASE_NAME, FileSystem};
++    use crate::DataDirectory;
++
++    const DIRECTORY: FileSystemEntryKind = FileSystemEntryKind::Directory;
++    const FILE: FileSystemEntryKind = FileSystemEntryKind::File;
++
++    fn path(names: &[&str]) -> Vec<String> {
++        names.iter().map(|name| (*name).to_owned()).collect()
++    }
++
++    fn open(directory: &DataDirectory) -> FileSystem {
++        FileSystem::open_directory(directory.path().to_owned(), 1 << 20).unwrap()
++    }
++
++    fn create(file_system: &mut FileSystem, names: &[&str], kind: FileSystemEntryKind) {
++        file_system.get_entry(&path(names), kind, true).unwrap();
++    }
++
++    /// The names of the files on disk, without the database's own.
++    fn files_on_disk(directory: &DataDirectory) -> Vec<String> {
++        fs::read_dir(directory.path())
++            .unwrap()
++            .map(|file| file.unwrap().file_name().into_string().unwrap())
++            .filter(|name| !name.starts_with(DATABASE_NAME))
++            .collect()
++    }
++
++    fn children(file_system: &FileSystem, names: &[&str]) -> Vec<String> {
++        let mut children: Vec<String> = Vec::new();
++        while let Some((name, _)) = file_system
++            .next_entry(&path(names), children.last().map(String::as_str))
++            .unwrap()
++        {
++            children.push(name);
++        }
++        children
++    }
++
++    #[test]
++    fn test_names_that_are_not_valid_file_names() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        create(&mut file_system, &["a"], DIRECTORY);
++        for name in ["", ".", "..", "/", "/etc/passwd", "../a", "a/b", "a/"] {
++            for parent in [&[][..], &["a"]] {
++                let mut path = path(parent);
++                path.push(name.to_owned());
++                for kind in [FILE, DIRECTORY] {
++                    assert_eq!(
++                        file_system.get_entry(&path, kind, true),
++                        Err(FileSystemError::InvalidName),
++                        "{name:?}"
++                    );
++                }
++                assert_eq!(
++                    file_system.remove_entry(&path, true),
++                    Err(FileSystemError::InvalidName),
++                    "{name:?}"
++                );
++            }
++            // Such a name can't be part of the way to something else either.
++            assert_eq!(
++                file_system.get_entry(&[name.to_owned(), "b".to_owned()], FILE, true),
++                Err(FileSystemError::NotFound),
++                "{name:?}"
++            );
++        }
++        assert_eq!(children(&file_system, &[]), ["a"]);
++        assert!(files_on_disk(&directory).is_empty());
++    }
++
++    /// Names that are special to an operating system, or to the database, are
++    /// ordinary names, and none of them is used on disk.
++    #[test]
++    fn test_reserved_names_are_not_used_on_disk() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        let long = "a".repeat(100_000);
++        let mut names = [
++            "...",
++            "CON",
++            "NUL",
++            "aux.txt",
++            "trailing. ",
++            "a:stream",
++            "~",
++            "$HOME",
++            "%2e%2e%2f",
++            "nul\0byte",
++            "\r\n",
++            "'; DROP TABLE entries; --",
++            DATABASE_NAME,
++            "tree.sqlite-wal",
++            "\u{202e}txt.exe",
++            "e\u{301}",
++            "\u{e9}",
++            "A",
++            "a",
++            &long,
++        ];
++        for name in names {
++            create(&mut file_system, &[name], FILE);
++        }
++        let on_disk = files_on_disk(&directory);
++        assert_eq!(on_disk.len(), names.len());
++        assert!(
++            on_disk
++                .iter()
++                .all(|name| uuid::Uuid::parse_str(name).is_ok())
++        );
++
++        let mut found = children(&file_system, &[]);
++        found.sort();
++        names.sort();
++        assert_eq!(found, names);
++
++        for name in names {
++            file_system.remove_entry(&path(&[name]), false).unwrap();
++        }
++        assert!(files_on_disk(&directory).is_empty());
++    }
++
++    #[test]
++    fn test_get_entry() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        assert_eq!(file_system.get_entry(&[], DIRECTORY, false), Ok(()));
++        assert_eq!(
++            file_system.get_entry(&path(&["a"]), DIRECTORY, false),
++            Err(FileSystemError::NotFound)
++        );
++        create(&mut file_system, &["a"], DIRECTORY);
++        create(&mut file_system, &["a", "b"], FILE);
++        create(&mut file_system, &["a", "b"], FILE);
++        assert_eq!(
++            file_system.get_entry(&path(&["a"]), FILE, true),
++            Err(FileSystemError::TypeMismatch)
++        );
++        assert_eq!(
++            file_system.get_entry(&path(&["a", "b"]), DIRECTORY, true),
++            Err(FileSystemError::TypeMismatch)
++        );
++        assert_eq!(
++            file_system.get_entry(&path(&["a", "b", "c"]), FILE, true),
++            Err(FileSystemError::NotFound)
++        );
++        assert_eq!(files_on_disk(&directory).len(), 1);
++    }
++
++    #[test]
++    fn test_remove_entry() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        create(&mut file_system, &["a"], DIRECTORY);
++        create(&mut file_system, &["a", "b"], DIRECTORY);
++        create(&mut file_system, &["a", "b", "c"], FILE);
++        create(&mut file_system, &["d"], FILE);
++        assert_eq!(
++            file_system.remove_entry(&path(&["a"]), false),
++            Err(FileSystemError::NotEmpty)
++        );
++        file_system.remove_entry(&path(&["a"]), true).unwrap();
++        assert_eq!(
++            file_system.remove_entry(&path(&["a"]), true),
++            Err(FileSystemError::NotFound)
++        );
++        // What was below it doesn't come back with it.
++        create(&mut file_system, &["a"], DIRECTORY);
++        assert!(children(&file_system, &["a"]).is_empty());
++        assert_eq!(children(&file_system, &[]), ["a", "d"]);
++        assert_eq!(files_on_disk(&directory).len(), 1);
++        assert!(file_system.remove_entry(&[], true).is_err());
++    }
++
++    /// Script can nest directories as deeply as it likes.
++    #[test]
++    fn test_remove_deep_tree() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        let mut names = Vec::new();
++        for _ in 0..1500 {
++            names.push("a");
++            create(&mut file_system, &names, DIRECTORY);
++        }
++        file_system.remove_entry(&path(&["a"]), true).unwrap();
++        assert!(children(&file_system, &[]).is_empty());
++    }
++
++    /// Entries that are added or removed during an iteration don't disturb it.
++    #[test]
++    fn test_iterate_while_changing() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        for name in ["b", "c", "d"] {
++            create(&mut file_system, &[name], FILE);
++        }
++        let next = |file_system: &FileSystem, after| {
++            file_system
++                .next_entry(&[], after)
++                .unwrap()
++                .map(|(name, _)| name)
++        };
++        assert_eq!(next(&file_system, None).as_deref(), Some("b"));
++        file_system.remove_entry(&path(&["b"]), false).unwrap();
++        file_system.remove_entry(&path(&["c"]), false).unwrap();
++        create(&mut file_system, &["a"], DIRECTORY);
++        assert_eq!(next(&file_system, Some("b")).as_deref(), Some("d"));
++        assert_eq!(next(&file_system, Some("d")), None);
++    }
++
++    #[test]
++    fn test_entries_outlive_the_last_client() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        create(&mut file_system, &["a"], FILE);
++        // Left behind by an interrupted write.
++        let (unused, _) = file_system.create_content().unwrap();
++        drop(file_system);
++
++        let mut file_system = open(&directory);
++        file_system
++            .get_entry(&path(&["a"]), FILE, false)
++            .expect("The file should still exist");
++        assert!(!file_system.content_path(unused).exists());
++        assert_eq!(files_on_disk(&directory).len(), 1);
++    }
++
++    /// Each origin gets a directory of its own.
++    #[test]
++    fn test_origins_do_not_share_files() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut engine = SqliteEngine::memory(directory.path().to_owned()).unwrap();
++        let mut first = FileSystem::open(&mut engine, "https://example.com").unwrap();
++        create(&mut first, &["a"], FILE);
++        let second = FileSystem::open(&mut engine, "https://example.com:8443").unwrap();
++        assert_ne!(first.directory, second.directory);
++        assert!(children(&second, &[]).is_empty());
++        drop(first);
++        let first = FileSystem::open(&mut engine, "https://example.com").unwrap();
++        assert_eq!(children(&first, &[]), ["a"]);
++    }
++
++    #[test]
++    fn test_quota() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = FileSystem::open_directory(directory.path().to_owned(), 3).unwrap();
++        assert_eq!(
++            file_system.get_entry(&path(&["long"]), FILE, true),
++            Err(FileSystemError::QuotaExceeded)
++        );
++        create(&mut file_system, &["abc"], FILE);
++        assert_eq!(
++            file_system.get_entry(&path(&["d"]), FILE, true),
++            Err(FileSystemError::QuotaExceeded)
++        );
++    }
++}
+diff --git a/components/storage/client_storage/mod.rs b/components/storage/client_storage/mod.rs
+index d8da6d72ab5814a6ec4fce9bcb99fff8e5a7e65b..9fb23af036b347d1cdcb1dec716204f83e3372e3 100644
+--- a/components/storage/client_storage/mod.rs
++++ b/components/storage/client_storage/mod.rs
+@@ -20,9 +20,11 @@
+ //! The parts of the thread are split into files next to this one:
+ //!
+ //! - `connection.rs`: what the thread keeps for each connection
++//! - `file_system.rs`: the bucket file system of each storage key
+ //! - `origin.rs`: the state shared by all connections of a storage key
+ //! - `storage_manager.rs`: StorageManager requests
+ 
++use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::rc::{Rc, Weak};
+ use std::thread;
+@@ -43,12 +45,14 @@ use storage_traits::client_storage::{
+ use vedro::{ClientStorageError, RegistryEngine, Shed, SqliteEngine};
+ 
+ use self::connection::ClientStorageConnection;
++use self::file_system::handle_file_system_request;
+ use self::origin::OriginState;
+ use self::storage_manager::handle_storage_manager_request;
+ use crate::DataDirectory;
+ use crate::connection::{Acceptor, ConnectionId, DestroyReason};
+ 
+ mod connection;
++mod file_system;
+ mod origin;
+ mod storage_manager;
+ 
+@@ -259,6 +263,10 @@ where
+                     client,
+                 } => self.add_client_storage_connection(storage_key, client),
+                 ClientStorageThreadMessage::Exit(sender) => {
++                    // Close the files kept for clients before replying: the
++                    // storage directory can be deleted right after.
++                    self.client_storage_connections.clear();
++                    self.origins.clear();
+                     let _ = sender.send(());
+                     break;
+                 },
+@@ -292,6 +300,7 @@ where
+         let origin = Rc::new(OriginState {
+             serialized_origin: storage_key.serialize(),
+             storage_key: storage_key.clone(),
++            file_system: RefCell::new(None),
+         });
+         self.origins.insert(storage_key, Rc::downgrade(&origin));
+         origin
+@@ -320,6 +329,11 @@ where
+             return;
+         };
+         let response = match request {
++            Request::FileSystem(request) => Response::FileSystem(handle_file_system_request(
++                &mut self.engine,
++                &connection.origin,
++                request,
++            )),
+             Request::StorageManager(request) => Response::StorageManager(
+                 handle_storage_manager_request(&mut self.engine, &connection.origin, request),
+             ),
+diff --git a/components/storage/client_storage/origin.rs b/components/storage/client_storage/origin.rs
+index ffea03d782f5dc776f5f033feb426a76a7fab6cf..bdfb04ee4ee2c8caa50da2c2616ce5f4ae3a5bb1 100644
+--- a/components/storage/client_storage/origin.rs
++++ b/components/storage/client_storage/origin.rs
+@@ -5,8 +5,12 @@
+ //! The state the client storage thread shares between all connections of a
+ //! storage key.
+ 
++use std::cell::RefCell;
++
+ use storage_traits::client_storage::StorageKey;
+ 
++use super::file_system::FileSystem;
++
+ /// State shared by all connections with the same storage key.
+ ///
+ /// It is created with the first connection for a storage key and dropped with
+@@ -16,4 +20,6 @@ pub(super) struct OriginState {
+     pub(super) storage_key: StorageKey,
+     /// The storage key's origin, serialized the way the registry uses it.
+     pub(super) serialized_origin: String,
++    /// The storage key's bucket file system, opened when it is first used.
++    pub(super) file_system: RefCell<Option<FileSystem>>,
+ }
+diff --git a/components/storage/tests/client_storage.rs b/components/storage/tests/client_storage.rs
+index 66ae9737efa1da8eaaab2d94b102c7ee988b03c6..3b2557b184b7d2aa545316825681c513cf0563b7 100644
+--- a/components/storage/tests/client_storage.rs
++++ b/components/storage/tests/client_storage.rs
+@@ -204,7 +204,7 @@ fn test_repeated_local_obtain_reuses_same_logical_rows() {
+     assert_eq!(local_shed_count, 1);
+     assert_eq!(shelf_count, 1);
+     assert_eq!(bucket_count, 1);
+-    assert_eq!(bottle_count, 4);
++    assert_eq!(bottle_count, 5);
+ }
+ 
+ #[test]
+@@ -358,7 +358,10 @@ fn storage_manager_request(
+ ) -> mpsc::Receiver<Result<StorageManagerResponse, String>> {
+     let (sender, receiver) = mpsc::channel();
+     connection.send_request(Request::StorageManager(request), move |response| {
+-        let _ = sender.send(response.map(|Response::StorageManager(response)| response));
++        let _ = sender.send(response.map(|response| match response {
++            Response::StorageManager(response) => response,
++            Response::FileSystem(_) => panic!("This is not a file system request"),
++        }));
+     });
+     receiver
+ }
+diff --git a/components/vedro/types/lib.rs b/components/vedro/types/lib.rs
+index d8c65e25f5d118e1b2deeb6a2a1aa580126231d2..2cec7ff3b594bbff8f7c33d5e23cb9537df1eaea 100644
+--- a/components/vedro/types/lib.rs
++++ b/components/vedro/types/lib.rs
+@@ -68,6 +68,8 @@ impl FromStr for BucketMode {
+ #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+ pub enum StorageIdentifier {
+     Caches,
++    /// The bucket file system of <https://fs.spec.whatwg.org/#sandboxed-filesystem>.
++    FileSystem,
+     IndexedDB,
+     LocalStorage,
+     ServiceWorkerRegistrations,
+@@ -78,6 +80,7 @@ impl StorageIdentifier {
+     pub fn as_str(&self) -> &str {
+         match self {
+             StorageIdentifier::Caches => "caches",
++            StorageIdentifier::FileSystem => "fileSystem",
+             StorageIdentifier::IndexedDB => "indexeddb",
+             StorageIdentifier::LocalStorage => "localstorage",
+             StorageIdentifier::ServiceWorkerRegistrations => "serviceworkerregistration",
+diff --git a/components/vedro/vedro/registry.rs b/components/vedro/vedro/registry.rs
+index d04dd6f50964ec9073833e5fdfbefa64ef1af638..04ebda4c1c9240e9967d8cf7aedb18e4c40799b2 100644
+--- a/components/vedro/vedro/registry.rs
++++ b/components/vedro/vedro/registry.rs
+@@ -263,6 +263,7 @@ fn create_a_storage_bucket(
+     let registered_endpoints = match storage_type {
+         StorageType::Local => vec![
+             StorageIdentifier::Caches,
++            StorageIdentifier::FileSystem,
+             StorageIdentifier::IndexedDB,
+             StorageIdentifier::LocalStorage,
+             StorageIdentifier::ServiceWorkerRegistrations,

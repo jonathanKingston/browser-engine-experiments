@@ -1,0 +1,1260 @@
+Subject: [PATCH] servo: Add FileSystemFileHandle.createWritable()
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c14947ee1f33f8616843fec4de818110339310e2..164a3077568a1d28147d00c96184940d87b8200f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10507,6 +10507,7 @@ version = "0.9.0"
+ dependencies = [
+  "malloc_size_of_derive",
+  "serde",
++ "serde_bytes",
+  "servo-base",
+  "servo-embedder-traits",
+  "servo-malloc-size-of",
+diff --git a/components/script/dom/filesystem/filesystemfilehandle.rs b/components/script/dom/filesystem/filesystemfilehandle.rs
+index fce244ebec2bc1d12de410531f2a7fcf25a1d5c9..1aa3949ae1a738c4e5d23ef8bf76924d792bf8b7 100644
+--- a/components/script/dom/filesystem/filesystemfilehandle.rs
++++ b/components/script/dom/filesystem/filesystemfilehandle.rs
+@@ -9,12 +9,15 @@ use storage_traits::client_storage::connection::{
+     FileSystemEntryKind, FileSystemPath, FileSystemRequest, FileSystemResponse,
+ };
+ 
+-use crate::dom::bindings::codegen::Bindings::FileSystemFileHandleBinding::FileSystemFileHandleMethods;
++use crate::dom::bindings::codegen::Bindings::FileSystemFileHandleBinding::{
++    FileSystemCreateWritableOptions, FileSystemFileHandleMethods,
++};
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::file::File;
+ use crate::dom::filesystemhandle::FileSystemHandle;
++use crate::dom::filesystemwritablefilestream::FileSystemWritableFileStream;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::RootedPromise;
+ 
+@@ -55,4 +58,24 @@ impl FileSystemFileHandleMethods<crate::DomTypeHolder> for FileSystemFileHandle
+                 }
+             })
+     }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable>
++    fn CreateWritable(
++        &self,
++        cx: &mut JSContext,
++        options: &FileSystemCreateWritableOptions,
++    ) -> RootedPromise {
++        let request = FileSystemRequest::CreateWritable {
++            path: self.handle.path().clone(),
++            keep_existing_data: options.keepExistingData,
++        };
++        let this = Trusted::new(self);
++        self.global()
++            .request_file_system(cx, request, move |cx, promise, response| {
++                if let FileSystemResponse::Opened(file) = response {
++                    let stream = FileSystemWritableFileStream::new(cx, &this.root().global(), file);
++                    promise.resolve_native(cx, &stream);
++                }
++            })
++    }
+ }
+diff --git a/components/script/dom/filesystem/filesystemhandle.rs b/components/script/dom/filesystem/filesystemhandle.rs
+index 1f3a3ac894bdb799de566aded892de4900219634..c030be6c49bea8d2c3ff3d5b32cca4b92aa1c653 100644
+--- a/components/script/dom/filesystem/filesystemhandle.rs
++++ b/components/script/dom/filesystem/filesystemhandle.rs
+@@ -110,6 +110,12 @@ pub(crate) fn file_system_error_to_dom_error(error: FileSystemError) -> Error {
+         FileSystemError::InvalidName => {
+             Error::Type(c"The name is not a valid file name".to_owned())
+         },
++        FileSystemError::InvalidState => {
++            Error::InvalidState(Some("The file is not open".to_owned()))
++        },
++        FileSystemError::Locked => {
++            Error::NoModificationAllowed(Some("The file is in use".to_owned()))
++        },
+         FileSystemError::NotEmpty => {
+             Error::InvalidModification(Some("The directory is not empty".to_owned()))
+         },
+diff --git a/components/script/dom/filesystem/filesystemwritablefilestream.rs b/components/script/dom/filesystem/filesystemwritablefilestream.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d0d756e9d98228dce7cec1888cc7fe578b95432
+--- /dev/null
++++ b/components/script/dom/filesystem/filesystemwritablefilestream.rs
+@@ -0,0 +1,299 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::conversions::{ConversionResult, FromJSValConvertible, ToJSValConvertible};
++use js::jsval::UndefinedValue;
++use js::realm::CurrentRealm;
++use js::rust::HandleValue as SafeHandleValue;
++use script_bindings::inheritance::Castable;
++use script_bindings::reflector::reflect_dom_object;
++use storage_traits::client_storage::connection::{FileSystemRequest, OpenFileId};
++
++use crate::dom::bindings::codegen::Bindings::FileSystemWritableFileStreamBinding::{
++    FileSystemWritableFileStreamMethods, WriteCommandType, WriteParams,
++};
++use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
++use crate::dom::bindings::codegen::UnionTypes::{
++    ArrayBufferViewOrArrayBufferOrBlobOrUSVString as WriteData,
++    ArrayBufferViewOrArrayBufferOrBlobOrUSVStringOrWriteParams as WriteChunk,
++};
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::blob::Blob;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::stream::countqueuingstrategy::extract_size_algorithm;
++use crate::dom::stream::writablestream::WritableStream;
++use crate::dom::stream::writablestreamdefaultcontroller::{
++    UnderlyingSinkTypeRef, WritableStreamDefaultController,
++};
++
++/// <https://fs.spec.whatwg.org/#filesystemwritablefilestream>
++#[dom_struct]
++pub(crate) struct FileSystemWritableFileStream {
++    writable_stream: WritableStream,
++    /// The stream's buffer, which the storage thread keeps, along with the
++    /// stream's seek offset.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Defined in storage_traits"]
++    file: OpenFileId,
++}
++
++impl FileSystemWritableFileStream {
++    /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream>
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        file: OpenFileId,
++    ) -> DomRoot<FileSystemWritableFileStream> {
++        let stream = reflect_dom_object(
++            cx,
++            Box::new(FileSystemWritableFileStream {
++                writable_stream: WritableStream::new_inherited(),
++                file,
++            }),
++            global,
++        );
++
++        // Let highWaterMark be 1.
++        // Let sizeAlgorithm be an algorithm that returns 1.
++        let size_algorithm = extract_size_algorithm(cx, &QueuingStrategy::default());
++
++        // Set up stream with writeAlgorithm, closeAlgorithm, abortAlgorithm, highWaterMark, and
++        // sizeAlgorithm.
++        let controller = WritableStreamDefaultController::new(
++            cx,
++            global,
++            UnderlyingSinkTypeRef::File(&stream),
++            1.0,
++            size_algorithm,
++        );
++        controller
++            .setup(cx, global, stream.upcast())
++            .expect("The start algorithm of a file stream cannot fail");
++        stream
++    }
++
++    fn request(&self, cx: &mut JSContext, request: FileSystemRequest) -> RootedPromise {
++        self.global()
++            .request_file_system(cx, request, |cx, promise, _| {
++                promise.resolve_native(cx, &());
++            })
++    }
++
++    /// <https://fs.spec.whatwg.org/#write-a-chunk>
++    pub(crate) fn write_algorithm(
++        &self,
++        cx: &mut JSContext,
++        chunk: SafeHandleValue,
++    ) -> RootedPromise {
++        self.write_chunk(cx, chunk).unwrap_or_else(|error| {
++            self.discard();
++            let promise = Promise::new(cx, &self.global());
++            promise.reject_error(cx, error);
++            promise
++        })
++    }
++
++    fn write_chunk(&self, cx: &mut JSContext, chunk: SafeHandleValue) -> Fallible<RootedPromise> {
++        // Let input be the result of converting chunk to a FileSystemWriteChunkType. If this
++        // throws an exception, then return a promise rejected with that exception.
++        let input = match WriteChunk::from_jsval(cx, chunk, ()) {
++            Ok(ConversionResult::Success(input)) => input,
++            Ok(ConversionResult::Failure(error)) => return Err(Error::Type(error.into_owned())),
++            Err(()) => return Err(Error::JSFailed),
++        };
++
++        // Let command be input["type"] if input is a dictionary; otherwise "write".
++        let params = match input {
++            WriteChunk::WriteParams(params) => params,
++            WriteChunk::ArrayBufferView(view) => {
++                let data = view.to_vec().unwrap_or_default();
++                return Ok(self.write_bytes(cx, None, data));
++            },
++            WriteChunk::ArrayBuffer(buffer) => {
++                let data = buffer.to_vec().unwrap_or_default();
++                return Ok(self.write_bytes(cx, None, data));
++            },
++            WriteChunk::USVString(string) => {
++                return Ok(self.write_bytes(cx, None, string.0.into_bytes()));
++            },
++            WriteChunk::Blob(blob) => return Ok(self.write_blob(cx, None, &blob)),
++        };
++
++        match params.type_ {
++            // If command is "write":
++            WriteCommandType::Write => {
++                let position = params.position.flatten();
++                match &params.data {
++                    // If input is a dictionary and input["data"] does not exist, reject p with a
++                    // "SyntaxError".
++                    None => Err(Error::Syntax(Some("There is no data to write".to_owned()))),
++                    // If data is null, reject p with a TypeError.
++                    Some(None) => Err(Error::Type(c"The data to write is null".to_owned())),
++                    Some(Some(WriteData::ArrayBufferView(view))) => {
++                        Ok(self.write_bytes(cx, position, view.to_vec().unwrap_or_default()))
++                    },
++                    Some(Some(WriteData::ArrayBuffer(buffer))) => {
++                        Ok(self.write_bytes(cx, position, buffer.to_vec().unwrap_or_default()))
++                    },
++                    Some(Some(WriteData::USVString(string))) => {
++                        Ok(self.write_bytes(cx, position, string.0.as_bytes().to_vec()))
++                    },
++                    Some(Some(WriteData::Blob(blob))) => Ok(self.write_blob(cx, position, blob)),
++                }
++            },
++            // Otherwise, if command is "seek":
++            WriteCommandType::Seek => {
++                // If input["position"] does not exist, reject p with a "SyntaxError".
++                let position = params.position.flatten().ok_or_else(|| {
++                    Error::Syntax(Some("There is no position to seek to".to_owned()))
++                })?;
++                Ok(self.request(
++                    cx,
++                    FileSystemRequest::Seek {
++                        file: self.file,
++                        position,
++                    },
++                ))
++            },
++            // Otherwise, if command is "truncate":
++            WriteCommandType::Truncate => {
++                // If input["size"] does not exist, reject p with a "SyntaxError".
++                let size = params.size.flatten().ok_or_else(|| {
++                    Error::Syntax(Some("There is no size to truncate to".to_owned()))
++                })?;
++                Ok(self.request(
++                    cx,
++                    FileSystemRequest::Truncate {
++                        file: self.file,
++                        size,
++                    },
++                ))
++            },
++        }
++    }
++
++    fn write_bytes(
++        &self,
++        cx: &mut JSContext,
++        position: Option<u64>,
++        data: Vec<u8>,
++    ) -> RootedPromise {
++        self.request(
++            cx,
++            FileSystemRequest::Write {
++                file: self.file,
++                position,
++                data,
++            },
++        )
++    }
++
++    fn write_blob(&self, cx: &mut JSContext, position: Option<u64>, blob: &Blob) -> RootedPromise {
++        let promise = Promise::new(cx, &self.global());
++        let this = Trusted::new(self);
++        blob.global().read_file_async(
++            blob.get_blob_url_id(),
++            &promise,
++            Box::new(move |cx, promise, data| {
++                let this = this.root();
++                match data {
++                    Ok(data) => {
++                        let written = this.write_bytes(cx, position, data);
++                        promise.resolve_native(cx, &written);
++                    },
++                    // If this throws an exception, reject p with a "NotFoundError".
++                    Err(_) => {
++                        this.discard();
++                        promise.reject_error(
++                            cx,
++                            Error::NotFound(Some("The blob could not be read".to_owned())),
++                        );
++                    },
++                }
++            }),
++        );
++        promise
++    }
++
++    /// Releases the lock on the file after an error. There is nobody to tell if
++    /// that fails.
++    fn discard(&self) {
++        self.global()
++            .send_file_system_request(FileSystemRequest::Abort(self.file), |_| {});
++    }
++
++    /// The `closeAlgorithm` of
++    /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream>
++    pub(crate) fn close_algorithm(&self, cx: &mut JSContext) -> RootedPromise {
++        self.request(cx, FileSystemRequest::Close(self.file))
++    }
++
++    /// The `abortAlgorithm` of
++    /// <https://fs.spec.whatwg.org/#create-a-new-filesystemwritablefilestream>
++    pub(crate) fn abort_algorithm(&self, cx: &mut JSContext) -> RootedPromise {
++        self.request(cx, FileSystemRequest::Abort(self.file))
++    }
++
++    /// Writes `chunk` with a writer that is released right away.
++    fn write_with_new_writer(&self, cx: &mut CurrentRealm, chunk: WriteChunk) -> RootedPromise {
++        let global = self.global();
++        rooted!(&in(cx) let mut value = UndefinedValue());
++        chunk.to_jsval(cx, value.handle_mut());
++
++        // Let writer be the result of getting a writer for this.
++        let writer = match self
++            .upcast::<WritableStream>()
++            .aquire_default_writer(cx, &global)
++        {
++            Ok(writer) => writer,
++            Err(error) => {
++                let promise = Promise::new_in_realm(cx);
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
++        // Let result be the result of writing a chunk to writer.
++        let result = writer.write(cx, &global, value.handle());
++        // Release writer.
++        writer.release(cx, &global);
++        // Return result.
++        result
++    }
++}
++
++impl FileSystemWritableFileStreamMethods<crate::DomTypeHolder> for FileSystemWritableFileStream {
++    /// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-write>
++    fn Write(&self, cx: &mut CurrentRealm, data: WriteChunk) -> RootedPromise {
++        self.write_with_new_writer(cx, data)
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-seek>
++    fn Seek(&self, cx: &mut CurrentRealm, position: u64) -> RootedPromise {
++        let params = RootedTraceableBox::new(WriteParams {
++            type_: WriteCommandType::Seek,
++            position: Some(Some(position)),
++            size: None,
++            data: None,
++        });
++        self.write_with_new_writer(cx, WriteChunk::WriteParams(params))
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemwritablefilestream-truncate>
++    fn Truncate(&self, cx: &mut CurrentRealm, size: u64) -> RootedPromise {
++        let params = RootedTraceableBox::new(WriteParams {
++            type_: WriteCommandType::Truncate,
++            position: None,
++            size: Some(Some(size)),
++            data: None,
++        });
++        self.write_with_new_writer(cx, WriteChunk::WriteParams(params))
++    }
++}
+diff --git a/components/script/dom/filesystem/mod.rs b/components/script/dom/filesystem/mod.rs
+index d80466234890b8a71368d02c36bac511aedbf1bf..142982a1a16130da34f264ab7a54bc334aa555c7 100644
+--- a/components/script/dom/filesystem/mod.rs
++++ b/components/script/dom/filesystem/mod.rs
+@@ -13,4 +13,5 @@ pub(crate) mod filesystementry;
+ pub(crate) mod filesystemfileentry;
+ pub(crate) mod filesystemfilehandle;
+ pub(crate) mod filesystemhandle;
++pub(crate) mod filesystemwritablefilestream;
+ pub(crate) mod path;
+diff --git a/components/script/dom/stream/writablestreamdefaultcontroller.rs b/components/script/dom/stream/writablestreamdefaultcontroller.rs
+index 6629437a880006e3508d54c3b95e6ab6174a9d8a..2b34fe37cbc6795cbbe92647ce27bdc94260da58 100644
+--- a/components/script/dom/stream/writablestreamdefaultcontroller.rs
++++ b/components/script/dom/stream/writablestreamdefaultcontroller.rs
+@@ -25,6 +25,7 @@ use crate::dom::bindings::codegen::Bindings::WritableStreamDefaultControllerBind
+ use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
++use crate::dom::filesystemwritablefilestream::FileSystemWritableFileStream;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::messageport::MessagePort;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+@@ -299,6 +300,8 @@ pub enum UnderlyingSinkType {
+     WebTransportDatagrams(Dom<WebTransportDatagramsWritable>),
+     /// The data sent on a stream of a WebTransport session.
+     WebTransportSendStream(Dom<WebTransportSendStream>),
++    /// Algorithms writing to a file are implemented in Rust.
++    File(Dom<FileSystemWritableFileStream>),
+ }
+ 
+ /// The type of sink algorithms we are using.
+@@ -328,6 +331,8 @@ pub(crate) enum UnderlyingSinkTypeRef<'a> {
+     WebTransportDatagrams(&'a WebTransportDatagramsWritable),
+     /// The data sent on a stream of a WebTransport session.
+     WebTransportSendStream(&'a WebTransportSendStream),
++    /// Algorithms writing to a file are implemented in Rust.
++    File(&'a FileSystemWritableFileStream),
+ }
+ 
+ impl<'a> UnderlyingSinkTypeRef<'a> {
+@@ -376,6 +381,7 @@ impl From<UnderlyingSinkTypeRef<'_>> for UnderlyingSinkType {
+             UnderlyingSinkTypeRef::WebTransportSendStream(stream) => {
+                 UnderlyingSinkType::WebTransportSendStream(Dom::from_ref(stream))
+             },
++            UnderlyingSinkTypeRef::File(stream) => UnderlyingSinkType::File(Dom::from_ref(stream)),
+         }
+     }
+ }
+@@ -493,7 +499,7 @@ impl WritableStreamDefaultController {
+             } => {
+                 backpressure_promise.borrow_mut().take();
+             },
+-            UnderlyingSinkType::Transform(_, _) => {
++            UnderlyingSinkType::Transform(_, _) | UnderlyingSinkType::File(_) => {
+                 return;
+             },
+             UnderlyingSinkType::WebTransportDatagrams(_) |
+@@ -615,7 +621,8 @@ impl WritableStreamDefaultController {
+             },
+             UnderlyingSinkType::Transfer { .. } |
+             UnderlyingSinkType::WebTransportDatagrams(_) |
+-            UnderlyingSinkType::WebTransportSendStream(_) => {
++            UnderlyingSinkType::WebTransportSendStream(_) |
++            UnderlyingSinkType::File(_) => {
+                 // Let startAlgorithm be an algorithm that returns undefined.
+                 Ok(Promise::new_resolved(cx, global, ()))
+             },
+@@ -690,6 +697,7 @@ impl WritableStreamDefaultController {
+             UnderlyingSinkType::WebTransportSendStream(stream) => {
+                 stream.abort_algorithm(cx, reason)
+             },
++            UnderlyingSinkType::File(stream) => stream.abort_algorithm(cx),
+         };
+ 
+         // Perform ! WritableStreamDefaultControllerClearAlgorithms(controller).
+@@ -776,6 +784,7 @@ impl WritableStreamDefaultController {
+             },
+             UnderlyingSinkType::WebTransportDatagrams(stream) => stream.write_algorithm(cx, chunk),
+             UnderlyingSinkType::WebTransportSendStream(stream) => stream.write_algorithm(cx, chunk),
++            UnderlyingSinkType::File(stream) => stream.write_algorithm(cx, chunk),
+         }
+     }
+ 
+@@ -825,6 +834,7 @@ impl WritableStreamDefaultController {
+             },
+             UnderlyingSinkType::WebTransportDatagrams(_) => Promise::new_resolved(cx, global, ()),
+             UnderlyingSinkType::WebTransportSendStream(stream) => stream.close_algorithm(cx),
++            UnderlyingSinkType::File(stream) => stream.close_algorithm(cx),
+         }
+     }
+ 
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 566df6639e824748f338152ae600c434c150731b..6617252c16b911a4fad34caa8a6e4a4a9890bdf5 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -703,13 +703,17 @@ DOMInterfaces = {
+ },
+ 
+ 'FileSystemFileHandle': {
+-    'cx': ['GetFile'],
++    'cx': ['CreateWritable', 'GetFile'],
+ },
+ 
+ 'FileSystemHandle': {
+     'cx': ['IsSameEntry'],
+ },
+ 
++'FileSystemWritableFileStream': {
++    'realm': ['Seek', 'Truncate', 'Write'],
++},
++
+ 'FileReader': {
+     'cx': ['Abort', 'ReadAsArrayBuffer', 'ReadAsBinaryString', 'ReadAsDataURL', 'ReadAsText'],
+ },
+diff --git a/components/script_bindings/webidls/FileSystemFileHandle.webidl b/components/script_bindings/webidls/FileSystemFileHandle.webidl
+index 0334d6c9ede8be4ba14c1643375f5129384abf3c..752fe9279e3b580d1874712022ec28c7a75aae74 100644
+--- a/components/script_bindings/webidls/FileSystemFileHandle.webidl
++++ b/components/script_bindings/webidls/FileSystemFileHandle.webidl
+@@ -4,8 +4,14 @@
+ 
+ // https://fs.spec.whatwg.org/#api-filesystemfilehandle
+ 
++dictionary FileSystemCreateWritableOptions {
++  boolean keepExistingData = false;
++};
++
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_origin_private_file_system_enabled"]
+ interface FileSystemFileHandle : FileSystemHandle {
+   [NewObject]
+   Promise<File> getFile();
++  [NewObject]
++  Promise<FileSystemWritableFileStream> createWritable(optional FileSystemCreateWritableOptions options = {});
+ };
+diff --git a/components/script_bindings/webidls/FileSystemWritableFileStream.webidl b/components/script_bindings/webidls/FileSystemWritableFileStream.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..68b5add7319743c22faa273d1a03cf9554f2b479
+--- /dev/null
++++ b/components/script_bindings/webidls/FileSystemWritableFileStream.webidl
+@@ -0,0 +1,30 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://fs.spec.whatwg.org/#api-filesystemwritablefilestream
++
++enum WriteCommandType {
++  "write",
++  "seek",
++  "truncate",
++};
++
++dictionary WriteParams {
++  required WriteCommandType type;
++  unsigned long long? size;
++  unsigned long long? position;
++  (BufferSource or Blob or USVString)? data;
++};
++
++typedef (BufferSource or Blob or USVString or WriteParams) FileSystemWriteChunkType;
++
++[Exposed=(Window,Worker), SecureContext, Pref="dom_origin_private_file_system_enabled"]
++interface FileSystemWritableFileStream : WritableStream {
++  [NewObject]
++  Promise<undefined> write(FileSystemWriteChunkType data);
++  [NewObject]
++  Promise<undefined> seek(unsigned long long position);
++  [NewObject]
++  Promise<undefined> truncate(unsigned long long size);
++};
+diff --git a/components/shared/storage/Cargo.toml b/components/shared/storage/Cargo.toml
+index 282991108735b11d9a945485e0f7b86a2180190a..80e62e7196d4edb1ed1e12605fd869ec344d434c 100644
+--- a/components/shared/storage/Cargo.toml
++++ b/components/shared/storage/Cargo.toml
+@@ -20,6 +20,7 @@ malloc_size_of_derive = { workspace = true }
+ net_traits = { workspace = true }
+ profile_traits = { workspace = true }
+ serde = { workspace = true }
++serde_bytes = { workspace = true }
+ servo-base = { workspace = true }
+ servo-url = { workspace = true }
+ uuid = { workspace = true, features = ["serde"] }
+diff --git a/components/shared/storage/client_storage/connection.rs b/components/shared/storage/client_storage/connection.rs
+index f4e48cca29c9cb5ecafbe0560969c5f067a4fac8..88b515b6abbea435e3e1cbe1df9fec92bc534d70 100644
+--- a/components/shared/storage/client_storage/connection.rs
++++ b/components/shared/storage/client_storage/connection.rs
+@@ -73,6 +73,11 @@ pub enum FileSystemEntryKind {
+     Directory,
+ }
+ 
++/// Identifies a file that a client has open. Only valid on the connection that
++/// opened it.
++#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
++pub struct OpenFileId(pub u64);
++
+ /// Requests for the [bucket file system] of the connection's storage key.
+ ///
+ /// [bucket file system]: https://fs.spec.whatwg.org/#sandboxed-filesystem
+@@ -86,7 +91,9 @@ pub enum FileSystemRequest {
+         create: bool,
+     },
+     /// Makes the file at `path` readable by the client, as a `File`.
+-    GetFile { path: FileSystemPath },
++    GetFile {
++        path: FileSystemPath,
++    },
+     /// Finds the child of `directory` whose name follows `after`, or the first
+     /// one.
+     NextEntry {
+@@ -97,12 +104,40 @@ pub enum FileSystemRequest {
+         path: FileSystemPath,
+         recursive: bool,
+     },
++    /// Opens a copy of the file at `path` that replaces it when it is closed.
++    /// The copy starts out empty unless `keep_existing_data` is set.
++    CreateWritable {
++        path: FileSystemPath,
++        keep_existing_data: bool,
++    },
++    /// Writes `data` at `position`, or at the file's cursor, and moves the
++    /// cursor to the end of it.
++    Write {
++        file: OpenFileId,
++        position: Option<u64>,
++        #[serde(with = "serde_bytes")]
++        data: Vec<u8>,
++    },
++    /// Moves the file's cursor.
++    Seek {
++        file: OpenFileId,
++        position: u64,
++    },
++    Truncate {
++        file: OpenFileId,
++        size: u64,
++    },
++    /// Closes the file and keeps what was written.
++    Close(OpenFileId),
++    /// Closes the file and discards what was written.
++    Abort(OpenFileId),
+ }
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+ pub enum FileSystemResponse {
+     Done,
+     File(SelectedFile),
++    Opened(OpenFileId),
+     /// The name and kind of the next child, or `None` after the last one.
+     NextEntry(Option<(String, FileSystemEntryKind)>),
+ }
+@@ -113,6 +148,10 @@ pub enum FileSystemError {
+     ///
+     /// [valid file name]: https://fs.spec.whatwg.org/#valid-file-name
+     InvalidName,
++    /// The file is not open.
++    InvalidState,
++    /// The entry, or one below it, is in use.
++    Locked,
+     /// The directory still has children.
+     NotEmpty,
+     NotFound,
+diff --git a/components/storage/client_storage/connection.rs b/components/storage/client_storage/connection.rs
+index 2c37e3eb1a44a2c1de36e19bab9308060f3fb76d..91f5ad0257b6f54a3dc498342b40de28cf0140cc 100644
+--- a/components/storage/client_storage/connection.rs
++++ b/components/storage/client_storage/connection.rs
+@@ -11,7 +11,7 @@ use servo_base::generic_channel::GenericCallback;
+ use storage_traits::client_storage::connection::ToClient;
+ 
+ use super::origin::OriginState;
+-use crate::connection::DestroyReason;
++use crate::connection::{ConnectionId, DestroyReason};
+ 
+ /// The client storage thread's end of a connection: what it keeps for the
+ /// connection. The client's end is
+@@ -27,10 +27,13 @@ pub(super) struct ClientStorageConnection {
+ impl ClientStorageConnection {
+     /// Releases everything kept for the connection.
+     ///
+-    /// Nothing kept for a connection needs more than being dropped yet. Things
+-    /// that do, such as IndexedDB transactions that have to be rolled back when
+-    /// the client is gone, are released here, after the things they contain.
+-    pub(super) fn destroy(self, reason: DestroyReason) {
++    /// Things that need more than being dropped, such as IndexedDB transactions
++    /// that have to be rolled back when the client is gone, are released here,
++    /// after the things they contain.
++    pub(super) fn destroy(self, id: ConnectionId, reason: DestroyReason) {
+         debug!("Destroying a client storage connection ({reason:?})");
++        if let Some(file_system) = &mut *self.origin.file_system.borrow_mut() {
++            file_system.close_files_of(id);
++        }
+     }
+ }
+diff --git a/components/storage/client_storage/file_system.rs b/components/storage/client_storage/file_system.rs
+index 4d17ce5055fa5319fc4d232728a0a6e0df05c363..b3b17ae8b7f4c20d5486f9528df1cfdb3cc38aa7 100644
+--- a/components/storage/client_storage/file_system.rs
++++ b/components/storage/client_storage/file_system.rs
+@@ -13,21 +13,22 @@
+ //! contain.
+ 
+ use std::fs::{self, File};
+-use std::io;
++use std::io::{self, Seek, SeekFrom, Write};
+ use std::path::PathBuf;
+ 
+ use log::warn;
+ use net_traits::filemanager_thread::FileRegistry;
+ use rusqlite::{Connection, OptionalExtension, params};
+-use rustc_hash::FxHashSet;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use storage_traits::client_storage::StorageIdentifier;
+ use storage_traits::client_storage::connection::{
+-    FileSystemEntryKind, FileSystemError, FileSystemRequest, FileSystemResponse,
++    FileSystemEntryKind, FileSystemError, FileSystemRequest, FileSystemResponse, OpenFileId,
+ };
+ use uuid::Uuid;
+ use vedro::{RegistryEngine, Shed};
+ 
+ use super::origin::OriginState;
++use crate::connection::ConnectionId;
+ use crate::shared::{DB_INIT_PRAGMAS, DB_PRAGMAS, is_sqlite_disk_full_error};
+ 
+ const DATABASE_NAME: &str = "tree.sqlite";
+@@ -82,6 +83,27 @@ impl Entry {
+     }
+ }
+ 
++/// <https://fs.spec.whatwg.org/#file-entry-lock>
++///
++/// A file without a lock is not in use.
++enum Lock {
++    /// The number of writable streams that use the file.
++    Shared(usize),
++}
++
++/// A file that a client writes to.
++struct OpenFile {
++    /// The connection of the client.
++    connection: ConnectionId,
++    /// The entry that is locked.
++    entry: i64,
++    content: Uuid,
++    file: File,
++    size: u64,
++    /// Where the next read or write starts, unless it says otherwise.
++    cursor: u64,
++}
++
+ /// The bucket file system of a storage key.
+ pub(super) struct FileSystem {
+     connection: Connection,
+@@ -89,6 +111,9 @@ pub(super) struct FileSystem {
+     directory: PathBuf,
+     /// How many more bytes fit in the storage key's quota.
+     available: u64,
++    locks: FxHashMap<i64, Lock>,
++    open_files: FxHashMap<OpenFileId, OpenFile>,
++    next_file_id: u64,
+ }
+ 
+ impl FileSystem {
+@@ -125,6 +150,9 @@ impl FileSystem {
+             connection,
+             directory,
+             available,
++            locks: Default::default(),
++            open_files: Default::default(),
++            next_file_id: 0,
+         };
+         file_system.delete_unused_contents()?;
+         Ok(file_system)
+@@ -311,19 +339,25 @@ impl FileSystem {
+         // If no child has that name, reject result with a "NotFoundError".
+         let entry = self.child(parent, name)?.ok_or(FileSystemError::NotFound)?;
+ 
+-        // If child is a directory entry, its children are not empty and options["recursive"] is
+-        // false, reject result with an "InvalidModificationError".
++        // If the entry, or one below it, can't be locked, reject result with a
++        // "NoModificationAllowedError".
+         let mut statement = self
+             .connection
+             .prepare_cached(&format!(
+-                "{SUBTREE} SELECT content FROM entries WHERE id IN subtree;"
++                "{SUBTREE} SELECT id, content FROM entries WHERE id IN subtree;"
+             ))
+             .map_err(database_error)?;
+-        let contents = statement
+-            .query_map([entry.id], |row| row.get(0))
+-            .and_then(Iterator::collect::<Result<Vec<Option<Uuid>>, _>>)
++        let entries = statement
++            .query_map([entry.id], |row| Ok((row.get(0)?, row.get(1)?)))
++            .and_then(Iterator::collect::<Result<Vec<(i64, Option<Uuid>)>, _>>)
+             .map_err(database_error)?;
+-        if !recursive && contents.len() > 1 {
++        if entries.iter().any(|(id, _)| self.locks.contains_key(id)) {
++            return Err(FileSystemError::Locked);
++        }
++
++        // If child is a directory entry, its children are not empty and options["recursive"] is
++        // false, reject result with an "InvalidModificationError".
++        if !recursive && entries.len() > 1 {
+             return Err(FileSystemError::NotEmpty);
+         }
+ 
+@@ -335,19 +369,216 @@ impl FileSystem {
+             )
+             .map_err(database_error)?;
+         drop(statement);
+-        for content in contents.into_iter().flatten() {
+-            self.available +=
+-                fs::metadata(self.content_path(content)).map_or(0, |metadata| metadata.len());
+-            self.delete_content(content);
++        for content in entries.into_iter().filter_map(|(_, content)| content) {
++            self.free_content(content);
++        }
++        Ok(())
++    }
++
++    /// Deletes contents that count towards the quota.
++    fn free_content(&mut self, content: Uuid) {
++        self.available +=
++            fs::metadata(self.content_path(content)).map_or(0, |metadata| metadata.len());
++        self.delete_content(content);
++    }
++
++    /// Copies contents into `file` and returns their size.
++    fn copy_content(&mut self, content: Uuid, file: &mut File) -> Result<u64, FileSystemError> {
++        let mut content = File::open(self.content_path(content)).map_err(io_error)?;
++        let size = content.metadata().map_err(io_error)?.len();
++        self.reserve(size)?;
++        io::copy(&mut content, file).map_err(|error| {
++            self.available += size;
++            io_error(error)
++        })
++    }
++
++    /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-createwritable>
++    fn create_writable(
++        &mut self,
++        connection: ConnectionId,
++        path: &[String],
++        keep_existing_data: bool,
++    ) -> Result<OpenFileId, FileSystemError> {
++        let (entry, old_content) = self.file(path)?;
++        let (content, mut file) = self.create_content()?;
++        let mut size = 0;
++        if keep_existing_data {
++            // Set stream’s buffer to a copy of entry’s binary data.
++            match self.copy_content(old_content, &mut file) {
++                Ok(copied) => size = copied,
++                Err(error) => {
++                    self.delete_content(content);
++                    return Err(error);
++                },
++            }
++        }
++        // Take a "shared" lock on entry.
++        match self.locks.entry(entry).or_insert(Lock::Shared(0)) {
++            Lock::Shared(count) => *count += 1,
++        }
++        let id = OpenFileId(self.next_file_id);
++        self.next_file_id += 1;
++        self.open_files.insert(
++            id,
++            OpenFile {
++                connection,
++                entry,
++                content,
++                file,
++                size,
++                cursor: 0,
++            },
++        );
++        Ok(id)
++    }
++
++    /// Returns a file that `connection` opened.
++    fn open_file(
++        &mut self,
++        connection: ConnectionId,
++        id: OpenFileId,
++    ) -> Result<&mut OpenFile, FileSystemError> {
++        self.open_files
++            .get_mut(&id)
++            .filter(|file| file.connection == connection)
++            .ok_or(FileSystemError::InvalidState)
++    }
++
++    /// <https://fs.spec.whatwg.org/#write-a-chunk>
++    fn write(
++        &mut self,
++        connection: ConnectionId,
++        id: OpenFileId,
++        position: Option<u64>,
++        data: &[u8],
++    ) -> Result<(), FileSystemError> {
++        let file = self.open_file(connection, id)?;
++        let position = position.unwrap_or(file.cursor);
++        let end = position
++            .checked_add(data.len() as u64)
++            .ok_or(FileSystemError::QuotaExceeded)?;
++        if !data.is_empty() {
++            if end > file.size {
++                self.resize(connection, id, end)?;
++            }
++            let file = self.open_file(connection, id)?;
++            file.file
++                .seek(SeekFrom::Start(position))
++                .and_then(|_| file.file.write_all(data))
++                .map_err(io_error)?;
++        }
++        self.open_file(connection, id)?.cursor = end;
++        Ok(())
++    }
++
++    /// Changes the size of a file. New bytes are zero.
++    fn resize(
++        &mut self,
++        connection: ConnectionId,
++        id: OpenFileId,
++        size: u64,
++    ) -> Result<(), FileSystemError> {
++        let old_size = self.open_file(connection, id)?.size;
++        // If the new size would exceed the storage quota, reject p with a "QuotaExceededError".
++        self.reserve(size.saturating_sub(old_size))?;
++        let file = self.open_file(connection, id)?;
++        if let Err(error) = file.file.set_len(size) {
++            self.available += size.saturating_sub(old_size);
++            return Err(io_error(error));
+         }
++        file.size = size;
++        self.available += old_size.saturating_sub(size);
+         Ok(())
+     }
++
++    fn truncate(
++        &mut self,
++        connection: ConnectionId,
++        id: OpenFileId,
++        size: u64,
++    ) -> Result<(), FileSystemError> {
++        self.resize(connection, id, size)?;
++        // If the cursor is past the new end, set it to the new size.
++        let file = self.open_file(connection, id)?;
++        file.cursor = file.cursor.min(size);
++        Ok(())
++    }
++
++    /// Stops using a file, and keeps the changes to it if `commit` is set.
++    fn close(
++        &mut self,
++        connection: ConnectionId,
++        id: OpenFileId,
++        commit: bool,
++    ) -> Result<(), FileSystemError> {
++        self.open_file(connection, id)?;
++        let Some(file) = self.open_files.remove(&id) else {
++            return Err(FileSystemError::InvalidState);
++        };
++        // Release the lock on the entry.
++        if let Some(Lock::Shared(count)) = self.locks.get_mut(&file.entry) {
++            *count -= 1;
++            if *count == 0 {
++                self.locks.remove(&file.entry);
++            }
++        }
++        // The entry can't have been removed, because it was locked.
++        let result = if commit {
++            self.replace_content(&file)
++        } else {
++            Ok(file.content)
++        };
++        self.free_content(*result.as_ref().unwrap_or(&file.content));
++        result.map(|_| ())
++    }
++
++    /// Closes a file without keeping the changes to it, if it is still open.
++    fn discard(&mut self, connection: ConnectionId, id: OpenFileId) {
++        let _ = self.close(connection, id, false);
++    }
++
++    /// Makes the contents of `file` the contents of its entry, and returns the
++    /// previous ones.
++    fn replace_content(&self, file: &OpenFile) -> Result<Uuid, FileSystemError> {
++        // The database must not refer to contents that are not on disk yet.
++        file.file.sync_all().map_err(io_error)?;
++        let old_content = self
++            .connection
++            .query_row(
++                "SELECT content FROM entries WHERE id = ?1;",
++                [file.entry],
++                |row| row.get(0),
++            )
++            .map_err(database_error)?;
++        self.connection
++            .execute(
++                "UPDATE entries SET content = ?2 WHERE id = ?1;",
++                params![file.entry, file.content],
++            )
++            .map_err(database_error)?;
++        Ok(old_content)
++    }
++
++    /// Discards the files that a client still had open when it went away.
++    pub(super) fn close_files_of(&mut self, connection: ConnectionId) {
++        let files: Vec<OpenFileId> = self
++            .open_files
++            .iter()
++            .filter(|(_, file)| file.connection == connection)
++            .map(|(id, _)| *id)
++            .collect();
++        for file in files {
++            self.discard(connection, file);
++        }
++    }
+ }
+ 
+ pub(super) fn handle_file_system_request<E: RegistryEngine>(
+     engine: &mut E,
+     file_registry: Option<&dyn FileRegistry>,
+     origin: &OriginState,
++    connection: ConnectionId,
+     request: FileSystemRequest,
+ ) -> Result<FileSystemResponse, FileSystemError> {
+     let mut file_system = origin.file_system.borrow_mut();
+@@ -378,6 +609,35 @@ pub(super) fn handle_file_system_request<E: RegistryEngine>(
+         FileSystemRequest::RemoveEntry { path, recursive } => file_system
+             .remove_entry(&path, recursive)
+             .map(|()| FileSystemResponse::Done),
++        FileSystemRequest::CreateWritable {
++            path,
++            keep_existing_data,
++        } => file_system
++            .create_writable(connection, &path, keep_existing_data)
++            .map(FileSystemResponse::Opened),
++        FileSystemRequest::Write {
++            file,
++            position,
++            data,
++        } => file_system
++            .write(connection, file, position, &data)
++            .inspect_err(|_| file_system.discard(connection, file))
++            .map(|()| FileSystemResponse::Done),
++        FileSystemRequest::Seek { file, position } => {
++            file_system.open_file(connection, file)?.cursor = position;
++            Ok(FileSystemResponse::Done)
++        },
++        FileSystemRequest::Truncate { file, size } => file_system
++            .truncate(connection, file, size)
++            .inspect_err(|_| file_system.discard(connection, file))
++            .map(|()| FileSystemResponse::Done),
++        FileSystemRequest::Close(file) => file_system
++            .close(connection, file, true)
++            .map(|()| FileSystemResponse::Done),
++        FileSystemRequest::Abort(file) => {
++            file_system.discard(connection, file);
++            Ok(FileSystemResponse::Done)
++        },
+     }
+ }
+ 
+@@ -390,6 +650,7 @@ mod tests {
+ 
+     use super::{DATABASE_NAME, FileSystem};
+     use crate::DataDirectory;
++    use crate::connection::ConnectionId;
+ 
+     const DIRECTORY: FileSystemEntryKind = FileSystemEntryKind::Directory;
+     const FILE: FileSystemEntryKind = FileSystemEntryKind::File;
+@@ -644,4 +905,159 @@ mod tests {
+             Err(FileSystemError::QuotaExceeded)
+         );
+     }
++
++    const CLIENT: ConnectionId = ConnectionId::for_testing(1);
++    const OTHER_CLIENT: ConnectionId = ConnectionId::for_testing(2);
++
++    /// What script would read from the file.
++    fn contents(file_system: &FileSystem, names: &[&str]) -> Vec<u8> {
++        let content = file_system.file(&path(names)).unwrap().1;
++        fs::read(file_system.content_path(content)).unwrap()
++    }
++
++    fn write_file(file_system: &mut FileSystem, name: &str, data: &[u8]) {
++        create(file_system, &[name], FILE);
++        let file = file_system
++            .create_writable(CLIENT, &path(&[name]), false)
++            .unwrap();
++        file_system.write(CLIENT, file, None, data).unwrap();
++        file_system.close(CLIENT, file, true).unwrap();
++    }
++
++    #[test]
++    fn test_writes_replace_the_file_on_close() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        write_file(&mut file_system, "a", b"old");
++
++        let file = file_system
++            .create_writable(CLIENT, &path(&["a"]), false)
++            .unwrap();
++        file_system.write(CLIENT, file, None, b"123").unwrap();
++        file_system.write(CLIENT, file, None, b"456").unwrap();
++        file_system.write(CLIENT, file, Some(1), b"x").unwrap();
++        // The cursor is now after the last write.
++        file_system.write(CLIENT, file, None, b"y").unwrap();
++        file_system.write(CLIENT, file, None, b"").unwrap();
++        assert_eq!(contents(&file_system, &["a"]), b"old");
++        file_system.close(CLIENT, file, true).unwrap();
++        assert_eq!(contents(&file_system, &["a"]), b"1xy456");
++        assert_eq!(files_on_disk(&directory).len(), 1);
++
++        let file = file_system
++            .create_writable(CLIENT, &path(&["a"]), true)
++            .unwrap();
++        // Truncating moves the cursor back, but not forward.
++        file_system.open_file(CLIENT, file).unwrap().cursor = 5;
++        file_system.truncate(CLIENT, file, 2).unwrap();
++        file_system.write(CLIENT, file, None, b"z").unwrap();
++        file_system.truncate(CLIENT, file, 5).unwrap();
++        file_system.write(CLIENT, file, None, b"!").unwrap();
++        file_system.write(CLIENT, file, Some(7), b"?").unwrap();
++        file_system.close(CLIENT, file, true).unwrap();
++        assert_eq!(contents(&file_system, &["a"]), b"1xz!\0\0\0?");
++
++        let file = file_system
++            .create_writable(CLIENT, &path(&["a"]), true)
++            .unwrap();
++        file_system.truncate(CLIENT, file, 0).unwrap();
++        file_system.discard(CLIENT, file);
++        assert_eq!(contents(&file_system, &["a"]), b"1xz!\0\0\0?");
++        assert_eq!(files_on_disk(&directory).len(), 1);
++    }
++
++    #[test]
++    fn test_open_files_are_locked() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        create(&mut file_system, &["a"], DIRECTORY);
++        create(&mut file_system, &["a", "b"], FILE);
++        let file = path(&["a", "b"]);
++        let first = file_system.create_writable(CLIENT, &file, false).unwrap();
++        let second = file_system
++            .create_writable(OTHER_CLIENT, &file, false)
++            .unwrap();
++        for (path, recursive) in [(&file[..], false), (&file[..1], true)] {
++            assert_eq!(
++                file_system.remove_entry(path, recursive),
++                Err(FileSystemError::Locked)
++            );
++        }
++        file_system.close(CLIENT, first, true).unwrap();
++        assert_eq!(
++            file_system.remove_entry(&file, false),
++            Err(FileSystemError::Locked)
++        );
++        // The lock goes away with the client.
++        file_system.close_files_of(OTHER_CLIENT);
++        assert_eq!(
++            file_system.write(OTHER_CLIENT, second, None, b"a"),
++            Err(FileSystemError::InvalidState)
++        );
++        file_system.remove_entry(&file, false).unwrap();
++        assert!(files_on_disk(&directory).is_empty());
++    }
++
++    /// A client can't use a file that another one opened.
++    #[test]
++    fn test_open_files_belong_to_a_client() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        create(&mut file_system, &["a"], FILE);
++        let file = file_system
++            .create_writable(CLIENT, &path(&["a"]), false)
++            .unwrap();
++        assert_eq!(
++            file_system.write(OTHER_CLIENT, file, None, b"a"),
++            Err(FileSystemError::InvalidState)
++        );
++        assert_eq!(
++            file_system.close(OTHER_CLIENT, file, true),
++            Err(FileSystemError::InvalidState)
++        );
++        file_system.discard(OTHER_CLIENT, file);
++        file_system.write(CLIENT, file, None, b"a").unwrap();
++    }
++
++    #[test]
++    fn test_writes_count_towards_the_quota() {
++        let directory = DataDirectory::temporary_with_fallback(None);
++        let mut file_system = open(&directory);
++        create(&mut file_system, &["a"], FILE);
++        let available = file_system.available;
++        let file = file_system
++            .create_writable(CLIENT, &path(&["a"]), false)
++            .unwrap();
++        for size in [available + 1, u64::MAX] {
++            assert_eq!(
++                file_system.truncate(CLIENT, file, size),
++                Err(FileSystemError::QuotaExceeded)
++            );
++        }
++        for position in [available, u64::MAX] {
++            assert_eq!(
++                file_system.write(CLIENT, file, Some(position), b"a"),
++                Err(FileSystemError::QuotaExceeded)
++            );
++        }
++        assert_eq!(file_system.available, available);
++        file_system.truncate(CLIENT, file, available).unwrap();
++        assert_eq!(file_system.available, 0);
++        // Writing over what is there needs no more space.
++        file_system.write(CLIENT, file, Some(0), b"abc").unwrap();
++        file_system.truncate(CLIENT, file, 3).unwrap();
++        assert_eq!(file_system.available, available - 3);
++        file_system.close(CLIENT, file, true).unwrap();
++        assert_eq!(file_system.available, available - 3);
++
++        // The copy counts too, until it is discarded.
++        let file = file_system
++            .create_writable(CLIENT, &path(&["a"]), true)
++            .unwrap();
++        assert_eq!(file_system.available, available - 6);
++        file_system.discard(CLIENT, file);
++        assert_eq!(file_system.available, available - 3);
++        file_system.remove_entry(&path(&["a"]), false).unwrap();
++        assert_eq!(file_system.available, available);
++    }
+ }
+diff --git a/components/storage/client_storage/mod.rs b/components/storage/client_storage/mod.rs
+index c206b85dba7831ec258d863d3b9aa84463e1be7b..d39c271b7de626e7ffe059e56dd3605b2a7a9dd4 100644
+--- a/components/storage/client_storage/mod.rs
++++ b/components/storage/client_storage/mod.rs
+@@ -325,7 +325,7 @@ where
+             return;
+         };
+         let storage_key = connection.origin.storage_key.clone();
+-        connection.destroy(reason);
++        connection.destroy(id, reason);
+         if self
+             .origins
+             .get(&storage_key)
+@@ -335,9 +335,9 @@ where
+         }
+     }
+ 
+-    fn handle_request(&mut self, connection: ConnectionId, id: RequestId, request: Request) {
++    fn handle_request(&mut self, connection_id: ConnectionId, id: RequestId, request: Request) {
+         // Requests can still arrive for a connection that was just removed.
+-        let Some(connection) = self.client_storage_connections.get(&connection) else {
++        let Some(connection) = self.client_storage_connections.get(&connection_id) else {
+             return;
+         };
+         let response = match request {
+@@ -345,6 +345,7 @@ where
+                 &mut self.engine,
+                 self.file_registry.as_deref(),
+                 &connection.origin,
++                connection_id,
+                 request,
+             )),
+             Request::StorageManager(request) => Response::StorageManager(
+diff --git a/components/storage/connection.rs b/components/storage/connection.rs
+index 80c0d5e454db02f1abb75b4dfd76f9e713720851..2e83c319e0a3a67b8b5fab85ef798711eac128ae 100644
+--- a/components/storage/connection.rs
++++ b/components/storage/connection.rs
+@@ -43,6 +43,13 @@ use storage_traits::connection::{Protocol, RequestId, ToBackend, ToClient};
+ #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+ pub(crate) struct ConnectionId(u64);
+ 
++#[cfg(test)]
++impl ConnectionId {
++    pub(crate) const fn for_testing(id: u64) -> ConnectionId {
++        ConnectionId(id)
++    }
++}
++
+ /// Queued for a backend thread by the backend's end of one of its connections.
+ pub(crate) enum ConnectionEvent<P: Protocol> {
+     Request {

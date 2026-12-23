@@ -1,6 +1,6 @@
 # Current web libraries in patched Servo
 
-This trial asks whether current web libraries work in patched Servo, and whether they show gaps that the WPT lists miss. It is a report. It adds no Servo patches, and its results are not part of the WPT score or the dashboard.
+This trial asks whether current web libraries work in patched Servo, and whether they show gaps that the WPT lists miss. The [first patches](#first-patches) for what it found are in `servo/pending`. Its results are not part of the WPT score or the dashboard.
 
 We ran the end of the series at `9d52e8c99d` (1,143 stages) and unpatched Servo at `875075355c`, both headless on Linux x86-64 with experimental features on. Chromium 159 ran the same steps. A failure counts only if Chromium passes and Servo fails all three tries. Later stages have not been run.
 
@@ -118,10 +118,10 @@ First, land the four fixes that are waiting. They work, as [the check below](#ch
 
 Then the gaps that nobody has claimed, starting with those that break navigation, whole pages or every library:
 
-5. **`popstate` after a reload.** `History::activate_state` fires the event only if the state ID changed. After a reload both IDs are empty for an entry with a null state. #360 does not change this. Page: `popstate-after-reload`. Needs a WPT page.
-6. **Stylesheets whose `media` changes while they load.** Angular’s default production build loses its main stylesheet. Page: `media-changed-while-loading`. Needs a WPT page.
-7. **`Range.getClientRects()` inside one text node.** CodeMirror stops with an error. Page: `range-text-rect`.
-8. **`adoptedStyleSheets`.** The code exists behind a preference. Run the listed WPT pages with it on, then decide whether to add it to the experimental set. Page: `adopted-stylesheets`.
+5. **`popstate` after a reload.** Patched by `popstate`. `History::activate_state` fires the event only if the state ID changed. After a reload both IDs are empty for an entry with a null state. #360 does not change this. Page: `popstate-after-reload`. Needs a WPT page.
+6. **Stylesheets whose `media` changes while they load.** Patched by `linkmedia`. Angular’s default production build loses its main stylesheet. Page: `media-changed-while-loading`. Needs a WPT page.
+7. **`Range.getClientRects()` inside one text node.** Patched by `rangerects`. CodeMirror stops with an error. Page: `range-text-rect`.
+8. **`adoptedStyleSheets`.** Claimed by `adoptedstylesheets` (#432) in `servo/pending`. Not yet checked with our page. Page: `adopted-stylesheets`.
 9. **Number and range inputs with the keyboard.** Pages: `number-arrow-key`, `range-arrow-key`. Range needs a WPT page.
 10. **Closed `<select>` with the keyboard.** Pages: `select-type-letters`, `select-arrow-key`. Needs a WPT page.
 11. **Positions and hit testing of shapes inside `<svg>`.** Probably the largest item here. Pages: `svg-shape-rect`, `svg-shape-hit`.
@@ -131,11 +131,15 @@ Then the gaps that one library or test suite showed:
 12. **`innerHTML` and `<noscript>`.** First of these because it can defeat a sanitizer. Page: `noscript-in-inner-html`. Needs a WPT page.
 13. **Nonces set with `script.nonce`.** Pages: `nonce-property`, `nonce-attribute`.
 14. **Computed width of `border-box` elements.** Fixes 9 jQuery tests. Page: `border-box-computed-width`.
-15. **A `<style>` added to a styled shadow tree.** Page: `style-added-to-styled-shadow`. Needs a WPT page.
-16. **Repeated headers in `getAllResponseHeaders()`.** Page: `repeated-response-header`.
+15. **A `<style>` added to a styled shadow tree.** `shadowstylechange` (#432) may cover it. Not yet checked with our page. Page: `style-added-to-styled-shadow`. Needs a WPT page.
+16. **Repeated headers in `getAllResponseHeaders()`.** Patched by `xhrheaders`. Page: `repeated-response-header`.
 17. **`parsererror` from `DOMParser`.** Page: `xml-parse-error`.
 18. **Width of `<col span>`.** Page: `col-span-width`. Needs a WPT page.
-19. **`change` from a WebDriver click on an `<option>`.** Affects tests, not sites. Page: `webdriver-option-click-bubbles`.
+19. **`change` from a WebDriver click on an `<option>`.** Patched by `optionevents`. Affects tests, not sites. Page: `webdriver-option-click-bubbles`.
+
+The patches showed one more gap:
+
+20. **`history.state` after a reload.** A page that reloads on an entry with a state gets `null`. Routers that keep a position or key there lose it. #360 changes how a document finds its own entry, so do this after it lands. Page: `history-state-after-reload`.
 
 After items 1 to 11, run the whole trial again on the current series.
 
@@ -153,6 +157,34 @@ The control is `main` at `ec6c57b` (1,210 stages). It fails the same steps and p
 No page, app step or test in jQuery’s `css`, `effects` and `traversing` modules passed in the control and failed with the fixes. The other jQuery modules, Vue’s tests and WPT were not run on these builds.
 
 `restoredentries` does not compile on that series, because the stage `replacedentry` changed the same history code. We ran it with the two entries before it on the trial’s 1,143 stages, where every page and app step gave the same result as without it.
+
+## First patches
+
+Five entries in `servo/pending` cover items 5, 6, 7, 16 and 19. They are one batch, built on `dropwdframepaint` (1,290 stages).
+
+| Check | Before | After |
+| --- | ---: | ---: |
+| WPT pages passed, of 2,649 for history, ranges, style sheets, selection and headers | 1,934 | 1,950 |
+| React steps, of 41 | 33 | 35 |
+| Vue steps, of 38 | 32 | 32 |
+| Svelte steps, of 38 | 30 | 31 |
+| Angular steps, of 38 | 31 | 32 |
+| jQuery steps, of 34 | 25 | 28 |
+| Speedometer `Editor-CodeMirror` | Fail | Pass |
+
+A step fails if it fails three times in a row. The reduced pages, the two Speedometer suites and jQuery’s `css`, `effects` and `traversing` modules gave the same result each time. The WPT pages ran once on each build. No library step or jQuery test that passed before fails now. Two WPT pages lost a pass:
+
+* `the-history-interface/001.html` has a race. We ran it 348 times on each of two builds that differ only in `popstate`, in turn. It failed 112 times without the patch and 125 with it, always at the same one or four assertions. The difference is within chance (p about 0.3). A `hashchange` event from an earlier step can reach the listener of a later one.
+* `link-error-handler-triggers-abort-crash.html` timed out once, then passed three times.
+
+`xhr/getallresponseheaders.htm` still fails. Its requests for `.asis` files end in a network error on both builds, so it never reaches the headers.
+
+* **`popstate`:** the constellation only tells a document about a traversal that changes its entry, so the event now fires each time. We compared 18 sequences of loading, pushing, replacing, reloading and moving through history with Chromium, three of them in a frame. A first load or a plain reload fires no event. Only `history.state` right after a reload differs (item 20).
+* **`linkmedia`:** the sheet takes the current `media` attribute when it finishes loading. Twenty-three cases match Chromium. They change, remove or empty the attribute during and after the load, change `href` too, move or remove the link, or fail to load. This gap and the `popstate` one are also in the unpatched pin.
+* **`rangerects`:** ranges now have rectangles for selected text, and for selected elements whose parent is not selected. Ranges over elements used to include everything after the range. Three differences from Chromium remain:
+    * Text in `::first-letter` is left out.
+    * A collapsed range in white space that is not rendered, or a range that holds only a line break, has no rectangle.
+    * Each text node searches the fragments of its container. A range over 3,000 lines in one element took 460 ms, and 27 ms in Chromium.
 
 ## Run it again
 
