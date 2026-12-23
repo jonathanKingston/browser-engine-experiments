@@ -1,0 +1,1 @@
+**Run the microtasks of an external module before its `load` event.** The script now starts from a task. It used to start in the microtask that finished loading its graph, where no checkpoint could happen.
