@@ -12,7 +12,9 @@ A header such as `Link: <>; rel=preload; as=style` stopped the page's script thr
 
 `Link` headers handled only `preload`. They now share the steps of the `<link>` element for `prefetch` and `modulepreload`. The HTML specification gives the header no steps for these two, so each has a preference. See [the list of differences](specification-differences.md).
 
-A module preload obeys the page's Content Security Policy. A prefetch does not, whether it comes from a header or an element, because the policy library never blocks one. The `prefetchpolicy` entry in #350 changes that. It has not been tested together with these entries yet.
+A module preload obeys the page's Content Security Policy.
+
+**Land `linkheaderprefetch` after `prefetchpolicy` in #350.** Servo's policy library never blocks a prefetch. Servo ignores prefetch headers today, so with this entry alone they would get past the page's policy, as `<link rel=prefetch>` already does. It is the last entry here so that the others don't have to wait for it. The two have not been tested together yet.
 
 ## `wasmmoduleclone`
 
