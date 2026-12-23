@@ -43,7 +43,7 @@ The [saved comparison](../pending/focusedancestors/focused.json.gz) covers all s
 * `history.sub` and `same-document-traversal-cross-document-traversal` lose an assertion. Both also time out on the older build when repeated alone.
 
 * With both new preferences off, the service worker pages lose five assertions: two in `client-navigate`, one in `sandboxed-iframe-navigator-serviceworker` and two in `windowclient-navigate`. The first two pages then fail.
-* The two entries that add a preference were changed after these runs, so that they apply on newer stages. Only the order of the lines differs.
+* The two entries that add a preference were changed after these runs, so that they apply on newer stages. Only the order of the lines differs. That final tree was built too, and one more full run of the service worker pages has the same six gains and no lost page.
 
 ## Still failing
 
