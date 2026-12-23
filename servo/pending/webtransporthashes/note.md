@@ -1,1 +1,0 @@
-**Accept WebTransport servers by certificate hash.** `serverCertificateHashes` replaces the usual verification, so allow only X.509v3 certificates with a P-256 key that are valid now and for at most 14 days. A policy with `connect-src` must contain `'unsafe-webtransport-hashes'`.

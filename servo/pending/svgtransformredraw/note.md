@@ -1,0 +1,1 @@
+**Redraw an SVG when the transform of an element inside it changes.** Inline SVG is drawn from a copy that holds each element's computed transform. The elements inside have no boxes, so a rule in a style sheet outside the SVG could start or stop matching one and leave the old copy on screen. The style pass now reports each changed transform, and script makes a new copy.

@@ -1,0 +1,371 @@
+Subject: [PATCH] servo: Start SVG animations from DOM events
+
+diff --git a/components/script/dom/document/animation_manager.rs b/components/script/dom/document/animation_manager.rs
+index 61291d7a099966df7bd6174794f1a6b1ff804895..23adf4a873f1c4ba7ba6692aaf4b4526a0350ee7 100644
+--- a/components/script/dom/document/animation_manager.rs
++++ b/components/script/dom/document/animation_manager.rs
+@@ -126,6 +126,9 @@ pub(crate) struct AnimationManager {
+     /// SVG fragment clocks do not participate in the CSS animation set.
+     active_svg_roots: DomRefCell<Option<Box<FxHashSet<Dom<SVGSVGElement>>>>>,
+ 
++    /// SVG fragments with animations, which DOM events can begin or end.
++    svg_event_roots: DomRefCell<Option<Box<FxHashSet<Dom<SVGSVGElement>>>>>,
++
+     /// The [`TimerId`] of the currently scheduled animated image update callback.
+     #[no_trace]
+     image_callback_timer_id: Cell<Option<TimerId>>,
+@@ -256,6 +259,7 @@ impl AnimationManager {
+             pending_playback_events: Default::default(),
+             timeline_value_at_last_dirty: Cell::new(0.0),
+             active_svg_roots: Default::default(),
++            svg_event_roots: Default::default(),
+             image_callback_timer_id: Default::default(),
+         }
+     }
+@@ -1099,6 +1103,35 @@ impl AnimationManager {
+         }
+     }
+ 
++    pub(crate) fn set_svg_event_root(&self, root: &SVGSVGElement, has_animations: bool) {
++        let mut slot = self.svg_event_roots.borrow_mut();
++        if has_animations {
++            slot.get_or_insert_with(Default::default)
++                .insert(Dom::from_ref(root));
++        } else if let Some(roots) = slot.as_mut() {
++            roots.remove(&Dom::from_ref(root));
++            if roots.is_empty() {
++                *slot = None;
++            }
++        }
++    }
++
++    /// An event reached this element in the bubbling phase.
++    pub(crate) fn notify_svg_animations_of_event(
++        &self,
++        no_gc: &NoGC,
++        element: &Element,
++        name: &Atom,
++    ) {
++        let roots: SmallVec<[DomRoot<SVGSVGElement>; 1]> = match &*self.svg_event_roots.borrow() {
++            Some(roots) => roots.iter().map(|root| root.as_rooted()).collect(),
++            None => return,
++        };
++        for root in roots {
++            root.resolve_dom_event(no_gc, element, name);
++        }
++    }
++
+     fn advance_svg_animations(&self, no_gc: &NoGC) {
+         let mut slot = self.active_svg_roots.borrow_mut();
+         let Some(roots) = slot.as_mut() else { return };
+diff --git a/components/script/dom/event/event.rs b/components/script/dom/event/event.rs
+index 7c10adbb31483607aaf09df3a41fff2b4c10617c..683ce668e21e8d8b23d077e765189c71f41e0ade 100644
+--- a/components/script/dom/event/event.rs
++++ b/components/script/dom/event/event.rs
+@@ -1388,6 +1388,17 @@ fn invoke(
+     let original_type = event.type_();
+     rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&original_type));
+ 
++    // Event timing in SVG animations acts like a bubbling listener on the event base.
++    // <https://www.w3.org/TR/SMIL3/smil-timing.html#Timing-EventSensitivity>
++    if phase == ListenerPhase::Bubbling &&
++        let Some(element) = segment.invocation_target.downcast::<Element>()
++    {
++        element
++            .owner_document_unrooted(cx.no_gc())
++            .animation_manager()
++            .notify_svg_animations_of_event(cx.no_gc(), element, &original_type);
++    }
++
+     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
+     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
+ 
+diff --git a/components/script/dom/svg/animation.rs b/components/script/dom/svg/animation.rs
+index 24d2aafee3e0a8cf35d4b72961e138d10a403473..a3e93269b37b12cdbbf286a9864b2c68d2552f24 100644
+--- a/components/script/dom/svg/animation.rs
++++ b/components/script/dom/svg/animation.rs
+@@ -37,7 +37,7 @@ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::Dom;
+ use crate::dom::bindings::trace::CustomTraceable;
+ use crate::dom::element::Element;
+-use crate::dom::node::Node;
++use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::svg::svgangle::Orientation;
+ use crate::dom::svg::svganimatedenumeration::Enumeration;
+ use crate::dom::svg::svganimationelement::SVGAnimationElement;
+@@ -757,6 +757,11 @@ impl SVGSVGElement {
+             set.clear_samples();
+             set.animations.len() == 1
+         };
++        if first {
++            self.owner_document()
++                .animation_manager()
++                .set_svg_event_root(self, true);
++        }
+         if first ||
+             !self
+                 .animations()
+@@ -777,6 +782,9 @@ impl SVGSVGElement {
+                 set.commit_styles(no_gc);
+                 *slot = None;
+                 drop(slot);
++                self.owner_document()
++                    .animation_manager()
++                    .set_svg_event_root(self, false);
+                 self.update_animation_schedule();
+             } else {
+                 set.clear_samples();
+diff --git a/components/script/dom/svg/animation/conditions.rs b/components/script/dom/svg/animation/conditions.rs
+index ad9ebce34dd36e1ff9a41b63c794205665e3040a..97199470550bc6cdc2397be6140026e7335a8ff0 100644
+--- a/components/script/dom/svg/animation/conditions.rs
++++ b/components/script/dom/svg/animation/conditions.rs
+@@ -5,14 +5,20 @@
+ //! SVG timing conditions scoped to one document fragment.
+ //! <https://www.w3.org/TR/SMIL3/smil-timing.html#Timing-EventValueSyntax>
+ 
++use indexmap::IndexMap;
+ use js::context::NoGC;
+ use rustc_hash::FxHashMap;
++use smallvec::SmallVec;
+ use stylo_atoms::Atom;
+ 
+-use super::events::PendingEvents;
++use super::events::{AnimationState, PendingEvents};
+ use super::{AnimationSet, InstanceKind, attribute, signed_clock_value};
++use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnimationElementMethods;
+ use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::root::Dom;
++use crate::dom::documentfragment::DocumentFragment;
+ use crate::dom::element::Element;
++use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::svg::svganimationelement::SVGAnimationElement;
+ use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+@@ -48,6 +54,20 @@ impl<'a> TimingReference<'a> {
+         Some(Self { id, symbol, offset })
+     }
+ 
++    /// Without an ID, an event belongs to the animation's target element.
++    fn parse_event_name(item: &'a str) -> Option<Self> {
++        let item = item.trim();
++        let (symbol, offset) = item
++            .rfind(['+', '-'])
++            .and_then(|sign| Some((item[..sign].trim_end(), signed_clock_value(&item[sign..])?)))
++            .unwrap_or((item, 0.));
++        (!symbol.contains(['.', '+', '-'])).then_some(Self {
++            id: "",
++            symbol,
++            offset,
++        })
++    }
++
+     pub(super) fn source_id(&self) -> Atom {
+         if self.id.contains('\\') {
+             Atom::from(self.id.replace('\\', ""))
+@@ -92,8 +112,59 @@ impl EventCondition {
+     }
+ }
+ 
++/// A condition on an event dispatched to any element.
++#[derive(MallocSizeOf)]
++struct DomEventCondition {
++    target: usize,
++    kind: InstanceKind,
++    /// The event base, or the target element of the animation if absent.
++    base: Option<Atom>,
++    offset: f64,
++}
++
++impl DomEventCondition {
++    /// The name of the event, which other conditions can share, and the condition.
++    fn parse(item: &str, target: usize, kind: InstanceKind) -> Option<(Atom, Self)> {
++        let reference =
++            TimingReference::parse_event_name(item).or_else(|| TimingReference::parse(item))?;
++        // Animations report their own events, and syncbases resolve separately.
++        // Access keys, repeat counts and wall clock times are not events either.
++        if reference.symbol.is_empty() ||
++            reference
++                .symbol
++                .contains(|c: char| c == '(' || c.is_whitespace()) ||
++            matches!(
++                reference.symbol,
++                "begin" | "end" | "beginEvent" | "endEvent" | "repeatEvent" | "indefinite"
++            ) ||
++            signed_clock_value(item).is_some()
++        {
++            return None;
++        }
++        let condition = Self {
++            target,
++            kind,
++            base: (!reference.id.is_empty()).then(|| reference.source_id()),
++            offset: reference.offset,
++        };
++        Some((Atom::from(reference.symbol), condition))
++    }
++}
++
++/// An instance time to add to the animation at this index.
++struct EventInstance {
++    target: usize,
++    kind: InstanceKind,
++    offset: f64,
++}
++
+ #[derive(Default, MallocSizeOf)]
+-pub(super) struct EventConditions(FxHashMap<Atom, Vec<EventCondition>>);
++pub(super) struct EventConditions {
++    /// Conditions on the events of other animations, by the ID of their source.
++    animations: FxHashMap<Atom, Vec<EventCondition>>,
++    /// Conditions on all other events, by the name of the event.
++    dom: FxHashMap<Atom, Vec<DomEventCondition>>,
++}
+ 
+ impl EventConditions {
+     fn collect(set: &AnimationSet) -> Self {
+@@ -101,13 +172,19 @@ impl EventConditions {
+         for (target, animation) in set.animations.keys().enumerate() {
+             for (name, kind) in [("begin", InstanceKind::Begin), ("end", InstanceKind::End)] {
+                 let _ = attribute(animation.upcast(), name, |text| {
+-                    for item in text.split(';').filter_map(TimingReference::parse) {
+-                        if let Some(condition) = EventCondition::parse(&item, target, kind) {
++                    for item in text.split(';') {
++                        if let Some(reference) = TimingReference::parse(item) &&
++                            let Some(condition) = EventCondition::parse(&reference, target, kind)
++                        {
+                             conditions
+-                                .0
+-                                .entry(item.source_id())
++                                .animations
++                                .entry(reference.source_id())
+                                 .or_default()
+                                 .push(condition);
++                        } else if let Some((name, condition)) =
++                            DomEventCondition::parse(item, target, kind)
++                        {
++                            conditions.dom.entry(name).or_default().push(condition);
+                         }
+                     }
+                 });
+@@ -138,6 +215,83 @@ impl SVGSVGElement {
+         let Some(id) = source.upcast::<Element>().get_id() else {
+             return;
+         };
++        let name = Atom::from(event_name);
++        self.record_event_instances(no_gc, time, |conditions, _| {
++            let Some(conditions) = conditions.animations.get(&id) else {
++                return SmallVec::new();
++            };
++            if self.fragment_element_by_id(no_gc, &id).as_deref() !=
++                Some(source.upcast::<Element>())
++            {
++                return SmallVec::new();
++            }
++            conditions
++                .iter()
++                .filter(|condition| {
++                    condition.name == name && condition.repeat.is_none_or(|n| n == detail)
++                })
++                .map(|condition| EventInstance {
++                    target: condition.target,
++                    kind: condition.kind,
++                    offset: condition.offset,
++                })
++                .collect()
++        });
++    }
++
++    /// Begin or end the animations waiting for this event on this element.
++    /// <https://www.w3.org/TR/SMIL3/smil-timing.html#Timing-EventSensitivity>
++    pub(crate) fn resolve_dom_event(&self, no_gc: &NoGC, base: &Element, event_name: &Atom) {
++        self.record_event_instances(no_gc, self.animation_time(), |conditions, animations| {
++            let Some(conditions) = conditions.dom.get(event_name) else {
++                return SmallVec::new();
++            };
++            conditions
++                .iter()
++                .filter(|condition| match &condition.base {
++                    Some(id) => self.is_event_base(no_gc, base, id),
++                    None => animations
++                        .get_index(condition.target)
++                        .and_then(|(animation, _)| animation.GetTargetElement(no_gc))
++                        .is_some_and(|target| target.upcast::<Element>() == base),
++                })
++                .map(|condition| EventInstance {
++                    target: condition.target,
++                    kind: condition.kind,
++                    offset: condition.offset,
++                })
++                .collect()
++        });
++    }
++
++    /// An event base can be any element in the same tree, unlike a syncbase.
++    fn is_event_base(&self, no_gc: &NoGC, base: &Element, id: &Atom) -> bool {
++        if base.get_id().as_ref() != Some(id) {
++            return false;
++        }
++        let shadow_root = self.upcast::<Node>().containing_shadow_root();
++        if base.upcast::<Node>().containing_shadow_root() != shadow_root {
++            return false;
++        }
++        let first = match shadow_root {
++            Some(root) => root
++                .upcast::<DocumentFragment>()
++                .id_map()
++                .get(no_gc, root.upcast(), id),
++            None => self.owner_document().get_element_by_id(no_gc, id),
++        };
++        first.as_deref() == Some(base)
++    }
++
++    fn record_event_instances(
++        &self,
++        no_gc: &NoGC,
++        time: f64,
++        matching: impl FnOnce(
++            &EventConditions,
++            &IndexMap<Dom<SVGAnimationElement>, AnimationState>,
++        ) -> SmallVec<[EventInstance; 2]>,
++    ) {
+         let mut slot = self.animations().borrow_mut();
+         let Some(set) = slot.as_mut() else { return };
+         let now = self.animation_time();
+@@ -145,26 +299,23 @@ impl SVGSVGElement {
+         if set.event_conditions.is_none() {
+             set.event_conditions = Some(EventConditions::collect(set));
+         }
+-        let Some(conditions) = set.event_conditions.as_ref().and_then(|map| map.0.get(&id)) else {
++        let Some(conditions) = set.event_conditions.as_ref() else {
+             return;
+         };
+-        if self.fragment_element_by_id(no_gc, &id).as_deref() != Some(source.upcast::<Element>()) {
+-            return;
+-        }
+-        let name = Atom::from(event_name);
++        let instances = matching(conditions, &set.animations);
+         let mut events = PendingEvents::default();
+         let mut changed = false;
+-        for condition in conditions {
+-            if condition.name != name || condition.repeat.is_some_and(|n| n != detail) {
+-                continue;
+-            }
+-            let Some((target, state)) = set.animations.get_index_mut(condition.target) else {
++        for EventInstance {
++            target,
++            kind,
++            offset,
++        } in instances
++        {
++            let Some((target, state)) = set.animations.get_index_mut(target) else {
+                 continue;
+             };
+-            let instance = time + condition.offset;
+-            if state.enabled &&
+-                instance.is_finite() &&
+-                target.record_instance(condition.kind, time, instance)
++            let instance = time + offset;
++            if state.enabled && instance.is_finite() && target.record_instance(kind, time, instance)
+             {
+                 if !state.synchronized {
+                     target.with_timing(|timing| state.advance(target, timing, now, &mut events));
