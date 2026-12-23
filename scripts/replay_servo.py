@@ -51,6 +51,9 @@ CRATES = {
     "usvg": Crate("https://github.com/linebender/resvg.git", "usvg", "0.50.0",
                   "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802",
                   "crates/usvg"),
+    "resvg": Crate("https://github.com/linebender/resvg.git", "resvg", "0.50.0",
+                   "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c",
+                   "crates/resvg"),
 }
 STYLO = {
     "selectors": "selectors",
