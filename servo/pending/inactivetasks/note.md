@@ -1,0 +1,1 @@
+**Hold tasks for a page that has just become inactive.** Check again before running each task, because an earlier message in the same batch can deactivate its page. A WebSocket closed in `pagehide` now fires `close` when the page returns from the back/forward cache. See [the notes](notes/websocket-http2.md).

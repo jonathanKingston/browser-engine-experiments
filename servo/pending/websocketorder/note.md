@@ -1,0 +1,1 @@
+**Connect WebSockets to a server one at a time.** Over HTTP/1.1, wait until earlier handshakes with the same address finish before connecting, as [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455#section-4.1) requires. Sockets that are already open do not hold up others. See [the notes](notes/websocket-http2.md).

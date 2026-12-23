@@ -1,0 +1,1 @@
+**Open WebSockets over HTTP/2.** When a page already has an HTTP/2 connection to a `wss:` server that accepts WebSockets, open the socket as a stream of that connection with extended CONNECT (RFC 8441). Other sockets keep using HTTP/1.1. See [the notes](notes/websocket-http2.md).
