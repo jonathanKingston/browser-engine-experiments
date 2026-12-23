@@ -1,8 +1,22 @@
 # Corrections to earlier stages
 
+`pseudosibling` was dropped on 23 December 2026. The landed `pseudosiblings` sets the same flag wherever it did, and also for lazily resolved pseudo-elements. The other 17 stages now follow `masktransform`. Only the context of `parserregistry`, `objectloaddelay` and `querytransition` changed. `motioncoordbox` also passes the containing boxes to the mask bounds that `maskgeometry` added. The Mac and original Linux comparisons below include `pseudosibling`.
+
+## Linux comparison after the mask fix
+
+The batch was measured again on 23 December 2026, over the same 13,596 pages, against a build with `masktransform`. Each build ran twice on Linux x86-64 with dummy media. On the 13,592 pages that gave one result per build, 50 pages and 72 assertions were gained, none were lost, and three timeouts went away. The saved pair is the first run of each build. It counts 51 pages, because `focus-reset/autofocus.html?delayed-checkpoint` failed in one of the two runs without the batch. The measured build differs from the patches only in the line breaks of two statements in `motioncoordbox`.
+
+Four pages changed result between runs of one build. None is worse with the batch:
+
+* `mo-lspace-rspace-with-positive-scriptlevel.html` measures its text without waiting for the web font. In 60 repeats per build it failed 48 times before and 45 after. A copy that waits for the font passed all 20 runs on each build.
+* `intercept-cross-origin-focus-without-user-activation.html` clicks a frame and then moves the focus away. Its second assertion failed in 7 of 60 repeats before, including four timeouts, and in 1 of 60 after.
+* `focus-reset/autofocus.html?delayed-checkpoint` and `dynamic-available-size-iframe.html` each failed once in ten repeats on both builds.
+
+WPT shows no change for `masktransform` in two runs over 864 pages that use masks or motion paths. [PR 317](https://github.com/jonathanKingston/browser-engine-experiments/pull/317) describes the local pages that fail without it.
+
 ## Mac comparison after column layout
 
-The [paired run](../pending/querytransition/focused.json.gz) covers 18 pending stages from `georgiandigit` through `querytransition` after `columnedges`. Both macOS arm64 builds used experimental features, dummy media and the original 13,596 URLs. Passes went from 10,856 to 10,905. The batch gained 51 pages and lost two, with 73 assertion gains and one loss. On pages both Firefox and Safari pass, it gained 44 and lost one. These are endpoint measurements for the batch.
+The [paired run](../results/batches/columnedges-querytransition-macos.json.gz) covers 18 pending stages from `georgiandigit` through `querytransition` after `columnedges`. Both macOS arm64 builds used experimental features, dummy media and the original 13,596 URLs. Passes went from 10,856 to 10,905. The batch gained 51 pages and lost two, with 73 assertion gains and one loss. On pages both Firefox and Safari pass, it gained 44 and lost one. These are endpoint measurements for the batch.
 
 * The [first repeat](../results/batches/columnedges-querytransition-control-1.json.gz) and [second repeat](../results/batches/columnedges-querytransition-control-2.json.gz) cover both lost pages and the one crash. Both builds still crashed on `navigate-anchor-download.html` in the original run and both repeats.
 * `execution-timing/077.html` passed both repeats on both builds. In ten further paired runs, it passed seven times before and nine after.
