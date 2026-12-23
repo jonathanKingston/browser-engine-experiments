@@ -65,6 +65,7 @@ Nobody reads a blocked response, so its download stops. The cache can’t use su
 
 * **Service workers:** the check runs on what the network gives the worker, not on what the worker gives the page. The state of a media request survives the worker.
 * **Preloads:** these are checked as what they are for, and a blocked one fires `error`.
+* **Prefetches:** `<link rel=prefetch>` is a request without CORS, so the HTML of another origin is blocked and not stored. The text makes no exception for it.
 * **Cache:** a stored response is checked again for each request. It keeps its body when a page gets an empty one.
 * **Media ranges:** the network code keeps the last 1,024 URLs that were recognized as media, with the page that loaded them. It does not learn when a page goes away, so old ones make room for new ones. A later range of a forgotten URL is probably blocked.
 * **Downloads:** a download goes to a file and not to the page, so it is not checked. The text has no such exception, because it does not expect a download to be a request without CORS.
