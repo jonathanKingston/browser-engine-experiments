@@ -1754,6 +1754,8 @@ The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or 
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
 
+The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
+
 ### First 22 patches
 
 The first full comparison went from 92,640 to 94,003 passing URLs. There were 1,406 gains and 43 losses. The Chrome and Safari priority set gained 1,192 and lost 22. Individual assertions gained 5,433 passes and lost 251.
