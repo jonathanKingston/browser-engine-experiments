@@ -27,9 +27,11 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 
 `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
-`textfragments` adds the other three. On its 46 pages, 21 assertions stop passing with all three off.
+`textfragments` adds three. On its 46 pages, 21 assertions stop passing with all three off.
 
-`compatworkers`, which has not landed, adds the other three. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build. With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
+`compatworkers` adds the service worker, `blob:` and credential ones. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build. With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
+
+`blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
 
 ## Without a preference yet
 
