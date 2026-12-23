@@ -1,0 +1,1 @@
+**Combine the bounds of every run in canvas text.** `fillText()` and `strokeText()` dropped the result of the union and kept the first run’s bounds. A pattern that repeats on one axis is clipped with them, so it cut off the later runs. `measureText()` has its own code, which was right. See [the notes](notes/canvas-measure-text.md).
