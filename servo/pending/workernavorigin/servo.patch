@@ -1,0 +1,379 @@
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 9eb17e385..07d708b5b 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -68,6 +68,7 @@ use crate::http_loader::{
+ };
+ use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
+ use crate::request_interceptor::RequestInterceptor;
++use crate::service_workers::restore_navigation;
+ use crate::subresource_integrity::is_response_integrity_valid;
+ 
+ pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
+@@ -303,6 +304,7 @@ pub(crate) async fn fetch_with_record(
+ 
+     // Step 4. Populate request from client given request.
+     request.populate_request_from_client();
++    restore_navigation(request, context);
+ 
+     // Step 5. If request’s client is non-null, then:
+     // TODO
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 77c8e8df7..6c66c248a 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -12,8 +12,10 @@ use std::{future, mem};
+ use bytes::Bytes;
+ use http::{HeaderValue, Method};
+ use log::warn;
++use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::request::{
+-    Destination, Origin, Request, RequestBuilder, RequestId, ResponseTainting, ServiceWorkersMode,
++    Destination, Origin, RedirectMode, Request, RequestBuilder, RequestId, RequestMode,
++    ResponseTainting, ServiceWorkersMode,
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+@@ -55,9 +57,20 @@ struct ServiceWorkersForOrigin {
+     url_patterns: HashMap<RouterUrlPattern, UrlPattern>,
+ }
+ 
++/// What a service worker does not know about a navigation request that it handles.
++struct NavigationForWorker {
++    /// The origin of the service worker.
++    worker_origin: ImmutableOrigin,
++    method: Method,
++    origin: Origin,
++    url_list: Vec<UrlWithBlobClaim>,
++}
++
+ #[derive(Default)]
+ pub struct ServiceWorkers {
+     origins: HashMap<ImmutableOrigin, ServiceWorkersForOrigin>,
++    /// The navigation requests that wait for the response of a service worker.
++    navigations: HashMap<RequestId, NavigationForWorker>,
+ }
+ 
+ impl ServiceWorkers {
+@@ -461,6 +474,11 @@ pub(crate) async fn handle_fetch(
+     .ok()?;
+ 
+     let mut request_for_worker = request_for_service_worker(request);
++    let _navigation = (request.mode == RequestMode::Navigate).then(|| {
++        let navigation = WaitingNavigation::new(request, origin.clone(), context);
++        request_for_worker.service_worker_navigation_id = Some(navigation.id);
++        navigation
++    });
+     if let Some(body) = &request.body &&
+         let Some((worker_body, network_body)) = tee_request_body(body)
+     {
+@@ -590,6 +608,71 @@ pub(crate) async fn handle_fetch(
+     }
+ }
+ 
++/// Lets [`restore_navigation`] find a navigation request until the service worker has responded.
++struct WaitingNavigation {
++    /// This is not the id of the request, which others know.
++    id: RequestId,
++    http_state: Arc<HttpState>,
++}
++
++impl WaitingNavigation {
++    fn new(request: &Request, worker_origin: ImmutableOrigin, context: &FetchContext) -> Self {
++        let id = RequestId::default();
++        let http_state = context.state.clone();
++        http_state.service_workers.write().navigations.insert(
++            id,
++            NavigationForWorker {
++                worker_origin,
++                method: request.method.clone(),
++                origin: request.origin.clone(),
++                url_list: request.url_list.clone(),
++            },
++        );
++        Self { id, http_state }
++    }
++}
++
++impl Drop for WaitingNavigation {
++    fn drop(&mut self) {
++        self.http_state
++            .service_workers
++            .write()
++            .navigations
++            .remove(&self.id);
++    }
++}
++
++/// Give a navigation request that a service worker passes on to the network the origin and the URL
++/// list that it had, as step 12 of <https://fetch.spec.whatwg.org/#dom-request> does.
++///
++/// The process of the worker only names the navigation. It has to be one that a worker of its
++/// origin is handling, and the request has to be for the same resource.
++pub(crate) fn restore_navigation(request: &mut Request, context: &FetchContext) {
++    let Some(id) = request.service_worker_navigation_id.take() else {
++        return;
++    };
++    let service_workers = context.state.service_workers.read();
++    let Some(navigation) = service_workers.navigations.get(&id) else {
++        return;
++    };
++    let is_same_resource = navigation.method == request.method &&
++        navigation
++            .url_list
++            .last()
++            .is_some_and(|url| url.url() == request.current_url());
++    if request.mode != RequestMode::Navigate ||
++        request.redirect_mode != RedirectMode::Manual ||
++        request.origin != Origin::Origin(navigation.worker_origin.clone()) ||
++        !is_same_resource
++    {
++        return;
++    }
++    request.origin = navigation.origin.clone();
++    request.url_list = navigation.url_list.clone();
++    drop(service_workers);
++    hide_earlier_redirects(request);
++}
++
+ /// Stop the bodies of all responses that the service worker sends from now on, and of those that
+ /// nothing has received yet.
+ fn cancel_responses(mut receiver: UnboundedReceiver<ServiceWorkerFetchResponse>) {
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index ef576d7d6..105aa04cc 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -6,7 +6,10 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use http::Method;
+-use http::header::{HeaderMap, HeaderValue, RANGE, SET_COOKIE};
++use http::header::{HeaderMap, HeaderValue, ORIGIN, RANGE, SET_COOKIE};
++use http_body_util::combinators::BoxBody;
++use hyper::body::{Bytes, Incoming};
++use hyper::{Request as HyperRequest, Response as HyperResponse};
+ use ipc_channel::ipc;
+ use net::fetch::methods::CancellationListener;
+ use net::service_workers::ServiceWorkers;
+@@ -14,7 +17,8 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::policy_container::{EmbedderPolicy, EmbedderPolicyValue, PolicyContainer};
+ use net_traits::request::{
+     BodySource, Destination, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBody,
+-    RequestBuilder, RequestClient, RequestMode, create_request_body_with_content,
++    RequestBuilder, RequestClient, RequestId, RequestMode, ServiceWorkersMode,
++    create_request_body_with_content,
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+@@ -22,6 +26,7 @@ use net_traits::service_workers::{
+     ServiceWorkerBodyRequest, ServiceWorkerFetch, ServiceWorkerFetchResponse, ServiceWorkerNetMsg,
+     ServiceWorkerResponse, ServiceWorkerResponseBody,
+ };
++use parking_lot::Mutex;
+ use servo_base::generic_channel::{self, GenericCallback};
+ use servo_base::id::{
+     ServiceWorkerClientId, ServiceWorkerId, ServiceWorkerRegistrationId, TEST_NAMESPACE,
+@@ -29,7 +34,7 @@ use servo_base::id::{
+ };
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ 
+-use crate::{fetch_with_context, new_fetch_context};
++use crate::{fetch_with_context, make_server, mock_origin, new_fetch_context};
+ 
+ fn url(path: &str) -> ServoUrl {
+     ServoUrl::parse("https://example.com")
+@@ -833,3 +838,101 @@ fn test_body_size_of_service_worker_response() {
+         );
+     }
+ }
++
++/// Let a service worker pass a redirected cross-origin navigation on to the network. Returns the
++/// `Origin` header that the server gets, and the number of URLs of the response.
++fn pass_on_navigation(
++    change: impl FnOnce(&mut RequestBuilder) + Send + 'static,
++) -> (HeaderValue, usize) {
++    let origin_header = Arc::new(Mutex::new(None));
++    let received_origin_header = origin_header.clone();
++    let (server, server_url) = make_server(
++        move |request: HyperRequest<Incoming>,
++              _: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            *received_origin_header.lock() = request.headers().get(ORIGIN).cloned();
++        },
++    );
++    let origin = server_url.origin();
++    let (sender, receiver) = generic_channel::channel().unwrap();
++    let mut context = new_fetch_context(None, None, None);
++    let registration = PublishedRegistration {
++        scope_url: server_url.url(),
++        ..published_registration()
++    };
++    let client = controlled_client(origin.clone(), registration.id);
++    {
++        let mut service_workers = context.state.service_workers.write();
++        service_workers.add_manager(origin.clone(), sender);
++        service_workers.set_registrations(&origin, vec![registration]);
++    }
++
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        server_url.clone(),
++        Referrer::NoReferrer,
++    )
++    .method(Method::POST)
++    .mode(RequestMode::Navigate)
++    .redirect_mode(RedirectMode::Manual)
++    .destination(Destination::Document)
++    .url_list(vec![
++        UrlWithBlobClaim::from_url_without_having_claimed_blob(
++            ServoUrl::parse("http://servo.org/").unwrap(),
++        ),
++        server_url,
++    ])
++    .origin(mock_origin())
++    .policy_container(Default::default())
++    .build();
++
++    let mut worker_context = context.clone();
++    let worker = std::thread::spawn(move || {
++        let ServiceWorkerNetMsg::Fetch(fetch) = receiver.recv().unwrap() else {
++            panic!("Expected a fetch");
++        };
++        // The worker is not told where the navigation comes from.
++        assert!(fetch.request.url_list.is_empty());
++        let mut request = (*fetch.request)
++            .origin(origin)
++            .client(client)
++            .policy_container(Default::default());
++        request.service_workers_mode = ServiceWorkersMode::None;
++        change(&mut request);
++        let response = fetch_with_context(request.build(), &mut worker_context);
++        assert!(!response.is_network_error());
++        let mut response_for_page = service_worker_response(ResponseType::Basic, 200);
++        response_for_page.url_list.clone_from(&response.url_list);
++        fetch
++            .response_sender
++            .send(ServiceWorkerFetchResponse::Response(Box::new(
++                response_for_page,
++            )))
++            .unwrap();
++        response.url_list.len()
++    });
++    assert!(!fetch_with_context(request, &mut context).is_network_error());
++    let url_count = worker.join().unwrap();
++    let _ = server.close();
++    let origin_header = origin_header.lock().take().unwrap();
++    (origin_header, url_count)
++}
++
++#[test]
++fn test_navigation_passed_on_by_service_worker_keeps_its_origin() {
++    let expected = HeaderValue::from_static("http://servo.org");
++    assert_eq!(pass_on_navigation(|_| {}), (expected.clone(), 1));
++
++    // The worker cannot use it for anything else.
++    let changes: [fn(&mut RequestBuilder); 5] = [
++        |request| request.service_worker_navigation_id = None,
++        |request| request.service_worker_navigation_id = Some(RequestId::default()),
++        |request| request.method = Method::PUT,
++        |request| request.mode = RequestMode::SameOrigin,
++        |request| request.redirect_mode = RedirectMode::Follow,
++    ];
++    for change in changes {
++        let (origin_header, url_count) = pass_on_navigation(change);
++        assert_ne!(origin_header, expected);
++        assert_eq!(url_count, 1);
++    }
++}
+diff --git a/components/script/dom/fetch/request.rs b/components/script/dom/fetch/request.rs
+index a50602523..6467c1675 100644
+--- a/components/script/dom/fetch/request.rs
++++ b/components/script/dom/fetch/request.rs
+@@ -194,6 +194,10 @@ impl Request {
+         request.traversable_for_user_prompts = traversable_for_user_prompts;
+         // TODO: `entry settings object` is not implemented in Servo yet.
+         request.origin = Origin::Client;
++        // origin: request’s origin, and URL list: a clone of request’s URL list.
++        // Note: these are only significant for the navigation requests of a service worker. The
++        // worker does not know them, but net does.
++        request.service_worker_navigation_id = temporary_request.service_worker_navigation_id;
+         request.referrer = temporary_request.referrer;
+         request.referrer_policy = temporary_request.referrer_policy;
+         request.mode = temporary_request.mode;
+@@ -233,15 +237,14 @@ impl Request {
+             // Step 13.3. Unset request’s history-navigation flag.
+             request.history_navigation = false;
+             // Step 13.4. Set request’s origin to "client".
+-            // TODO
++            request.service_worker_navigation_id = None;
+             // Step 13.5. Set request’s referrer to "client".
+             request.referrer = global.get_referrer();
+             // Step 13.6. Set request’s referrer policy to the empty string.
+             request.referrer_policy = MsgReferrerPolicy::EmptyString;
+             // Step 13.7. Set request’s URL to request’s current URL.
+-            // TODO
+             // Step 13.8. Set request’s URL list to « request’s URL ».
+-            // TODO
++            // Note: it has no other URLs without the id of the navigation request.
+         }
+ 
+         // Step 14. If init["referrer"] exists, then:
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index 4591e745a..1e638f30a 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -302,6 +302,7 @@ pub(crate) fn request_init_from_request(request: NetTraitsRequest) -> RequestBui
+     builder.priority = request.priority;
+     builder.reload_navigation = request.reload_navigation;
+     builder.history_navigation = request.history_navigation;
++    builder.service_worker_navigation_id = request.service_worker_navigation_id;
+     builder
+ }
+ 
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index dadef7832..cd7fdf22f 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -577,6 +577,9 @@ pub struct RequestBuilder {
+     pub client: Option<RequestClient>,
+     /// The id of <https://fetch.spec.whatwg.org/#concept-request-reserved-client>
+     pub reserved_client_id: Option<ServiceWorkerClientId>,
++    /// Servo internal: the navigation request that net gave to a service worker, if this is a copy
++    /// of it that script did not change. Net then restores the origin and the URL list.
++    pub service_worker_navigation_id: Option<RequestId>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-destination>
+     pub destination: Destination,
+     pub priority: RequestPriority,
+@@ -670,6 +673,7 @@ impl RequestBuilder {
+             origin: Origin::Client,
+             client: None,
+             reserved_client_id: None,
++            service_worker_navigation_id: None,
+             policy_container: RequestPolicyContainer::default(),
+             referrer,
+             referrer_policy: ReferrerPolicy::EmptyString,
+@@ -904,6 +908,7 @@ impl RequestBuilder {
+         request.crash = self.crash;
+         request.client = self.client;
+         request.reserved_client_id = self.reserved_client_id;
++        request.service_worker_navigation_id = self.service_worker_navigation_id;
+         request.user_activation = self.user_activation;
+         request.policy_container = self.policy_container;
+         request.is_internal_request = self.is_internal_request;
+@@ -947,6 +952,9 @@ pub struct Request {
+     pub client: Option<RequestClient>,
+     /// The id of <https://fetch.spec.whatwg.org/#concept-request-reserved-client>
+     pub reserved_client_id: Option<ServiceWorkerClientId>,
++    /// Servo internal: the navigation request that net gave to a service worker, if this is a copy
++    /// of it that script did not change. Net then restores the origin and the URL list.
++    pub service_worker_navigation_id: Option<RequestId>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-window>
+     pub traversable_for_user_prompts: TraversableForUserPrompts,
+     pub target_webview_id: Option<WebViewId>,
+@@ -1029,6 +1037,7 @@ impl Request {
+             history_navigation: false,
+             client: None,
+             reserved_client_id: None,
++            service_worker_navigation_id: None,
+             traversable_for_user_prompts: TraversableForUserPrompts::Client,
+             keep_alive: false,
+             service_workers_mode: ServiceWorkersMode::All,

@@ -1,0 +1,290 @@
+Subject: [PATCH] servo: Preload the module of a Link header
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index efae0245d3b8233db11a6a7cc20c2300b6172153..ae9d45120999ace96a80432352178fd918829f2b 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -316,6 +316,9 @@ pub struct Preferences {
+     /// Ignore a float without any inline size unless there is another float next to it, as other
+     /// browsers do. The specification keeps later content and floats past its edge.
+     pub compat_zero_width_floats_enabled: bool,
++    /// Fetch the module of a `Link` header with `rel=modulepreload`, as Chrome, Firefox and Safari
++    /// do. The specification only does so for a `<link>` element.
++    pub compat_link_header_modulepreload_enabled: bool,
+     pub fonts_default: String,
+     pub fonts_serif: String,
+     pub fonts_sans_serif: String,
+@@ -831,6 +834,7 @@ impl Preferences {
+             compat_style_error_event_enabled: true,
+             compat_top_layer_offset_parent_enabled: true,
+             compat_zero_width_floats_enabled: true,
++            compat_link_header_modulepreload_enabled: true,
+             fonts_default: String::new(),
+             fonts_default_monospace_size: 13,
+             fonts_default_size: 16,
+diff --git a/components/script/dom/html/document_metadata/htmllinkelement.rs b/components/script/dom/html/document_metadata/htmllinkelement.rs
+index 93a1e865372b2fc7ce4c3af3188463c51f6131de..bbfe7c92c23b6f23ee91a997bdf1efc46b096572 100644
+--- a/components/script/dom/html/document_metadata/htmllinkelement.rs
++++ b/components/script/dom/html/document_metadata/htmllinkelement.rs
+@@ -6,7 +6,6 @@ use std::borrow::{Borrow, ToOwned};
+ use std::cell::Cell;
+ use std::default::Default;
+ use std::rc::Rc;
+-use std::str::FromStr;
+ 
+ use bytes::BytesMut;
+ use dom_struct::dom_struct;
+@@ -1054,36 +1053,16 @@ impl HTMLLinkElement {
+         }
+ 
+         // Step 2. Let destination be the current state of el's as attribute (a destination), or "script" if it is in no state.
+-        let destination = el
+-            .get_attribute_string_value(&local_name!("as"))
+-            .map(|mut value| {
+-                value.make_ascii_lowercase();
+-                value
+-            })
+-            .and_then(|value| match value.as_str() {
+-                // `Destination::from_str` will map an empty string to `Destination::None`
+-                "" => None,
+-                // "fetch" is a valid preload destination, but not for modules
+-                "fetch" => Some(Destination::None),
+-                _ => Destination::from_str(&value).ok(),
+-            })
+-            .unwrap_or(Destination::Script);
++        let destination = LinkProcessingOptions::translate_a_modulepreload_destination(
++            el.get_attribute_string_value(&local_name!("as")).as_deref(),
++        );
+ 
+         let document = self.owner_document_unrooted(cx.no_gc());
+         let global = document.global();
+ 
+-        // A module preload destination is "json", "style", "text" or a script-like destination.
+-        let is_a_modulepreload_destination = match destination {
+-            Destination::Json | Destination::Style | Destination::Text => true,
+-            // https://fetch.spec.whatwg.org/#ref-for-request-destination-script-like
+-            // While "xslt" can cause script execution, it is not relevant here.
+-            Destination::Xslt => false,
+-            d => d.is_script_like(),
+-        };
+-
+         // Step 3. If destination is not a module preload destination, then queue an element task on the
+         // networking task source given el to fire an event named error at el, and return.
+-        if !is_a_modulepreload_destination {
++        if !LinkProcessingOptions::is_a_modulepreload_destination(destination) {
+             return global
+                 .task_manager()
+                 .networking_task_source()
+diff --git a/components/script/dom/html/document_metadata/processingoptions.rs b/components/script/dom/html/document_metadata/processingoptions.rs
+index 89e7d68fdccec753817f6f8c99f18b39aa8cf86f..5921f890825408c4e23ddea7b3feebf25e366531 100644
+--- a/components/script/dom/html/document_metadata/processingoptions.rs
++++ b/components/script/dom/html/document_metadata/processingoptions.rs
+@@ -9,18 +9,20 @@ use bytes::{Bytes, BytesMut};
+ use cssparser::match_ignore_ascii_case;
+ use http::header::HeaderMap;
+ use hyper_serde::Serde;
++use js::context::JSContext;
+ use mime::Mime;
+ use net_traits::fetch::headers::get_decode_and_split_header_name;
+ use net_traits::mime_classifier::{MediaType, MimeClassifier};
+ use net_traits::policy_container::PolicyContainer;
+ use net_traits::request::{
+-    CorsSettings, Destination, Initiator, PreloadId, PreloadKey, Referrer, RequestBuilder,
+-    RequestClient, RequestId,
++    CorsSettings, CredentialsMode, Destination, Initiator, ParserMetadata, PreloadId, PreloadKey,
++    Referrer, RequestBuilder, RequestClient, RequestId,
+ };
+ use net_traits::{FetchMetadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
+ pub use nom_rfc8288::complete::LinkDataOwned as LinkHeader;
+ use nom_rfc8288::complete::link_lenient as parse_link_header;
+ use servo_base::id::WebViewId;
++use servo_config::pref;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use strum::IntoStaticStr;
+ 
+@@ -37,7 +39,8 @@ use crate::fetch::fetch::create_a_potential_cors_request_with_claim;
+ use crate::fetch::network_listener::{
+     FetchResponseListener, ResourceTimingListener, submit_timing,
+ };
+-use crate::scripting::fetching_options::ScriptFetchPriority;
++use crate::scripting::fetching_options::{ScriptFetchOptions, ScriptFetchPriority};
++use crate::scripting::script_module::fetch_a_modulepreload_module;
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
+ trait ValueForKeyInLinkHeader {
+@@ -115,6 +118,11 @@ impl LinkProcessingOptions {
+             };
+             // Step 1.4. Set options's destination to destination.
+             self.destination = destination;
++        } else if rel == "modulepreload" {
++            // The specification has no steps for this type of link. Follow the `<link>` element.
++            self.destination = Self::translate_a_modulepreload_destination(
++                link_object.value_for_key_in_link_header("as"),
++            );
+         }
+         // Step 2. If attribs["crossorigin"] exists and is an ASCII case-insensitive match for one of the
+         // CORS settings attribute keywords, then set options's crossorigin to the CORS settings attribute
+@@ -150,7 +158,7 @@ impl LinkProcessingOptions {
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#process-a-link-header>
+-    fn process_link_header(self, rel: &str, document: &Document) {
++    fn process_link_header(self, cx: &mut JSContext, rel: &str, document: &Document) {
+         if rel == "preload" {
+             // https://html.spec.whatwg.org/multipage/#link-type-preload:process-a-link-header
+             // The process a link header step for this type of link given a link processing options options
+@@ -159,9 +167,93 @@ impl LinkProcessingOptions {
+                 return;
+             }
+             self.preload(document.window().webview_id(), None, document);
++        } else if rel == "modulepreload" && pref!(compat_link_header_modulepreload_enabled) {
++            // https://html.spec.whatwg.org/multipage/#link-type-modulepreload:process-a-link-header
++            // The specification does nothing here, but other browsers preload the module.
++            self.modulepreload(cx, document);
+         }
+     }
+ 
++    /// Step 2 of <https://html.spec.whatwg.org/multipage/#link-type-modulepreload:fetch-and-process-the-linked-resource-2>
++    pub(crate) fn translate_a_modulepreload_destination(
++        potential_destination: Option<&str>,
++    ) -> Destination {
++        let Some(potential_destination) = potential_destination else {
++            return Destination::Script;
++        };
++        match potential_destination.to_ascii_lowercase().as_str() {
++            // `Destination::from_str` will map an empty string to `Destination::None`
++            "" => Destination::Script,
++            // "fetch" is a valid preload destination, but not for modules
++            "fetch" => Destination::None,
++            value => Destination::from_str(value).unwrap_or(Destination::Script),
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#module-preload-destination>
++    pub(crate) fn is_a_modulepreload_destination(destination: Destination) -> bool {
++        // A module preload destination is "json", "style", "text" or a script-like destination.
++        match destination {
++            Destination::Json | Destination::Style | Destination::Text => true,
++            // https://fetch.spec.whatwg.org/#ref-for-request-destination-script-like
++            // While "xslt" can cause script execution, it is not relevant here.
++            Destination::Xslt => false,
++            destination => destination.is_script_like(),
++        }
++    }
++
++    /// Steps 1 to 14 of <https://html.spec.whatwg.org/multipage/#link-type-modulepreload:fetch-and-process-the-linked-resource-2>
++    /// for a `Link` header, which has no element to fire events at.
++    fn modulepreload(self, cx: &mut JSContext, document: &Document) {
++        // Step 1. If there is no URL, then return.
++        if self.href.is_empty() {
++            return;
++        }
++
++        // Step 3. If destination is not a module preload destination, then return.
++        if !Self::is_a_modulepreload_destination(self.destination) {
++            return;
++        }
++
++        // Step 4. Let url be the result of encoding-parsing a URL.
++        // Step 5. If url is failure, then return.
++        let Ok(url) = document.encoding_parse_a_url(&self.href) else {
++            return;
++        };
++        let global = document.owner_global();
++        let url = ensure_blob_referenced_by_url_is_kept_alive(&global, url);
++
++        // Step 7. Let credentials mode be the CORS settings attribute credentials mode.
++        let credentials_mode = match self.cross_origin {
++            Some(CorsSettings::UseCredentials) => CredentialsMode::Include,
++            Some(CorsSettings::Anonymous) | None => CredentialsMode::CredentialsSameOrigin,
++        };
++
++        // Step 10. If there is no integrity attribute, then set integrity metadata to the result of
++        // resolving a module integrity metadata with url and settings object.
++        let integrity_metadata = if self.integrity.is_empty() {
++            global
++                .import_map()
++                .resolve_a_module_integrity_metadata(&url.url())
++        } else {
++            self.integrity
++        };
++
++        // Step 13. Let options be a script fetch options.
++        let options = ScriptFetchOptions {
++            cryptographic_nonce: self.cryptographic_nonce_metadata,
++            integrity_metadata,
++            parser_metadata: ParserMetadata::NotParserInserted,
++            credentials_mode,
++            referrer_policy: self.referrer_policy,
++            render_blocking: false,
++            fetch_priority: self.fetch_priority,
++        };
++
++        // Step 14. Fetch a modulepreload module script graph.
++        fetch_a_modulepreload_module(cx, url, self.destination, &global, options, |_, _| {});
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#translate-a-preload-destination>
+     pub(crate) fn translate_a_preload_destination(
+         potential_destination: &str,
+@@ -378,6 +470,7 @@ pub(crate) fn extract_links_from_headers(headers: &Option<Serde<HeaderMap>>) ->
+ 
+ /// <https://html.spec.whatwg.org/multipage/#process-link-headers>
+ pub(crate) fn process_link_headers(
++    cx: &mut JSContext,
+     link_headers: &[LinkHeader],
+     document: &Document,
+     phase: LinkProcessingPhase,
+@@ -450,7 +543,7 @@ pub(crate) fn process_link_headers(
+             ))
+         }
+         // Step 2.9. Run the process a link header steps for rel given options.
+-        options.process_link_header(rel, document);
++        options.process_link_header(cx, rel, document);
+     }
+ }
+ 
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+index 47616a5f5b9a5169e9bba694b75eb8ae8662696b..50c2dd13d31d84213d1ebcbae88f855cc79f0127 100644
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -1174,6 +1174,7 @@ impl ParserContext {
+         document.set_ancestor_origins_list(&document.ancestor_origins_list_creation_steps(cx));
+         // Step 17. Process link headers given document, navigationParams's response, and "pre-media".
+         process_link_headers(
++            cx,
+             &self.navigation_params.link_headers,
+             document,
+             LinkProcessingPhase::PreMedia,
+@@ -1193,8 +1194,8 @@ impl ParserContext {
+                 .upcast::<GlobalScope>()
+                 .task_manager()
+                 .networking_task_source()
+-                .queue(task!(process_link_headers_task: move || {
+-                    process_link_headers(&link_headers, &document.root(), LinkProcessingPhase::Media);
++                .queue(task!(process_link_headers_task: move |cx| {
++                    process_link_headers(cx, &link_headers, &document.root(), LinkProcessingPhase::Media);
+                 }));
+         }
+     }
+@@ -1405,7 +1406,7 @@ impl ParserContext {
+         doc_body.AppendChild(cx, &node).expect("Appending failed");
+         // Step 7. Process link headers given document, navigationParams's response, and "media".
+         let link_headers = std::mem::take(&mut self.navigation_params.link_headers);
+-        process_link_headers(&link_headers, doc, LinkProcessingPhase::Media);
++        process_link_headers(cx, &link_headers, doc, LinkProcessingPhase::Media);
+     }
+ 
+     /// Load a JSON document with a pretty-printing, interactive viewer.
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index ca5a50c1aa2dfa7ffbc87a89cfc013e3c7f36ad7..ce277273db2e80bfc7c1a49f038c1ab9e632f75e 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -79,6 +79,7 @@
+               "compat_top_layer_offset_parent_enabled",
+               "compat_zero_width_floats_enabled",
+               "compat_bullet_spacing_enabled",
++              "compat_link_header_modulepreload_enabled",
+           ],
+       };
+ 

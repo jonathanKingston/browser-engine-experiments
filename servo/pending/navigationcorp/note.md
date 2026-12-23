@@ -1,1 +1,0 @@
-**Check the resource policy of frame navigations.** A document whose embedder policy is `require-corp` or `credentialless` blocks a frame response that needs a `Cross-Origin-Resource-Policy` header and has none, on every redirect as well. Net does the check, with the origin and policy of the frame’s container. [Causes and results](notes/pending-assertion-losses.md).

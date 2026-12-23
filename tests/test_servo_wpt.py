@@ -82,7 +82,7 @@ class RunInfoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             files = {
-                "out/servo/target/release/base": "", "urls.txt": "/a.html\n",
+                "out/servo/target/release/base": "#!/bin/sh\n", "urls.txt": "/a.html\n",
                 "wpt/tools/localpaths.py": "", "wpt/wptrunner/__init__.py": "",
                 "wpt/tools/webtransport/h3/webtransport_h3_server.py":
                     "async def _connect_to_server(host, port):\n    pass\n",
@@ -97,6 +97,7 @@ class RunInfoTest(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
+            (root / "out/servo/target/release/base").chmod(0o755)
             done = subprocess.run(
                 [sys.executable, "-c", START, ROOT / "scripts", "ipv6" if ipv6 else "ipv4",
                  str(running),
