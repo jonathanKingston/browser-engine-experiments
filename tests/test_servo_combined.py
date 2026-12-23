@@ -96,6 +96,11 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(servo_combined.coverage(landed)[:2], ({LAST["name"]}, {"one"}))
         dropped = {**index, "entries": {**index["entries"], "dropped": "0"}}
         self.assertIsNone(servo_combined.coverage(dropped))
+        # Unless the run also measured a landed stage that does the same.
+        dropped["replaced"] = {"dropped": LAST["name"]}
+        self.assertIsNone(servo_combined.coverage(dropped))
+        dropped["entries"][LAST["name"]] = "0"
+        self.assertEqual(servo_combined.coverage(dropped)[:2], ({LAST["name"]}, {"one"}))
 
 
 if __name__ == "__main__":

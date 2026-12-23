@@ -55,7 +55,7 @@ The estimate for landed patches still adds up separate results. It includes abou
 
 Nine patches needed more than a clean apply. Six merged automatically: `parserregistry`, `querytransition`, `offlinesuspend`, `animationdependencies`, `maskimage` and `svgclip`. Three needed a choice, and each kept both sides:
 
-* `pseudosibling` and `pseudosiblings` fix the same bug with separate flags in Stylo. One of them can probably go.
+* `pseudosibling` and `pseudosiblings` fix the same bug with separate flags in Stylo. `pseudosibling` has since been dropped. The index records this as `replaced`, so the run still counts.
 * `disconnecterrors` and `audiocompressor` add neighbouring code to `audionode.rs`.
 * `clippolygon` conflicts in the imports of `display_list/mod.rs`.
 

@@ -1,8 +1,10 @@
 # Corrections to earlier stages
 
+`pseudosibling` was dropped on 23 December 2026. The landed `pseudosiblings` sets the same flag wherever it did, and also for lazily resolved pseudo-elements. The other 17 stages now sit on `rtcenable`. Only the context of `parserregistry`, `objectloaddelay` and `querytransition` changed. The comparisons below include `pseudosibling`.
+
 ## Mac comparison after column layout
 
-The [paired run](../pending/querytransition/focused.json.gz) covers 18 pending stages from `georgiandigit` through `querytransition` after `columnedges`. Both macOS arm64 builds used experimental features, dummy media and the original 13,596 URLs. Passes went from 10,856 to 10,905. The batch gained 51 pages and lost two, with 73 assertion gains and one loss. On pages both Firefox and Safari pass, it gained 44 and lost one. These are endpoint measurements for the batch.
+The [paired run](../results/batches/columnedges-querytransition-macos.json.gz) covers 18 pending stages from `georgiandigit` through `querytransition` after `columnedges`. Both macOS arm64 builds used experimental features, dummy media and the original 13,596 URLs. Passes went from 10,856 to 10,905. The batch gained 51 pages and lost two, with 73 assertion gains and one loss. On pages both Firefox and Safari pass, it gained 44 and lost one. These are endpoint measurements for the batch.
 
 * The [first repeat](../results/batches/columnedges-querytransition-control-1.json.gz) and [second repeat](../results/batches/columnedges-querytransition-control-2.json.gz) cover both lost pages and the one crash. Both builds still crashed on `navigate-anchor-download.html` in the original run and both repeats.
 * `execution-timing/077.html` passed both repeats on both builds. In ten further paired runs, it passed seven times before and nine after.
