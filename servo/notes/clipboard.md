@@ -53,7 +53,7 @@ The 15 pages that still time out did so before. Two of them concern this area: `
 ## What remains
 
 - `/uievents/textInput/api.html` still times out. It needs `execCommand('insertText')` in text fields, which shares almost no code with this.
-- The text of a selection has no line breaks between paragraphs, so pasting several paragraphs as plain text joins them. It came from `Selection.toString()` before these patches. The `plaintext-only/paste` and `plain-text-copy-paste-of-paragraph` pages fail for this.
+- The text of a selection has no line breaks between paragraphs, so pasting several paragraphs as plain text joins them. [Later entries](selection-text.md) fix this.
 - `clipboard-copy-selection-line-break` expects `\r` in preformatted text to survive a copy.
 - Copied HTML keeps the `style` attributes but not styles from a style sheet, and does not drop `opacity`. `copy-elements-with-css-vars`, `paste-in-list-with-inline-style` and `clipboard-copy-selection-style-opacity` need that.
 - `InputEvent.data` stays null in editable content, where the data is in `dataTransfer`.
