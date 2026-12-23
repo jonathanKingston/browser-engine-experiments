@@ -445,3 +445,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webrtcbackend](focused/webrtcbackend.json.gz) on `iteratorremoval` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcnegotiation](focused/rtcnegotiation.json.gz) on `webrtcbackend` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcdatachannels](focused/rtcdatachannels.json.gz) on `rtcnegotiation` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [audiocompressor](focused/audiocompressor.json.gz) on `locationvalueof` (recorded trees) | 224 / 423 (52.96%) | 229 / 423 (54.14%) | 5 | 0 | 4 | 0 | 115 | 0 | 0 | 0 |
+| [backdroproot](focused/backdroproot.json.gz) on `audiocompressor` (recorded trees) | 445 / 667 (66.72%) | 452 / 667 (67.77%) | 8 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
+| [touchactions](focused/touchactions.json.gz) on `backdroproot` (recorded trees) | 378 / 788 (47.97%) | 383 / 788 (48.60%) | 6 | 1 | 6 | 0 | 7 | 7 | 0 | 0 |
+| [opaqueorigins](focused/opaqueorigins.json.gz) on `touchactions` (recorded trees) | 360 / 549 (65.57%) | 368 / 549 (67.03%) | 8 | 0 | 7 | 0 | 16 | 0 | 0 | 0 |
