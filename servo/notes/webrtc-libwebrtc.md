@@ -113,7 +113,7 @@ What to know:
 
 * **Order.** libwebrtc reports most changes from its signaling thread, but those of the DTLS and SCTP transports from its network thread. Passed on directly, they overtook the others: in 60 connections a page saw 19 different orders, such as SCTP connected before ICE was checking or before a channel had its id. The shim now sends them through the signaling thread.
 * **Early checks.** libwebrtc starts to check when a check from the other peer overtakes its answer. The state stays `new` until there is a remote description.
-* **ICE restart.** libwebrtc reports `checking` during a restart although the old pair still works. The driver leaves the state as it is.
+* **ICE restart.** libwebrtc reports `checking` during a restart although the old pair still works. The driver leaves the state as it is. It may do that only for a connection that is already `connected`: ICE and DTLS can both be reported before a first connection is `connecting`, and an earlier version then skipped that state.
 * **Statistics.** libwebrtc’s own JSON does not escape strings, and labels and candidates come from pages and other peers. The shim writes the JSON itself. The names of SRTP profiles are translated to the ones that WebRTC statistics use.
 * **Unknown candidates.** For a moment, a remote candidate may be known only from its checks, because its `.local` name has not been resolved. In about one connection in ten, `getSelectedCandidatePair()` had no candidate line for it when the first message arrived. It had one 1.5 seconds later. Chromium 159 was as likely to have a different line, and kept it.
 
