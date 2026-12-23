@@ -45,6 +45,8 @@ OLDEST = 100
 OLD = "2016"
 # The yearly Interop project's focus areas and their tests. scripts/servo_interop.py --save writes it.
 INTEROP = RESULTS / "interop.json.xz"
+# Features that a browser plans to remove, with their tests. notes/features-being-removed.md says how they were chosen.
+REMOVALS = DATA / "removals.json"
 # What a stable browser tracks, kept by hand, with how other browsers follow each check.
 READINESS = DATA / "readiness.json"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
@@ -167,6 +169,23 @@ def by_focus_area(areas, inventory, priority, ahead, browsers):
     return {"areas": [row(*area) for area in areas], "totals": totals, "pages": [
         [test, [number for number, (_, _, tests) in enumerate(areas) if test in tests],
          [product for product in MAJOR if test in browsers[product]]] for test in sorted(every - ahead)]}
+
+
+def by_removal(data, inventory, priority, ahead, browsers):
+    """Count the tests of each feature that a browser plans to remove, and list the ones left."""
+    def row(tests):
+        return {"urls": len(tests), "expected": len(tests & ahead), "priority_left": len((tests & priority) - ahead),
+                **{product: len(tests & browsers[product]) for product in MAJOR}}
+
+    features = [(feature, set(feature["tests"]) & inventory) for feature in data["features"]]
+    every = set().union(*(tests for _, tests in features))
+    # A test can belong to two features, so the total counts it once.
+    return {"checked": data["checked"], "source": data["source"], "total": row(every),
+            "features": [{"name": feature["name"], "plan": feature["plan"], "links": feature["links"], **row(tests)}
+                         for feature, tests in features],
+            "pages": [[test, [number for number, (_, tests) in enumerate(features) if test in tests],
+                       [product for product in MAJOR if test in browsers[product]]]
+                      for test in sorted(every - ahead)]}
 
 
 def readiness(checklist, measures, modules, areas):
@@ -482,6 +501,7 @@ def build():
         "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
         "burndown": old,
         "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
+        "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
