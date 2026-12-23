@@ -6,7 +6,7 @@ On 3,240 pages, these five start to pass, and did so in all four runs: `cache-st
 
 One page stops passing, every time: `frame-ancestors-from-serviceworker-cross-site.https.sub.html`. Its last check expects a page of `a.com` inside `b.com` inside `a.com` to use the service worker of `a.com`. `partitioned.tentative.https.html` expects the opposite, and Chrome and Firefox behave that way and fail this page too. Safari passes it, but not `partitioned.tentative`.
 
-Those runs used the patches before one line in `preferences.html` moved. The final patches are being measured again, each entry built by itself, and the lint and unit tests are still to come.
+Lint then found two values that were not rooted, now fixed, and passes. Those runs used the patches before that fix, so the final patches are being measured again. The unit tests are still to come.
 
 ## The storage key
 
