@@ -1,1 +1,0 @@
-**Transfer percentage heights of replaced grid items to columns.** A grid with a definite height sizes its rows and then measures items with an `aspect-ratio` again, so that a percentage height sets their width. Images, canvases and other replaced items use their natural ratio in the same way.

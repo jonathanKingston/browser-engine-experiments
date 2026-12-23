@@ -33,7 +33,7 @@ While the worker is still activating, the promise settles as soon as the navigat
 
 ### Measurements
 
-The [saved comparison](../pending/focusedancestors/focused.json.gz) covers all six entries as one batch, built on `weblocksnames`. It has all 340 service worker pages and 2,067 pages about frames, history, navigation, focus, windows, sandboxing and policies. Two release builds ran on the same Linux x86_64 machine with four processes.
+The [saved comparison](https://github.com/jonathanKingston/browser-engine-experiments/blob/9dd4fe36161c0655834ca6c2c5929f8bd6dc3255/servo/pending/focusedancestors/focused.json.gz) covers all six entries as one batch, built on `weblocksnames`. It has all 340 service worker pages and 2,067 pages about frames, history, navigation, focus, windows, sandboxing and policies. Two release builds ran on the same Linux x86_64 machine with four processes.
 
 * Six pages are gained: `about-blank-replacement`, `client-navigate`, `controlled-iframe-postMessage`, `local-url-inherit-controller`, `sandboxed-iframe-navigator-serviceworker` and `srcdoc-iframe`. Each gain repeats in three more runs per build with a new browser every time.
 * The service worker pages ran in full three times per build, and the third run is the saved one. In the first, `clients-get`, `static-router-fetch-event` and `static-router-multiple-caches` were lost.
@@ -66,7 +66,7 @@ Two release builds ran 3,142 pages on Linux x86_64 with four processes: all of `
 | Build | Pages passing | Assertions passing | Timeouts | Crashes |
 |---|---:|---:|---:|---:|
 | `weblocksnames` | 2,485 | 26,440 | 106 | 0 |
-| `redirectedcontroller` ([pair](../pending/redirectedcontroller/focused.json.gz)) | 2,495 | 26,463 | 106 | 0 |
+| `redirectedcontroller` ([pair](https://github.com/jonathanKingston/browser-engine-experiments/blob/b18f90292d9a914ebb9d9a6a60e65a7ff84ce4fa/servo/pending/redirectedcontroller/focused.json.gz)) | 2,495 | 26,463 | 106 | 0 |
 
 Nine pages under `/service-workers/service-worker/` are gained. Each passes in three more runs with a new browser every time, and in none of three without the patches:
 

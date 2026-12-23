@@ -17,7 +17,7 @@ Two release builds ran 4,095 pages on Linux x86_64 with four processes: service 
 | Build | Pages passing | Assertions passing | Timeouts | Crashes |
 |---|---:|---:|---:|---:|
 | `weblocksnames` | 3,025 | 26,625 | 132 | 1 |
-| `cachedtiming` ([pair](../pending/cachedtiming/focused.json.gz)) | 3,034 | 26,738 | 128 | 0 |
+| `cachedtiming` ([pair](https://github.com/jonathanKingston/browser-engine-experiments/blob/9f63fc27e4164d41cf3c3260d3845e743a34b8d6/servo/pending/cachedtiming/focused.json.gz)) | 3,034 | 26,738 | 128 | 0 |
 
 After the run, only a unit test of `workerbodysize` changed.
 
