@@ -1,0 +1,1 @@
+**Snap when the user stops scrolling.** Wheel and touch scrolls move freely, then animate to a snap position after 100 ms without input and without a finger down. Keyboard scrolls in a snap container animate to the next position. `scrollend` waits for the snap.
