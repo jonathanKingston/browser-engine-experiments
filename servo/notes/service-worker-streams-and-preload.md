@@ -34,8 +34,8 @@ A release build of stage 1077 ran 677 of these pages: service workers, streams a
 
 ## Still failing
 
-* `navigation-headers.https.html` passes 43 of 83 assertions and `same-site-cookies.https.html` 16 of 66. Both time out before their last cases.
-* `navigation-preload/redirect.https.html` needs `clients.matchAll()`. [Stages 1104–1114](service-worker-clients.md) add it, and the page then passes three of four assertions.
+* `navigation-headers.https.html` passes 43 of 83 assertions and `same-site-cookies.https.html` 16 of 66. Both time out before their last cases. [Later entries](service-worker-navigations-and-timing.md) end the timeouts and fix the first page.
+* `navigation-preload/redirect.https.html` needs `clients.matchAll()`. [Stages 1104–1114](service-worker-clients.md) add it, and the page then passes three of four assertions. [`preloadredirect`](service-worker-navigations-and-timing.md) fixes the last one.
 * Most static router pages register a module worker. [Stages 1122–1125](service-worker-modules-and-updates.md) add those.
 * Two static router assertions need `ignoreCase` to cover wildcard patterns, a bug in the `urlpattern` crate.
 * Static routes have no resource timing.

@@ -28,7 +28,32 @@ Every page that changed ran three more times on each build, with a new browser e
 
 `same-site-cookies.https.html` goes from 16 to 40 of 66 assertions, and `resource-timing-bodySize.https.html` from 6 to 22 of 24. The other seven gains in the pair are chance: the older build also passes those pages in some runs.
 
-The pair also has eight pages that stop passing and two failing pages that lose an assertion. In three more runs each, none of them fails every time on one build only. Longer runs are under way.
+## Lost pages
+
+No page fails on the newer build alone. Eight pages stop passing in the pair, and more varied in later runs.
+
+* **Test order.** `fetch-cors-exposed-header-names.https.html` leaves a worker registered for `resources/simple.html`. Any of `fetch-event`, `fetch-event-within-sw`, `static-router-fetch-event`, `static-router-main-resource` and `static-router-multiple-caches` then fails in the same browser, three times out of three on both builds. `navigation-headers`, `navigation-preload/redirect` and `same-site-cookies` used to time out, which restarted the browser. They finish now, so the worker can reach more pages.
+* **`update-not-allowed.https.html`** sometimes never ends, on both builds. How often is still being measured.
+* **`clients-get.https.html`** times out in 6 of 60 runs, and in 2 of 60 before. The page can miss a message that its frame sends before the page listens.
+* These also vary on both builds. Each count is out of 30 runs unless noted. The stale, preload and `iframe-src-204` runs came before the last fix to `workerbodysize`:
+
+| Page | Fails before | Fails after |
+|---|---:|---:|
+| `frame-src-same-document-meta.sub.html`, 90 runs | 3 | 7 |
+| `document-write-iframe.html` | 1 | 2 |
+| `redirect-keepalive.https.any.html` | 9 | 7 |
+| `navigation-unload-same-origin-fragment.html` | 21 | 11 |
+| `window-open-popup.html` | 6 | 10 |
+| `stale-script.html` | 10 | 8 |
+| `stale-css.html` | 8 | 8 |
+| `stale-image.html` | 14 | 15 |
+| `link-header-preload-delay-onload.html` | 2 | 3 |
+| `iframe-src-204.html` | 3 | 1 |
+| `same-document-traversal-cross-document-traversal.html`, 60 runs | 35 | 30 |
+
+`huge-fetch.any.sharedworker.html` failed once in the full run and passes three times out of three alone on both builds.
+
+## Preferences and other checks
 
 With `compat_service_worker_navigation_redirect_enabled` off, `navigation-preload/redirect` fails as before. `navigation-headers` stops after 29 assertions, not 43. Net now knows the redirects of a navigation that a worker passes on, and Fetch refuses such a response. With `compat_service_worker_timing_enabled` off, the four pages about worker times and server timing fail as before.
 

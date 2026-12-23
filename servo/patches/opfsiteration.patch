@@ -1,0 +1,361 @@
+Subject: [PATCH] servo: Iterate over directory handles
+
+diff --git a/components/script/dom/filesystem/filesystemdirectoryhandle.rs b/components/script/dom/filesystem/filesystemdirectoryhandle.rs
+index 36031d457007f1f0c28c91c80c26afce3d218a57..9d292d48aa47bad234ced7afd07f06ef918c4976 100644
+--- a/components/script/dom/filesystem/filesystemdirectoryhandle.rs
++++ b/components/script/dom/filesystem/filesystemdirectoryhandle.rs
+@@ -14,10 +14,14 @@ use crate::dom::bindings::codegen::Bindings::FileSystemDirectoryHandleBinding::{
+     FileSystemDirectoryHandleMethods, FileSystemGetDirectoryOptions, FileSystemGetFileOptions,
+     FileSystemRemoveOptions,
+ };
++use crate::dom::bindings::error::Fallible;
+ use crate::dom::bindings::refcounted::Trusted;
+ use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::USVString;
++use crate::dom::filesystemdirectoryhandleasynciterator::{
++    FileSystemDirectoryHandleAsyncIterator, FileSystemIterationKind,
++};
+ use crate::dom::filesystemhandle::FileSystemHandle;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::Promise;
+@@ -130,4 +134,40 @@ impl FileSystemDirectoryHandleMethods<crate::DomTypeHolder> for FileSystemDirect
+         };
+         Promise::new_resolved(cx, &self.global(), names)
+     }
++
++    /// <https://fs.spec.whatwg.org/#api-filesystemdirectoryhandle-asynciterable>
++    fn Entries(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<DomRoot<FileSystemDirectoryHandleAsyncIterator>> {
++        Ok(FileSystemDirectoryHandleAsyncIterator::new(
++            cx,
++            self,
++            FileSystemIterationKind::Entries,
++        ))
++    }
++
++    /// <https://fs.spec.whatwg.org/#api-filesystemdirectoryhandle-asynciterable>
++    fn Keys(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<DomRoot<FileSystemDirectoryHandleAsyncIterator>> {
++        Ok(FileSystemDirectoryHandleAsyncIterator::new(
++            cx,
++            self,
++            FileSystemIterationKind::Keys,
++        ))
++    }
++
++    /// <https://fs.spec.whatwg.org/#api-filesystemdirectoryhandle-asynciterable>
++    fn Values(
++        &self,
++        cx: &mut JSContext,
++    ) -> Fallible<DomRoot<FileSystemDirectoryHandleAsyncIterator>> {
++        Ok(FileSystemDirectoryHandleAsyncIterator::new(
++            cx,
++            self,
++            FileSystemIterationKind::Values,
++        ))
++    }
+ }
+diff --git a/components/script/dom/filesystem/filesystemdirectoryhandleasynciterator.rs b/components/script/dom/filesystem/filesystemdirectoryhandleasynciterator.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e0d8b463d397d9a9b2c27975a4f10fd9bc323e0
+--- /dev/null
++++ b/components/script/dom/filesystem/filesystemdirectoryhandleasynciterator.rs
+@@ -0,0 +1,230 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::conversions::ToJSValConvertible;
++use js::jsapi::{HandleValueArray, Heap};
++use js::jsval::{ObjectValue, UndefinedValue};
++use js::realm::CurrentRealm;
++use js::rust::HandleValue as SafeHandleValue;
++use js::rust::wrappers2::NewArrayObject;
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use storage_traits::client_storage::connection::{
++    FileSystemEntryKind, FileSystemRequest, FileSystemResponse,
++};
++
++use crate::dom::bindings::codegen::Bindings::FileSystemDirectoryHandleBinding::FileSystemDirectoryHandleAsyncIteratorMethods;
++use crate::dom::bindings::codegen::Bindings::ReadableStreamDefaultReaderBinding::ReadableStreamReadResult;
++use crate::dom::bindings::error::Fallible;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::USVString;
++use crate::dom::filesystemdirectoryhandle::FileSystemDirectoryHandle;
++use crate::dom::filesystemhandle::FileSystemHandle;
++use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
++use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
++use crate::realms::enter_auto_realm;
++
++/// What an iterator over a directory returns for each entry.
++#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
++pub(crate) enum FileSystemIterationKind {
++    Entries,
++    Keys,
++    Values,
++}
++
++/// The asynchronous iterator returned by `FileSystemDirectoryHandle.entries()`, `.keys()` and
++/// `.values()`.
++///
++/// This holds both the state of a
++/// [default asynchronous iterator object](https://webidl.spec.whatwg.org/#default-asynchronous-iterator-object)
++/// and the state from <https://fs.spec.whatwg.org/#api-filesystemdirectoryhandle-asynciterable>.
++#[dom_struct]
++pub(crate) struct FileSystemDirectoryHandleAsyncIterator {
++    reflector_: Reflector,
++
++    directory: Dom<FileSystemDirectoryHandle>,
++
++    /// <https://webidl.spec.whatwg.org/#default-asynchronous-iterator-object-kind>
++    kind: FileSystemIterationKind,
++
++    /// The name of the last entry that was returned. Entries are returned in the order of their
++    /// names, so this stands for the iterator's
++    /// [past results](https://fs.spec.whatwg.org/#filesystemdirectoryhandle-iterator-past-results).
++    last_name: DomRefCell<Option<String>>,
++
++    /// The promise that the last call of `next()` returned. It stands for the
++    /// [ongoing promise](https://webidl.spec.whatwg.org/#default-asynchronous-iterator-object-ongoing-promise)
++    /// while it is pending.
++    ongoing_promise: DomRefCell<Option<TracedPromise>>,
++
++    /// <https://webidl.spec.whatwg.org/#default-asynchronous-iterator-object-is-finished>
++    is_finished: Cell<bool>,
++}
++
++impl FileSystemDirectoryHandleAsyncIterator {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        directory: &FileSystemDirectoryHandle,
++        kind: FileSystemIterationKind,
++    ) -> DomRoot<FileSystemDirectoryHandleAsyncIterator> {
++        reflect_dom_object(
++            cx,
++            Box::new(FileSystemDirectoryHandleAsyncIterator {
++                reflector_: Reflector::new(),
++                directory: Dom::from_ref(directory),
++                kind,
++                last_name: Default::default(),
++                ongoing_promise: Default::default(),
++                is_finished: Default::default(),
++            }),
++            &*directory.global(),
++        )
++    }
++
++    /// The `nextSteps` of <https://webidl.spec.whatwg.org/#js-asynchronous-iterator-prototype-object>
++    fn next_steps(&self, cx: &mut JSContext) -> RootedPromise {
++        let global = self.global();
++        // Step 2. If object’s is finished is true, then resolve with an iterator result object
++        // that is done.
++        if self.is_finished.get() {
++            let promise = Promise::new(cx, &global);
++            resolve_with_iterator_result(cx, &promise, SafeHandleValue::undefined(), true);
++            return promise;
++        }
++
++        // Step 4. Let nextPromise be the result of getting the next iteration result.
++        // Note: The iterator is finished if this fails. `next()` waits for the result, so it can't
++        // tell that the flag is already set.
++        self.is_finished.set(true);
++        let request = FileSystemRequest::NextEntry {
++            directory: self.directory.upcast::<FileSystemHandle>().path().clone(),
++            after: self.last_name.borrow().clone(),
++        };
++        let this = Trusted::new(self);
++        global.request_file_system(cx, request, move |cx, promise, response| {
++            let this = this.root();
++            match response {
++                FileSystemResponse::NextEntry(Some((name, kind))) => {
++                    this.is_finished.set(false);
++                    this.resolve_with_entry(cx, promise, name, kind);
++                },
++                _ => resolve_with_iterator_result(cx, promise, SafeHandleValue::undefined(), true),
++            }
++        })
++    }
++
++    #[expect(unsafe_code)]
++    fn resolve_with_entry(
++        &self,
++        cx: &mut JSContext,
++        promise: &Promise,
++        name: String,
++        kind: FileSystemEntryKind,
++    ) {
++        *self.last_name.borrow_mut() = Some(name.clone());
++
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++        rooted!(&in(cx) let mut key = UndefinedValue());
++        rooted!(&in(cx) let mut value = UndefinedValue());
++        USVString(name.clone()).to_jsval(cx, key.handle_mut());
++        if !matches!(self.kind, FileSystemIterationKind::Keys) {
++            let path = self.directory.child_path(name);
++            FileSystemHandle::new(cx, &global, path, kind).to_jsval(cx, value.handle_mut());
++        }
++        match self.kind {
++            FileSystemIterationKind::Keys => {
++                resolve_with_iterator_result(cx, promise, key.handle(), false)
++            },
++            FileSystemIterationKind::Values => {
++                resolve_with_iterator_result(cx, promise, value.handle(), false)
++            },
++            FileSystemIterationKind::Entries => {
++                rooted_vec!(let mut pair);
++                pair.push(key.get());
++                pair.push(value.get());
++                let pair = HandleValueArray::from(&pair);
++                rooted!(&in(cx) let entry = unsafe { NewArrayObject(cx, &pair) });
++                rooted!(&in(cx) let entry = ObjectValue(entry.get()));
++                resolve_with_iterator_result(cx, promise, entry.handle(), false)
++            },
++        }
++    }
++}
++
++impl FileSystemDirectoryHandleAsyncIteratorMethods<crate::DomTypeHolder>
++    for FileSystemDirectoryHandleAsyncIterator
++{
++    /// The `next` method of
++    /// <https://webidl.spec.whatwg.org/#js-asynchronous-iterator-prototype-object>
++    fn Next(&self, cx: &mut JSContext) -> Fallible<RootedPromise> {
++        let ongoing_promise = self
++            .ongoing_promise
++            .borrow()
++            .as_ref()
++            .filter(|promise| promise.is_pending())
++            .map(|promise| promise.root(cx));
++        let promise = match ongoing_promise {
++            // Step 9. If ongoingPromise is not null, run nextSteps once it settles.
++            Some(ongoing_promise) => {
++                let global = self.global();
++                let promise = Promise::new(cx, &global);
++                let reaction = || {
++                    Box::new(OngoingPromiseSettled {
++                        iterator: Dom::from_ref(self),
++                        result_promise: promise.to_traced(),
++                    })
++                };
++                let handler =
++                    PromiseNativeHandler::new(cx, &global, Some(reaction()), Some(reaction()));
++                let mut realm = enter_auto_realm(cx, &*global);
++                ongoing_promise.append_native_handler(&mut realm.current_realm(), &handler);
++                promise
++            },
++            // Step 10. Otherwise, run them now.
++            None => self.next_steps(cx),
++        };
++        *self.ongoing_promise.borrow_mut() = Some(promise.to_traced());
++        Ok(promise)
++    }
++}
++
++/// Resolve `promise` with <https://tc39.es/ecma262/#sec-createiterresultobject>
++fn resolve_with_iterator_result(
++    cx: &mut JSContext,
++    promise: &Promise,
++    value: SafeHandleValue,
++    done: bool,
++) {
++    promise.resolve_native(
++        cx,
++        &ReadableStreamReadResult {
++            done: Some(done),
++            value: Heap::boxed(value.get()),
++        },
++    );
++}
++
++/// The `onSettled` function of `next`.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct OngoingPromiseSettled {
++    iterator: Dom<FileSystemDirectoryHandleAsyncIterator>,
++    result_promise: TracedPromise,
++}
++
++impl Callback for OngoingPromiseSettled {
++    fn callback(&self, cx: &mut CurrentRealm, _v: SafeHandleValue) {
++        let promise = self.iterator.next_steps(cx);
++        self.result_promise.resolve_native(cx, &promise);
++    }
++}
+diff --git a/components/script/dom/filesystem/mod.rs b/components/script/dom/filesystem/mod.rs
+index 6d88ffbd0ce4bd52384c7efd112597082ec4ac6f..d80466234890b8a71368d02c36bac511aedbf1bf 100644
+--- a/components/script/dom/filesystem/mod.rs
++++ b/components/script/dom/filesystem/mod.rs
+@@ -7,6 +7,7 @@ pub(crate) use self::filesystem::*;
+ pub(crate) mod filesystem;
+ pub(crate) mod filesystemdirectoryentry;
+ pub(crate) mod filesystemdirectoryhandle;
++pub(crate) mod filesystemdirectoryhandleasynciterator;
+ pub(crate) mod filesystemdirectoryreader;
+ pub(crate) mod filesystementry;
+ pub(crate) mod filesystemfileentry;
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 8effaa6301ae3454b71d0c52fef54bcd5678740c..5cb73b83672145524ae316a9274a7b638554b74a 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -687,7 +687,19 @@ DOMInterfaces = {
+ },
+ 
+ 'FileSystemDirectoryHandle': {
+-    'cx': ['GetDirectoryHandle', 'GetFileHandle', 'RemoveEntry', 'Resolve'],
++    'cx': [
++        'Entries',
++        'GetDirectoryHandle',
++        'GetFileHandle',
++        'Keys',
++        'RemoveEntry',
++        'Resolve',
++        'Values',
++    ],
++},
++
++'FileSystemDirectoryHandleAsyncIterator': {
++    'cx': ['Next'],
+ },
+ 
+ 'FileSystemHandle': {
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index 72c95cc01511e021da844775f7fa2b79292744d2..73ac5e3e6eeaf88a23db65d115afa32b60334c47 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -3143,7 +3143,7 @@ def DomTypes(
+                     getRetvalDeclarationForType(iterableDecl.keyType, descriptor).define()
+                 )
+                 traits += [f"crate::like::Setlike<Key={keytype}>"]
+-            if iterableDecl.hasKeyType():
++            if iterableDecl.hasKeyType() and not iterableDecl.isAsyncIterable():
+                 traits += [
+                     "crate::reflector::DomObjectIteratorWrap<Self>",
+                     "crate::iterable::IteratorDerives",
+diff --git a/components/script_bindings/webidls/FileSystemDirectoryHandle.webidl b/components/script_bindings/webidls/FileSystemDirectoryHandle.webidl
+index 72c996fd6182ab03e55679b7392d0f85b918f380..a829dc218b7e635f02a438a835c63079df6fa0c7 100644
+--- a/components/script_bindings/webidls/FileSystemDirectoryHandle.webidl
++++ b/components/script_bindings/webidls/FileSystemDirectoryHandle.webidl
+@@ -18,6 +18,8 @@ dictionary FileSystemRemoveOptions {
+ 
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_origin_private_file_system_enabled"]
+ interface FileSystemDirectoryHandle : FileSystemHandle {
++  async_iterable<USVString, FileSystemHandle>;
++
+   [NewObject]
+   Promise<FileSystemFileHandle> getFileHandle(USVString name, optional FileSystemGetFileOptions options = {});
+   [NewObject]
