@@ -14,7 +14,7 @@ The first two rows start at `wdcaret` and the next two at `fontloadevent`, two s
 
 ## Comparison
 
-The [saved pair](../pending/framesandbox/focused.json.gz) covers 1,352 navigation, history, iframe, object and user activation pages. It gained four page passes and lost one. No page newly crashed. The page results below are from 40 more runs on each build.
+The [saved pair](../results/focused/framesandbox.json.gz) covers 1,352 navigation, history, iframe, object and user activation pages. It gained four page passes and lost one. No page newly crashed. The page results below are from 40 more runs on each build.
 
 * `back-forward-multiple-frames.html`, `dispose-for-navigation-in-child.html` and `dispose-for-navigation-in-child-entries-updated.html` never passed before and always passed after.
 * `the-history-interface/001.html` was the fourth gain. It is not credited to these stages. It passed 24 times before and 19 after.
