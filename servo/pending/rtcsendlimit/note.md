@@ -1,0 +1,1 @@
+**Refuse to queue too much on a data channel.** `send()` throws an `OperationError` when more than 16 MiB would wait to be sent, as the specification asks. Chromium has the same limit. libwebrtc closes the channel instead. Drop this when upstream has a limit.
