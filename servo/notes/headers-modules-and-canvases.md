@@ -16,7 +16,7 @@ A module preload obeys the page's Content Security Policy.
 
 **Land `linkheaderprefetch` after `prefetchpolicy` in #350.** Servo's policy library never blocks a prefetch. Servo ignores prefetch headers today, so with this entry alone they would get past the page's policy, as `<link rel=prefetch>` already does. It is the last entry here so that the others don't have to wait for it.
 
-A build with `failedfetchtiming` and `prefetchpolicy` obeys the policy. `default-src 'none'` blocks a prefetch header in the same response, whichever header comes first. `img-src 'self'` allows it, a redirect to a blocked host stops at the redirect, and a report-only policy blocks nothing.
+A build with `failedfetchtiming` and `prefetchpolicy` obeys the policy. `default-src 'none'` blocks a prefetch header in the same response, whichever header comes first. `img-src 'self'` allows it, a redirect to a blocked host stops at the redirect, and a report-only policy blocks nothing. Blocked prefetches send a violation report and fire the event.
 
 ## `wasmmoduleclone`
 
