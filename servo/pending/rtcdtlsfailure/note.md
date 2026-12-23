@@ -1,0 +1,1 @@
+**Fail the connection when a certificate is refused.** `rtc` only noticed when the handshake timed out, and never on the side that refused. Patch it to report both, and drop the workaround in Servo. Drop the patch when `rtc` does this.

@@ -8,10 +8,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, build, burndown, by_age, estimate, first_added, priority_changes, readiness, run_summary,
-    site_measures, write,
+    READINESS, REMOVALS, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
+    run_summary, site_measures, write,
 )
-from servo_score import DATA, PINS, PRODUCTS, RESULTS
+from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
 
 
@@ -70,6 +70,23 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([old["css"], old["other"]], [1, 1])
         self.assertEqual(old["points"], [{"name": "base", "stage": 0, "css": 1, "other": 1},
                                          {"name": "next", "stage": 5, "css": 0, "other": 1}])
+
+    def test_removals_count_a_shared_page_once_and_drop_pages_wpt_no_longer_has(self):
+        feature = {"plan": "", "links": []}
+        data = {"checked": "", "source": "", "features": [{"name": "one", "tests": ["a", "b", "gone"], **feature},
+                                                          {"name": "two", "tests": ["b", "c"], **feature}]}
+        browsers = {"chrome": {"b", "c"}, "firefox": set(), "safari": {"b"}}
+        removals = by_removal(data, {"a", "b", "c", "d"}, {"b"}, {"a", "d"}, browsers)
+        self.assertEqual([row["urls"] for row in removals["features"]], [2, 2])
+        self.assertEqual(removals["total"], {"urls": 3, "expected": 1, "priority_left": 1,
+                                             "chrome": 2, "firefox": 0, "safari": 1})
+        self.assertEqual(removals["pages"], [["b", [0, 1], ["chrome", "safari"]], ["c", [1], ["chrome"]]])
+
+    def test_every_removal_is_a_pinned_test(self):
+        features = json.loads(REMOVALS.read_text())["features"]
+        tests = set(reference()[0])
+        for feature in features:
+            self.assertTrue(feature["tests"] and tests.issuperset(feature["tests"]), feature["name"])
 
     def test_readiness_adds_up_directories_and_leaves_gaps_empty(self):
         modules = {"wasm": Counter(urls=4, latest=2, chrome=3, firefox=4, safari=1)}
@@ -197,6 +214,10 @@ class DashboardTests(unittest.TestCase):
         for number, row in enumerate(focus["areas"]):
             self.assertEqual(row["left"], sum(number in areas for _, areas, _ in focus["pages"]))
             self.assertEqual(row["urls"], row["expected"] + row["left"])
+        removals = data["removals"]
+        self.assertEqual(removals["total"]["urls"] - removals["total"]["expected"], len(removals["pages"]))
+        for number, row in enumerate(removals["features"]):
+            self.assertEqual(row["urls"] - row["expected"], sum(number in of for _, of, _ in removals["pages"]))
         # The dates cover exactly the pages both browsers pass at the pinned WPT revision.
         self.assertEqual(len(first_added()), totals["priority"])
         for rows in (data["areas"], data["tops"]):
