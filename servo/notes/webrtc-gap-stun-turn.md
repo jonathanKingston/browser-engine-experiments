@@ -12,7 +12,7 @@ They follow `rtcdtlsrole`. The default backend, `rtc`, keeps gathering host cand
 ## How it works
 
 * **Failure.** Relay only counted as blocked, because there were no servers. Now it is blocked without a TURN server, or once gathering ends without a candidate. libwebrtc waits forever in that case.
-* **Changes.** `setConfiguration()` takes effect with the next gathering. The next offer restarts ICE if the servers or the policy changed, as RFC 9429 section 5.2.2 asks.
+* **Changes.** `setConfiguration()` takes effect with the next gathering. The next offer restarts ICE if the servers or the policy changed, as RFC 9429 section 5.2.2 asks. This is the only part of `rtciceservers` that the default build has.
 * **Content Security Policy.** When candidates are prohibited, libwebrtc is given no servers. Its own setting for “none” only filters what it reports, and would still contact them.
 * **Errors.** `address` and `port` are always null, because no candidate has exposed them. libwebrtc also asks each TURN server as a STUN server. An error from that is left out unless script listed the server for STUN.
 
@@ -29,7 +29,28 @@ libwebrtc already uses `.local` names for host candidates and blanks the related
 
 `rtc-turn`, which `rtc` already depends on, has a TURN server without sockets. The tests of the crate give it sockets on this machine and count every datagram. It can pretend that clients are behind a NAT. Nothing is installed, and no public server is used.
 
-RESULTS
+| Tests of `components/webrtc` | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| libwebrtc before | 50 | 0 | 6 |
+| libwebrtc after both entries | 59 | 0 | 6 |
+| `rtc`, before and after | 57 | 0 | 0 |
+
+The same checks ran in pages of a full build, headless on Linux x86_64:
+
+| Page | Before | After |
+| --- | --- | --- |
+| Candidates with a STUN and a TURN server | Host | Host, server-reflexive and relayed, with no local address |
+| Relay only on both sides, over UDP and over TCP | Fails | Connects through the server and delivers a message |
+| `setConfiguration()` with a STUN server, then an ICE restart | Host | Host and server-reflexive |
+| `webrtc 'block'`, with servers, `setConfiguration()`, relay only and `restartIce()` | No packet to the server | No packet to the server |
+
+[The 430 WebRTC pages](../results/controls/rtciceservers-libwebrtc.json.gz) of WPT gave the same results for `rtcdtlsrole` and `rtciceservers`, both with libwebrtc: 105 pages, 1,593 of 3,577 assertions, 15 timeouts and no crashes. None of them has a server.
+
+The default build and `rtcicecandidateerror` are still being measured with WPT.
+
+## Landing
+
+`rtclibplatforms` still applies after these entries. `rtctransceivers` and `rtclocaltracks` do not, because they also follow `rtcdtlsrole` and add lines in the same places. Whichever lands second needs a rebase and `lands_after`. Most conflicts are import lists and declarations next to each other. In `libwebrtc/driver.rs`, keep the longer version of the gathering state event, which notices when no candidate was found.
 
 ## What `rtc` would need
 
@@ -48,9 +69,9 @@ This repeats what libwebrtc has, so it is only worth it if `rtc` stays the defau
 
 * `stuns` servers are ignored, because libwebrtc would use them without encryption.
 * A relay does not connect to a peer that only has a `.local` name, as in Chromium. libwebrtc will not tell the server that address. The peer needs a server, too.
-* TURN over TLS was only tested up to the name lookup. A real server has not been tried, nor a certificate that must be refused.
-* libwebrtc silently skips TURN servers on ports below 1024 other than 53, 80 and 443, without an `icecandidateerror`.
-* Two entries for the same TURN server over UDP with different credentials share a socket, and gathering then takes much longer than ten seconds.
+* TURN over TLS refuses a server with a self-signed certificate, and reports an error. A server with a trusted certificate has not been tried. libwebrtc has its own list of roots, so certificates that Servo was told to trust do not count.
+* libwebrtc skips TURN servers on some ports, such as port 1, without an `icecandidateerror`.
+* Two entries for the same TURN server over UDP with different credentials share a socket. The second got no candidate, and gathering had not ended after eleven seconds.
 * `url` and `relayProtocol` of `RTCIceCandidate` stay null.
 * `iceCandidatePoolSize` has no effect. Only one IPv4 network is used, and no IPv6.
 * `statistics_follow_the_connection` failed in 1 of 96 runs on a busy machine without these entries and in 4 of 96 with `rtciceservers`. The count of closed data channels is sometimes still 0 when the channel closes. The cause was not looked into.
