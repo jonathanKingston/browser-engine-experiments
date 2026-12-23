@@ -192,7 +192,9 @@ def sanitizer_compilers(out, triple):
     """
     versions = (f"-{number}" for number in range(40, 18, -1))
     suffix = next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
-    found = {}
+    # bindgen must read the headers of the libclang that it loads.
+    resources = subprocess.check_output([f"clang{suffix}", "-print-resource-dir"], text=True).strip()
+    found = {"CLANG_PATH": shutil.which(f"clang{suffix}"), "LIBCLANG_PATH": str(Path(resources).parents[1])}
     for variable, compiler in (("CC", f"clang{suffix}"), ("CXX", f"clang++{suffix}")):
         path = out / f"asan-{compiler}"
         path.write_text(f"""#!/bin/bash

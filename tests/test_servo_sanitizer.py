@@ -69,14 +69,18 @@ class SanitizerTest(unittest.TestCase):
             bin = Path(directory) / "bin"
             bin.mkdir()
             for compiler in ("clang", "clang++", "clang-19", "clang++-19", "clang-20", "clang++-20", "clang-21"):
-                (bin / compiler).write_text(f'#!/bin/bash\necho {compiler} "$@"\n')
+                (bin / compiler).write_text(
+                    f'#!/bin/bash\n[ "$1" = -print-resource-dir ] && echo /llvm/{compiler}/lib/clang/20 ||'
+                    f' echo {compiler} "$@"\n')
                 (bin / compiler).chmod(0o755)
             with patch.dict(os.environ, PATH=f"{bin}:/usr/bin:/bin"), \
-                    patch("shutil.which", lambda name: (bin / name).exists() or None):
+                    patch("shutil.which", lambda name: str(bin / name) if (bin / name).exists() else None):
                 compilers = sanitizer_compilers(Path(directory), "x86_64-unknown-linux-gnu")
                 shown = [subprocess.check_output([compilers["CC_x86_64_unknown_linux_gnu"], "-g", "-fsanitize=address", "a b"],
                                                  env={**os.environ, "OUT_DIR": out}, text=True)
                          for out in ("/t/release/build/x/out", "/t/x86_64-unknown-linux-gnu/release/build/x/out")]
+        self.assertEqual((Path(compilers["CLANG_PATH"]).name, compilers["LIBCLANG_PATH"]),
+                         ("clang-20", "/llvm/clang-20/lib"))
         # clang-21 has no C++ compiler beside it.
         self.assertEqual(shown, ["clang-20 -g a b\n", "clang-20 -g -fsanitize=address a b\n"])
 
