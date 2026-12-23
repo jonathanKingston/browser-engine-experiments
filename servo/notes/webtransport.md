@@ -11,7 +11,7 @@ No page or assertion was lost in every run. These pages vary:
 - `fetch/api/redirect/redirect-keepalive.https.any.html` is the one page lost in the saved pair. It timed out in 43 of 180 loads without these stages and in 45 of 180 with them.
 - `fetch/api/crashtests/huge-fetch.any` failed 83 of 320 loads without these stages and 101 of 320 with them, always on the same assertion. It also fails at stage 919.
 - `websockets/back-forward-cache-with-open-websocket-connection-and-close-it-in-pagehide.window.html?default` passed one of three runs without these stages and none with them. In 60 more loads of each build it never passed. At stage 919 it passed 1 of 120 loads without them and 4 of 120 with them.
-- `webtransport/close.https.any.worker.html` failed one of three runs. The server closes the session about a millisecond after accepting it. If a stream opens in between, the page gets a stream where the test expects an error. This happened in 2 of 160 loads of the four `close.https.any` pages.
+- `webtransport/close.https.any.worker.html` failed one of three runs. The server closes the session about a millisecond after accepting it. If a stream opens in between, the page gets a stream where the test expects an error. In alternating rounds, this or another timing failure hit the four `close.https.any` pages in 17 of 480 loads with these stages on top of 1077 and in 19 of 480 at stage 1121.
 
 | | `workerrequestbody` | `webtransportstats` |
 |---|---:|---:|
