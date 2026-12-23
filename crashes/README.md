@@ -1,6 +1,6 @@
 # Known crashes in Servo and Blitz
 
-We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Servo stages 895 to 898 and the Blitz [panics batch](../blitz/results/parity/panics/README.md) fix four of the Servo pages and all nine Blitz pages. Stages 958, 1001 and 1002 fix three more Servo pages.
+We checked reports of panics in issues and open pull requests, `CRASH` rows in the saved WPT runs and tests the Blitz runner skips. The sections below identify the cases we could run. Each panic below has a small page in [servo](servo) or [blitz](blitz). Servo stages 895 to 898 and the Blitz [panics batch](../blitz/results/parity/panics/README.md) fix four of the Servo pages and all nine Blitz pages. Stages 958, 1001 and 1002 fix three more Servo pages, and two pending stages fix the rest.
 
 All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is stage 824, `collectionattributes`, on `875075355c` unless noted. Blitz is `vertical/text-input-min-content`. Both are the builds before those fixes. All nine Servo pages below still panic at stage 848.
 
@@ -15,10 +15,10 @@ All runs here used Linux x86_64. The saved full runs used macOS arm64. Servo is 
 | [keyframes-append](servo/keyframes-append.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189) | `cssstylesheet.rs`, rules already borrowed | [keyframesappend](../servo/patches/keyframesappend.patch), stage 896 |
 | [font-feature-values](servo/font-feature-values.html) | [Issue 189](https://github.com/jonathanKingston/browser-engine-experiments/issues/189), under “Related” | `cssrule.rs`, not implemented | [fontfeaturerule](../servo/patches/fontfeaturerule.patch), stage 897 |
 | [toggle-attribute](servo/toggle-attribute.html) | [servo#49527](https://github.com/servo/servo/issues/49527) | Stylo `attr.rs`, tokens not found | [toggleattribute](../servo/patches/toggleattribute.patch), stage 898 |
-| [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | None yet |
-| [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | None yet |
+| [byte-tee-close](servo/byte-tee-close.html) | [servo#49223](https://github.com/servo/servo/issues/49223) | `readablestreambyobreader.rs`, close steps | [teeclose](../servo/notes/teed-streams-and-moved-stylesheets.md#teeclose), pending |
+| [style-move](servo/style-move.html) | [servo#50379](https://github.com/servo/servo/issues/50379) | Stylo `stylesheet_set.rs`, unwrap on `None` | [stylemove](../servo/notes/teed-streams-and-moved-stylesheets.md#stylemove), pending |
 
-With these fixes applied together, the first seven pages finish without a panic. The last two still panic.
+With these fixes applied together, all nine pages finish without a panic.
 
 We compared 3,414 related URLs with and without the fixes. Both builds passed 38,340 assertions. Five URLs differed: `anchor-inline-box-vrl.html`, `font-feature-settings-descriptor-01.html`, `caption-orthogonal-margin-in-table-block-axis.html`, `iframe-document-preserve.window.html` and `scroll-marker-focus-scroll-crash.html`. In four more runs of each build, no loss repeated consistently. The last one is a separate panic, described next.
 
