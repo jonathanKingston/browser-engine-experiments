@@ -144,19 +144,35 @@ Pages are those that Firefox or Safari passes. “Measured” steps come from th
 
 | Step | Pages | Lines | Depends on |
 | --- | ---: | ---: | --- |
-| 1. Separate preference and `[SecureContext]` | 1, measured | 20 | |
-| 2. Permission check, entry checks and a test grant, based on servo#49989 | 4, measured | 550 | 1 |
-| 3. Track and stream state | 6, measured | 250 | 2 |
-| 4. Canvas capture, with the load event fix and basic settings | 5, measured | 100 | 3 |
-| 5. Fake devices, constraints and settings | 3–4, estimated | 600–900 | 3 |
-| 6. Fake player for streams | 3–4, estimated | 400–700 | 5 |
-| 7. Permissions policy | 1–3, estimated | 800–1,500 | 2 |
-| 8. Audio output with a fake speaker | 5–6, estimated | 400–600 | 5, 7 |
-| 9. `getDisplayMedia` with a fake screen | 2–6, estimated | 400–700 | 5–7 |
+| 1. Shared tracks and streams | 11, measured | 550 | |
+| 2. Separate preference and `[SecureContext]` | 1, measured | 20 | |
+| 3. Permission check, entry checks and a test grant, based on servo#49989 | 4, measured | 350 | 1, 2 |
+| 4. Fake devices, constraints and settings | 3–4, estimated | 600–900 | 1 |
+| 5. Fake player for streams | 3–4, estimated | 400–700 | 4 |
+| 6. Permissions policy | 1–3, estimated | 800–1,500 | 3 |
+| 7. Audio output with a fake speaker | 5–6, estimated | 400–600 | 4, 6 |
+| 8. `getDisplayMedia` with a fake screen | 2–6, estimated | 400–700 | 4–6 |
 
-Step 1 is the smallest patch. Step 3 unlocks the most pages, and needs `stop()` from step 2. Steps 1 to 4 gain 16 pages. They also gain `GUM-deny.https.html`, which no other browser passes. They lose the two `not-allowed` pages until step 7. With real devices, step 2 also needs the fixes listed under Permission.
+Steps 1 to 3 gain 16 pages. They also gain `GUM-deny.https.html`, which no other browser passes. They lose the two `not-allowed` pages until step 6. The prototypes made the permission check before the track changes, so step 1 has not been run alone. Its 11 pages should not need the check, because `getUserMedia` always resolves now. With real devices, step 3 also needs the fixes listed under Permission.
 
-Step 7 also covers 121 failing pages in `permissions-policy`. Firefox or Safari passes 12 of them, but eight also need payment requests or picture-in-picture. `allow` is not reflected on `<iframe>`, and `allowed_to_use_feature` accepts every feature. Treat this as its own project.
+### Shared step
+
+The [track](https://github.com/jonathanKingston/browser-engine-experiments/pull/304) and [recorder](https://github.com/jonathanKingston/browser-engine-experiments/pull/305) investigations need the same work, so propose it once, here:
+
+* `MediaStreamTrack`: `stop()`, `readyState`, `enabled`, `muted`, `label`, the `ended`, `mute` and `unmute` events, basic `getSettings` and `getCapabilities`, and clones with their own id. Take `stop()` and the release of devices from servo#49989.
+* `MediaStream`: `id`, `active`, the track events and `MediaStreamTrackEvent`, and clones with their own tracks. Also tell internal users, such as a recorder, when the tracks change.
+* `canvas.captureStream`: turn on `dom_canvas_capture_enabled` for the experimental configuration, together with the load event fix above. Without the fix, `HTMLCanvasElement-getImageData-noframe.html` hangs in every run.
+
+| Work | Pages here |
+| --- | ---: |
+| Track and stream state | 6 |
+| Canvas capture and basic settings | 5 |
+
+`stop()` also restores the assertion that two pages lose with WebRTC on. They are `MediaStreamTrack-transfer-to-shared-and-service-workers.https.html` and the `MediaStreamTrackHandle` page of the same name in `mediacapture-insertable-streams`. With A, their cleanup works and each passes two assertions of four. The rest need track transfer.
+
+Canvas tracks still have no frames after this step. Recording and sending video need them, and that work is not included in the estimate.
+
+Step 6 also covers 121 failing pages in `permissions-policy`. Firefox or Safari passes 12 of them, but eight also need payment requests or picture-in-picture. `allow` is not reflected on `<iframe>`, and `allowed_to_use_feature` accepts every feature. Treat this as its own project.
 
 Leave these for later:
 
@@ -168,7 +184,7 @@ Leave these for later:
 ## Risks and gaps
 
 * servo#49989 may change or be closed. Shrink our copy if it lands.
-* `MediaStreamTrack` is shared with the WebRTC track work. Do step 3 before adding `addTrack` or transceivers.
+* `MediaStreamTrack` is shared with the WebRTC track and recorder work. Do step 1 before adding `addTrack` or `MediaRecorder`.
 * The prototypes ran once each on one Linux machine, except for the hang, which repeated in three more runs. Only the 155 pages above were run.
 * GStreamer was not tested with a page, a camera or the permission dialog. Servo runs device lookup on the script thread, which may block.
 * The prototypes were not checked with `crown`, `idlharness` was not finished, and the fake labels are hard-coded.
