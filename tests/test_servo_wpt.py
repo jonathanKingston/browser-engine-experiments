@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,7 @@ class RunInfoTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
             (root / "out/servo/target/release/base").chmod(0o755)
+            shutil.copy(root / "out/servo/target/release/base", root / "out/servo/target/release/base-asan")
             done = subprocess.run(
                 [sys.executable, "-c", START, ROOT / "scripts", "ipv6" if ipv6 else "ipv4",
                  str(running),
@@ -133,6 +135,18 @@ class RunInfoTest(unittest.TestCase):
             # A multiprocess run keeps its own log as well.
             both = self.start("--multiprocess", "--raw-log", raw.with_name("both.log"), running=2)[2]
             self.assertEqual(both.count("--log-raw"), 2)
+
+    def test_a_sanitizer_run_uses_its_own_build_and_says_so(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory).resolve() / "raw.log"
+            info, _, options = self.start("--asan", "--raw-log", raw)
+            self.assertTrue(info["asan"])
+            self.assertTrue(options[options.index("--binary") + 1].endswith("/base-asan"))
+            self.assertEqual(options[options.index("--timeout-multiplier") + 1], "4")
+            options = self.start("--asan", "--timeout-multiplier", "1", "--raw-log", raw.with_name("two.log"))[2]
+            self.assertEqual(options[options.index("--timeout-multiplier") + 1], "1.0")
+        self.assertNotIn("asan", self.start()[0])
+        self.assertNotIn("--timeout-multiplier", self.start()[2])
 
     def test_only_content_processes_of_the_build_count(self):
         shown = ("/out/base --multiprocess --webdriver=1\n"

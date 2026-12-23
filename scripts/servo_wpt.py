@@ -130,6 +130,8 @@ def main():
                         help="also keep wptrunner's raw log, which holds the screenshots of "
                              "each reftest with an unexpected result")
     parser.add_argument("--processes", type=int)
+    parser.add_argument("--timeout-multiplier", type=float,
+                        help="lengthen WPT's timeouts, by 4 for --asan unless this says otherwise")
     parser.add_argument("--asan", action="store_true",
                         help="run STAGE-asan, which needs --raw-log to keep the sanitizer's reports")
     parser.add_argument("--multiprocess", action="store_true",
@@ -178,9 +180,11 @@ def main():
     if args.multiprocess:
         options += ["--binary-arg=--multiprocess", "--log-raw", str(log)]
     if args.asan:
-        # The build is several times slower, and naming the frames of a report takes seconds more.
-        options += ["--timeout-multiplier", "4"]
         os.environ.update(servo_sanitizer.environment(os.environ))
+    # A sanitizer build is slower, and naming the frames of a report takes seconds more.
+    multiplier = args.timeout_multiplier or (4 if args.asan else None)
+    if multiplier:
+        options += ["--timeout-multiplier", str(multiplier)]
     if args.raw_log:
         options += ["--log-raw", str(args.raw_log.resolve())]
     if args.urls:
