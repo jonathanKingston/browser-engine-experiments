@@ -1,1 +1,0 @@
-**Deliver messages from a frame that has been removed.** `postMessage()` from the unload handlers of a frame in another event loop was dropped because its pipeline had closed. Send it with a null `source`.

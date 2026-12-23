@@ -1,1 +1,0 @@
-**Add the ScrollTimeline and ViewTimeline interfaces.** Animations on these timelines use percentages for their times and can attach to a named range. Timelines are sampled once per frame from the last layout. This is behind `layout_css_scroll_driven_animations_enabled`, which is off by default. [Design, measurements and gaps](notes/scroll-driven-animations.md).

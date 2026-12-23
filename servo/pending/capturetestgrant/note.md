@@ -1,1 +1,0 @@
-**Let tests grant capture automatically.** `dom_media_devices_testing_grant_permission` answers the prompts that the runner cannot. It is off by default and not part of the experimental configuration. Only `wpt-prefs.json` sets it.
