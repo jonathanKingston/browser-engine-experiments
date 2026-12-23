@@ -1,0 +1,1 @@
+**Implement the Web Locks API.** Add `navigator.locks` to windows and workers behind `dom_web_locks_enabled`, and turn it on in the experimental configuration. A document that holds or waits for a lock is not kept for back/forward navigation.

@@ -1,0 +1,1 @@
+**Add a web locks thread.** It keeps one lock manager per storage key and gives each lock to the connection that asked for it. When a connection closes, for any reason, its locks and requests go with it. See the [notes](../../notes/weblocks.md) for the authors of the work this adapts.

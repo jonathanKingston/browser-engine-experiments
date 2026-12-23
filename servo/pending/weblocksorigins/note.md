@@ -1,0 +1,1 @@
+**Check the origin of a web locks connection in the constellation.** A content process cannot reach the web locks threads. The constellation refuses a connection for an origin that the process does not host, and keeps private browsing apart.

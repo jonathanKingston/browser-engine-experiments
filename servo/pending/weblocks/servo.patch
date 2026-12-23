@@ -1,0 +1,1060 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index df27d7b15..771844e97 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -371,6 +371,8 @@ pub struct Preferences {
+     /// Support H.264 in WebCodecs, if there is a codec for it. When this is disabled, H.264 is
+     /// reported as not supported.
+     pub dom_webcodecs_h264_enabled: bool,
++    /// Enable the Web Locks API.
++    pub dom_web_locks_enabled: bool,
+     /// Enable WebGL2 APIs.
+     // feature: WebGL2 | #41394 | Web/API/WebGL2RenderingContext
+     pub dom_webgl2_enabled: bool,
+@@ -680,6 +682,7 @@ impl Preferences {
+             dom_web_animations_enabled: false,
+             dom_webcodecs_enabled: false,
+             dom_webcodecs_h264_enabled: true,
++            dom_web_locks_enabled: false,
+             dom_webgl2_enabled: false,
+             dom_webgpu_enabled: false,
+             dom_webgpu_wgpu_backend: String::new(),
+diff --git a/components/script/dom/abort/abortsignal.rs b/components/script/dom/abort/abortsignal.rs
+index aa258bd4f..d7d624c42 100644
+--- a/components/script/dom/abort/abortsignal.rs
++++ b/components/script/dom/abort/abortsignal.rs
+@@ -19,6 +19,7 @@ use script_bindings::inheritance::Castable;
+ use script_bindings::js::JS_SetPendingException;
+ use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
+ use script_bindings::weakref::WeakRef;
++use storage_traits::weblocks::LockRequestId;
+ 
+ use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
+ use crate::dom::bindings::codegen::Bindings::EventListenerBinding::EventListener;
+@@ -33,6 +34,7 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::internalclosewatcher::InternalCloseWatcher;
+ use crate::dom::readablestream::PipeTo;
+ use crate::dom::request::Request;
++use crate::dom::weblocks::lockmanager::LockManager;
+ use crate::fetch::fetch::DeferredFetchRecordId;
+ use crate::realms::enter_auto_realm;
+ 
+@@ -54,6 +56,8 @@ pub(crate) enum AbortAlgorithm {
+     FetchLater(#[no_trace] DeferredFetchRecordId),
+     /// <https://html.spec.whatwg.org/multipage/#dom-closewatcher>
+     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
++    /// <https://w3c.github.io/web-locks/#request-a-lock>
++    WebLocks(Dom<LockManager>, #[no_trace] LockRequestId),
+ }
+ 
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+@@ -175,6 +179,14 @@ impl AbortSignal {
+         }
+     }
+ 
++    /// <https://dom.spec.whatwg.org/#abortsignal-remove>
++    pub(crate) fn remove(&self, is_algorithm: impl Fn(&AbortAlgorithm) -> bool) {
++        // While the algorithms run they can't be changed, and all are removed afterwards.
++        if let Ok(mut algorithms) = self.abort_algorithms.try_borrow_mut() {
++            algorithms.retain(|algorithm| !is_algorithm(algorithm));
++        }
++    }
++
+     /// Run a specific abort algorithm.
+     pub(crate) fn run_abort_algorithm(
+         &self,
+@@ -209,6 +221,11 @@ impl AbortSignal {
+             AbortAlgorithm::CloseWatcher(close_watcher) => {
+                 close_watcher.destroy(cx.no_gc());
+             },
++            AbortAlgorithm::WebLocks(manager, id) => {
++                rooted!(&in(cx) let mut reason = UndefinedValue());
++                reason.set(self.abort_reason.get());
++                manager.abort_request(cx, *id, reason.handle());
++            },
+         }
+     }
+ 
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index d8d5fe6e9..b5e61e0e9 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -981,6 +981,13 @@ impl Document {
+         self.clean_up_media_elements(cx.no_gc());
+         self.clean_up_audio_contexts(cx);
+ 
++        // A document that has locks or lock requests is not salvageable, since others could
++        // wait for them while it is in the session history.
++        if self.window.as_global_scope().has_web_locks() {
++            self.window.as_global_scope().release_web_locks();
++            self.salvageable.set(false);
++        }
++
+         // Step 3. For each WebTransport object transport whose relevant global object is window, run the context cleanup steps given transport.
+         // TODO
+ 
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 04e6bc774..74b0a0213 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -11,7 +11,7 @@ use std::mem;
+ use std::ops::{Deref, Index};
+ use std::rc::Rc;
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::thread::JoinHandle;
+ use std::time::{Duration, Instant};
+ 
+@@ -74,6 +74,9 @@ use servo_constellation_traits::{
+ };
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
++use storage_traits::weblocks::{
++    WebLocksConnect, WebLocksConnection, WebLocksRequest, WebLocksResponse,
++};
+ use strum::VariantArray;
+ use stylo_atoms::Atom;
+ use timers::{TimerEventRequest, TimerId};
+@@ -173,6 +176,20 @@ use crate::scripting::script_module::{ModuleRequest, ModuleStatus, ResolvedModul
+ use crate::tasks::task_manager::TaskManager;
+ use crate::tasks::task_source::SendableTaskSource;
+ 
++/// A lock or lock request that [`GlobalScope::has_web_locks`] counts.
++#[derive(JSTraceable, MallocSizeOf)]
++pub(crate) struct CountedWebLock(
++    #[no_trace]
++    #[conditional_malloc_size_of]
++    Arc<AtomicUsize>,
++);
++
++impl Drop for CountedWebLock {
++    fn drop(&mut self) {
++        self.0.fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
+ #[dom_struct]
+ pub(crate) struct GlobalScope {
+     eventtarget: EventTarget,
+@@ -244,6 +261,17 @@ pub(crate) struct GlobalScope {
+     #[no_trace]
+     storage_threads: StorageThreads,
+ 
++    /// The connection that this global's locks and lock requests belong to, once it uses
++    /// any. They are released when it is dropped.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Channels are hard"]
++    web_locks: DomRefCell<Option<WebLocksConnection>>,
++
++    /// The number of locks and lock requests, see [`Self::has_web_locks`].
++    #[no_trace]
++    #[conditional_malloc_size_of]
++    web_locks_count: Arc<AtomicUsize>,
++
+     /// <https://html.spec.whatwg.org/multipage/#concept-environment-creation-url>
+     #[no_trace]
+     creation_url: DomRefCell<ServoUrl>,
+@@ -464,6 +492,8 @@ impl GlobalScope {
+             in_error_reporting_mode: Default::default(),
+             resource_threads,
+             storage_threads,
++            web_locks: Default::default(),
++            web_locks_count: Default::default(),
+             creation_url: DomRefCell::new(creation_url),
+             top_level_creation_url: DomRefCell::new(top_level_creation_url),
+             permission_state_invocation_results: Default::default(),
+@@ -764,6 +794,7 @@ impl GlobalScope {
+     pub(crate) fn remove_web_messaging_and_dedicated_workers_infra(&self) {
+         self.remove_message_ports_router();
+         self.remove_broadcast_channel_router();
++        self.release_web_locks();
+ 
+         // Drop each ref to a worker explicitly now,
+         // which will send a shutdown signal,
+@@ -2680,6 +2711,55 @@ impl GlobalScope {
+         &self.storage_threads
+     }
+ 
++    /// Send a request to the lock manager of this global's storage key, and call `handler`
++    /// with the response, or with an error if this global can't use locks. The handler
++    /// is called on another thread, and never once this global released its locks.
++    pub(crate) fn send_web_locks_request<F>(&self, request: WebLocksRequest, handler: F)
++    where
++        F: FnOnce(Result<WebLocksResponse, String>) + Send + 'static,
++    {
++        let mut web_locks = self.web_locks.borrow_mut();
++        // Only new requests open a connection: there is nothing to release without one.
++        let opens_connection = matches!(
++            request,
++            WebLocksRequest::Lock { .. } | WebLocksRequest::Query
++        );
++        if web_locks.is_none() && opens_connection {
++            match WebLocksConnection::new() {
++                Ok((connection, client)) => {
++                    // If this fails, `client` is dropped, which closes the connection.
++                    let _ = self.storage_threads.connect_web_locks(WebLocksConnect {
++                        origin: self.obtain_storage_key_for_non_storage_purposes(),
++                        client_id: Uuid::new_v4().to_string(),
++                        client,
++                    });
++                    *web_locks = Some(connection);
++                },
++                Err(error) => return handler(Err(format!("{error:?}"))),
++            }
++        }
++        if let Some(connection) = web_locks.as_ref() {
++            connection.send_request(request, handler);
++        }
++    }
++
++    /// Release this global's locks and drop its pending lock requests, since it is going
++    /// away.
++    pub(crate) fn release_web_locks(&self) {
++        self.web_locks.borrow_mut().take();
++    }
++
++    /// Whether this global has any locks or lock requests.
++    pub(crate) fn has_web_locks(&self) -> bool {
++        self.web_locks_count.load(Ordering::Relaxed) > 0
++    }
++
++    /// Count a lock request, and the lock it is granted, until the returned value is dropped.
++    pub(crate) fn count_web_lock(&self) -> CountedWebLock {
++        self.web_locks_count.fetch_add(1, Ordering::Relaxed);
++        CountedWebLock(self.web_locks_count.clone())
++    }
++
+     /// A sender to the event loop of this global scope. This either sends to the Worker event loop
+     /// or the ScriptThread event loop in the case of a `Window`. This can be `None` for dedicated
+     /// workers that are not currently handling a message.
+diff --git a/components/script/dom/mod.rs b/components/script/dom/mod.rs
+index 7baf5dbf7..c4baa8ca5 100644
+--- a/components/script/dom/mod.rs
++++ b/components/script/dom/mod.rs
+@@ -340,6 +340,8 @@ pub(crate) mod values;
+ pub(crate) mod visualviewport;
+ pub(crate) mod wakelock;
+ pub(crate) use self::wakelock::*;
++pub(crate) mod weblocks;
++pub(crate) use self::weblocks::*;
+ #[cfg(feature = "webgl")]
+ pub(crate) mod webgl;
+ #[cfg(feature = "webgl")]
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index 4647e0ac2..c7c0fbf3d 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -64,6 +64,7 @@ use crate::dom::types::UserActivation;
+ use crate::dom::wakelock::WakeLock;
+ #[cfg(feature = "webgpu")]
+ use crate::dom::webgpu::gpu::GPU;
++use crate::dom::weblocks::lockmanager::LockManager;
+ use crate::dom::window::Window;
+ #[cfg(feature = "webxr")]
+ use crate::dom::xrsystem::XRSystem;
+@@ -143,6 +144,7 @@ pub(crate) struct Navigator {
+     servo_internals: MutNullableDom<ServoInternals>,
+     user_activation: MutNullableDom<UserActivation>,
+     wake_lock: MutNullableDom<WakeLock>,
++    locks: MutNullableDom<LockManager>,
+ }
+ 
+ impl Navigator {
+@@ -172,6 +174,7 @@ impl Navigator {
+             servo_internals: Default::default(),
+             user_activation: Default::default(),
+             wake_lock: Default::default(),
++            locks: Default::default(),
+         }
+     }
+ 
+@@ -701,6 +704,11 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+     fn WakeLock(&self, cx: &mut js::context::JSContext) -> DomRoot<WakeLock> {
+         self.wake_lock.or_init(|| WakeLock::new(cx, &self.global()))
+     }
++
++    /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
++    fn Locks(&self, cx: &mut js::context::JSContext) -> DomRoot<LockManager> {
++        self.locks.or_init(|| LockManager::new(cx, &self.global()))
++    }
+ }
+ 
+ struct BeaconFetchListener {
+diff --git a/components/script/dom/weblocks/lock.rs b/components/script/dom/weblocks/lock.rs
+new file mode 100644
+index 000000000..aefb72283
+--- /dev/null
++++ b/components/script/dom/weblocks/lock.rs
+@@ -0,0 +1,53 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::codegen::Bindings::WebLocksBinding::{LockMethods, LockMode};
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::DOMString;
++use crate::dom::globalscope::GlobalScope;
++
++/// <https://w3c.github.io/web-locks/#api-lock>
++#[dom_struct]
++pub(crate) struct Lock {
++    reflector_: Reflector,
++    /// <https://w3c.github.io/web-locks/#lock-concept-name>
++    name: DOMString,
++    /// <https://w3c.github.io/web-locks/#lock-concept-mode>
++    mode: LockMode,
++}
++
++impl Lock {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        name: DOMString,
++        mode: LockMode,
++    ) -> DomRoot<Lock> {
++        reflect_dom_object(
++            cx,
++            Box::new(Lock {
++                reflector_: Reflector::new(),
++                name,
++                mode,
++            }),
++            global,
++        )
++    }
++}
++
++impl LockMethods<crate::DomTypeHolder> for Lock {
++    /// <https://w3c.github.io/web-locks/#dom-lock-name>
++    fn Name(&self) -> DOMString {
++        self.name.clone()
++    }
++
++    /// <https://w3c.github.io/web-locks/#dom-lock-mode>
++    fn Mode(&self) -> LockMode {
++        self.mode
++    }
++}
+diff --git a/components/script/dom/weblocks/lockmanager.rs b/components/script/dom/weblocks/lockmanager.rs
+new file mode 100644
+index 000000000..895369383
+--- /dev/null
++++ b/components/script/dom/weblocks/lockmanager.rs
+@@ -0,0 +1,557 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::realm::CurrentRealm;
++use js::rust::HandleValue;
++use script_bindings::callback::{RootedCallback, TracedCallback};
++use script_bindings::cell::DomRefCell;
++use script_bindings::js::JS_IsExceptionPending;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use storage_traits::weblocks::{self, LockRequestId, WebLocksRequest, WebLocksResponse};
++
++use crate::dom::abortsignal::{AbortAlgorithm, AbortSignal};
++use crate::dom::bindings::callback::ExceptionHandling;
++use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
++use crate::dom::bindings::codegen::Bindings::WebLocksBinding::{
++    LockGrantedCallback, LockInfo, LockManagerMethods, LockManagerSnapshot, LockMode, LockOptions,
++};
++use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
++use crate::dom::bindings::error::Error;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::RootedTraceableBox;
++use crate::dom::globalscope::{CountedWebLock, GlobalScope};
++use crate::dom::promise::Promise;
++use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
++use crate::dom::weblocks::lock::Lock;
++use crate::dom::window::Window;
++use crate::dom::{RootedPromise, TracedPromise};
++use crate::realms::enter_auto_realm;
++
++/// A lock request of this manager that has not been granted yet.
++/// <https://w3c.github.io/web-locks/#lock-request>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct PendingRequest {
++    #[no_trace]
++    id: LockRequestId,
++    name: DOMString,
++    mode: LockMode,
++    callback: TracedCallback<LockGrantedCallback>,
++    /// <https://w3c.github.io/web-locks/#lock-request-promise>
++    promise: TracedPromise,
++    signal: Option<Dom<AbortSignal>>,
++    _counted: CountedWebLock,
++}
++
++/// A lock granted to this manager that has not been released yet.
++/// <https://w3c.github.io/web-locks/#lock-concept>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct HeldLock {
++    #[no_trace]
++    id: LockRequestId,
++    /// <https://w3c.github.io/web-locks/#lock-concept-released-promise>
++    released_promise: TracedPromise,
++    _counted: CountedWebLock,
++}
++
++/// A query of this manager that has not been answered yet.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct PendingQuery {
++    id: u64,
++    promise: TracedPromise,
++}
++
++/// <https://w3c.github.io/web-locks/#api-lock-manager>
++#[dom_struct]
++pub(crate) struct LockManager {
++    reflector_: Reflector,
++
++    requests: DomRefCell<Vec<PendingRequest>>,
++    held: DomRefCell<Vec<HeldLock>>,
++    queries: DomRefCell<Vec<PendingQuery>>,
++
++    /// The id of the next request or query.
++    next_id: Cell<u64>,
++}
++
++impl LockManager {
++    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<LockManager> {
++        reflect_dom_object(
++            cx,
++            Box::new(LockManager {
++                reflector_: Reflector::new(),
++                requests: Default::default(),
++                held: Default::default(),
++                queries: Default::default(),
++                next_id: Cell::new(0),
++            }),
++            global,
++        )
++    }
++
++    fn next_id(&self) -> u64 {
++        let id = self.next_id.get();
++        self.next_id.set(id + 1);
++        id
++    }
++
++    /// Send a request to the lock manager thread, and handle the response in a task. The
++    /// response is `None` if this global can't use locks.
++    fn send(
++        &self,
++        request: WebLocksRequest,
++        handler: impl FnOnce(&Self, &mut JSContext, Option<WebLocksResponse>) + Send + 'static,
++    ) {
++        let global = self.global();
++        let manager = Trusted::new(self);
++        // Note: the spec queues these tasks on the web locks task source.
++        let task_source = global
++            .task_manager()
++            .dom_manipulation_task_source()
++            .to_sendable();
++        global.send_web_locks_request(request, move |response| {
++            task_source.queue(task!(web_locks_response: move |cx| {
++                handler(&manager.root(), cx, response.ok());
++            }));
++        });
++    }
++
++    /// Send a message to the lock manager thread that needs no answer.
++    fn notify(&self, request: WebLocksRequest) {
++        self.global().send_web_locks_request(request, |_| {});
++    }
++
++    /// The outcome of the steps that request a lock on the lock task queue.
++    fn handle_lock_response(
++        &self,
++        cx: &mut JSContext,
++        id: LockRequestId,
++        response: Option<WebLocksResponse>,
++    ) {
++        match response {
++            Some(WebLocksResponse::Granted) => self.handle_granted(cx, id),
++            Some(WebLocksResponse::NotAvailable) => self.handle_not_available(cx, id),
++            // The request was aborted.
++            Some(_) => {},
++            None => {
++                if let Some(request) = self.take_request(id) {
++                    request
++                        .promise
++                        .root(cx)
++                        .reject_error(cx, Error::Security(None));
++                }
++            },
++        }
++    }
++
++    fn take_request(&self, id: LockRequestId) -> Option<RootedTraceableBox<PendingRequest>> {
++        let mut requests = self.requests.borrow_mut();
++        let position = requests.iter().position(|request| request.id == id)?;
++        Some(RootedTraceableBox::new(requests.remove(position)))
++    }
++
++    fn take_held(&self, id: LockRequestId) -> Option<RootedTraceableBox<HeldLock>> {
++        let mut held = self.held.borrow_mut();
++        let position = held.iter().position(|lock| lock.id == id)?;
++        Some(RootedTraceableBox::new(held.remove(position)))
++    }
++
++    fn take_query(&self, id: u64) -> Option<RootedTraceableBox<PendingQuery>> {
++        let mut queries = self.queries.borrow_mut();
++        let position = queries.iter().position(|query| query.id == id)?;
++        Some(RootedTraceableBox::new(queries.remove(position)))
++    }
++
++    /// Invoke a lock request's callback with `lock`, and return the promise for its result.
++    fn invoke_callback(
++        &self,
++        cx: &mut JSContext,
++        callback: &LockGrantedCallback,
++        lock: Option<&Lock>,
++    ) -> RootedPromise {
++        let global = self.global();
++        match callback.Call__(cx, lock, ExceptionHandling::Rethrow) {
++            Ok(promise) => promise,
++            Err(error) => {
++                let promise = Promise::new(cx, &global);
++                // Terminating a worker stops the callback without an exception.
++                if !matches!(error, Error::JSFailed) || JS_IsExceptionPending(cx) {
++                    promise.reject_error(cx, error);
++                }
++                promise
++            },
++        }
++    }
++
++    /// <https://w3c.github.io/web-locks/#request-a-lock>, the steps enqueued on the
++    /// lock task queue, where ifAvailable is true and the request is not grantable.
++    fn handle_not_available(&self, cx: &mut JSContext, id: LockRequestId) {
++        let Some(request) = self.take_request(id) else {
++            return;
++        };
++        let promise = request.promise.root(cx);
++
++        // Step 7.5.1.1: Let r be the result of invoking callback with null as the only
++        // argument.
++        let result = self.invoke_callback(cx, &request.callback, None);
++
++        // Step 7.5.1.2: Resolve promise with r and abort these steps.
++        promise.resolve_native(cx, &result);
++    }
++
++    /// <https://w3c.github.io/web-locks/#process-the-lock-request-queue>, the steps
++    /// enqueued on callback’s relevant settings object’s responsible event loop.
++    fn handle_granted(&self, cx: &mut JSContext, id: LockRequestId) {
++        let Some(request) = self.take_request(id) else {
++            // Note: the request was aborted after the lock manager granted it, which also
++            // gave the lock back.
++            return;
++        };
++        let global = self.global();
++        let released_promise = request.promise.root(cx);
++        self.held.borrow_mut().push(HeldLock {
++            id,
++            released_promise: released_promise.to_traced(),
++            _counted: global.count_web_lock(),
++        });
++        self.send(
++            WebLocksRequest::AwaitEnd(id),
++            move |manager, cx, response| {
++                if response == Some(WebLocksResponse::Stolen) {
++                    manager.handle_stolen(cx, id);
++                }
++            },
++        );
++
++        // Step 2.9.1: If signal is present, remove the algorithm signal to abort the
++        // request request from signal.
++        if let Some(signal) = request.signal.as_ref() {
++            signal.remove(|algorithm| {
++                matches!(algorithm, AbortAlgorithm::WebLocks(manager, request_id)
++                    if std::ptr::eq(&**manager, self) && *request_id == id)
++            });
++        }
++
++        // Step 2.9.2: Let r be the result of invoking callback with a new Lock object
++        // associated with lock as the only argument.
++        let lock = Lock::new(cx, &global, request.name.clone(), request.mode);
++        let waiting = self.invoke_callback(cx, &request.callback, Some(&lock));
++
++        // Step 2.9.3: Resolve waiting with r.
++        // Step 2.10: Upon fulfillment or rejection of waiting, enqueue the steps to
++        // release the lock lock on the lock task queue, and settle the released promise
++        // the same way.
++        let handler = PromiseNativeHandler::new(
++            cx,
++            &global,
++            Some(Box::new(WaitingSettled {
++                manager: Dom::from_ref(self),
++                id,
++                fulfilled: true,
++            })),
++            Some(Box::new(WaitingSettled {
++                manager: Dom::from_ref(self),
++                id,
++                fulfilled: false,
++            })),
++        );
++        let mut realm = enter_auto_realm(cx, &*global);
++        waiting.append_native_handler(&mut realm.current_realm(), &handler);
++    }
++
++    /// <https://w3c.github.io/web-locks/#request-a-lock>, step 7.4.1.2: reject the
++    /// stolen lock’s released promise with an "AbortError" DOMException.
++    fn handle_stolen(&self, cx: &mut JSContext, id: LockRequestId) {
++        let Some(lock) = self.take_held(id) else {
++            return;
++        };
++        let promise = lock.released_promise.root(cx);
++        if promise.is_pending() {
++            promise.reject_error(cx, Error::Abort(None));
++        }
++    }
++
++    /// <https://w3c.github.io/web-locks/#release-the-lock>, run once the promise that
++    /// the lock’s callback returned settles.
++    fn release(
++        &self,
++        cx: &mut CurrentRealm,
++        id: LockRequestId,
++        fulfilled: bool,
++        value: HandleValue,
++    ) {
++        let lock = self.take_held(id);
++        self.notify(WebLocksRequest::Release(id));
++
++        // Note: a stolen lock’s released promise is already rejected.
++        let Some(lock) = lock else {
++            return;
++        };
++        let promise = lock.released_promise.root(cx);
++        if fulfilled {
++            promise.resolve(cx, value);
++        } else {
++            promise.reject(cx, value);
++        }
++    }
++
++    /// <https://w3c.github.io/web-locks/#request-a-lock>, the abort steps added to
++    /// signal.
++    pub(crate) fn abort_request(
++        &self,
++        cx: &mut CurrentRealm,
++        id: LockRequestId,
++        reason: HandleValue,
++    ) {
++        // Note: once the request was granted, its abort steps are removed.
++        let Some(request) = self.take_request(id) else {
++            return;
++        };
++
++        // Step 1: Enqueue the steps to abort the request request to the lock task queue.
++        self.notify(WebLocksRequest::Abort(id));
++
++        // Step 2: Reject promise with signal’s abort reason.
++        request.promise.root(cx).reject(cx, reason);
++    }
++
++    fn handle_snapshot(&self, cx: &mut JSContext, id: u64, response: Option<WebLocksResponse>) {
++        let Some(query) = self.take_query(id) else {
++            return;
++        };
++        let promise = query.promise.root(cx);
++        let Some(WebLocksResponse::Snapshot(snapshot)) = response else {
++            return promise.reject_error(cx, Error::Security(None));
++        };
++        let to_infos = |infos: Vec<weblocks::LockInfo>| {
++            infos
++                .into_iter()
++                .map(|info| LockInfo {
++                    name: Some(DOMString::from(info.name)),
++                    mode: Some(match info.mode {
++                        weblocks::LockMode::Shared => LockMode::Shared,
++                        weblocks::LockMode::Exclusive => LockMode::Exclusive,
++                    }),
++                    clientId: Some(DOMString::from(info.client_id)),
++                })
++                .collect()
++        };
++
++        // Step 6: Resolve promise with a new LockManagerSnapshot whose held member is held
++        // and pending member is pending.
++        let snapshot = LockManagerSnapshot {
++            held: Some(to_infos(snapshot.held)),
++            pending: Some(to_infos(snapshot.pending)),
++        };
++        promise.resolve_native(cx, &snapshot);
++    }
++
++    /// <https://w3c.github.io/web-locks/#dom-lockmanager-request>
++    fn request(
++        &self,
++        cx: &mut JSContext,
++        name: DOMString,
++        options: &LockOptions,
++        callback: RootedCallback<LockGrantedCallback>,
++    ) -> RootedPromise {
++        let global = self.global();
++        let promise = Promise::new(cx, &global);
++
++        // Step 1: Let environment be this’s relevant settings object.
++        // Step 2: If environment’s relevant global object’s associated Document is not
++        // fully active, then return a promise rejected with an "InvalidStateError"
++        // DOMException.
++        if global
++            .downcast::<Window>()
++            .is_some_and(|window| !window.Document().is_fully_active())
++        {
++            promise.reject_error(cx, Error::InvalidState(None));
++            return promise;
++        }
++
++        // Step 3: Let manager be the result of obtaining a lock manager given environment.
++        // If that returned failure, then return a promise rejected with a "SecurityError"
++        // DOMException.
++        if global.obtain_storage_key().is_none() {
++            promise.reject_error(cx, Error::Security(None));
++            return promise;
++        }
++
++        // Step 4: If name starts with U+002D HYPHEN-MINUS (-), then return a promise
++        // rejected with a "NotSupportedError" DOMException.
++        if name.str().starts_with('-') {
++            promise.reject_error(cx, Error::NotSupported(None));
++            return promise;
++        }
++
++        // Step 5: If both options["steal"] and options["ifAvailable"] are true, then
++        // return a promise rejected with a "NotSupportedError" DOMException.
++        // Step 6: If options["steal"] is true and options["mode"] is not "exclusive", then
++        // return a promise rejected with a "NotSupportedError" DOMException.
++        // Step 7: If options["signal"] exists, and either of options["steal"] or
++        // options["ifAvailable"] is true, then return a promise rejected with a
++        // "NotSupportedError" DOMException.
++        if (options.steal && options.ifAvailable) ||
++            (options.steal && options.mode != LockMode::Exclusive) ||
++            (options.signal.is_some() && (options.steal || options.ifAvailable))
++        {
++            promise.reject_error(cx, Error::NotSupported(None));
++            return promise;
++        }
++
++        // Step 8: If options["signal"] exists and is aborted, then return a promise
++        // rejected with options["signal"]’s abort reason.
++        if let Some(signal) = options.signal.as_ref() &&
++            signal.aborted()
++        {
++            rooted!(&in(cx) let mut reason = js::jsval::UndefinedValue());
++            signal.Reason(reason.handle_mut());
++            promise.reject(cx, reason.handle());
++            return promise;
++        }
++
++        // Step 9: Let promise be a new promise.
++        // Step 10: Request a lock with promise, the current agent, environment’s id,
++        // manager, callback, name, options["mode"], options["ifAvailable"],
++        // options["steal"], and options["signal"].
++        self.request_lock(&promise, name, options, callback);
++
++        // Step 11: Return promise.
++        promise
++    }
++
++    /// <https://w3c.github.io/web-locks/#request-a-lock>
++    fn request_lock(
++        &self,
++        promise: &RootedPromise,
++        name: DOMString,
++        options: &LockOptions,
++        callback: RootedCallback<LockGrantedCallback>,
++    ) {
++        let id = LockRequestId(self.next_id());
++
++        // Step 1: Let request be a new lock request.
++        self.requests.borrow_mut().push(PendingRequest {
++            id,
++            name: name.clone(),
++            mode: options.mode,
++            callback: callback.to_traced(),
++            promise: promise.to_traced(),
++            signal: options.signal.as_deref().map(Dom::from_ref),
++            _counted: self.global().count_web_lock(),
++        });
++
++        // Step 2: If signal is present, then add the algorithm signal to abort the request
++        // request with signal.
++        if let Some(signal) = options.signal.as_ref() {
++            signal.add(&AbortAlgorithm::WebLocks(Dom::from_ref(self), id));
++        }
++
++        // Step 3 - 7: Enqueue the remaining steps on the lock task queue.
++        self.send(
++            WebLocksRequest::Lock {
++                id,
++                name: name.to_string(),
++                mode: match options.mode {
++                    LockMode::Shared => weblocks::LockMode::Shared,
++                    LockMode::Exclusive => weblocks::LockMode::Exclusive,
++                },
++                if_available: options.ifAvailable,
++                steal: options.steal,
++            },
++            move |manager, cx, response| manager.handle_lock_response(cx, id, response),
++        );
++    }
++}
++
++/// Releases a lock once the promise its callback returned settles.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct WaitingSettled {
++    manager: Dom<LockManager>,
++    #[no_trace]
++    id: LockRequestId,
++    fulfilled: bool,
++}
++
++impl Callback for WaitingSettled {
++    fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
++        self.manager.release(cx, self.id, self.fulfilled, value);
++    }
++}
++
++impl LockManagerMethods<crate::DomTypeHolder> for LockManager {
++    /// <https://w3c.github.io/web-locks/#dom-lockmanager-request>
++    fn Request(
++        &self,
++        cx: &mut JSContext,
++        name: DOMString,
++        callback: RootedCallback<LockGrantedCallback>,
++    ) -> RootedPromise {
++        // Step 1: If options was not passed, then let options be a new LockOptions
++        // dictionary with default members.
++        self.request(cx, name, &LockOptions::empty(), callback)
++    }
++
++    /// <https://w3c.github.io/web-locks/#dom-lockmanager-request>
++    fn Request_(
++        &self,
++        cx: &mut JSContext,
++        name: DOMString,
++        options: &LockOptions,
++        callback: RootedCallback<LockGrantedCallback>,
++    ) -> RootedPromise {
++        self.request(cx, name, options, callback)
++    }
++
++    /// <https://w3c.github.io/web-locks/#dom-lockmanager-query>
++    fn Query(&self, cx: &mut JSContext) -> RootedPromise {
++        let global = self.global();
++        let promise = Promise::new(cx, &global);
++
++        // Step 1: If this’s relevant global object’s associated Document is not fully
++        // active, then return a promise rejected with an "InvalidStateError"
++        // DOMException.
++        if global
++            .downcast::<Window>()
++            .is_some_and(|window| !window.Document().is_fully_active())
++        {
++            promise.reject_error(cx, Error::InvalidState(None));
++            return promise;
++        }
++
++        // Step 2: Let manager be the result of obtaining a lock manager given this’s
++        // relevant settings object. If that returned failure, then return a promise
++        // rejected with a "SecurityError" DOMException.
++        if global.obtain_storage_key().is_none() {
++            promise.reject_error(cx, Error::Security(None));
++            return promise;
++        }
++
++        // Step 3: Let promise be a new promise.
++        // Step 4: Enqueue the steps to snapshot the lock state for manager with promise to
++        // the lock task queue.
++        let id = self.next_id();
++        self.queries.borrow_mut().push(PendingQuery {
++            id,
++            promise: promise.to_traced(),
++        });
++        self.send(WebLocksRequest::Query, move |manager, cx, response| {
++            manager.handle_snapshot(cx, id, response);
++        });
++
++        // Step 5: Return promise.
++        promise
++    }
++}
+diff --git a/components/script/dom/weblocks/mod.rs b/components/script/dom/weblocks/mod.rs
+new file mode 100644
+index 000000000..8dbd409fa
+--- /dev/null
++++ b/components/script/dom/weblocks/mod.rs
+@@ -0,0 +1,8 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://w3c.github.io/web-locks/>
++
++pub(crate) mod lock;
++pub(crate) mod lockmanager;
+diff --git a/components/script/dom/workers/workernavigator.rs b/components/script/dom/workers/workernavigator.rs
+index 63ba0f408..dd0ab9735 100644
+--- a/components/script/dom/workers/workernavigator.rs
++++ b/components/script/dom/workers/workernavigator.rs
+@@ -21,6 +21,7 @@ use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
+ use crate::dom::storagemanager::StorageManager;
+ #[cfg(feature = "webgpu")]
+ use crate::dom::webgpu::gpu::GPU;
++use crate::dom::weblocks::lockmanager::LockManager;
+ use crate::dom::workerglobalscope::WorkerGlobalScope;
+ 
+ /// <https://html.spec.whatwg.org/multipage/#workernavigator>
+@@ -30,6 +31,7 @@ pub(crate) struct WorkerNavigator {
+     permissions: MutNullableDom<Permissions>,
+     service_worker: MutNullableDom<ServiceWorkerContainer>,
+     storage: MutNullableDom<StorageManager>,
++    locks: MutNullableDom<LockManager>,
+     #[cfg(feature = "webgpu")]
+     gpu: MutNullableDom<GPU>,
+ }
+@@ -41,6 +43,7 @@ impl WorkerNavigator {
+             permissions: Default::default(),
+             service_worker: Default::default(),
+             storage: Default::default(),
++            locks: Default::default(),
+             #[cfg(feature = "webgpu")]
+             gpu: Default::default(),
+         }
+@@ -148,4 +151,9 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
+     fn HardwareConcurrency(&self) -> u64 {
+         hardware_concurrency()
+     }
++
++    /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
++    fn Locks(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
++        self.locks.or_init(|| LockManager::new(cx, &self.global()))
++    }
+ }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 1012040aa..14e8b1c05 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1297,6 +1297,10 @@ DOMInterfaces = {
+     'no_gc': ['Href', 'Origin', 'Protocol', 'Password', 'Hash', 'Host', 'Hostname', 'Port', 'Pathname', 'Search', 'Username'],
+ },
+ 
++'LockManager': {
++    'cx': ['Request', 'Request_', 'Query'],
++},
++
+ 'MediaDevices': {
+     'realm': ['GetUserMedia'],
+     'cx': ['EnumerateDevices'],
+@@ -1384,7 +1388,7 @@ DOMInterfaces = {
+ 
+ 'Navigator': {
+     'cx': ['Bluetooth', 'Credentials', 'Clipboard', 'Geolocation', 'Gpu', 'MimeTypes', 'Languages', 'SendBeacon', 'ServiceWorker', 'Servo',
+-        'Storage', 'Plugins', 'UserActivation', 'WakeLock', 'Xr', 'MediaDevices', 'MediaSession', 'Permissions', 'GetGamepads'],
++        'Storage', 'Plugins', 'UserActivation', 'WakeLock', 'Xr', 'MediaDevices', 'MediaSession', 'Permissions', 'GetGamepads', 'Locks'],
+ },
+ 
+ 'SVGAngle': {
+@@ -2418,7 +2422,7 @@ DOMInterfaces = {
+ },
+ 
+ 'WorkerNavigator': {
+-    'cx': ['Gpu', 'Languages', 'ServiceWorker', 'Storage', 'Permissions'],
++    'cx': ['Gpu', 'Languages', 'ServiceWorker', 'Storage', 'Permissions', 'Locks'],
+ },
+ 
+ 'Worklet': {
+diff --git a/components/script_bindings/webidls/WebLocks.webidl b/components/script_bindings/webidls/WebLocks.webidl
+new file mode 100644
+index 000000000..a674a1332
+--- /dev/null
++++ b/components/script_bindings/webidls/WebLocks.webidl
+@@ -0,0 +1,52 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/web-locks/#navigator-mixins
++[SecureContext, Exposed=(Window,Worker)]
++interface mixin NavigatorLocks {
++  [Pref="dom_web_locks_enabled"] readonly attribute LockManager locks;
++};
++Navigator includes NavigatorLocks;
++WorkerNavigator includes NavigatorLocks;
++
++// https://w3c.github.io/web-locks/#api-lock-manager
++[SecureContext, Pref="dom_web_locks_enabled", Exposed=(Window,Worker)]
++interface LockManager {
++  Promise<any> request(DOMString name,
++                       LockGrantedCallback callback);
++  Promise<any> request(DOMString name,
++                       LockOptions options,
++                       LockGrantedCallback callback);
++
++  Promise<LockManagerSnapshot> query();
++};
++
++callback LockGrantedCallback = Promise<any> (Lock? lock);
++
++enum LockMode { "shared", "exclusive" };
++
++dictionary LockOptions {
++  LockMode mode = "exclusive";
++  boolean ifAvailable = false;
++  boolean steal = false;
++  AbortSignal signal;
++};
++
++dictionary LockManagerSnapshot {
++  sequence<LockInfo> held;
++  sequence<LockInfo> pending;
++};
++
++dictionary LockInfo {
++  DOMString name;
++  LockMode mode;
++  DOMString clientId;
++};
++
++// https://w3c.github.io/web-locks/#api-lock
++[SecureContext, Pref="dom_web_locks_enabled", Exposed=(Window,Worker)]
++interface Lock {
++  readonly attribute DOMString name;
++  readonly attribute LockMode mode;
++};
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 33ad6a1d5..6d9a44009 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -46,6 +46,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_serviceworker_enabled",
+     "dom_storage_manager_api_enabled",
+     "dom_web_animations_enabled",
++    "dom_web_locks_enabled",
+     "dom_webcodecs_enabled",
+     "dom_webgl2_enabled",
+     "dom_webgpu_enabled",
