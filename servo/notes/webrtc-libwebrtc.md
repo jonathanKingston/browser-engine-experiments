@@ -77,6 +77,15 @@ The same 430 pages on two builds of `rtclibtransports`, after stage 1210, with [
 
 No page is lost, and the only lost assertion is the one in `RTCTrackEvent-fire.html` from above. `webrtc-stats/getStats-remote-candidate-ufrag.html` and `protocol/rtp-payloadtypes.html?interop-2026` pass only with libwebrtc. A second run with libwebrtc passed the same 90 pages and one assertion less. Most of the other 340 pages need tracks.
 
+The wider set that the data channel stages use has 3,185 pages. The same two builds, with four processes and [their own comparison](../results/controls/rtclibtransports-libwebrtc-wide.json.gz):
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| With `rtc` | 1,796 / 3,185 | 46,680 / 60,430 | 131 | 0 |
+| With libwebrtc | 1,798 / 3,185 | 46,689 / 60,430 | 131 | 0 |
+
+It differs on the same eight pages as the smaller run, so nothing outside WebRTC changes. In five more runs of those pages, the results of each build repeated, except `enumerateDevices-with-navigation.https.html`. That page fails on both builds, and sometimes times out on either. The saved comparison also lists `blob-data.https.html`, whose results are the same in another order.
+
 Data channels also connected to Chromium 159 on the same Linux machine, with each browser making the offer and with Chromium’s addresses hidden and visible. Messages of 256 KiB, an ICE restart from each side, statistics, certificates from IndexedDB and a channel in a worker all worked.
 
 Of the 55 tests in `components/webrtc`, 54 pass with `rtc` and 49 with libwebrtc. The new ones that are ignored for libwebrtc:
@@ -108,5 +117,4 @@ This is in libwebrtc’s ICE. The cause has not been confirmed in a Servo build.
 * A connection between two machines.
 * A build with GStreamer, which uses the same crate and so changes backend too, and any target but Linux x86_64.
 * The licence position. The archive has notices that a distributed build must include, and [codecs need a check](webrtc-gap-tracks.md#libwebrtc) before step 5.
-* The wider set of 3,185 pages with libwebrtc.
 * The first results come from builds on `workerfetchbody`. Those of `rtclibtransports` come from the end of the series.
