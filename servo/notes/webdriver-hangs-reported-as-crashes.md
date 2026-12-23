@@ -49,3 +49,12 @@ The constellation never handles another message. WebDriver then waits up to 300 
 | `namespacelock` | 3 | All passed 500 rounds |
 
 `no-content` and 500 rounds of `close-race` still pass with `namespacelock`.
+
+One WPT run of 3,550 pages on `querytransition` also hung with this stack, on `/workers/shared-worker-partitioned-cookies.tentative.https.html`. Earlier runs recorded unexplained hangs on `abort-during-done.window.html`, `shared-worker-partitioned.tentative.html`, `require-corp-sw.https.html` and `open_initial_size.html`. They fit this cause, but nobody captured their stacks.
+
+The `namespacelock` comparison with `querytransition` covers 3,551 fast pages, mostly workers, Fetch, XHR and window controls. Neither run hung, so the pair shows only that nothing else changed. The evidence for the fix is `worker-start`. Two pages lost their one assertion. Both are intermittent, and fail as often on each build in 40 more runs:
+
+| Page in `fetch/stale-while-revalidate` | Failures before | Failures after |
+| --- | ---: | ---: |
+| `stale-css.html` | 35 | 36 |
+| `stale-script.html` | 10 | 10 |

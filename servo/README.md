@@ -1224,7 +1224,6 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1141. **Look up custom elements in the registry of the parser's insertion parent.** Tell the tree sink where the next element goes before creating it. Scoped constructors now run during parsing, before the attributes are added.
 1142. **Decide what new objects represent before firing load.** Lay out newly connected objects once when nothing else delays the load event, so that a rendered image can delay it.
 1143. **Start transitions from the style before container size queries.** Rounds of style and layout for size queries belong to one style change. Restore the transitions and the earlier style before each repeated round.
-1144. **Open windows while a worker is starting.** A new worker held a lock while it asked the constellation for an id namespace. The constellation takes the same lock to start a script thread, so the browser could stop responding. Release the lock before waiting. [Cause and measurements](notes/webdriver-hangs-reported-as-crashes.md#a-window-opens-while-a-worker-starts). Drop when upstream Servo no longer waits with the lock held.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
