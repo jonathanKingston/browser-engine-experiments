@@ -12,6 +12,8 @@ The line height follows [the rule for ruby](https://drafts.csswg.org/css-ruby-1/
 
 A highlight that sets `color` also colors the marks that use `currentcolor`. `text-shadow` applies to the marks, except in fragments with a custom highlight.
 
+`::first-line` can change or remove the marks of the first line, because the specification lists every text decoration property for it. Chromium ignores `text-emphasis` there.
+
 [Ladybird's version](https://github.com/LadybirdBrowser/ladybird/commit/24c97e61d) was read for comparison. No code comes from it.
 
 ## Results
@@ -28,7 +30,7 @@ The focused pair covers 1,053 URLs: every page that mentions emphasis in its nam
 
 Most emphasis pages still fail. Their references draw the same marks with `<ruby>`, which Servo doesn't lay out, so they can't check these marks yet. The marks were compared by eye with Chromium instead, for each shape but sesame, both sides, the vertical writing modes, right-to-left text, ligatures, combining marks and wrapped lines. Chromium has older rules for two cases. It draws no mark for a space with a combining character, and it puts the marks over Chinese text.
 
-`servo_fuzz.py --relayout`, with the emphasis properties added to its lists, found no crash or stale layout in 540 pages. A page that changes each property from script matches a fresh load exactly. A paragraph of 176,000 characters takes 0.4 seconds to load and draw with marks and 0.3 without.
+`servo_fuzz.py --relayout`, with the emphasis properties added to its lists, found no crash in 405 pages. One page, `mixed-7013`, sometimes kept a stale layout. The build without this patch does so too, on that page without its emphasis property. A page that changes each property from script matches a fresh load exactly. A paragraph of 176,000 characters takes 0.27 seconds to load and draw with marks and 0.24 without.
 
 ## Bugs that remain
 
