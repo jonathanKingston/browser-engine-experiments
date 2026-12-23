@@ -4,7 +4,7 @@ Live sites change between visits and turn away browsers they don't know, above a
 a data centre. So Chrome first loads each home page once and records every answer. Each
 browser then loads the page from that recording, at the same time, in a new process
 driven through WebDriver. Chrome is the reference: a site counts only when Chrome was
-let in and shows the page again from the recording.
+let in and shows text again from the recording.
 
   servo_sites.py --record DIR --browser chrome=/usr/bin/google-chrome
   servo_sites.py --replay DIR --browser servo=CHECKOUT/target/release/STAGE \\
@@ -306,9 +306,13 @@ def shows(found, chrome):
 
 
 def reached(site):
-    """Whether Chrome loads the site, and the site let Chrome in when it was recorded."""
+    """Whether the site let Chrome in when it was recorded, and Chrome loads it with text to compare.
+
+    A recording has no body for a first page that moves on at once, so such a site comes back empty.
+    """
     status = site.get("recorded", {"status": 200})["status"]
-    return site["visits"]["chrome"]["status"] == "load" and status is not None and status < 400
+    chrome = site["visits"]["chrome"]
+    return chrome["status"] == "load" and chrome.get("text", 0) > 0 and status is not None and status < 400
 
 
 def counts(data):
@@ -362,7 +366,7 @@ def summary(data):
     lines = [f"### Sites on {data['date']}", "",
              f"{found['sites']} sites, one visit each on {data['platform']}, with {data['limit']} seconds to load. "
              + ("Each browser loaded the answers Chrome recorded. " if "recorded" in data["sites"][0] else "")
-             + f"Chrome loaded {found['reference']} that let it in.", "",
+             + f"Chrome shows text on {found['reference']} that let it in.", "",
              "| Browser | Version | Loaded | Timed out | Crashed | Failed | Shows half of Chrome's text |",
              "|---|---|---:|---:|---:|---:|---:|"]
     for name, row in found["browsers"].items():
