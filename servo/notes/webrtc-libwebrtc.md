@@ -93,7 +93,17 @@ What to know:
 * **Statistics.** libwebrtc’s own JSON does not escape strings, and labels and candidates come from pages and other peers. The shim writes the JSON itself. The names of SRTP profiles are translated to the ones that WebRTC statistics use.
 * **Unknown candidates.** For a moment, a remote candidate may be known only from its checks, because its `.local` name has not been resolved. In about one connection in ten, `getSelectedCandidatePair()` had no candidate line for it when the first message arrived. It had one 1.5 seconds later. Chromium 159 was as likely to have a different line, and kept it.
 
+## Handover
+
+`webrtc/protocol/handover-datachannel.html` replaces the remote peer by another one with a new certificate, during an ICE restart. It times out with this backend, and in Chromium 159 on the same machine.
+
+Chromium’s log shows why. After the restart, the offerer still has a working pair to the first peer. It keeps that pair and drops the one to the second peer at once, so its DTLS handshake goes to the first peer and the second gets nothing. If the page closes the first peer, the handover completes after about three seconds.
+
+This is in libwebrtc’s ICE. The cause has not been confirmed in a Servo build. A fix in the shim would have to remove the old pairs when an answer changes the fingerprint.
+
 ## Not checked
+
+* `rtcpriority` and `rtcdtlsrole` also change this backend, but that code has not been compiled. No clang 21.1 was available.
 
 * A connection between two machines.
 * A build with GStreamer, which uses the same crate and so changes backend too, and any target but Linux x86_64.

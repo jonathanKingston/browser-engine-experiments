@@ -184,6 +184,26 @@ The last build connected to Chromium 159 on the same Linux machine with each bro
 
 The six tests of `RTCConfiguration-iceTransportPolicy.html` that connect use a transceiver. With a data channel instead, they pass, but take a minute, because `rtc-ice` needs 30 seconds to give up. That is the time limit of the page.
 
+## Channel ids, priority and the DTLS role
+
+Three pending entries follow `rtclibtransports`:
+
+* `rtcreusedid` fixes a negotiated channel that is closed before the peers connect. `rtc` kept it until then, to reset its stream and so close the other side. If a new channel had taken the id by then, the reset closed that one. Now the old channel closes for good when its id is taken.
+* `rtcpriority` sends the `priority` of a channel in the message that opens it, and shows it on both sides. Received values between the four levels are rounded as [the specification](https://w3c.github.io/webrtc-priority/#rtcdatachannel-processing-steps) says. The GStreamer controller, which nothing uses, always reports `low`.
+* `rtcdtlsrole` gives `dtlsRole` in `getStats()` once an answer settles it. It was `unknown` until the handshake was over.
+
+They have not been measured in a browser yet. The 56 tests in `components/webrtc` pass with `rtc`, including the one that was ignored because of the reset. `rtcpriority` should make both checks in `webrtc-priority/RTCPeerConnection-ondatachannel.html` pass. The parts for libwebrtc [have not been compiled](webrtc-libwebrtc.md#not-checked).
+
+### Not worth a patch
+
+These pages failed with `rtc`, libwebrtc or both, and stay as they are:
+
+* **`webrtc/protocol/dtls-setup.https.html`** offers only audio and video. Both backends reject the sections, so there is no transport to report. It needs tracks. `rtcdtlsrole` fixes the part that a data channel can show.
+* **`webrtc/RTCPeerConnection-setRemoteDescription.html`** needs an audio section and then a video one, so transceivers.
+* **`webrtc/RTCPeerConnection-addTcpIceCandidate.html`** needs something listening on port 8001, and WPT’s server has nothing there. It also offers only audio, and needs ICE over TCP, which is off with libwebrtc and missing from `rtc`. No browser passes.
+* **`webrtc-extensions/targetLatency.html`** sets a hint for the network, which nothing in Servo could act on. Only Safari passes.
+* **`webrtc-identity/RTCPeerConnection-constructor.html`** wants `peerIdentity`. Accepting it without checking the identity would promise a page security that it does not get. Only Firefox passes.
+
 ## Known gaps
 
 * **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. The pending stages in [Media capture](media-capture.md) add a separate preference and a permission check.
@@ -191,10 +211,9 @@ The six tests of `RTCConfiguration-iceTransportPolicy.html` that connect use a t
 * The connection allowlist has no effect on WebRTC.
 * There are no tracks or transceivers.
 * There are no STUN and TURN servers. Peers that cannot reach each other directly do not connect.
-* `rtc` cannot make a second DTLS connection, so a peer cannot be replaced by another with a new certificate. `protocol/handover-datachannel.html` needs that.
+* `rtc` cannot make a second DTLS connection, so a peer cannot be replaced by another with a new certificate. `protocol/handover-datachannel.html` needs that. It is not worth adding to `rtc` if data channels move to libwebrtc, where the page [fails for another reason](webrtc-libwebrtc.md#handover).
 * `rtc-ice` drops checks that arrive before the answer. It can answer them, but only does so for its own handshake extension. `webrtc-stats/getStats-remote-candidate-ufrag.html` waits for one and times out.
-* A negotiated channel that was closed before the peers connected still resets its stream afterwards. That closes a new channel with the same id.
-* The `priority` of a data channel has no effect.
+* `rtc` does not send data channels in the order of their `priority`. `rtcpriority` only passes the value on.
 * The local address is read when the connection is created. If the network changes before gathering, there is no candidate.
 * The comments cite steps of the WebRTC specification that have not been checked against its current text.
 * Only Linux x86_64 has been tested. macOS can block multicast until the user allows access to the local network. Firefox, Safari and connections between machines have not been tested.
