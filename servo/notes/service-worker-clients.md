@@ -20,8 +20,23 @@ Every gained page ran three more times on each build, with a new browser every t
 
 ## Still failing
 
-* `claim-shared-worker-fetch`, `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker`, `clients-matchall-client-types` and `clients-matchall-include-uncontrolled` need workers to be clients too. The pending [interception patches](service-worker-interception.md) let service workers control them. They must then be listed here.
 * `partitioned`, `partitioned-claim` and `partitioned-getRegistrations` need storage partitioned by top-level site.
 * `openWindow()`, `focus()` and `navigate()` always reject, and `ancestorOrigins` is missing.
 * A page reached through a cross-origin redirect is not listed, because the constellation still checks the first URL of the navigation.
 * A window opened with `noopener` is reported as `auxiliary`.
+
+## Workers as clients
+
+Five pending entries, `clientworkers` to `redirectedcontroller`, make dedicated, shared and `blob:` URL workers clients too.
+
+A worker tells the constellation when it has its script, when it is about to run it, and when it ends. The constellation compares its origin with the one it holds for the pipeline, and ignores the worker if they differ. It lists workers after windows, in creation order. `clients.get()` waits for a worker that has not run its script yet, as it does for a document.
+
+The comparison on the current end of the series is not finished, so it has no saved results yet.
+
+`blobworkerclaim` [differs from the specification](specification-differences.md). A worker with a `blob:` URL inherits the service worker of its creator, but no scope matches its URL, so `claim()` would never reach it. The entry matches the creator’s URL instead. Three assertions of `claim-worker-fetch` need this.
+
+These gaps remain:
+
+* **`controlled-dedicatedworker-postMessage`** fails two assertions. Its service worker waits for `clients.get(event.resultingClientId)` before it answers the request for the worker’s script. The specification makes that call wait until the worker is execution ready, which needs the script. Only Safari passes.
+* A shared worker is not listed if the document it starts for has gone before its script arrives, because the constellation then has no origin to check it against.
+* A dedicated worker that a shared worker created is dropped along with the document that the shared worker started for, even if both go on running.
