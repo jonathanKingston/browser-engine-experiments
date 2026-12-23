@@ -31,7 +31,20 @@ Five pending entries, `clientworkers` to `redirectedcontroller`, make dedicated,
 
 A worker tells the constellation when it has its script, when it is about to run it, and when it ends. The constellation compares its origin with the one it holds for the pipeline, and ignores the worker if they differ. It lists workers after windows, in creation order. `clients.get()` waits for a worker that has not run its script yet, as it does for a document.
 
-The comparison on the current end of the series is not finished, so it has no saved results yet.
+Two release builds ran 3,142 pages on Linux x86_64 with four processes: all of `/service-workers/`, and the pages elsewhere that run in or test workers. WPT’s HTTP/3 server was off for both.
+
+| Build | Pages passing | Assertions passing | Timeouts | Crashes |
+|---|---:|---:|---:|---:|
+| `weblocksnames` | 2,485 | 26,440 | 106 | 0 |
+| `redirectedcontroller` ([pair](../pending/redirectedcontroller/focused.json.gz)) | 2,495 | 26,463 | 106 | 0 |
+
+Nine pages under `/service-workers/service-worker/` are gained. Each passes in three more runs with a new browser every time, and in none of three without the patches:
+
+* `claim-shared-worker-fetch` and `claim-worker-fetch`
+* `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker`, `clients-matchall-client-types` and `clients-matchall-include-uncontrolled`
+* `worker-interception` and `worker-interception-redirect`
+
+The pair also lists `fetch-event-within-sw` and `static-router-multiple-caches` as gained. They pass on both builds with a new browser, so they only depend on the pages before them.
 
 `blobworkerclaim` [differs from the specification](specification-differences.md). A worker with a `blob:` URL inherits the service worker of its creator, but no scope matches its URL, so `claim()` would never reach it. The entry matches the creator’s URL instead. Three assertions of `claim-worker-fetch` need this.
 
