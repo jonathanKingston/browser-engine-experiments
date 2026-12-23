@@ -36,17 +36,7 @@ The pseudo-elements inherit the zoom of the root element, so the geometry that l
 
 ## Results
 
-I compared 2,217 pages on one Linux build setup: all the view transition tests, plus Navigation API, HTML, CSS and Web Animations tests as controls. The base is `querytransition`.
-
-| Comparison | Entries | Pages gained | Pages lost |
-|---|---|---|---|
-| `viewtransitionpaint` | The first five | 324 | 1 |
-| `traversalswap` | The next five | 77 | 1 |
-| `viewtransitioninput` | The last | 3 | 0 |
-
-Of the 378 focus pages, 364 pass with all eleven. Four passed before. Over the whole set, 402 pages are gained and none are lost.
-
-@FLAKY@
+The comparison is running again on the newest base.
 
 I compared screenshots of all 248 reftests that started to pass with their references. One is blank: `animation-name-ua-prefix.html` is white in both, correctly, because its box fades out.
 
