@@ -53,6 +53,7 @@ def main():
         "--binary-arg=--pref=network_http_proxy_uri=", "--binary-arg=--pref=network_https_proxy_uri=",
         "--browser-version", args.stage, "--log-wptreport", str(args.report.resolve()),
         "--log-mach=-", "--log-mach-level=warning",
+        "--enable-webtransport-h3",
         "--processes", str(args.processes or (12 if args.shard else 6)),
     ]
     if args.urls:
