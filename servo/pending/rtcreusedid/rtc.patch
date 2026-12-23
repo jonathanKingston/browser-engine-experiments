@@ -1,0 +1,154 @@
+Subject: [PATCH] rtc: Release the stream of a channel that closed before connecting
+
+Copyright (c) 2021 WebRTC.rs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/src/data_channel/mod.rs b/src/data_channel/mod.rs
+index 4ba85091c69f8e67fbbd9418854f37e82a260167..b9cb922bd083bdcd092e3f9a70ff789e02798ae1 100644
+--- a/src/data_channel/mod.rs
++++ b/src/data_channel/mod.rs
+@@ -421,7 +421,8 @@ impl RTCDataChannel<'_> {
+     ///
+     /// A channel not opened on the SCTP association yet has no stream to reset. An in-band one,
+     /// which the peer has not heard of, closes at once and is gone. A negotiated one stays
+-    /// `Closing` until the association is up, when its stream is reset.
++    /// `Closing` until the association is up, when its stream is reset, or until a new channel
++    /// takes its id.
+     ///
+     /// # Errors
+     ///
+diff --git a/src/peer_connection/handler/datachannel.rs b/src/peer_connection/handler/datachannel.rs
+index 92f1ee5586da6b6c6da43a3664d419b52bce40c9..e5bc4a08336e73586ba1e8edd21022b4915a4ad2 100644
+--- a/src/peer_connection/handler/datachannel.rs
++++ b/src/peer_connection/handler/datachannel.rs
+@@ -234,7 +234,8 @@ impl<'a> DataChannelHandler<'a> {
+     /// The peer has not heard of an in-band channel, so there is nothing to reset: it is closed
+     /// at once, and removed on this handler's next inbound call. The peer opens its side of a
+     /// negotiated channel by itself, though, so that one stays closing until the association is
+-    /// up, when its stream is reset; its close completes when the peer answers, as any other.
++    /// up, when its stream is reset; its close completes when the peer answers, as any other. If a
++    /// new channel takes its id first, [`Self::release_closing_stream`] closes it.
+     pub(crate) fn close_without_stream(&mut self, id: RTCDataChannelId) -> Result<()> {
+         let dc = self
+             .data_channels
+@@ -244,16 +245,35 @@ impl<'a> DataChannelHandler<'a> {
+             dc.ready_state = RTCDataChannelState::Closing;
+             return Ok(());
+         }
+-        if dc.close_emitted {
+-            return Ok(());
++        self.finish_close_without_stream(id);
++        Ok(())
++    }
++
++    /// Closes a negotiated channel that is still waiting to reset its stream, because a new channel
++    /// takes over the stream id. The reset would close the new channel instead.
++    pub(crate) fn release_closing_stream(&mut self, stream_id: StreamId) {
++        let closing = self.data_channels.get_by_stream(&stream_id).filter(|dc| {
++            dc.ready_state == RTCDataChannelState::Closing && dc.data_channel.is_none()
++        });
++        if let Some(id) = closing.map(|dc| dc.id) {
++            self.finish_close_without_stream(id);
+         }
++    }
++
++    fn finish_close_without_stream(&mut self, id: RTCDataChannelId) {
++        let Some(dc) = self
++            .data_channels
++            .get_mut(&id)
++            .filter(|dc| !dc.close_emitted)
++        else {
++            return;
++        };
+         dc.ready_state = RTCDataChannelState::Closed;
+         dc.close_emitted = true;
+         let (label, protocol) = (dc.label.clone(), dc.protocol.clone());
+         self.ctx.closed_without_stream.push(id);
+         let now = self.ctx.now;
+         self.emit_closed(now, id, &label, &protocol);
+-        Ok(())
+     }
+ 
+     /// Emit the `DataChannelEvent::Open` application message and record the
+diff --git a/src/peer_connection/mod.rs b/src/peer_connection/mod.rs
+index 6043b6d41ba3ac58f97e3f93d38d951445429118..d4e884487d6cf3ddb324fe55f7e6674e71f7be60 100644
+--- a/src/peer_connection/mod.rs
++++ b/src/peer_connection/mod.rs
+@@ -2010,6 +2010,10 @@ impl RTCPeerConnection {
+         // its stream id has to wait for the DTLS role, per RFC 8832 §6. Nothing is guessed
+         // here — see `assign_stream_ids`.
+         params.negotiated = options.negotiated;
++        if let Some(stream_id) = params.negotiated {
++            self.get_datachannel_handler()
++                .release_closing_stream(stream_id);
++        }
+ 
+         // The registry assigns the handle. Note this happens before any dial: the channel is
+         // addressable from the moment it exists, whether or not it has a stream id yet.
+diff --git a/tests/data_channel_close_before_open_rtc2rtc.rs b/tests/data_channel_close_before_open_rtc2rtc.rs
+index 56ca5e71404e9c82d470c91d896c6f3b979ed47a..94ba694c4691559ab800c40910bf8cd7f4f34d08 100644
+--- a/tests/data_channel_close_before_open_rtc2rtc.rs
++++ b/tests/data_channel_close_before_open_rtc2rtc.rs
+@@ -382,3 +382,45 @@ fn a_channel_closed_before_connecting_stays_registered_until_its_close_is_polled
+     );
+     Ok(())
+ }
++
++/// A negotiated channel that was closed before connecting must not reset the stream of a new channel
++/// with the same id.
++#[test]
++fn the_id_of_a_channel_closed_before_connecting_can_be_used_again() -> Result<()> {
++    let start = Instant::now();
++    let mut now = start;
++    let (offerer_addr, answerer_addr) = ("127.0.0.1:50092".parse()?, "127.0.0.1:50093".parse()?);
++    let mut offerer = Peer::new("offerer", offerer_addr, RTCDtlsRole::Server, now)?;
++    let mut answerer = Peer::new("answerer", answerer_addr, RTCDtlsRole::Client, now)?;
++    offerer.create("closed", Some(NEGOTIATED_ID))?;
++    offerer.close_all()?;
++    offerer.create("again", Some(NEGOTIATED_ID))?;
++    answerer.create("again", Some(NEGOTIATED_ID))?;
++
++    let offer = offerer.pc.create_offer(None)?;
++    offerer.pc.set_local_description(now, offer.clone())?;
++    answerer.pc.set_remote_description(now, offer)?;
++    let answer = answerer.pc.create_answer(None)?;
++    answerer.pc.set_local_description(now, answer.clone())?;
++    offerer.pc.set_remote_description(now, answer)?;
++
++    // Long enough for a reset to arrive and be answered.
++    while now.duration_since(start) < Duration::from_secs(3) {
++        let written = offerer.turn()?;
++        answerer.deliver(offerer.addr, written, now);
++        let written = answerer.turn()?;
++        offerer.deliver(answerer.addr, written, now);
++        if offerer.inbox.is_empty() && answerer.inbox.is_empty() {
++            now += Duration::from_millis(5);
++            offerer.pc.handle_timeout(now)?;
++            answerer.pc.handle_timeout(now)?;
++        }
++    }
++
++    let (closed, open) = (Seen::Close("closed".into()), Seen::Open("again".into()));
++    assert_eq!(vec![closed, open], offerer.seen);
++    assert_eq!(vec![Seen::Open("again".into())], answerer.seen);
++    offerer.pc.close()?;
++    answerer.pc.close()?;
++    Ok(())
++}

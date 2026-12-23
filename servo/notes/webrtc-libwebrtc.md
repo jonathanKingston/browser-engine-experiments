@@ -77,6 +77,15 @@ The same 430 pages on two builds of `rtclibtransports`, after stage 1210, with [
 
 No page is lost, and the only lost assertion is the one in `RTCTrackEvent-fire.html` from above. `webrtc-stats/getStats-remote-candidate-ufrag.html` and `protocol/rtp-payloadtypes.html?interop-2026` pass only with libwebrtc. A second run with libwebrtc passed the same 90 pages and one assertion less. Most of the other 340 pages need tracks.
 
+The wider set that the data channel stages use has 3,185 pages. The same two builds, with four processes and [their own comparison](../results/controls/rtclibtransports-libwebrtc-wide.json.gz):
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| With `rtc` | 1,796 / 3,185 | 46,680 / 60,430 | 131 | 0 |
+| With libwebrtc | 1,798 / 3,185 | 46,689 / 60,430 | 131 | 0 |
+
+It differs on the same eight pages as the smaller run, so nothing outside WebRTC changes. In five more runs of those pages, the results of each build repeated, except `enumerateDevices-with-navigation.https.html`. That page fails on both builds, and sometimes times out on either. The saved comparison also lists `blob-data.https.html`, whose results are the same in another order.
+
 Data channels also connected to Chromium 159 on the same Linux machine, with each browser making the offer and with Chromium’s addresses hidden and visible. Messages of 256 KiB, an ICE restart from each side, statistics, certificates from IndexedDB and a channel in a worker all worked.
 
 Of the 55 tests in `components/webrtc`, 54 pass with `rtc` and 49 with libwebrtc. The new ones that are ignored for libwebrtc:
@@ -93,10 +102,19 @@ What to know:
 * **Statistics.** libwebrtc’s own JSON does not escape strings, and labels and candidates come from pages and other peers. The shim writes the JSON itself. The names of SRTP profiles are translated to the ones that WebRTC statistics use.
 * **Unknown candidates.** For a moment, a remote candidate may be known only from its checks, because its `.local` name has not been resolved. In about one connection in ten, `getSelectedCandidatePair()` had no candidate line for it when the first message arrived. It had one 1.5 seconds later. Chromium 159 was as likely to have a different line, and kept it.
 
+## Handover
+
+`webrtc/protocol/handover-datachannel.html` replaces the remote peer by another one with a new certificate, during an ICE restart. It times out with this backend, and in Chromium 159 on the same machine.
+
+Chromium’s log shows why. After the restart, the offerer still has a working pair to the first peer. It keeps that pair and drops the one to the second peer at once, so its DTLS handshake goes to the first peer and the second gets nothing. If the page closes the first peer, the handover completes after about three seconds.
+
+This is in libwebrtc’s ICE. The cause has not been confirmed in a Servo build. A fix in the shim would have to remove the old pairs when an answer changes the fingerprint.
+
 ## Not checked
+
+* Any page with `rtcreusedid`, `rtcpriority` and `rtcdtlsrole` on this backend. The tests in `components/webrtc` ran with them on `rtclibtransports` at stage 1210, with LLVM 21.1.8: 50 pass and 6 are ignored, against 49 and 6 before. The browser was not built.
 
 * A connection between two machines.
 * A build with GStreamer, which uses the same crate and so changes backend too, and any target but Linux x86_64.
 * The licence position. The archive has notices that a distributed build must include, and [codecs need a check](webrtc-gap-tracks.md#libwebrtc) before step 5.
-* The wider set of 3,185 pages with libwebrtc.
 * The first results come from builds on `workerfetchbody`. Those of `rtclibtransports` come from the end of the series.
