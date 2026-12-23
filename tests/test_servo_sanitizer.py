@@ -1,12 +1,16 @@
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import servo_fuzz
 import servo_sanitizer as sanitizer
+from replay_servo import sanitizer_compilers
 
 ASAN = """Loading page
 =================================================================
@@ -59,6 +63,22 @@ class SanitizerTest(unittest.TestCase):
 
     def test_the_fuzzer_buckets_on_the_report(self):
         self.assertTrue(servo_fuzz.signature(ASAN).startswith("heap-use-after-free: script::"))
+
+    def test_only_the_target_is_instrumented_and_the_newest_clang_is_used(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bin = Path(directory) / "bin"
+            bin.mkdir()
+            for compiler in ("clang", "clang++", "clang-19", "clang++-19", "clang-20", "clang++-20", "clang-21"):
+                (bin / compiler).write_text(f'#!/bin/bash\necho {compiler} "$@"\n')
+                (bin / compiler).chmod(0o755)
+            with patch.dict(os.environ, PATH=f"{bin}:/usr/bin:/bin"), \
+                    patch("shutil.which", lambda name: (bin / name).exists() or None):
+                compilers = sanitizer_compilers(Path(directory), "x86_64-unknown-linux-gnu")
+                shown = [subprocess.check_output([compilers["CC_x86_64_unknown_linux_gnu"], "-g", "-fsanitize=address", "a b"],
+                                                 env={**os.environ, "OUT_DIR": out}, text=True)
+                         for out in ("/t/release/build/x/out", "/t/x86_64-unknown-linux-gnu/release/build/x/out")]
+        # clang-21 has no C++ compiler beside it.
+        self.assertEqual(shown, ["clang-20 -g a b\n", "clang-20 -g -fsanitize=address a b\n"])
 
     def test_the_callers_options_win(self):
         options = sanitizer.environment({"ASAN_OPTIONS": "detect_leaks=1"})["ASAN_OPTIONS"].split(":")

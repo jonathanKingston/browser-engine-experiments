@@ -188,9 +188,12 @@ def sanitizer_compilers(out, triple):
 
     mach passes the sanitizer to C code by target. Build scripts have the same one, but Cargo links
     them without the sanitizer's runtime. Their files are outside the target's own directory.
+    A sanitizer build also compiles SpiderMonkey, which needs clang 19. Many systems default to an older one.
     """
+    versions = (f"-{number}" for number in range(40, 18, -1))
+    suffix = next((v for v in versions if shutil.which(f"clang{v}") and shutil.which(f"clang++{v}")), "")
     found = {}
-    for variable, compiler in (("CC", "clang"), ("CXX", "clang++")):
+    for variable, compiler in (("CC", f"clang{suffix}"), ("CXX", f"clang++{suffix}")):
         path = out / f"asan-{compiler}"
         path.write_text(f"""#!/bin/bash
 [[ $OUT_DIR == */{triple}/* ]] && exec {compiler} "$@"
