@@ -1,0 +1,1 @@
+**Add `requestIdleCallback()`.** One callback runs at a time while the event loop has nothing else to do. The deadline follows the next timer and the next frame. See [the notes](notes/idle-find-event-timing.md).
