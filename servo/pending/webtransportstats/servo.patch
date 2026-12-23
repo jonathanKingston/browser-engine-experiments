@@ -1,0 +1,458 @@
+Subject: [PATCH] script: Report the statistics of a WebTransport session
+
+diff --git a/components/net/webtransport/mod.rs b/components/net/webtransport/mod.rs
+index 6083b0092a150a869e7457f6007211f5f81b9868..d723035e7f31f2ec525232d6f872eea969624049 100644
+--- a/components/net/webtransport/mod.rs
++++ b/components/net/webtransport/mod.rs
+@@ -23,7 +23,7 @@ use log::{debug, warn};
+ use net_traits::request::Request;
+ use net_traits::webtransport::{
+     WebTransportConnectOptions, WebTransportDomAction, WebTransportNetworkEvent,
+-    WebTransportSendOrder, WebTransportStreamId,
++    WebTransportSendOrder, WebTransportStats, WebTransportStreamId,
+ };
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+ use quinn::crypto::rustls::QuicClientConfig;
+@@ -704,6 +704,7 @@ impl Session {
+                 protocol: self.protocol.clone(),
+                 headers: self.headers.clone(),
+                 max_datagram_size: max_datagram_size(&self.connection.connection),
++                stats: self.stats(),
+             })
+             .map_err(|_| ())
+     }
+@@ -740,6 +741,7 @@ impl Session {
+     async fn end(mut self, end: SessionEnd) {
+         // This makes the tasks of the streams abandon them.
+         self.streams.clear();
++        self.send_event(WebTransportNetworkEvent::Stats(self.stats()));
+         match end {
+             SessionEnd::ClosedByClient(code, reason) => {
+                 // The connection must not be closed before the server knows about the reason.
+@@ -822,6 +824,9 @@ impl Session {
+                 });
+             },
+             WebTransportDomAction::AllowDatagrams(count) => self.allowed_datagrams += count,
++            WebTransportDomAction::GetStats => {
++                self.send_event(WebTransportNetworkEvent::Stats(self.stats()));
++            },
+         }
+     }
+ 
+@@ -980,6 +985,20 @@ impl Session {
+         self.allowed_datagrams -= 1;
+         self.send_event(WebTransportNetworkEvent::Datagram(datagram.to_vec()));
+     }
++
++    fn stats(&self) -> WebTransportStats {
++        let stats = self.connection.connection.stats();
++        WebTransportStats {
++            bytes_sent: stats.udp_tx.bytes,
++            packets_sent: stats.path.sent_packets,
++            bytes_lost: stats.path.lost_bytes,
++            packets_lost: stats.path.lost_packets,
++            bytes_received: stats.udp_rx.bytes,
++            packets_received: stats.udp_rx.datagrams,
++            smoothed_rtt: stats.path.rtt,
++            min_rtt: stats.path.min_rtt,
++        }
++    }
+ }
+ 
+ /// The size of the largest datagram without its session identifier.
+@@ -1007,18 +1026,22 @@ async fn send_datagrams(
+         let mut datagram = http3::encode_varint(QUARTER_SESSION_ID);
+         datagram.extend(data);
+         let sent = connection.send_datagram_wait(datagram.into());
+-        // A datagram that expires, or that is too large in the meantime, is dropped.
+-        match max_age {
++        let expired = match max_age {
+             Some(max_age) => {
+-                if let Some(remaining) = max_age.checked_sub(queued.elapsed()) {
+-                    let _ = timeout(remaining, sent).await;
++                let remaining = max_age.checked_sub(queued.elapsed());
++                match remaining {
++                    Some(remaining) => timeout(remaining, sent).await.is_err(),
++                    None => true,
+                 }
+             },
++            // This fails if the datagram is too large in the meantime. It is dropped then.
+             None => {
+                 let _ = sent.await;
++                false
+             },
+-        }
++        };
+         let _ = event_sender.send(WebTransportNetworkEvent::DatagramSent {
++            expired,
+             max_datagram_size: max_datagram_size(&connection),
+         });
+     }
+diff --git a/components/script/dom/webtransport/webtransport.rs b/components/script/dom/webtransport/webtransport.rs
+index d42e6fc31b9e246617479a67ed1f117a8637de1c..3ed4d7025d486eaf453648183ddb6355db3c79d0 100644
+--- a/components/script/dom/webtransport/webtransport.rs
++++ b/components/script/dom/webtransport/webtransport.rs
+@@ -18,12 +18,13 @@ use net_traits::request::{
+ };
+ use net_traits::webtransport::{
+     WebTransportConnectOptions, WebTransportDomAction, WebTransportHash as NetWebTransportHash,
+-    WebTransportNetworkEvent, WebTransportSendOrder, WebTransportStreamId,
++    WebTransportNetworkEvent, WebTransportSendOrder, WebTransportStats, WebTransportStreamId,
+ };
+ use net_traits::{CoreResourceMsg, FetchChannels};
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
++use script_bindings::num::Finite;
+ use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object_with_proto};
+ use servo_base::generic_channel::{LazyCallback, lazy_callback};
+ use servo_url::ServoUrl;
+@@ -31,8 +32,9 @@ use servo_url::ServoUrl;
+ use crate::dom::bindings::buffer_source::get_buffer_source_copy;
+ use crate::dom::bindings::codegen::Bindings::HeadersBinding::HeadersMethods;
+ use crate::dom::bindings::codegen::Bindings::WebTransportBinding::{
+-    WebTransportCloseInfo, WebTransportCongestionControl, WebTransportMethods, WebTransportOptions,
+-    WebTransportReliabilityMode, WebTransportSendStreamOptions,
++    WebTransportCloseInfo, WebTransportCongestionControl, WebTransportConnectionStats,
++    WebTransportMethods, WebTransportOptions, WebTransportReliabilityMode,
++    WebTransportSendStreamOptions,
+ };
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::refcounted::Trusted;
+@@ -128,6 +130,11 @@ pub(crate) struct WebTransport {
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-receivestreams-slot>
+     receive_streams: DomRefCell<FxHashMap<WebTransportStreamId, Dom<WebTransportReceiveStream>>>,
+     pending_streams: DomRefCell<Vec<PendingStream>>,
++    /// The promises of `getStats` calls that the network did not answer yet.
++    pending_stats: DomRefCell<Vec<TracedPromise>>,
++    /// The last statistics received from the network.
++    #[no_trace]
++    stats: Cell<WebTransportStats>,
+     /// The last identifier used for a stream request or a send group.
+     last_id: Cell<u64>,
+ }
+@@ -170,6 +177,8 @@ impl WebTransport {
+                 send_streams: Default::default(),
+                 receive_streams: Default::default(),
+                 pending_streams: Default::default(),
++                pending_stats: Default::default(),
++                stats: Default::default(),
+                 last_id: Default::default(),
+             }),
+             global,
+@@ -414,17 +423,25 @@ impl WebTransport {
+ 
+         let mut realm = enter_auto_realm(cx, self);
+         let cx = &mut *realm;
++        if let WebTransportNetworkEvent::Stats(stats) = event {
++            // The network sends the final statistics when the session is over.
++            self.stats.set(stats);
++            self.resolve_pending_stats(cx);
++            return;
++        }
+         if self.is_over() {
+             return;
+         }
+ 
+         match event {
+-            WebTransportNetworkEvent::ReportCSPViolations(_) => unreachable!("Handled above"),
++            WebTransportNetworkEvent::ReportCSPViolations(_) |
++            WebTransportNetworkEvent::Stats(_) => unreachable!("Handled above"),
+             WebTransportNetworkEvent::ConnectionEstablished {
+                 protocol,
+                 headers,
+                 max_datagram_size,
+-            } => self.handle_established(cx, protocol, headers, max_datagram_size),
++                stats,
++            } => self.handle_established(cx, protocol, headers, max_datagram_size, stats),
+             WebTransportNetworkEvent::Fail => {
+                 self.fail(cx, "The session could not be established");
+             },
+@@ -479,9 +496,10 @@ impl WebTransport {
+                 }
+             },
+             WebTransportNetworkEvent::Datagram(data) => self.datagrams().receive(cx, data),
+-            WebTransportNetworkEvent::DatagramSent { max_datagram_size } => {
+-                self.datagrams().handle_sent(cx, max_datagram_size);
+-            },
++            WebTransportNetworkEvent::DatagramSent {
++                expired,
++                max_datagram_size,
++            } => self.datagrams().handle_sent(cx, expired, max_datagram_size),
+         }
+     }
+ 
+@@ -492,10 +510,12 @@ impl WebTransport {
+         protocol: Option<String>,
+         headers: HeaderMap,
+         max_datagram_size: usize,
++        stats: WebTransportStats,
+     ) {
+         if !self.is_connecting() {
+             return;
+         }
++        self.stats.set(stats);
+         self.state.set(WebTransportState::Connected);
+         self.reliability
+             .set(WebTransportReliabilityMode::Supports_unreliable);
+@@ -519,6 +539,9 @@ impl WebTransport {
+             }
+         }
+         self.datagrams().handle_established(max_datagram_size);
++        if !self.pending_stats.borrow().is_empty() {
++            self.send(WebTransportDomAction::GetStats);
++        }
+         self.ready_promise.root(cx).resolve_native(cx, &());
+     }
+ 
+@@ -677,6 +700,49 @@ impl WebTransport {
+                 Error::InvalidState(Some("The session is closed".into())),
+             );
+         }
++
++        if !failed {
++            self.resolve_pending_stats(cx);
++            return;
++        }
++        for promise in self.take_pending_stats(cx) {
++            promise.reject_error(cx, Error::InvalidState(Some("The session failed".into())));
++        }
++    }
++
++    fn take_pending_stats(&self, cx: &mut JSContext) -> Vec<RootedPromise> {
++        self.pending_stats
++            .safe_borrow_mut(cx.no_gc())
++            .drain(..)
++            .map(|promise| promise.root(cx))
++            .collect()
++    }
++
++    fn resolve_pending_stats(&self, cx: &mut JSContext) {
++        for promise in self.take_pending_stats(cx) {
++            self.resolve_with_stats(cx, &promise);
++        }
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransport-getstats>
++    fn resolve_with_stats(&self, cx: &mut JSContext, promise: &RootedPromise) {
++        let stats = self.stats.get();
++        promise.resolve_native(
++            cx,
++            &WebTransportConnectionStats {
++                atSendCapacity: false,
++                bytesLost: Some(stats.bytes_lost),
++                bytesReceived: Some(stats.bytes_received),
++                bytesSent: Some(stats.bytes_sent),
++                datagrams: self.datagrams().stats(),
++                estimatedSendRate: None,
++                minRtt: Some(Finite::wrap(stats.min_rtt.as_secs_f64() * 1000.0)),
++                packetsLost: Some(stats.packets_lost),
++                packetsReceived: Some(stats.packets_received),
++                packetsSent: Some(stats.packets_sent),
++                smoothedRtt: Some(Finite::wrap(stats.smoothed_rtt.as_secs_f64() * 1000.0)),
++            },
++        );
+     }
+ 
+     /// <https://w3c.github.io/webtransport/#web-transport-context-cleanup-steps>
+@@ -828,6 +894,25 @@ impl WebTransportMethods<crate::DomTypeHolder> for WebTransport {
+         Ok(transport)
+     }
+ 
++    /// <https://w3c.github.io/webtransport/#dom-webtransport-getstats>
++    fn GetStats(&self, cx: &mut JSContext) -> RootedPromise {
++        let promise = Promise::new(cx, &self.global());
++        match self.state.get() {
++            WebTransportState::Connecting | WebTransportState::Connected => {
++                self.pending_stats
++                    .safe_borrow_mut(cx.no_gc())
++                    .push(promise.to_traced());
++                // While the session is not established yet, this is done later.
++                self.send(WebTransportDomAction::GetStats);
++            },
++            WebTransportState::Closed => self.resolve_with_stats(cx, &promise),
++            WebTransportState::Failed => {
++                promise.reject_error(cx, Error::InvalidState(Some("The session failed".into())))
++            },
++        }
++        promise
++    }
++
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-ready>
+     fn Ready(&self, cx: &JSContext) -> RootedPromise {
+         self.ready_promise.root(cx)
+diff --git a/components/script/dom/webtransport/webtransportdatagramduplexstream.rs b/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
+index 010e008d77aa514b52b263808774c0b50d43254c..7dc99c426d5bf17db006b2a7a64857c9ae567e9c 100644
+--- a/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
++++ b/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
+@@ -18,7 +18,9 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ 
+ use crate::dom::bindings::buffer_source::create_buffer_source;
+-use crate::dom::bindings::codegen::Bindings::WebTransportBinding::WebTransportSendOptions;
++use crate::dom::bindings::codegen::Bindings::WebTransportBinding::{
++    WebTransportDatagramStats, WebTransportSendOptions,
++};
+ use crate::dom::bindings::codegen::Bindings::WebTransportDatagramDuplexStreamBinding::WebTransportDatagramDuplexStreamMethods;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -92,6 +94,9 @@ pub(crate) struct WebTransportDatagramDuplexStream {
+     incoming_max_buffered_datagrams: Cell<u32>,
+     /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramduplexstream-outgoingmaxbuffereddatagrams-slot>
+     outgoing_max_buffered_datagrams: Cell<u32>,
++    dropped_incoming: Cell<u64>,
++    expired_incoming: Cell<u64>,
++    expired_outgoing: Cell<u64>,
+ }
+ 
+ impl WebTransportDatagramDuplexStream {
+@@ -126,6 +131,9 @@ impl WebTransportDatagramDuplexStream {
+                 outgoing_max_age: Default::default(),
+                 incoming_max_buffered_datagrams: Cell::new(DEFAULT_MAX_BUFFERED_DATAGRAMS),
+                 outgoing_max_buffered_datagrams: Cell::new(DEFAULT_MAX_BUFFERED_DATAGRAMS),
++                dropped_incoming: Default::default(),
++                expired_incoming: Default::default(),
++                expired_outgoing: Default::default(),
+             }),
+             global,
+         )
+@@ -148,6 +156,14 @@ impl WebTransportDatagramDuplexStream {
+             .set(size.try_into().unwrap_or(u32::MAX));
+     }
+ 
++    pub(crate) fn stats(&self) -> WebTransportDatagramStats {
++        WebTransportDatagramStats {
++            droppedIncoming: Some(self.dropped_incoming.get()),
++            expiredIncoming: Some(self.expired_incoming.get()),
++            expiredOutgoing: Some(self.expired_outgoing.get()),
++        }
++    }
++
+     /// <https://w3c.github.io/webtransport/#pulldatagrams>
+     pub(crate) fn pull_algorithm(&self, cx: &mut JSContext) -> RootedPromise {
+         let global = self.global();
+@@ -226,6 +242,7 @@ impl WebTransportDatagramDuplexStream {
+             .is_some_and(|datagram| datagram.queued.elapsed() > max_age)
+         {
+             incoming.pop_front();
++            self.expired_incoming.set(self.expired_incoming.get() + 1);
+         }
+     }
+ 
+@@ -234,6 +251,7 @@ impl WebTransportDatagramDuplexStream {
+         let mut incoming = self.incoming.borrow_mut();
+         while incoming.len() > limit {
+             incoming.pop_front();
++            self.dropped_incoming.set(self.dropped_incoming.get() + 1);
+         }
+     }
+ 
+@@ -288,8 +306,11 @@ impl WebTransportDatagramDuplexStream {
+     }
+ 
+     /// <https://w3c.github.io/webtransport/#senddatagrams>
+-    pub(crate) fn handle_sent(&self, cx: &mut JSContext, max_datagram_size: usize) {
++    pub(crate) fn handle_sent(&self, cx: &mut JSContext, expired: bool, max_datagram_size: usize) {
+         self.set_max_datagram_size(max_datagram_size);
++        if expired {
++            self.expired_outgoing.set(self.expired_outgoing.get() + 1);
++        }
+ 
+         let mut promises = Vec::new();
+         {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index e9c3566086b00c6f01a4ba7b3a03b4258eda1863..f018ba3ccb31f86f9ecca0644481d02bc7fb3f90 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2550,7 +2550,7 @@ DOMInterfaces = {
+ 
+ 'WebTransport': {
+     'weakReferenceable': True,
+-    'cx': ['Close', 'CreateBidirectionalStream', 'CreateSendGroup', 'CreateUnidirectionalStream'],
++    'cx': ['Close', 'CreateBidirectionalStream', 'CreateSendGroup', 'CreateUnidirectionalStream', 'GetStats'],
+     'cx_no_gc': ['Closed', 'Draining', 'Ready'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/WebTransport.webidl b/components/script_bindings/webidls/WebTransport.webidl
+index 45479f108d6d5147d062ef33310028a99d47e210..698049141ee2ecc2555f167b99249b307e0dd1fb 100644
+--- a/components/script_bindings/webidls/WebTransport.webidl
++++ b/components/script_bindings/webidls/WebTransport.webidl
+@@ -8,6 +8,7 @@
+ interface WebTransport {
+   [Throws] constructor(USVString url, optional WebTransportOptions options = {});
+ 
++  Promise<WebTransportConnectionStats> getStats();
+   // [NewObject] Promise<Uint8Array> exportKeyingMaterial(
+   //     BufferSource label, BufferSource context, unsigned long outputLength);
+   readonly attribute Promise<undefined> ready;
+@@ -80,3 +81,27 @@ dictionary WebTransportSendOptions {
+ dictionary WebTransportSendStreamOptions : WebTransportSendOptions {
+   boolean waitUntilAvailable = false;
+ };
++
++dictionary WebTransportConnectionStats {
++  unsigned long long bytesSent;
++  // unsigned long long bytesSentOverhead;
++  // unsigned long long bytesAcknowledged;
++  unsigned long long packetsSent;
++  unsigned long long bytesLost;
++  unsigned long long packetsLost;
++  unsigned long long bytesReceived;
++  unsigned long long packetsReceived;
++  DOMHighResTimeStamp smoothedRtt;
++  // DOMHighResTimeStamp rttVariation;
++  DOMHighResTimeStamp minRtt;
++  required WebTransportDatagramStats datagrams;
++  unsigned long long? estimatedSendRate = null;
++  boolean atSendCapacity = false;
++};
++
++dictionary WebTransportDatagramStats {
++  unsigned long long droppedIncoming;
++  unsigned long long expiredIncoming;
++  unsigned long long expiredOutgoing;
++  // unsigned long long lostOutgoing;
++};
+diff --git a/components/shared/net/webtransport.rs b/components/shared/net/webtransport.rs
+index cc39a48cf285037331d059558f40d1a064e2e0a6..64c81154c76505b27463a93e2e3b53e4a67f085f 100644
+--- a/components/shared/net/webtransport.rs
++++ b/components/shared/net/webtransport.rs
+@@ -84,6 +84,8 @@ pub enum WebTransportDomAction {
+     SendDatagram(Vec<u8>, Option<Duration>),
+     /// Allow the network to deliver this many more datagrams.
+     AllowDatagrams(usize),
++    /// Ask for [`WebTransportNetworkEvent::Stats`].
++    GetStats,
+ }
+ 
+ #[derive(Debug, Deserialize, Serialize)]
+@@ -98,6 +100,7 @@ pub enum WebTransportNetworkEvent {
+         )]
+         headers: HeaderMap,
+         max_datagram_size: usize,
++        stats: WebTransportStats,
+     },
+     /// The session could not be established.
+     Fail,
+@@ -128,6 +131,21 @@ pub enum WebTransportNetworkEvent {
+     StreamStopped(WebTransportStreamId, Option<u32>),
+     Datagram(Vec<u8>),
+     DatagramSent {
++        expired: bool,
+         max_datagram_size: usize,
+     },
++    Stats(WebTransportStats),
++}
++
++/// <https://w3c.github.io/webtransport/#dictdef-webtransportconnectionstats>
++#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
++pub struct WebTransportStats {
++    pub bytes_sent: u64,
++    pub packets_sent: u64,
++    pub bytes_lost: u64,
++    pub packets_lost: u64,
++    pub bytes_received: u64,
++    pub packets_received: u64,
++    pub smoothed_rtt: Duration,
++    pub min_rtt: Duration,
+ }
