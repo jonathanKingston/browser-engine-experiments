@@ -1,1 +1,0 @@
-**Draw SVG shapes that script or a scroll timeline moves.** Take a new copy of the SVG fragment when a sample of `element.animate()` or a scroll-driven animation changes the transform of a shape in it. [Design, measurements and gaps](notes/scroll-driven-animations.md).

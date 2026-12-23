@@ -505,3 +505,15 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [sharedviews – atomics](focused/atomics.json.gz) on `rtcdatachannels` (recorded trees) | 5,113 / 6,971 (73.35%) | 5,249 / 6,971 (75.30%) | 136 | 0 | 123 | 0 | 497 | 5 | 0 | 0 |
 | [compatprefs](focused/compatprefs.json.gz) | 249 / 279 (89.25%) | 249 / 279 (89.25%) | 0 | 0 | 0 | 0 | 2 | 0 | 0 | 0 |
 | [svgimagesize](focused/svgimagesize.json.gz) | 63 / 109 (57.80%) | 63 / 109 (57.80%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [scrollpadding – forceloadattop](focused/forceloadattop.json.gz) | 417 / 2,489 (16.75%) | 796 / 2,489 (31.98%) | 384 | 5 | 300 | 3 | 2,048 | 6 | 0 | 0 |
+| [permissionchange](focused/permissionchange.json.gz) on `opaqueorigins` (recorded trees) | 442 / 873 (50.63%) | 447 / 873 (51.20%) | 5 | 0 | 0 | 0 | 10 | 0 | 0 | 0 |
+| [storageaccess](focused/storageaccess.json.gz) on `permissionchange` (recorded trees) | 447 / 873 (51.20%) | 454 / 873 (52.00%) | 7 | 0 | 7 | 0 | 72 | 0 | 0 | 0 |
+| [websocketh2 – websocketorder](focused/websocketorder.json.gz) on `rtcdatachannels` (recorded trees) | 1,758 / 2,613 (67.28%) | 1,884 / 2,613 (72.10%) | 127 | 1 | 125 | 1 | 200 | 2 | 0 | 1 |
+| [inactivetasks](focused/inactivetasks.json.gz) on `websocketorder` (recorded trees) | 2,283 / 3,094 (73.79%) | 2,283 / 3,094 (73.79%) | 2 | 2 | 2 | 2 | 4 | 3 | 0 | 0 |
+| [workerclients – authcache](focused/authcache.json.gz) on `brokenbody` (recorded trees) | 2,481 / 3,593 (69.05%) | 2,535 / 3,593 (70.55%) | 55 | 1 | 30 | 0 | 175 | 3 | 0 | 1 |
+| [compatworkers](focused/compatworkers.json.gz) on `authcache` (recorded trees) | 779 / 991 (78.61%) | 781 / 991 (78.81%) | 3 | 1 | 1 | 0 | 9 | 7 | 0 | 0 |
+| [execcopycut – focusselection](focused/focusselection.json.gz) on `compatprefs` (recorded trees) | 1,282 / 2,002 (64.04%) | 1,293 / 2,002 (64.59%) | 12 | 1 | 3 | 0 | 315 | 1 | 0 | 0 |
+| [barprop](focused/barprop.json.gz) on `compatprefs` (recorded trees) | 146 / 204 (71.57%) | 155 / 204 (75.98%) | 10 | 1 | 10 | 0 | 237 | 1 | 0 | 0 |
+| [frameunload – visibilityhandler](focused/visibilityhandler.json.gz) on `compatprefs` (recorded trees) | 1,464 / 2,272 (64.44%) | 1,468 / 2,272 (64.61%) | 8 | 4 | 5 | 3 | 98 | 2 | 0 | 1 |
+| [compatcsp – javascripturltarget](focused/javascripturltarget.json.gz) | 1,882 / 3,221 (58.43%) | 1,910 / 3,221 (59.30%) | 31 | 3 | 19 | 2 | 85 | 9 | 0 | 0 |
+| [weblocksthread – weblocksnames](focused/weblocksnames.json.gz) | 10 / 402 (2.49%) | 84 / 402 (20.90%) | 74 | 0 | 62 | 0 | 432 | 0 | 0 | 0 |

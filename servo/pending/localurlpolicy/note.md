@@ -1,1 +1,0 @@
-**Inherit policies in `blob:` and `data:` documents.** They have no headers of their own, so a page could escape its policy by navigating a frame to one. `'self'` keeps standing for the origin the policy came from, although the new document's origin can be opaque.

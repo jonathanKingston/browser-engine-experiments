@@ -1,6 +1,6 @@
 # What service workers intercept
 
-These entries follow `brokenbody`, stage 1125. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/authcache/focused.json.gz) compare `brokenbody` with `authcache` as one batch. `opaqueorigins`, which landed first, made `redirectedorigin` redundant, so the batch no longer has it.
+These are stages 1235 to 1247. They were measured on `brokenbody`, stage 1125. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../results/focused/authcache.json.gz) compare `brokenbody` with `authcache` as one batch. `opaqueorigins`, which landed first, made `redirectedorigin` redundant, so the batch no longer has it.
 
 ## Where the patches differ from the specifications
 

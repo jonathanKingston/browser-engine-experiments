@@ -1,0 +1,1 @@
+**Update list markers when only their own style changes.** A `::marker` gets its style while its box is built, so a restyle never noticed a new color, `content` or `text-transform` there. Restyled list items now compare the new marker style with the one its box holds. This includes markers of `::before` and `::after`, and markers that `content: none` had removed.

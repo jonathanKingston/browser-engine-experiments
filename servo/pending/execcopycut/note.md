@@ -1,1 +1,0 @@
-**Copy and cut through `execCommand()`.** The page needs user activation, and its `copy` and `cut` listeners can change the data. Script still cannot paste. [Causes, results and limits](notes/clipboard.md)

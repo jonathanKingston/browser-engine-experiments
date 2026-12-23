@@ -149,29 +149,28 @@ def ordered(entries, landed):
     An entry measured on one stage can need another one first, which lands_after names.
     """
     result = []
+    placed = set(landed)
 
-    def parent(entry):
-        return entry.get("lands_after", entry["after"])
+    def parents(entry):
+        return {entry["after"], entry.get("lands_after", entry["after"])}
 
     def add(entry):
         result.append(entry)
+        placed.add(entry["name"])
         for other in entries:
-            if parent(other) == entry["name"]:
+            if other["name"] not in placed and entry["name"] in parents(other) <= placed:
                 add(other)
 
     for entry in entries:
         if entry["name"] == "base" or entry["name"] in landed:
             raise ValueError(f"{entry['name']} is already in the series")
-        if parent(entry) in landed:
+    for entry in entries:
+        if entry["name"] not in placed and parents(entry) <= set(landed):
             add(entry)
     for entry in entries:
         if entry not in result:
-            raise ValueError(f"{entry['name']} was built on {parent(entry)}, which has not landed")
-    placed = set(landed)
-    for entry in result:
-        if entry["after"] not in placed:
-            raise ValueError(f"{entry['name']} was built on {entry['after']}, which lands later")
-        placed.add(entry["name"])
+            missing = " and ".join(sorted(parents(entry) - placed))
+            raise ValueError(f"{entry['name']} was built on {missing}, which has not landed")
     return result
 
 
