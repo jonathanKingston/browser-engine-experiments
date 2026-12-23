@@ -1184,6 +1184,28 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1101. **Remove the zoom from SVG geometry in script.** This covers `getBBox()` and the lengths of paths and shapes.
 1102. **Zoom the natural size used by `object-view-box`.** Its insets already include the zoom.
 1103. **Remove the zoom from typed computed values.** `computedStyleMap()` now matches `getComputedStyle()` for lengths.
+1104. **Give every document a service worker client.** It keeps the id that was reserved for its navigation, whether it is controlled or not. The constellation checks its origin.
+1105. **Add `Clients.matchAll()`.** The constellation lists the active documents of the manager's own origin, so a worker cannot name another one. Workers are not listed yet.
+1106. **Add `Clients.get()`.** For a navigation that is still loading, wait until its document is active or gone.
+1107. **Add `Clients.claim()`.** The service worker manager checks that the caller is active, then changes the controller of each matching document.
+1108. **Drop pages from the session history when a service worker claims or messages them.** They could not react, so going back loads them again.
+1109. **Add `Clients.openWindow()`, `WindowClient.focus()` and `navigate()` as rejections.** The first two need a user activation, which a service worker never gets here, and navigation is not supported yet.
+1110. **Reject `ServiceWorker.postMessage()` from a removed frame.** It throws an `InvalidStateError`, as other browsers do.
+1111. **Make the prototype chain of a global object immutable.** This covers the prototype objects of windows and workers as well as the global itself.
+1112. **Let a service worker outlive the document that registered it.** Remember the origin that was checked, so `BroadcastChannel` and storage keep working.
+1113. **Name the owner of a `ServiceWorker` object as the source of its messages.** A call into a frame used the caller's document instead.
+1114. **Do not prefetch resources for a controlled document.** The response of a service worker is not in the HTTP cache, so the worker got each request twice. [Measurements and remaining failures](notes/service-worker-clients.md).
+1115. **Establish and close WebTransport sessions.** Add the `WebTransport` constructor, `ready`, `closed`, `draining`, `close()`, application protocols and `WebTransportError`. The network process runs each session on its own HTTP/3 connection through `quinn`, and the request goes through fetch for CSP, mixed content and blocked ports. Sessions end with their document or worker. See [the notes](notes/webtransport.md).
+1116. **Add WebTransport streams.** Open and accept bidirectional and unidirectional streams using the existing Streams code. A script asks the network for each chunk and each incoming stream, and QUIC flow control limits a server that sends more.
+1117. **Add WebTransport datagrams.** Send and receive them through queues with a maximum age and length. The network delivers at most 256 that the script has not handled and drops older ones.
+1118. **Accept WebTransport servers by certificate hash.** `serverCertificateHashes` replaces the usual verification, so allow only X.509v3 certificates with a P-256 key that are valid now and for at most 14 days. A policy with `connect-src` must contain `'unsafe-webtransport-hashes'`.
+1119. **Add request and response headers to WebTransport.** Filter the `headers` option like the headers of a request, and expose `responseHeaders` without `Set-Cookie`.
+1120. **Schedule WebTransport streams by send group and order.** Map the order within each group to `quinn` stream priorities. Groups share the bandwidth only approximately.
+1121. **Report WebTransport session statistics.** `getStats()` returns the counters of the connection and of its datagrams, and keeps the last values after the session closes. The statistics of single streams are missing.
+1122. **Run module service workers as modules.** `register()` ignored `type: "module"` and ran the script as a classic one. A module with top-level await is rejected, and registering again with another type now installs a new worker.
+1123. **Compare imported scripts when a service worker is updated.** `update()` only looked at the main script. It now also finds changes in scripts from `importScripts()` and in static module imports.
+1124. **Update service workers after a navigation.** Each redirect counts, and so do failed loads and workers without a fetch handler. The update starts a second later, so that it does not compete with the page. The check for workers older than a day is still missing.
+1125. **Treat a response body that breaks off as a network error.** Invalid chunks or a body shorter than its `Content-Length` used to end the load as if it were complete. Secure connections that close without notice still count as complete if the length is unknown. [Measurements and remaining failures](notes/service-worker-modules-and-updates.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
