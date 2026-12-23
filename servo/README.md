@@ -1644,7 +1644,7 @@ python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
 
-The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above, and an IPv6 socket for its startup check. Reports recorded before this option cannot show gains on those pages.
+The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
 Omit `--build` for a clean application check. Add `--media-stack gstreamer` to build with codecs. Use `--sources DIR` to fetch the pinned revisions from local `DIR/servo` and `DIR/stylo` clones. Stages with a Taffy tree also use `DIR/taffy`. The replay verifies each staged tree and rejects unstaged changes. It can resume at a verified stage. The build uses a local Cargo patch and restores the upstream lockfile on exit. The local paths replace the 11 locked Stylo sources. If a stage patches [Taffy 0.17.0](https://github.com/DioxusLabs/taffy/tree/c74da34971bf2dceb597dedb937e7dbbf83a96dc), replay checks its pinned tree and replaces only that crate’s exact registry source and checksum as well. Earlier stages continue using the registry package. Taffy’s [MIT license and copyright notices](https://github.com/DioxusLabs/taffy/blob/c74da34971bf2dceb597dedb937e7dbbf83a96dc/LICENSE) apply to its sources.
 
@@ -1657,6 +1657,14 @@ The `--changes` command prints saved URL and subtest changes as JSON lines. Occu
 The [Servo build workflow](../.github/workflows/servo-build.yml) runs these steps on a GitHub Linux runner. Add the `servo-build` label to a pull request to check its newest pair. The pair needs a saved comparison, which supplies the URLs. Remove the label and add it again to repeat the build after a push. To check another pair, start the workflow by hand with the last stage of its comparison. It lists lost passes and newly crashed pages in the run summary and keeps both reports for a week. Neither fails the run. It builds on the current Servo pin. Many saved pairs come from macOS and earlier pins, so compare the two Linux builds with each other and not with the saved counts.
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
+
+WPT's HTTP/2 server stalls once a page, or a connection shared by several pages, has sent it 65,535 bytes. Which pages then time out depends on the order of the run. New focused comparisons should use the [server fix](harness/README.md#http2-uploads-that-stall) on both sides, as the build workflow does:
+
+```sh
+python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
+```
+
+Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records it, and a pair or full run can't mix reports with and without it. Full runs still use the unmodified server, so that they compare with the earlier ones.
 
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
@@ -1750,7 +1758,11 @@ The import verifies the WPT pin, product, stage, platform, duplicates and exact 
 
 Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and assertion since the preceding local run. Inspect the losses, including missing repeated assertions, before interpreting the net change. The score table, per-area CSV and work queue use the last verified full inventory. A local result can differ from the public nightly because of the build, operating system, media backend and timing.
 
-`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a chart and table of the failing URLs by the year each test joined WPT, a burndown of the oldest ones, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+`python3 scripts/servo_dashboard.py` writes a one-page dashboard of these results to `.runs/servo-dashboard`. It opens with Servo's score on the URLs that Chrome and Safari both pass. It shows Servo beside Chrome, Firefox, Safari and Ladybird, each browser's passes that Servo misses by full run, the URLs the other browsers agree on, a chart and table of the failing URLs by the year each test joined WPT, a burndown of the oldest ones, the pages left in each focus area of the yearly Interop project, the focused pairs since the last full run, an estimate that applies their URL changes to it, the patch notes and every browser's pass rate by area. A readiness checklist near the top lists what a browser with a stable release tracks, from benchmarks and real sites to security and shipping. [`readiness.json`](readiness.json) holds the list. Each check names the WPT directories to add up or gives a value and a link to a saved result. A check with neither shows as "no data". Serve the folder over HTTP, because the page fetches `data.json` beside it. The Servo workflow builds the same page for each pull request that changes `servo/` and keeps it as the `servo-dashboard` artifact. The Servo dashboard workflow publishes it to [GitHub Pages](https://jonathankingston.github.io/browser-engine-experiments/) from `main`.
+
+That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
+
+The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
 
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
@@ -1935,6 +1947,53 @@ We reran all 61 URLs with a lost page, a lost assertion or a new severe status. 
 Ten of the 76 original assertion losses repeated in the first pair and eleven in the second. Six repeated in both. All six were names that the media query test stopped emitting after it detected a color display. Its 1,349 checks went from 1,306 to 1,330 passes in each repeat. Four additional runs of the canvas and single-byte decoding pages on stages 846, 889 and 894 found no single lost assertion that persisted across all four runs.
 
 The pen variant of `pointerevent_pointercapture_in_frame.html` timed out on stage 894 in the full run and the second repeat. Its first two assertions failed in both 61-page repeats. They passed in three smaller repeats at stage 894 and in both comparisons against stage 889. Stage 889 timed out in both of those comparisons. The page remains unreliable. The full score uses the original outcomes throughout.
+
+## Full run through stage 1210
+
+The [svgimagesize report](results/full/svgimagesize.json.xz) records 104,767 passes out of 128,648 URLs (81.44%), a net gain of 3,428 over stage 894. The Chrome and Safari priority group rose from 86,684 to 88,783 of 95,184 (93.28%). Both six-shard runs used Servo `875075355c`, WPT `c154e12b61`, macOS arm64, experimental features and dummy media. The build came from the series at `30c992ff`. No shard was interrupted.
+
+| Reference passes | Selected | Servo passes | Gained | Lost | Remaining |
+|---|---:|---:|---:|---:|---:|
+| All URLs | 128,648 | 104,767 | 3,456 | 28 | 23,881 |
+| Both Firefox and Safari | 94,029 | 88,432 | 1,923 | 5 | 5,597 |
+| Either Firefox or Safari | 112,894 | 102,174 | 2,887 | 13 | 10,720 |
+| Firefox | 109,281 | 100,135 | 2,552 | 10 | 9,146 |
+| Safari | 97,642 | 90,471 | 2,258 | 8 | 7,171 |
+| Both Chrome and Safari | 95,184 | 88,783 | 2,104 | 5 | 6,401 |
+
+The comparison spans 316 stages. The largest gains are 687 pages in `css/css-break`, 194 in `service-workers/service-worker`, 148 in `html/editing`, 137 in `css/css-multicol` and 129 in `css/css-masking`. The focused pairs also saw 3,328 of the 3,456 gains. Across all URLs, 20,060 assertions gained a pass and 72 lost one. The full run includes 1,360 timeouts, down from 1,575, 1,779 errors, down from 2,476, and 319 skips.
+
+One URL is recorded as `CRASH`, `multiple-append-mutated-in-unload.https.html`. It also was at stage 894 and [reloads an iframe forever](notes/webdriver-hangs-reported-as-crashes.md). The other nine left that status and none entered it.
+
+### Lost pages
+
+We ran the 43 pages that lost a pass or an assertion six times on each build, with a new browser for every page. Of the 28 lost pages, 25 failed all six rounds at stage 1210 and passed all six at stage 894. An asterisk marks pages that Chrome and Safari both pass.
+
+| Stages | Lost pages | Cause |
+|---|---|---|
+| `timingbodysizes` | `prefetch-blocked-by-default`, `prefetch-blocked-by-default-multiple-policies`, `prefetch-ignores-prefetch-src`, `prefetch-transfer-size-iframe` | Servo reported every body size as 0. The first three treat a size of 0 as a blocked prefetch, and Servo does not block them. [The last one](notes/service-worker-streams-and-preload.md) loads a 404 page. |
+| `svgimagedraw` | Four `density-corrected-image-svg` pages | [Nothing was drawn on either side](notes/svg-load-and-animation-timeouts.md). |
+| `highlightpaint` | `custom-highlight-font-metrics-003`, `custom-highlight-painting-below-grammar`, `custom-highlight-painting-user-select-none` | [Other missing features](notes/custom-highlights.md) |
+| `rtcenable` | `GUM-empty-option-param`\*, `GUM-unknownkey-option-param`\*, `MediaDevices-SecureContext` | [They passed because `navigator.mediaDevices` was missing](notes/webrtc-data-channels.md). |
+| `clippolygon` | `corner-shape-bevel-overflow`, `corner-shape-fill` | [Probably false passes](notes/pending-together.md). The references now draw their `polygon()` clip. |
+| `maskgeometry` to `screenshotimages` | `drawImage-from-bitmap-orientation-none`, `drawImage-from-element-orientation-none` | Lost in that pair. Probably from `orientationnone`. |
+| `gridlastbase`, `gridbaseside` | `grid-baseline-003`\*, `column-fill-reverse-justify-items-003` | The grid matches Chromium. The reference is a flex container with the old fault. |
+| `flexmincontent` | `row-008` | [Known cost](notes/single-line-flex-min-content.md) |
+| `fieldsizing` | `field-sizing-placeholder-stretch`\* | [Upstream's version of the patch expects the same loss](notes/patches-adapted-from-open-servo-pull-requests.md). |
+| `bodyoffsetflush` | `marker-text-transform-dynamic` | An older bug that now shows, see below. |
+| Not isolated | `canvas-filter-object-turbulence`, `edit-context-canvas-caret` | [Probably false passes](notes/pending-together.md). Both use APIs that Servo lacks. |
+
+`marker-text-transform-dynamic.html` changes `text-transform` on markers after reading `document.body.offsetLeft`. Until `bodyoffsetflush` that read did not cause a layout, so the test never made a dynamic change. The markers stay in lower case at stage 1210. With `getBoundingClientRect()` in its place, stage 894 renders the same wrong result.
+
+The other three are not real losses. `align-content-multicol.html` and `location-ancestor-origins.sub.html` passed every round on both builds. `for-await-resolution-and-error.test262.html`\* is unstable on both. In 18 rounds it passed 12 times at stage 894 and 11 at stage 1210.
+
+### Paired repeats, timeouts and errors
+
+We also reran all 279 URLs with a lost page, a lost assertion or a new severe status. The [first pair](results/batches/hoverretarget-svgimagesize.json.gz) lost 25 of the 28 pages again and the [second pair](results/batches/hoverretarget-svgimagesize-repeat2.json.gz), which ran stage 1210 first, lost 26. Neither lost another page or recorded a crash. Of the 72 lost assertions, 54 and 53 repeated.
+
+The full run has 74 new timeouts. Only `location-ancestor-origins.sub.html` passed before, and it passed in both pairs. The other 73 timed out again in both. The focused pairs link 48 of the 74 to later stages, among them 18 to `rtcenable`, 10 to `serviceworkers`, seven to `largestpaint` and four to `visualviewport`. These features now exist, so pages that used to fail at once wait for something that is still missing.
+
+All 164 new errors repeated in both pairs, and none of those pages passed before. The pairs link 96 to `rtcenable` and 37 to `largestpaint`. In 36 pages of soft navigation tests a callback reads `droppedEntriesCount` from an argument that Servo does not pass. Another 19 are WebCodecs pages, which the dummy media backend cannot encode. The full score uses the original outcomes throughout.
 
 ## Pending patches together
 

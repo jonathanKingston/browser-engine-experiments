@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import resource
+import socket
 import subprocess
 import sys
 
@@ -29,6 +30,45 @@ def stage_prefs(out, stage, source):
     return prefs
 
 
+def dual_stack():
+    """Whether aioquic's client can open its socket, which takes IPv6 even for IPv4 hosts."""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            sock.bind(("::", 0))
+    except OSError:
+        return False
+    return True
+
+
+async def connect_over_ipv4(host, port):
+    """Ping WPT's HTTP/3 server, as its own startup check does, without IPv6."""
+    import asyncio
+    import ssl
+    from aioquic.asyncio.protocol import QuicConnectionProtocol
+    from aioquic.h3.connection import H3_ALPN
+    from aioquic.quic.configuration import QuicConfiguration
+    from aioquic.quic.connection import QuicConnection
+    from webtransport.h3.webtransport_h3_server import _close_unusable_writer
+
+    configuration = QuicConfiguration(alpn_protocols=H3_ALPN, is_client=True,
+                                      server_name=host, verify_mode=ssl.CERT_NONE)
+    loop = asyncio.get_running_loop()
+    address = (await loop.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM))[0][4]
+    transport, protocol = await loop.create_datagram_endpoint(
+        lambda: QuicConnectionProtocol(QuicConnection(configuration=configuration),
+                                       stream_handler=_close_unusable_writer),
+        local_addr=("0.0.0.0", 0))
+    try:
+        protocol.connect(address)
+        await protocol.wait_connected()
+        await protocol.ping()
+    finally:
+        protocol.close()
+        await protocol.wait_closed()
+        transport.close()
+
+
 def main():
     # wptrunner workers put a different setup.py on sys.path.
     from servo_score import PINS, source_pins
@@ -37,8 +77,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="replay_servo.py directory")
     parser.add_argument("--wpt", type=Path, required=True, help="full clean WPT checkout")
-    parser.add_argument("--harness", choices=["servoprocess"],
-                        help="opt in to the separately pinned Servo runner cleanup")
+    parser.add_argument("--harness", choices=["servoprocess", "h2flow"],
+                        help="opt in to a separately pinned WPT runner or server patch")
     parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])],
                         required=True)
     parser.add_argument("--report", type=Path, required=True)
@@ -51,7 +91,7 @@ def main():
     out = args.out.resolve()
     if args.harness:
         from replay_servo_harness import check_harness
-        wpt = check_harness(args.wpt.resolve(), PINS["wpt"])
+        wpt = check_harness(args.wpt.resolve(), PINS["wpt"], args.harness)
     else:
         wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
     engine = out / "servo"
@@ -102,14 +142,19 @@ def main():
     from wptrunner.browsers import servo
     run_info = wpttest.get_run_info
 
-    def pinned_run_info(*args, **kwargs):
+    def pinned_run_info(*values, **kwargs):
         # wptrunner reads the revision from the current directory, which is Servo's.
-        info = run_info(*args, **kwargs)
+        info = run_info(*values, **kwargs)
         info["revision"] = PINS["wpt"]
+        if args.harness:
+            info["harness"] = args.harness
         return info
 
     wpttest.get_run_info = pinned_run_info
     servo.ServoBrowser.find_wpt_prefs = lambda self, logger: str(prefs)
+    if not dual_stack():
+        from webtransport.h3 import webtransport_h3_server
+        webtransport_h3_server._connect_to_server = connect_over_ipv4
     sys.argv[1:] = options
     return wptrunner.main()
 

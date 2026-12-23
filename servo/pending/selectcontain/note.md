@@ -1,0 +1,1 @@
+**Apply size containment to `select`.** It was ignored. The box is now as wide as the arrow and its gap, like a `select` without options, and still one line high. An empty `select multiple` no longer says "0 selected", so that both have the same size.
