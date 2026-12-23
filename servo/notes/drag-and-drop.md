@@ -78,16 +78,52 @@ The patches in [#311](https://github.com/jonathanKingston/browser-engine-experim
 
 # Dropping into editable content
 
-These entries build on the clipboard patches (`focusselection`). The size of each was planned before writing it.
+People can drag text or HTML into `contenteditable` content. These entries build on the clipboard patches (`focusselection`) and insert through the same code as a paste. Like the rest of Servo's editing, they need `dom_exec_command_enabled`.
 
-| Entry | Change | Planned lines |
-|---|---|---:|
-| `dropevents` | A drop fires its `input` events before `dragend`, and canceling `deleteByDrag` only keeps the dragged text | 30 |
-| `dropeditabletext` | Drop plain text in editable content: at the pointer, moving or copying, with `beforeinput` and `input` | 300 |
-| `drophtml` | Selections carry `text/html`, and a drop inserts it through the sanitizer for pasted HTML | 100 |
+| Entry | Change | Planned lines | Added lines |
+|---|---|---:|---:|
+| `dropevents` | A drop fires its `input` events before `dragend`, and canceling `deleteByDrag` only keeps the dragged text | 30 | 13 |
+| `dropeditabletext` | Drop plain text in editable content: at the pointer, moving or copying, with `beforeinput` and `input` | 300 | 373 |
+| `drophtml` | Selections carry `text/html`, and a drop inserts it through the sanitizer for pasted HTML | 100 | 91 |
 
-Left out of the plan:
+## Behavior
 
-* **Undo.** Servo's editing has no undo at all, so there is nothing to connect a drop to.
-* **`designMode`.** Servo has no `document.designMode`. The patches ask for the editing host of a node, so a drop will work there once `designMode` makes one.
-* **A caret at the drop position during the drag.** Layout paints the caret of the document's selection. A second caret would need its own state in layout, and moving the selection instead would lose what is being dragged.
+- Dragging selected text from editable content moves it. Ctrl copies it. Dragging from content that is not editable, or into another document, also copies.
+- Both parts of a move fire `beforeinput` and then `input`: first `deleteByDrag`, then `insertFromDrop`. The Input Events specification does not give this order, so it follows Chromium. Each `beforeinput` cancels only its own step. Canceling `deleteByDrag` therefore leaves the original and still inserts a copy, and canceling `insertFromDrop` afterwards leaves the text deleted. Cancel `drop` to leave everything alone.
+- Dropping the selection on itself changes nothing. Servo still fires `drop` then, but Chromium does not.
+- The inserted content is selected and its editing host gets focus.
+- `contenteditable="plaintext-only"` gets only the text.
+
+## Security
+
+- Dropped HTML goes through `Sanitizer::parse_pasted_html`. A test drag with scripts, event handlers, `javascript:` links, frames, `<object>`, `<base>` and a `<meta>` refresh ran nothing.
+- Only the drag of the script thread inserts content, and only real input drives it. Dispatching `drop` from script does nothing.
+- The data stays protected until `drop`, so `getData()` returns nothing in `dragenter` and `dragover`.
+
+## Results
+
+`servo/bench/webdriver-drop.py` runs 63 drags in Servo and in Chromium, and compares them. They cover nested editable and fixed content, lists, tables, `display: none`, right-to-left and vertical text, transforms, scrolled hosts, shadow trees, frames, empty and 250 KB data, and scripts that remove or change the source, the target or the host. None of them crashes Servo.
+
+With `--wpt` it drives 45 manual WPT pages. 35 give the same events and content as in Chromium. Of the others:
+
+- `selection/041` and `042` use `<frameset>`, which Servo does not display. `svg/024` and `025` need a box for SVG text.
+- `selection/168` and `169` expect the text to move. Servo does that and Chromium does not.
+- Four put the text one or more characters away, because the browsers find different characters under the pointer or select another part of the page.
+
+The six pages in `drop/` fail in both browsers. Servo fires the events in the order they expect but leaves out the older `textInput` event. Chromium fires that one too early.
+
+On 1,814 automated pages from `html/editing/dnd`, `editing`, `input-events`, `clipboard-apis`, `selection`, `uievents` and related directories, no result changes with any of the three entries: 141,453 assertions pass before and after. None of these pages drops into editable content. All builds are Linux x86_64 release builds, run with four processes. The machine has no IPv6, so WPT's HTTP/3 server was off for all of them.
+
+The rooting lint reports no errors, and no warnings in the files changed here.
+
+## What remains
+
+- **Undo.** Servo's editing has no undo at all, so there is nothing to connect a drop to.
+- **`designMode`.** Servo has no `document.designMode`. The patches ask for the editing host of a node, so a drop will work there once `designMode` makes one.
+- **A caret at the drop position during the drag.** Layout paints the caret of the document's selection. A second caret would need its own state in layout, and moving the selection instead would lose what is being dragged.
+- **Frames from another origin.** A drag does not reach them, so they get neither events nor data.
+- **An empty editing host without a height.** Servo gives it no line, so the pointer cannot be over it.
+- **Paragraphs dropped in a paragraph** end up nested, as they do with `insertHTML`, which shares the code.
+- **Below the last line**, a drop goes to the start of the text. A click puts the caret there too.
+- **`textInput`** is not fired for a drop.
+- **Spaces and styles.** Chromium adds a space around a dropped word, and inline styles that keep its look.
