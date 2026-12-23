@@ -56,6 +56,6 @@ python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
   --stage selectors --urls .runs/servo-pair/urls.txt --report .runs/servo-pair/selectors.json
 ```
 
-`--test` runs the two new tests, which need `httpx[http2]`. With `--through base`, which adds only the tests, both time out.
+`--test` runs the two new tests, which need `httpx[http2]` and `hypothesis`. With `--through base`, which adds only the tests, both time out.
 
 Use it for both sides of a comparison. Reports record the harness, and `servo_results.py` and `servo_full.py` refuse to mix them. Pages gained by changing the server aren't engine gains. Drop the patch when the WPT pin includes a fix.

@@ -79,9 +79,9 @@ def main():
     from wptrunner import wptrunner, wpttest
     run_info = wpttest.get_run_info
 
-    def pinned_run_info(*args, **kwargs):
+    def pinned_run_info(*values, **kwargs):
         # wptrunner reads the revision from the current directory, which is Servo's.
-        info = run_info(*args, **kwargs)
+        info = run_info(*values, **kwargs)
         info["revision"] = PINS["wpt"]
         if args.harness:
             info["harness"] = args.harness
