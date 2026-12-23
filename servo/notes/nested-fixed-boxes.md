@@ -50,6 +50,8 @@ The check can also refuse a fragment that was safe to keep, such as when a trans
 | Unpatched pin | 6 of 29 | crashes | passes |
 | Series through `dropwdframepaint` | 6 of 29 | stale in 3 of 3 runs | stale |
 | With `nestedfixedreuse` | 29 of 29 | passes in 3 of 3 runs | passes |
+| Series through `svgcsstransform` | 6 of 29 | stale in 3 of 3 runs | stale |
+| The same with `nestedfixedreuse` | 29 of 29 | passes in 3 of 3 runs | passes |
 | Series through `mediarecorder`, in round four | 6 of 29 | not run | not run |
 | The same with `nestedfixedreuse` | 29 of 29 | not run | not run |
 
