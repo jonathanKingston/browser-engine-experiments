@@ -1,1 +1,0 @@
-**Take a screenshot when an image stalls.** The readiness check waited for every image that layout had requested, with no limit, so a server that stalls also stalled the screenshot. Stop waiting after three seconds. Rasterization still has no limit.
