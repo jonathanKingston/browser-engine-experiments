@@ -46,6 +46,23 @@ Nine pages under `/service-workers/service-worker/` are gained. Each passes in t
 
 The pair also lists `fetch-event-within-sw` and `static-router-multiple-caches` as gained. They pass on both builds with a new browser, so they only depend on the pages before them.
 
+| Entry | Pages gained |
+|---|---|
+| `clientworkers` | `claim-shared-worker-fetch`, `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker` |
+| `sharedworkeruse` | `clients-matchall-client-types`, `clients-matchall-include-uncontrolled` |
+| `workerclientid` | `worker-interception` |
+| `blobworkerclaim` | `claim-worker-fetch` |
+| `redirectedcontroller` | `worker-interception-redirect` |
+
+The pair lists one lost page and one more lost assertion, both outside `/service-workers/`:
+
+* **`fetch/api/crashtests/huge-fetch.any.worker.html`** failed once, just after another variant of the page had requested the same cacheable resource in that browser. On its own it passes in all 35 runs of each build. The failure did not come back, so its cause is not confirmed.
+* **`html/cross-origin-embedder-policy/shared-workers.https.html`** fails its assertion “derived from owner set” for a `blob:` URL in 49 of 60 runs before and 50 of 60 after. Three frames race to create the worker, and it only passes if the one with the policy is first.
+
+`clients-get.https.html` times out in 3 of 30 runs on both builds when it follows `clients-get-cross-origin` in the same browser.
+
+After the comparison, only a unit test in the last entry changed.
+
 `blobworkerclaim` [differs from the specification](specification-differences.md). A worker with a `blob:` URL inherits the service worker of its creator, but no scope matches its URL, so `claim()` would never reach it. The entry matches the creator’s URL instead. Three assertions of `claim-worker-fetch` need this.
 
 These gaps remain:
