@@ -11,7 +11,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from servo_score import PINS
-from servo_wpt import WPT_PREFS, dual_stack, stage_prefs
+from servo_wpt import WPT_PREFS, content_processes, dual_stack, panics, stage_prefs
 
 
 # The runner changes directory, environment and sys.path, so start it in its own process.
@@ -25,17 +25,24 @@ replay_servo_harness.check_harness = lambda wpt, revision, name: wpt
 import servo_wpt
 ipv6 = sys.argv.pop(1) == "ipv6"
 servo_wpt.dual_stack = lambda: ipv6
+running = int(sys.argv.pop(1))
+servo_wpt.content_processes = lambda binary: running
 sys.exit(servo_wpt.main())
 """
 WPTRUNNER = """
 import json
+import sys
+import time
 from webtransport.h3 import webtransport_h3_server
 from . import wpttest
 
 
 def main():
+    if "--log-raw" in sys.argv:
+        open(sys.argv[sys.argv.index("--log-raw") + 1], "w").close()
+        time.sleep(1.5)
     print(json.dumps([wpttest.get_run_info("metadata", product="servo"),
-                      webtransport_h3_server._connect_to_server.__name__]))
+                      webtransport_h3_server._connect_to_server.__name__, sys.argv[1:]]))
 """
 
 
@@ -71,7 +78,7 @@ class ServoWptTest(unittest.TestCase):
 
 
 class RunInfoTest(unittest.TestCase):
-    def start(self, *extra, ipv6=True):
+    def start(self, *extra, ipv6=True, running=0, error=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             files = {
@@ -92,9 +99,14 @@ class RunInfoTest(unittest.TestCase):
                 path.write_text(text)
             done = subprocess.run(
                 [sys.executable, "-c", START, ROOT / "scripts", "ipv6" if ipv6 else "ipv4",
+                 str(running),
                  "--out", root / "out", "--wpt", root / "wpt",
                  "--stage", "base", "--urls", root / "urls.txt", "--report", root / "report.json", *extra],
                 capture_output=True, text=True)
+            if error:
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(error, done.stderr)
+                return None
             self.assertEqual(done.returncode, 0, done.stderr)
             return json.loads(done.stdout)
 
@@ -103,9 +115,40 @@ class RunInfoTest(unittest.TestCase):
         self.assertEqual(self.start()[0], expected)
         self.assertEqual(self.start("--harness", "h2flow")[0], {**expected, "harness": "h2flow"})
 
+    def test_a_multiprocess_run_needs_content_processes(self):
+        self.assertTrue(self.start("--multiprocess", running=2)[0]["multiprocess"])
+        self.start("--multiprocess", error="No content process ran")
+
     def test_the_http3_check_only_changes_without_ipv6(self):
         self.assertEqual(self.start()[1], "_connect_to_server")
         self.assertEqual(self.start(ipv6=False)[1], "connect_over_ipv4")
+
+    def test_the_raw_log_is_kept_only_on_request(self):
+        self.assertNotIn("--log-raw", self.start()[2])
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory).resolve() / "raw.log"
+            options = self.start("--raw-log", raw)[2]
+            self.assertEqual(options[options.index("--log-raw") + 1], str(raw))
+            # A multiprocess run keeps its own log as well.
+            both = self.start("--multiprocess", "--raw-log", raw.with_name("both.log"), running=2)[2]
+            self.assertEqual(both.count("--log-raw"), 2)
+
+    def test_only_content_processes_of_the_build_count(self):
+        shown = ("/out/base --multiprocess --webdriver=1\n"
+                 "/out/base --content-process /tmp/token\n"
+                 "/out/other --content-process /tmp/token\n")
+        with patch("subprocess.check_output", return_value=shown):
+            self.assertEqual(content_processes("/out/base"), 1)
+
+    def test_panics_in_the_browser_output_are_counted(self):
+        panic = "called `Option::unwrap()` on a `None` value (thread Script#1, at a/b.rs:12)"
+        entries = [("process_output", panic), ("process_output", "a warning"),
+                   ("process_output", panic), ("log", panic)]
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "report.log"
+            log.write_text("".join(json.dumps({"action": action, "data": data}) + "\n"
+                                   for action, data in entries))
+            self.assertEqual(panics(log), {panic: 2})
 
     def test_a_kernel_without_ipv6_is_not_dual_stack(self):
         with patch("socket.socket", side_effect=OSError(97, "Address family not supported")):
