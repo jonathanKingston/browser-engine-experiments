@@ -47,7 +47,6 @@ The [saved comparison](../pending/focusedancestors/focused.json.gz) covers all s
 
 ## Still failing
 
-* `claim-shared-worker-fetch`, `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker`, `clients-matchall-client-types` and `clients-matchall-include-uncontrolled` need workers to be clients too. The pending [interception patches](service-worker-interception.md) let service workers control them. They must then be listed here.
 * `partitioned`, `partitioned-claim` and `partitioned-getRegistrations` need storage partitioned by top-level site.
 * `openWindow()` and `focus()` always reject, and `ancestorOrigins` is missing.
 * A page reached through a cross-origin redirect is not listed, because the constellation still checks the first URL of the navigation.
@@ -55,3 +54,49 @@ The [saved comparison](../pending/focusedancestors/focused.json.gz) covers all s
 * `client-url-creation-url` waits for a message from a frame, but starts to listen only after the frame's `load` event. The frame sends the message while it is parsed, and Servo delivers it before `load`. Both orders are allowed, and a small page shows the same order before these entries.
 * `clients-matchall-order` expects the window of the WPT runner page among the uncontrolled clients. Servo's test harness has no such window. `focusedancestors` fixes the one other failure.
 * `windowclient-navigate` expects `top-level` as the frame type of a window opened with an opener. The specification says `auxiliary`, and `navigate-window` expects that too. The other 21 assertions pass.
+
+## Workers as clients
+
+Five pending entries, `clientworkers` to `redirectedcontroller`, make dedicated, shared and `blob:` URL workers clients too.
+
+A worker tells the constellation when it has its script, when it is about to run it, and when it ends. The constellation compares its origin with the one it holds for the pipeline, and ignores the worker if they differ. It lists workers after windows, in creation order. `clients.get()` waits for a worker that has not run its script yet, as it does for a document.
+
+Two release builds ran 3,142 pages on Linux x86_64 with four processes: all of `/service-workers/`, and the pages elsewhere that run in or test workers. WPT’s HTTP/3 server was off for both.
+
+| Build | Pages passing | Assertions passing | Timeouts | Crashes |
+|---|---:|---:|---:|---:|
+| `weblocksnames` | 2,485 | 26,440 | 106 | 0 |
+| `redirectedcontroller` ([pair](../pending/redirectedcontroller/focused.json.gz)) | 2,495 | 26,463 | 106 | 0 |
+
+Nine pages under `/service-workers/service-worker/` are gained. Each passes in three more runs with a new browser every time, and in none of three without the patches:
+
+* `claim-shared-worker-fetch` and `claim-worker-fetch`
+* `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker`, `clients-matchall-client-types` and `clients-matchall-include-uncontrolled`
+* `worker-interception` and `worker-interception-redirect`
+
+The pair also lists `fetch-event-within-sw` and `static-router-multiple-caches` as gained. They pass on both builds with a new browser, so they only depend on the pages before them.
+
+| Entry | Pages gained |
+|---|---|
+| `clientworkers` | `claim-shared-worker-fetch`, `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker` |
+| `sharedworkeruse` | `clients-matchall-client-types`, `clients-matchall-include-uncontrolled` |
+| `workerclientid` | `worker-interception` |
+| `blobworkerclaim` | `claim-worker-fetch` |
+| `redirectedcontroller` | `worker-interception-redirect` |
+
+The pair lists one lost page and one more lost assertion, both outside `/service-workers/`:
+
+* **`fetch/api/crashtests/huge-fetch.any.worker.html`** failed once, just after another variant of the page had requested the same cacheable resource in that browser. On its own it passes in all 35 runs of each build. The failure did not come back, so its cause is not confirmed.
+* **`html/cross-origin-embedder-policy/shared-workers.https.html`** fails its assertion “derived from owner set” for a `blob:` URL in 49 of 60 runs before and 50 of 60 after. Three frames race to create the worker, and it only passes if the one with the policy is first.
+
+`clients-get.https.html` times out in 3 of 30 runs on both builds when it follows `clients-get-cross-origin` in the same browser.
+
+After the comparison, only a unit test in the last entry changed.
+
+`blobworkerclaim` [differs from the specification](specification-differences.md). A worker with a `blob:` URL inherits the service worker of its creator, but no scope matches its URL, so `claim()` would never reach it. The entry matches the creator’s URL instead. Three assertions of `claim-worker-fetch` need this.
+
+These gaps remain:
+
+* **`controlled-dedicatedworker-postMessage`** fails two assertions. Its service worker waits for `clients.get(event.resultingClientId)` before it answers the request for the worker’s script. The specification makes that call wait until the worker is execution ready, which needs the script. Only Safari passes.
+* A shared worker is not listed if the document it starts for has gone before its script arrives, because the constellation then has no origin to check it against.
+* A dedicated worker that a shared worker created is dropped along with the document that the shared worker started for, even if both go on running.
