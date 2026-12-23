@@ -2,7 +2,34 @@
 
 Three gaps from [the timeout triage](timeout-triage.md) made pages wait for something that never came. All three were reproduced with small pages on stage `atomics`.
 
-**The WPT comparison is not done yet.** The results below come from small pages only.
+## Measurements
+
+Each group ran the same 2,082 pages: the pages from the triage, with preload, messaging, structured clone, worker, IndexedDB and canvas pages as controls. The runs left out `--enable-webtransport-h3` because the machine has no IPv6.
+
+| Group | Passing pages | Pages gained | Pages lost |
+| --- | --- | ---: | ---: |
+| `emptylinkheader`, `linkheadermodulepreload` | 1,209 to 1,210 | 2 | 1 |
+| `wasmmoduleclone` | 1,210 to 1,225 | 15 | 0 |
+| `workerframetick`, `placeholderframe`, `offscreentransfer` | 1,225 to 1,234 | 9 | 0 |
+| `htmllang`, `canvaslang` | 1,234 to 1,251 | 17 | 0 |
+| `linkheaderprefetch` | 1,251 to 1,252 | 2 | 1 |
+
+Timeouts fell from 37 to 21. All ten pages that the triage named for these gaps now finish. There were no crashes.
+
+### Losses
+
+* `link_header_modulepreload_deny` and `link_header_prefetch_as_document_deny` expect `Connection-Allowlist` to block a request. Servo doesn't support that header. The pages passed only because Servo never made the request.
+* `prefetch-document.html` loses an assertion in some runs. It is flaky: the base failed it in 3 of 6 repeats.
+* `createImageBitmap-premultiplyAlpha.html`, `-transfer.html`, `-serializable.html` and `-colorSpaceConversion.html` end in an error on every build, and the number of assertions they report first changes from run to run. Their gains and losses mean nothing.
+
+### Pages that still time out
+
+* `window-cross-origin-isolated.https.sub.html` is new here. It used to fail at once. It expects a cross-origin frame to refuse the module, but Servo has no cross-origin isolation, so the frame accepts it.
+* `animated-gif-worker.tentative.html` and `video-worker.tentative.html` are new here. They used to fail when moving the canvas. Now they wait for the canvas `paint` event, which Servo lacks.
+* `two-sandboxed-iframes.https.html` needs `parent[1]` to work through a cross-origin parent.
+* The other 17 timed out before too, and these patches don't change them.
+
+The two origin-keyed pages from the triage finish but still fail every assertion. They need `originAgentCluster` and agent clusters keyed by origin.
 
 ## `emptylinkheader`
 
