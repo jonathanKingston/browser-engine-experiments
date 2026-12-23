@@ -4,19 +4,20 @@ The stages are `opfsstorage`, `opfsdirectories`, `opfsiteration`, `opfsgetfile`,
 
 ## Results
 
-Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `webtransportstats`. Each patch was also compiled on its own. The rooting lint reports nothing with or without the stages. Each build ran the list three times. The saved pair is the first run of each. The runs left out WPT’s HTTP/3 server, because the test machine has no IPv6. None of the pages are WebTransport tests.
+Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `svgimagesize`. Each patch was also compiled on its own. The rooting lint reports nothing with or without the stages. Each build ran the list three times. The saved pair is the first run of each.
 
 | Pages | Count | Passed before | Passed after |
 |---|---:|---:|---:|
 | `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 928, 928, 928 | 1,005, 1,005, 1,005 |
-| Controls for messages, inherited origins and service workers | 444 | 318, 318, 318 | 318, 318, 317 |
+| Controls for messages, inherited origins and service workers | 444 | 328, 327, 328 | 328, 328, 328 |
 
 * 77 file system pages gained a pass in all three runs, including the 15 in service workers. Chrome and Firefox both pass 98 pages in `/fs/`, `/file-system-access/` and `/storage/`. Servo passed 22 of them and now passes all 98.
-* No page that passed every baseline run failed all three with the stages. In `/service-workers/service-worker/`, `fetch-event-within-sw.https.html` failed once and `fetch-event.https.html` lost most of its assertions once. Each time, the service worker intercepted nothing. In 16 more runs of 164 service worker pages on each build, the same two pages failed 7 times without the stages and 5 times with them. No other page failed.
+* No page that passed every baseline run failed with the stages. `/service-workers/service-worker/fetch-event.https.html`, which fails on both builds, passed 33 assertions in every baseline run but only 11 in two runs with the stages. The cause is another page: `fetch-cors-exposed-header-names.https.html` never removes its worker for `resources/simple.html`, which then wins over the worker of any later page in the same browser. With that page first, both builds pass 11 assertions, three times out of three. In a new browser, both pass 33, 25 times out of 25.
+* `static-router-fetch-event.https.html` in the same folder failed one baseline run and none with the stages.
 * `IndexedDB/idbtransaction-oncomplete.any` was unstable on both builds in earlier rounds, but not in this one. Two read-only transactions race, and the test expects the first to finish first.
 * Three `FileSystemObserver.https.tentative.any` pages went from `OK` to `ERROR`. They used to fail at `getDirectory()`. Now they go further and need `FileSystemObserver`, which is missing. They lost no passing assertion.
 
-Three earlier rounds, on stages `serviceworkers` and `workerimports`, gained the same 77 pages. The patches have since been rebased onto stage `svgimagesize`, which only changed surrounding lines. That version has not been measured yet.
+Four earlier rounds, on stages `serviceworkers`, `workerimports` and `webtransportstats`, gained the same 77 pages.
 
 35 pages in `/fs/` and `/file-system-access/` still fail. They need `move()`, `remove()`, `getUniqueId()`, `FileSystemObserver`, lock modes, storage buckets, the back/forward cache, or the file pickers and their permission methods. Chrome and Firefox do not both pass any of them.
 
@@ -49,7 +50,7 @@ The first two also satisfy the check in the pin, by reading it. All script threa
 
 Unit tests in `servo-storage` cover names, locks, quotas, atomic replacement, files left after a crash, ownership of open files, separation of origins and a tree 1,500 directories deep. A test in `servo-net` covers slices.
 
-A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone surrogate and a name of 100,000 characters for files and directories. It also tried empty, 30 MB and 9 GB files, and sizes over the quota. A second origin saw none of the files and got `messageerror` for a handle. A sandboxed frame got a `SecurityError`. Files were still there after a restart, including with `--multiprocess` and in a profile that the baseline build had created. `--temporary-storage` left nothing behind.
+These checks ran on stage `webtransportstats`, with the same added and removed lines. A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone surrogate and a name of 100,000 characters for files and directories. It also tried empty, 30 MB and 9 GB files, and sizes over the quota. A second origin saw none of the files and got `messageerror` for a handle. A sandboxed frame got a `SecurityError`. Files were still there after a restart, including with `--multiprocess` and in a profile that the baseline build had created. `--temporary-storage` left nothing behind.
 
 ## Known gaps
 
