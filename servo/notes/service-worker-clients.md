@@ -36,7 +36,9 @@ While the worker is still activating, the promise settles as soon as the navigat
 The [saved comparison](../pending/focusedancestors/focused.json.gz) covers all six entries as one batch, built on `weblocksnames`. It has all 340 service worker pages and 2,067 pages about frames, history, navigation, focus, windows, sandboxing and policies. Two release builds ran on the same Linux x86_64 machine with four processes.
 
 * Six pages are gained: `about-blank-replacement`, `client-navigate`, `controlled-iframe-postMessage`, `local-url-inherit-controller`, `sandboxed-iframe-navigator-serviceworker` and `srcdoc-iframe`. Each gain repeats in three more runs per build with a new browser every time.
-* The service worker pages ran in full three times per build, and the third run is the saved one. In the first, `clients-get`, `static-router-fetch-event` and `static-router-multiple-caches` were lost. `clients-get` starts to listen for a message from its frame only after `load`, and also timed out in one of eight repeats on the older build. The other two pass alone, and probably met the worker it left behind.
+* The service worker pages ran in full three times per build, and the third run is the saved one. In the first, `clients-get`, `static-router-fetch-event` and `static-router-multiple-caches` were lost.
+  * `clients-get` starts to listen for a message from its frame only after `load`. It also timed out in one of eight repeats on the older build, and in none of eight on the newer.
+  * The `static-router` pages depend on the order of the pages. `fetch-cors-exposed-header-names` never removes its worker for `resources/simple.html`. Run after it in the same browser, both builds fail exactly the assertions that were lost. Without it, both pass them.
 * `history/the-history-interface/001.html` is lost, and `srcdoc-lifecycle-crash-crbug-1472607` loses an assertion. Both also fail at times on the older build, but maybe less often. This is still being measured.
 * `history.sub` and `same-document-traversal-cross-document-traversal` lose an assertion. Both also time out on the older build when repeated alone.
 
