@@ -1,6 +1,6 @@
 # What service workers intercept
 
-These entries follow `brokenbody`, stage 1125. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/authcache/focused.json.gz) compare `brokenbody` with `authcache` as one batch. `opaqueorigins`, which landed first, made `redirectedorigin` redundant, so the batch no longer has it.
+These are stages 1235 to 1247. They were measured on `brokenbody`, stage 1125. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../results/focused/authcache.json.gz) compare `brokenbody` with `authcache` as one batch. `opaqueorigins`, which landed first, made `redirectedorigin` redundant, so the batch no longer has it.
 
 ## Where the patches differ from the specifications
 
@@ -18,7 +18,7 @@ The Fetch, HTML and Service Worker specifications could not be reached while wri
 `embedderpolicy` and `credentialless` apply the policy to subresources and to cached responses. They do not:
 
 * check the policy of a frame or a dedicated worker against that of its parent
-* check `Cross-Origin-Resource-Policy` on navigations
+* check `Cross-Origin-Resource-Policy` on navigations, which [`navigationcorp`](pending-assertion-losses.md) adds
 * read `Cross-Origin-Embedder-Policy-Report-Only`, or send any report
 
 Servo does not have `crossOriginIsolated`, so an incomplete policy does not unlock anything.
@@ -70,4 +70,4 @@ The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
 ## Clients
 
-A worker that a service worker controls tells the manager so, and tells it again when it ends. The manager does not hear when a shared worker ends, so shared workers do not. A registration can replace a worker that still controls one.
+A worker that a service worker controls tells the manager so, and tells it again when it ends. Shared workers did not, because the manager never heard when one ended. The pending entry `sharedworkeruse` lets them, now that [the constellation lists workers](service-worker-clients.md#workers-as-clients).

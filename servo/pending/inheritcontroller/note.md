@@ -1,0 +1,1 @@
+**Inherit the service worker of the creator in documents that are not fetched.** An `about:blank`, `about:srcdoc`, `blob:` or `javascript:` document with the origin of its creator is controlled by the same worker. [Window clients](../../notes/service-worker-clients.md#window-clients).

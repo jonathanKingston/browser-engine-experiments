@@ -1,0 +1,381 @@
+Subject: [PATCH] servo: Paint the layers of COLR version 0 glyphs with FreeType
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9694076f44c11be97ce60d483c7e1f5d4d75e4ce..be970de44748924fdb02224c426d6c2956fdcfa3 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -265,6 +265,9 @@ pub struct Preferences {
+     /// Ignore letter and word spacing for the bullets of list items, as other browsers do. In the
+     /// specification, these apply to the text of any marker.
+     pub compat_bullet_spacing_enabled: bool,
++    /// Apply the alpha of the text color to the palette colors of layered color glyphs, as
++    /// Chromium does. The specification says that `color` has no effect on them.
++    pub compat_color_glyph_alpha_enabled: bool,
+     /// Keep an element as the drag target if it does not cancel `dragenter`, as other browsers do.
+     /// The specification replaces it with the body element.
+     pub compat_drag_target_enabled: bool,
+@@ -826,6 +829,7 @@ impl Preferences {
+             compat_beacon_mixed_content_enabled: true,
+             compat_blank_document_pagehide_enabled: true,
+             compat_bullet_spacing_enabled: true,
++            compat_color_glyph_alpha_enabled: true,
+             compat_drag_target_enabled: true,
+             compat_disconnected_svg_matrix_enabled: true,
+             compat_drop_dragend_enabled: true,
+diff --git a/components/fonts/color_glyphs.rs b/components/fonts/color_glyphs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..02bed391cf04901aa2b0cda0d6ddc8647c7826e6
+--- /dev/null
++++ b/components/fonts/color_glyphs.rs
+@@ -0,0 +1,93 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use read_fonts::TableProvider;
++use read_fonts::tables::colr::Colr;
++use style::color::AbsoluteColor;
++
++use crate::GlyphId;
++
++/// The palette index that stands for the text color instead of a palette entry.
++const FOREGROUND_PALETTE_INDEX: u16 = 0xFFFF;
++
++/// The color of one layer of a color glyph.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum ColorGlyphLayerColor {
++    /// The color of the text.
++    Foreground,
++    /// A color from the palette of the font.
++    Palette(AbsoluteColor),
++}
++
++/// The color glyphs of a font that are described as stacks of single-color outlines, which is
++/// what version 0 of the [`COLR`] table provides. Glyphs that only have a version 1 description
++/// are not included.
++///
++/// [`COLR`]: https://learn.microsoft.com/en-us/typography/opentype/spec/colr
++pub struct ColorGlyphs<'a> {
++    colr: Colr<'a>,
++    palette: &'a [AbsoluteColor],
++    glyph_count: u32,
++}
++
++impl<'a> ColorGlyphs<'a> {
++    pub(crate) fn new(font: &'a skrifa::Font, palette: &'a [AbsoluteColor]) -> Option<Self> {
++        Some(Self {
++            colr: font.tables().colr().ok()?,
++            palette,
++            glyph_count: font.num_glyphs(),
++        })
++    }
++
++    /// The number of layers in the given glyph, or `None` if the glyph has no layers or refers to
++    /// layers that are not in the font. Such a glyph should be painted as an ordinary outline.
++    pub fn layer_count(&self, glyph_id: GlyphId) -> Option<usize> {
++        let layers = self.colr.v0_base_glyph(glyph_id.into())?;
++        self.colr.v0_layer(layers.end.checked_sub(1)?)?;
++        (!layers.is_empty()).then_some(layers.len())
++    }
++
++    /// The outline and color of each layer of the given glyph, from bottom to top. Layers with an
++    /// outline or a palette entry that the font does not have are skipped.
++    pub fn layers(
++        &self,
++        glyph_id: GlyphId,
++    ) -> impl Iterator<Item = (GlyphId, ColorGlyphLayerColor)> + '_ {
++        self.colr
++            .v0_base_glyph(glyph_id.into())
++            .unwrap_or_default()
++            .filter_map(|index| {
++                let (outline, palette_index) = self.colr.v0_layer(index)?;
++                if outline.to_u32() >= self.glyph_count {
++                    return None;
++                }
++                let color = match palette_index {
++                    FOREGROUND_PALETTE_INDEX => ColorGlyphLayerColor::Foreground,
++                    _ => ColorGlyphLayerColor::Palette(
++                        *self.palette.get(usize::from(palette_index))?,
++                    ),
++                };
++                Some((outline.to_u32(), color))
++            })
++    }
++}
++
++/// The colors of the first palette of the font, which is the default one. This is `None` for a
++/// font without layered glyphs or without a usable palette.
++pub(crate) fn default_palette(font: &skrifa::Font) -> Option<Vec<AbsoluteColor>> {
++    font.tables().colr().ok()?.base_glyph_records()?.ok()?;
++    let cpal = font.tables().cpal().ok()?;
++    let start = usize::from(cpal.color_record_indices().first()?.get());
++    let end = start + usize::from(cpal.num_palette_entries());
++    let colors = cpal.color_records_array()?.ok()?.get(start..end)?;
++    Some(
++        colors
++            .iter()
++            .map(|color| {
++                let alpha = f32::from(color.alpha) / 255.0;
++                AbsoluteColor::srgb_legacy(color.red, color.green, color.blue, alpha)
++            })
++            .collect(),
++    )
++}
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 15b203ac13e6c8b58726fed8584eb796d516cdf5..502567cf4c8e8c9b7c7d05e1a06ea86249646989 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -35,6 +35,7 @@ use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
+ use skrifa::font::Variation;
+ use smallvec::SmallVec;
+ use style::Atom;
++use style::color::AbsoluteColor;
+ use style::computed_values::font_optical_sizing::T as FontOpticalSizing;
+ use style::computed_values::font_variant_caps;
+ use style::computed_values::font_variant_position::T as FontVariantPosition;
+@@ -52,6 +53,7 @@ use webrender_api::{
+     FontVariation, SyntheticItalics,
+ };
+ 
++use crate::color_glyphs::{ColorGlyphs, default_palette};
+ use crate::font_context::SkrifaFontCache;
+ use crate::font_feature_values::ResolvedFontVariantAlternates;
+ use crate::math::MathShape;
+@@ -376,6 +378,10 @@ pub struct Font {
+     /// This is cached, because getting table data is expensive.
+     has_color_bitmap_or_colr_table: OnceLock<bool>,
+ 
++    /// The default palette of this font, if it has layered color glyphs that layout paints. This
++    /// is cached, because it is needed for every text fragment.
++    default_color_palette: OnceLock<Option<Vec<AbsoluteColor>>>,
++
+     /// The family name of the font.
+     ///
+     /// This is the name as it is declared in the `name` table, *not* the name provided by the system
+@@ -510,6 +516,7 @@ impl Font {
+             cached_shape_data: Default::default(),
+             font_instance_key: Default::default(),
+             has_color_bitmap_or_colr_table: OnceLock::new(),
++            default_color_palette: OnceLock::new(),
+             family_name: Default::default(),
+             synthetic_oblique,
+             synthetic_small_caps_font: OnceLock::new(),
+@@ -1276,6 +1283,23 @@ impl Font {
+         })
+     }
+ 
++    /// The layered color glyphs of this font that the caller has to paint one layer at a time.
++    ///
++    /// WebRender only paints layers itself on macOS and Windows, where it uses the system's text
++    /// APIs. With FreeType it paints color bitmaps, which take precedence over layers here.
++    pub fn color_glyphs(&self) -> Option<ColorGlyphs<'_>> {
++        if cfg!(any(target_os = "macos", target_os = "windows")) {
++            return None;
++        }
++        let palette = self.default_color_palette.get_or_init(|| {
++            if self.table_for_tag(SBIX).is_some() || self.table_for_tag(CBDT).is_some() {
++                return None;
++            }
++            default_palette(&self.skrifa_font)
++        });
++        ColorGlyphs::new(&self.skrifa_font, palette.as_deref()?)
++    }
++
+     pub fn key(
+         &self,
+         painter_id: PainterId,
+diff --git a/components/fonts/lib.rs b/components/fonts/lib.rs
+index 4ad4119db9f43cabc5ea8750df9ad74898858f5a..fd2f15ac25736add472fef39c414baffa546e283 100644
+--- a/components/fonts/lib.rs
++++ b/components/fonts/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ #![deny(unsafe_code)]
+ 
++mod color_glyphs;
+ mod font;
+ mod font_context;
+ pub mod font_feature_values;
+@@ -17,6 +18,7 @@ mod system_font_service;
+ mod system_font_service_proxy;
+ 
+ // These items are not meant to be part of the public API but are used for integration tests
++pub use color_glyphs::{ColorGlyphLayerColor, ColorGlyphs};
+ pub use font::{
+     BaselineSet, Font, FontFamilyDescriptor, FontGroup, FontMetrics, FontRef, FontSearchScope,
+     LAST_RESORT_GLYPH_ADVANCE, MathFractionMetrics, MathGlyph, MathInkMetrics, MathLimitMetrics,
+diff --git a/components/layout/display_list/custom_highlight.rs b/components/layout/display_list/custom_highlight.rs
+index 48755fc5806f104ea91e37bc87b90f8e736d18d9..073cf52d9fd9955500547ab810c0dbbf586f4d8c 100644
+--- a/components/layout/display_list/custom_highlight.rs
++++ b/components/layout/display_list/custom_highlight.rs
+@@ -466,14 +466,7 @@ impl TextFragment {
+                 );
+             }
+         }
+-        builder.wr().push_text(
+-            common,
+-            glyph_bounds,
+-            glyphs,
+-            self.font_key,
+-            rgba(AbsoluteColor::TRANSPARENT_BLACK),
+-            None,
+-        );
++        builder.push_glyphs(common, glyph_bounds, glyphs, self, None);
+         builder.wr().pop_all_shadows();
+     }
+ }
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index b9d09c7b0ea5ccd1c94e60cc3a93ceb16b056137..f9acda9eeb3eb1c08ca4a66ab0b70b65f3673ff9 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -12,7 +12,7 @@ use app_units::{AU_PER_PX, Au};
+ use clip::Clip;
+ pub(crate) use clip::ClipId;
+ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
+-use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
++use fonts::{ColorGlyphLayerColor, FontMetrics, ShapedTextSlice, TypographicMode};
+ use gradient::WebRenderGradient;
+ use layout_api::{LayoutImageDestination, ReflowStatistics, WritingModeExt};
+ use net_traits::image_cache::{Image as CachedImage, ImageCacheRequest, RasterizationSize};
+@@ -108,6 +108,11 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
+ /// redundant hit test items.
+ const RECENT_HIT_TEST_ITEMS_LIST_LENGTH: usize = 8;
+ 
++/// The largest number of color glyph layers in a display list. A single glyph can have 65,535
++/// layers, so without a limit a small page could take seconds to paint. Glyphs that do not fit
++/// are painted as ordinary outlines.
++const MAX_COLOR_GLYPH_LAYERS: usize = 1 << 16;
++
+ /// A color to use for the selection rectangle when the document isn't focused (does not
+ /// have system focus or its frame itself does not have focus).
+ ///
+@@ -229,6 +234,9 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// an allocation per fragment.
+     glyph_buffer: Vec<GlyphInstance>,
+ 
++    /// How many more layers of color glyphs this display list may contain.
++    remaining_color_glyph_layers: usize,
++
+     /// Geometry for backgrounds and shadows sliced at column breaks.
+     column_slices: column_slice::ColumnSlices,
+ 
+@@ -335,6 +343,7 @@ impl DisplayListBuilder<'_> {
+             shell_background_color,
+             frame_focused,
+             glyph_buffer: Vec::new(),
++            remaining_color_glyph_layers: MAX_COLOR_GLYPH_LAYERS,
+             column_slices: column_slice::ColumnSlices::new(&stacking_context_tree.column_fragments),
+             highlighted_text,
+         };
+@@ -1551,6 +1560,67 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
+     }
+ }
+ 
++impl DisplayListBuilder<'_> {
++    /// Push glyphs of a text fragment in the given text color, or only their shadows if there is
++    /// no color. The layers of a color glyph are outlines in the same font, so they become one run
++    /// of text for each change of color.
++    fn push_glyphs(
++        &mut self,
++        common: &CommonItemProperties,
++        bounds: LayoutRect,
++        glyphs: &[GlyphInstance],
++        fragment: &TextFragment,
++        text_color: Option<ColorF>,
++    ) {
++        let font_key = fragment.font_key;
++        // WebRender draws the shadows of transparent items.
++        let foreground = text_color.unwrap_or(ColorF::TRANSPARENT);
++        let Some(color_glyphs) = fragment.font.color_glyphs() else {
++            self.wr()
++                .push_text(common, bounds, glyphs, font_key, foreground, None);
++            return;
++        };
++
++        let palette_alpha = if text_color.is_none() || pref!(compat_color_glyph_alpha_enabled) {
++            foreground.a
++        } else {
++            1.0
++        };
++        let mut layers = Vec::with_capacity(glyphs.len());
++        for glyph in glyphs {
++            let layer_count = color_glyphs
++                .layer_count(glyph.index)
++                .filter(|count| *count <= self.remaining_color_glyph_layers);
++            let Some(layer_count) = layer_count else {
++                layers.push((foreground, *glyph));
++                continue;
++            };
++            self.remaining_color_glyph_layers -= layer_count;
++            for (index, color) in color_glyphs.layers(glyph.index) {
++                let color = match color {
++                    ColorGlyphLayerColor::Palette(color) if palette_alpha > 0.0 => {
++                        let color = rgba(color);
++                        ColorF {
++                            a: color.a * palette_alpha,
++                            ..color
++                        }
++                    },
++                    _ => foreground,
++                };
++                layers.push((color, GlyphInstance { index, ..*glyph }));
++            }
++        }
++
++        let mut run = Vec::new();
++        for layers in layers.chunk_by(|first, second| first.0 == second.0) {
++            run.clear();
++            run.extend(layers.iter().map(|(_, glyph)| *glyph));
++            self.wr()
++                .push_text(common, bounds, &run, font_key, layers[0].0, None);
++        }
++    }
++}
++
+ impl InspectorHighlight {
+     fn register_fragment_of_highlighted_dom_node(
+         &mut self,
+@@ -1780,24 +1850,18 @@ impl Fragment {
+                 &builder.glyph_buffer,
+                 glyph_fill_color,
+             ) {
+-                builder.wr().push_text(
+-                    &common,
+-                    glyph_bounds,
+-                    &glyphs,
+-                    fragment.font_key,
+-                    rgba(color),
+-                    None,
+-                );
++                builder.push_glyphs(&common, glyph_bounds, &glyphs, fragment, Some(rgba(color)));
+             }
+         } else {
+-            builder.webrender_display_list_builder.push_text(
++            let glyphs = std::mem::take(&mut builder.glyph_buffer);
++            builder.push_glyphs(
+                 &common,
+                 glyph_bounds,
+-                &builder.glyph_buffer,
+-                fragment.font_key,
+-                rgba(glyph_fill_color),
+-                None,
++                &glyphs,
++                fragment,
++                Some(rgba(glyph_fill_color)),
+             );
++            builder.glyph_buffer = glyphs;
+         }
+ 
+         if builder
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index da543db1444739049a86dc7e8070ec3859bdd60b..54f788325edfc169afb78934995ade2fdbed5f42 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -83,6 +83,7 @@
+               "compat_link_header_prefetch_enabled",
+               "compat_drop_dragend_enabled",
+               "compat_drop_html_enabled",
++              "compat_color_glyph_alpha_enabled",
+           ],
+       };
+ 

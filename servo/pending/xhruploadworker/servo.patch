@@ -1,0 +1,166 @@
+diff --git a/components/net/fetch/fetch_params.rs b/components/net/fetch/fetch_params.rs
+index 93819daae5dd89d581ea06ef4cf00af73f18fed6..ec677daea7894f006b32b92c2ab60429dd0604d7 100644
+--- a/components/net/fetch/fetch_params.rs
++++ b/components/net/fetch/fetch_params.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::sync::atomic::AtomicBool;
+ use std::sync::{Arc, Mutex};
+ 
+ use content_security_policy as csp;
+@@ -48,6 +49,8 @@ pub struct FetchParams {
+     pub controller: FetchController,
+     /// <https://fetch.spec.whatwg.org/#fetch-params-timing-info>
+     pub timing_info: ResourceFetchTimingContainer,
++    /// Whether the request was transmitted to a server. Copies of these params share this.
++    pub is_request_transmitted: Arc<AtomicBool>,
+ }
+ 
+ impl FetchParams {
+@@ -57,6 +60,7 @@ impl FetchParams {
+             timing_info,
+             preload_response_candidate: PreloadResponseCandidate::None,
+             controller: Default::default(),
++            is_request_transmitted: Default::default(),
+         }
+     }
+ 
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 84970407e7c1eb80252a53504106eae11cccf41c..460f776fb2414bbe83b7e5b88d8f17aadd6327ba 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -957,7 +957,7 @@ pub async fn main_fetch(
+     }
+ 
+     // Step 21.
+-    if request.body.is_some() && matches!(current_scheme, "http" | "https") {
++    if fetch_params.is_request_transmitted.load(Ordering::Relaxed) {
+         // XXXManishearth: We actually should be calling process_request
+         // in http_network_fetch. However, we can't yet follow the request
+         // upload progress, so I'm keeping it here for now and pretending
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 1ce9d53d21339077b84696a8908c30da85a412a5..9b46f6e11bd01e9a047373e9a5373546532c37ec 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -1462,6 +1462,7 @@ async fn http_network_or_cache_fetch(
+                 fetch_params.timing_info.clone(),
+             ),
+         );
++        fetch_params.is_request_transmitted = fetch_params_copy.is_request_transmitted.clone();
+         http_fetch_params = &mut fetch_params_copy;
+ 
+         &mut http_fetch_params.request
+@@ -2279,6 +2280,9 @@ async fn http_network_fetch(
+         Some(false) => {},
+         _ => warn!("Failed to receive confirmation request was streamed without error."),
+     }
++    fetch_params
++        .is_request_transmitted
++        .store(true, Ordering::Relaxed);
+ 
+     fetch_params.timing_info.set_attributes(&[
+         ResourceAttribute::ResponseStart,
+diff --git a/components/script/dom/xmlhttprequest/xmlhttprequest.rs b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+index c905606731c8362025285938e80ab1fe7aa30b23..a5ce4c8de1d949284f0b6863bdf7354ba95194b9 100644
+--- a/components/script/dom/xmlhttprequest/xmlhttprequest.rs
++++ b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+@@ -115,10 +115,15 @@ struct XHRContext {
+     gen_id: GenerationId,
+     sync_status: Arc<AtomicRefCell<Option<ErrorResult>>>,
+     url: ServoUrl,
++    /// Whether the request was transmitted to a server. A service worker can respond instead.
++    is_request_transmitted: bool,
+ }
+ 
+ impl FetchResponseListener for XHRContext {
+-    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
++    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {
++        // Note: the events are fired along with those for the response.
++        self.is_request_transmitted = true;
++    }
+ 
+     fn process_response(
+         &mut self,
+@@ -128,7 +133,8 @@ impl FetchResponseListener for XHRContext {
+         metadata: Result<FetchMetadata, NetworkError>,
+     ) {
+         let xhr = self.xhr.root();
+-        let rv = xhr.process_headers_available(cx, self.gen_id, metadata);
++        let rv =
++            xhr.process_headers_available(cx, self.gen_id, self.is_request_transmitted, metadata);
+         if rv.is_err() {
+             *self.sync_status.safe_borrow_mut(cx.no_gc()) = Some(rv);
+         }
+@@ -187,7 +193,7 @@ impl ResourceTimingListener for XHRContext {
+ #[derive(Clone)]
+ enum XHRProgress {
+     /// Notify that headers have been received
+-    HeadersReceived(GenerationId, Option<HeaderMap>, HttpStatus),
++    HeadersReceived(GenerationId, bool, Option<HeaderMap>, HttpStatus),
+     /// Partial progress (after receiving headers), containing portion of the response
+     Loading(GenerationId, Bytes),
+     /// Loading is done
+@@ -199,7 +205,7 @@ enum XHRProgress {
+ impl XHRProgress {
+     fn generation_id(&self) -> GenerationId {
+         match *self {
+-            XHRProgress::HeadersReceived(id, _, _) |
++            XHRProgress::HeadersReceived(id, ..) |
+             XHRProgress::Loading(id, _) |
+             XHRProgress::Done(id) |
+             XHRProgress::Errored(id, _) => id,
+@@ -1075,6 +1081,7 @@ impl XMLHttpRequest {
+         &self,
+         cx: &mut JSContext,
+         gen_id: GenerationId,
++        is_request_transmitted: bool,
+         metadata: Result<FetchMetadata, NetworkError>,
+     ) -> Result<(), Error> {
+         let (headers, status, final_url) = match metadata {
+@@ -1099,7 +1106,12 @@ impl XMLHttpRequest {
+         // XXXManishearth Clear cache entries in case of a network error
+         self.process_partial_response(
+             cx,
+-            XHRProgress::HeadersReceived(gen_id, headers.map(Serde::into_inner), status),
++            XHRProgress::HeadersReceived(
++                gen_id,
++                is_request_transmitted,
++                headers.map(Serde::into_inner),
++                status,
++            ),
+         );
+         Ok(())
+     }
+@@ -1148,16 +1160,19 @@ impl XMLHttpRequest {
+         }
+ 
+         match progress {
+-            XHRProgress::HeadersReceived(_, headers, status) => {
++            XHRProgress::HeadersReceived(_, is_request_transmitted, headers, status) => {
+                 assert!(self.ready_state.get() == XMLHttpRequestState::Opened);
+                 // For synchronous requests, this should not fire any events, and just store data
+                 // XXXManishearth Find a way to track partial progress of the send (onprogresss for XHRUpload)
+ 
+                 // Part of step 13, send() (processing request end of file)
+                 // Substep 1
+-                self.upload_complete.set(true);
++                // Note: net does not report this for a synchronous request.
++                if is_request_transmitted || self.sync.get() {
++                    self.upload_complete.set(true);
++                }
+                 // Substeps 2-4
+-                if !self.sync.get() && self.upload_listener.get() {
++                if is_request_transmitted && !self.sync.get() && self.upload_listener.get() {
+                     self.dispatch_upload_progress_event(cx, atom!("progress"), Ok(None));
+                     return_if_fetch_was_terminated!();
+                     self.dispatch_upload_progress_event(cx, atom!("load"), Ok(None));
+@@ -1639,6 +1654,7 @@ impl XMLHttpRequest {
+             gen_id: self.generation_id.get(),
+             sync_status: sync_status.clone(),
+             url: request_builder.url.url(),
++            is_request_transmitted: false,
+         };
+ 
+         let (task_source, script_port) = if self.sync.get() {

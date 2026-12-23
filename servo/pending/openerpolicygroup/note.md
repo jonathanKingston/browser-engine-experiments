@@ -1,0 +1,1 @@
+**Switch browsing context group for the opener policy.** The two sides of the switch lose their references to each other, including `opener`, `postMessage()` and focus. Documents of both groups can still share a script thread and a process.

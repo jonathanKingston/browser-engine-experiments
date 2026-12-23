@@ -454,6 +454,28 @@ class LandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already in the series"):
             ordered(entries, ["main", "a"])
 
+    def test_lands_after_orders_entries_measured_apart(self):
+        entries = [{"name": "a", "after": "main", "lands_after": "c"},
+                   {"name": "b", "after": "main"}, {"name": "c", "after": "b"}]
+        self.assertEqual([entry["name"] for entry in ordered(entries, ["main"])], ["b", "c", "a"])
+        with self.assertRaisesRegex(ValueError, "a was built on c, which has not landed"):
+            ordered(entries[:2], ["main"])
+        entries = [{"name": "a", "after": "b", "lands_after": "main"}, {"name": "b", "after": "main"}]
+        self.assertEqual([entry["name"] for entry in ordered(entries, ["main"])], ["b", "a"])
+
+    def test_check_includes_the_entry_to_land_after(self):
+        self.append("first", "servo", "two", "first")
+        self.append("second", "servo", "first", "second", measured=False)
+        park("first")
+        path = self.data / "pending/second/stage.json"
+        entry = json.loads(path.read_text())
+        path.write_text(json.dumps({**entry, "after": "start", "lands_after": "first"}))
+        self.assertEqual(check(self.out(), ["second"], self.sources), ["first", "second"])
+    def test_an_entry_built_inside_a_batch_waits_for_its_end(self):
+        entries = [{"name": "other", "after": "a"}, {"name": "a", "after": "main", "batch": "b"},
+                   {"name": "b", "after": "a"}]
+        self.assertEqual([entry["name"] for entry in ordered(entries, ["main"])], ["a", "b", "other"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,1 @@
+**Follow the HTML rules for parsing and writing floating-point numbers.** Parsing skips ASCII whitespace, accepts a plus sign and ignores what follows the number. Very large and very small numbers are written with an exponent, as in JavaScript.

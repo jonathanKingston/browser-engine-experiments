@@ -1,0 +1,73 @@
+# Speedometer 3 baseline
+
+Through stage 1143, `querytransition`, the series takes about 9% longer than unpatched Servo on Speedometer 3. The entries of #325 don't slow it down further. Stages after 1143 have not been timed.
+
+| Build | Median time per suite, geometric mean of 31 |
+|---|---:|
+| Unpatched Servo | 258 ms |
+| Series through `querytransition` | 282 ms |
+| The same series with #325 | 280 ms |
+| Chromium 159 | 69 ms |
+
+| Comparison | Time | 95% interval |
+|---|---:|---|
+| Series against unpatched | 1.090 | 1.081–1.098 |
+| Series with #325 against the series | 0.990 | 0.985–0.995 |
+| The same binary under two names | 1.000 | 0.985–1.015 |
+
+The last row is the noise. #325 falls inside it, so its 1% is not an improvement.
+
+[The table](../bench/compare/speedometer-baseline.csv) has every suite, and [the rounds](../bench/compare/speedometer-baseline-rounds.csv) have every time. `css2` is the series with #325, and `series2` is the second copy of the series. A suite counts as slower when the low end of its interval is above the difference between the two copies. By that rule 15 suites are slower and none is faster.
+
+## Suites that take at least 10% longer
+
+Each has one profile on the unpatched build and one on the series, sampled every 2 ms. The profiles include some work outside the measured steps. They are leads. No slowdown has been traced to a patch, and a change of 40 ms or less is only a few samples.
+
+| Suite | Time | What takes longer |
+|---|---:|---|
+| `TodoMVC-Backbone-Complex-DOM` | 1.71 | Restyling, 144 to 574 ms. About 185 ms of it compares custom properties in `compute_style_difference`. Inline SVG, 26 to 40 ms. Adding items is the slow step |
+| `Charts-observable-plot` | 1.27 | Serialising inline SVG, 34 to 70 ms, and restyling, 8 to 42 ms |
+| `TodoMVC-jQuery-Complex-DOM` | 1.19 | Restyling, 160 to 524 ms. Form validity, 536 to 778 ms. Removing nodes, without the validity work it causes, 1,104 to 1,264 ms. Inline SVG, 34 to 46 ms |
+| `TodoMVC-Preact-Complex-DOM` | 1.13 | Resolving styles, 66 to 114 ms. Inline SVG, 6 to 48 ms |
+| `TodoMVC-WebComponents-Complex-DOM` | 1.13 | Inline SVG, 22 to 48 ms |
+| `TodoMVC-Preact` | 1.12 | Too short to tell |
+| `TodoMVC-Lit-Complex-DOM` | 1.12 | Inline SVG, 30 to 36 ms |
+| `NewsSite-Nuxt` | 1.12 | Starting transitions, 28 to 66 ms. Stacking contexts, 210 to 254 ms |
+| `TodoMVC-Svelte-Complex-DOM` | 1.11 | Inline SVG, 24 to 58 ms. Computing styles, 122 to 176 ms |
+| `TodoMVC-Angular-Complex-DOM` | 1.11 | Inline SVG, 24 to 42 ms. Computing styles, 92 to 116 ms |
+
+Where to look first:
+
+* **Restyling.** It explains most of the Backbone suite and about a third of the extra time in the jQuery one. Unpatched Servo compares custom properties too, so the question is why more elements get that far.
+* **Inline SVG.** Serialising it takes 6 to 42 ms longer in eight of the ten, so it is not a main cause. Stages 352 `svgcsssize`, 597 `svgtimeline`, 603 `svganimatedpaint` and 604 `svgframeclockrunner` change that code or code around it.
+* **Form validity.** `update_validity_of_form_owner_and_fieldsets` comes from stage 899, `formvalidity`.
+
+An earlier version of this note gave the unpatched times for inline SVG and form validity as 0 ms, because it looked for single function names. Unpatched Servo does both kinds of work. In the SVG case the compiler had merged the function into its caller. The figures now count all such work in both builds.
+
+## A suite that did not finish
+
+`React-Stockcharts-SVG` finishes in unpatched Servo and in Chromium, and timed out from stage 419 to stage 1300. Stage 419, `svgfactory`, adds `createSVGPoint`. The charting library takes that as a sign that `getScreenCTM` exists too. [`svgctm`](../patches/svgctm.patch), stage 1301, adds it. With it, the suite finished in three out of three runs, in about three seconds each. Stage 1299 timed out after 300 seconds. The suite is left out of the figures above.
+
+## How it was measured
+
+* Ten rounds. Each ran every suite once in each browser, with three iterations and a fresh browser. The browser order changed every round. No run failed.
+* Each ratio is the geometric mean of the ten ratios within a round. "Series" is the geometric mean of its two copies. The intervals resample the ten rounds 4,000 times. They cover variation between rounds, and aren't corrected for testing 31 suites.
+* An Intel Xeon at 2.10 GHz with four cores and 15 GB of memory, in the cloud, with nothing else running.
+* Servo from `replay_servo.py --build`: a release build with `opt-level=1` and 64 codegen units, so times are longer than in a full release build. The pin is `875075355c13`.
+* #325 at `1a7ba98c`, before it was rebased.
+* Speedometer at `a9ba16a2` and Chromium 159.0.8154.112.
+* Servo flags: `--headless --window-size=1024x768 --temporary-storage --enable-experimental-web-platform-features`.
+
+To run one round:
+
+```sh
+python3 servo/bench/compare/perfrun.py --jobs servo/bench/compare/jobs-speedometer.json \
+    --only '^sp3-(?!React-Stockcharts)' --rounds 1 --out .runs/sp/round1.jsonl \
+    --browser unpatched=UNPATCHED --browser series=SERIES --browser series2=SERIES \
+    --browser css2=CSS2 --browser chrome=CHROMIUM \
+    --browsers series,css2,series2,chrome,unpatched
+```
+
+Start the `--browsers` list one place later each round.
+
+Headless Servo paints in software on such a machine. Compare these times with each other, not with scores from other machines.
