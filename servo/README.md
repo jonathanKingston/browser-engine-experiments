@@ -1184,6 +1184,17 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1101. **Remove the zoom from SVG geometry in script.** This covers `getBBox()` and the lengths of paths and shapes.
 1102. **Zoom the natural size used by `object-view-box`.** Its insets already include the zoom.
 1103. **Remove the zoom from typed computed values.** `computedStyleMap()` now matches `getComputedStyle()` for lengths.
+1104. **Give every document a service worker client.** It keeps the id that was reserved for its navigation, whether it is controlled or not. The constellation checks its origin.
+1105. **Add `Clients.matchAll()`.** The constellation lists the active documents of the manager's own origin, so a worker cannot name another one. Workers are not listed yet.
+1106. **Add `Clients.get()`.** For a navigation that is still loading, wait until its document is active or gone.
+1107. **Add `Clients.claim()`.** The service worker manager checks that the caller is active, then changes the controller of each matching document.
+1108. **Drop pages from the session history when a service worker claims or messages them.** They could not react, so going back loads them again.
+1109. **Add `Clients.openWindow()`, `WindowClient.focus()` and `navigate()` as rejections.** The first two need a user activation, which a service worker never gets here, and navigation is not supported yet.
+1110. **Reject `ServiceWorker.postMessage()` from a removed frame.** It throws an `InvalidStateError`, as other browsers do.
+1111. **Make the prototype chain of a global object immutable.** This covers the prototype objects of windows and workers as well as the global itself.
+1112. **Let a service worker outlive the document that registered it.** Remember the origin that was checked, so `BroadcastChannel` and storage keep working.
+1113. **Name the owner of a `ServiceWorker` object as the source of its messages.** A call into a frame used the caller's document instead.
+1114. **Do not prefetch resources for a controlled document.** The response of a service worker is not in the HTTP cache, so the worker got each request twice. [Measurements and remaining failures](notes/service-worker-clients.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
