@@ -1,0 +1,412 @@
+diff --git a/components/script/dom/bluetooth/bluetoothpermissionresult.rs b/components/script/dom/bluetooth/bluetoothpermissionresult.rs
+index 0b06bff36..4513e8fb2 100644
+--- a/components/script/dom/bluetooth/bluetoothpermissionresult.rs
++++ b/components/script/dom/bluetooth/bluetoothpermissionresult.rs
+@@ -2,10 +2,12 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::rc::Rc;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::cell::DomRefCell;
+-use script_bindings::reflector::reflect_dom_object;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object;
+ use servo_base::generic_channel::GenericSender;
+ use servo_bluetooth_traits::{BluetoothRequest, BluetoothResponse};
+ 
+@@ -49,9 +51,9 @@ impl BluetoothPermissionResult {
+         global: &GlobalScope,
+         status: &PermissionStatus,
+     ) -> DomRoot<BluetoothPermissionResult> {
+-        reflect_dom_object(
++        reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(BluetoothPermissionResult::new_inherited(status)),
++            Rc::new(BluetoothPermissionResult::new_inherited(status)),
+             global,
+         )
+     }
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 04e6bc774..be06aa21f 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -89,7 +89,7 @@ use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSeria
+ use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
+ use crate::dom::bindings::codegen::Bindings::NotificationBinding::NotificationPermissionCallback;
+ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
+-    PermissionName, PermissionState,
++    PermissionName, PermissionState, PermissionStatusMethods,
+ };
+ #[cfg(feature = "webgpu")]
+ use crate::dom::bindings::codegen::Bindings::WebGPUBinding::GPUDeviceLostReason;
+@@ -133,6 +133,8 @@ use crate::dom::messageport::MessagePort;
+ use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
+ use crate::dom::performance::performance::Performance;
+ use crate::dom::performance::performanceentry::EntryType;
++use crate::dom::permissions::descriptor_permission_state;
++use crate::dom::permissionstatus::PermissionStatus;
+ use crate::dom::promise::RootedPromise;
+ use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
+ use crate::dom::serviceworker::ServiceWorker;
+@@ -255,6 +257,13 @@ pub(crate) struct GlobalScope {
+     /// A map for storing the previous permission state read results.
+     permission_state_invocation_results: DomRefCell<HashMap<PermissionName, PermissionState>>,
+ 
++    /// The [`PermissionStatus`] objects given to script, which follow changes in permission state.
++    permission_statuses: DOMTracker<PermissionStatus>,
++
++    /// The [`PermissionStatus`] objects that must be kept alive per
++    /// <https://w3c.github.io/permissions/#garbage-collection>
++    listened_permission_statuses: DomRefCell<Vec<Dom<PermissionStatus>>>,
++
+     /// Vector storing closing references of all workers
+     list_auto_close_worker: DomRefCell<Vec<AutoCloseWorker>>,
+ 
+@@ -467,6 +476,8 @@ impl GlobalScope {
+             creation_url: DomRefCell::new(creation_url),
+             top_level_creation_url: DomRefCell::new(top_level_creation_url),
+             permission_state_invocation_results: Default::default(),
++            permission_statuses: DOMTracker::new(),
++            listened_permission_statuses: Default::default(),
+             list_auto_close_worker: Default::default(),
+             event_source_tracker: DOMTracker::new(),
+             abort_signal_dependents: Default::default(),
+@@ -757,6 +768,7 @@ impl GlobalScope {
+         self.perform_a_blob_garbage_collection_checkpoint();
+         self.perform_a_broadcast_channel_garbage_collection_checkpoint();
+         self.perform_an_abort_signal_garbage_collection_checkpoint();
++        self.perform_a_permission_status_garbage_collection_checkpoint();
+     }
+ 
+     /// Remove the routers for ports and broadcast-channels.
+@@ -2026,6 +2038,74 @@ impl GlobalScope {
+         &self.permission_state_invocation_results
+     }
+ 
++    /// Store a permission state for this global and the dedicated workers it owns, then update
++    /// their [`PermissionStatus`] objects.
++    pub(crate) fn set_permission_state(&self, name: PermissionName, state: PermissionState) {
++        self.permission_state_invocation_results
++            .borrow_mut()
++            .insert(name, state);
++        self.update_permission_statuses(name);
++
++        for worker in &*self.list_auto_close_worker.borrow() {
++            let _ = worker
++                .control_sender
++                .send(DedicatedWorkerControlMsg::SetPermissionState(
++                    self.origin().immutable().clone(),
++                    name,
++                    state,
++                ));
++        }
++    }
++
++    pub(crate) fn track_permission_status(&self, status: &PermissionStatus) {
++        self.permission_statuses.track(status);
++    }
++
++    /// <https://w3c.github.io/permissions/#dfn-permissionstatus-update-steps>
++    fn update_permission_statuses(&self, name: PermissionName) {
++        // Step 1. If status's relevant global object is a Window object, then:
++        // Step 1.1. Let document be status's relevant global object's associated Document.
++        // Step 1.2. If document is null or document is not fully active, terminate this algorithm.
++        if self
++            .downcast::<Window>()
++            .is_some_and(|window| !window.Document().is_fully_active())
++        {
++            return;
++        }
++
++        // Step 2. Let query be status's [[query]] internal slot.
++        // Step 3. Run query's name's permission query algorithm, passing query and status.
++        let state = descriptor_permission_state(name, Some(self));
++        self.permission_statuses.for_each(|status| {
++            if status.get_query() != name || status.State() == state {
++                return;
++            }
++            status.set_state(state);
++            // Step 4. Queue a task on the permissions task source to fire an event named change
++            // at status.
++            self.task_manager()
++                .permissions_task_source()
++                .queue_simple_event(status.upcast(), atom!("change"));
++        });
++    }
++
++    /// <https://w3c.github.io/permissions/#garbage-collection>
++    ///
++    /// > A PermissionStatus object MUST NOT be garbage collected if it has an event listener whose
++    /// > type is change.
++    fn perform_a_permission_status_garbage_collection_checkpoint(&self) {
++        let mut listened_statuses = self.listened_permission_statuses.borrow_mut();
++        listened_statuses.clear();
++        self.permission_statuses.for_each(|status| {
++            if status
++                .upcast::<EventTarget>()
++                .has_listeners_for(&atom!("change"))
++            {
++                listened_statuses.push(Dom::from_ref(&status));
++            }
++        });
++    }
++
+     pub(crate) fn track_worker(
+         &self,
+         closing: Arc<AtomicBool>,
+diff --git a/components/script/dom/permission/permissions.rs b/components/script/dom/permission/permissions.rs
+index 09dc99e17..bc5d22fac 100644
+--- a/components/script/dom/permission/permissions.rs
++++ b/components/script/dom/permission/permissions.rs
+@@ -143,10 +143,7 @@ impl Permissions {
+                     Operation::Revoke => {
+                         // (Revoke) Step 3.
+                         let globalscope = self.global();
+-                        globalscope
+-                            .permission_state_invocation_results()
+-                            .borrow_mut()
+-                            .remove(&root_desc.name);
++                        globalscope.set_permission_state(root_desc.name, PermissionState::Prompt);
+ 
+                         // (Revoke) Step 4.
+                         Bluetooth::permission_revoke(cx, &bluetooth_desc, &result)
+@@ -162,6 +159,7 @@ impl Permissions {
+                         // (Request) Step 7. The default algorithm always resolve
+ 
+                         // (Request) Step 8.
++                        self.global().track_permission_status(&status);
+                         p.resolve_native(cx, &status);
+                     },
+                     Operation::Query => {
+@@ -169,16 +167,14 @@ impl Permissions {
+                         Permissions::permission_query(cx, &p, &root_desc, &status);
+ 
+                         // (Query) Step 7.
++                        self.global().track_permission_status(&status);
+                         p.resolve_native(cx, &status);
+                     },
+ 
+                     Operation::Revoke => {
+                         // (Revoke) Step 3.
+                         let globalscope = self.global();
+-                        globalscope
+-                            .permission_state_invocation_results()
+-                            .borrow_mut()
+-                            .remove(&root_desc.name);
++                        globalscope.set_permission_state(root_desc.name, PermissionState::Prompt);
+ 
+                         // (Revoke) Step 4.
+                         Permissions::permission_revoke(cx, &root_desc, &status);
+@@ -347,10 +343,7 @@ pub(crate) fn request_permission_to_use(
+     }
+ 
+     let state = prompt_user_from_embedder(name, global_scope);
+-    global_scope
+-        .permission_state_invocation_results()
+-        .borrow_mut()
+-        .insert(name, state);
++    global_scope.set_permission_state(name, state);
+     descriptor_permission_state(name, Some(global_scope))
+ }
+ 
+@@ -426,10 +419,7 @@ pub(crate) fn record_permission_request_result(
+         AllowOrDeny::Allow => PermissionState::Granted,
+         AllowOrDeny::Deny => PermissionState::Denied,
+     };
+-    global_scope
+-        .permission_state_invocation_results()
+-        .borrow_mut()
+-        .insert(name, state);
++    global_scope.set_permission_state(name, state);
+     descriptor_permission_state(name, Some(global_scope))
+ }
+ 
+diff --git a/components/script/dom/permission/permissionstatus.rs b/components/script/dom/permission/permissionstatus.rs
+index 084c261a6..89e966395 100644
+--- a/components/script/dom/permission/permissionstatus.rs
++++ b/components/script/dom/permission/permissionstatus.rs
+@@ -3,10 +3,11 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::cell::Cell;
++use std::rc::Rc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+-use script_bindings::reflector::reflect_dom_object;
++use script_bindings::reflector::reflect_weak_referenceable_dom_object;
+ 
+ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
+     PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
+@@ -37,9 +38,9 @@ impl PermissionStatus {
+         global: &GlobalScope,
+         query: &PermissionDescriptor,
+     ) -> DomRoot<PermissionStatus> {
+-        reflect_dom_object(
++        reflect_weak_referenceable_dom_object(
+             cx,
+-            Box::new(PermissionStatus::new_inherited(query.name)),
++            Rc::new(PermissionStatus::new_inherited(query.name)),
+             global,
+         )
+     }
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index 833787414..4d1e64fd2 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -49,6 +49,9 @@ use crate::dom::bindings::codegen::Bindings::DedicatedWorkerGlobalScopeBinding;
+ use crate::dom::bindings::codegen::Bindings::DedicatedWorkerGlobalScopeBinding::DedicatedWorkerGlobalScopeMethods;
+ use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
+ use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
++use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
++    PermissionName, PermissionState,
++};
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
+ use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::{
+     ServiceWorkerRegistrationMethods, ServiceWorkerUpdateViaCache,
+@@ -121,6 +124,8 @@ pub(crate) enum DedicatedWorkerControlMsg {
+     Exit,
+     AnimationFrameProviderUnsupported,
+     SetNetworkOnlineState(bool),
++    /// The state of a permission changed for the owner, which has the given origin.
++    SetPermissionState(ImmutableOrigin, PermissionName, PermissionState),
+ }
+ 
+ #[derive(MallocSizeOf)]
+@@ -458,6 +463,10 @@ impl DedicatedWorkerGlobalScope {
+         let origin = current_global.origin().immutable().clone();
+         let referrer = current_global.get_referrer();
+         let parent = current_global.runtime_handle();
++        let mut permission_states = current_global
++            .permission_state_invocation_results()
++            .borrow()
++            .clone();
+         let current_global_ancestor_trustworthy = current_global.has_trustworthy_ancestor_origin();
+         let is_secure_context = current_global.is_secure_context();
+         let upgrade_insecure_navigations_set =
+@@ -557,6 +566,7 @@ impl DedicatedWorkerGlobalScope {
+                     } else {
+                         init.origin = ImmutableOrigin::new_opaque();
+                     }
++                    permission_states.clear();
+                 }
+ 
+                 let worker_id = init.worker_id;
+@@ -607,6 +617,9 @@ impl DedicatedWorkerGlobalScope {
+                     worker_global_scope.set_shared_worker_control(control);
+                 }
+                 let global_scope = dedicated_worker_global_scope.upcast::<GlobalScope>();
++                *global_scope
++                    .permission_state_invocation_results()
++                    .borrow_mut() = permission_states;
+ 
+                 // Step 12. Obtain script by switching on options["type"]:
+                 {
+@@ -1018,6 +1031,17 @@ impl DedicatedWorkerGlobalScope {
+                         .set_network_online_state_on_dedicated_workers(online);
+                 }
+             },
++            MixedMessage::Control(DedicatedWorkerControlMsg::SetPermissionState(
++                owner_origin,
++                name,
++                state,
++            )) => {
++                // Workers created from a data: URL have their own origin, and permissions.
++                let global = self.upcast::<GlobalScope>();
++                if *global.origin().immutable() == owner_origin {
++                    global.set_permission_state(name, state);
++                }
++            },
+             MixedMessage::AnimationFrameTick(_) => {
+                 // Step 6.1.2. Run the animation frame callbacks for that
+                 // DedicatedWorkerGlobalScope, passing in now as the timestamp.
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 4e4f48735..97cd62b29 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -2271,14 +2271,16 @@ pub(crate) fn set_permission(
+         return;
+     };
+ 
+-    // TODO: Make this per-origin instead of per-document/globalscope according to spec.
+-    global
+-        .permission_state_invocation_results()
+-        .borrow_mut()
+-        .insert(name, state);
+-
+-    // TODO: dispatch "change" event.
+-    // This is currently impossible because eventtarget is not registered.
++    // Set the state for every global with the same origin.
++    // TODO: This misses same-origin documents in other script threads, shared workers and service
++    // workers. Documents created later start with the default state.
++    let origin = global.origin();
++    for (_, document) in documents.iter() {
++        let target = document.window().upcast::<GlobalScope>();
++        if target.origin().immutable() == origin.immutable() {
++            target.set_permission_state(name, state);
++        }
++    }
+ 
+     if let Err(err) = reply.send(Ok(())) {
+         error!("SetPermission Failed to send reply: {err}");
+diff --git a/components/script/tasks/task_manager.rs b/components/script/tasks/task_manager.rs
+index 0dba13b8f..527c9dbb8 100644
+--- a/components/script/tasks/task_manager.rs
++++ b/components/script/tasks/task_manager.rs
+@@ -154,6 +154,7 @@ impl TaskManager {
+     );
+     task_source_functions!(self, networking_task_source, Networking);
+     task_source_functions!(self, performance_timeline_task_source, PerformanceTimeline);
++    task_source_functions!(self, permissions_task_source, Permissions);
+     task_source_functions!(self, port_message_queue, PortMessage);
+     task_source_functions!(self, remote_event_task_source, RemoteEvent);
+     task_source_functions!(self, timer_task_source, Timer);
+diff --git a/components/script/tasks/task_source.rs b/components/script/tasks/task_source.rs
+index 6ffa7ff1f..320b28606 100644
+--- a/components/script/tasks/task_source.rs
++++ b/components/script/tasks/task_source.rs
+@@ -42,6 +42,8 @@ pub(crate) enum TaskSourceName {
+     NavigationAndTraversal,
+     Networking,
+     PerformanceTimeline,
++    /// <https://w3c.github.io/permissions/#dfn-permissions-task-source>
++    Permissions,
+     PortMessage,
+     UserInteraction,
+     RemoteEvent,
+@@ -84,6 +86,7 @@ impl From<TaskSourceName> for ScriptThreadEventCategory {
+             TaskSourceName::PerformanceTimeline => {
+                 ScriptThreadEventCategory::PerformanceTimelineTask
+             },
++            TaskSourceName::Permissions => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::PortMessage => ScriptThreadEventCategory::PortMessage,
+             TaskSourceName::UserInteraction => ScriptThreadEventCategory::InputEvent,
+             TaskSourceName::RemoteEvent => ScriptThreadEventCategory::NetworkEvent,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 1012040aa..ae4345f42 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -90,6 +90,10 @@ DOMInterfaces = {
+     'cx': ['GetGatt'],
+ },
+ 
++'BluetoothPermissionResult': {
++    'weakReferenceable': True,
++},
++
+ 'BluetoothRemoteGATTCharacteristic': {
+     'realm': ['ReadValue', 'StartNotifications', 'StopNotifications', 'WriteValue', 'GetDescriptor', 'GetDescriptors'],
+ },
+@@ -1879,6 +1883,10 @@ DOMInterfaces = {
+     ],
+ },
+ 
++'PermissionStatus': {
++    'weakReferenceable': True,
++},
++
+ 'Permissions': {
+     'realm': ['Query', 'Request', 'Revoke'],
+ },

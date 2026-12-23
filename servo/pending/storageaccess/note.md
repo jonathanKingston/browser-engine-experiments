@@ -1,0 +1,1 @@
+**Add `document.hasStorageAccess()` and `requestStorageAccess()`.** Servo never blocks third-party cookies, so both report access in any secure frame that has an origin and may ask for it. The sandbox now recognizes `allow-storage-access-by-user-activation`. [What this leaves out](notes/storage-access.md).
