@@ -111,11 +111,13 @@ def coverage(index):
 
     A recorded entry that is neither pending nor landed was dropped, so its
     effect cannot be separated from the rest and the run no longer applies.
+    The index can name the landed stage that made a dropped entry redundant.
     Landing moves a patch onto new context, so landed stages match by name.
     """
     waiting = {path.name: path for path in (DATA / PENDING).glob("*/")}
     landed = {stage["name"] for stage in PINS["patches"]} & index["entries"].keys()
-    if index["entries"].keys() - waiting.keys() - landed:
+    replaced = {name for name, stage in index.get("replaced", {}).items() if stage in landed}
+    if index["entries"].keys() - waiting.keys() - landed - replaced:
         return None
     measured = {name for name, path in waiting.items() if index["entries"].get(name) == digest(path)}
     return landed, measured, waiting.keys() - measured
