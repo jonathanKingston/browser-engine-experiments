@@ -1,7 +1,8 @@
 """Write a one-page HTML dashboard of the saved Servo WPT results.
 
 The page reads only files in this repository: the reference results, the full
-runs, the focused pairs, the patch notes and the recurring crash list.
+runs, the focused pairs, the patch notes, the recurring crash list and the
+saved Speedometer comparison.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -50,6 +51,8 @@ INTEROP = RESULTS / "interop.json.xz"
 REMOVALS = DATA / "removals.json"
 # What a stable browser tracks, kept by hand, with how other browsers follow each check.
 READINESS = DATA / "readiness.json"
+# The newest saved Speedometer comparison. The table of suites has the same name, as CSV.
+SPEED = DATA / "bench" / "compare" / "speedometer-baseline.json"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -218,6 +221,22 @@ def readiness(checklist, measures, modules, areas):
             checks.append(check)
         groups.append({"name": group["name"], "checks": checks})
     return groups
+
+
+def speed(index):
+    """Compare the patched build's Speedometer times with unpatched Servo's, slowest suite first."""
+    about = json.loads(SPEED.read_text())
+    with SPEED.with_suffix(".csv").open() as stream:
+        rows = [{"name": row["suite"], "slower": row["beyond_noise"] == "slower",
+                 **{key: float(row[f"{build}_median_ms"])
+                    for key, build in (("unpatched", "unpatched"), ("patched", "series"), ("chrome", "chromium"))},
+                 **{key: float(row[f"series_vs_unpatched{end}"])
+                    for key, end in (("ratio", ""), ("low", "_lo"), ("high", "_hi"))}}
+                for row in csv.DictReader(stream)]
+    # The last row is the geometric mean of the suites.
+    total = rows.pop()
+    return {**about, "note": REPOSITORY + about["note"], "number": index[about["stage"]], "total": total,
+            "suites": sorted(rows, key=lambda row: (-row["ratio"], row["name"]))}
 
 
 def counted(name, counts):
@@ -445,6 +464,7 @@ def build():
     # The media backends are shown side by side and never added to a score.
     media = servo_media.load(servo, browsers)
 
+    timed = speed(index)
     focus = by_focus_area(focus_areas(), tests, priority, ahead, browsers)
     measures = {
         # Chrome and Safari pass all of these by definition, so Firefox is the one to compare with.
@@ -457,6 +477,7 @@ def build():
         "media": {key: sum(row[source] for row in media["areas"])
                   for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
         "patches": {"count": len(PINS["patches"])},
+        "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
     }
@@ -506,6 +527,7 @@ def build():
         "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
+        "speed": timed,
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],

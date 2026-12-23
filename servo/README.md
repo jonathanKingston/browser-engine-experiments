@@ -1870,6 +1870,8 @@ Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and
 
 That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
 
+The Speed section compares Speedometer 3 times with unpatched Servo. It reads `speedometer-baseline.json` and the table beside it in [`bench/compare`](bench/compare/compare.md). The JSON file names the last stage in the timed build, so the page can say how many stages came later. Replace both files together after a new run. [The note](notes/speedometer-baseline.md) has the method.
+
 The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
 
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
