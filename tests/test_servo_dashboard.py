@@ -9,8 +9,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
-    multiprocess_measure, run_summary, site_measures, write,
+    READINESS, REMOVALS, advisory_measure, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
+    multiprocess_measure, release_measure, run_summary, site_measures, site_report_measure, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -108,10 +108,11 @@ class DashboardTests(unittest.TestCase):
     def test_site_checks_stay_empty_until_a_run_is_saved(self):
         self.assertEqual(site_measures(None), {"sites": {}, "site_failures": {}})
         row = dict.fromkeys(("load", "error"), 0)
-        rows = {"servo": {**row, "timeout": 3, "crash": 1, "shown": 60},
-                "nightly": {**row, "timeout": 5, "crash": 4, "shown": 50},
-                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80},
-                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78}}
+        # A hang counts only on a site Chrome shows.
+        rows = {"servo": {**row, "timeout": 5, "crash": 1, "shown": 60, "stuck": 4},
+                "nightly": {**row, "timeout": 7, "crash": 4, "shown": 50, "stuck": 9},
+                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80, "stuck": 0},
+                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78, "stuck": 1}}
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         # Chrome reaches every site in the share by definition, so Firefox is the one to compare with.
         self.assertEqual(found["sites"], {"passed": 60, "urls": 80, "best": "firefox",
@@ -121,6 +122,18 @@ class DashboardTests(unittest.TestCase):
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
                                  "site_failures": {"count": 4}})
+
+    def test_advisory_check_counts_only_vulnerabilities(self):
+        found = [{"kind": "vulnerability", "builds": ["base", "patched"]}, {"kind": "vulnerability", "builds": ["patched"]},
+                 {"kind": "unmaintained", "builds": ["base", "patched"]}]
+        self.assertEqual(advisory_measure({"found": found}), {"count": 2, "unpatched": 1})
+
+    def test_release_and_site_report_checks_read_the_saved_counts(self):
+        self.assertEqual(release_measure({"nightlies": {"built": {"30": 30, "90": 88}}}), {"value": "88 of 90 days"})
+        reports = {str(number): {"open": number % 2 == 0, "created": "2026-10-0{}T00:00:00Z".format(number)}
+                   for number in range(1, 4)}
+        saved = {"first": "2026-10-01", "last": "2026-10-14", "reports": reports}
+        self.assertEqual(site_report_measure(saved), {"value": "1.5 new a week"})
 
     def test_a_landing_check_does_not_replace_the_wide_comparison(self):
         self.assertEqual(multiprocess_measure({}), {})
@@ -188,7 +201,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [0, 2])
         for check in checks:
             self.assertTrue(check["others"])
-            self.assertIn(check.get("state"), (None, "running"))
+            self.assertIn(check.get("state"), (None, "running", "absent"))
             if "urls" in check:
                 self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
         for group in json.loads(READINESS.read_text()):
