@@ -47,7 +47,7 @@ Four pages newly time out in step 1. `MediaStream-MediaElement-firstframe`, `Med
 * `getUserMedia` asks for the microphone and then the camera, and opens nothing until both are allowed. It rejects with `NotAllowedError` when the answer is no, and with `NotFoundError` when a device is missing.
 * A request for neither audio nor video rejects with a `TypeError`.
 * A dismissed prompt, or an embedder that does not handle the request, counts as a denial. An embedder that keeps the request without answering leaves the promise pending and opens nothing.
-* If the page navigates or its frame goes away while a prompt is open, a late answer is ignored.
+* If the page navigates or its frame goes away while a prompt is open, a late answer is ignored. The answers for its camera and microphone go back to “prompt”, also in its workers.
 * `enumerateDevices` shows names and ids of a kind only after that document has captured from that kind. Before the first capture it lists one unnamed microphone and one unnamed camera without looking for devices, so they may not exist.
 * Each origin gets its own random ids.
 * Frames from another site than the top-level page are always denied, even with `allow`. That stays until Permissions Policy works.
@@ -97,8 +97,8 @@ The adapted check differs in what it exposes and when, in handling late answers,
 
 * Everything ran on Ubuntu 24.04 x86_64. macOS, Windows, Android and OpenHarmony were not tested or compiled.
 * The final stage builds with the GStreamer backend (GStreamer 1.24.2), and the unit tests of the `servo-media-gstreamer` crate pass. Two of them are new and cover removing a source. **No real camera or microphone was used.** The WPT runs all use the dummy backend.
-* The entries were measured on stage 1058. Together they also apply, compile and pass the lint at the end of the current series, stage 1210, with `canvascapture` rebased onto its preference list. They were not run there.
-* Every stage compiles and passes the rooting lint on its own.
+* The entries were measured on stage 1058. They were then rebased behind `weblocksnames`, where all ten together were built, linted and run on the same 2,161 pages. The results come with the landing.
+* Before the rebase, every stage compiled and passed the rooting lint on its own.
 * The machine has no IPv6, which the runner’s HTTP/3 server needs, so the runs left that server out on all builds. No selected page passes or fails because of it.
 * The runner read preferences from the unpatched checkout before. It now uses those of each stage, since Servo stops at a name it does not know.
 * Comments in the patches cite specification steps that were not checked against the current text.
