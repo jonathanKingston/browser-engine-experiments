@@ -13,18 +13,20 @@ Upstream tracks the API in [servo/servo#44777](https://github.com/servo/servo/is
 | A document whose locks or lock requests are open, or whose worker has any, is not kept for back/forward navigation. | A page that cannot run would block the others. |
 | Names keep unpaired surrogates. | `DOMString` replaces them, so different names could collide. |
 
-## Matched pair
+## Measurement
 
-The pair compares `opaqueorigins` and `weblocksnames` on 1,267 pages on Linux x86_64: all of `web-locks` and `scheduler`, the IDL harness pages, and controls that include `workers`, `dom/abort` and `html/webappapis`. It ran three times. The saved comparison is the second round.
+The pages were compared on Linux x86_64 with and without these stages, three times, on 1,302 pages: all of `web-locks` and `scheduler`, the IDL harness pages, the service worker client pages, and controls that include `workers`, `dom/abort` and `html/webappapis`. The base was `brokenbody`. The stages have since been rebased onto `atomics`, where each compiles but the pages have not been run, so the entries carry no saved comparison. `weblocksnames` lists the pages gained in all three rounds.
 
-In every round `web-locks` went from 6 to 80 passing pages of 91, gaining 34 window, 14 dedicated worker, 13 shared worker and 13 service worker pages. It gained 430 assertions, and `workers` gained two. The second and third rounds lost no page or assertion, and the only loss in the first is listed below.
+In every round `web-locks` went from 6 to 80 passing pages of 91, gaining 34 window, 14 dedicated worker, 13 shared worker and 13 service worker pages. It gained 430 assertions, and `workers` gained two. No page was lost in all three.
 
 Chrome and Firefox passed 77 `web-locks` pages that Servo did not. 73 of them now pass, and one more gain is outside that set. The four left are the `context=shared-worker` and `partitioned-web-locks` pages below.
 
-Three results are not counted:
+These results are not counted:
 
-* `/html/webappapis/user-prompts/print-during-unload.html` failed in the first and third rounds, and in the third without these stages. Servo has no `window.print()`, so the page passes only when a navigation beats the error message. In 61 more runs of each build it passed 26 times without these stages and 20 with them.
-* `/html/webappapis/dynamic-markup-insertion/document-write/iframe_005.html` passed in the first round with these stages and failed in every other run. In 24 more runs of each build it passed 18 times without these stages and 14 with them.
+* `/html/webappapis/user-prompts/print-during-unload.html` failed in the third round, and in the second without these stages. Servo has no `window.print()`, so the page passes only when a navigation beats the error message. In 61 more runs of each build it passed 26 times without these stages and 20 with them.
+* `/html/webappapis/dynamic-markup-insertion/document-write/iframe_005.html` failed in every round, and in the first two without these stages. In 24 more runs of each build it passed 18 times without these stages and 14 with them.
+* `/service-workers/service-worker/clients-get.https.html` timed out in the first two rounds. It listens for a message from its frame only after the frame has loaded, and waits forever if the message comes first. In a copy of that step the message came first in 44 of 1,200 frames without these stages and 45 of 1,200 with them.
+* `/html/webappapis/dynamic-markup-insertion/document-write/module-tla-import.html` failed in the second round. It passed all 5 repeats on each build.
 * `/workers/dedicated-worker-in-shared-worker-inflight.https.window.html` and `dedicated-worker-in-shared-worker-tree-teardown.https.window.html` now time out, in every repeat, instead of failing at once. They use locks to see when a worker ends. Servo drops the last message a shared worker posts before `self.close()`, with and without these stages, and the pages wait for it. The first gains two assertions.
 
 ## Still failing
@@ -55,7 +57,5 @@ The constellation learns the final URL of a redirected navigation from the conte
 An `about:blank` popup whose opener has gone away is refused a connection when no other document of its origin is left in the process.
 
 ## Landing beside other stages
-
-These stages conflict with `tasksignal` and `posttask` in `abortsignal.rs`. Keep both additions and one copy of `AbortSignal::remove`. A Linux build with both sets gave the same page results on all 209 `web-locks` and `scheduler` pages as the separate builds.
 
 When a stage adds or removes a receiver in the constellation's `Select`, check the lock receiver's index and the process offset after it. The compiler does not.
