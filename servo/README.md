@@ -1977,7 +1977,7 @@ We ran the 43 pages that lost a pass or an assertion six times on each build, wi
 | `maskgeometry` to `screenshotimages` | `drawImage-from-bitmap-orientation-none`, `drawImage-from-element-orientation-none` | Lost in that pair. Probably from `orientationnone`. |
 | `gridlastbase`, `gridbaseside` | `grid-baseline-003`\*, `column-fill-reverse-justify-items-003` | The grid matches Chromium. The reference is a flex container with the old fault. |
 | `flexmincontent` | `row-008` | [Known cost](notes/single-line-flex-min-content.md) |
-| `fieldsizing` | `field-sizing-placeholder-stretch`\* | [Notes](notes/patches-adapted-from-open-servo-pull-requests.md) |
+| `fieldsizing` | `field-sizing-placeholder-stretch`\* | [Upstream's version of the patch expects the same loss](notes/patches-adapted-from-open-servo-pull-requests.md). |
 | `bodyoffsetflush` | `marker-text-transform-dynamic` | An older bug that now shows, see below. |
 | Not isolated | `canvas-filter-object-turbulence`, `edit-context-canvas-caret` | [Probably false passes](notes/pending-together.md). Both use APIs that Servo lacks. |
 
