@@ -1145,6 +1145,19 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1062. **Stop backdrop filters at the backdrop root.** Filter only the content painted inside the nearest ancestor that forms a backdrop root. Adapted from [servo/servo#49419](https://github.com/servo/servo/pull/49419) by Shubham Gupta.
 1063. **Apply the effective touch-action of the hit element.** Carry touch-action through the fragment tree and the hit test tags so a restriction on an ancestor limits panning on its descendants. Adapted from [servo/servo#50937](https://github.com/servo/servo/pull/50937) by Euclid Ye. Drop this when the change reaches the pin.
 1064. **Check messages against the origin of the document.** Follow inherited origins for srcdoc and about:blank documents, and let BroadcastChannel work between globals that share an opaque origin. Adapted from [servo/servo#50681](https://github.com/servo/servo/pull/50681) by Jan Varga. Drop this when the change reaches the pin.
+1065. **Stream the response bodies of service workers.** A fetch gets the headers at once, each chunk as the worker makes it, and an error if the worker stops halfway.
+1066. **Keep the navigation preload state with the registration.** Every `NavigationPreloadManager` of a registration then sees the same state and header value.
+1067. **Fetch navigation preload requests.** Send them while the worker starts, and pass the response to `FetchEvent.preloadResponse`.
+1068. **Add static routes for service workers.** `InstallEvent.addRoutes()` can send matching requests straight to the network or to the fetch handler.
+1069. **Race the network with the fetch handler.** The static route source `race-network-and-fetch-handler` uses the first response and cancels the other fetch.
+1070. **Look in the cache for a static route.** The `cache` source can name one cache, and falls back to the network.
+1071. **Set the response start time of network fetches.** Resource timing reported zero.
+1072. **Measure body sizes for resource timing.** Count the bytes before and after decoding instead of trusting `Content-Length`.
+1073. **Send Upgrade-Insecure-Requests to hosts without HSTS.** The check was the wrong way round.
+1074. **Abort a fetch when its signal belongs to another global.** Look for the fetch in the global that started it.
+1075. **Cancel a fetch when the page cancels its response body.** The network, or the service worker, can then stop sending it.
+1076. **Send the chunks of a streamed request body in order.** Each chunk had its own task, and one could overtake another.
+1077. **Let service workers read request bodies.** Split the body between the worker and a fallback to the network, and send requests with a body to workers again. [Measurements and remaining losses](notes/service-worker-streams-and-preload.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
