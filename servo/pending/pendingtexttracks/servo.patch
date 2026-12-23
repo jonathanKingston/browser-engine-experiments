@@ -1,0 +1,255 @@
+Subject: [PATCH] servo: Wait for text tracks before reporting future data
+
+diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+index 9a9dcd67a49d8e31e9efe33f147ec09fc1b9b801..c6be95aec8ee45d7a5a0d20ebb8565f437970031 100644
+--- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
++++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
+@@ -264,6 +264,12 @@ pub(crate) struct HTMLMediaElement {
+     media_controls_id: DomRefCell<Option<String>>,
+     /// <https://html.spec.whatwg.org/multipage/#did-perform-automatic-track-selection>
+     did_perform_automatic_track_selection: Cell<bool>,
++    /// <https://html.spec.whatwg.org/multipage/#list-of-pending-text-tracks>
++    pending_text_tracks: DomRefCell<Vec<Dom<TextTrack>>>,
++    /// The ready state that the media data allows but that
++    /// [the text tracks](https://html.spec.whatwg.org/multipage/#the-text-tracks-are-ready)
++    /// are not ready for yet.
++    ready_state_awaiting_text_tracks: Cell<Option<ReadyState>>,
+     /// <https://html.spec.whatwg.org/multipage/#pending-text-track-change-notification-flag>
+     pending_text_track_change_notification: Cell<bool>,
+     /// Used to track the
+@@ -436,6 +442,8 @@ impl HTMLMediaElement {
+             current_fetch_context: RefCell::new(None),
+             media_controls_id: DomRefCell::new(None),
+             did_perform_automatic_track_selection: Default::default(),
++            pending_text_tracks: Default::default(),
++            ready_state_awaiting_text_tracks: Default::default(),
+             pending_text_track_change_notification: Default::default(),
+             position_when_time_marches_on_ran: Default::default(),
+             newly_introduced_cues: Default::default(),
+@@ -994,6 +1002,18 @@ impl HTMLMediaElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#ready-states>
+     fn change_ready_state(&self, cx: &mut JSContext, ready_state: ReadyState) {
++        // > HAVE_FUTURE_DATA: Data for the immediate current playback position is available, as
++        // > well as enough data for the user agent to advance the current playback position in the
++        // > direction of playback [...], and the text tracks are ready.
++        let ready_state =
++            if ready_state > ReadyState::HaveCurrentData && !self.text_tracks_are_ready() {
++                self.ready_state_awaiting_text_tracks.set(Some(ready_state));
++                ReadyState::HaveCurrentData
++            } else {
++                self.ready_state_awaiting_text_tracks.set(None);
++                ready_state
++            };
++
+         let old_ready_state = self.ready_state.get();
+         let was_potentially_playing = self.is_potentially_playing();
+         self.ready_state.set(ready_state);
+@@ -1191,12 +1211,6 @@ impl HTMLMediaElement {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
+     fn resource_selection_algorithm_sync(&self, cx: &mut JSContext, base_url: ServoUrl) {
+-        // TODO Step 5. If the media element's blocked-on-parser flag is false, then populate the
+-        // list of pending text tracks.
+-        // FIXME(ferjm): Implement blocked_on_parser logic
+-        // https://html.spec.whatwg.org/multipage/#blocked-on-parser
+-        // FIXME(nox): Maybe populate the list of pending text tracks.
+-
+         enum Mode {
+             Object,
+             Attribute(String),
+@@ -1239,6 +1253,21 @@ impl HTMLMediaElement {
+             return;
+         };
+ 
++        // Step 5. If the media element's blocked-on-parser flag is false, then populate the list
++        // of pending text tracks.
++        //
++        // This comes after step 6, because only an element with a resource to load waits for them.
++        if !self.is_blocked_on_parser() {
++            // Not specced: the task that selects a default track, queued when the track was added,
++            // may not have run yet. Like Chromium, select it first so that the media element waits
++            // for it.
++            if !self.did_perform_automatic_track_selection.get() && self.has_text_tracks(cx.no_gc())
++            {
++                self.honor_user_preferences_for_automatic_text_track_selection(cx);
++            }
++            self.populate_the_list_of_pending_text_tracks(cx.no_gc());
++        }
++
+         // Step 7. Set the media element's networkState to NETWORK_LOADING.
+         self.network_state.set(NetworkState::Loading);
+ 
+@@ -3249,6 +3278,58 @@ impl HTMLMediaElement {
+             .get_flag(NodeFlags::IS_ON_STACK_OF_OPEN_ELEMENTS)
+     }
+ 
++    fn has_text_tracks(&self, no_gc: &NoGC) -> bool {
++        self.text_tracks_list
++            .get()
++            .is_some_and(|list| list.iter(no_gc).next().is_some())
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#populate-the-list-of-pending-text-tracks>
++    fn populate_the_list_of_pending_text_tracks(&self, no_gc: &NoGC) {
++        let Some(text_tracks_list) = self.text_tracks_list.get() else {
++            return;
++        };
++        // > When the user agent is required to populate the list of pending text tracks of a media
++        // > element, the user agent must add to the element's list of pending text tracks each text
++        // > track in the element's list of text tracks whose text track mode is not disabled and
++        // > whose text track readiness state is loading.
++        let mut pending_text_tracks = self.pending_text_tracks.safe_borrow_mut(no_gc);
++        for track in text_tracks_list.iter(no_gc) {
++            if track.Mode() != TextTrackMode::Disabled &&
++                track
++                    .associated_track()
++                    .is_some_and(|element| element.is_loading()) &&
++                !pending_text_tracks
++                    .iter()
++                    .any(|pending| **pending == **track)
++            {
++                pending_text_tracks.push(Dom::from_ref(&*track));
++            }
++        }
++    }
++
++    /// <https://html.spec.whatwg.org/multipage/#the-text-tracks-are-ready>
++    fn text_tracks_are_ready(&self) -> bool {
++        self.pending_text_tracks.borrow().is_empty() && !self.is_blocked_on_parser()
++    }
++
++    fn update_ready_state_if_text_tracks_are_ready(&self, cx: &mut JSContext) {
++        if self.text_tracks_are_ready() &&
++            let Some(ready_state) = self.ready_state_awaiting_text_tracks.take()
++        {
++            self.change_ready_state(cx, ready_state);
++        }
++    }
++
++    /// Called when the readiness state of `track` changes to loaded or failed to load, and when
++    /// the track leaves this element's list of text tracks.
++    pub(crate) fn remove_pending_text_track(&self, cx: &mut JSContext, track: &TextTrack) {
++        self.pending_text_tracks
++            .safe_borrow_mut(cx.no_gc())
++            .retain(|pending| **pending != *track);
++        self.update_ready_state_if_text_tracks_are_ready(cx);
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#honor-user-preferences-for-automatic-text-track-selection>
+     fn honor_user_preferences_for_automatic_text_track_selection(&self, cx: &mut JSContext) {
+         // Step 1. Perform automatic text track selection for subtitles and captions.
+@@ -3837,18 +3918,15 @@ impl VirtualMethods for HTMLMediaElement {
+         // > XML parser, the user agent must honor user preferences for automatic text track
+         // > selection, populate the list of pending text tracks, and set the element's
+         // > blocked-on-parser flag to false.
+-        // TODO: Populate the list of pending text tracks.
+         //
+         // Without any track there is nothing to select yet. Like Chromium, leave the
+         // did-perform-automatic-track-selection flag alone then, so that a default track which
+         // script appends later is still selected.
+-        let has_text_tracks = self
+-            .text_tracks_list
+-            .get()
+-            .is_some_and(|list| list.iter(cx.no_gc()).next().is_some());
+-        if has_text_tracks {
++        if self.has_text_tracks(cx.no_gc()) {
+             self.honor_user_preferences_for_automatic_text_track_selection(cx);
++            self.populate_the_list_of_pending_text_tracks(cx.no_gc());
+         }
++        self.update_ready_state_if_text_tracks_are_ready(cx);
+     }
+ 
+     /// <https://html.spec.whatwg.org/multipage/#playing-the-media-resource:remove-an-element-from-a-document>
+diff --git a/components/script/dom/html/embedded_content/htmltrackelement.rs b/components/script/dom/html/embedded_content/htmltrackelement.rs
+index 6033921768026cef22c6e3714a756117177ef764..4cd1481cc7a3163c5dd10aefa205b9e90cb9f77f 100644
+--- a/components/script/dom/html/embedded_content/htmltrackelement.rs
++++ b/components/script/dom/html/embedded_content/htmltrackelement.rs
+@@ -207,6 +207,22 @@ impl HTMLTrackElement {
+         self.track.as_unrooted(no_gc)
+     }
+ 
++    /// Whether the readiness state is loading, or will be when the running
++    /// [track processing model] reaches a stable state.
++    ///
++    /// [track processing model]: https://html.spec.whatwg.org/multipage/#start-the-track-processing-model
++    pub(crate) fn is_loading(&self) -> bool {
++        self.readiness_state.get() == TextTrackReadinessState::Loading ||
++            self.is_running_processing_model_algorithm.get()
++    }
++
++    /// The readiness state is final, so the parent media element need not wait any longer.
++    fn notify_ready(&self, cx: &mut JSContext) {
++        if let Some(track_list) = self.track.track_list() {
++            track_list.notify_media_element_that_track_is_ready(cx, &self.track);
++        }
++    }
++
+     fn is_hidden_or_showing(&self) -> bool {
+         matches!(
+             self.track.Mode(),
+@@ -242,6 +258,7 @@ impl HTMLTrackElement {
+             .queue(task!(failed_to_load: move |cx| {
+                 let track = this.root();
+                 track.readiness_state.set(TextTrackReadinessState::FailedToLoad);
++                track.notify_ready(cx);
+                 track.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+             }));
+     }
+@@ -468,11 +485,12 @@ pub(crate) enum TrackElementMicrotask {
+ 
+ impl MicrotaskRunnable for TrackElementMicrotask {
+     fn handler(&self, cx: &mut JSContext) {
+-        let _realm = match self {
++        let mut realm = match self {
+             TrackElementMicrotask::ProcessingModel { element, .. } => {
+                 enter_auto_realm(cx, &**element)
+             },
+         };
++        let cx = &mut realm;
+         match self {
+             // https://html.spec.whatwg.org/multipage/#start-the-track-processing-model
+             TrackElementMicrotask::ProcessingModel { element } => {
+@@ -483,6 +501,7 @@ impl MicrotaskRunnable for TrackElementMicrotask {
+                         element.last_successful_load.borrow().as_ref()
+                 {
+                     element.is_running_processing_model_algorithm.set(false);
++                    element.notify_ready(cx);
+                     return;
+                 }
+ 
+@@ -706,6 +725,7 @@ impl FetchResponseListener for HTMLTrackElementFetchListener {
+                         let track = track.root();
+                         *track.last_successful_load.borrow_mut() = Some(url);
+                         track.readiness_state.set(TextTrackReadinessState::Loaded);
++                        track.notify_ready(cx);
+                         track.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+                     }));
+             } else {
+diff --git a/components/script/dom/webvtt/texttracklist.rs b/components/script/dom/webvtt/texttracklist.rs
+index 7873fa4b903cef41e96736b8a6fd72881ba33656..3d2800687656cdbf74a31f6e8ececcded86c7e73 100644
+--- a/components/script/dom/webvtt/texttracklist.rs
++++ b/components/script/dom/webvtt/texttracklist.rs
+@@ -69,6 +69,14 @@ impl TextTrackList {
+         self.media_element.text_track_mode_changed(cx);
+     }
+ 
++    pub(crate) fn notify_media_element_that_track_is_ready(
++        &self,
++        cx: &mut JSContext,
++        track: &TextTrack,
++    ) {
++        self.media_element.remove_pending_text_track(cx, track);
++    }
++
+     pub(crate) fn add(&self, cx: &mut JSContext, track: &TextTrack) {
+         // We should only store the tracks created by `addTextTrack`
+         // since the iterator already traverses children of a media
+@@ -119,6 +127,7 @@ impl TextTrackList {
+         };
+         track.remove_track_list();
+         track.deactivate_cues(cx);
++        self.media_element.remove_pending_text_track(cx, track);
+ 
+         let this = Trusted::new(self);
+         let track = Trusted::new(track);
