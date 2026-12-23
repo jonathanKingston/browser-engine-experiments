@@ -1,0 +1,1 @@
+**Hide the errors of a function from a muted script.** Only errors during the first run of a cross-origin script were replaced with `Script error.`. One thrown later, such as in a listener, gave its message, file and position to the page.
