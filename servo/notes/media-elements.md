@@ -52,6 +52,28 @@ Three `permissions-policy-nested-header-policy-*` pages now time out instead of 
 - `trackselection`: an element that leaves the parser without tracks keeps its automatic selection. A default track that script adds later is still selected, as in Chromium.
 - `pendingtexttracks`: resource selection first selects default tracks that were added in the same task. Otherwise the element would not wait for them.
 
+## CPU cost of the position updates
+
+CPU use as a percentage of one core, with the interval set to 500 ms (before), 100 ms and 20 ms (this series). "Update threads" are the script, GstPlay and constellation threads, which handle the updates.
+
+| Page | Whole process: 500 | 100 | 20 | Update threads: 500 | 100 | 20 |
+|---|---:|---:|---:|---:|---:|---:|
+| One video | 19.5 | 19.7 | 20.6 | 1.4 | 1.7 | 2.5 |
+| Six videos | 61.6 | 62.0 | 67.6 | 3.5 | 4.5 | 8.6 |
+| One video, 1,000 cues | 20.1 | 20.6 | 22.3 | 1.5 | 1.9 | 3.2 |
+| Six videos, 1,000 cues each | 62.2 | 60.2 | 67.2 | 3.9 | 5.1 | 9.9 |
+| One paused video | 0.9 | 0.8 | 0.9 | 0.0 | 0.0 | 0.0 |
+| One video, background tab | 12.6 | 12.8 | 13.7 | 1.2 | 1.5 | 2.6 |
+| Six videos, background tab | 34.1 | 36.5 | 41.8 | 3.0 | 4.0 | 7.8 |
+
+Each figure is the mean of four 10-second samples. Whole-process figures vary by several points between runs, so small differences there are noise. The update threads vary by about one point.
+
+- **20 ms costs about 1% of a core for each playing video**, also in a background tab. A paused video costs nothing.
+- **100 ms costs about 0.2 to 0.3% of a core for each video.** It keeps the page gains: in three rounds of 213 cue and playback pages, only `track-cues-add-new-track.html` needed less than 500 ms, and it passed every time at 100, 50 and 20 ms.
+- The price of 100 ms is that a cue can start or end up to 100 ms late. The HTML specification suggests 20 ms.
+
+One test binary read the interval from an environment variable, so nothing else differed. It was a headless build at optimization level 1 with software rendering, on a 2.30 GHz Xeon with four cores. The videos were `movie_300.webm`, muted. Power use and wakeups were not measured.
+
 ## Pages that still fail with GStreamer
 
 `event_order_loadedmetadata_loadeddata.html` and `audio-loading-lazy-in-scroller.html` hit the random crash in the saved run. Each passed 8 of 8 repeats. These three fail every time:
@@ -68,5 +90,4 @@ Three `permissions-policy-nested-header-policy-*` pages now time out instead of 
 - `preload=none` still loads. `resource_fetch_algorithm` checks the "can autoplay" flag, which starts out true, and not the `autoplay` attribute.
 - Changing the text of a cue that is on screen does not redraw it. The unpatched build does the same.
 - GStreamer builds, patched or not, sometimes crash when a page replaces or closes a player. A page that loads five videos in a row crashed in 2 of 16 runs of the unpatched build. The fault is in `gst_element_change_state`, on GStreamer's own thread. `GStreamerPlayer::drop` already works around one GstPlay lifetime bug. Twenty rounds of 141 short pages (2,820 loads per build) crashed 49 times before these stages, 38 times after `indexedsetter` and 32 times after `mediaduration`.
-- `positioninterval` sends 50 position updates a second for each playing element, instead of two. The CPU cost was not measured.
 - macOS, OpenHarmony and Android were not tested. Neither was the HTTP/3 server.
