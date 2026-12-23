@@ -4,6 +4,8 @@ These entries follow `brokenbody`, stage 1125. They cover which clients a servic
 
 ## Where the patches differ from the specifications
 
+`compatworkers` adds a preference that turns off each of the first three. [All such preferences](specification-differences.md) are in one list.
+
 The Fetch, HTML and Service Worker specifications could not be reached while writing these. Steps are quoted from comments already in Servo or written from memory, so check them before sending anything upstream.
 
 * `workercsperror` rejects `register()` with a `SecurityError`. The specification treats a script blocked by Content Security Policy as a network error, which gives a `TypeError`.
