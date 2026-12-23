@@ -72,7 +72,7 @@ Closing that needs a separate channel for each content process, with the sites i
 
 ## Limits
 
-- `SameSite` is not enforced. A cookie with `SameSite=Lax` that also has `Partitioned` is stored from a third-party frame.
+- Until `samesitecookies` lands, `SameSite` is not enforced, so a cookie with both `SameSite=Lax` and `Partitioned` is stored from a third-party frame. [That entry](samesite-cookies.md) refuses it.
 - The HTTP cache is not partitioned by this, and HTTP authentication is still sent.
 - The limit of 10 KiB for each partition that the `Partitioned` draft suggests is missing.
 - `cookieEnabled` stays true in a third-party frame, because partitioned cookies work there.
