@@ -78,18 +78,23 @@ class LatestTests(unittest.TestCase):
             return {"/" + test: {"s": "P" if passed else "F", "c": [0, 0]} for test, passed in passes.items()}
 
         with (tempfile.TemporaryDirectory() as directory, patch.object(servo_latest, "fetch", fetch),
-              patch.object(servo_latest, "reference", lambda: (inventory, {}))):
+              patch.object(servo_latest, "reference", lambda: (inventory, {})),
+              patch.object(servo_latest, "targets", lambda browsers: ({"learned", "new", "gone"}, set()))):
             path = Path(directory) / "history.json.xz"
             servo_latest.save_history(datetime(2026, 12, 23, 12, tzinfo=timezone.utc), path)
-            history = servo_latest.history({"always", "new"}, path)
+            history = servo_latest.history({"always", "learned", "new"}, {"learned", "new", "gone"}, path)
             with patch.dict(servo_latest.PINS, reference_sha256="other"), self.assertRaises(ValueError):
-                servo_latest.history(set(), path)
+                servo_latest.history(set(), set(), path)
         # The URL that joined during the year is left out, though our own run and the newest ones pass it.
-        self.assertEqual((history["urls"], history["local"]), (2, 1))
+        self.assertEqual((history["urls"], history["local"]), (2, 2))
+        # One of the shared URLs is in the priority set, and each run is counted on it too.
+        self.assertEqual(history["priority"], {"urls": 1, "local": 1})
         runs = {product: [run for run in history["runs"] if run["product"] == product] for product in servo_latest.YEAR}
         self.assertEqual([run["date"] for run in runs["servo"]][::6], ["2025-12-28", "2026-06-26", "2026-12-23"])
         self.assertEqual([run["passed"] for run in runs["chrome"]], [2] * 13)
         self.assertEqual([run["passed"] for run in runs["servo"]], [1] * 12 + [2])
+        self.assertEqual([run["priority"] for run in runs["chrome"]], [1] * 13)
+        self.assertEqual([run["priority"] for run in runs["servo"]], [0] * 12 + [1])
 
     def test_covers_every_browser_on_the_page(self):
         self.assertEqual(set(servo_latest.CHANNELS), {*PRODUCTS, "servo"})
