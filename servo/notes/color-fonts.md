@@ -42,7 +42,7 @@ macOS and Windows are not tested. The new code is turned off there, because WebR
 | Build glyphs from display list items | Needs clips in the shape of a glyph, sweep and two-circle gradients, and `src-in` and similar modes, none of which WebRender has | Sharp at every scale, but each glyph would need several offscreen surfaces per frame |
 | Let WebRender's glyph rasterizer paint them | A patched WebRender crate, and a way to send it the palette | The palette would become part of the glyph cache key. Another crate to carry |
 
-`components/fonts/color_glyph_painter.rs` paints with `vello_cpu`, the rasterizer that canvas already uses. It does not use `glifo`, which canvas uses on top of that, because `glifo` ignores palettes and panics on a palette index out of range.
+`components/fonts/color_glyph_painter.rs` paints with `vello_cpu`, the rasterizer that canvas already uses. It does not use `glifo`, which canvas uses on top of that, because `glifo` ignored palettes and panicked on a palette index out of range when this was written. `canvasfontpalette` and `canvaspalette` have since fixed those.
 
 `components/layout/display_list/color_glyph_images.rs` keeps the images. An image is found by font, glyph, size, orientation, palette and, if the glyph uses it, text color. The font includes its variation settings. An image goes away once two display lists in a row do not use it.
 
@@ -191,7 +191,7 @@ The checks that matter for version 1 are outside of WPT. After 60 random sequenc
 
 ## Canvas text
 
-`canvasfontpalette` draws canvas text with the `font-palette` of the `<canvas>` element, for both versions of `COLR`. It needs `fontpalette` and `canvasglyphalpha`.
+`canvasfontpalette` draws canvas text with the `font-palette` of the `<canvas>` element, for both versions of `COLR`. It needs `canvasglyphalpha`, and `fonttech`, which brings in `fontpalette` and `colrpaint`.
 
 | Case | Palette |
 |---|---|
@@ -238,12 +238,16 @@ In multiprocess mode, which is off by default, every call sends a copy of the pa
 
 A canvas without a palette paints the same pixels as before. In 1,800 random changes to rules, elements and fonts, each canvas matched a new one in the same state.
 
-The saved pair runs 4,874 pages: all of `html/canvas` and `css-fonts`, and pages for color fonts, emoji and text. No page result changes, and none was expected to, because WPT has no page for palettes in canvas text. The assertions in `at-font-face-font-matching.html` moved as they do on every run. An earlier run of the build without the patch differed from this pair on two more pages, and both were noise:
+The WPT pair runs 4,874 pages: all of `html/canvas` and `css-fonts`, and pages for color fonts, emoji and text. No page result changes in the saved pair, and none was expected to, because WPT has no page for palettes in canvas text. The list ran twice without the patch and four times with it. The saved pair is the last run of each. These pages moved between runs:
 
-| Page | Earlier run | Saved pair | Eight more runs of each build |
+| Page | Without | With | Why |
 |---|---|---|---|
-| `font-feature-settings-descriptor-01.html` | Failed | Passes in both | Always passes |
-| `createImageBitmap-resolves-in-task.any.html` | Stopped after 34 assertions | Stops before reporting any, in both | 34 assertions in 15 runs. None in one, without the patch |
+| `font-feature-settings-descriptor-01.html` | Passed 2 of 2 | Passed 1 of 4 | A race in Servo, explained below |
+| `createImageBitmap-drawImage.html` | Reported its assertions in 2 of 2 | In 0 of 4 | Noise. In 12 more runs of each build, it reported them in 6 without the patch and 9 with it |
+| Three more `createImageBitmap` pages | Each stopped early once | Never | The same |
+| `at-font-face-font-matching.html` | Varies | Varies | Changes on every run, as before |
+
+`font-feature-settings-descriptor-01.html` has two `@font-face` rules with the same URL, and only one sets `font-feature-settings`. Servo keeps one font for both, and the rule that is used first decides its features. The rules are added one at a time once the file has loaded, so a layout in between creates the font from the wrong one. The key of that cache and that loop are the same in unpatched Servo. The page also failed with the same pixels in a build without this entry and `colrpaint`. A page that uses the rules in the other order fails every time, with or without the patch. It is not fixed here.
 
 macOS and Windows are not tested. Nothing in this entry is turned off there.
 
