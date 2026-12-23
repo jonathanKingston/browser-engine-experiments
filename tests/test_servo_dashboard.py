@@ -1,3 +1,4 @@
+from collections import Counter
 import csv
 from pathlib import Path
 import json
@@ -6,8 +7,11 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_dashboard import build, burndown, by_age, estimate, first_added, priority_changes, run_summary, write
+from servo_dashboard import (
+    READINESS, build, burndown, by_age, estimate, first_added, priority_changes, readiness, run_summary, write,
+)
 from servo_score import DATA, PINS, PRODUCTS, RESULTS
+from setup import ROOT
 
 
 def table(name, start):
@@ -66,6 +70,22 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(old["points"], [{"name": "base", "stage": 0, "css": 1, "other": 1},
                                          {"name": "next", "stage": 5, "css": 0, "other": 1}])
 
+    def test_readiness_adds_up_directories_and_leaves_gaps_empty(self):
+        modules = {"wasm": Counter(urls=4, latest=2, chrome=3, firefox=4, safari=1)}
+        areas = {"css/css-text": Counter(urls=6, latest=5, chrome=6, firefox=2, safari=1)}
+        checks = [{"name": "Sum", "directories": ["wasm", "css/css-text"], "link": "servo/acid3.md"},
+                  {"name": "Measure", "measure": "crashes"},
+                  {"name": "Gap", "state": "running", "link": "https://example.com/"}]
+        summed, measured, gap = readiness([{"name": "Group", "checks": checks}], {"crashes": {"count": 1}},
+                                          modules, areas)[0]["checks"]
+        self.assertEqual([summed[key] for key in ("passed", "urls", "best")], [7, 10, "chrome"])
+        self.assertEqual(summed["browsers"], {"chrome": 9, "firefox": 6, "safari": 2})
+        self.assertEqual(summed["link"].split("/blob/main/")[1], "servo/acid3.md")
+        self.assertEqual(measured, {"name": "Measure", "count": 1})
+        self.assertEqual(gap, checks[2])
+        with self.assertRaisesRegex(ValueError, "wasn"):
+            readiness([{"name": "Group", "checks": [{"name": "Typo", "directories": ["wasn"]}]}], {}, modules, areas)
+
     def test_saved_results_add_up(self):
         data = build()
         latest = data["runs"][-1]
@@ -104,6 +124,19 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn(None, [p["pair"] for p in data["patch_list"]])
         pending = [row for row in data["focused"] if row["from"] > latest["stage"]]
         self.assertEqual(data["pending"]["gains"], sum(row["gains"] for row in pending))
+        # Every readiness check says how other browsers track it. A share has pages behind it.
+        checks = [check for group in data["readiness"] for check in group["checks"]]
+        self.assertEqual(len({check["name"] for check in checks}), len(checks))
+        self.assertEqual([checks[0][key] for key in ("passed", "urls")], [latest["priority"], totals["priority"]])
+        for check in checks:
+            self.assertTrue(check["others"])
+            self.assertIn(check.get("state"), (None, "running"))
+            if "urls" in check:
+                self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
+        for group in json.loads(READINESS.read_text()):
+            for check in group["checks"]:
+                if not check.get("link", "https://").startswith("https://"):
+                    self.assertTrue((ROOT / check["link"]).exists(), check["link"])
 
         # The same figures appear in the saved tables.
         with (RESULTS / "areas.csv").open() as stream:
