@@ -8,11 +8,31 @@ import sys
 import tempfile
 
 TEST_TYPES = ["testharness", "reftest", "crashtest", "wdspec", "test262"]
+WPT_PREFS = "resources/wpt-prefs.json"
+
+
+def stage_prefs(out, stage, source):
+    """Write the WPT preferences from this stage's own tree.
+
+    Servo panics on a preference it does not know, so an earlier build can't
+    read the file from a later stage's checkout.
+    """
+    # servo_acid3.py points Git at the WPT checkout through the environment.
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("GIT_DIR", "GIT_WORK_TREE")}
+    shown = subprocess.run(["git", "show", f"{source}:{WPT_PREFS}"], cwd=out / "servo",
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if shown.returncode:
+        # An archived pin replays different trees, so use its checkout.
+        return out / "servo" / WPT_PREFS
+    prefs = out / f"wpt-prefs-{stage}.json"
+    prefs.write_bytes(shown.stdout)
+    return prefs
 
 
 def main():
     # wptrunner workers put a different setup.py on sys.path.
-    from servo_score import PINS
+    from servo_score import PINS, source_pins
     from setup import check_wpt
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -41,6 +61,7 @@ def main():
         parser.error(f"Build {args.stage} first")
     if args.report.exists():
         parser.error(f"Report already exists at {args.report}")
+    prefs = stage_prefs(out, args.stage, source_pins()[args.stage]["servo"])
     meta = out / "meta"
     meta.mkdir(exist_ok=True)
     certs = wpt / "tools/certs"
@@ -67,7 +88,7 @@ def main():
     options += ["--manifest-update" if not (meta / "MANIFEST.json").exists()
                 else "--no-manifest-update", "--test-types", *TEST_TYPES, "--"]
 
-    # Match ./mach test-wpt's resource lookup while using the external WPT pin.
+    # Run from Servo, as ./mach test-wpt does, while using the external WPT pin.
     os.chdir(engine)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < 8192:
@@ -79,6 +100,7 @@ def main():
     import localpaths  # Registers this WPT checkout's Python packages.
     sys.path.insert(0, str(wpt))
     from wptrunner import wptrunner, wpttest
+    from wptrunner.browsers import servo
     run_info = wpttest.get_run_info
 
     def pinned_run_info(*args, **kwargs):
@@ -88,6 +110,7 @@ def main():
         return info
 
     wpttest.get_run_info = pinned_run_info
+    servo.ServoBrowser.find_wpt_prefs = lambda self, logger: str(prefs)
     with tempfile.TemporaryDirectory() as downloads:
         # Builds with this option save the downloads of tests, by default in the user's folder.
         usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
