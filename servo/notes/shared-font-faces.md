@@ -28,7 +28,7 @@ The cache key now also has the feature and variation settings, and the weight an
 
 - [`shared-font-faces.html`](../bench/shared-font-faces.html) passes all 64 checks in Chromium and in the patched build, also in multiprocess mode. Unpatched Servo and the stage before fail the same 23.
 - 800 random changes to rules that share files all looked the same as a new document with the same rules. The stage before went wrong in 16 of 150.
-- For 200 rules with different features and one file, layout and restyling are not slower. This was measured before the weight and style were left out of the key where they change nothing, which can only lower the number of fonts. Peak memory grew from 376 to 388 MB, for 200 fonts instead of one at each size. Pages without such rules did not change measurably.
+- For an earlier version of the patch and 200 rules with different features and one file, layout and restyling are not slower. This was measured before the weight and style were left out of the key where they change nothing, which can only lower the number of fonts. Peak memory grew from 376 to 388 MB, for 200 fonts instead of one at each size. Pages without such rules did not change measurably.
 
 WPT ran twice on each build, over 5,538 pages for fonts, font loading, text, writing modes and canvas text:
 
@@ -37,13 +37,10 @@ WPT ran twice on each build, over 5,538 pages for fonts, font loading, text, wri
 | `css/css-fonts/alternates-order.html` | Failed | Passes |
 | `css/css-fonts/font-feature-resolution-001.html` | Failed | Passes |
 | `css/css-fonts/font-feature-resolution-002.html` | Failed | Passes |
-| `css/css-fonts/font-feature-settings-descriptor-01.html` | Failed 1 of 2 | Passes |
 
-The last one is a race. Layout can run after the first rule is added and before the second, and then the wrong rule made the font.
+`css/css-fonts/font-feature-settings-descriptor-01.html` passed in all of these runs, but it failed now and then before. That is a race. Layout can run after the first rule is added and before the second, and then the wrong rule made the font.
 
-Three more pages failed in one of the two runs after the patch. Repeated alone, each also fails now and then on the stage before: `text-box-trim-initial-letter-start-001.html` in 4 of 33 runs before and 3 of 33 after, with the same picture.
-
-No other page or assertion was lost, except in `css/css-fonts/variations/at-font-face-font-matching.html`, which changes on every run. It stops waiting as soon as any of its fonts has loaded. In 30 runs alone it passed 98.2 assertions on average before and 97.9 after, with a standard deviation of 1.3.
+No other page changed, except `css/css-fonts/variations/at-font-face-font-matching.html`. It stops waiting as soon as any of its fonts has loaded, so its results vary from run to run. Two of its assertions failed in one run before, and two others in one run after. The saved comparison is from the first pair and shows the last two as losses. In 20 more runs of each build alone, it passed 97.85 of 107 assertions on average before and 97.80 after, with standard deviations of 1.35 and 1.74. The same seven failed every time.
 
 ## Limits
 
