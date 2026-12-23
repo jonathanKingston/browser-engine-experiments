@@ -1985,6 +1985,20 @@ Fix a report by borrowing the value, rooting it or marking its type as traced. A
 | `NavigateEvent::Constructor` | Nothing allocates before the event is boxed and reflected. |
 | `advance_svg_animations` | Its `NoGC` token rules out a collection while the previous sample is held. |
 | `EmbeddedImageContext` | It holds a `Trusted` element, which keeps the element alive. |
+### Borrows held across a collection
+
+Tracing borrows every traced `DomRefCell` and `RefCell`, so a `borrow_mut()` guard that is still alive when a call collects panics. That needs a collection at exactly that point, which a test run seldom gives, and the lint does not look for it. [servo#51038](https://github.com/servo/servo/issues/51038) is an example: the guard in `if let Some(id) = cell.borrow_mut().take() { … }` lasts for the whole body. `safe_borrow_mut()` makes the compiler reject these. List the plain `borrow_mut()` calls that are left when a patch touches `components/script`:
+
+```sh
+python3 scripts/servo_borrows.py --out "$out"
+```
+
+It prints the guards that the series adds and that stay alive across a call given the context. Each line has the place, what keeps the guard alive, whether the field is traced, and the call with its line. A `block` guard is in the head of an `if let`, `while let`, `match` or `for`. An `argument` guard lasts while the rest of its statement is evaluated. A `binding` guard is held by a `let` until its block ends or it is dropped. A `?` after the call means no function of that name takes `&mut JSContext`. An `untraced` field is marked `#[no_trace]`, so only a call that borrows it again can panic.
+
+`--pin` also lists what the pin already has. `--blocks` adds guards held for a whole block that passes no context on, which can still be borrowed again from inside. `--tree DIR` lists everything in another Servo checkout. The script reads the source as text and knows functions only by name, so read each line it prints.
+
+At stage 1289 it lists 12 guards, 11 of them the pin's. Four of those are traced and held across a call that can collect, the one in the issue among them. The series adds `FinishNavigation::handler` in `navprecommit`, whose cell is untraced, and `precommitborrow` takes the value out first.
+
 ### Park and land stages
 
 Pull requests that append to `pins.json`, this list and `focused.md` conflict with each other. Build and measure a stage as above, then park it:
@@ -2100,6 +2114,8 @@ A chart beside the other browsers follows each of them over a year, with our lat
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
+
+The known security advisories for the crates in Servo's `Cargo.lock` are in `results/advisories.json`, for the newest stage and for unpatched Servo. The dashboard doesn't read them yet. `python3 scripts/servo_advisories.py --cargo-audit PATH --save` counts them again. [The note](notes/dependency-advisories.md) lists them and says what the count leaves out.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 

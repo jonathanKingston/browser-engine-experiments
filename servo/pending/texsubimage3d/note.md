@@ -1,0 +1,1 @@
+**Add texSubImage3D from an array.** Check the region against the existing image, and the array, its offset and the unpack layout before reading. Results are in [the WebGL 3D texture note](notes/webgl-3d-textures.md). Drop when upstream Servo implements it.
