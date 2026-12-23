@@ -13,7 +13,7 @@ The three preferences are off by default and on in Servo's experimental configur
 
 ## Results
 
-The [saved comparison](../pending/eventtiming/focused.json.gz) runs 3,791 pages on `svgimagesize` and on `eventtiming`. They include the scheduler, performance timeline, pointer, keyboard, selection, editing and form pages. Passing pages go from 2,397 to 2,493. That is 96 gained and none lost. Passing assertions go from 73,135 to 73,314, none lost. No page newly crashes. Both sides are release builds on Linux x86_64. The machine has no IPv6, so both ran without the WebTransport server.
+The [saved comparison](../results/focused/eventtiming.json.gz) runs 3,791 pages on `svgimagesize` and on `eventtiming`. They include the scheduler, performance timeline, pointer, keyboard, selection, editing and form pages. Passing pages go from 2,397 to 2,493. That is 96 gained and none lost. Passing assertions go from 73,135 to 73,314, none lost. No page newly crashes. Both sides are release builds on Linux x86_64. The machine has no IPv6, so both ran without the WebTransport server.
 
 | Pages | Before | After |
 |---|---:|---:|

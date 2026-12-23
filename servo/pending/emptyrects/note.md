@@ -1,1 +1,0 @@
-**Return the first of several empty rectangles.** `getBoundingClientRect()` on an element or a range used the last one when all of them had no area, such as for an inline box that only contains a block.

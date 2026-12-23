@@ -1,1 +1,0 @@
-**Animate font palettes.** Interpolate `font-palette` to a `palette-mix()` in animations and transitions, instead of switching halfway. Each frame only repaints. Drop when upstream Servo supports it. [How it works, results and limits](notes/color-fonts.md).

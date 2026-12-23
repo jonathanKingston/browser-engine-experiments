@@ -1,1 +1,0 @@
-**Decide on fullscreen when a frame's document is created.** The `allow` and `allowfullscreen` attributes of an iframe apply, and frames of the same origin need neither. `Permissions-Policy` headers and other features are still ignored.

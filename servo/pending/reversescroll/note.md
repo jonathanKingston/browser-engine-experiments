@@ -1,1 +1,0 @@
-**Scroll reversed flex containers from their start.** The overflow of `row-reverse`, `column-reverse` and `wrap-reverse` containers extends the other way, so scroll positions there are negative. Sticky boxes use the start of the scrollable area as their limit.

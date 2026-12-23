@@ -44,7 +44,7 @@ Where to look first:
 
 ## A suite that no longer finishes
 
-`React-Stockcharts-SVG` finishes in unpatched Servo and in Chromium, and times out with the series. Stage 419, `svgfactory`, adds `createSVGPoint`. The charting library takes that as a sign that `getScreenCTM` exists too. The pending entry [`svgctm`](../pending/svgctm) adds it. The suite is left out of the figures above.
+`React-Stockcharts-SVG` finishes in unpatched Servo and in Chromium, and times out with the series. Stage 419, `svgfactory`, adds `createSVGPoint`. The charting library takes that as a sign that `getScreenCTM` exists too. The pending entry [`svgctm`](../patches/svgctm.patch) adds it. The suite is left out of the figures above.
 
 ## How it was measured
 

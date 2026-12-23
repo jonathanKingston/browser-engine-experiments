@@ -1,1 +1,0 @@
-**Trust a click that the user's own action causes.** Pressing Enter on a link or clicking a label fired a `click` that was not trusted. The click now takes its trust and pointer from the event that caused it.

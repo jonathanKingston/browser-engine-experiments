@@ -1,1 +1,0 @@
-**Add `lang` and inherited direction to canvas text.** Text uses the language and direction of the canvas element, also after a transfer to a worker. [Causes and measurements](notes/headers-modules-and-canvases.md).

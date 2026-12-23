@@ -1,1 +1,0 @@
-**Add a preference for the min-content size of single-line flex containers.** Turn off `compat_flex_min_content_enabled` to use the ideal algorithm of the specification. Drop this together with `flexmincontent`.

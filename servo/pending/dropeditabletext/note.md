@@ -1,1 +1,0 @@
-**Drop text in editable content.** Text moves inside a document and is copied with Ctrl or from content that is not editable. `beforeinput` can cancel each step. [Plan, results and limits](notes/drag-and-drop.md#dropping-into-editable-content).

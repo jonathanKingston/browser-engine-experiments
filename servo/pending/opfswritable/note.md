@@ -1,1 +1,0 @@
-**Add FileSystemFileHandle.createWritable().** Writes go to a copy that replaces the contents when the stream closes. Writers share a lock that blocks removal and `createSyncAccessHandle()`, and writes count towards the quota of the origin.

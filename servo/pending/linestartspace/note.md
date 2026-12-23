@@ -1,1 +1,0 @@
-**Remove spaces at the start of a line before shaping.** Servo shaped a collapsible space together with the text after it and removed it later. A font with a legacy `kern` table can move the first letter for that pair, so the text ended up a fraction of a pixel away from the same text without the space. See [the counts](notes/css2-focus.md).

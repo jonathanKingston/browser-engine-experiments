@@ -1,1 +1,0 @@
-**Give buttons square corners.** Other browsers only round the corners of the native button, so a button with an author background and no border fills its whole box there. Our stylesheet kept a radius of 2px.

@@ -1,1 +1,0 @@
-**Resolve percentage heights in cells against the final row.** Lay out a cell again when its contents depend on its height and the cell or its table has a definite height. An empty input that fills a cell this way now also covers the line height of the cell, so one assertion of `percentage-sizing-of-table-cell-children` changes.

@@ -1,1 +1,0 @@
-**Wait for modules that use top-level await.** A module script whose evaluation was still pending reported an uncaught exception of `undefined`. Report the reason only if the evaluation promise is rejected.

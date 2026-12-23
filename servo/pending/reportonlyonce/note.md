@@ -1,1 +1,0 @@
-**Report a violation of a report-only policy once.** The policy is checked again when the response arrives, which now only reports a response from another URL, such as one from a service worker. That check also uses the redirected request, so an enforced policy with a path no longer blocks a redirect that it allows ([more](notes/report-only-policies.md)).

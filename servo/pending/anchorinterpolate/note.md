@@ -1,1 +1,0 @@
-**Interpolate anchor functions.** Animations and transitions between insets, margins and sizes that use `anchor()` or `anchor-size()` no longer jump. The endpoints become a `calc()` mix that layout resolves, so each frame uses the current anchor.

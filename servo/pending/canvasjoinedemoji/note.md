@@ -1,1 +1,0 @@
-**Keep emoji sequences together in canvas text.** A family, a flag with a joiner, or a keycap was split into its parts. The joiner, keycap and tag characters now stay in the text run of the emoji before them, as in page text. See [the notes](notes/canvas-emoji.md).

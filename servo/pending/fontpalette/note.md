@@ -1,1 +1,0 @@
-**Support font palettes.** Turn on `font-palette` and `@font-palette-values` in Stylo, add `CSSFontPaletteValuesRule` and paint layered glyphs with the selected palette. Changing a rule from script repaints the text without layout. `palette-mix()` is not included. Drop when upstream Servo supports font palettes. [How it works, results and limits](notes/color-fonts.md).

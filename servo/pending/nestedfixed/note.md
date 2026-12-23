@@ -1,1 +1,0 @@
-**Lay out positioned boxes in tree order.** A fixed box inside another one was laid out after its parent's later siblings, and right-to-left lines reversed the order, so these couldn't use its anchors. Fixed boxes that use an anchor themselves still wait.

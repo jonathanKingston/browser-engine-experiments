@@ -1,1 +1,0 @@
-**Keep a file system for each storage key.** The client storage thread stores the tree of files and directories in SQLite and names the contents on disk with generated ids, so no name from script becomes part of a path. Nothing uses it before `opfsdirectories`.

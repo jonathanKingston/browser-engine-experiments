@@ -1,1 +1,0 @@
-**Draw one marker for each path command.** Closing a subpath adds a vertex, as does each repeated `Z` and a final `M`. The joints of the curves that make up an arc are not vertices, and neither is the move implied by a command after `Z`. Basic shapes keep a vertex at the end of each segment. Drop when resvg reads vertices from the path data.

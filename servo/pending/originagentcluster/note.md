@@ -1,1 +1,0 @@
-**Key agent clusters by origin when a page asks for it.** `Origin-Agent-Cluster: ?1` and `window.originAgentCluster` were missing. `document.domain` then has no effect and modules stay within the origin, but the page keeps its script thread. [Causes and measurements](notes/origin-keyed-agent-clusters.md).

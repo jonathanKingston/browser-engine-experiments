@@ -1,1 +1,0 @@
-**Add `window.find()`.** It selects the next match and scrolls to it. Hidden and inert text does not match. No specification defines it, so [the notes](notes/idle-find-event-timing.md#windowfind) compare browsers.

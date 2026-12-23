@@ -1,1 +1,0 @@
-**Add clearance next to a float whose position isn’t settled yet.** Without clearance, the top margin of the element can collapse with that of its parent and also move the float down. The element is then never past the float, so it needs clearance even if its hypothetical position suggests otherwise.

@@ -1,1 +1,0 @@
-**Put a leading float at the top of its line.** When no break is allowed between a float and the text after it, Servo treated the float as following that text. A float that didn’t fit beside the text then went below the line. Check whether any content of the line comes before the float instead.

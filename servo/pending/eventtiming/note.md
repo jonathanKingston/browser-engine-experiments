@@ -1,1 +1,0 @@
-**Add Event Timing.** Observers can get `event` and `first-input` entries, with durations rounded to 8 ms. `performance` also counts events and interactions. See [the notes](notes/idle-find-event-timing.md).

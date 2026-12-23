@@ -1,1 +1,0 @@
-**Smooth emoji that canvas text draws small.** The image of an emoji is 136 pixels wide, and drawing it at a usual text size skipped most of its pixels. Its size is now halved as often as possible first, averaging the pixels. Drop when Vello samples shrunken images smoothly. See [the notes](notes/canvas-emoji.md).

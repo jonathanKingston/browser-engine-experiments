@@ -1,1 +1,0 @@
-**Lay out `::backdrop` with its element.** The backdrop is next to its element in the top layer. When a dialog or popover changed, a layout that started there gave the backdrop its new style but did not lay it out. A change to the backdrop alone still waits for the next layout, because Stylo reports no damage for it.
