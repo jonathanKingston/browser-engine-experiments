@@ -1,0 +1,1 @@
+**Resolve a redirect from a service worker against its own URL.** A worker can answer a navigation with a redirect that it got from another URL. `Location` was resolved against the URL of the navigation.

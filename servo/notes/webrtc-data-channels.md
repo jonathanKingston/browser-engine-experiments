@@ -216,7 +216,7 @@ These pages failed with `rtc`, libwebrtc or both, and stay as they are:
 ## Known gaps
 
 * **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. The pending stages in [Media capture](media-capture.md) add a separate preference and a permission check.
-* **GStreamer builds are untested.** At this pin Servo already connects the GStreamer media backend to `components/webrtc`, so it uses `rtc` and hides local addresses, too. Nothing uses its older `webrtcbin` controller. The stages were compiled with GStreamer up to `rtcdatachannels`, but no test ran.
+* **GStreamer builds behave the same**, apart from media capture. They use `rtc` and hide local addresses, too. See [the comparison](webrtc-gstreamer.md), which also covers the older `webrtcbin` controller that nothing uses. No GStreamer build has connected to another browser.
 * The connection allowlist has no effect on WebRTC.
 * There are no tracks or transceivers.
 * There are no STUN and TURN servers. Peers that cannot reach each other directly do not connect.

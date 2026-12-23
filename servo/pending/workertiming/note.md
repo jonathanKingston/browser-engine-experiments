@@ -1,0 +1,1 @@
+**Start the fetch after the service worker in resource timing.** `workerStart` came after `fetchStart`, and was 0 if the worker left the request to the network. The connection and response times were missing.
