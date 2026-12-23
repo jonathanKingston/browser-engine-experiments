@@ -24,11 +24,16 @@ The cache key now also has the feature and variation settings, and the weight an
 
 `@font-feature-values` depends only on the family, so it is not in the key. Layout looks for the first family in the style that has the font for the character. If one piece of text uses two such families that share a font, the first one decides.
 
+## `calc()` in the descriptor
+
+The parser accepts `calc()` in `font-variation-settings` if it can resolve it, but Servo then read only plain numbers and stopped with an error. Before the patch this happened with variable fonts. The key reads the value for every font, so the patch resolves `calc()` there. NaN becomes 0 and infinity the largest number, so a key always equals itself. 3,000 lookups with NaN, infinity or -0 use as much memory as without the descriptor, while 3,000 different values add about 75 MB. Weights and styles are stored as whole numbers.
+
 ## Checks
 
 - [`shared-font-faces.html`](../bench/shared-font-faces.html) passes all 64 checks in Chromium and in the patched build, also in multiprocess mode. Unpatched Servo and the stage before fail the same 23.
 - 800 random changes to rules that share files all looked the same as a new document with the same rules. The stage before went wrong in 16 of 150.
-- For an earlier version of the patch and 200 rules with different features and one file, layout and restyling are not slower. This was measured before the weight and style were left out of the key where they change nothing, which can only lower the number of fonts. Peak memory grew from 376 to 388 MB, for 200 fonts instead of one at each size. Pages without such rules did not change measurably.
+- For 200 rules with different features and one file, layout and restyling are not slower: a median of 90 ms after and 99 ms before for a new layout of 4,000 lines. Peak memory grew from 368 to 376 MB, for 200 fonts instead of one at each size. Without web fonts, layout took 75 ms after and 74 ms before, with the same peak. These are from five runs of each build.
+- [`font-face-calc.html`](../bench/font-face-calc.html) passes all 10 checks in Chromium and in the patched build.
 
 WPT ran twice on each build, over 5,538 pages for fonts, font loading, text, writing modes and canvas text:
 
@@ -40,7 +45,7 @@ WPT ran twice on each build, over 5,538 pages for fonts, font loading, text, wri
 
 `css/css-fonts/font-feature-settings-descriptor-01.html` passed in all of these runs, but it failed now and then before. That is a race. Layout can run after the first rule is added and before the second, and then the wrong rule made the font.
 
-No other page changed, except `css/css-fonts/variations/at-font-face-font-matching.html`. It stops waiting as soon as any of its fonts has loaded, so its results vary from run to run. Two of its assertions failed in one run before, and two others in one run after. The saved comparison is from the first pair and shows the last two as losses. In 20 more runs of each build alone, it passed 97.85 of 107 assertions on average before and 97.80 after, with standard deviations of 1.35 and 1.74. The same seven failed every time.
+No other page changed, except `css/css-fonts/variations/at-font-face-font-matching.html`. It stops waiting as soon as any of its fonts has loaded, so its results vary from run to run. Two of its assertions failed in one run before, and two and four others in the two runs after. The saved comparison is from the first pair and shows two as losses. In 20 more runs of each build alone, before the `calc()` change, it passed 97.85 of 107 assertions on average before and 97.80 after, with standard deviations of 1.35 and 1.74. The same seven failed every time.
 
 ## Limits
 

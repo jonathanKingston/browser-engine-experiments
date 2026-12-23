@@ -1,1 +1,1 @@
-**Send `Sec-Fetch-Dest: iframe` for a navigation inside a frame.** Only a load that the parent page started had it. A link or form in the frame sent `document`.
+**Send `Sec-Fetch-Dest: iframe` for a navigation inside a frame.** Only a load that the parent page started had it. A link or form in the frame sent `document`. That also makes mixed content rules apply to it. They go by the pages around the frame, which `compat_frame_navigation_mixed_content_enabled` turns off.
