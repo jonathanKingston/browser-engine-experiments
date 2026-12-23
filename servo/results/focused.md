@@ -521,7 +521,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [mediadevicespref](focused/mediadevicespref.json.gz) on `canvascapture` (recorded trees) | 738 / 2,161 (34.15%) | 739 / 2,161 (34.20%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
 | [capturepermission – capturedeviceids](focused/capturedeviceids.json.gz) on `mediadevicespref` (recorded trees) | 739 / 2,161 (34.20%) | 742 / 2,161 (34.34%) | 5 | 2 | 2 | 0 | 29 | 4 | 0 | 0 |
 | [dropwdframepaint](focused/dropwdframepaint.json.gz) on `svgimagesize` (recorded trees) | 666 / 1,206 (55.22%) | 667 / 1,206 (55.31%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| [opfsstorage – opfssync](focused/opfssync.json.gz) on `svgimagesize` (recorded trees) | 1,256 / 1,560 (80.51%) | 1,333 / 1,560 (85.45%) | 77 | 0 | 52 | 0 | 780 | 22 | 0 | 0 |
+| [opfsstorage – opfssync](focused/opfssync.json.gz) | 1,262 / 1,560 (80.90%) | 1,338 / 1,560 (85.77%) | 77 | 1 | 52 | 1 | 780 | 2 | 0 | 0 |
 | [animatetransform](focused/animatetransform.json.gz) on `svgtransformmatrix` (recorded trees) | 2,277 / 3,235 (70.39%) | 2,281 / 3,235 (70.51%) | 4 | 0 | 4 | 0 | 27 | 0 | 0 | 0 |
 | [svgctm](focused/svgctm.json.gz) on `animatetransform` (recorded trees) | 2,298 / 3,235 (71.04%) | 2,303 / 3,235 (71.19%) | 5 | 0 | 4 | 0 | 60 | 0 | 0 | 0 |
 | [animatemotion](focused/animatemotion.json.gz) on `svgctm` (recorded trees) | 2,286 / 3,235 (70.66%) | 2,318 / 3,235 (71.65%) | 32 | 0 | 17 | 0 | 102 | 0 | 0 | 0 |
