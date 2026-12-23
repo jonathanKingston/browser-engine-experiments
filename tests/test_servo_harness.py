@@ -139,6 +139,8 @@ class FlowControlTests(unittest.TestCase):
             self.assertNotIn("harness", read([before], "before")[1])
             with self.assertRaisesRegex(ValueError, "Different platforms"):
                 save_pair(before, after, ["before", "after"])
+            with self.assertRaisesRegex(ValueError, "Different platforms"):
+                save_pair(before, report("after", multiprocess=True, x=1), ["before", "after"])
             saved = save_pair(report("before", harness="h2flow"), after, ["before", "after"])
             self.assertEqual(saved["platform"]["harness"], "h2flow")
 

@@ -1,1 +1,0 @@
-**Show each finished frame of an `OffscreenCanvas` on its canvas element.** The element now keeps its own bitmap, updated with the rendering, instead of reading the other canvas while it is drawn. [Causes and measurements](notes/headers-modules-and-canvases.md).

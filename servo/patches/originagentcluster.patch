@@ -1,0 +1,645 @@
+Subject: [PATCH] servo: Key agent clusters by origin when a page asks for it
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 4171b0a9e5537f40bd4338581da517eb9dfa0141..f2cf86ab28d771be076889cc4b4ac4dec14655d0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10039,6 +10039,7 @@ dependencies = [
+  "servo-profile-traits",
+  "servo-url",
+  "servo_arc",
++ "sfv",
+  "sys-locale",
+  "tokio",
+  "url",
+@@ -10269,6 +10270,7 @@ dependencies = [
+  "servo-webxr-api",
+  "servo-xpath",
+  "servo_arc",
++ "sfv",
+  "smallvec",
+  "strum",
+  "stylo",
+@@ -10794,6 +10796,17 @@ dependencies = [
+  "xcomponent-sys",
+ ]
+ 
++[[package]]
++name = "sfv"
++version = "0.16.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3ad2f82c45c83ee1bf0628f2d677a4fd6b08d755c25fad27a9f5600fb2e470b2"
++dependencies = [
++ "base64 0.23.1",
++ "indexmap 2.14.2",
++ "ref-cast",
++]
++
+ [[package]]
+ name = "sha1"
+ version = "0.10.6"
+diff --git a/Cargo.toml b/Cargo.toml
+index 68602bf60216390b4cfab26e11c252625fc679ff..294b76830691f32b9a29d934675777ba1427d184 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -239,6 +239,7 @@ serde_json = "1.0"
+ serde_test = "1.0"
+ serde_with = "3.13"
+ servo_arc = { git = "https://github.com/servo/stylo", rev = "c8875e6aa6cd8b83afc1677fa6834c932b96d886" }
++sfv = "0.16.1"
+ sha1 = "0.11"
+ sha2 = "0.11"
+ sha3 = "0.12"
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index e35069e938dd81428a6008e4927d5c6bed834882..3843298d414a4914438399640c324aff945af6ed 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -278,11 +278,41 @@ pub(crate) struct BrowsingContextGroup {
+     /// to become same-origin, at which point they can share DOM objects.
+     event_loops: HashMap<Host, Weak<EventLoop>>,
+ 
++    /// Whether the agent cluster of each origin is keyed by that origin, rather than by its site.
++    /// An entry never changes, so that all documents of an origin are in the same cluster.
++    /// <https://html.spec.whatwg.org/multipage/#historical-agent-cluster-key-map>
++    historical_agent_cluster_keys: HashMap<ImmutableOrigin, bool>,
++
+     /// The set of all WebGPU channels in this BrowsingContextGroup.
+     #[cfg(feature = "webgpu")]
+     webgpus: HashMap<Host, WebGPU>,
+ }
+ 
++impl BrowsingContextGroup {
++    /// Returns whether the agent cluster of a new document is origin-keyed.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#obtain-similar-origin-window-agent>
++    fn obtain_similar_origin_window_agent(
++        &mut self,
++        origin: ImmutableOrigin,
++        requests_origin_keying: bool,
++    ) -> bool {
++        // Step 1. Let site be the result of obtaining a site with origin.
++        // Step 2. Let key be site.
++        // Step 3. If group's cross-origin isolation mode is not "none", then set key to origin.
++        // TODO: Servo does not have cross-origin isolation.
++        // Step 4. Otherwise, if group's historical agent cluster key map[origin] exists, then set
++        //   key to group's historical agent cluster key map[origin].
++        // Step 5. Otherwise:
++        // Step 5.1. If requestsOAC is true, then set key to origin.
++        // Step 5.2. Set group's historical agent cluster key map[origin] to key.
++        *self
++            .historical_agent_cluster_keys
++            .entry(origin)
++            .or_insert(requests_origin_keying)
++    }
++}
++
+ impl Drop for BrowsingContextGroup {
+     fn drop(&mut self) {
+         #[cfg(feature = "webgpu")]
+@@ -2043,6 +2073,25 @@ where
+                     warn!("Sending reply about the browsing context group failed ({e:?}).");
+                 }
+             },
++            ScriptToConstellationMessage::ObtainSimilarOriginWindowAgent(
++                origin,
++                requests_origin_keying,
++                response_sender,
++            ) => {
++                // Without a WebView there is no other document left to share a cluster with.
++                let is_origin_keyed = self
++                    .browsing_context_group_for_webview_id(&webview_id)
++                    .is_none_or(|group| {
++                        group
++                            .borrow_mut()
++                            .obtain_similar_origin_window_agent(origin, requests_origin_keying)
++                    });
++                if let Err(error) = response_sender.send(is_origin_keyed) {
++                    warn!(
++                        "Sending reply to obtain a similar-origin window agent failed ({error})."
++                    );
++                }
++            },
+             ScriptToConstellationMessage::GetTopForBrowsingContext(
+                 browsing_context_id,
+                 response_sender,
+diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
+index fb4d3e5ed289c314d78463818fc9ba5d67a561a3..68a6619d5f825e66cfb1910643038bbc5fd451d8 100644
+--- a/components/constellation/tracing.rs
++++ b/components/constellation/tracing.rs
+@@ -163,6 +163,9 @@ mod from_script {
+                     target!("FocusAncestorBrowsingContextsForFocusingSteps")
+                 },
+                 Self::FocusRemoteBrowsingContext(..) => target!("FocusRemoteBrowsingContext"),
++                Self::ObtainSimilarOriginWindowAgent(..) => {
++                    target!("ObtainSimilarOriginWindowAgent")
++                },
+                 Self::GetTopForBrowsingContext(..) => target!("GetTopForBrowsingContext"),
+                 Self::HasOtherBrowsingContextsInGroup(..) => {
+                     target!("HasOtherBrowsingContextsInGroup")
+diff --git a/components/script/Cargo.toml b/components/script/Cargo.toml
+index 037dd25ae7c2b87d55fc0c437957811cd31ab2fe..e14949470317d97f2b5f001135d8665104bbed02 100644
+--- a/components/script/Cargo.toml
++++ b/components/script/Cargo.toml
+@@ -142,6 +142,7 @@ servo-tracing = { workspace = true }
+ servo-url = { workspace = true }
+ servo-webvtt = { workspace = true }
+ servo_arc = { workspace = true }
++sfv = { workspace = true }
+ smallvec = { workspace = true }
+ speech_traits = { workspace = true }
+ storage_traits = { workspace = true }
+diff --git a/components/script/browsing_context.rs b/components/script/browsing_context.rs
+index abe484c75e32ad611480f6d61dac6b2f5fb76fd0..66cc2dcae0b3c383c276016a69be1d4b3c4ae084 100644
+--- a/components/script/browsing_context.rs
++++ b/components/script/browsing_context.rs
+@@ -94,7 +94,7 @@ pub(crate) fn create_a_new_browsing_context_and_document(
+ 
+     // Step 9. Let agent be the result of obtaining a similar-origin window agent
+     //   given origin, group, and false.
+-    // TODO
++    // This is done below, once there is a window.
+ 
+     // Step 11. Let topLevelCreationURL be the return value of running these steps:
+     // Step 11.1. If embedder is non-null, then return embedder's relevant settings object's
+@@ -152,6 +152,20 @@ pub(crate) fn create_a_new_browsing_context_and_document(
+             details.frame_element,
+         );
+ 
++        // A frame with the origin of its creator is in the same cluster, so there is no need to ask
++        // the constellation.
++        match creator.filter(|creator| {
++            embedder.is_some() && creator.origin().immutable() == origin.immutable()
++        }) {
++            Some(creator) => window.set_origin_keyed(creator.window().is_origin_keyed()),
++            None => script_thread.obtain_a_similar_origin_window_agent(
++                details.new_pipeline_id,
++                &window,
++                origin.immutable(),
++                false,
++            ),
++        }
++
+         script_thread.post_create_realm(cx, details.new_pipeline_id, &window);
+ 
+         Some((window, image_cache))
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 6a2ca248f7bdd5a739e5e9bfee5b95a888278143..38a690af84ce4ecaf70a7abe5f8221a5aabac79a 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -7539,7 +7539,9 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+             };
+ 
+         // Step 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
+-        // TODO
++        if self.window().is_origin_keyed() {
++            return Ok(());
++        }
+ 
+         // Step 7. Set this's origin's domain to the result of parsing the given value.
+         self.origin().set_domain(host);
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 1f124b25fb296135270085527fc439dc29b29fc5..4610ed2db0835c1f7c4a3bc5bca946c77e2b52cc 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -70,10 +70,10 @@ use servo_base::id::{
+ use servo_canvas_traits::webgl::WebGLChan;
+ use servo_config::pref;
+ use servo_constellation_traits::{
+-    AgentClusterId, BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob,
+-    MessagePortImpl, PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
+-    ScriptToConstellationSender, ServiceWorkerInfo, ServiceWorkerRegistrationInfo,
+-    ServiceWorkerUpdate,
++    AgentClusterId, AgentClusterKey, BlobData, BlobImpl, BroadcastChannelMsg,
++    ConstellationInterest, FileBlob, MessagePortImpl, PortMessageTask, ScriptToConstellationChan,
++    ScriptToConstellationMessage, ScriptToConstellationSender, ServiceWorkerInfo,
++    ServiceWorkerRegistrationInfo, ServiceWorkerUpdate,
+ };
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -2493,11 +2493,19 @@ impl GlobalScope {
+         }
+     }
+ 
+-    /// The site in this global's [agent cluster key](https://html.spec.whatwg.org/multipage/#agent-cluster-key).
+-    pub(crate) fn agent_cluster_site(&self) -> Site {
+-        match self.downcast::<WorkerGlobalScope>() {
+-            Some(worker) => worker.agent_cluster_site().clone(),
+-            None => Site::from_origin(self.origin().immutable()),
++    /// <https://html.spec.whatwg.org/multipage/#agent-cluster-key>
++    pub(crate) fn agent_cluster_key(&self) -> AgentClusterKey {
++        if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
++            return worker.agent_cluster_key().clone();
++        }
++        let origin = self.origin();
++        if self
++            .downcast::<Window>()
++            .is_some_and(Window::is_origin_keyed)
++        {
++            AgentClusterKey::Origin(origin.immutable().clone())
++        } else {
++            AgentClusterKey::Site(Site::from_origin(origin.immutable()))
+         }
+     }
+ 
+@@ -2506,7 +2514,7 @@ impl GlobalScope {
+     pub(crate) fn agent_cluster_id(&self) -> Option<AgentClusterId> {
+         Some(AgentClusterId {
+             event_loop_id: ScriptEventLoopId::installed()?,
+-            site: self.agent_cluster_site(),
++            key: self.agent_cluster_key(),
+         })
+     }
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 98f7d41be181076b3113ae5fea9473839ddc0b84..40d1fdb20fc9f8049ed35b13247977f2afa74a16 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -360,6 +360,10 @@ pub(crate) struct Window {
+     cookie_store: MutNullableDom<CookieStore>,
+     speech_synthesis: MutNullableDom<SpeechSynthesis>,
+     status: DomRefCell<TracedDOMString>,
++
++    /// Whether the agent cluster of this window
++    /// [is origin-keyed](https://html.spec.whatwg.org/multipage/#is-origin-keyed).
++    is_origin_keyed: Cell<bool>,
+     trusted_types: MutNullableDom<TrustedTypePolicyFactory>,
+ 
+     /// The start of something resembling
+@@ -2472,6 +2476,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         Finite::wrap(self.device_pixel_ratio().get() as f64)
+     }
+ 
++    /// <https://html.spec.whatwg.org/multipage/#dom-originagentcluster>
++    fn OriginAgentCluster(&self) -> bool {
++        self.is_origin_keyed()
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-status>
+     fn Status(&self) -> DOMString {
+         self.status.borrow().clone().root()
+@@ -4121,6 +4130,14 @@ impl Window {
+         }
+     }
+ 
++    pub(crate) fn is_origin_keyed(&self) -> bool {
++        self.is_origin_keyed.get()
++    }
++
++    pub(crate) fn set_origin_keyed(&self, is_origin_keyed: bool) {
++        self.is_origin_keyed.set(is_origin_keyed);
++    }
++
+     pub(crate) fn webview_theme(&self) -> Theme {
+         self.webview_state.theme.get()
+     }
+@@ -4809,6 +4826,7 @@ impl Window {
+             cookie_store: Default::default(),
+             speech_synthesis: Default::default(),
+             status: DomRefCell::new(DOMString::new().traced()),
++            is_origin_keyed: Default::default(),
+             parent_info,
+             dom_static: GlobalStaticData::new(),
+             js_runtime: DomRefCell::new(Some(runtime)),
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index b1f4bbbcd6df3481f4f2c78ebdb4aedcc21c6a9d..608cabe2b4b3d18034f2b294f033ae6926c6ee75 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -29,7 +29,6 @@ use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
+ use mime::Mime;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
+-use net_traits::pub_domains::Site;
+ use net_traits::request::{
+     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
+ };
+@@ -52,7 +51,9 @@ use servo_base::generic_channel::{GenericSend, GenericSender, RoutedReceiver};
+ use servo_base::id::{PipelineId, PipelineNamespace, ServiceWorkerClientId, WorkerId};
+ #[cfg(feature = "webgl")]
+ use servo_canvas_traits::webgl::WebGLChan;
+-use servo_constellation_traits::{JobError, ServiceWorkerScriptResult, WorkerGlobalScopeInit};
++use servo_constellation_traits::{
++    AgentClusterKey, JobError, ServiceWorkerScriptResult, WorkerGlobalScopeInit,
++};
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use style::Atom;
+ use timers::TimerScheduler;
+@@ -171,7 +172,7 @@ pub(crate) fn prepare_workerscope_init(
+         animation_frame_provider_supported,
+         pipeline_id: global.pipeline_id(),
+         origin,
+-        agent_cluster_site: global.agent_cluster_site(),
++        agent_cluster_key: global.agent_cluster_key(),
+         inherited_secure_context: Some(caller_is_secure_context),
+         inherited_upgrade_insecure_navigations_set: global
+             .upgrade_insecure_navigations_set()
+@@ -455,10 +456,10 @@ pub(crate) struct WorkerGlobalScope {
+     #[no_trace]
+     origin: MutableOrigin,
+ 
+-    /// The site of the agent cluster that owns this worker. A worker with a `data:` URL has an
++    /// The key of the agent cluster that owns this worker. A worker with a `data:` URL has an
+     /// opaque origin, but it shares its owner's cluster.
+     #[no_trace]
+-    agent_cluster_site: Site,
++    agent_cluster_key: AgentClusterKey,
+ 
+     /// The [`FontContext`] for this worker, used by any offscreen canvas.
+     #[conditional_malloc_size_of]
+@@ -557,7 +558,7 @@ impl WorkerGlobalScope {
+                 Some(TaskCanceller { cancelled: closing }),
+             )),
+             origin: MutableOrigin::new(init.origin),
+-            agent_cluster_site: init.agent_cluster_site,
++            agent_cluster_key: init.agent_cluster_key,
+             font_context,
+             module_map: Default::default(),
+             online: init.online.into(),
+@@ -1059,8 +1060,8 @@ impl WorkerGlobalScope {
+         self.origin.clone()
+     }
+ 
+-    pub(crate) fn agent_cluster_site(&self) -> &Site {
+-        &self.agent_cluster_site
++    pub(crate) fn agent_cluster_key(&self) -> &AgentClusterKey {
++        &self.agent_cluster_key
+     }
+ 
+     /// Set the network online state of this worker, returning `true` if anything changed
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 5d3a70090d707c69e7c558deebdffd7cf3ff2d17..17f7672ce9a77bc47984e2d48b9b029b2882b66d 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -64,6 +64,7 @@ use media::WindowGLContext;
+ use metrics::MAX_TASK_NS;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::fetch_controller::FetchController;
++use net_traits::fetch::headers::get_structured_field_value;
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory, ImageCacheResponseMessage};
+ use net_traits::pub_domains::is_same_site;
+ use net_traits::request::{Referrer, RequestId, UpgradeInsecureNavigations};
+@@ -110,6 +111,7 @@ use servo_constellation_traits::{
+     ScrollStateUpdate, StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
+ };
+ use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
++use sfv::Item;
+ use smallvec::SmallVec;
+ use storage_traits::StorageThreads;
+ use storage_traits::webstorage_thread::WebStorageType;
+@@ -3935,7 +3937,7 @@ impl ScriptThread {
+                 window
+             },
+             None => {
+-                self.create_window_and_browsing_context(
++                let window = self.create_window_and_browsing_context(
+                     cx,
+                     &webview_state,
+                     incomplete.pipeline_id,
+@@ -3960,7 +3962,28 @@ impl ScriptThread {
+                     incomplete.opener,
+                     incomplete.frame_name.map(DOMString::from),
+                     iframe.as_deref(),
+-                )
++                );
++
++                // <https://html.spec.whatwg.org/multipage/#create-new-agent-and-window>
++                // Step 1. Let oacHeader be the result of getting a structured field value given
++                //   `Origin-Agent-Cluster` and "item" from navigationParams's response's header list.
++                // Step 2. Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the
++                //   boolean true; otherwise false.
++                let requests_origin_keying = metadata.headers.as_deref().is_some_and(|headers| {
++                    get_structured_field_value::<Item>("Origin-Agent-Cluster", headers)
++                        .is_some_and(|item| item.bare_item.as_boolean() == Some(true))
++                });
++                // Step 3. If navigationParams's reserved environment is a non-secure context, then
++                //   set requestsOAC to false.
++                // Step 4. Let agent be the result of obtaining a similar-origin window agent given
++                //   navigationParams's origin, browsingContext's group, and requestsOAC.
++                self.obtain_a_similar_origin_window_agent(
++                    incomplete.pipeline_id,
++                    &window,
++                    origin.immutable(),
++                    requests_origin_keying && window.as_global_scope().is_secure_context(),
++                );
++                window
+             },
+         };
+ 
+@@ -5227,6 +5250,39 @@ impl ScriptThread {
+         }
+     }
+ 
++    /// Set whether the agent cluster of a new window is origin-keyed.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#obtain-similar-origin-window-agent>
++    pub(crate) fn obtain_a_similar_origin_window_agent(
++        &self,
++        pipeline_id: PipelineId,
++        window: &Window,
++        origin: &ImmutableOrigin,
++        requests_origin_keying: bool,
++    ) {
++        // The site of an opaque origin is that origin, so it is always origin-keyed.
++        if !origin.is_tuple() {
++            return window.set_origin_keyed(true);
++        }
++
++        // Only the constellation knows which script threads share a browsing context group.
++        let (sender, receiver) = generic_channel::channel().unwrap();
++        let _ = self.senders.pipeline_to_constellation_sender.send((
++            window.webview_id(),
++            pipeline_id,
++            ScriptToConstellationMessage::ObtainSimilarOriginWindowAgent(
++                origin.clone(),
++                requests_origin_keying,
++                sender,
++            ),
++        ));
++        window.set_origin_keyed(
++            receiver
++                .recv()
++                .expect("Failed to obtain an agent from the constellation."),
++        );
++    }
++
+     #[expect(clippy::too_many_arguments)]
+     /// <https://html.spec.whatwg.org/multipage/#creating-browsing-contexts:creating-a-new-javascript-realm>
+     /// Step 10. Let realm execution context be the result of
+diff --git a/components/script_bindings/webidls/Window.webidl b/components/script_bindings/webidls/Window.webidl
+index 4302acd1c0ff5b6f3c3730cef9051d56332f26f5..665db2a6f34d2d58e7a0e685227039110250457a 100644
+--- a/components/script_bindings/webidls/Window.webidl
++++ b/components/script_bindings/webidls/Window.webidl
+@@ -50,6 +50,7 @@
+   // the user agent
+   readonly attribute Navigator navigator;
+   [Replaceable] readonly attribute Navigator clientInformation;
++  readonly attribute boolean originAgentCluster;
+   //[Replaceable] readonly attribute External external;
+   //readonly attribute ApplicationCache applicationCache;
+ 
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 48e940c197281a8c9acaecbcb3ce80feb412c78b..7a915dc56e80c5a7da78e0bdb71fc20439607dfe 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -25,7 +25,6 @@ use http::{HeaderMap, Method};
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::image_cache::ImageCacheFactory;
+ use net_traits::policy_container::PolicyContainer;
+-use net_traits::pub_domains::Site;
+ use net_traits::request::{
+     Destination, InsecureRequestsPolicy, Referrer, RequestBody, RequestClient,
+     UpgradeInsecureNavigations,
+@@ -59,7 +58,7 @@ use strum::IntoStaticStr;
+ #[cfg(feature = "webgpu")]
+ use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
+ 
+-use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
++use crate::structured_data::{AgentClusterKey, BroadcastChannelMsg, StructuredSerializedData};
+ use crate::{
+     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
+     SharedWorkerConnect, WindowSizeType,
+@@ -910,8 +909,8 @@ pub struct WorkerGlobalScopeInit {
+     pub pipeline_id: PipelineId,
+     /// The origin
+     pub origin: ImmutableOrigin,
+-    /// The site of the owner's agent cluster
+-    pub agent_cluster_site: Site,
++    /// The key of the owner's agent cluster
++    pub agent_cluster_key: AgentClusterKey,
+     /// True if secure context
+     pub inherited_secure_context: Option<bool>,
+     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+@@ -1105,6 +1104,12 @@ pub enum ScriptToConstellationMessage {
+     ///   up the frame tree.
+     /// - When doing sequential focus navigation into and out of frames.
+     FocusRemoteBrowsingContext(BrowsingContextId, RemoteFocusOperation),
++    /// Decide whether the agent cluster of a new document is origin-keyed. The boolean is whether the
++    /// document asks for that. The first document of an origin in a browsing context group decides
++    /// for all later ones.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#obtain-similar-origin-window-agent>
++    ObtainSimilarOriginWindowAgent(ImmutableOrigin, bool, GenericSender<bool>),
+     /// Get the top-level browsing context info for a given browsing context.
+     GetTopForBrowsingContext(BrowsingContextId, GenericSender<Option<WebViewId>>),
+     /// Whether the browsing context group of the sender has more than one top-level browsing
+diff --git a/components/shared/constellation/structured_data/serializable.rs b/components/shared/constellation/structured_data/serializable.rs
+index d28d6f817196f0d75cdaf15631b60640eb25db88..611ab7a507c69de472224dca1217f47dcb42d47d 100644
+--- a/components/shared/constellation/structured_data/serializable.rs
++++ b/components/shared/constellation/structured_data/serializable.rs
+@@ -923,14 +923,22 @@ impl BroadcastClone for SerializableFileSystemHandle {
+     }
+ }
+ 
++/// An [agent cluster key](https://html.spec.whatwg.org/multipage/#agent-cluster-key).
++#[derive(Clone, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub enum AgentClusterKey {
++    Site(Site),
++    /// The key of an [origin-keyed](https://html.spec.whatwg.org/multipage/#is-origin-keyed) cluster.
++    Origin(ImmutableOrigin),
++}
++
+ /// Identifies an [agent cluster](https://tc39.es/ecma262/#sec-agent-clusters).
+ #[derive(Clone, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+ pub struct AgentClusterId {
+     /// The event loop of the documents in the cluster. Their dedicated workers share it.
+     pub event_loop_id: ScriptEventLoopId,
+-    /// The [agent cluster key](https://html.spec.whatwg.org/multipage/#agent-cluster-key). An
+-    /// event loop can run documents from both `http` and `https`.
+-    pub site: Site,
++    /// One event loop can run documents of several clusters, such as those of `http` and `https`
++    /// pages with the same host.
++    pub key: AgentClusterKey,
+ }
+ 
+ /// A serialized `WebAssembly.Module` object.
+diff --git a/components/shared/net/Cargo.toml b/components/shared/net/Cargo.toml
+index 7a52b56de314428f202b1512efa325c887c3c358..0a07b64d2662c1d419c87dbf2ef1a27736bac591 100644
+--- a/components/shared/net/Cargo.toml
++++ b/components/shared/net/Cargo.toml
+@@ -53,6 +53,7 @@ servo-base = { workspace = true }
+ servo-config = { workspace = true }
+ servo-url = { workspace = true }
+ servo_arc = { workspace = true }
++sfv = { workspace = true }
+ sys-locale = { workspace = true }
+ rustls = { workspace = true }
+ tokio = { workspace = true }
+diff --git a/components/shared/net/fetch/headers.rs b/components/shared/net/fetch/headers.rs
+index fab6eaf8c1973eae27677f29489b13a007a9dc91..4ad9342cb4a920dc3886de3e5098772ed9393e6a 100644
+--- a/components/shared/net/fetch/headers.rs
++++ b/components/shared/net/fetch/headers.rs
+@@ -7,6 +7,7 @@ use std::str::{Chars, FromStr};
+ 
+ use data_url::mime::Mime as DataUrlMime;
+ use headers::HeaderMap;
++use sfv::{FieldType, Parser};
+ 
+ /// <https://fetch.spec.whatwg.org/#http-tab-or-space>
+ const HTTP_TAB_OR_SPACE: &[char] = &['\u{0009}', '\u{0020}'];
+@@ -25,6 +26,18 @@ pub fn get_value_from_header_list(name: &str, headers: &HeaderMap) -> Option<Vec
+     Some(values.collect::<Vec<&[u8]>>().join(&[0x2C, 0x20][..]))
+ }
+ 
++/// <https://fetch.spec.whatwg.org/#concept-header-list-get-structured-header>
++pub fn get_structured_field_value<T: FieldType>(name: &str, headers: &HeaderMap) -> Option<T> {
++    // Step 2. Let value be the result of getting name from list.
++    // Step 3. If value is null, then return null.
++    let value = get_value_from_header_list(name, headers)?;
++    // Step 4. Let result be the result of parsing structured fields with input_string set to value
++    // and header_type set to type.
++    // Step 5. If parsing failed, then return null.
++    // Step 6. Return result.
++    Parser::new(&value).parse().ok()
++}
++
+ /// <https://fetch.spec.whatwg.org/#forbidden-method>
+ pub fn is_forbidden_method(method: &[u8]) -> bool {
+     method.eq_ignore_ascii_case(b"connect") ||
+diff --git a/components/shared/net/tests/structured_field.rs b/components/shared/net/tests/structured_field.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f377aac75f477748230bdf5a28a34fc9a09c7be0
+--- /dev/null
++++ b/components/shared/net/tests/structured_field.rs
+@@ -0,0 +1,43 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use http::{HeaderMap, HeaderValue};
++use net_traits::fetch::headers::get_structured_field_value;
++use sfv::Item;
++
++fn boolean(values: &[&[u8]]) -> Option<bool> {
++    let mut headers = HeaderMap::new();
++    for value in values {
++        headers.append("name", HeaderValue::from_bytes(value).unwrap());
++    }
++    get_structured_field_value::<Item>("Name", &headers)?
++        .bare_item
++        .as_boolean()
++}
++
++#[test]
++fn test_get_structured_field_value() {
++    assert_eq!(boolean(&[b"?1"]), Some(true));
++    assert_eq!(boolean(&[b"?0"]), Some(false));
++    assert_eq!(boolean(&[b" ?1;parameter=\"value\" "]), Some(true));
++
++    let long = [b"?1".as_slice(), &[b' '; 100_000], b"x"].concat();
++    for value in [
++        b"".as_slice(),
++        b"1",
++        b"?2",
++        b"?1x",
++        b"true",
++        b"?1, ?1",
++        b"(?1)",
++        b"?1\xff",
++        &long,
++    ] {
++        assert_eq!(boolean(&[value]), None, "{value:?}");
++    }
++
++    // Two headers are combined before parsing, so they aren't an item.
++    assert_eq!(boolean(&[b"?1", b"?1"]), None);
++    assert_eq!(boolean(&[]), None);
++}

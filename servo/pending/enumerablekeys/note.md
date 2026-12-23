@@ -1,1 +1,0 @@
-**Leave hidden properties out of the enumerable keys of a proxy.** `for…in` and `Object.keys()` listed properties that are not enumerable on `Location`, `HTMLCollection` and other objects that share this code, such as the `valueOf` that `locationvalueof` adds. The unpatched pin has the same bug. [Causes and results](notes/pending-assertion-losses.md).

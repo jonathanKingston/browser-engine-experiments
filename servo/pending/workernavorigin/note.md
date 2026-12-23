@@ -1,0 +1,1 @@
+**Keep the origin of a navigation that a service worker passes on.** `Origin` and `Sec-Fetch-Site` described the worker, so a cross-site form post looked same-origin to the server. Net keeps the origin and the redirects, and the worker only gets an id.

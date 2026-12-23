@@ -1,0 +1,695 @@
+Subject: [PATCH] servo: Add requestIdleCallback()
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index e0378ac418043c99a1f1d1867eb72afddcbe6416..d4982571a951eb2418e8b6fef4289efdd0558eeb 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -468,6 +468,8 @@ pub struct Preferences {
+     // feature: Permissions API | #31235 | Web/API/Permissions_API
+     pub dom_permissions_enabled: bool,
+     pub dom_permissions_testing_allowed_in_nonsecure_contexts: bool,
++    // feature: requestIdleCallback | | Web/API/Window/requestIdleCallback
++    pub dom_request_idle_callback_enabled: bool,
+     // feature: Sanitizer API | #43948 | Web/API/HTML_Sanitizer_API
+     pub dom_sanitizer_enabled: bool,
+     /// Enable the Prioritized Task Scheduling API.
+@@ -806,6 +808,7 @@ impl Preferences {
+             dom_origin_private_file_system_enabled: false,
+             dom_permissions_enabled: false,
+             dom_permissions_testing_allowed_in_nonsecure_contexts: false,
++            dom_request_idle_callback_enabled: false,
+             dom_sanitizer_enabled: false,
+             dom_scheduler_enabled: false,
+             dom_script_asynch: false,
+diff --git a/components/script/dom/window/idledeadline.rs b/components/script/dom/window/idledeadline.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45fbe438a5a3a0812bb233166c0e7008a9c9722d
+--- /dev/null
++++ b/components/script/dom/window/idledeadline.rs
+@@ -0,0 +1,210 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://w3c.github.io/requestidlecallback/>
++
++use std::cell::Cell;
++use std::collections::VecDeque;
++use std::time::Instant;
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::callback::{RootedCallback, TracedCallback};
++use script_bindings::cell::DomRefCell;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++use time::Duration;
++
++use crate::dom::bindings::callback::ExceptionHandling;
++use crate::dom::bindings::codegen::Bindings::PerformanceBinding::DOMHighResTimeStamp;
++use crate::dom::bindings::codegen::Bindings::RequestIdleCallbackBinding::{
++    IdleDeadlineMethods, IdleRequestCallback,
++};
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::performance::performance::ToDOMHighResTimeStamp;
++use crate::dom::window::Window;
++use crate::event_loop::script_thread::ScriptThread;
++use crate::realms::enter_auto_realm;
++
++/// <https://w3c.github.io/requestidlecallback/#the-idledeadline-interface>
++#[dom_struct]
++pub(crate) struct IdleDeadline {
++    reflector_: Reflector,
++    /// The start of the idle period that the callback runs in, or `None` if the callback
++    /// runs because its timeout passed.
++    idle_period_start: Option<Instant>,
++}
++
++impl IdleDeadline {
++    fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        idle_period_start: Option<Instant>,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                idle_period_start,
++            }),
++            global,
++        )
++    }
++}
++
++impl IdleDeadlineMethods<crate::DomTypeHolder> for IdleDeadline {
++    /// <https://w3c.github.io/requestidlecallback/#dom-idledeadline-timeremaining>
++    fn TimeRemaining(&self, cx: &mut JSContext) -> DOMHighResTimeStamp {
++        // Step 1. Let now be a DOMHighResTimeStamp representing current high resolution time in
++        // milliseconds.
++        // Step 2. Let deadline be the result of calling IdleDeadline's get deadline time algorithm.
++        // Step 3. Let timeRemaining be deadline - now.
++        // Step 4. If timeRemaining is negative, set it to 0.
++        // Step 5. Return timeRemaining.
++        // Note: the deadline is computed again on each call, because the callback can request
++        // an animation frame or set a timer.
++        let remaining = self.idle_period_start.map_or(Duration::ZERO, |start| {
++            let deadline = ScriptThread::idle_period_deadline(cx.no_gc(), start);
++            deadline
++                .saturating_duration_since(Instant::now())
++                .try_into()
++                .unwrap_or_default()
++        });
++        remaining.to_dom_high_res_time_stamp()
++    }
++
++    /// <https://w3c.github.io/requestidlecallback/#dom-idledeadline-didtimeout>
++    fn DidTimeout(&self) -> bool {
++        self.idle_period_start.is_none()
++    }
++}
++
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct IdleRequest {
++    handle: u32,
++    requested_at: Instant,
++    callback: TracedCallback<IdleRequestCallback>,
++}
++
++/// The callbacks that a `Window` passed to `requestIdleCallback()`.
++/// <https://w3c.github.io/requestidlecallback/#window_extensions>
++#[derive(Default, JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++pub(crate) struct IdleCallbacks {
++    /// <https://w3c.github.io/requestidlecallback/#dfn-idle-callback-identifier>
++    identifier: Cell<u32>,
++    /// <https://w3c.github.io/requestidlecallback/#dfn-list-of-idle-request-callbacks>
++    requested: DomRefCell<VecDeque<IdleRequest>>,
++    /// <https://w3c.github.io/requestidlecallback/#dfn-list-of-runnable-idle-callbacks>
++    runnable: DomRefCell<VecDeque<IdleRequest>>,
++}
++
++impl IdleCallbacks {
++    /// Add a callback for the next idle period, and return its handle.
++    pub(crate) fn request(&self, callback: RootedCallback<IdleRequestCallback>) -> u32 {
++        // A handle is never zero, so that pages can test whether they have one.
++        let handle = self.identifier.get().wrapping_add(1).max(1);
++        self.identifier.set(handle);
++        self.requested.borrow_mut().push_back(IdleRequest {
++            handle,
++            requested_at: Instant::now(),
++            callback: callback.to_traced(),
++        });
++        handle
++    }
++
++    /// The list that has the callback with this handle, and its index there. This is empty if the
++    /// callback already ran or was canceled.
++    fn position(&self, handle: u32) -> Option<(&DomRefCell<VecDeque<IdleRequest>>, usize)> {
++        [&self.runnable, &self.requested]
++            .into_iter()
++            .find_map(|list| {
++                let requests = list.borrow();
++                // Handles increase, but can start again from one.
++                let first = requests.front()?.handle;
++                let index = requests
++                    .binary_search_by_key(&handle.wrapping_sub(first), |request| {
++                        request.handle.wrapping_sub(first)
++                    })
++                    .ok()?;
++                Some((list, index))
++            })
++    }
++
++    fn take(&self, cx: &JSContext, handle: u32) -> Option<RootedCallback<IdleRequestCallback>> {
++        let (list, index) = self.position(handle)?;
++        let callback = list.borrow()[index].callback.root(cx);
++        list.borrow_mut().remove(index);
++        Some(callback)
++    }
++
++    pub(crate) fn cancel(&self, handle: u32) {
++        if let Some((list, index)) = self.position(handle) {
++            list.borrow_mut().remove(index);
++        }
++    }
++
++    pub(crate) fn is_empty(&self) -> bool {
++        self.requested.borrow().is_empty() && self.runnable.borrow().is_empty()
++    }
++
++    /// When the next callback of this idle period was requested, if there is one.
++    pub(crate) fn next_runnable(&self) -> Option<Instant> {
++        let runnable = self.runnable.borrow();
++        runnable.front().map(|request| request.requested_at)
++    }
++
++    /// <https://w3c.github.io/requestidlecallback/#start-an-idle-period-algorithm>
++    ///
++    /// Callbacks that are requested from now on wait for the next idle period.
++    pub(crate) fn start_idle_period(&self) {
++        self.runnable
++            .borrow_mut()
++            .append(&mut self.requested.borrow_mut());
++    }
++
++    fn take_next(&self, cx: &JSContext) -> Option<RootedCallback<IdleRequestCallback>> {
++        let mut runnable = self.runnable.borrow_mut();
++        let callback = runnable.front()?.callback.root(cx);
++        runnable.pop_front();
++        Some(callback)
++    }
++
++    pub(crate) fn clear(&self) {
++        self.requested.borrow_mut().clear();
++        self.runnable.borrow_mut().clear();
++    }
++}
++
++/// Run the next callback of an idle period.
++/// <https://w3c.github.io/requestidlecallback/#invoke-idle-callbacks-algorithm>
++pub(crate) fn invoke_idle_callback(
++    cx: &mut JSContext,
++    window: &Window,
++    idle_period_start: Instant,
++) {
++    if let Some(callback) = window.idle_callbacks().take_next(cx) {
++        call(cx, window, callback, Some(idle_period_start));
++    }
++}
++
++/// <https://w3c.github.io/requestidlecallback/#invoke-idle-callback-timeout-algorithm>
++pub(crate) fn invoke_idle_callback_timeout(cx: &mut JSContext, window: &Window, handle: u32) {
++    if let Some(callback) = window.idle_callbacks().take(cx, handle) {
++        call(cx, window, callback, None);
++    }
++}
++
++fn call(
++    cx: &mut JSContext,
++    window: &Window,
++    callback: RootedCallback<IdleRequestCallback>,
++    idle_period_start: Option<Instant>,
++) {
++    let mut realm = enter_auto_realm(cx, window);
++    let cx = &mut realm.current_realm();
++    let deadline = IdleDeadline::new(cx, window.as_global_scope(), idle_period_start);
++    let _ = callback.Call__(cx, &deadline, ExceptionHandling::Report);
++}
+diff --git a/components/script/dom/window/mod.rs b/components/script/dom/window/mod.rs
+index d341db5f084626c714ff14904be18a5f2deadf9b..a90b5e91fb1cce963ce04114077ddb4a8f91935a 100644
+--- a/components/script/dom/window/mod.rs
++++ b/components/script/dom/window/mod.rs
+@@ -6,6 +6,7 @@ pub(crate) use self::window::*;
+ pub(crate) mod barprop;
+ pub(crate) mod dissimilaroriginwindow;
+ pub(crate) mod history;
++pub(crate) mod idledeadline;
+ pub(crate) mod layout_image;
+ pub(crate) mod location;
+ pub(crate) mod navigateevent;
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 3d0076520114b207ad2a56d587ae51766251bf7a..89df95b1f01e08e785083639e326a89c7496f2bc 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -138,6 +138,9 @@ use crate::dom::bindings::codegen::Bindings::MediaQueryListBinding::MediaQueryLi
+ use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
+ use crate::dom::bindings::codegen::Bindings::ReportingObserverBinding::Report;
+ use crate::dom::bindings::codegen::Bindings::RequestBinding::{RequestInfo, RequestInit};
++use crate::dom::bindings::codegen::Bindings::RequestIdleCallbackBinding::{
++    IdleRequestCallback, IdleRequestOptions,
++};
+ use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
+ use crate::dom::bindings::codegen::Bindings::WindowBinding::{
+     self, DeferredRequestInit, ScrollBehavior, ScrollToOptions, WindowMethods,
+@@ -211,6 +214,7 @@ use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
+ #[cfg(feature = "webgpu")]
+ use crate::dom::webgpu::identityhub::IdentityHub;
+ use crate::dom::window::barprop::BarProp;
++use crate::dom::window::idledeadline::{IdleCallbacks, invoke_idle_callback_timeout};
+ use crate::dom::window::layout_image::fetch_image_for_layout;
+ use crate::dom::window::screen::Screen;
+ use crate::dom::window::scrolling_box::{ScrollingBox, ScrollingBoxSource};
+@@ -451,6 +455,9 @@ pub(crate) struct Window {
+     #[no_trace]
+     pending_image_callbacks: DomRefCell<FxHashMap<PendingImageId, Vec<PendingImageCallback>>>,
+ 
++    /// The callbacks passed to `requestIdleCallback()`.
++    idle_callbacks: IdleCallbacks,
++
+     /// All of the elements that have an outstanding image request that was
+     /// initiated by layout during a reflow. They are stored in the [`ScriptThread`]
+     /// to ensure that the element can be marked dirty when the image data becomes
+@@ -722,6 +729,10 @@ impl Window {
+         }
+     }
+ 
++    pub(crate) fn idle_callbacks(&self) -> &IdleCallbacks {
++        &self.idle_callbacks
++    }
++
+     /// Get a sender to the time profiler thread.
+     pub(crate) fn time_profiler_chan(&self) -> &TimeProfilerChan {
+         self.globalscope.time_profiler_chan()
+@@ -2135,6 +2146,37 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         Ok(())
+     }
+ 
++    /// <https://w3c.github.io/requestidlecallback/#the-requestidlecallback-method>
++    fn RequestIdleCallback(
++        &self,
++        callback: RootedCallback<IdleRequestCallback>,
++        options: &IdleRequestOptions,
++    ) -> u32 {
++        // Steps 1-4.
++        let handle = self.idle_callbacks.request(callback);
++
++        // Step 6. If the timeout property is present in options and has a positive value:
++        if options.timeout > 0 {
++            self.as_global_scope().run_steps_after_a_timeout(
++                DOMString::from_static("requestIdleCallback"),
++                options.timeout.into(),
++                move |cx, global| {
++                    if let Some(window) = global.downcast::<Window>() {
++                        invoke_idle_callback_timeout(cx, window, handle);
++                    }
++                },
++            );
++        }
++
++        // Step 5. Return handle and then continue running this algorithm asynchronously.
++        handle
++    }
++
++    /// <https://w3c.github.io/requestidlecallback/#the-cancelidlecallback-method>
++    fn CancelIdleCallback(&self, handle: u32) {
++        self.idle_callbacks.cancel(handle);
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#dom-window-postmessage>
+     fn PostMessage(
+         &self,
+@@ -2815,6 +2857,7 @@ impl Window {
+         // Callbacks may contain `Trusted` references, which are rooted and would
+         // prevent the window from being GCed.
+         self.pending_image_callbacks.borrow_mut().clear();
++        self.idle_callbacks.clear();
+     }
+ 
+     /// Scroll the viewport to a position that doesn't depend on the current one.
+@@ -4892,6 +4935,7 @@ impl Window {
+             #[cfg(feature = "webxr")]
+             webxr_registry,
+             pending_image_callbacks: Default::default(),
++            idle_callbacks: Default::default(),
+             pending_layout_images: Default::default(),
+             pending_images_for_rasterization: Default::default(),
+             unminify_css,
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index ff0198f77186c5a8a24ed74264525a4c799a69e1..ce80af7843c0b375a098c734511893c703c3e3a9 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -159,6 +159,7 @@ use crate::dom::types::DebuggerGlobalScope;
+ #[cfg(feature = "webgpu")]
+ use crate::dom::webgpu::identityhub::IdentityHub;
+ use crate::dom::window::Window;
++use crate::dom::window::idledeadline::invoke_idle_callback;
+ use crate::dom::windowproxy::{CreatorBrowsingContextInfo, WindowProxy};
+ use crate::drag::drag_session::DragAndDrop;
+ #[cfg(feature = "devtools")]
+@@ -240,6 +241,15 @@ impl Drop for ScriptUserInteractingGuard {
+     }
+ }
+ 
++/// <https://w3c.github.io/requestidlecallback/#idle-periods>
++#[derive(Clone, Copy)]
++struct IdlePeriod {
++    start: Instant,
++    /// The earliest deadline that this period has had. It only becomes earlier, for example
++    /// when a callback sets a timer.
++    end: Instant,
++}
++
+ /// This is the `ScriptThread`'s version of [`UserContents`] with the difference that user
+ /// stylesheets are represented as parsed `DocumentStyleSheet`s instead of simple source strings.
+ struct ScriptThreadUserContents {
+@@ -302,6 +312,9 @@ pub struct ScriptThread {
+ 
+     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
+     last_render_opportunity_time: Cell<Option<Instant>>,
++    /// The latest idle period, while there are callbacks from `requestIdleCallback()`.
++    #[no_trace]
++    idle_period: Cell<Option<IdlePeriod>>,
+     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
+     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
+     /// management when `WebView`s are closed.
+@@ -1080,6 +1093,7 @@ impl ScriptThread {
+                     webview_states: Default::default(),
+                     documents: DomRefCell::new(DocumentCollection::default()),
+                     last_render_opportunity_time: Default::default(),
++                    idle_period: Default::default(),
+                     window_proxies: Default::default(),
+                     incomplete_loads: DomRefCell::new(vec![]),
+                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
+@@ -1427,6 +1441,129 @@ impl ScriptThread {
+         should_generate_frame
+     }
+ 
++    fn is_running_animations(&self) -> bool {
++        self.documents.borrow().iter().any(|(_, document)| {
++            document.is_fully_active() &&
++                !document.window().throttled() &&
++                (document.animation_manager().needs_animation_ticks() ||
++                    document.needs_animation_frame())
++        })
++    }
++
++    /// The deadline of an idle period that began at `start`.
++    /// <https://html.spec.whatwg.org/multipage/#event-loop-processing-model>, computeDeadline
++    pub(crate) fn idle_period_deadline(no_gc: &NoGC, start: Instant) -> Instant {
++        with_script_thread(|script_thread| Some(script_thread.compute_idle_deadline(no_gc, start)))
++            .unwrap_or(start)
++    }
++
++    fn compute_idle_deadline(&self, no_gc: &NoGC, start: Instant) -> Instant {
++        // The specification divides 1000 by the refresh rate, which is not known here.
++        const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
++
++        // Step 1. Let deadline be this event loop's last idle period start time plus 50.
++        let mut deadline = start + Duration::from_millis(50);
++
++        // Step 3. For each win of the same-loop windows for this event loop, take the earliest
++        // of the map of active timers.
++        // Note: the timer scheduler has the timers of every window, and also the timer for the
++        // next rendering update.
++        if let Some(timer_deadline) = self.timer_scheduler.borrow().next_deadline() {
++            deadline = deadline.min(timer_deadline);
++        }
++
++        // Step 2. Let hasPendingRenders be false. Step 3.1 sets it to true if a window has
++        // animation frame callbacks or might have pending rendering updates.
++        let has_pending_renders = self.is_running_animations() ||
++            self.documents
++                .borrow()
++                .iter()
++                .any(|(_, document)| document.needs_rendering_update(no_gc));
++
++        // Step 4. If hasPendingRenders is true, then the next render deadline also applies.
++        if has_pending_renders && let Some(last_render) = self.last_render_opportunity_time.get() {
++            deadline = deadline.min(last_render + FRAME_INTERVAL);
++        }
++
++        // Step 5. Return deadline.
++        deadline
++    }
++
++    /// The idle period in which the next idle callback runs if no other work arrives first.
++    /// This is the latest idle period, or a new one that begins now or later. It is `None` if
++    /// there is no callback, or if other work is expected too soon.
++    fn next_idle_period(&self, no_gc: &NoGC) -> Option<IdlePeriod> {
++        // <https://w3c.github.io/requestidlecallback/#start-an-idle-period-algorithm>
++        // > Optionally, if the user agent determines the idle period should be delayed, return
++        // > from this algorithm.
++        // Without this, callbacks would run between the timers of a busy page. Nested timers
++        // are 4 milliseconds apart.
++        const MIN_IDLE_PERIOD: Duration = Duration::from_millis(5);
++
++        let mut has_requested = false;
++        let mut has_runnable = false;
++        for (_, document) in self.documents.borrow().iter() {
++            let callbacks = document.window().idle_callbacks();
++            if !callbacks.is_empty() && document.is_fully_active() {
++                has_requested = true;
++                has_runnable |= callbacks.next_runnable().is_some();
++            }
++        }
++        if !has_requested {
++            self.idle_period.set(None);
++            return None;
++        }
++
++        let now = Instant::now();
++        let mut start = now;
++        if let Some(mut period) = self.idle_period.get() {
++            period.end = period
++                .end
++                .min(self.compute_idle_deadline(no_gc, period.start));
++            self.idle_period.set(Some(period));
++            if has_runnable && now < period.end {
++                return Some(period);
++            }
++            // A callback that is requested during an idle period waits for the next one.
++            start = start.max(period.end);
++        }
++        let end = self.compute_idle_deadline(no_gc, start);
++        (end >= start + MIN_IDLE_PERIOD).then_some(IdlePeriod { start, end })
++    }
++
++    /// Run a single idle callback. The event loop then checks for other work, so that a list
++    /// of callbacks does not delay it.
++    /// <https://w3c.github.io/requestidlecallback/#invoke-idle-callbacks-algorithm>
++    fn run_idle_callback(&self, cx: &mut JSContext) {
++        let Some(period) = self.next_idle_period(cx.no_gc()) else {
++            return;
++        };
++        if period.start > Instant::now() {
++            return;
++        }
++
++        let windows = Self::fully_active_windows();
++        if self
++            .idle_period
++            .get()
++            .is_none_or(|current| current.start != period.start)
++        {
++            self.idle_period.set(Some(period));
++            for window in &windows {
++                window.idle_callbacks().start_idle_period();
++            }
++        }
++
++        // The oldest callback goes first, so that no window can keep out the others.
++        let next_window = windows
++            .iter()
++            .filter_map(|window| Some((window, window.idle_callbacks().next_runnable()?)))
++            .min_by_key(|(_, requested_at)| *requested_at);
++        if let Some((window, _)) = next_window {
++            invoke_idle_callback(cx, window, period.start);
++        }
++    }
++
+     /// Schedule a rendering update ("update the rendering"), if necessary. This
+     /// can be necessary for a couple reasons. For instance, when the DOM
+     /// changes a scheduled rendering update becomes necessary if one isn't
+@@ -1443,12 +1580,7 @@ impl ScriptThread {
+             .borrow()
+             .iter()
+             .any(|(_, document)| document.needs_rendering_update(no_gc));
+-        let running_animations = self.documents.borrow().iter().any(|(_, document)| {
+-            document.is_fully_active() &&
+-                !document.window().throttled() &&
+-                (document.animation_manager().needs_animation_ticks() ||
+-                    document.needs_animation_frame())
+-        });
++        let running_animations = self.is_running_animations();
+ 
+         // If we are not running animations and no rendering update is
+         // necessary, just exit early and schedule the next rendering update
+@@ -1528,10 +1660,12 @@ impl ScriptThread {
+         // Receive at least one message so we don't spinloop.
+         debug!("Waiting for event.");
+         let fully_active = self.get_fully_active_document_ids();
++        let idle_time = self.next_idle_period(cx.no_gc()).map(|period| period.start);
+         let mut event = self.receivers.recv(
+             &self.task_queue,
+             &self.timer_scheduler.borrow(),
+             &fully_active,
++            idle_time,
+         );
+ 
+         loop {
+@@ -1570,6 +1704,11 @@ impl ScriptThread {
+             }
+         }
+ 
++        // Idle callbacks have to wait if other work arrived in the meantime.
++        if sequential.len() > 1 {
++            sequential.retain(|message| !matches!(message, MixedMessage::Idle));
++        }
++
+         debug!("Processing {} messages", sequential.len());
+         for message in sequential.drain(..) {
+             // An earlier message can make a document inactive after its tasks were collected.
+@@ -1676,6 +1815,7 @@ impl ScriptThread {
+                     self.handle_msg_from_webgpu_server(cx, inner)
+                 },
+                 MixedMessage::TimerFired => {},
++                MixedMessage::Idle => self.run_idle_callback(cx),
+             }
+ 
+             ControlFlow::Continue(())
+@@ -1712,6 +1852,7 @@ impl ScriptThread {
+             #[cfg(feature = "webgpu")]
+             MixedMessage::FromWebGPUServer(_) => ScriptThreadEventCategory::WebGPUMsg,
+             MixedMessage::TimerFired => ScriptThreadEventCategory::TimerEvent,
++            MixedMessage::Idle => ScriptThreadEventCategory::ScriptEvent,
+         }
+     }
+ 
+diff --git a/components/script/messaging.rs b/components/script/messaging.rs
+index e898effc867ac460f3f10f44cf206eecd0d057fb..df0165f41b66882b8d8ac7ee6d9f2f5ae3f95da2 100644
+--- a/components/script/messaging.rs
++++ b/components/script/messaging.rs
+@@ -54,6 +54,8 @@ pub(crate) enum MixedMessage {
+     #[cfg(feature = "webgpu")]
+     FromWebGPUServer(WebGPUMsg),
+     TimerFired,
++    /// Nothing else arrived before the time at which an idle callback can run.
++    Idle,
+ }
+ 
+ impl MixedMessage {
+@@ -149,7 +151,7 @@ impl MixedMessage {
+             },
+             #[cfg(feature = "devtools")]
+             MixedMessage::FromDevtools(_) => None,
+-            MixedMessage::TimerFired => None,
++            MixedMessage::TimerFired | MixedMessage::Idle => None,
+             #[cfg(feature = "webgpu")]
+             MixedMessage::FromWebGPUServer(..) => None,
+         }
+@@ -469,12 +471,14 @@ pub(crate) struct ScriptThreadReceivers {
+ 
+ impl ScriptThreadReceivers {
+     /// Block until a message is received by any of the receivers of this [`ScriptThreadReceivers`]
+-    /// or the given [`TaskQueue`] or [`TimerScheduler`]. Return the first message received.
++    /// or the given [`TaskQueue`] or [`TimerScheduler`]. Return the first message received, or
++    /// [`MixedMessage::Idle`] if there is none by `idle_time`.
+     pub(crate) fn recv(
+         &self,
+         task_queue: &TaskQueue<MainThreadScriptMsg>,
+         timer_scheduler: &TimerScheduler,
+         fully_active: &FxHashSet<PipelineId>,
++        idle_time: Option<Instant>,
+     ) -> MixedMessage {
+         let mut select = Select::new();
+ 
+@@ -531,11 +535,14 @@ impl ScriptThreadReceivers {
+             }
+         };
+ 
+-        if let Some(deadline) = timer_scheduler.next_deadline() {
+-            select
+-                .select_deadline(deadline)
+-                .map(message_from_operation)
+-                .unwrap_or(MixedMessage::TimerFired)
++        let timer_deadline = timer_scheduler.next_deadline();
++        if let Some(deadline) = timer_deadline.into_iter().chain(idle_time).min() {
++            // Note: this prefers a message that has already arrived, even if the deadline is past.
++            match select.select_deadline(deadline) {
++                Ok(operation) => message_from_operation(operation),
++                Err(_) if timer_deadline == Some(deadline) => MixedMessage::TimerFired,
++                Err(_) => MixedMessage::Idle,
++            }
+         } else {
+             message_from_operation(select.select())
+         }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 810d61a02e1c943c51c4ebefa9de5bb471692885..9742da8c2f46e76c9efd69ef9b74f477d63701d8 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1336,6 +1336,10 @@ DOMInterfaces = {
+     'cx': ['Abort', 'ObjectStore', 'ObjectStoreNames'],
+ },
+ 
++'IdleDeadline': {
++    'cx': ['TimeRemaining'],
++},
++
+ 'InstallEvent': {
+     'realm': ['AddRoutes'],
+ },
+diff --git a/components/script_bindings/webidls/RequestIdleCallback.webidl b/components/script_bindings/webidls/RequestIdleCallback.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..86827c919bfc1bf139c4f939dd8bb568e72ce912
+--- /dev/null
++++ b/components/script_bindings/webidls/RequestIdleCallback.webidl
+@@ -0,0 +1,25 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/requestidlecallback/#window_extensions
++partial interface Window {
++  [Pref="dom_request_idle_callback_enabled"]
++  unsigned long requestIdleCallback(IdleRequestCallback callback,
++                                    optional IdleRequestOptions options = {});
++  [Pref="dom_request_idle_callback_enabled"]
++  undefined cancelIdleCallback(unsigned long handle);
++};
++
++dictionary IdleRequestOptions {
++  unsigned long timeout = 0;
++};
++
++// https://w3c.github.io/requestidlecallback/#the-idledeadline-interface
++[Exposed=Window, Pref="dom_request_idle_callback_enabled"]
++interface IdleDeadline {
++  DOMHighResTimeStamp timeRemaining();
++  readonly attribute boolean didTimeout;
++};
++
++callback IdleRequestCallback = undefined (IdleDeadline deadline);
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 2ae8e2eb42d67c24a0fc2693a472bee5a8ce0967..e7b82b6fbb7f12806e7d640acf52390d37ae59ed 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -48,6 +48,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_offscreen_canvas_enabled",
+     "dom_origin_private_file_system_enabled",
+     "dom_permissions_enabled",
++    "dom_request_idle_callback_enabled",
+     "dom_sanitizer_enabled",
+     "dom_scheduler_enabled",
+     "dom_serviceworker_enabled",

@@ -147,7 +147,7 @@ Page counts are the most that a fix could turn into finished pages.
 5. **Transfer an `OffscreenCanvas` that has a placeholder.** Three pages.
 6. **Clipboard commands and input events.** Three pages, and probably many failed assertions in `editing` and `input-events`.
 7. **Reach cross-site windows properly.** Return `opener`, and let a frame index the children of a cross-origin parent. Four pages. Three of them also expect partitioned storage.
-8. **Add `requestIdleCallback()`, `window.find()` and `PerformanceEventTiming`.** Two pages each.
+8. **Add `requestIdleCallback()`, `window.find()` and `PerformanceEventTiming`.** Two pages each. [Done](idle-find-event-timing.md) in a parked batch.
 9. **Keep a shared worker's `BroadcastChannel` working after its creator closes.** Two pages.
 10. **Fetch images in `shape-outside`.** One page. Our patches turn the property on, so this gap is ours to close.
 11. **Discard a cached page that blocks a database upgrade.** One page, but it can hang a real site.
