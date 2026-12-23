@@ -157,7 +157,7 @@ Steps 1 to 3 have at most 86 pages, of which Firefox or Safari passes 80.
 * **Gained:** 39 pages, and none is lost or crashes. 29 are among the 35 of step 1, where 22 to 28 were expected. Seven belong to later steps, and three were not listed.
 * **Lost:** six assertions that a `TypeError` is thrown for wrong `sendEncodings`. They passed because the method was missing. Step 3 checks the encodings.
 * **Off:** the difference is `enumerateDevices-with-navigation.https.html`, which passes in some runs only and has no connection.
-* **Rebased since:** the entry now follows `rtcdtlsrole`. With the preference on, that build passes 144 pages. The two more are `protocol/dtls-setup.https.html` and `webrtc-priority/RTCPeerConnection-ondatachannel.html`, which the entries before it are for.
+* **Rebased since:** the entry now follows `rtcdtlsrole`, at the end of the series after stage 1299. With the preference on, that build passes 144 pages. The two more are `protocol/dtls-setup.https.html` and `webrtc-priority/RTCPeerConnection-ondatachannel.html`, which the entries before it are for.
 * **Added lines:** 1,728, of which 187 are tests.
 
 The default build, with `rtc` and the preference off, passes the same 101 pages and 1,582 assertions before and after. It grows by 0.1 MB.
