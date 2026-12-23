@@ -10,6 +10,8 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 |---|---|---|---|---|
 | 1162 `beaconmixed` | [Beacon](https://w3c.github.io/beacon/#sendbeacon-method): `sendBeacon()` returns true once it starts a fetch | Returns false for a beacon blocked as mixed content | Chromium, Firefox and Safari do | `compat_beacon_mixed_content_enabled` |
 | 1180 `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
+| `linkheaderprefetch` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=prefetch` has no steps | Prefetches the resource | Chrome and Firefox do | `compat_link_header_prefetch_enabled` |
+| `linkheadermodulepreload` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=modulepreload` has no steps | Preloads the module | Chrome, Firefox and Safari do | `compat_link_header_modulepreload_enabled` |
 
 `compatprefs` adds both preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
