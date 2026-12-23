@@ -1,0 +1,1 @@
+**Keep a new image request's URL when an empty `src` came first.** An empty `src` queues a task that clears the URL. If the page set another `src` before it ran, the new image lost its URL. The task now checks that no later update has started. This one also applies without the experimental features.
