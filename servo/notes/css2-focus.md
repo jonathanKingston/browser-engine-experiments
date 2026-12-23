@@ -59,7 +59,12 @@ Each entry below was measured against the entry before it, on all 6,376 pages in
 
 ## Servo bugs seen on the way
 
-Both also happen without these entries, and are not fixed here.
+These also happen without these entries. Only the first one is fixed here.
 
+* Hiding the only list item or counter on a page left its boxes behind until another change. This came from the landed `counters` patch. `quotedepth` puts quotes through the same pass, so land `counterhidden` before it. Alone, it changes no result in `css/CSS2` or in 1,249 pages about counters, lists, quotes and `display`.
 * Later lines of a positioned inline box paint over positioned contents of its earlier lines.
 * The scrollable overflow of an absolute is cached with its old position. Narrow a scroll container around a relatively positioned block with a `right: 0` absolute in it, and `scrollWidth` keeps the old width.
+
+## The whole stack
+
+All entries together were also built on the series through `zoomtypedom`. On `css/CSS2` they take that build from 6,127 page passes to 6,229, with only the losses listed above. The 156 `zoom` pages keep their results. On 800 generated pages, changed from script and compared with a fresh layout, two are stale. Both are also stale without these entries.
