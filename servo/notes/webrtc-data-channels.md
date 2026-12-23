@@ -65,6 +65,17 @@ Another 96 pages changed from failing tests to a harness error, mostly because `
 
 The whole comparison ran twice. Except for the intermittent page, both runs had the same lost assertions, timeouts and errors. The lost pages and the timeouts of the first run also gave the same results in two more runs on both builds. No `idlharness`, worker or global interface page lost anything.
 
+### After landing
+
+The saved pairs were measured after stage 919. The same pages ran again on the builds of [stages 1031 and 1033](../results/controls/rtcdatachannels-rtcenable-landed.json.gz), which include 109 other stages.
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtcdatachannels` (1031) | 380 / 1,463 | 32,981 / 47,226 | 50 | 0 |
+| `rtcenable` (1033) | 426 / 1,463 | 33,876 / 47,237 | 65 | 0 |
+
+The page changes are the same, with 49 gained and the same three lost. Two more assertions are lost. Both check that a plain object can be posted to a service worker, in `MediaStreamTrack-transfer-to-shared-and-service-workers.https.html` and `MediaStreamTrackHandle-transfer-to-shared-and-service-workers.https.html`. The other stages made them pass, but with WebRTC on, the pages get a track and then fail to clean it up, because `stop()` is missing. The harness stops there and never runs that check. 17 pages newly time out and two stop doing so.
+
 ## Known gaps
 
 * **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. Add a permission check, or a separate preference, before using this configuration with GStreamer.
