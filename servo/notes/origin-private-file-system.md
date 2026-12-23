@@ -4,20 +4,20 @@ The stages are `opfsstorage`, `opfsdirectories`, `opfsiteration`, `opfsgetfile`,
 
 ## Results
 
-Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `svgimagesize`. Each patch was also compiled on its own. The rooting lint reports nothing with or without the stages. Each build ran the list three times. The saved pair is the first run of each.
+Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `dropwdframepaint`. Each patch was also compiled on its own, one stage earlier. The rooting lint reports nothing with or without the stages. Each build ran the list three times. The saved pair is the first run of each.
 
 | Pages | Count | Passed before | Passed after |
 |---|---:|---:|---:|
 | `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 928, 928, 928 | 1,005, 1,005, 1,005 |
-| Controls for messages, inherited origins and service workers | 444 | 328, 327, 328 | 328, 328, 328 |
+| Controls for messages, inherited origins and service workers | 444 | 334, 335, 335 | 333, 334, 335 |
 
 * 77 file system pages gained a pass in all three runs, including the 15 in service workers. Chrome and Firefox both pass 98 pages in `/fs/`, `/file-system-access/` and `/storage/`. Servo passed 22 of them and now passes all 98.
-* No page that passed every baseline run failed with the stages. `/service-workers/service-worker/fetch-event.https.html`, which fails on both builds, passed 33 assertions in every baseline run but only 11 in two runs with the stages. The cause is another page: `fetch-cors-exposed-header-names.https.html` never removes its worker for `resources/simple.html`, which then wins over the worker of any later page in the same browser. With that page first, both builds pass 11 assertions, three times out of three. In a new browser, both pass 33, 25 times out of 25.
-* `static-router-fetch-event.https.html` in the same folder failed one baseline run and none with the stages.
+* No page that passed every baseline run failed all three with the stages. `/service-workers/service-worker/fetch-event-within-sw.https.html` failed two of them. The cause is another page: `fetch-cors-exposed-header-names.https.html` never removes its worker for `resources/simple.html`, which then wins over the worker of any later page in the same browser. With that page first, `fetch-event-within-sw.https.html` fails three times out of three on both builds. In a new browser, it passes eight times out of eight on both. `fetch-event.https.html` is affected in the same way.
+* `static-router-fetch-event.https.html` in the same folder failed one of three runs on both builds.
 * `IndexedDB/idbtransaction-oncomplete.any` was unstable on both builds in earlier rounds, but not in this one. Two read-only transactions race, and the test expects the first to finish first.
 * Three `FileSystemObserver.https.tentative.any` pages went from `OK` to `ERROR`. They used to fail at `getDirectory()`. Now they go further and need `FileSystemObserver`, which is missing. They lost no passing assertion.
 
-Four earlier rounds, on stages `serviceworkers`, `workerimports` and `webtransportstats`, gained the same 77 pages. The patches have since been rebased onto stage `capturedeviceids`, which changed surrounding lines, the clone tag of a handle, and the origin of a broadcast channel’s `messageerror` event. That version has not been measured yet.
+Five earlier rounds, on stages `serviceworkers`, `workerimports`, `webtransportstats` and `svgimagesize`, gained the same 77 pages.
 
 35 pages in `/fs/` and `/file-system-access/` still fail. They need `move()`, `remove()`, `getUniqueId()`, `FileSystemObserver`, lock modes, storage buckets, the back/forward cache, or the file pickers and their permission methods. Chrome and Firefox do not both pass any of them.
 
