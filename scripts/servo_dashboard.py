@@ -17,11 +17,15 @@ import subprocess
 from blitz_overlap import STAGE
 from parity import area, changes
 import servo_advisories
+import servo_baseline
 import servo_combined
+import servo_devtools
+import servo_footprint
 import servo_latest
 import servo_media
 import servo_modes
 import servo_pageload
+import servo_privacy
 import servo_releases
 import servo_screenreader
 import servo_site_reports
@@ -258,6 +262,43 @@ def advisory_measure(saved):
     return {"count": found["patched"], "unpatched": found["base"]}
 
 
+def baseline_measure(features, passed):
+    """Count the widely available Baseline features that Servo passes, beside the major browsers.
+
+    The note carries the newly available ones and the features with no page to count.
+    """
+    levels = servo_baseline.count(features, passed)
+    wide, new = levels["high"], levels["low"]
+    uncounted = sum(level["features"] - level["countable"] for level in levels.values())
+    note = (f"Widely available features where at least {servo_baseline.SHARE}% of the feature's WPT pages pass, in our latest "
+            f"full run. Of the newly available ones Servo passes {new['pass']['servo']} of {new['countable']}. "
+            f"Another {uncounted} features have no page that can be counted. The rule matters: few features pass every page.")
+    return {"passed": wide["pass"]["servo"], "urls": wide["countable"], "note": note,
+            "browsers": {product: wide["pass"][product] for product in MAJOR},
+            "best": max(MAJOR, key=lambda product: wide["pass"][product])}
+
+
+def devtools_measure(saved, stages):
+    """Count the developer tools features that work at the newest saved stage, beside Firefox's."""
+    rows = {name: servo_devtools.counts(result)["All"] for name, result in saved["browsers"].items()}
+    working, tried = rows[max((name for name in rows if name in stages), key=stages.index)]
+    return {"passed": working, "urls": tried, "browsers": {"firefox": rows["firefox"][0]}, "best": "firefox"}
+
+
+def footprint_measure(saved):
+    """Give the memory of a blank page, with Chrome's and Firefox's figures, start-up time and size in the note."""
+    medians = {row: {name: cell["median"] for name, cell in cells.items()}
+               for row, cells in servo_footprint.figures(saved).items()}
+    blank, images, paint = (medians[row] for row in (("blank", "peak_mb"), ("images", "peak_mb"), ("start", "paint_ms")))
+    size = {name: row["gzip"] / 1e6 for name, row in saved["sizes"].items()}
+    note = (f"Peak memory of every process with a blank page open, where Chrome uses {blank['chrome']:.0f} MB and Firefox "
+            f"{blank['firefox']:.0f} MB. A page of images takes Servo {images['servo']:.0f} MB and Chrome "
+            f"{images['chrome']:.0f} MB. A blank page paints {paint['servo']:.0f} ms after launch, Chrome's after "
+            f"{paint['chrome']:.0f} ms. The whole build compressed is {size['servo']:.0f} MB, Chrome's {size['chrome']:.0f} MB. "
+            f"Medians on one {saved['machine']['cores']}-core Linux machine. Servo runs as one process and has no media codecs.")
+    return {"value": f"{blank['servo']:.0f} MB with a blank page", "note": note}
+
+
 def isolation_measure(saved, stages):
     """Count the site separations and process protections that hold in multiprocess mode, beside Chromium's.
 
@@ -278,6 +319,22 @@ def tls_measure(saved):
     found = saved["counts"]
     return {"passed": found["browsers"]["servo"]["matches"], "urls": found["cases"],
             "browsers": {"chrome": found["cases"], "firefox": found["browsers"]["firefox"]["matches"]}, "best": "firefox"}
+
+
+def privacy_measure(saved):
+    """Count the PrivacyTests checks that Servo passes on one machine, beside Chrome's.
+
+    A check counts when it passes or fails. The saved run says whether its figures are preliminary.
+    """
+    found = {name: servo_privacy.counts(saved["browsers"][name]["results"]) for name in ("servo", "chrome")}
+    judged = {name: {key: row["pass"] + row["fail"] for key, row in rows.items()} for name, rows in found.items()}
+    servo, chrome = found["servo"], found["chrome"]
+    note = (f"Checks from PrivacyTests, run against servers on one machine with Chrome for Testing beside Servo. "
+            f"On state partitioning Servo passes {servo['supercookies']['pass']} of {judged['servo']['supercookies']} "
+            f"and Chrome {chrome['supercookies']['pass']} of {judged['chrome']['supercookies']}. "
+            f"No one has checked the set-up with the suite's author, so these are not PrivacyTests results.")
+    return {"passed": servo["total"]["pass"], "urls": judged["servo"]["total"], "note": note,
+            "browsers": {"chrome": chrome["total"]["pass"]}, "best": "chrome", "preliminary": saved["preliminary"]}
 
 
 def release_measure(saved):
@@ -586,8 +643,12 @@ def build():
         # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
         "pageload": servo_pageload.load(),
         "advisories": advisory_measure(json.loads(servo_advisories.SAVED.read_text())),
+        "baseline": baseline_measure(servo_baseline.load()["features"], {"servo": latest, **browsers}),
+        "devtools": devtools_measure(json.loads(servo_devtools.SAVED.read_text()), [patch["name"] for patch in PINS["patches"]]),
+        "footprint": footprint_measure(json.loads(servo_footprint.SAVED.read_text())),
         "isolation": isolation_measure([json.loads(path.read_text()) for path in sorted(ISOLATION.glob("*.json"))],
                                        [patch["name"] for patch in PINS["patches"]]),
+        "privacy": privacy_measure(json.loads(servo_privacy.SAVED.read_text())),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
         "screenreader": screenreader_measure(json.loads(servo_screenreader.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
