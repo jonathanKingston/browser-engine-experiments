@@ -1,0 +1,1 @@
+**Implement TaskSignal and TaskController.** They extend the abort signal and controller with a priority that can change, and share their code for dependent signals. Both are behind `dom_scheduler_enabled`, which the experimental configuration turns on.
