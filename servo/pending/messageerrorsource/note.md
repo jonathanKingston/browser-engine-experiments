@@ -1,0 +1,1 @@
+**Name the sender in `messageerror`.** The event had no `origin` or `source`, so a page couldn’t tell whose message it missed or reply to it. [Causes and measurements](notes/origin-keyed-agent-clusters.md).
