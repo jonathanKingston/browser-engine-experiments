@@ -36,10 +36,10 @@ Status on 23 December 2026. Each fix was measured on its own set of pages, so no
 
 | Problem | Fix | Result | Status |
 |---|---|---|---|
-| CSS zoom, 22 pages | [#300](https://github.com/jonathanKingston/browser-engine-experiments/pull/300) | 21 pass again. `scrollTo-zoom.html` still fails. | Merged as pending |
+| CSS zoom, 22 pages | [#300](https://github.com/jonathanKingston/browser-engine-experiments/pull/300) | 21 pass again. `scrollTo-zoom.html` still fails. | Landed in [#344](https://github.com/jonathanKingston/browser-engine-experiments/pull/344) |
 | Masks, six pages and two timeouts | [#306](https://github.com/jonathanKingston/browser-engine-experiments/pull/306) | All eight pass. It also fixes a hang that no WPT page showed: opacity with an image mask or `polygon()` clip inside a clipping ancestor. | Landed in [#309](https://github.com/jonathanKingston/browser-engine-experiments/pull/309) |
-| Backdrop roots, two pages | [#301](https://github.com/jonathanKingston/browser-engine-experiments/pull/301) | Both pass | Merged as pending |
-| Touch actions, one page and two timeouts | [#303](https://github.com/jonathanKingston/browser-engine-experiments/pull/303) | The page and one timeout pass. `pointerevent_pointercapture_in_frame.html?pen` needs pointer capture across frames. | Merged as pending |
+| Backdrop roots, two pages | [#301](https://github.com/jonathanKingston/browser-engine-experiments/pull/301) | Both pass | Landed in [#313](https://github.com/jonathanKingston/browser-engine-experiments/pull/313) |
+| Touch actions, one page and two timeouts | [#303](https://github.com/jonathanKingston/browser-engine-experiments/pull/303) | The page and one timeout pass. `pointerevent_pointercapture_in_frame.html?pen` needs pointer capture across frames. | Landed in [#313](https://github.com/jonathanKingston/browser-engine-experiments/pull/313) and [#330](https://github.com/jonathanKingston/browser-engine-experiments/pull/330) |
 | Worker crash | `workerstopped`, then [#297](https://github.com/jonathanKingston/browser-engine-experiments/pull/297) for windows | No crash in 25 rounds | Landed, and merged as pending |
 | Assertions lost in three pages | None yet | Being traced | Open |
 
