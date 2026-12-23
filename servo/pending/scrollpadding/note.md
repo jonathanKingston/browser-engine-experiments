@@ -1,0 +1,1 @@
+**Support `scroll-padding` and `scroll-margin`.** Parse all of their longhands and shorthands. `scrollIntoView()`, focus and fragment navigation align to the region that the padding leaves clear and include the margin of the target. Page Up and Page Down move by the height of that region.
