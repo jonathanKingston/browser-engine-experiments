@@ -74,7 +74,31 @@ A worker that a service worker controls tells the manager so, and tells it again
 
 ## Images and other subresources
 
-`cssimagecredentials` to `svgtarget` follow `weblocksnames`. They have not been measured yet.
+`cssimagecredentials` to `svgtarget` follow `weblocksnames`. They pass 39 more pages and lose none, in three runs of each changed page on both builds, with a new browser each time. Six are service worker pages, 32 are CSS shapes pages and one is a mask page. The comparison covers all of `/service-workers/`, Content Security Policy, fetch, forms, scripts, workers, messaging, SVG, and the CSS image and float pages.
+
+| Entry | Service worker page |
+|---|---|
+| `cssimagecredentials`, `shapeoutsideimage`, `portmicrotasks` | `fetch-request-css-images.https.html` |
+| `cspredirectcount`, `cspworkerpath` | `fetch-csp.https.html` |
+| `mutedfunctions` | `opaque-script.https.html` |
+| `multipartimage` | `multipart-image.https.html` |
+| `formdatafiletype` | `fetch-request-xhr.https.html` |
+| `svgtarget` | `svg-target-reftest.https.html` |
+
+Limits:
+
+- `mutedfunctions` goes by the URL of the script. If a page loads one URL both with and without CORS, errors in its functions stay hidden for both. A function called through another window, and reported there, still shows its error.
+- An error in a string that a cross-origin script passes to a timer is visible, as the specification and WPT expect. That includes one thrown by a function of that script that the string calls.
+- `multipartimage` shows only the first image and does not animate.
+- A huge `shape-margin`, such as `1e9px`, removes the float area of an image. Gradients and `circle()` do the same without these entries.
+
+### Still failing
+
+| Page | Why |
+|---|---|
+| `fetch-canvas-tainting-video.https.html`, its `-cache` and `-with-range-request` variants, and three audio cases in `fetch-request-redirect.https.html` | The dummy media backend loads nothing, not even a WAV file without a service worker. The tainting checks need a run with GStreamer |
+| `fetch-audio-tainting.https.html` | Servo has no `createScriptProcessor()`. The page also needs decoded audio, so this belongs with Web Audio |
+| `embed-and-object-are-not-intercepted.https.html` | Servo does not load HTML in `<embed>`. The `embeddocument` entry of [#311](https://github.com/jonathanKingston/browser-engine-experiments/pull/311) adds that, but was not tried here |
 
 ### Left out on purpose
 
