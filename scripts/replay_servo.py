@@ -70,6 +70,9 @@ CRATES = {
     "glifo": Crate("https://github.com/linebender/vello.git", "glifo", "0.5.0",
                    "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa",
                    "glifo"),
+    "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
+                       "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
+                       "webrender"),
 }
 STYLO = {
     "selectors": "selectors",
