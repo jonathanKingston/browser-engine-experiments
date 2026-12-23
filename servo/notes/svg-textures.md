@@ -1,27 +1,24 @@
 # SVG images in WebGL textures
 
-Servo ignored an SVG `<img>` passed to `texImage2D` or `texSubImage2D`, without an error. The pending patch `svgtexture` draws and uploads it. All 75 pages that this blocked can now pass: 41 with 2D textures, and 34 with 3D textures once the 3D calls exist.
+Servo ignored an SVG `<img>` passed to `texImage2D` or `texSubImage2D`, without an error. The pending patch `svgtexture` draws and uploads it. All 75 pages that this blocked now pass: 41 with 2D textures and 34 with 3D textures.
 
 These results stay out of the WPT score, the priority counts and the dashboard.
 
 ## Results
 
-The pages come from the Khronos WebGL tests in Servo's own tree at the pin, and ran with the runner from `claude/explore-extra-suites`. Both builds were Linux release builds with software rendering, on stage 1299, `opfssync`.
+The pages come from the Khronos WebGL tests in Servo's own tree at the pin, and ran with the runner from `claude/explore-extra-suites`. Both builds were Linux release builds with software rendering, on stage 1504 with the eight pending [3D texture entries](https://github.com/jonathanKingston/browser-engine-experiments/pull/455). The patch lands after the last of those, `compressedteximage3d`.
 
-| Pages | Before | With `svgtexture` | With the 3D texture patches too |
-|---|---:|---:|---:|
-| 41 for 2D textures | 0 | 41 | 41 |
-| 34 for 3D textures | 0 | 0 | 34 |
+| Pages | Before | With `svgtexture` |
+|---|---:|---:|
+| 41 SVG pages for 2D textures | 0 | 41 |
+| 34 SVG pages for 3D textures | 0 | 34 |
+| All 2,099 WebGL pages outside `deqp` | 1,918 | 1,995 |
 
-`conformance/textures/misc/texture-upload-size.html` passes too. It checks the size of an SVG upload.
+Two more pages passed in the full run. The patch fixes `conformance/textures/misc/texture-upload-size.html`, which checks the size of an SVG upload. The other, `uniform-blocks-with-arrays.html`, crashed once before the patch and then passed 8 of 8 times on both builds.
 
-The 3D pages also need [the 3D texture calls](https://github.com/jonathanKingston/browser-engine-experiments/pull/455), which are pending too. They ran on a build with both.
+No page stopped passing. `transform_feedback.html`, which fails some checks on both builds, crashed once with the patch. The crash left no stack trace, so its cause is unknown. It ran 8 more times on each build without crashing. `gl-object-get-calls.html` sometimes times out on both builds.
 
-The patch now applies on top of `compressedteximage3d`, the last of those entries, and stage 1504. These results are from before that move, and are being measured again.
-
-The comparison of all 2,099 WebGL pages outside `deqp` is still running.
-
-The patch also moves the code that draws SVG images on ordinary pages. On 1,014 WPT pages that use SVG images, or images in a canvas, none was lost.
+The patch also moves the code that draws SVG images on ordinary pages. We ran 1,014 WPT pages that use SVG images, or images in a canvas, twice on each build, and none was lost. Six of them give different results from run to run on the same build: five `createImageBitmap` pages and `embedded-svg-document-fragment-does-not-scroll-svg-document.tentative.html`. The saved comparison leaves those out. It covers the other 1,008, and none changed.
 
 ## What size to draw at
 
@@ -56,7 +53,7 @@ Servo's SVG renderer doesn't fetch anything. An `<image>` in the SVG shows only 
 
 Each document numbers its own images. After an `<img>` moves to another document, its number could mean a different image there. Servo resets the image when it moves, and we could not reach such a mix-up. The patch still checks the origin of the image it drew.
 
-## With the 3D texture patches
+## The 3D texture calls
 
 Measuring the `<img>` can update layout, so `get_image_pixels` now needs a `JSContext`. Servo's bindings give every overload of a method the same context. All overloads of `texImage2D`, `texSubImage2D`, `texImage3D` and `texSubImage3D` therefore move from `no_gc` to `cx` in `Bindings.conf`. The 3D ones come from the pending 3D entries, so this patch lands after them.
 
