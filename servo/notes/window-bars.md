@@ -8,7 +8,7 @@
 
 The pair ran on Linux x86_64 on top of `compatprefs`: 204 pages under `the-window-object`, `browsers/windows`, `browsers/sandboxing` and the initial empty document, plus `idlharness.https.html` and `no-new-global.window.html`. Ten more pages pass, eight of which used to time out.
 
-One page, `iframe-src-204.html`, lost an assertion with a `SecurityError`. This race is not from the patch. The page then passed 70 of 70 repeats on the patched build, and the build without the patch failed the same way once in 73.
+One page, `iframe-src-204.html`, lost an assertion with a `SecurityError`. The page then passed 70 of 70 repeats on the patched build. The build without the patch threw the same error once in 73, in the assertion next to it, so the failure looks intermittent rather than new. Its cause has not been found.
 
 With `compat_window_bars_enabled` off, the 20 pages the first version changed ran again. Only `BarProp.window.html` and `window-open-popup-behavior.html` changed, and both now fail where WPT disagrees with the specification.
 

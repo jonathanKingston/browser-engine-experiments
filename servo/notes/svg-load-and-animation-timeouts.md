@@ -56,7 +56,7 @@ Four `density-corrected-image-svg` pages passed because no image was drawn on ei
 - Only `translate`, `rotate`, `scale` and `transform` are drawn from an animation. Animations made with `element.animate()` do not redraw the SVG.
 - Percentage translations and 3D transforms are ignored, as they were for `transform`.
 - An inline `transform` that the decoder cannot parse, such as `skewX(10deg)`, still replaces the computed one. This hides the other three properties too.
-- An `image` with a width of 1e30 crashes the decoder. A `data:` image did this before the patches, and now an image from a URL can too.
+- An `image` with a width of 1e30 crashed the browser. A `data:` image did this before the patches, and `svgimageload` let an image from a URL do it too. `svgimagesize` skips such an image instead.
 
 ## Other checks
 
