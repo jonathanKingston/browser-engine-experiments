@@ -57,7 +57,7 @@ No specification defines `window.find()`. [MDN](https://developer.mozilla.org/en
 | Text typed into form controls | Does not match | Chrome matches it, from memory. Not checked |
 | Default search | Ignores case, goes forward and does not wrap | The same |
 
-These browser reports are old, and no other browser was run here.
+These browser reports are old, and no other browser was run for this table.
 
 The search starts after the selection, or before it when going backwards. A match becomes the selection and scrolls into view. Without a match, the selection stays. An empty string never matches.
 
@@ -78,7 +78,9 @@ The search takes time in proportion to the page, whatever the string is. On a pa
 
 One result of `find()` changes. `wholeWord` uses the Unicode word rules that text fragments use, so `can` is not a word in `can't`.
 
-`findscroll` scrolls to the rectangles of the match. With a match in the middle of a paragraph of 20,000 words in a 300px column, the page stayed at the top before and shows the match after. The same goes for a match far down a scrolling box.
+`findscroll` scrolls to the rectangles of the match. With a match in the middle of a paragraph of 20,000 words in a 300px column, the page stayed at the top before and shows the match after. The same goes for matches in nested, sideways, vertical and right-to-left scrolling boxes, and in a frame.
+
+The same local pages ran in the Chromium that comes with Playwright, headless. Searching backwards, wrapping round, case, matches across lines and elements, searches after a script changes the page, `can` in `can't`, `<br>` and images all give the same result. One thing differs: Chromium scrolls the page to a match, but not a scrolling box inside it. Servo scrolls both, as it does for text fragments.
 
 The [saved comparison](../pending/findscroll/focused.json.gz) runs 793 pages: text fragments, selection, inert, focus, CSSOM View and the pages gained above. No page and no assertion changes with either stage. WPT has no page for these scroll positions or word rules, so local pages checked them on both builds. Searching 700,000 characters still takes 2 to 8 ms after the first search.
 
