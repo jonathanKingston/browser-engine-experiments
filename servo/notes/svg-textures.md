@@ -15,7 +15,9 @@ The pages come from the Khronos WebGL tests in Servo's own tree at the pin, and 
 
 `conformance/textures/misc/texture-upload-size.html` passes too. It checks the size of an SVG upload.
 
-The 3D pages also need [the 3D texture calls](https://github.com/jonathanKingston/browser-engine-experiments/pull/455), which are a separate pending change. They ran on a build with both. The two changes don't compile together as they are. See [below](#with-the-3d-texture-patches).
+The 3D pages also need [the 3D texture calls](https://github.com/jonathanKingston/browser-engine-experiments/pull/455), which are pending too. They ran on a build with both.
+
+The patch now applies on top of `compressedteximage3d`, the last of those entries, and stage 1504. These results are from before that move, and are being measured again.
 
 The comparison of all 2,099 WebGL pages outside `deqp` is still running.
 
@@ -56,6 +58,6 @@ Each document numbers its own images. After an `<img>` moves to another document
 
 ## With the 3D texture patches
 
-Measuring the `<img>` can update layout, so `get_image_pixels` now needs a `JSContext`. Servo's bindings give every overload of a method the same context. All overloads of `texImage3D` and `texSubImage3D` therefore have to move from `no_gc` to `cx` in `Bindings.conf` and take `cx: &mut JSContext`, as this patch does for 2D. `get_image_pixels` then takes `cx`, and the other uses become `cx.no_gc()`. Whichever change lands second needs this. The patches also touch neighboring lines in `Bindings.conf`, so they only apply together with `git apply --3way`.
+Measuring the `<img>` can update layout, so `get_image_pixels` now needs a `JSContext`. Servo's bindings give every overload of a method the same context. All overloads of `texImage2D`, `texSubImage2D`, `texImage3D` and `texSubImage3D` therefore move from `no_gc` to `cx` in `Bindings.conf`. The 3D ones come from the pending 3D entries, so this patch lands after them.
 
 `svgnosize`, also pending, changes the code that this patch moves into `draw_svg`. The later one needs rebasing.
