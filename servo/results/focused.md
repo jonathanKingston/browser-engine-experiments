@@ -521,3 +521,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [mediadevicespref](focused/mediadevicespref.json.gz) on `canvascapture` (recorded trees) | 738 / 2,161 (34.15%) | 739 / 2,161 (34.20%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
 | [capturepermission – capturedeviceids](focused/capturedeviceids.json.gz) on `mediadevicespref` (recorded trees) | 739 / 2,161 (34.20%) | 742 / 2,161 (34.34%) | 5 | 2 | 2 | 0 | 29 | 4 | 0 | 0 |
 | [dropwdframepaint](focused/dropwdframepaint.json.gz) on `svgimagesize` (recorded trees) | 666 / 1,206 (55.22%) | 667 / 1,206 (55.31%) | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [opfsstorage – opfssync](focused/opfssync.json.gz) | 1,262 / 1,560 (80.90%) | 1,338 / 1,560 (85.77%) | 77 | 1 | 52 | 1 | 780 | 2 | 0 | 0 |
