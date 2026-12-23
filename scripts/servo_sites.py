@@ -306,10 +306,7 @@ def shows(found, chrome):
 
 
 def reached(site):
-    """Whether the site let Chrome in when it was recorded, and Chrome loads it with text to compare.
-
-    A recording has no body for a first page that moves on at once, so such a site comes back empty.
-    """
+    """Whether the site let Chrome in when it was recorded, and Chrome loads it with text to compare."""
     status = site.get("recorded", {"status": 200})["status"]
     chrome = site["visits"]["chrome"]
     return chrome["status"] == "load" and chrome.get("text", 0) > 0 and status is not None and status < 400
