@@ -149,6 +149,10 @@ class DashboardTests(unittest.TestCase):
                              if {"chrome", "safari"} <= set(row["browsers"])), totals["priority"])
         self.assertEqual(totals["firefox_safari"], 94029)
         self.assertEqual([run["product"] for run in data["nightlies"]], ["chrome", "safari"])
+        history = data["history"]
+        self.assertEqual({run["product"] for run in history["runs"]}, {*PRODUCTS, "servo"})
+        for passed in [history["local"], *(run["passed"] for run in history["runs"])]:
+            self.assertTrue(0 < passed < history["urls"] < totals["urls"])
         for run in [data["nightly"], *data["runs"], data["estimate"], data["waiting"]]:
             self.assertLessEqual(run["nightlies"], min(run["passed"], totals["nightlies"]))
         for run in [data["nightly"], *data["runs"]]:
