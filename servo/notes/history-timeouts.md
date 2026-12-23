@@ -7,27 +7,28 @@
 | A | A frame, or a popup with an opener, kept its old document, so going back never loaded the page again. The pages wait for that load. | `003`, `004`, `window-open-popup-during-load`, `iframe-navigated-during-container-load`, `same-document-traversal-cross-document-traversal`, both `traverse_the_history_write` pages, `key-id-back-cross-document`, both `no-referrer` pages, both `back-cross-document-event-order` pages | `reloadedframes`, on `restoredentries` |
 | A2 | `navigation.back()` rejected with `InvalidStateError` when the target document was gone or its URL was hidden | both `no-referrer` pages, both `back-cross-document-event-order` pages | `hiddenentryurls`, `restoredentries` |
 | B | A window, link, form or location could not navigate a window whose document is in another script thread | three `*-samedocument-crosssite` pages, `sourceElement-opaque-origin` | `remotenavigation` |
-| C | `pageswap` was never fired | `reentrancy-on-serialize`, `pageswap-initial-navigation`, `pageswap-push-navigation-hidden-document` | `pageswapevent` |
+| C | `pageswap` is never fired | `reentrancy-on-serialize`, `pageswap-initial-navigation`, `pageswap-push-navigation-hidden-document` | `pageevents`, in another batch |
 | D | `document.open()` always aborted the document's fetches, even with no navigation to stop | both `abort-refresh-multisecond` pages | `openkeepsfetches` |
 | E | A traversal started by one frame fires no `navigate` event in the other frames it changes | `cross-origin-traversal-redirect`, `navigation-traverseTo-navigates-top-and-same-doc-child-and-cross-doc-child` | none |
 | F | `embed` and `frame` elements do not load HTML documents | `addEmbed`, `addFrame` | none |
 | G | One page each | `grandparent_session_aboutsrcdoc`, `defer-cross-origin` | none |
 
-Only A2 comes from this series. The pinned Servo has no Navigation API, and the stages that add it could not name an entry whose document was discarded. The other causes are in the pinned Servo.
+Only A2 comes from this series. The pinned Servo has no Navigation API, and the stages that add it could not name an entry whose document was discarded. The code behind A to D is the same in the pinned Servo. That comes from reading its source; the pages were not run on an unpatched build.
 
-`historysandbox` is not a cause of any hang. It fixes a problem that `reloadedframes` would expose more often: a sandboxed frame got its real origin back when history loaded its document again.
+`historysandbox` is not a cause of any hang. It fixes a problem that `reloadedframes` would expose more often: a sandboxed frame got its real origin back when history loaded its document again. The pinned Servo has the same code.
 
 ## Pages that still do not pass
 
-Eight pages still time out:
+Nine pages still time out:
 
 | Page | Finding |
 |---|---|
 | `iframe-navigated-during-container-load` | "Back traversal" goes back to a popup whose frame has history entries of its own. Closing that document would remove those entries and shorten `history.length`, so `reloadedframes` keeps it and no load follows. It needs entries for frames that outlive their document. |
 | `cross-origin-traversal-redirect` | Group E. The parent calls `history.back()` and waits for `navigate` in the frame. Only the document that starts a traversal gets the event. |
 | `addEmbed`, `addFrame` | Group F. The remote context never starts, because the element creates no navigable for an HTML document. |
-| `pageswap-initial-navigation` | `pageswap` fires, but the page ends the test in `pagehide`, which Servo does not fire on the initial `about:blank` because the page was never shown. |
-| `pageswap-push-navigation-hidden-document` | It waits for the WebDriver command that minimizes a window. |
+| `reentrancy-on-serialize` | Group C. It passed with an earlier patch here that fired `pageswap`. That patch was dropped because `pageevents` adds the same event and more. |
+| `pageswap-initial-navigation` | Group C. Even with `pageswap`, the page ends the test in `pagehide`, which Servo does not fire on the initial `about:blank` because the page was never shown. The pending `blankpagehide` changes that. |
+| `pageswap-push-navigation-hidden-document` | Group C. It also waits for the WebDriver command that minimizes a window. |
 | `defer-cross-origin` | Needs `deferPageSwap()`, a tentative API. Without it the `navigate` listener stops at an assertion. |
 | `grandparent_session_aboutsrcdoc` | The first message from the grandchild arrives before the child has finished loading. Changing the frame's `src` at that point replaces its history entry, so `history.back()` has no entry of the frame to return to. With a delay before the change, the frame goes back and loads its `srcdoc` again. |
 
@@ -40,7 +41,7 @@ Three finish and fail:
 
 ## Checks
 
-The seven patches share one pair, `opaqueorigins` against `pageswapevent`. It ran on Linux with four processes over 1,343 URLs: the 27 pages, plus nearby history, navigation, iframe and `document.open()` pages as controls. The two builds have 56 assertions that newly pass and none that newly fail. The WebTransport server was off for both runs because the machine has no IPv6.
+The six patches share one pair, `zoomtypedom` against `remotenavigation`. It ran on Linux with four processes over 1,343 URLs: the 27 pages, plus nearby history, navigation, iframe and `document.open()` pages as controls. 49 assertions newly pass and none newly fail. The changed pages ran three more times with the patches and once more without. 46 of the 49 gains held in every run. The other three also depend on timing: `navigation-unload-same-origin-fragment` failed in two of four runs with the patches, and `same-document-traversal-cross-document-traversal` and one assertion in `004` passed in one of two runs without them. The WebTransport server was off for both runs because the machine has no IPv6.
 
 Earlier drafts did lose passes, and each loss led to a fix in the patches:
 
@@ -54,5 +55,5 @@ Earlier drafts did lose passes, and each loss led to a fix in the patches:
 - Platform objects in `history.state`, such as a `Blob`, are lost when the document is loaded again.
 - `Navigation` entries on the far side of a cross-origin entry get new keys.
 - After a response without a document (204, 205 or a download), `document.open()` still aborts fetches, as it did before.
-- `pageswap` does not fire when a traversal shows a document that was kept alive, and `viewTransition` is missing.
 - `reloadedframes` and the pending `noopenergroup` add the same `noopener` field, because only the window that was opened knows whether it has an opener. Whichever lands second should drop its copy.
+- `reloadedframes` and the pending `frameunload` both add an argument to `unload_document`, so the second to land needs a small rebase.

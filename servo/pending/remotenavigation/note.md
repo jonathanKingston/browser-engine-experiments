@@ -1,1 +1,1 @@
-**Navigate windows in other script threads.** Let `window.open()`, links, forms and `Location` navigate a window whose document is in another script thread, after checking the sandboxing flags of the source.
+**Navigate windows in other script threads.** Let `window.open()`, links, forms and `Location` navigate a window whose document is in another script thread, after checking the sandboxing flags of the source. The [history notes](notes/history-timeouts.md) list the pages and causes for this group of six.
