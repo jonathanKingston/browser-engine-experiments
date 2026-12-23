@@ -1,1 +1,0 @@
-**Support the until-found state of the hidden attribute.** The element hides its contents with `content-visibility: hidden`, or with `display: none` when containment is off, and `hidden` reads as `"until-found"`.

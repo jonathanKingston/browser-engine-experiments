@@ -79,6 +79,31 @@ The saved pairs were measured after stage 919. The same pages ran again on [buil
 
 The page changes are the same, with 49 gained and the same three lost. Two more assertions are lost. Both check that a plain object can be posted to a service worker, in `MediaStreamTrack-transfer-to-shared-and-service-workers.https.html` and `MediaStreamTrackHandle-transfer-to-shared-and-service-workers.https.html`. The other stages made them pass, but with WebRTC on, the pages get a track and then fail to clean it up, because `stop()` is missing. The harness stops there and never runs that check. 17 pages newly time out and two stop doing so. All lost and newly timed out pages gave the same results in two more runs on both builds. The connection to Chromium and the tests of the crate also pass on that build.
 
+## Faster connections and `bufferedAmount`
+
+Three pending entries follow [`rtclibwebrtc`](webrtc-libwebrtc.md). They are step 1 of [the transports plan](webrtc-gap-transports.md#plan). The same 430 WebRTC and statistics pages ran on each build, before `rtclibwebrtc` existed:
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtcenable` | 49 / 430 | 1,019 / 3,520 | 17 | 0 |
+| `rtcupdate` | 52 / 430 | 1,054 / 3,520 | 16 | 0 |
+| `rtcnomination` | 53 / 430 | 1,055 / 3,520 | 15 | 0 |
+| `rtcbuffer` | 54 / 430 | 1,076 / 3,520 | 14 | 0 |
+
+No page or assertion was lost at any step. A second run of each build passed the same pages and assertions. `enumerateDevices-with-navigation.https.html` timed out in only one of the two runs of `rtcenable`, so its change is not from these entries.
+
+`rtcupdate` was measured again after `rtclibwebrtc` at stage 1210, both with `rtc`. It went from 58 pages and 1,127 assertions to 61 and 1,162, and lost none.
+
+* `rtcupdate` accepts offers whose media sections have different ICE credentials.
+* `rtcnomination` removes a wait of one second before each connection. `RTCDataChannel-close.html` no longer times out.
+* `rtcbuffer` lowers `bufferedAmount` when data is first sent. This needs a patch to `rtc-sctp`, which adds a test to that crate, too. `RTCDataChannel-bufferedAmount.html` no longer times out.
+
+The last build also connected to Chromium 159 on the same Linux machine, with each browser making the offer, and with Chromium’s local addresses hidden and visible. The messages described above arrived intact in both directions, and the channels closed on both sides.
+
+An unanswered DTLS handshake is given up after about 8 seconds. With the defaults of 0.21.5 it would take about three minutes, and the page would not see the failure until then.
+
+Using a peer-reflexive address at once may pick it before a better path is known. All runs were between peers on one machine. `rtc` 0.21.5 came out on 22 December 2026, so it has had little use.
+
 ## Small attributes and checks
 
 These seven entries were measured together, on the same 1,463 pages. They gained nine pages and 107 assertions. No page, assertion or status was lost, and the same pages time out.
@@ -98,14 +123,78 @@ The nine pages also passed in a second run. The rooting lint reports no errors. 
 
 `rtcsdpchecks` connected to Chromium 159 on the same Linux machine with each browser making the offer and Chromium’s addresses hidden and visible. It also connected when only one side passed on its candidates. Messages of up to 65,535 bytes and 100 ordered messages arrived intact in both directions. The descriptions, the candidates and all their attributes on Servo’s page never contained a local address. The tests of the crate pass with a network and with only a loopback interface.
 
+## Transports, certificates, statistics and workers
+
+Nineteen pending entries follow `rtcbuffer` and need `rtcsdpchecks`, too. They are steps 3 to 8 of [the transports plan](webrtc-gap-transports.md#plan), the Content Security Policy, and closing with the document. They were measured after `rtcenable` with all ten earlier entries, which is the first row. The same 430 pages ran on each build:
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtcbuffer` | 63 / 430 | 1,183 / 3,520 | 15 | 0 |
+| `rtctransports` | 68 / 430 | 1,260 / 3,521 | 15 | 0 |
+| `rtcselectedpair` | 70 / 430 | 1,293 / 3,521 | 16 | 0 |
+| `rtcchannelid` | 70 / 430 | 1,296 / 3,521 | 15 | 0 |
+| `rtcmaxmessagesize` | 71 / 430 | 1,297 / 3,521 | 16 | 0 |
+| `rtcgeneratecertificate` | 72 / 430 | 1,331 / 3,521 | 15 | 0 |
+| `rtcremotecertificates` | 72 / 430 | 1,333 / 3,521 | 15 | 0 |
+| `rtccertificateclone` | 73 / 430 | 1,337 / 3,521 | 15 | 0 |
+| `rtcicerestart` | 74 / 430 | 1,346 / 3,521 | 14 | 0 |
+| `rtcgetstats` | 77 / 430 | 1,377 / 3,521 | 14 | 0 |
+| `rtcdatachanneltransfer` | 80 / 430 | 1,425 / 3,521 | 14 | 0 |
+| `rtccsp` | 82 / 430 | 1,427 / 3,521 | 15 | 0 |
+| `rtcdtlsfailure` | 83 / 430 | 1,432 / 3,521 | 13 | 0 |
+| `rtcunload` | 85 / 430 | 1,435 / 3,521 | 13 | 0 |
+| `rtcansweredids` | 86 / 430 | 1,435 / 3,521 | 14 | 0 |
+| `rtcrelayonly` | 86 / 430 | 1,436 / 3,521 | 13 | 0 |
+| `rtcpranswer` | 87 / 430 | 1,437 / 3,521 | 13 | 0 |
+| `messageportstart` | 87 / 430 | 1,438 / 3,521 | 14 | 0 |
+| `rtcrestartanswer` | 87 / 430 | 1,438 / 3,521 | 13 | 0 |
+| `rtcmediasections` | 87 / 430 | 1,438 / 3,521 | 14 | 0 |
+
+A twentieth, `maplikeget`, was built between `rtcdatachanneltransfer` and `rtccsp` and changed no result. The same fix has since landed as stage 1164, so it is gone.
+
+No page was lost at any step. These assertions and statuses got worse:
+
+* `RTCSctpTransport-maxMessageSize.html` can read the limit from `rtctransports` on, and one check fails until `rtcmaxmessagesize` applies it.
+* `protocol/handover-datachannel.html` failed before because there was no `sctp`. From `rtctransports` on it gets to the handover and times out there. See the known gaps.
+* `RTCDataChannel-worker-GC.html` lost its control check at `rtcansweredids`, but only in that run. It closes the remote peer without waiting for a connection, and passed only once or twice in eight more runs of each of three builds. Its other check cannot pass: it calls `assert_false()` on `undefined` when the channel correctly stays open.
+* `enumerateDevices-with-navigation.https.html` and `RTCRtpSender-maxFramerate.https.html` change between runs of the same build. They never pass.
+
+The entries also apply after stage 1125. [Builds with and without them](../results/controls/rtcbuffer-rtcmediasections-stage1125.json.gz) ran every page above, the 1,463 pages of `rtcenable` and the 1,797 pages with ports there. That is 3,185 different pages:
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtcbuffer` | 1,734 / 3,185 | 45,672 / 60,176 | 133 | 0 |
+| `rtcmediasections` | 1,760 / 3,185 | 45,942 / 60,177 | 130 | 0 |
+
+No page or assertion was lost, and only `protocol/handover-datachannel.html` newly times out. Service workers now have `clients`, so the pages that send them a certificate or a data channel pass, too.
+
+What to know about them:
+
+* **Backend.** `rtc` has no events for most of this. The driver compares the states of the transports, the selected pair and the channels after each event, and reports what changed.
+* **Addresses.** Statistics and the selected pair give the names that the page already has. A remote candidate that only connectivity checks revealed has a port, a priority and the foundation 0, but no address.
+* **Messages.** The limit is 256 KiB, as in Chromium. `send()` throws a `TypeError` above the smaller of that and the remote limit.
+* **Certificates.** ECDSA keys use P-256. RSA keys have 2,048, 3,072 or 4,096 bits. 1,024 is refused, which costs one assertion. `rtc` uses only the first certificate of the configuration.
+* **ICE restart.** `rtc` ended the ICE session as soon as either side applied an offer that restarts it. The patches keep it until the answer, and keep its pair until the new credentials have one. So messages keep arriving, the states stay `connected`, and a rollback changes nothing.
+* **Transfer.** The page that created the channel keeps the connection. The worker’s channel exchanges messages with it over IPC, and closes when the page goes away.
+* **Relay only.** `iceTransportPolicy: "relay"` was ignored, so the peers connected directly. Now nothing is gathered and nothing is sent, and descriptions leave out the candidates from before the policy changed. TURN servers would make it useful.
+* **Unloading.** Peer connections close with their document. A page with an open one is not kept in the back/forward cache, because it would find it closed.
+* **Message ports.** `messageportstart` fixes a general bug that a WebRTC page found: script that set `onmessage` and then added another listener missed the messages that had been waiting. It was also run on 1,797 pages that use ports or shared workers: with the two entries after it, none lost a page or an assertion. `webcodecs/serialization-to-shared-and-service-workers.https.html` stopped timing out.
+
+The last build connected to Chromium 159 on the same Linux machine with each browser making the offer and Chromium’s addresses hidden and visible. A message of 262,144 bytes arrived intact in each direction, and one more byte threw. Each side restarted ICE once. The certificates, which had been in IndexedDB, matched the fingerprints in the statistics and descriptions. A channel that was transferred to a worker exchanged messages with the other browser.
+
+The six tests of `RTCConfiguration-iceTransportPolicy.html` that connect use a transceiver. With a data channel instead, they pass, but take a minute, because `rtc-ice` needs 30 seconds to give up. That is the time limit of the page.
+
 ## Known gaps
 
 * **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. The pending stages in [Media capture](media-capture.md) add a separate preference and a permission check.
-* **The GStreamer backend still shows local addresses.** It has its own ICE agent, which `rtclocaladdress` does not change. It has been compiled up to `rtcdatachannels` but not tested.
-* The Content Security Policy directive `webrtc 'block'` and the connection allowlist have no effect on WebRTC.
-* There are no tracks, transceivers, statistics, ICE restarts or STUN and TURN servers.
-* `rtc` rejects an offer whose media sections have different ICE credentials. This accounts for 34 failures in `RTCPeerConnection-addIceCandidate.html`.
-* `rtc` counts data as sent when the peer acknowledges it, so `bufferedAmount` falls late. Messages over 64 KiB fail.
+* **GStreamer builds are untested.** At this pin Servo already connects the GStreamer media backend to `components/webrtc`, so it uses `rtc` and hides local addresses, too. Nothing uses its older `webrtcbin` controller. The stages were compiled with GStreamer up to `rtcdatachannels`, but no test ran.
+* The connection allowlist has no effect on WebRTC.
+* There are no tracks or transceivers.
+* There are no STUN and TURN servers. Peers that cannot reach each other directly do not connect.
+* `rtc` cannot make a second DTLS connection, so a peer cannot be replaced by another with a new certificate. `protocol/handover-datachannel.html` needs that.
+* `rtc-ice` drops checks that arrive before the answer. It can answer them, but only does so for its own handshake extension. `webrtc-stats/getStats-remote-candidate-ufrag.html` waits for one and times out.
+* A negotiated channel that was closed before the peers connected still resets its stream afterwards. That closes a new channel with the same id.
+* The `priority` of a data channel has no effect.
 * The local address is read when the connection is created. If the network changes before gathering, there is no candidate.
 * The comments cite steps of the WebRTC specification that have not been checked against its current text.
 * Only Linux x86_64 has been tested. macOS can block multicast until the user allows access to the local network. Firefox, Safari and connections between machines have not been tested.
@@ -113,3 +202,5 @@ The nine pages also passed in a second run. The rooting lint reports no errors. 
 ## libwebrtc
 
 The same script code also ran on libwebrtc through `webrtc-sys` 0.3.42, once on each backend after `containershorthand`. libwebrtc passed 48 pages and 1,078 assertions, against 49 and 1,019 for `rtc`. It accepts offers with separate ICE credentials, updates `bufferedAmount` sooner and reports the fingerprint failure. It reported errors in the six pages that close a channel straight after sending. The release build grew by 25 MB instead of 5 MB. A channel label that is not UTF-8 aborted the process in a test outside the browser, and the build downloads a prebuilt library. The stages here use `rtc` alone. Reconsider libwebrtc before adding audio or video.
+
+It has since become [an optional backend](webrtc-libwebrtc.md) with the features on this page.

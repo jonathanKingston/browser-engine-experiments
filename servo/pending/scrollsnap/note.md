@@ -1,1 +1,0 @@
-**Snap script scrolls to `scroll-snap-align` positions.** Collect the snap areas of each scroll container with its spatial tree and choose the end position there for `scrollTo()`, `scrollBy()`, `scrollIntoView()`, `scrollTop` and keyboard scrolls. The properties stay behind the `layout_css_scroll_snap_enabled` preference.

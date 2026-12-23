@@ -1,1 +1,0 @@
-**Attach CSS animations to scroll and view progress timelines.** Parse `scroll-timeline`, `view-timeline` and `timeline-scope`, and resolve the names in `animation-timeline` after each layout. Script samples these animations instead of the native clock. [Design, measurements and gaps](notes/scroll-driven-animations.md).
