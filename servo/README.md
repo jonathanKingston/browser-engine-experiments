@@ -1371,6 +1371,15 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1288. **Name the site in permission prompts.** Pass the requesting origin to the embedder and show it in servoshell’s dialog. This covers every permission.
 1289. **Give each site its own device ids.** Replace the names that the media backend uses with random ids for each origin. They last as long as the process.
 1290. **Stop tracking when a parent first shows each frame.** This backs out stage 1059. Stage 1148 waits for the latest display list of every document in the WebView, including the parent, so the earlier wait has no effect. The change around `zoomiframe` was merged by hand.
+1291. **Keep a file system for each storage key.** The client storage thread stores the tree of files and directories in SQLite and names the contents on disk with generated ids, so no name from script becomes part of a path. Nothing uses it before `opfsdirectories`.
+1292. **Add navigator.storage.getDirectory() and directory handles.** The preference is `dom_origin_private_file_system_enabled`, which the experimental configuration turns on. Handles hold a path and every operation runs in the storage thread for the origin of its connection. Opaque origins get a `SecurityError`.
+1293. **Iterate over directory handles.** Add `entries()`, `keys()` and `values()`, and let the bindings generator accept asynchronous iterators over pairs. Each step asks for the first name after the last one, so entries can come and go in between.
+1294. **Add FileSystemFileHandle.getFile().** The storage thread registers the file with the file manager directly, in the same process. Content processes only receive the id of the resulting `File` and cannot register paths.
+1295. **Stop reading a sliced file at the end of the slice.** A slice of a file on disk returned everything after its start. Only files that a user picked could show this before `opfsgetfile`.
+1296. **Add FileSystemFileHandle.createWritable().** Writes go to a copy that replaces the contents when the stream closes. Writers share a lock that blocks removal and `createSyncAccessHandle()`, and writes count towards the quota of the origin.
+1297. **Set the origin and source of messageerror events on windows.** A page can then tell who sent a message that it could not read, such as a file system handle from another origin. A broadcast channel’s event gets the origin too, taken from the same patch in #405.
+1298. **Serialize file system handles.** They can be sent with `postMessage()` and stored in IndexedDB. A handle from another origin fails to deserialize.
+1299. **Add FileSystemFileHandle.createSyncAccessHandle().** Dedicated workers can read and write a file in place under an exclusive lock. Each call blocks the worker until the storage thread replies. See [the notes](notes/origin-private-file-system.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1701,7 +1710,7 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
 
-[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately.
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. Both Acid pictures fail for [causes outside the series](notes/acid-reference-pictures.md).
 
 ## Replay a patch
 
@@ -1723,6 +1732,8 @@ python3 scripts/servo_results.py --compare selectors "$out/base.json" "$out/sele
 python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
+
+Add `--raw-log FILE` to keep the screenshots of each reftest that fails. `python3 scripts/servo_pictures.py FILE --out DIR` then writes each test picture, its reference and their difference, and prints how many pixels differ, by how much and where.
 
 The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
@@ -1856,7 +1867,7 @@ It takes the Interop focus areas and their tests from `results/interop.json.xz`.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 
-The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
+The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows text on it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. A recording has no body for a first page that moves on at once with a script, so such a site comes back empty in every browser and doesn't count. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
