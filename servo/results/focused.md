@@ -466,3 +466,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [windowstopped](focused/windowstopped.json.gz) on `rtcdatachannels` (recorded trees) | 459 / 732 (62.70%) | 459 / 732 (62.70%) | 0 | 0 | 0 | 0 | 3 | 0 | 0 | 0 |
 | [zoomattribute – zoomtypedom](focused/zoomtypedom.json.gz) on `rtcdatachannels` (recorded trees) | 2,100 / 2,862 (73.38%) | 2,172 / 2,862 (75.89%) | 73 | 1 | 44 | 0 | 199 | 0 | 0 | 0 |
 | [clientids – controlledprefetch](focused/controlledprefetch.json.gz) on `workerrequestbody` (recorded trees) | 3,368 / 4,264 (78.99%) | 3,409 / 4,264 (79.95%) | 42 | 1 | 36 | 0 | 224 | 3 | 1 | 0 |
+| [webtransport – webtransportstats](focused/webtransportstats.json.gz) on `workerrequestbody` (recorded trees) | 1,287 / 2,054 (62.66%) | 1,418 / 2,054 (69.04%) | 132 | 1 | 56 | 1 | 1,276 | 2 | 0 | 0 |
