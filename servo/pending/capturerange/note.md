@@ -1,0 +1,1 @@
+**Accept every range in the capture constraints of a page.** With GStreamer, `getUserMedia` crashed the page when a range had a minimum above its maximum, such as `frameRate: {min: 100, max: 10}`, and ignored one with a single value. The first now finds no device. The dummy build does not change.

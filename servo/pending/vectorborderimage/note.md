@@ -1,0 +1,1 @@
+**Fit vector border images without a size to their area.** An SVG with only a `viewBox` was cut at its default size, which put the slices in the wrong place. Drop when upstream Servo uses the default sizing algorithm.
