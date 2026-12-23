@@ -6,7 +6,11 @@
 
 ## Measurements
 
-The first version of the patch ran on Linux x86_64 on top of `workerfetchbody`: 204 pages under `the-window-object`, `browsers/windows`, `browsers/sandboxing` and the initial empty document, plus `idlharness.https.html` and `no-new-global.window.html`. Ten more pages pass, eight of which used to time out. No assertion or page lost a pass. The current version is being measured again on top of `compatprefs`.
+The pair ran on Linux x86_64 on top of `compatprefs`: 204 pages under `the-window-object`, `browsers/windows`, `browsers/sandboxing` and the initial empty document, plus `idlharness.https.html` and `no-new-global.window.html`. Ten more pages pass, eight of which used to time out.
+
+One page, `iframe-src-204.html`, lost an assertion with a `SecurityError`. This race is not from the patch. The page then passed 70 of 70 repeats on the patched build, and the build without the patch failed the same way once in 73.
+
+With `compat_window_bars_enabled` off, the 20 pages the first version changed ran again. Only `BarProp.window.html` and `window-open-popup-behavior.html` changed, and both now fail where WPT disagrees with the specification.
 
 `w.location = url` on a cross-origin popup throws a `SecurityError`, with or without this patch.
 
