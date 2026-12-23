@@ -1370,6 +1370,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1287. **Let tests grant capture automatically.** `dom_media_devices_testing_grant_permission` answers the prompts that the runner cannot. It is off by default and not part of the experimental configuration. Only `wpt-prefs.json` sets it.
 1288. **Name the site in permission prompts.** Pass the requesting origin to the embedder and show it in servoshell’s dialog. This covers every permission.
 1289. **Give each site its own device ids.** Replace the names that the media backend uses with random ids for each origin. They last as long as the process.
+1290. **Stop tracking when a parent first shows each frame.** This backs out stage 1059. Stage 1148 waits for the latest display list of every document in the WebView, including the parent, so the earlier wait has no effect. The change around `zoomiframe` was merged by hand.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
@@ -1841,6 +1842,8 @@ Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and
 
 That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
 
+The Speed section compares Speedometer 3 times with unpatched Servo. It reads `speedometer-baseline.json` and the table beside it in [`bench/compare`](bench/compare/compare.md). The JSON file names the last stage in the timed build, so the page can say how many stages came later. Replace both files together after a new run. [The note](notes/speedometer-baseline.md) has the method.
+
 The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
 
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
@@ -1848,6 +1851,8 @@ The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
+
+The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
 
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
@@ -2078,4 +2083,6 @@ All 164 new errors repeated in both pairs, and none of those pages passed before
 
 ## Pending patches together
 
-A [Linux run of 115 patches](notes/pending-together.md) compared the series through `serviceworkers` with the same series plus every patch then pending. It passed 103,411 of 128,648 URLs, up from 102,894. Two repeats reproduced 581 gains and 67 losses. Of those losses, 31 came from SVG text that had matched a blank page. The totals are not comparable with the macOS runs above. The dashboard applies the repeated changes to its estimate with pending patches.
+A [macOS run of 63 patches](notes/pending-together-stage-1210.md) compared stage 1210 with the same stage plus every patch then pending. It passed 105,053 of 128,648 URLs, up from 104,767, and 88,956 of the 95,184 that Chrome and Safari both pass, up from 88,783. Two repeats reproduced 295 gains and five losses, none of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
+
+An earlier [Linux run of 115 patches](notes/pending-together.md) did the same for the series through `serviceworkers`. It passed 103,411 URLs, up from 102,894. Its totals are not comparable with the macOS runs.
