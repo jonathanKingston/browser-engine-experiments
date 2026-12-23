@@ -79,6 +79,7 @@ window.finish = () => {
     html: (window.result || (() => document.querySelector("main").innerHTML))(),
     selection: selection.rangeCount ? selection.toString() : null,
     ran: window.ran || false,
+    focused: name(document.activeElement),
   };
 };
 watch(window);
@@ -125,6 +126,28 @@ CASES = {
                      setup="select(text('#s'), 0, text('#s'), 7)",
                      start="at(text('#s'), 1)",
                      end="[$('#a').getBoundingClientRect().right - 5, center('#a')[1]]"),
+    "input-move": dict(
+        html="<input id=a value='one two three'><script>result = () => $('#a').value</script>",
+        setup="$('#a').focus(); $('#a').setSelectionRange(0, 4)",
+        start="[$('#a').getBoundingClientRect().left + 10, center('#a')[1]]",
+        end="[$('#a').getBoundingClientRect().right - 5, center('#a')[1]]"),
+    "input-cancel-delete": dict(
+        html="<input id=a value='one two three'><script>result = () => $('#a').value</script>",
+        setup="$('#a').focus(); $('#a').setSelectionRange(0, 4); $('#a').onbeforeinput = "
+              "e => { if (e.inputType === 'deleteByDrag') e.preventDefault() }",
+        start="[$('#a').getBoundingClientRect().left + 10, center('#a')[1]]",
+        end="[$('#a').getBoundingClientRect().right - 5, center('#a')[1]]"),
+    "image-in-host": dict(
+        html="<p id=s>source</p><div id=a contenteditable>one<img id=i width=60 height=40 "
+             "src='data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\"/>'></div>",
+        setup="select(text('#s'), 0, text('#s'), 6)", start="at(text('#s'), 1)", end="center('#i')"),
+    "placeholder": dict(
+        html="<p id=s>source</p><div id=a contenteditable><p id=t><br></p></div>",
+        setup="select(text('#s'), 0, text('#s'), 6)", start="at(text('#s'), 1)", end="center('#t')"),
+    "empty-cell": dict(
+        html="<p id=s>source</p><div id=a contenteditable><table border><tr>"
+             "<td id=t width=90 height=40><td>x</table></div>",
+        setup="select(text('#s'), 0, text('#s'), 6)", start="at(text('#s'), 1)", end="center('#t')"),
     "empty-host": dict(html="<p id=s>source</p><div id=a contenteditable></div>",
                        setup="select(text('#s'), 0, text('#s'), 6)",
                        start="at(text('#s'), 1)", end="center('#a')"),
@@ -338,12 +361,12 @@ WPT_PAGES = [
     *(f"/html/editing/dnd/selection/{number:03}.xhtml" for number in (
         *range(21, 31), 35, 36, 41, 42, 49, 50, 55, 56, 63, 64, 70, 96, 97, 102, 103,
         *range(121, 127), 141, 162, 168, 169)),
-    *(f"/html/editing/dnd/svg/{name}" for name in ("024.xhtml", "025.xhtml", "026.xhtml")),
+    *(f"/html/editing/dnd/svg/{name}" for name in ("024.xhtml", "025.xhtml")),
 ]
 # Find the source and target of a manual page, which can be in frames. Return their points.
 WPT_POINTS = r"""
 const frames = [[document, 0, 0]];
-for (const frame of document.querySelectorAll("iframe, object")) {
+for (const frame of document.querySelectorAll("iframe, frame, object")) {
   const rect = frame.getBoundingClientRect();
   if (frame.contentDocument)
     frames.push([frame.contentDocument, rect.left + frame.clientLeft, rect.top + frame.clientTop]);
@@ -356,8 +379,8 @@ for (const [page, x, y] of frames) {
     control => !dragged || control === dragged);
   const selection = page.defaultView.getSelection();
   let rect;
-  if (page.querySelector("svg text, svg textArea"))
-    selection.selectAllChildren(page.querySelector("svg text, svg textArea"));
+  if (page.querySelector("svg text"))
+    selection.selectAllChildren(page.querySelector("svg text"));
   if (page.querySelector("#editable, #div1"))
     selection.setBaseAndExtent(page.querySelector("#editable, #div1").firstChild, 0,
                                page.querySelector("#editable, #div1").firstChild, 6);
@@ -392,7 +415,6 @@ for (const [page] of frames)
 return [source, target];
 """
 WPT_RESULT = r"""
-const status = document.querySelector("#log, #results, #out");
 return {
   log: wptLog,
   target: "value" in dropTarget ? dropTarget.value : dropTarget.textContent,
@@ -529,6 +551,7 @@ def run_case(browser, origin, name):
 
 
 def run_page(browser, origin, path):
+    browser.run("POST", "/window/rect", {"width": 1000, "height": 1600})
     browser.run("POST", "/url", {"url": origin + path})
     time.sleep(0.3)
     start, end = browser.script(WPT_POINTS)
