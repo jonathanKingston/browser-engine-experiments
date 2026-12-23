@@ -1,7 +1,9 @@
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import servo_screenreader as reader
@@ -49,6 +51,19 @@ class ScreenReaderTests(unittest.TestCase):
         total = reader.summary({"failed": {"page": {"save name Save": ""}}}, checks)
         self.assertEqual((total["passed"], total["total"]), (1, 2))
         self.assertEqual((total["kinds"]["role"], total["kinds"]["name"]), ([1, 1], [0, 1]))
+
+    def test_a_browser_that_exits_is_started_again(self):
+        def attempts(*codes):
+            results = iter([(SimpleNamespace(returncode=code, stdout="why"),
+                             None if code else {"": {}}) for code in codes])
+            with mock.patch.object(reader, "open_page", lambda *_: next(results)):
+                return reader.read_page("servo", "servoshell", "links", [], None)
+
+        self.assertEqual(attempts(reader.EXITED, 0), ({"": {}}, 1))
+        with self.assertRaisesRegex(SystemExit, "links: why"):
+            attempts(*[reader.EXITED] * reader.ATTEMPTS)
+        with self.assertRaisesRegex(SystemExit, "links: why"):
+            attempts(1, 0)
 
     def test_the_saved_runs_match_the_pages(self):
         reader.check()

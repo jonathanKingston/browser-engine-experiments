@@ -1,13 +1,14 @@
 # What a screen reader receives
 
-Servo can build an accessibility tree and hand it to screen readers on Linux, but it ships with this off. With it switched on, a small set of pages gets 36 of 155 checks right in the nightly of 22 December 2026. Chrome 159 gets all 155.
+Servo can build an accessibility tree and hand it to screen readers on Linux, but it ships with this off. With it switched on, our patch series passes 36 of 155 checks on a small set of pages. Chrome 159 passes all 155. The series changes nothing here: an upstream nightly misses exactly the same checks.
 
 | Build | Checks passed | Roles | Names | States | Other |
 |---|---:|---:|---:|---:|---:|
 | Chrome for Testing 159.0.8154.112 | 155 of 155 | 58 of 58 | 42 of 42 | 26 of 26 | 29 of 29 |
 | Servo nightly `3ed1c03e9`, tree on | 36 of 155 | 27 of 58 | 8 of 42 | 1 of 26 | 0 of 29 |
 | Servo nightly `3ed1c03e9`, as shipped | 0 of 155 | 0 | 0 | 0 | 0 |
-| Series through `svgcsstransform`, tree on | Not measured yet | | | | |
+| Series through `svgcsstransform`, tree on | 36 of 155 | 27 of 58 | 8 of 42 | 1 of 26 | 0 of 29 |
+| Series through `svgcsstransform`, as shipped | 0 of 155 | 0 | 0 | 0 | 0 |
 
 "Other" covers heading levels, landmark kinds, live region settings, text, table size, slider value and events. Ten of Servo's 27 roles are the web document itself, once per page.
 
@@ -19,10 +20,10 @@ Servo's layout builds the tree in `components/layout/accessibility` and sends it
 
 * The preference `accessibility_enabled` is off by default. The experimental features flag does not turn it on. WPT runs do, through `resources/wpt-prefs.json`.
 * With the preference on, the tree is built only once assistive technology asks. On Linux that is `IsEnabled` on the session bus name `org.a11y.Bus`.
-* With `--headless` servoshell exposes nothing ([#48488](https://github.com/servo/servo/issues/48488)).
+* With `--headless` servoshell does not appear on AT-SPI at all ([#48488](https://github.com/servo/servo/issues/48488)).
 * With the preference off, a screen reader still gets the toolbar, but nothing of the page.
 
-The series does not touch `components/layout/accessibility`, the role tables or the default of the preference. A few patches pass accessibility damage along when they change layout or queries.
+The series does not touch `components/layout/accessibility`, the role tables or the default of the preference. A few patches pass accessibility damage along when they change layout or queries. Three runs of the series gave the same result for every check.
 
 ## What arrives
 
@@ -65,9 +66,11 @@ apt-get install xvfb openbox dbus at-spi2-core python3-pyatspi gir1.2-atspi-2.0
 /usr/bin/python3 scripts/servo_screenreader.py --chrome google-chrome --save
 ```
 
-Use the Python that the Atspi bindings were packaged for. On this machine that was `/usr/bin/python3.12`. A run takes well under a minute. Each page has its own X display, session bus and AT-SPI registry, with openbox so that the window is active. Chrome gets `--force-renderer-accessibility`, because without it the page never appeared. The results are in [screenreader.json](../results/screenreader.json), with what arrived instead for each miss.
+Use the Python that the Atspi bindings were packaged for. On this machine that was `/usr/bin/python3.12`. A run takes about 25 seconds, or 90 for a build that exposes no page, since the script waits 20 seconds for each. Three browsers run at once. Each page has its own X display, session bus and AT-SPI registry, with openbox so that the window is active. Chrome gets `--force-renderer-accessibility`, because without it the page never appeared. The results are in [screenreader.json](../results/screenreader.json), with what arrived instead for each miss.
 
 The nightly came from the [`servo-nightly-builds` release](https://github.com/servo/servo-nightly-builds/releases) of 2026-12-22. The proxy refuses `download.servo.org`.
+
+servoshell sometimes panics while it opens its window, before it loads a page. The backtrace ends in `HeadedWindow::screen_geometry`, in a size conversion that `euclid` cannot do. It happens in the nightly and in the series, and also with the preference off, so accessibility is not the cause. It hit one of 40 launches of the nightly in one check. We did not look further. The script starts such a page again, up to three times, and saves the number of restarts.
 
 ## WPT's own platform tests
 
@@ -76,6 +79,8 @@ WPT has a test type for this, [`aamtest`](https://web-platform-tests.org/writing
 **Servo cannot run it yet.** Each test finds its page by the URL of the document, and Servo does not expose one ([#48487](https://github.com/servo/servo/issues/48487)). Two files whose roles Servo does expose, `role/heading.py` and `role/blockquote.py`, both timed out looking for the URL. The other files use the same lookup. Upstream tracks the whole job in [#43993](https://github.com/servo/servo/issues/43993).
 
 Chrome passes 251 of the 299 files with an AT-SPI test at the pinned WPT revision, and 333 of 385 AT-SPI subtests. That run used two browsers at once while Servo was compiling, so a few timeouts may be noise.
+
+To see what lies behind that, we changed the lookup in a scratch copy to accept a Servo document without a URL, and cut its waits to 3 seconds. The nightly then passes 29 of 298 files. Most of the rest never find their element. This is not a WPT result, but it agrees with our pages: headings, links and simple text roles work, and little else.
 
 Once Servo exposes the URL, this suite should replace our ten pages. It is shared, and its results compare across browsers.
 

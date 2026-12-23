@@ -31,6 +31,8 @@ ALIASES = {"push-button": "button"}
 READY = 20  # Seconds to wait for a page to load and settle.
 SETTLE = 2  # Seconds without a change before the tree is read.
 WATCH = 6  # Seconds of events, for the pages that change themselves.
+ATTEMPTS = 3
+EXITED = 3  # Our exit status when the browser went away before the page was read.
 ANNOUNCED = ("object:announcement", "object:text-changed:insert", "object:children-changed:add")
 
 
@@ -215,7 +217,8 @@ def inside(command, stem, out):
         while time.monotonic() < end:
             spend(SETTLE)
             if browser.poll() is not None:
-                raise SystemExit(f"The browser exited with {browser.returncode}")
+                print(f"The browser exited with {browser.returncode}")
+                raise SystemExit(EXITED)
             try:
                 nodes = snapshot()
             except GLib.Error:
@@ -252,6 +255,20 @@ def launch(kind, binary, page, profile, prefs):
 
 
 def read_page(kind, binary, stem, prefs, keep):
+    """Return the nodes and how often the browser had to be started again.
+
+    servoshell sometimes panics while it opens its window, before it loads any page.
+    """
+    for restarts in range(ATTEMPTS):
+        done, nodes = open_page(kind, binary, stem, prefs, keep)
+        if done.returncode != EXITED:
+            break
+    if done.returncode:
+        raise SystemExit(f"{stem}: {done.stdout.strip()[-600:]}")
+    return nodes, restarts
+
+
+def open_page(kind, binary, stem, prefs, keep):
     with tempfile.TemporaryDirectory() as home:
         out = keep / f"{stem}.json"
         command = launch(kind, binary, PAGES / f"{stem}.html", home + "/profile", prefs)
@@ -264,9 +281,7 @@ def read_page(kind, binary, stem, prefs, keep):
         done = subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1100x800x24", "dbus-run-session",
                                "--", *inner], env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, timeout=READY * 4)
-        if done.returncode:
-            raise SystemExit(f"{stem}: {done.stdout.strip()[-600:]}")
-        return json.loads(out.read_text())
+        return done, None if done.returncode else json.loads(out.read_text())
 
 
 def version(binary):
@@ -278,13 +293,15 @@ def measure(kind, binary, prefs, keep, jobs):
     keep.mkdir(parents=True, exist_ok=True)
     checks = pages()
     with ThreadPoolExecutor(jobs) as pool:
-        nodes = dict(zip(checks, pool.map(
+        read = dict(zip(checks, pool.map(
             lambda stem: read_page(kind, binary, stem, prefs, keep), checks)))
+    nodes = {stem: found for stem, (found, _) in read.items()}
     unread = [stem for stem in nodes if not nodes[stem]]
     # A browser that exposes no web page at all scores nothing. One that skips a page went wrong.
     if unread and len(unread) < len(nodes):
         raise SystemExit(f"No web document arrived for {', '.join(unread)}. Run it again")
     run = {"browser": version(binary), "prefs": prefs, "date": date.today().isoformat(),
+           "restarts": sum(restarts for _, restarts in read.values()),
            "failed": {stem: score(checks[stem], nodes[stem]) for stem in checks}}
     return {**run, **summary(run, checks)}
 
@@ -328,7 +345,8 @@ def main():
         for row, got in failed.items():
             print(f"{stem}: {row}: {got!r}")
     print(f"{name}: {run['passed']} of {run['total']} checks "
-          + " ".join(f"{key}={passed}/{total}" for key, (passed, total) in run["kinds"].items()))
+          + " ".join(f"{key}={passed}/{total}" for key, (passed, total) in run["kinds"].items())
+          + f" restarts={run['restarts']}")
     if args.save:
         saved = json.loads(SAVED.read_text()) if SAVED.exists() else {}
         saved[name] = run
