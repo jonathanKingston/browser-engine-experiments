@@ -1,0 +1,857 @@
+Subject: [PATCH] script: Schedule WebTransport streams by send group and order
+
+diff --git a/components/net/webtransport/mod.rs b/components/net/webtransport/mod.rs
+index c6494b08a754d1f01a225ddce78c6a8312c713b0..6083b0092a150a869e7457f6007211f5f81b9868 100644
+--- a/components/net/webtransport/mod.rs
++++ b/components/net/webtransport/mod.rs
+@@ -23,7 +23,7 @@ use log::{debug, warn};
+ use net_traits::request::Request;
+ use net_traits::webtransport::{
+     WebTransportConnectOptions, WebTransportDomAction, WebTransportNetworkEvent,
+-    WebTransportStreamId,
++    WebTransportSendOrder, WebTransportStreamId,
+ };
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+ use quinn::crypto::rustls::QuicClientConfig;
+@@ -42,6 +42,7 @@ use self::certificate::CertificateHashVerifier;
+ use self::http3::{
+     ALPN_H3, Capsule, CapsuleReader, ControlFrame, Http3Error, Settings, error_code, stream_type,
+ };
++use self::send_order::SendOrders;
+ use self::stream::{ReceiveCommand, SendCommand, run_receive_stream, run_send_stream};
+ use crate::async_runtime::spawn_task;
+ use crate::connector::{TlsConfig, crypto_provider, needs_proxy};
+@@ -50,6 +51,7 @@ use crate::hosts::replace_host;
+ 
+ mod certificate;
+ mod http3;
++mod send_order;
+ mod stream;
+ 
+ const WT_AVAILABLE_PROTOCOLS: HeaderName = HeaderName::from_static("wt-available-protocols");
+@@ -95,6 +97,7 @@ enum ConnectionEvent {
+     /// A stream was opened for the script.
+     OutgoingStream {
+         request_id: u64,
++        send_order: WebTransportSendOrder,
+         streams: Option<(SendStream, Option<RecvStream>)>,
+     },
+     Draining,
+@@ -583,6 +586,7 @@ async fn open_stream(
+ struct SessionStream {
+     send_commands: Option<UnboundedSender<SendCommand>>,
+     receive_commands: Option<UnboundedSender<ReceiveCommand>>,
++    priority: i32,
+ }
+ 
+ impl SessionStream {
+@@ -635,6 +639,7 @@ struct Session {
+     protocol: Option<String>,
+     headers: HeaderMap,
+     streams: HashMap<WebTransportStreamId, SessionStream>,
++    send_orders: SendOrders,
+     unidirectional_streams: IncomingStreams,
+     bidirectional_streams: IncomingStreams,
+     datagram_sender: UnboundedSender<OutgoingDatagram>,
+@@ -674,6 +679,7 @@ impl Session {
+             protocol: handshake.protocol,
+             headers: handshake.headers,
+             streams: HashMap::new(),
++            send_orders: SendOrders::default(),
+             unidirectional_streams: IncomingStreams::default(),
+             bidirectional_streams: IncomingStreams::default(),
+             datagram_sender,
+@@ -768,6 +774,7 @@ impl Session {
+             WebTransportDomAction::CreateStream {
+                 request_id,
+                 bidirectional,
++                send_order,
+                 wait_until_available,
+             } => {
+                 let connection = self.connection.connection.clone();
+@@ -777,6 +784,7 @@ impl Session {
+                         open_stream(&connection, bidirectional, wait_until_available).await;
+                     let _ = sender.send(ConnectionEvent::OutgoingStream {
+                         request_id,
++                        send_order,
+                         streams,
+                     });
+                 });
+@@ -800,6 +808,12 @@ impl Session {
+             WebTransportDomAction::ResetStream(stream_id, code) => {
+                 self.send_command(stream_id, SendCommand::Reset(code));
+             },
++            WebTransportDomAction::SetSendOrder(stream_id, send_order) => {
++                if self.streams.contains_key(&stream_id) {
++                    self.send_orders.set(stream_id, send_order);
++                    self.update_priorities();
++                }
++            },
+             WebTransportDomAction::SendDatagram(data, max_age) => {
+                 let _ = self.datagram_sender.send(OutgoingDatagram {
+                     data,
+@@ -830,10 +844,11 @@ impl Session {
+             },
+             ConnectionEvent::OutgoingStream {
+                 request_id,
++                send_order,
+                 streams,
+             } => {
+                 let stream_id = streams.map(|(send_stream, receive_stream)| {
+-                    self.add_stream(Some(send_stream), receive_stream)
++                    self.add_stream(Some(send_stream), receive_stream, send_order)
+                 });
+                 self.send_event(WebTransportNetworkEvent::StreamCreated {
+                     request_id,
+@@ -877,7 +892,11 @@ impl Session {
+                 return;
+             };
+             self.incoming_streams(bidirectional).demand -= 1;
+-            let stream_id = self.add_stream(send_stream, Some(receive_stream));
++            let stream_id = self.add_stream(
++                send_stream,
++                Some(receive_stream),
++                WebTransportSendOrder::default(),
++            );
+             self.send_event(WebTransportNetworkEvent::StreamAccepted {
+                 stream_id,
+                 bidirectional,
+@@ -890,6 +909,7 @@ impl Session {
+         &mut self,
+         send_stream: Option<SendStream>,
+         receive_stream: Option<RecvStream>,
++        send_order: WebTransportSendOrder,
+     ) -> WebTransportStreamId {
+         self.remove_finished_streams();
+ 
+@@ -899,6 +919,7 @@ impl Session {
+             .or(receive_stream.as_ref().map(RecvStream::id))
+             .expect("A stream should have at least one half")
+             .into();
++        let is_writable = send_stream.is_some();
+         let send_commands = send_stream.map(|stream| {
+             let (sender, receiver) = unbounded_channel();
+             spawn_task(run_send_stream(stream, receiver, self.event_sender.clone()));
+@@ -918,13 +939,37 @@ impl Session {
+             SessionStream {
+                 send_commands,
+                 receive_commands,
++                priority: 0,
+             },
+         );
++        if is_writable {
++            self.send_orders.set(stream_id, send_order);
++            self.update_priorities();
++        }
+         stream_id
+     }
+ 
+     fn remove_finished_streams(&mut self) {
+-        self.streams.retain(|_, stream| !stream.is_finished());
++        let send_orders = &mut self.send_orders;
++        self.streams.retain(|stream_id, stream| {
++            if stream.is_finished() {
++                send_orders.remove(*stream_id);
++                return false;
++            }
++            true
++        });
++    }
++
++    /// Apply the send orders to the streams whose priority is affected.
++    fn update_priorities(&mut self) {
++        for (stream_id, priority) in self.send_orders.priorities() {
++            if let Some(stream) = self.streams.get_mut(&stream_id) &&
++                stream.priority != priority
++            {
++                stream.priority = priority;
++                stream.send(SendCommand::SetPriority(priority));
++            }
++        }
+     }
+ 
+     fn handle_datagram(&mut self, mut datagram: Bytes) {
+diff --git a/components/net/webtransport/send_order.rs b/components/net/webtransport/send_order.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..552d4a79141835c07083a218041de949e94c1284
+--- /dev/null
++++ b/components/net/webtransport/send_order.rs
+@@ -0,0 +1,63 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::collections::{BTreeMap, BTreeSet, HashMap};
++
++use net_traits::webtransport::{WebTransportSendOrder, WebTransportStreamId};
++
++/// Maps the send orders of streams to priorities of the transport.
++///
++/// Within a group, streams with a higher order are preferred. Groups share the bandwidth, so the
++/// streams that are first in their group get the same priority. This is only an approximation
++/// if a group has no data for its first stream.
++/// <https://w3c.github.io/webtransport/#sendorder>
++#[derive(Default)]
++pub(super) struct SendOrders {
++    streams: HashMap<WebTransportStreamId, WebTransportSendOrder>,
++    groups: HashMap<Option<u64>, BTreeMap<i64, BTreeSet<WebTransportStreamId>>>,
++}
++
++impl SendOrders {
++    pub(super) fn set(
++        &mut self,
++        stream_id: WebTransportStreamId,
++        send_order: WebTransportSendOrder,
++    ) {
++        self.remove(stream_id);
++        self.streams.insert(stream_id, send_order);
++        self.groups
++            .entry(send_order.group)
++            .or_default()
++            .entry(send_order.order)
++            .or_default()
++            .insert(stream_id);
++    }
++
++    pub(super) fn remove(&mut self, stream_id: WebTransportStreamId) {
++        let Some(send_order) = self.streams.remove(&stream_id) else {
++            return;
++        };
++        let Some(group) = self.groups.get_mut(&send_order.group) else {
++            return;
++        };
++        if let Some(streams) = group.get_mut(&send_order.order) {
++            streams.remove(&stream_id);
++            if streams.is_empty() {
++                group.remove(&send_order.order);
++            }
++        }
++        if group.is_empty() {
++            self.groups.remove(&send_order.group);
++        }
++    }
++
++    /// The priority of every stream.
++    pub(super) fn priorities(&self) -> impl Iterator<Item = (WebTransportStreamId, i32)> {
++        self.groups.values().flat_map(|group| {
++            group.values().rev().zip(0..).flat_map(|(streams, rank)| {
++                streams.iter().map(move |stream_id| (*stream_id, -rank))
++            })
++        })
++    }
++}
+diff --git a/components/net/webtransport/stream.rs b/components/net/webtransport/stream.rs
+index ff5e4d6c7944dccd2725afd5242432263a182906..7d437d802851c704fcf96659eb0340ac9fbd15ed 100644
+--- a/components/net/webtransport/stream.rs
++++ b/components/net/webtransport/stream.rs
+@@ -27,6 +27,7 @@ pub(super) enum SendCommand {
+     Write(Vec<u8>),
+     Finish,
+     Reset(u32),
++    SetPriority(i32),
+ }
+ 
+ #[derive(Debug)]
+@@ -94,6 +95,9 @@ async fn drive_send_stream(
+                 Some(SendCommand::Finish) => {
+                     let _ = stream.finish();
+                 },
++                Some(SendCommand::SetPriority(priority)) => {
++                    let _ = stream.set_priority(priority);
++                },
+                 Some(SendCommand::Reset(code)) => {
+                     return Err(Interruption::Abandoned(application_error_to_http3(code)));
+                 },
+diff --git a/components/script/dom/webtransport/mod.rs b/components/script/dom/webtransport/mod.rs
+index 7f3b0bac0cc307a7230b6dbee54057b864eaf8fb..8f7c364c21995615889c7bfb3e8d404cc6b7ff10 100644
+--- a/components/script/dom/webtransport/mod.rs
++++ b/components/script/dom/webtransport/mod.rs
+@@ -13,4 +13,5 @@ pub(crate) mod webtransportdatagramduplexstream;
+ pub(crate) mod webtransportdatagramswritable;
+ pub(crate) mod webtransporterror;
+ pub(crate) mod webtransportreceivestream;
++pub(crate) mod webtransportsendgroup;
+ pub(crate) mod webtransportsendstream;
+diff --git a/components/script/dom/webtransport/webtransport.rs b/components/script/dom/webtransport/webtransport.rs
+index 6edc41f46380f6c7302ea32ef8fbc165df8801cd..d42e6fc31b9e246617479a67ed1f117a8637de1c 100644
+--- a/components/script/dom/webtransport/webtransport.rs
++++ b/components/script/dom/webtransport/webtransport.rs
+@@ -18,7 +18,7 @@ use net_traits::request::{
+ };
+ use net_traits::webtransport::{
+     WebTransportConnectOptions, WebTransportDomAction, WebTransportHash as NetWebTransportHash,
+-    WebTransportNetworkEvent, WebTransportStreamId,
++    WebTransportNetworkEvent, WebTransportSendOrder, WebTransportStreamId,
+ };
+ use net_traits::{CoreResourceMsg, FetchChannels};
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+@@ -49,6 +49,7 @@ use crate::dom::webtransportbidirectionalstream::WebTransportBidirectionalStream
+ use crate::dom::webtransportdatagramduplexstream::WebTransportDatagramDuplexStream;
+ use crate::dom::webtransporterror::WebTransportError;
+ use crate::dom::webtransportreceivestream::WebTransportReceiveStream;
++use crate::dom::webtransportsendgroup::WebTransportSendGroup;
+ use crate::dom::webtransportsendstream::WebTransportSendStream;
+ use crate::fetch::fetch::RequestWithGlobalScope;
+ use crate::realms::enter_auto_realm;
+@@ -72,6 +73,8 @@ struct PendingStream {
+     request_id: u64,
+     promise: TracedPromise,
+     bidirectional: bool,
++    send_group: Option<Dom<WebTransportSendGroup>>,
++    send_order: i64,
+     wait_until_available: bool,
+ }
+ 
+@@ -222,6 +225,30 @@ impl WebTransport {
+         Ok(())
+     }
+ 
++    pub(crate) fn check_send_group_for_option(
++        &self,
++        send_group: Option<&WebTransportSendGroup>,
++    ) -> ErrorResult {
++        if send_group.is_some_and(|send_group| !send_group.belongs_to(self)) {
++            return Err(Error::Type(
++                c"The send group belongs to another WebTransport".to_owned(),
++            ));
++        }
++        Ok(())
++    }
++
++    pub(crate) fn check_send_group_for_setter(
++        &self,
++        send_group: Option<&WebTransportSendGroup>,
++    ) -> ErrorResult {
++        if send_group.is_some_and(|send_group| !send_group.belongs_to(self)) {
++            return Err(Error::InvalidState(Some(
++                "The send group belongs to another WebTransport".into(),
++            )));
++        }
++        Ok(())
++    }
++
+     pub(crate) fn datagrams(&self) -> DomRoot<WebTransportDatagramDuplexStream> {
+         self.datagrams
+             .get()
+@@ -289,9 +316,12 @@ impl WebTransport {
+         &self,
+         cx: &mut JSContext,
+         stream_id: WebTransportStreamId,
++        send_group: Option<&WebTransportSendGroup>,
++        send_order: i64,
+     ) -> DomRoot<WebTransportSendStream> {
+         let global = self.global();
+-        let stream = WebTransportSendStream::new(cx, &global, self, stream_id);
++        let stream =
++            WebTransportSendStream::new(cx, &global, self, stream_id, send_group, send_order);
+         self.send_streams
+             .safe_borrow_mut(cx.no_gc())
+             .insert(stream_id, Dom::from_ref(&stream));
+@@ -337,7 +367,11 @@ impl WebTransport {
+         options: &WebTransportSendStreamOptions,
+     ) -> RootedPromise {
+         let promise = Promise::new(cx, &self.global());
+-        if let Err(error) = self.check_not_closed() {
++        let send_group = options.parent.sendGroup.as_deref();
++        if let Err(error) = self
++            .check_send_group_for_option(send_group)
++            .and_then(|_| self.check_not_closed())
++        {
+             promise.reject_error(cx, error);
+             return promise;
+         }
+@@ -348,6 +382,8 @@ impl WebTransport {
+                 request_id: self.next_id(),
+                 promise: promise.to_traced(),
+                 bidirectional,
++                send_group: send_group.map(Dom::from_ref),
++                send_order: options.parent.sendOrder,
+                 wait_until_available: options.waitUntilAvailable,
+             });
+         // While the session is not established yet, this is done later.
+@@ -361,6 +397,10 @@ impl WebTransport {
+         self.send(WebTransportDomAction::CreateStream {
+             request_id: stream.request_id,
+             bidirectional: stream.bidirectional,
++            send_order: WebTransportSendOrder {
++                group: stream.send_group.as_ref().map(|group| group.id()),
++                order: stream.send_order,
++            },
+             wait_until_available: stream.wait_until_available,
+         });
+     }
+@@ -489,7 +529,7 @@ impl WebTransport {
+         stream_id: Option<WebTransportStreamId>,
+     ) {
+         let global = self.global();
+-        let (promise, bidirectional) = {
++        let (promise, bidirectional, send_group, send_order) = {
+             let pending_streams = self.pending_streams.borrow();
+             let Some(stream) = pending_streams
+                 .iter()
+@@ -497,7 +537,12 @@ impl WebTransport {
+             else {
+                 return;
+             };
+-            (stream.promise.root(cx), stream.bidirectional)
++            (
++                stream.promise.root(cx),
++                stream.bidirectional,
++                stream.send_group.as_ref().map(|group| group.as_rooted()),
++                stream.send_order,
++            )
+         };
+         self.pending_streams
+             .safe_borrow_mut(cx.no_gc())
+@@ -513,7 +558,7 @@ impl WebTransport {
+             return;
+         };
+ 
+-        let writable = self.add_send_stream(cx, stream_id);
++        let writable = self.add_send_stream(cx, stream_id, send_group.as_deref(), send_order);
+         if bidirectional {
+             let readable = self.add_receive_stream(cx, stream_id);
+             let stream = WebTransportBidirectionalStream::new(cx, &global, &readable, &writable);
+@@ -534,7 +579,7 @@ impl WebTransport {
+         rooted!(&in(cx) let mut chunk = UndefinedValue());
+         let readable = self.add_receive_stream(cx, stream_id);
+         if bidirectional {
+-            let writable = self.add_send_stream(cx, stream_id);
++            let writable = self.add_send_stream(cx, stream_id, None, 0);
+             WebTransportBidirectionalStream::new(cx, &global, &readable, &writable)
+                 .to_jsval(cx, chunk.handle_mut());
+         } else {
+@@ -893,6 +938,17 @@ impl WebTransportMethods<crate::DomTypeHolder> for WebTransport {
+         self.incoming_streams_readable(false)
+     }
+ 
++    /// <https://w3c.github.io/webtransport/#dom-webtransport-createsendgroup>
++    fn CreateSendGroup(&self, cx: &mut JSContext) -> Fallible<DomRoot<WebTransportSendGroup>> {
++        self.check_not_closed()?;
++        Ok(WebTransportSendGroup::new(
++            cx,
++            &self.global(),
++            self,
++            self.next_id(),
++        ))
++    }
++
+     /// <https://w3c.github.io/webtransport/#dom-webtransport-supportsreliableonly>
+     fn SupportsReliableOnly(_: &GlobalScope) -> bool {
+         false
+diff --git a/components/script/dom/webtransport/webtransportdatagramduplexstream.rs b/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
+index 80b7e590aad176a7d4b18b91f76215f058763430..010e008d77aa514b52b263808774c0b50d43254c 100644
+--- a/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
++++ b/components/script/dom/webtransport/webtransportdatagramduplexstream.rs
+@@ -18,6 +18,7 @@ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+ 
+ use crate::dom::bindings::buffer_source::create_buffer_source;
++use crate::dom::bindings::codegen::Bindings::WebTransportBinding::WebTransportSendOptions;
+ use crate::dom::bindings::codegen::Bindings::WebTransportDatagramDuplexStreamBinding::WebTransportDatagramDuplexStreamMethods;
+ use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -367,9 +368,18 @@ impl WebTransportDatagramDuplexStreamMethods<crate::DomTypeHolder>
+     fn CreateWritable(
+         &self,
+         cx: &mut JSContext,
++        options: &WebTransportSendOptions,
+     ) -> Fallible<DomRoot<WebTransportDatagramsWritable>> {
++        let send_group = options.sendGroup.as_deref();
++        self.transport.check_send_group_for_option(send_group)?;
+         self.transport.check_not_closed()?;
+-        let writable = WebTransportDatagramsWritable::new(cx, &self.global(), &self.transport);
++        let writable = WebTransportDatagramsWritable::new(
++            cx,
++            &self.global(),
++            &self.transport,
++            send_group,
++            options.sendOrder,
++        );
+         self.writables
+             .safe_borrow_mut(cx.no_gc())
+             .push(Dom::from_ref(&writable));
+diff --git a/components/script/dom/webtransport/webtransportdatagramswritable.rs b/components/script/dom/webtransport/webtransportdatagramswritable.rs
+index 5b0a8978ee81dff9564f4b1f4da1dc798bb68007..61dd5f409d29ae805af096dc26351b6127476439 100644
+--- a/components/script/dom/webtransport/webtransportdatagramswritable.rs
++++ b/components/script/dom/webtransport/webtransportdatagramswritable.rs
+@@ -2,19 +2,24 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++use std::cell::Cell;
++
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::rust::HandleValue;
+ use script_bindings::reflector::reflect_dom_object;
+ 
+ use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
++use crate::dom::bindings::codegen::Bindings::WebTransportDatagramsWritableBinding::WebTransportDatagramsWritableMethods;
++use crate::dom::bindings::error::ErrorResult;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::countqueuingstrategy::extract_size_algorithm;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::RootedPromise;
+ use crate::dom::webtransport::WebTransport;
++use crate::dom::webtransportsendgroup::WebTransportSendGroup;
+ use crate::dom::writablestream::WritableStream;
+ use crate::dom::writablestreamdefaultcontroller::{
+     UnderlyingSinkTypeRef, WritableStreamDefaultController,
+@@ -26,6 +31,11 @@ pub(crate) struct WebTransportDatagramsWritable {
+     writable_stream: WritableStream,
+     /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-transport-slot>
+     transport: Dom<WebTransport>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-sendgroup-slot>
++    send_group: MutNullableDom<WebTransportSendGroup>,
++    /// The order is only a hint. Datagrams are sent in the order in which they are written.
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-sendorder-slot>
++    send_order: Cell<i64>,
+ }
+ 
+ impl WebTransportDatagramsWritable {
+@@ -34,12 +44,16 @@ impl WebTransportDatagramsWritable {
+         cx: &mut JSContext,
+         global: &GlobalScope,
+         transport: &WebTransport,
++        send_group: Option<&WebTransportSendGroup>,
++        send_order: i64,
+     ) -> DomRoot<Self> {
+         let stream = reflect_dom_object(
+             cx,
+             Box::new(Self {
+                 writable_stream: WritableStream::new_inherited(),
+                 transport: Dom::from_ref(transport),
++                send_group: MutNullableDom::new(send_group),
++                send_order: Cell::new(send_order),
+             }),
+             global,
+         );
+@@ -67,3 +81,27 @@ impl WebTransportDatagramsWritable {
+             .error_if_needed(cx, error, &self.global());
+     }
+ }
++
++impl WebTransportDatagramsWritableMethods<crate::DomTypeHolder> for WebTransportDatagramsWritable {
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-sendgroup>
++    fn GetSendGroup(&self) -> Option<DomRoot<WebTransportSendGroup>> {
++        self.send_group.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-sendgroup>
++    fn SetSendGroup(&self, value: Option<&WebTransportSendGroup>) -> ErrorResult {
++        self.transport.check_send_group_for_setter(value)?;
++        self.send_group.set(value);
++        Ok(())
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-sendorder>
++    fn SendOrder(&self) -> i64 {
++        self.send_order.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportdatagramswritable-sendorder>
++    fn SetSendOrder(&self, value: i64) {
++        self.send_order.set(value);
++    }
++}
+diff --git a/components/script/dom/webtransport/webtransportsendgroup.rs b/components/script/dom/webtransport/webtransportsendgroup.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2660a59d1865376a1699b1dc9c38af9068752753
+--- /dev/null
++++ b/components/script/dom/webtransport/webtransportsendgroup.rs
+@@ -0,0 +1,48 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::webtransport::WebTransport;
++
++/// <https://w3c.github.io/webtransport/#webtransportsendgroup>
++#[dom_struct]
++pub(crate) struct WebTransportSendGroup {
++    reflector_: Reflector,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendgroup-transport-slot>
++    transport: Dom<WebTransport>,
++    /// Identifies this group among those of its transport.
++    id: u64,
++}
++
++impl WebTransportSendGroup {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        transport: &WebTransport,
++        id: u64,
++    ) -> DomRoot<Self> {
++        reflect_dom_object(
++            cx,
++            Box::new(Self {
++                reflector_: Reflector::new(),
++                transport: Dom::from_ref(transport),
++                id,
++            }),
++            global,
++        )
++    }
++
++    pub(crate) fn id(&self) -> u64 {
++        self.id
++    }
++
++    pub(crate) fn belongs_to(&self, transport: &WebTransport) -> bool {
++        &*self.transport == transport
++    }
++}
+diff --git a/components/script/dom/webtransport/webtransportsendstream.rs b/components/script/dom/webtransport/webtransportsendstream.rs
+index 7bc700705274438d8f5bbf5fea798b3d9069c609..a7451b33035386d1511afda832590e6298962acb 100644
+--- a/components/script/dom/webtransport/webtransportsendstream.rs
++++ b/components/script/dom/webtransport/webtransportsendstream.rs
+@@ -9,23 +9,27 @@ use js::context::JSContext;
+ use js::conversions::ToJSValConvertible;
+ use js::jsval::UndefinedValue;
+ use js::rust::HandleValue;
+-use net_traits::webtransport::{WebTransportDomAction, WebTransportStreamId};
++use net_traits::webtransport::{
++    WebTransportDomAction, WebTransportSendOrder, WebTransportStreamId,
++};
+ use script_bindings::cell::DomRefCell;
+ use script_bindings::reflector::reflect_dom_object;
+ 
+ use crate::dom::bindings::buffer_source::get_buffer_source_copy;
+ use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
++use crate::dom::bindings::codegen::Bindings::WebTransportSendStreamBinding::WebTransportSendStreamMethods;
+ use crate::dom::bindings::codegen::UnionTypes::ArrayBufferViewOrArrayBuffer;
+ use crate::dom::bindings::conversions::FromJSValConvertible;
+-use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::reflector::DomGlobal;
+-use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+ use crate::dom::countqueuingstrategy::extract_size_algorithm;
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+ use crate::dom::webtransport::WebTransport;
+ use crate::dom::webtransporterror::WebTransportError;
++use crate::dom::webtransportsendgroup::WebTransportSendGroup;
+ use crate::dom::writablestream::WritableStream;
+ use crate::dom::writablestreamdefaultcontroller::{
+     UnderlyingSinkTypeRef, WritableStreamDefaultController,
+@@ -55,6 +59,10 @@ pub(crate) struct WebTransportSendStream {
+     stream_id: WebTransportStreamId,
+     /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-pendingoperation-slot>
+     pending_operation: DomRefCell<Option<TracedPromise>>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-sendgroup-slot>
++    send_group: MutNullableDom<WebTransportSendGroup>,
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-sendorder-slot>
++    send_order: Cell<i64>,
+     /// Whether the stream was abandoned by either side.
+     is_reset: Cell<bool>,
+ }
+@@ -66,6 +74,8 @@ impl WebTransportSendStream {
+         global: &GlobalScope,
+         transport: &WebTransport,
+         stream_id: WebTransportStreamId,
++        send_group: Option<&WebTransportSendGroup>,
++        send_order: i64,
+     ) -> DomRoot<Self> {
+         let stream = reflect_dom_object(
+             cx,
+@@ -74,6 +84,8 @@ impl WebTransportSendStream {
+                 transport: Dom::from_ref(transport),
+                 stream_id,
+                 pending_operation: Default::default(),
++                send_group: MutNullableDom::new(send_group),
++                send_order: Cell::new(send_order),
+                 is_reset: Default::default(),
+             }),
+             global,
+@@ -184,4 +196,40 @@ impl WebTransportSendStream {
+             .get_default_controller()
+             .error_if_needed(cx, error, &self.global());
+     }
++
++    fn update_send_order(&self) {
++        self.transport.send(WebTransportDomAction::SetSendOrder(
++            self.stream_id,
++            WebTransportSendOrder {
++                group: self.send_group.get().map(|group| group.id()),
++                order: self.send_order.get(),
++            },
++        ));
++    }
++}
++
++impl WebTransportSendStreamMethods<crate::DomTypeHolder> for WebTransportSendStream {
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-sendgroup>
++    fn GetSendGroup(&self) -> Option<DomRoot<WebTransportSendGroup>> {
++        self.send_group.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-sendgroup>
++    fn SetSendGroup(&self, value: Option<&WebTransportSendGroup>) -> ErrorResult {
++        self.transport.check_send_group_for_setter(value)?;
++        self.send_group.set(value);
++        self.update_send_order();
++        Ok(())
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-sendorder>
++    fn SendOrder(&self) -> i64 {
++        self.send_order.get()
++    }
++
++    /// <https://w3c.github.io/webtransport/#dom-webtransportsendstream-sendorder>
++    fn SetSendOrder(&self, value: i64) {
++        self.send_order.set(value);
++        self.update_send_order();
++    }
+ }
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index f1f247c932ed12dd3c29464ca9bbf6352445582f..e9c3566086b00c6f01a4ba7b3a03b4258eda1863 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -2550,7 +2550,7 @@ DOMInterfaces = {
+ 
+ 'WebTransport': {
+     'weakReferenceable': True,
+-    'cx': ['Close', 'CreateBidirectionalStream', 'CreateUnidirectionalStream'],
++    'cx': ['Close', 'CreateBidirectionalStream', 'CreateSendGroup', 'CreateUnidirectionalStream'],
+     'cx_no_gc': ['Closed', 'Draining', 'Ready'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/WebTransport.webidl b/components/script_bindings/webidls/WebTransport.webidl
+index bac325c0debebc981e7f3da31d3986809d3843c8..45479f108d6d5147d062ef33310028a99d47e210 100644
+--- a/components/script_bindings/webidls/WebTransport.webidl
++++ b/components/script_bindings/webidls/WebTransport.webidl
+@@ -33,6 +33,7 @@ interface WebTransport {
+       optional WebTransportSendStreamOptions options = {});
+   /* a ReadableStream of WebTransportReceiveStream objects */
+   readonly attribute ReadableStream incomingUnidirectionalStreams;
++  [Throws] WebTransportSendGroup createSendGroup();
+ 
+   static readonly attribute boolean supportsReliableOnly;
+ };
+@@ -71,6 +72,11 @@ dictionary WebTransportCloseInfo {
+   USVString reason = "";
+ };
+ 
+-dictionary WebTransportSendStreamOptions {
++dictionary WebTransportSendOptions {
++  WebTransportSendGroup? sendGroup = null;
++  long long sendOrder = 0;
++};
++
++dictionary WebTransportSendStreamOptions : WebTransportSendOptions {
+   boolean waitUntilAvailable = false;
+ };
+diff --git a/components/script_bindings/webidls/WebTransportDatagramDuplexStream.webidl b/components/script_bindings/webidls/WebTransportDatagramDuplexStream.webidl
+index 4ff94006c8d91f3bf05eda09df84827063c38ded..a54bd4de826e49d8db53f4012bfb8469b60f15c3 100644
+--- a/components/script_bindings/webidls/WebTransportDatagramDuplexStream.webidl
++++ b/components/script_bindings/webidls/WebTransportDatagramDuplexStream.webidl
+@@ -6,7 +6,8 @@
+ 
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
+ interface WebTransportDatagramDuplexStream {
+-  [Throws] WebTransportDatagramsWritable createWritable();
++  [Throws] WebTransportDatagramsWritable createWritable(
++      optional WebTransportSendOptions options = {});
+   readonly attribute ReadableStream readable;
+ 
+   readonly attribute unsigned long maxDatagramSize;
+diff --git a/components/script_bindings/webidls/WebTransportDatagramsWritable.webidl b/components/script_bindings/webidls/WebTransportDatagramsWritable.webidl
+index c0e6b1fabf70c63c1d3d0776474968b71a7be9bb..b25337b87e81b7916aaec71453c50edef35507fa 100644
+--- a/components/script_bindings/webidls/WebTransportDatagramsWritable.webidl
++++ b/components/script_bindings/webidls/WebTransportDatagramsWritable.webidl
+@@ -6,4 +6,6 @@
+ 
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
+ interface WebTransportDatagramsWritable : WritableStream {
++  [SetterThrows] attribute WebTransportSendGroup? sendGroup;
++  attribute long long sendOrder;
+ };
+diff --git a/components/script_bindings/webidls/WebTransportSendGroup.webidl b/components/script_bindings/webidls/WebTransportSendGroup.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..a096ecc7edae6c67eaf5e608da7e848667f1c9a7
+--- /dev/null
++++ b/components/script_bindings/webidls/WebTransportSendGroup.webidl
+@@ -0,0 +1,10 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/webtransport/#webtransportsendgroup
++
++[Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
++interface WebTransportSendGroup {
++  // Promise<WebTransportSendStreamStats> getStats();
++};
+diff --git a/components/script_bindings/webidls/WebTransportSendStream.webidl b/components/script_bindings/webidls/WebTransportSendStream.webidl
+index dc910199da38b4b69b9f46a75b75ac3f70bcfa0e..617d1d00bdc66db498b5c64e8a2c30ca43c64bde 100644
+--- a/components/script_bindings/webidls/WebTransportSendStream.webidl
++++ b/components/script_bindings/webidls/WebTransportSendStream.webidl
+@@ -6,6 +6,8 @@
+ 
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_webtransport_enabled"]
+ interface WebTransportSendStream : WritableStream {
++  [SetterThrows] attribute WebTransportSendGroup? sendGroup;
++  attribute long long sendOrder;
+   // Promise<WebTransportSendStreamStats> getStats();
+   // WebTransportWriter getWriter();
+ };
+diff --git a/components/shared/net/webtransport.rs b/components/shared/net/webtransport.rs
+index 0c8cacdc04625923feb3e87702e452d4301b9cad..cc39a48cf285037331d059558f40d1a064e2e0a6 100644
+--- a/components/shared/net/webtransport.rs
++++ b/components/shared/net/webtransport.rs
+@@ -37,6 +37,16 @@ pub struct WebTransportHash {
+ /// The QUIC stream id of a stream.
+ pub type WebTransportStreamId = u64;
+ 
++/// The scheduling parameters of an outgoing stream.
++/// <https://w3c.github.io/webtransport/#dictdef-webtransportsendoptions>
++#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub struct WebTransportSendOrder {
++    /// Identifies a `WebTransportSendGroup` of the session. Streams without a group
++    /// form a group of their own.
++    pub group: Option<u64>,
++    pub order: i64,
++}
++
+ #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub enum WebTransportDomAction {
+     /// Abort connection establishment, even if the network has already connected.
+@@ -47,12 +57,15 @@ pub enum WebTransportDomAction {
+     CreateStream {
+         request_id: u64,
+         bidirectional: bool,
++        send_order: WebTransportSendOrder,
+         /// Whether to wait for the server to allow another stream.
+         wait_until_available: bool,
+     },
+     /// Ask for the next stream opened by the server. This is answered with
+     /// [`WebTransportNetworkEvent::StreamAccepted`] once there is one.
+-    AcceptStream { bidirectional: bool },
++    AcceptStream {
++        bidirectional: bool,
++    },
+     /// Ask for more data. This is answered with [`WebTransportNetworkEvent::StreamData`].
+     ReadStream(WebTransportStreamId),
+     /// Tell the server that no more data will be read.
+@@ -65,6 +78,7 @@ pub enum WebTransportDomAction {
+     FinishStream(WebTransportStreamId),
+     /// Abandon a stream, together with any data that was not transmitted yet.
+     ResetStream(WebTransportStreamId, u32),
++    SetSendOrder(WebTransportStreamId, WebTransportSendOrder),
+     /// Send a datagram, unless that takes longer than the given time. This is answered with
+     /// [`WebTransportNetworkEvent::DatagramSent`].
+     SendDatagram(Vec<u8>, Option<Duration>),
