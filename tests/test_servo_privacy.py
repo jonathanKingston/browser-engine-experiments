@@ -71,7 +71,7 @@ class FrontTests(unittest.TestCase):
         Path(temp.name, "secret").write_text("secret")
         self.server = Quiet(("127.0.0.1", 0), Front)
         self.server.tests, self.server.trackers, self.server.secure_hosts = Path(temp.name).resolve(), set(), {SECOND}
-        self.server.seen, self.server.leaks = set(), Leaks()
+        self.server.leaks = Leaks()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -89,10 +89,27 @@ class FrontTests(unittest.TestCase):
         self.assertEqual(self.get("http://elsewhere.example/")[0], 404)
 
     def test_refuses_tunnels_to_other_hosts(self):
-        for host in ("elsewhere.example:443", f"{INSECURE[0]}:443", f"{SECOND}:22"):
+        for host in ("elsewhere.example:443", f"{SECOND}:22"):
             with socket.create_connection(self.server.server_address, timeout=5) as client:
                 client.sendall(f"CONNECT {host} HTTP/1.1\r\n\r\n".encode())
                 self.assertIn(b" 502 ", client.recv(100))
+
+    def tunnel(self, data):
+        with socket.create_connection(self.server.server_address, timeout=5) as client:
+            client.sendall(f"CONNECT {INSECURE[1]}:443 HTTP/1.1\r\n\r\n".encode())
+            self.assertIn(b" 200 ", client.recv(1000))
+            client.sendall(data)
+            return client.recv(1000)
+
+    def test_answers_plain_http_in_a_tunnel(self):
+        # Servo sends http: requests this way.
+        self.assertIn(b" 200 ", self.tunnel(b"GET /insecure.html HTTP/1.1\r\nHost: x\r\n\r\n"))
+
+    def test_an_insecure_host_has_no_tls(self):
+        try:
+            self.assertEqual(self.tunnel(b"\x16\x03\x01"), b"")
+        except ConnectionResetError:
+            pass
 
 
 class SessionTests(unittest.TestCase):

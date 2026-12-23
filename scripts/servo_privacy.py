@@ -166,7 +166,8 @@ class Leaks:
 class Front(BaseHTTPRequestHandler):
     """The proxy. It ends TLS for the tests' hosts and refuses every other one."""
     protocol_version = "HTTP/1.1"
-    secure = None
+    host = None  # Of the tunnel, if there is one.
+    secure = False
 
     def log_message(self, *args):
         pass
@@ -183,7 +184,6 @@ class Front(BaseHTTPRequestHandler):
     def do_CONNECT(self):
         host, _, port = self.path.rpartition(":")
         port = int(port)
-        self.server.seen.add((host, port))
         if (host, port) in DIRECT:
             self.close_connection = True
             with socket.create_connection(("127.0.0.1", port)) as server:
@@ -191,13 +191,21 @@ class Front(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.tunnel(server)
             return
-        if port != 443 or host not in self.server.secure_hosts:
+        if port not in (80, 443) or host not in {*self.server.secure_hosts, *INSECURE}:
             self.close_connection = True
             self.answer(502, {"Connection": "close"})
             return
         self.send_response(200)
         self.end_headers()
-        self.secure = host
+        self.host = host
+        # Servo opens a tunnel for http: too, and asks for port 443. TLS starts with a handshake record.
+        if self.connection.recv(1, socket.MSG_PEEK) != b"\x16":
+            self.close_connection = False
+            return
+        if host not in self.server.secure_hosts:
+            self.close_connection = True
+            return
+        self.secure = True
         self.connection = self.server.context.wrap_socket(self.connection, server_side=True)
         self.rfile = self.connection.makefile("rb", -1)
         self.wfile = self.connection.makefile("wb", 0)
@@ -223,11 +231,10 @@ class Front(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        host = self.secure or url.hostname or ""
+        host = self.host or url.hostname or ""
         scheme = "https" if self.secure else "http"
         path = url.path or "/"
         query = f"?{url.query}" if url.query else ""
-        self.server.seen.add((host, 443 if self.secure else 80))
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
         if host in self.server.trackers:
@@ -296,7 +303,7 @@ def servers(tests):
         front.context.load_cert_chain(temp / "leaf.pem", temp / "leaf.key")
         front.tests, front.trackers, front.secure_hosts = tests.resolve(), trackers, pages | trackers
         front.picture = (tests / "live/image.png").read_bytes()
-        front.leaks, front.seen = Leaks(), set()
+        front.leaks = Leaks()
         front.channel = free_port()
         node = subprocess.Popen(["node", "--require", str(PRELOAD.resolve()), "index.js"], cwd=tests / "live",
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
