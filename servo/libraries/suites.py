@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -64,7 +65,15 @@ def jquery(make, args):
     server = subprocess.Popen(["npx", "jtr", "serve", "-m", "test/middleware-mockserver.cjs", "-p", str(port), "-q"],
                               cwd=args.source, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        time.sleep(2)
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                socket.create_connection(("localhost", port), 1).close()
+                break
+            except OSError:
+                if time.monotonic() > deadline or server.poll() is not None:
+                    raise SystemExit("jQuery's test server did not start")
+                time.sleep(0.2)
         modules = [m for m in JQUERY if not args.only or re.search(args.only, m)]
         with ThreadPoolExecutor(args.jobs) as pool:
             tests = {}
