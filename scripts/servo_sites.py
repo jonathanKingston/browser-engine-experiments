@@ -15,7 +15,7 @@ import statistics
 import time
 from urllib.parse import urlsplit
 
-from servo_browser import Browser, WebDriverError
+from servo_browser import WINDOW, Browser, WebDriverError
 from setup import ROOT
 
 SITES = ROOT / "servo/bench/sites"
@@ -84,6 +84,10 @@ def visit(browser, url, shot, settle, chrome=False):
     if chrome:
         browser.call("POST", "/goog/cdp/execute", {
             "cmd": "Page.addScriptToEvaluateOnNewDocument", "params": {"source": OBSERVE.read_text()}})
+        # Chrome's window size includes its toolbar. Give the page all of it, as Servo does.
+        browser.call("POST", "/goog/cdp/execute", {
+            "cmd": "Emulation.setDeviceMetricsOverride", "params": {
+                "width": WINDOW[0], "height": WINDOW[1], "deviceScaleFactor": 1, "mobile": False}})
     browser.call("POST", "/timeouts", {"pageLoad": 45000, "script": 20000})
     start = time.monotonic()
     attempt(record, "load", lambda: browser.call("POST", "/url", {"url": url}, 60))
@@ -102,13 +106,20 @@ def visit(browser, url, shot, settle, chrome=False):
 
 
 def layout(left, right):
-    """Share of elements found in both pages whose boxes agree, and the share found in both."""
-    shared = left.keys() & right.keys()
+    """Share of elements found in both pages whose boxes agree, and the share found in both.
+
+    The vertical position counts from the previous shared element. Otherwise one
+    taller paragraph near the top would count against everything below it.
+    """
+    shared = [key for key in left if key in right]
     if not shared:
         return 0.0, 0.0
-    same = 0
+    same = above = below = 0
     for key in shared:
-        same += all(abs(a - b) <= max(4, 0.02 * abs(b)) for a, b in zip(left[key], right[key]))
+        (x, y, *size), (x2, y2, *size2) = left[key], right[key]
+        pairs = zip((x, y - above, *size), (x2, y2 - below, *size2))
+        same += all(abs(a - b) <= max(2, 0.02 * abs(b)) for a, b in pairs)
+        above, below = y, y2
     return same / len(shared), len(shared) / max(len(left), len(right))
 
 
@@ -187,7 +198,9 @@ def main():
             try:
                 with Browser(args.chrome if chrome else builds[name],
                              args.chromedriver if chrome else None,
-                             () if chrome else servo_args, log=folder / f"{name}.log") as browser:
+                             ["--hide-scrollbars"] if chrome else servo_args,
+                             folder / f"{name}.log",
+                             {"FONTCONFIG_FILE": str(SITES / "fonts.conf")}) as browser:
                     records[name] = visit(browser, url, shots[name], args.settle, chrome)
             except (WebDriverError, OSError) as error:
                 failure = {"failed": str(error)[:200]}
