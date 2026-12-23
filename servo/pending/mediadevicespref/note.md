@@ -1,0 +1,1 @@
+**Give `navigator.mediaDevices` its own preference.** `dom_media_devices_enabled` takes over from `dom_webrtc_enabled`. It is off by default and on in the experimental configuration. Hide the attribute on insecure pages too.

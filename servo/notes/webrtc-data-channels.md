@@ -100,7 +100,7 @@ The nine pages also passed in a second run. The rooting lint reports no errors. 
 
 ## Known gaps
 
-* **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. Add a permission check, or a separate preference, before using this configuration with GStreamer.
+* **The preference also exposes `navigator.mediaDevices`.** `getUserMedia` opens the camera and microphone without asking, and `enumerateDevices` lists them. The dummy media backend that the runs use has no devices. Servo’s default GStreamer backend does. The pending stages in [Media capture](media-capture.md) add a separate preference and a permission check.
 * **The GStreamer backend still shows local addresses.** It has its own ICE agent, which `rtclocaladdress` does not change. It has been compiled up to `rtcdatachannels` but not tested.
 * The Content Security Policy directive `webrtc 'block'` and the connection allowlist have no effect on WebRTC.
 * There are no tracks, transceivers, statistics, ICE restarts or STUN and TURN servers.
