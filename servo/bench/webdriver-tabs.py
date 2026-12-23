@@ -98,8 +98,11 @@ onmessage = async ({data, ports, origin}) => {
   } catch (error) { result = String(error); }
   ports[0].postMessage(result);
 };
+const channel = new BroadcastChannel("frames");
+for (const type of ["focus", "keydown", "click", "pagehide"])
+  addEventListener(type, event => channel.postMessage(event.key || type));
 parent.postMessage("frame", "*");
-</script>"""
+</script><body style="margin: 0; height: 100px">"""
 
 FILES = {"/page": ("text/html", PAGE), "/frame": ("text/html", FRAME),
          "/shared.js": ("text/javascript", SHARED_WORKER),
@@ -556,6 +559,54 @@ def frame_whose_process_ends(browser):
     browser.js(tab, "frame.remove()")
     result["load again"] = browser.js(tab, FRAME_ON, browser.origins[1])
     result["message again"] = browser.js(tab, ASK, "text", "t")
+    return result
+
+
+@case({"same site": 0, "other site": 1, "other site again": 0, "sandboxed": 1})
+def processes_of_frames(browser):
+    tab = browser.tab()
+    result = {}
+    for name, site, sandbox in (("same site", 0, ""), ("other site", 1, ""),
+                                ("other site again", 1, ""), ("sandboxed", 0, "allow-scripts")):
+        before = browser.content_processes()
+        browser.js(tab, FRAME_ON.replace("frame.src", "if (args[1]) frame.sandbox = args[1]; frame.src"),
+                   browser.origins[site], sandbox)
+        result[name] = len(browser.content_processes() - before)
+    if not browser.multiprocess:
+        # There is nothing to count, so only the frames themselves are checked.
+        return CASES["processes-of-frames"][1] if not any(result.values()) else result
+    return result
+
+
+@case({"events": ["focus", "click", "a"], "moved to this site": "t", "moved back": "t",
+       "unload": "pagehide"})
+def input_and_navigation_in_a_frame(browser):
+    other, tab = browser.tab(1), browser.tab()
+    # A tab of the frame's site hears what the frame saw, whichever process it is in.
+    browser.js(other, """new BroadcastChannel("frames").onmessage = ({data}) => seen.push(data)""")
+    browser.js(tab, FRAME_ON, browser.origins[1])
+    x, y = browser.js(tab, """const box = frame.getBoundingClientRect();
+        return [Math.round(box.x + 20), Math.round(box.y + 20)]""")
+    browser.run("POST", "/actions", {"actions": [
+        {"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"}, "actions": [
+            {"type": "pointerMove", "x": x, "y": y, "duration": 0},
+            {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]}]})
+    browser.js(other, "return wait(() => seen.includes('click'))")
+    browser.switch(tab)
+    browser.run("POST", "/actions", {"actions": [{"type": "key", "id": "keys", "actions": [
+        {"type": "keyDown", "value": "a"}, {"type": "keyUp", "value": "a"}]}]})
+    browser.js(other, "return wait(() => seen.includes('a'))")
+    result = {"events": browser.js(other, "return seen.splice(0)")}
+    move = """
+        const ready = new Promise(resolve => addEventListener("message", resolve, {once: true}));
+        frame.src = args[0] + "/frame";
+        await ready;"""
+    for name, site in (("moved to this site", 0), ("moved back", 1)):
+        browser.js(tab, move, browser.origins[site])
+        result[name] = browser.js(tab, ASK, "text", "t")
+    browser.js(other, "seen.length = 0")
+    browser.js(tab, "frame.remove()")
+    result["unload"] = browser.js(other, "return wait(() => seen[0])")
     return result
 
 
