@@ -1,0 +1,1 @@
+**Treat cookies without `SameSite` as `Lax`, as an option.** `network_cookie_lax_by_default_enabled` is off, because whether to turn it on is [still to be decided](notes/samesite-cookies.md#to-decide-should-lax-be-the-default). For two minutes after such a cookie is set, cross-site top-level form posts still send it, as in Chrome. Drop when upstream Servo has the same option.

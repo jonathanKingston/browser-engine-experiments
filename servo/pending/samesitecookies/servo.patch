@@ -1,0 +1,942 @@
+Subject: [PATCH] servo: Enforce the SameSite cookie attribute
+
+diff --git a/components/net/cookie.rs b/components/net/cookie.rs
+index 5d41267766bf2f99c013941e891f59e42ceaaab8..6e089a2b90ef70a4db22147087650d0a3f499630 100644
+--- a/components/net/cookie.rs
++++ b/components/net/cookie.rs
+@@ -9,12 +9,12 @@ use std::borrow::ToOwned;
+ use std::net::{Ipv4Addr, Ipv6Addr};
+ use std::time::SystemTime;
+ 
+-use cookie::Cookie;
++use cookie::{Cookie, SameSite};
+ use log::{Level, debug, log_enabled};
+ use malloc_size_of_derive::MallocSizeOf;
+-use net_traits::cookie_context::{CookieContext, CookiePartitionKey};
++use net_traits::cookie_context::{CookieContext, CookiePartitionKey, SameSiteAccess};
+ use net_traits::pub_domains::is_pub_domain;
+-use net_traits::{CookieSource, ends_with_ignore_ascii_case};
++use net_traits::{CookieSource, ends_with_ignore_ascii_case, parse_set_cookie_string};
+ use nom::branch::alt;
+ use nom::bytes::complete::{tag, tag_no_case, take, take_while_m_n};
+ use nom::combinator::{opt, recognize, value};
+@@ -52,7 +52,7 @@ impl ServoCookie {
+         request: &ServoUrl,
+         source: CookieSource,
+     ) -> Option<ServoCookie> {
+-        let mut cookie = Cookie::parse(cookie_str.to_owned()).ok()?;
++        let mut cookie = parse_set_cookie_string(cookie_str)?;
+ 
+         // Cookie::parse uses RFC 2616 <http://tools.ietf.org/html/rfc2616#section-3.3.1> to parse
+         // cookie expiry date. If it fails to parse the expiry date, try to parse again with
+@@ -230,7 +230,13 @@ impl ServoCookie {
+ 
+         // TODO: Step 16, Ignore cookies from insecure request uris based on existing cookies
+ 
+-        // TODO: Steps 17-19, same-site-flag
++        // Step 17 is done by the parser. Step 18 depends on the context, see `CookieStorage::push`.
++
++        // Step 19. If the cookie's "same-site-flag" is "None", abort this algorithm and ignore the
++        // cookie entirely unless the cookie's secure-only-flag is true.
++        if cookie.same_site() == Some(SameSite::None) && !secure_only {
++            return None;
++        }
+ 
+         // Step 20. If the cookie-name begins with a case-insensitive match for the string "__Secure-",
+         // abort these steps and ignore the cookie entirely unless the cookie's secure-only-flag is true.
+@@ -401,11 +407,33 @@ impl ServoCookie {
+         if is_withheld {
+             return false;
+         }
+-        // TODO: Apply same site checks
++        // NOTE: The caller applies the same-site checks with `is_sent_with`.
+ 
+         true
+     }
+ 
++    /// The `SameSite` part of
++    /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-retrieval-algorithm>
++    pub(crate) fn is_sent_with(&self, access: SameSiteAccess) -> bool {
++        match self.cookie.same_site() {
++            None | Some(SameSite::None) => true,
++            Some(SameSite::Lax) => matches!(
++                access,
++                SameSiteAccess::SameSite |
++                    SameSiteAccess::CrossSiteTopLevelNavigation {
++                        has_safe_method: true
++                    }
++            ),
++            Some(SameSite::Strict) => access == SameSiteAccess::SameSite,
++        }
++    }
++
++    /// Step 18 of <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-storage-model>
++    pub(crate) fn is_stored_with(&self, access: SameSiteAccess) -> bool {
++        matches!(self.cookie.same_site(), None | Some(SameSite::None)) ||
++            access != SameSiteAccess::CrossSite
++    }
++
+     /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-dates>
+     pub fn parse_date(string: &str) -> Option<OffsetDateTime> {
+         let string_in_bytes = string.as_bytes();
+diff --git a/components/net/cookie_storage.rs b/components/net/cookie_storage.rs
+index e2ae1e03cf81763742c89ec9ce5c90f5795a1b79..1479e43da6359c0e72198c17be819663770e9b1d 100644
+--- a/components/net/cookie_storage.rs
++++ b/components/net/cookie_storage.rs
+@@ -282,6 +282,10 @@ impl CookieStorage {
+             return;
+         }
+ 
++        if !cookie.is_stored_with(context.same_site_access(url)) {
++            return;
++        }
++
+         let Ok(old_cookie) = self.remove(&cookie, url, source) else {
+             // This new cookie is not allowed to overwrite an existing one.
+             return;
+@@ -485,10 +489,13 @@ impl CookieStorage {
+     ) -> impl Iterator<Item = cookie::Cookie<'static>> + 'a {
+         let domain = reg_host(url.host_str().unwrap_or(""));
+         let cookies = self.cookies_map.entry(domain).or_default();
++        let same_site_access = context.same_site_access(url);
+ 
+         cookies
+             .iter_mut()
+-            .filter(move |c| c.appropriate_for_url(url, source, context))
++            .filter(move |c| {
++                c.appropriate_for_url(url, source, context) && c.is_sent_with(same_site_access)
++            })
+             .sorted_by(|a: &&mut ServoCookie, b: &&mut ServoCookie| {
+                 // The user agent SHOULD sort the cookie-list
+                 CookieStorage::cookie_comparator(a, b)
+@@ -515,6 +522,8 @@ fn observable_changes(
+     context: &CookieContext,
+     changes: &[ServoCookieChange],
+ ) -> Vec<CookieChange> {
++    let same_site_access = context.same_site_access(url);
++
+     // > The observable changes for url are the set of cookie changes to cookies in a cookie store
+     // > which meet the requirements in step 1 of Cookies § Retrieval Algorithm’s steps to compute
+     // > the "cookie-string from a given cookie store" with url as request-uri, for a "non-HTTP" API.
+@@ -523,7 +532,8 @@ fn observable_changes(
+         .filter(|change| {
+             change
+                 .cookie
+-                .appropriate_for_url(url, CookieSource::NonHTTP, context)
++                .appropriate_for_url(url, CookieSource::NonHTTP, context) &&
++                change.cookie.is_sent_with(same_site_access)
+         })
+         .map(|change| CookieChange {
+             cookie: Serde(change.cookie.cookie.clone()),
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index 97af36a0e4a92a1a18ff10db9019da030eead371..689b0b31a3e7b0a9f6489adb25ecf8f70785f3d9 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -1003,6 +1003,7 @@ fn request_for_service_worker(request: &Request) -> RequestBuilder {
+     builder.priority = request.priority;
+     builder.reload_navigation = request.reload_navigation;
+     builder.history_navigation = request.history_navigation;
++    builder.top_level_navigation_initiator = request.top_level_navigation_initiator.clone();
+     builder
+ }
+ 
+diff --git a/components/net/tests/cookie.rs b/components/net/tests/cookie.rs
+index babb4a238e6c4df509e6cb2d111870745e444f2d..1c27d711e874d3e653377f3eb23d421fa2f02c4c 100644
+--- a/components/net/tests/cookie.rs
++++ b/components/net/tests/cookie.rs
+@@ -955,3 +955,86 @@ fn test_storage_access_gives_unpartitioned_cookies() {
+     let top_level = CookieContext::top_level();
+     assert_eq!(cookies(&mut storage, &url, &top_level), "id=changed");
+ }
++
++#[test]
++fn test_same_site_none_requires_secure() {
++    let url = ServoUrl::parse("https://example.com/").unwrap();
++    let is_accepted =
++        |cookie| ServoCookie::from_cookie_string(cookie, &url, CookieSource::HTTP).is_some();
++    assert!(!is_accepted("name=value; SameSite=None"));
++    assert!(is_accepted("name=value; SameSite=None; Secure"));
++    assert!(is_accepted("name=value; SameSite=Lax"));
++    // The last attribute counts.
++    assert!(is_accepted("name=value; SameSite=None; SameSite=Lax"));
++    assert!(is_accepted("name=value; SameSite=None; SameSite=Other"));
++}
++
++#[test]
++fn test_same_site_enforcement() {
++    let url = ServoUrl::parse("https://example.com/").unwrap();
++    let source = CookieSource::HTTP;
++    let contexts = || {
++        let safe =
++            |is_safe| CookieContext::top_level().for_cross_site_top_level_navigation(is_safe);
++        [
++            CookieContext::top_level(),
++            safe(true),
++            safe(false),
++            CookieContext::top_level().for_cross_site_request(),
++        ]
++    };
++    let cookies = [
++        "strict=1; SameSite=Strict",
++        "lax=1; SameSite=Lax",
++        "none=1; SameSite=None; Secure",
++        "unset=1",
++    ];
++
++    // Top-level navigations store all cookies, also when they do not send them.
++    for (context, stored) in contexts().into_iter().zip([
++        "strict=1; lax=1; none=1; unset=1",
++        "strict=1; lax=1; none=1; unset=1",
++        "strict=1; lax=1; none=1; unset=1",
++        "none=1; unset=1",
++    ]) {
++        let mut storage = CookieStorage::new(5);
++        for cookie in cookies {
++            let cookie = ServoCookie::from_cookie_string(cookie, &url, source).unwrap();
++            storage.push(cookie, &url, source, &context);
++        }
++        assert_eq!(
++            storage
++                .cookies_for_url(&url, source, &CookieContext::top_level())
++                .as_deref(),
++            Some(stored)
++        );
++    }
++
++    let mut storage = CookieStorage::new(5);
++    for cookie in cookies {
++        add_cookie_to_storage(&mut storage, &url, cookie);
++    }
++    for (context, sent) in contexts().into_iter().zip([
++        "strict=1; lax=1; none=1; unset=1",
++        "lax=1; none=1; unset=1",
++        "none=1; unset=1",
++        "none=1; unset=1",
++    ]) {
++        assert_eq!(
++            storage.cookies_for_url(&url, source, &context).as_deref(),
++            Some(sent)
++        );
++    }
++
++    // A cookie that is refused leaves the one that it would replace alone.
++    let context = CookieContext::top_level().for_cross_site_request();
++    let cookie = "strict=2; SameSite=Strict; Max-Age=0";
++    let cookie = ServoCookie::from_cookie_string(cookie, &url, source).unwrap();
++    storage.push(cookie, &url, source, &context);
++    assert_eq!(
++        storage
++            .cookies_for_url(&url, source, &CookieContext::top_level())
++            .as_deref(),
++        Some("strict=1; lax=1; none=1; unset=1")
++    );
++}
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 4d455dd2b54dfcb2a26eeef9d96a2cb8faf827c2..5293961ec31895781fda7a93a4477cf040467944 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -21,7 +21,6 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
+ use bitflags::bitflags;
+ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+ use content_security_policy::{CspList, Policy as CspPolicy, PolicyDisposition};
+-use cookie::Cookie;
+ use data_url::mime::Mime;
+ #[cfg(feature = "devtools")]
+ use devtools_traits::ScriptToDevtoolsControlMsg;
+@@ -57,7 +56,7 @@ use net_traits::request::{
+     InsecureRequestsPolicy, PreloadId, PreloadKey, PreloadedResources, RequestBuilder,
+     UpgradeInsecureNavigations,
+ };
+-use net_traits::{ReferrerPolicy, ResourceFetchTiming};
++use net_traits::{ReferrerPolicy, ResourceFetchTiming, parse_set_cookie_string};
+ use paint_api::display_list::PaintTimingInfo;
+ use percent_encoding::percent_decode;
+ use profile_traits::mem::{Report, ReportKind};
+@@ -653,6 +652,10 @@ pub(crate) struct Document {
+     /// The URL used for cookie access when this is `about:blank` or `about:srcdoc`.
+     #[no_trace]
+     inherited_cookie_url: Option<ServoUrl>,
++    /// The origin where the load of this document started, for when the user reloads it.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Defined in constellation_traits"]
++    load_origin: RefCell<Option<LoadOrigin>>,
+     /// <https://html.spec.whatwg.org/multipage/#dom-document-referrer>
+     referrer: Option<String>,
+     /// <https://html.spec.whatwg.org/multipage/#target-element>
+@@ -4147,6 +4150,14 @@ impl Document {
+         &self.iframes
+     }
+ 
++    pub(crate) fn load_origin(&self) -> Option<LoadOrigin> {
++        self.load_origin.borrow().clone()
++    }
++
++    pub(crate) fn set_load_origin(&self, load_origin: LoadOrigin) {
++        *self.load_origin.borrow_mut() = Some(load_origin);
++    }
++
+     pub(crate) fn set_navigation_start(&self, navigation_start: CrossProcessInstant) {
+         self.interactive_time
+             .borrow_mut()
+@@ -5632,6 +5643,7 @@ impl Document {
+             needs_restyle: Cell::new(RestyleReason::DOMChanged),
+             origin: DomRefCell::new(origin),
+             inherited_cookie_url,
++            load_origin: Default::default(),
+             referrer,
+             target_element: MutNullableDom::new(None),
+             policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
+@@ -8459,7 +8471,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+             return Ok(());
+         }
+ 
+-        let cookies = if let Some(cookie) = Cookie::parse(cookie.to_string()).ok().map(Serde) {
++        let cookies = if let Some(cookie) = parse_set_cookie_string(&cookie.to_string()).map(Serde)
++        {
+             vec![cookie]
+         } else {
+             vec![]
+diff --git a/components/script/dom/fetch/request.rs b/components/script/dom/fetch/request.rs
+index a50602523d2e6db877d99a6e98f218b7283f06a5..00dd1138903ea152c8b93a7934f186953efafaf5 100644
+--- a/components/script/dom/fetch/request.rs
++++ b/components/script/dom/fetch/request.rs
+@@ -207,6 +207,8 @@ impl Request {
+         request.reload_navigation = temporary_request.reload_navigation;
+         // history-navigation flag: request’s history-navigation flag.
+         request.history_navigation = temporary_request.history_navigation;
++        // top-level navigation initiator origin: request’s top-level navigation initiator origin.
++        request.top_level_navigation_initiator = temporary_request.top_level_navigation_initiator;
+ 
+         // Step 13. If init is not empty, then:
+         if init.body.is_some() ||
+@@ -232,6 +234,8 @@ impl Request {
+             request.reload_navigation = false;
+             // Step 13.3. Unset request’s history-navigation flag.
+             request.history_navigation = false;
++            // This is no longer a navigation, see step 13.1.
++            request.top_level_navigation_initiator = None;
+             // Step 13.4. Set request’s origin to "client".
+             // TODO
+             // Step 13.5. Set request’s referrer to "client".
+diff --git a/components/script/dom/window/location.rs b/components/script/dom/window/location.rs
+index 73e14b2bb9fc8316944bcba23917fff88999b541..f8418fc6bb72cce064497e96d151479e32983a82 100644
+--- a/components/script/dom/window/location.rs
++++ b/components/script/dom/window/location.rs
+@@ -206,6 +206,9 @@ impl Location {
+             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
+         );
+         load_data.policy_container = Some(source_document.policy_container().clone());
++        if matches!(navigation_type, NavigationType::ReloadByConstellation) {
++            load_data.reloaded_load_origin = source_document.load_origin();
++        }
+         navigate(cx, window, history_handling, reload_triggered, load_data);
+     }
+ 
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 1670e43381d854fc3d1b2907cd1eddda89224b2b..819291dc80f67476084aff7a21ed17e5e4601309 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3871,6 +3871,7 @@ impl ScriptThread {
+         let fragment_directive = final_url
+             .take_fragment_directive()
+             .or_else(|| incomplete.fragment_directive.clone());
++        let load_origin = incomplete.load_origin_for_reload(&final_url);
+         let mut history_url = final_url.clone();
+         if let Some(directive) = &fragment_directive {
+             history_url.append_fragment_directive(directive);
+@@ -4072,6 +4073,7 @@ impl ScriptThread {
+         //   navigation start time set to navigationParams's response's timing
+         //   info's start time.
+         document.set_navigation_start(incomplete.navigation_start);
++        document.set_load_origin(load_origin);
+         document.set_url(history_url);
+         if let Some(headers) = &metadata.headers {
+             document.set_force_load_at_top(headers);
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index fa54fb861f7367aa79d58a01720c9d333904428c..7894bdea941e4928c542b37fa0b49a9d6edc0b05 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -1461,7 +1461,7 @@ pub(crate) fn handle_get_cookies(
+                         url,
+                         sender,
+                         NonHTTP,
+-                        global.cookie_context(),
++                        global.cookie_context().ignoring_same_site(),
+                     ));
+                     Ok(receiver.recv().unwrap())
+                 },
+@@ -1490,7 +1490,7 @@ pub(crate) fn handle_get_cookie(
+                         url,
+                         sender,
+                         NonHTTP,
+-                        global.cookie_context(),
++                        global.cookie_context().ignoring_same_site(),
+                     ));
+                     let cookies = receiver.recv().unwrap();
+                     Ok(cookies
+@@ -1538,7 +1538,7 @@ pub(crate) fn handle_add_cookie(
+                     url,
+                     Serde(cookie),
+                     method,
+-                    global.cookie_context(),
++                    global.cookie_context().ignoring_same_site(),
+                     None,
+                 ));
+                 Ok(())
+@@ -1552,7 +1552,7 @@ pub(crate) fn handle_add_cookie(
+                     url,
+                     Serde(cookie),
+                     method,
+-                    global.cookie_context(),
++                    global.cookie_context().ignoring_same_site(),
+                     None,
+                 ));
+                 Ok(())
+diff --git a/components/script/fetch/fetch.rs b/components/script/fetch/fetch.rs
+index 41da582cd714343aebbe80f95afd56e40e761e17..1ff99241997579ffc935e5ec68fb01a08474c445 100644
+--- a/components/script/fetch/fetch.rs
++++ b/components/script/fetch/fetch.rs
+@@ -302,6 +302,7 @@ pub(crate) fn request_init_from_request(request: NetTraitsRequest) -> RequestBui
+     builder.priority = request.priority;
+     builder.reload_navigation = request.reload_navigation;
+     builder.history_navigation = request.history_navigation;
++    builder.top_level_navigation_initiator = request.top_level_navigation_initiator;
+     builder
+ }
+ 
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 661b508e0d2f56de09bb2eb8989c673681b14749..fd32ec81a51773875dfe0db6936b8ee9fae54f9c 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -16,9 +16,10 @@ use http::header;
+ use js::context::JSContext;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::fetch_controller::FetchController;
++use net_traits::pub_domains::is_same_site;
+ use net_traits::request::{
+     CredentialsMode, Destination, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+-    RequestBuilder, RequestClient, RequestMode, ServiceWorkersMode,
++    RequestBuilder, RequestClient, RequestMode, ServiceWorkersMode, TopLevelNavigationInitiator,
+ };
+ use net_traits::response::ResponseInit;
+ use net_traits::storage_key::AncestorSites;
+@@ -286,6 +287,31 @@ impl InProgressLoad {
+                 .all(|other| other.origin() == url.origin())
+     }
+ 
++    /// The origin where this load started, or for a reload by the user, where the reloaded one did.
++    fn load_origin(&self) -> &LoadOrigin {
++        self.load_data
++            .reloaded_load_origin
++            .as_ref()
++            .unwrap_or(&self.load_data.load_origin)
++    }
++
++    /// What [`Self::load_origin`] is to be when the user reloads the document at `final_url`. The
++    /// reload does not repeat the redirects, so one through another site has to count here.
++    pub(crate) fn load_origin_for_reload(&self, final_url: &ServoUrl) -> LoadOrigin {
++        let final_origin = final_url.origin();
++        match self.load_origin() {
++            LoadOrigin::Script(_)
++                if self
++                    .url_list
++                    .iter()
++                    .any(|url| !is_same_site(&url.origin(), &final_origin)) =>
++            {
++                LoadOrigin::Script(MutableOrigin::new(ImmutableOrigin::new_opaque()).snapshot())
++            },
++            load_origin => load_origin.clone(),
++        }
++    }
++
+     pub(crate) fn request_builder(&mut self) -> RequestBuilder {
+         let client_origin = match self.load_data.load_origin {
+             LoadOrigin::Script(ref initiator_origin) => initiator_origin.immutable().clone(),
+@@ -353,6 +379,16 @@ impl InProgressLoad {
+         request_builder.reserved_client_id = Some(self.reserved_client_id);
+         request_builder.reserved_client_ancestor_sites = self.ancestor_sites.clone();
+         request_builder.reserved_client_has_storage_access = self.load_data.keeps_storage_access;
++        if self.parent_info.is_none() {
++            request_builder.top_level_navigation_initiator = Some(match self.load_origin() {
++                LoadOrigin::Script(origin) => {
++                    TopLevelNavigationInitiator::Origin(origin.immutable().clone())
++                },
++                LoadOrigin::Constellation | LoadOrigin::WebDriver => {
++                    TopLevelNavigationInitiator::Browser
++                },
++            });
++        }
+ 
+         // The storage key of a document with an opaque origin does not match any registration.
+         // Note: the flags of the target include those that a frame gets from its parent.
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index ad80df0d28bb31551d30208eb33d9e2e7ccc9f15..b35d8953e5127856d01541f9edaea41a8953542b 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -123,6 +123,8 @@ pub enum ServiceWorkerState {
+ pub struct LoadData {
+     /// The origin where the load started.
+     pub load_origin: LoadOrigin,
++    /// When the user reloads a document, the origin where the load of that document started.
++    pub reloaded_load_origin: Option<LoadOrigin>,
+     /// The URL.
+     pub url: ServoUrl,
+     /// <https://html.spec.whatwg.org/multipage/#concept-document-about-base-url>
+@@ -218,6 +220,7 @@ impl LoadData {
+     ) -> Self {
+         Self {
+             load_origin,
++            reloaded_load_origin: None,
+             url,
+             about_base_url,
+             creator_pipeline_id,
+diff --git a/components/shared/net/cookie_context.rs b/components/shared/net/cookie_context.rs
+index 391e586b043dac96120e56ff7d2cbc387e40255d..38f0a7707fdb708546e0b1bc318b896fb513f68a 100644
+--- a/components/shared/net/cookie_context.rs
++++ b/components/shared/net/cookie_context.rs
+@@ -36,6 +36,33 @@ pub struct CookieContext {
+     ancestor_sites: Option<AncestorSites>,
+     /// Whether the user or a rule has granted access to unpartitioned cookies.
+     has_storage_access: bool,
++    /// What else the `SameSite` attribute depends on.
++    same_site_rule: SameSiteRule,
++}
++
++/// What decides whether a use of cookies is same-site, besides the ancestors.
++#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++enum SameSiteRule {
++    /// Nothing else.
++    Ancestors,
++    /// Another site started the request, or redirected it.
++    CrossSiteRequest,
++    /// Another site started a top-level navigation, or redirected it.
++    CrossSiteTopLevelNavigation { has_safe_method: bool },
++    /// The attribute has no effect.
++    Ignore,
++}
++
++/// The cookies that a use can send and store, given their `SameSite` attribute.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum SameSiteAccess {
++    /// All cookies.
++    SameSite,
++    /// Those that are not `Strict`. `Lax` ones are only sent if the method is safe. All cookies in
++    /// the response are stored.
++    CrossSiteTopLevelNavigation { has_safe_method: bool },
++    /// Only those without a restriction.
++    CrossSite,
+ }
+ 
+ impl CookieContext {
+@@ -51,6 +78,7 @@ impl CookieContext {
+         Self {
+             ancestor_sites,
+             has_storage_access: false,
++            same_site_rule: SameSiteRule::Ancestors,
+         }
+     }
+ 
+@@ -64,6 +92,42 @@ impl CookieContext {
+         }
+     }
+ 
++    /// The same context, for a request that another site started or redirected.
++    pub fn for_cross_site_request(self) -> Self {
++        Self {
++            same_site_rule: SameSiteRule::CrossSiteRequest,
++            ..self
++        }
++    }
++
++    /// The same context, for a top-level navigation that another site started or redirected.
++    pub fn for_cross_site_top_level_navigation(self, has_safe_method: bool) -> Self {
++        Self {
++            same_site_rule: SameSiteRule::CrossSiteTopLevelNavigation { has_safe_method },
++            ..self
++        }
++    }
++
++    /// The same context, for a caller that the `SameSite` attribute does not restrict.
++    pub fn ignoring_same_site(self) -> Self {
++        Self {
++            same_site_rule: SameSiteRule::Ignore,
++            ..self
++        }
++    }
++
++    /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-and-cross-site-re>
++    pub fn same_site_access(&self, url: &ServoUrl) -> SameSiteAccess {
++        match self.same_site_rule {
++            SameSiteRule::Ignore => SameSiteAccess::SameSite,
++            SameSiteRule::CrossSiteTopLevelNavigation { has_safe_method } => {
++                SameSiteAccess::CrossSiteTopLevelNavigation { has_safe_method }
++            },
++            SameSiteRule::Ancestors if !self.is_third_party(url) => SameSiteAccess::SameSite,
++            SameSiteRule::Ancestors | SameSiteRule::CrossSiteRequest => SameSiteAccess::CrossSite,
++        }
++    }
++
+     /// Whether the cookies of `url` are used in a third-party context.
+     pub fn is_third_party(&self, url: &ServoUrl) -> bool {
+         self.ancestor_sites
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+index b95d82a25b0c978c9784f55e5af4f6c12ce8856f..e6476ce687fcd4830cfb0aa9bbd3013641509871 100644
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -1489,6 +1489,33 @@ pub fn trim_http_whitespace(mut slice: &[u8]) -> &[u8] {
+     slice
+ }
+ 
++/// Parse the value of a `Set-Cookie` header, or a string that script assigns to `document.cookie`.
++pub fn parse_set_cookie_string(cookie_string: &str) -> Option<Cookie<'static>> {
++    let mut cookie = Cookie::parse(cookie_string.to_owned()).ok()?;
++
++    // <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-samesite-attribute-2>
++    // The last attribute counts, and an unknown value stands for the default. The cookie crate
++    // skips unknown values instead, and so would use an earlier attribute. As for any attribute,
++    // values that are longer than 1024 octets are skipped.
++    let last_same_site = cookie_string
++        .split(';')
++        .skip(1)
++        .filter_map(|attribute| {
++            let (name, value) = attribute.split_once('=').unwrap_or((attribute, ""));
++            let value = value.trim();
++            (name.trim().eq_ignore_ascii_case("SameSite") && value.len() <= 1024).then_some(value)
++        })
++        .last();
++    if last_same_site.is_some_and(|value| {
++        !["Strict", "Lax", "None"]
++            .iter()
++            .any(|known| value.eq_ignore_ascii_case(known))
++    }) {
++        cookie.set_same_site(None);
++    }
++    Some(cookie)
++}
++
+ /// Returns true if a given string has a given suffix with case-insensitive match.
+ pub fn ends_with_ignore_ascii_case(string: &str, suffix: &str) -> bool {
+     string.len() >= suffix.len() &&
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index 2b34cf72e023312e72a9529fd60b6449fbb1077c..f1b65ceba1551bc280728603f70bfc54b54cd8ed 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -60,6 +60,15 @@ pub enum Initiator {
+ /// A request [destination](https://fetch.spec.whatwg.org/#concept-request-destination)
+ pub use csp::Destination;
+ 
++/// What started a top-level navigation.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub enum TopLevelNavigationInitiator {
++    /// The browser itself, for example for an address that the user typed.
++    Browser,
++    /// A document of this origin.
++    Origin(ImmutableOrigin),
++}
++
+ /// A request [origin](https://fetch.spec.whatwg.org/#concept-request-origin)
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+ pub enum Origin {
+@@ -621,6 +630,9 @@ pub struct RequestBuilder {
+     /// Whether the reserved client gets the storage access of the document that it replaces, unless
+     /// there is a cross-origin redirect.
+     pub reserved_client_has_storage_access: bool,
++    /// <https://fetch.spec.whatwg.org/#request-top-level-navigation-initiator-origin>
++    /// This is `None` for every other request than a top-level navigation.
++    pub top_level_navigation_initiator: Option<TopLevelNavigationInitiator>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-destination>
+     pub destination: Destination,
+     pub priority: RequestPriority,
+@@ -716,6 +728,7 @@ impl RequestBuilder {
+             reserved_client_id: None,
+             reserved_client_ancestor_sites: None,
+             reserved_client_has_storage_access: false,
++            top_level_navigation_initiator: None,
+             policy_container: RequestPolicyContainer::default(),
+             referrer,
+             referrer_policy: ReferrerPolicy::EmptyString,
+@@ -952,6 +965,7 @@ impl RequestBuilder {
+         request.reserved_client_id = self.reserved_client_id;
+         request.reserved_client_ancestor_sites = self.reserved_client_ancestor_sites;
+         request.reserved_client_has_storage_access = self.reserved_client_has_storage_access;
++        request.top_level_navigation_initiator = self.top_level_navigation_initiator;
+         request.user_activation = self.user_activation;
+         request.policy_container = self.policy_container;
+         request.is_internal_request = self.is_internal_request;
+@@ -1000,6 +1014,9 @@ pub struct Request {
+     /// Whether the reserved client gets the storage access of the document that it replaces, unless
+     /// there is a cross-origin redirect.
+     pub reserved_client_has_storage_access: bool,
++    /// <https://fetch.spec.whatwg.org/#request-top-level-navigation-initiator-origin>
++    /// This is `None` for every other request than a top-level navigation.
++    pub top_level_navigation_initiator: Option<TopLevelNavigationInitiator>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-window>
+     pub traversable_for_user_prompts: TraversableForUserPrompts,
+     pub target_webview_id: Option<WebViewId>,
+@@ -1081,6 +1098,7 @@ impl Request {
+             reserved_client_id: None,
+             reserved_client_ancestor_sites: None,
+             reserved_client_has_storage_access: false,
++            top_level_navigation_initiator: None,
+             traversable_for_user_prompts: TraversableForUserPrompts::Client,
+             keep_alive: false,
+             service_workers_mode: ServiceWorkersMode::All,
+@@ -1149,7 +1167,43 @@ impl Request {
+ 
+     /// The context for the cookies of this request. It goes with the current URL, and so can lead
+     /// to another result after a redirect.
++    ///
++    /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-same-site-and-cross-site-re>
++    /// does not mention redirects. As in <https://fetch.spec.whatwg.org/#determine-the-same-site-mode>,
++    /// one through another site makes the request cross-site.
+     pub fn cookie_context(&self) -> CookieContext {
++        let context = self.cookie_context_without_initiator();
++        let current_origin = self.current_url().origin();
++        let is_cross_site = |origin: &ImmutableOrigin| !is_same_site(origin, &current_origin);
++        let is_redirected_by_another_site =
++            || self.url_list.iter().any(|url| is_cross_site(&url.origin()));
++
++        match &self.top_level_navigation_initiator {
++            Some(TopLevelNavigationInitiator::Browser) => context,
++            Some(TopLevelNavigationInitiator::Origin(initiator))
++                if is_cross_site(initiator) || is_redirected_by_another_site() =>
++            {
++                context.for_cross_site_top_level_navigation(self.method.is_safe())
++            },
++            Some(TopLevelNavigationInitiator::Origin(_)) => context,
++            None => {
++                // The context has the client among the ancestors, except for a navigation.
++                let origin = self
++                    .client
++                    .as_ref()
++                    .map_or(&self.origin, |client| &client.origin);
++                if matches!(origin, Origin::Origin(origin) if is_cross_site(origin)) ||
++                    is_redirected_by_another_site()
++                {
++                    context.for_cross_site_request()
++                } else {
++                    context
++                }
++            },
++        }
++    }
++
++    fn cookie_context_without_initiator(&self) -> CookieContext {
+         // The ancestors of the document that a navigation creates are not those of its client,
+         // which is what started it. Note: `<object>` and `<embed>` first fetch their resource for
+         // the document that they are in, without a reserved client.
+diff --git a/components/shared/net/tests/cookie_context.rs b/components/shared/net/tests/cookie_context.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0697140b712c5b79504915e99a47c1b15637373
+--- /dev/null
++++ b/components/shared/net/tests/cookie_context.rs
+@@ -0,0 +1,209 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use cookie::SameSite;
++use http::Method;
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::cookie_context::{CookieContext, SameSiteAccess};
++use net_traits::parse_set_cookie_string;
++use net_traits::request::{
++    InsecureRequestsPolicy, Origin, Referrer, Request, RequestBuilder, RequestClient, RequestMode,
++    TopLevelNavigationInitiator,
++};
++use net_traits::storage_key::AncestorSites;
++use servo_base::id::{PipelineNamespace, ServiceWorkerClientId, TEST_NAMESPACE};
++use servo_default_resources as _;
++use servo_url::{ImmutableOrigin, ServoUrl};
++
++const A: &str = "https://www.a.com/";
++const A2: &str = "https://other.a.com:8443/";
++const INSECURE_A: &str = "http://www.a.com/";
++const B: &str = "https://b.com/";
++
++fn url(url: &str) -> ServoUrl {
++    ServoUrl::parse(url).unwrap()
++}
++
++/// The ancestors of a document, given their URLs from the top-level document.
++fn ancestors(urls: &[&str]) -> Option<AncestorSites> {
++    urls.iter().fold(None, |ancestors, ancestor| {
++        Some(AncestorSites::for_child_of(
++            &url(ancestor).origin(),
++            ancestors.as_ref(),
++        ))
++    })
++}
++
++/// A request with these URLs, the last of which is the current one.
++fn builder(urls: &[&str]) -> RequestBuilder {
++    let claim = |value: &&str| UrlWithBlobClaim::from_url_without_having_claimed_blob(url(value));
++    RequestBuilder::new(None, claim(&urls[0]), Referrer::NoReferrer)
++        .url_list(urls.iter().map(claim).collect())
++}
++
++fn client(origin: ImmutableOrigin, ancestor_sites: Option<AncestorSites>) -> RequestClient {
++    RequestClient {
++        preloaded_resources: Default::default(),
++        policy_container: Default::default(),
++        origin: Origin::Origin(origin),
++        is_nested_browsing_context: ancestor_sites.is_some(),
++        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++        upgrade_insecure_navigations_set: Default::default(),
++        has_trustworthy_ancestor_origin: true,
++        network_partition_key: None,
++        ancestor_sites,
++        service_worker_client_id: None,
++        service_worker_registration_id: None,
++    }
++}
++
++fn access(request: &Request) -> SameSiteAccess {
++    request
++        .cookie_context()
++        .same_site_access(&request.current_url())
++}
++
++/// The access of a subresource of the innermost of these documents.
++fn subresource(documents: &[&str], urls: &[&str]) -> SameSiteAccess {
++    let (document, parents) = documents.split_last().unwrap();
++    access(
++        &builder(urls)
++            .client(client(url(document).origin(), ancestors(parents)))
++            .build(),
++    )
++}
++
++/// The access of the navigation of a frame in the innermost of `parents`.
++fn frame(parents: &[&str], initiator: &str, urls: &[&str]) -> SameSiteAccess {
++    let mut builder = builder(urls)
++        .mode(RequestMode::Navigate)
++        .client(client(url(initiator).origin(), None));
++    builder.reserved_client_id = Some(ServiceWorkerClientId::new());
++    builder.reserved_client_ancestor_sites = ancestors(parents);
++    access(&builder.build())
++}
++
++fn top_level(
++    initiator: TopLevelNavigationInitiator,
++    method: Method,
++    urls: &[&str],
++) -> SameSiteAccess {
++    let mut builder = builder(urls)
++        .mode(RequestMode::Navigate)
++        .method(method)
++        .client(client(ImmutableOrigin::new_opaque(), None));
++    builder.reserved_client_id = Some(ServiceWorkerClientId::new());
++    builder.top_level_navigation_initiator = Some(initiator);
++    access(&builder.build())
++}
++
++#[test]
++fn test_subresources() {
++    use SameSiteAccess::*;
++    assert_eq!(subresource(&[A], &[A]), SameSite);
++    assert_eq!(subresource(&[A], &[A2]), SameSite);
++    assert_eq!(subresource(&[A], &[B]), CrossSite);
++    // Another scheme is another site.
++    assert_eq!(subresource(&[INSECURE_A], &[A]), CrossSite);
++    // All ancestors count.
++    assert_eq!(subresource(&[A, A2], &[A]), SameSite);
++    assert_eq!(subresource(&[B, A], &[A]), CrossSite);
++    assert_eq!(subresource(&[A, B, A], &[A]), CrossSite);
++    // So do all redirects.
++    assert_eq!(subresource(&[A], &[A2, A]), SameSite);
++    assert_eq!(subresource(&[A], &[B, A]), CrossSite);
++
++    // A document with an opaque origin has no site in common with anything.
++    let sandboxed = client(ImmutableOrigin::new_opaque(), ancestors(&[A]));
++    assert_eq!(access(&builder(&[A]).client(sandboxed).build()), CrossSite);
++}
++
++#[test]
++fn test_frames() {
++    use SameSiteAccess::*;
++    PipelineNamespace::install(TEST_NAMESPACE);
++    assert_eq!(frame(&[A], A, &[A]), SameSite);
++    assert_eq!(frame(&[A], A, &[B]), CrossSite);
++    assert_eq!(frame(&[A, B], A, &[A]), CrossSite);
++    // Another site started the navigation or redirected it.
++    assert_eq!(frame(&[A], B, &[A]), CrossSite);
++    assert_eq!(frame(&[A], A, &[B, A]), CrossSite);
++}
++
++#[test]
++fn test_top_level_navigations() {
++    use SameSiteAccess::*;
++    PipelineNamespace::install(TEST_NAMESPACE);
++    let from = |initiator| TopLevelNavigationInitiator::Origin(url(initiator).origin());
++    let safe = CrossSiteTopLevelNavigation {
++        has_safe_method: true,
++    };
++    let not_safe = CrossSiteTopLevelNavigation {
++        has_safe_method: false,
++    };
++    assert_eq!(top_level(from(A), Method::GET, &[A]), SameSite);
++    assert_eq!(top_level(from(A2), Method::POST, &[A]), SameSite);
++    assert_eq!(top_level(from(B), Method::GET, &[A]), safe);
++    assert_eq!(top_level(from(B), Method::HEAD, &[A]), safe);
++    assert_eq!(top_level(from(B), Method::POST, &[A]), not_safe);
++    assert_eq!(top_level(from(INSECURE_A), Method::GET, &[A]), safe);
++    assert_eq!(top_level(from(A), Method::GET, &[B, A]), safe);
++
++    let browser = TopLevelNavigationInitiator::Browser;
++    assert_eq!(top_level(browser.clone(), Method::GET, &[A]), SameSite);
++    assert_eq!(top_level(browser, Method::GET, &[B, A]), SameSite);
++
++    let opaque = TopLevelNavigationInitiator::Origin(ImmutableOrigin::new_opaque());
++    assert_eq!(top_level(opaque, Method::GET, &[A]), safe);
++}
++
++#[test]
++fn test_callers_without_a_request() {
++    let context = CookieContext::with_ancestors(ancestors(&[B]));
++    assert_eq!(context.same_site_access(&url(A)), SameSiteAccess::CrossSite);
++    assert_eq!(
++        context.ignoring_same_site().same_site_access(&url(A)),
++        SameSiteAccess::SameSite
++    );
++    assert_eq!(
++        CookieContext::top_level().same_site_access(&url(A)),
++        SameSiteAccess::SameSite
++    );
++}
++
++#[test]
++fn test_parse_same_site() {
++    let same_site = |attributes: &str| {
++        parse_set_cookie_string(&format!("name=value{attributes}"))
++            .unwrap()
++            .same_site()
++    };
++    assert_eq!(same_site(""), None);
++    assert_eq!(same_site("; SameSite=Strict"), Some(SameSite::Strict));
++    assert_eq!(same_site(";  samesite = LAX  ;"), Some(SameSite::Lax));
++    assert_eq!(same_site("; SameSite=nOnE"), Some(SameSite::None));
++    // The last attribute counts, also when its value is unknown.
++    assert_eq!(
++        same_site("; SameSite=Strict; SameSite=Lax"),
++        Some(SameSite::Lax)
++    );
++    assert_eq!(
++        same_site("; SameSite=Other; SameSite=Lax"),
++        Some(SameSite::Lax)
++    );
++    assert_eq!(same_site("; SameSite=Strict; SameSite=Other"), None);
++    assert_eq!(same_site("; SameSite=Strict; SameSite="), None);
++    assert_eq!(same_site("; SameSite=Strict; SameSite"), None);
++    // But not when it is too long.
++    let long = |length| same_site(&format!("; SameSite=Lax; SameSite={}", "x".repeat(length)));
++    assert_eq!(long(1024), None);
++    assert_eq!(long(1025), Some(SameSite::Lax));
++    // A name or value is not an attribute.
++    assert_eq!(
++        parse_set_cookie_string("SameSite=Other; SameSite=Lax")
++            .unwrap()
++            .same_site(),
++        Some(SameSite::Lax)
++    );
++}
