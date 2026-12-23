@@ -17,7 +17,7 @@ Two release builds ran 4,095 pages on Linux x86_64 with four processes: service 
 | Build | Pages passing | Assertions passing | Timeouts | Crashes |
 |---|---:|---:|---:|---:|
 | `weblocksnames` | 3,025 | 26,625 | 132 | 1 |
-| `cachedtiming` ([pair](../pending/cachedtiming/focused.json.gz)) | 3,034 | 26,738 | 128 | 0 |
+| `cachedtiming` ([pair](https://github.com/jonathanKingston/browser-engine-experiments/blob/9f63fc27e4164d41cf3c3260d3845e743a34b8d6/servo/pending/cachedtiming/focused.json.gz)) | 3,034 | 26,738 | 128 | 0 |
 
 After the run, only a unit test of `workerbodysize` changed.
 
@@ -33,7 +33,7 @@ Every page that changed ran three more times on each build, with a new browser e
 No page fails every time on the newer build alone. Eight pages stop passing in the pair, and more varied in later runs.
 
 * **Test order.** `fetch-cors-exposed-header-names.https.html` leaves a worker registered for `resources/simple.html`. Any of `fetch-event`, `fetch-event-within-sw`, `static-router-fetch-event`, `static-router-main-resource` and `static-router-multiple-caches` then fails in the same browser, three times out of three on both builds. `navigation-headers`, `navigation-preload/redirect` and `same-site-cookies` used to time out, which restarted the browser. They finish now, so the worker can reach more pages.
-* **`update-not-allowed.https.html`** rarely hangs in its last assertion. In new browsers that happened in 2 of 300 runs, and in none of 300 before. It also happened once on each build in a browser that had run other tests. The cause is unknown.
+* **`update-not-allowed.https.html`** rarely hangs in its last assertion. In new browsers that happened in 2 of 300 runs, and in none of 300 before. It also happened once on each build in a browser that had run other tests. [Later runs](service-worker-combined.md#pages-that-depend-on-order) show that it hangs without these entries too.
 * **`clients-get.https.html`** times out in 6 of 60 runs, and in 2 of 60 before. The page can miss a message that its frame sends before the page listens.
 * These also vary on both builds. Each count is out of 30 runs unless noted. The stale, preload and `iframe-src-204` runs came before the last fix to `workerbodysize`:
 
