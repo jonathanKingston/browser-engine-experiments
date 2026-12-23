@@ -23,6 +23,10 @@ The pages that got worse, and the gains that the patches do not explain, ran thr
 * **`resource-popup.https.html`** passes five to nine of its 12 assertions, at random, on both builds.
 * `redirect-keepalive`, `ServiceWorkerGlobalScope/unregister`, `getregistration`, `installing` and `navigation-redirect.https.html?default` also pass on the older build when they run alone. They are not gains of these patches.
 
+## With later stages underneath
+
+A release build of stage 1077 ran 677 of these pages: service workers, streams and the pages the patches claim. It passes 505, against 502 for the same patches on stage 1058. Two pages lose an assertion. `claim-with-redirect.https.html` passes five times out of five alone, and `performance-timeline.https.html` has a rounding flake on both builds.
+
 ## Not run
 
 * The machine has no IPv6. WebTransport pages need it, and so do four of the `servo-net` HTTPS unit tests.
