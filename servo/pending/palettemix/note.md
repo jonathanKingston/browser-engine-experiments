@@ -1,0 +1,1 @@
+**Mix font palettes.** Parse, compute and paint `palette-mix()` in `font-palette`, reusing the grammar and the mixing of `color-mix()`. A value can mix up to 64 palettes in functions nested up to 32 deep. Drop when upstream Servo supports it. [How it works, results and limits](notes/color-fonts.md).
