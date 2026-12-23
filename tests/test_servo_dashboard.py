@@ -2,6 +2,7 @@ from collections import Counter
 import csv
 from pathlib import Path
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -214,6 +215,16 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
             self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
                              [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
+        speed = data["speed"]
+        ratios = [row["ratio"] for row in speed["suites"]]
+        self.assertEqual(ratios, sorted(ratios, reverse=True))
+        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["total"]["ratio"], places=3)
+        self.assertEqual(speed["total"]["name"], "Geometric mean of 31")
+        self.assertEqual(PINS["patches"][speed["number"] - 1]["name"], speed["stage"])
+        self.assertFalse(set(speed["unfinished"]) & {row["name"] for row in speed["suites"]})
+        for row in [*speed["suites"], speed["total"]]:
+            self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
+            self.assertLessEqual(row["slower"], row["low"] > 1)
         self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
