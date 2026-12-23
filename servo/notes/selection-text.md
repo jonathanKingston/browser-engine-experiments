@@ -38,12 +38,24 @@ These follow Chromium and not `innerText`:
 
 ## Checks
 
-- Changing `display`, `visibility` or `float` from script gives the same text as a fresh layout, for every element of a page with nested blocks, a table and a list, and 13 values of `display`. Before these entries, 42 of those 728 changes returned the text of an element that script had just hidden.
+- Changing `display`, `visibility` or `float` from script gives the same text as a fresh layout, for every element of a page with nested blocks, a table and a list, and 13 values of `display`. Eight more cases select inside an element that was just hidden. Before these entries, 46 of the 736 returned text that was no longer shown.
 - Copy, cut, drag and paste keep the lines of paragraphs, blank lines, lists and tables, with the text pasted into a `<textarea>`, a `contenteditable` element and a `plaintext-only` one. A tab pasted into the last two is shown as a space, because their white space collapses.
+- Select All and `toString()` on 60,000 paragraphs: `toString()` takes about 190 ms, up from about 165 ms, and returns 10% more text. On a table with 30,000 cells it takes 35 to 55 ms, up from 28 ms. These are release builds on a shared 4-core Linux machine.
 
 ## Results
 
-Not recorded yet. The WPT comparison is still running, and the three entries are added once it is saved.
+On 1,922 pages, 28 more assertions pass and none is lost. Nine more pages pass completely. They are the pages of `selection`, `editing`, `clipboard-apis` and `input-events`, the drag and `inert` pages, and every page that uses `innerText` or the text of a selection. Both builds are Linux x86_64 release builds, run with four processes.
+
+| Page | Before | After | What still fails |
+|---|---:|---:|---|
+| `plain-text-copy-paste-of-paragraph-ending-with-non-layed-out-content` | 0 of 9 | 6 of 9 | The last three copy from a `<div>` that is not editable while the `<textarea>` has focus. Servo then copies from the `<textarea>`. The text of those selections is right |
+| `plaintext-only/paste`, four variants | 18 of 21 | 21 of 21 | – |
+| `toString-user-select-none` | 1 of 3 | 3 of 3 | – |
+| `selection/modify-line-flex-*` and `modify-line-grid-basic`, three pages | 0 of 2 | 2 of 2 | – |
+| `paste-when-nested-with-contenteditable-true` | 12 of 14 | 12 of 14 | Whether a nested editing host takes formatted text. Not about line breaks |
+| `stringifier_editable_element` | 1 of 12 | 1 of 12 | It needs the selection of a text field, also after the field loses focus |
+| `toString-br` | 9 of 10 | 9 of 10 | It expects slotted nodes in document order. Servo uses the order on the screen |
+| `clipboard-copy-selection-line-break`, four variants | 19 of 32 | 19 of 32 | A carriage return in preformatted text becomes a space during layout, before a copy sees it |
 
 ## What remains
 
