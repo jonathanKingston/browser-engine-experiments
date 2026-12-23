@@ -46,7 +46,9 @@ I compared 2,217 pages on one Linux build setup: all the view transition tests, 
 
 Of the 378 focus pages, 365 pass with all eleven entries. Four passed before.
 
-I compared screenshots of all 248 reftests that started to pass with their references. One is blank: `animation-name-ua-prefix.html` is white in both, correctly, because its box fades out.
+`old-content-captures-clip-path` is one of the 365, but it is unstable. The snapshot can be painted before WebRender has the polygon mask. `html/semantics/scripting-1/the-script-element/execution-timing/077.html` and `html/browsers/history/the-history-interface/001.html` sometimes fail with and without these entries.
+
+On an earlier base, I compared screenshots of all 248 reftests that started to pass with their references. One is blank: `animation-name-ua-prefix.html` is white in both, correctly, because its box fades out.
 
 Some passes prove less than their names suggest:
 
@@ -60,12 +62,18 @@ Some passes prove less than their names suggest:
 |---|---|
 | `clear-pseudo-elements-nested-style-update` | Servo has no `document.caretPositionFromPoint()` |
 | `transition-in-hidden-page`, `navigation/hide-before-reveal` | WebDriver cannot minimize a window |
-| `modify-style-via-cssom` | `document.adoptedStyleSheets` is behind another preference |
+| `modify-style-via-cssom` | `document.adoptedStyleSheets` is behind `dom_adoptedstylesheet_enabled`. The page passes with it on |
 | `content-visibility-auto-ancestor-skipped-after-finish`, `content-visibility-auto-shared-element` | Servo decides later than the specification whether `content-visibility: auto` skips an element |
 | `dialog-in-top-layer-during-transition-new`, `-old` | A named `::backdrop` is not captured. Images belong to elements, not to their pseudo-elements |
 | `new-content-flat-transform-ancestor` | Servo's cumulative transforms do not flatten at a flat ancestor |
 | `fractional-translation-from-transform`, `new-content-subpixel-last-frame` | An image is snapped to whole pixels at a different step than its element |
-| `old-content-captures-clip-path` | The snapshot can be painted before WebRender has the polygon mask |
 | `navigation/pageswap-traverse-navigation-no-bfcache` | The test needs `navigator.locks` to keep a page out of the back/forward cache |
-| `navigation/no-view-transition-with-cross-origin-redirect` | The new page seems to run in the script thread of the redirecting host, so its `opener` is missing. I did not confirm this |
+| `navigation/no-view-transition-with-cross-origin-redirect` | After a redirect through another origin, reading a same-origin `window.opener` throws `SecurityError`. This also happens without these entries |
 
+## What I did not test
+
+- The whole WPT suite, or any platform other than headless Linux with software rendering
+- Memory use and speed. The names in view transition selectors are never freed, and Paint keeps a copy of the latest display list of each page while the preference is on
+- Pinch zoom during a transition
+- Transitions between documents in different script threads, which do not run
+- Element-scoped transitions and `view-transition-group`, which these entries do not add
