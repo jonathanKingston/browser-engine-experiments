@@ -11,7 +11,7 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 | `beaconmixed` | [Beacon](https://w3c.github.io/beacon/#sendbeacon-method): `sendBeacon()` returns true once it starts a fetch | Returns false for a beacon blocked as mixed content | Chromium, Firefox and Safari do | `compat_beacon_mixed_content_enabled` |
 | `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
 
-`compatprefs` adds both preferences. It has not been measured yet.
+`compatprefs` adds both preferences. With each one off, a local page gets the specified events and return value. It has not been measured with WPT yet.
 
 ## Without a preference yet
 
