@@ -1,0 +1,1 @@
+**Wait for the latest changes to be rendered before sending pointer input.** Hit tests pick the frame from the last rendered display lists, so input sent just after a frame was shown, hidden, moved or covered could reach the wrong document. Ask every document in the WebView for the epoch of its latest display list, then wait until WebRender has rendered those.
