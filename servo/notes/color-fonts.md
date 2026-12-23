@@ -37,7 +37,7 @@ Limits:
 | 64 palettes in one value, nested ones included | The value is invalid. An interpolation switches halfway, and a transition does not start |
 | 4,194,304 mixed colors in one display list, enough for 64 palettes of the largest possible size | Text that does not fit uses the first palette |
 
-The last one is for hostile fonts. With 65,535 colors in the font and ten styles that each mix 64 palettes, a frame took 8 seconds without it and takes 0.8 with it.
+The last one is for hostile fonts. With 65,535 colors in the font and ten styles that each mix 64 palettes, a frame took 8 seconds without it and takes 0.9 with it.
 
 Gecko keeps its own `FontPalette` type and discrete animation. The property code that Stylo generates for Gecko is identical before and after both patches. The patches were not compiled in Gecko.
 
@@ -214,7 +214,7 @@ The checks that matter for version 1 are outside of WPT. After 60 random sequenc
 
 ### Mixing and animation
 
-The pairs for `palettemix` and `palettemixanim` run 1,560 pages: all of `css-fonts`, `css-color`, `css-animations`, `css-transitions` and `web-animations`, and three pages of `css-values`.
+The pairs for `palettemix` and `palettemixanim` start from `fonttech` and run 1,560 pages: all of `css-fonts`, `css-color`, `css-animations`, `css-transitions` and `web-animations`, and three pages of `css-values`.
 
 | Page | Assertions passing before | With `palettemix` | With `palettemixanim` |
 |---|---|---|---|
@@ -226,7 +226,7 @@ The pairs for `palettemix` and `palettemixanim` run 1,560 pages: all of `css-fon
 | `random-computed.tentative.html` | 162 of 177 | 166 | 166 |
 | `sibling-index-keyframe-palette-mix-dynamic.html` | 0 of 2 | 2 | 2 |
 
-`palettemix` alone loses eight interpolation assertions. They passed only because the expected mix did not parse. `palettemixanim` brings them back. Apart from these, only `at-font-face-font-matching.html` lost assertions, and it changes on every run. Loaded alone, 12 times with and without the patches, it gave the same result each time.
+`palettemix` alone loses eight interpolation assertions. They passed only because the expected mix did not parse. `palettemixanim` brings them back. Apart from these, only `at-font-face-font-matching.html` lost assertions, and it changes on every run. In an earlier round it was loaded alone 12 times with and without the patches, and gave the same result each time.
 
 These assertions still fail:
 
@@ -237,21 +237,23 @@ These assertions still fail:
 | `font-palette-animation-not-specified-endpoints.html`, 1 of 2 | It wants a missing `to` keyframe to mean `normal`, even though the element has its own palette |
 | `random-computed.tentative.html`, 11 | Other properties |
 
-Twenty painted mixes were compared with Chromium at three points each. All match except the equal colors with `longer hue` described above. Eleven interpolated values, including progress below 0 and above 1, paint the same pixels as the mix written out.
+Twenty painted mixes were compared with Chromium. With a version 0 font, three points in each match exactly. With gradients in a version 1 font, every pixel is within 20 of 255. The exception in both is the equal colors with `longer hue` described above. Eleven interpolated values, including progress below 0 and above 1, paint the same as the mix written out, in both kinds of font, to within one color level.
 
 An animated frame rebuilds the display list without layout. On a page of 2,500 animated texts:
 
-| Animation | CPU time per frame |
-|---|---|
-| None | 0.8 ms |
-| `color` | 79 ms |
-| `font-palette` | 71 ms |
-| `font-palette`, with 1,000 font sizes | 96 ms |
-| `color`, with 1,000 font sizes | 89 ms |
+| Animation | Version 0 font | Version 1 font |
+|---|---|---|
+| None | 0.8 ms | 0.8 ms |
+| `color` | 93 ms | 70 ms |
+| `font-palette` | 94 ms | 72 ms |
+| `color`, with 1,000 font sizes | 98 ms | 91 ms |
+| `font-palette`, with 1,000 font sizes | 112 ms | 112 ms |
+
+These are CPU times per frame. Version 1 glyphs need new images in every frame of a palette animation, one for each size. With 1,000 sizes that lowers the rate from 26 to 16 frames per second. Images of past frames are dropped, as described above.
 
 Memory did not grow over six seconds of animation. Without `font-palette`, the times are the same as before both patches, within noise. Stylo's `FontPalette` grows from 8 to 16 bytes and its `Font` style struct from 144 to 152.
 
-In 150 random sequences of 40 changes to rules, styles and paused animations, 75 with each build, every page matched a fresh one. An earlier build of `palettemix` failed one sequence: an element kept an old computed style. The cause is not known, but the build before these patches loses the same update, also for `font-kerning` and `font-style`, so palettes do not cause it. It is intermittent and not fixed here.
+In 160 random sequences of 40 changes to rules, styles and paused animations, 40 for each build and each kind of font, every page matched a fresh one. An earlier build of `palettemix` failed one sequence: an element kept an old computed style. The cause is not known, but the build before these patches loses the same update, also for `font-kerning` and `font-style`, so palettes do not cause it. It is intermittent and not fixed here.
 
 ## Not done
 
