@@ -1,0 +1,410 @@
+# WebRTC tracks and transceivers: what is missing
+
+An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. Nothing here is implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
+
+* Most of the gap needs no media. Of 180 pages, 100 only need the JavaScript objects and session descriptions, 29 also need a connection, and 45 need RTP to flow. The other 6 need something else.
+* `dom_webrtc_transceiver_enabled` should stay off. It exposes a stub that is not connected to anything.
+* `rtc` 0.21.4 can carry RTP, but its offers and answers do not follow the specification closely enough for these pages. We would have to write that layer ourselves.
+* **Recommendation:** use libwebrtc for tracks and media, if a prebuilt C++ library is acceptable. Otherwise keep `rtc` for the transport and write the negotiation layer in Servo. [The choice](#rtc-or-libwebrtc) comes before the first patch.
+* The smallest useful first patch is `addTransceiver`, the objects it returns and their media sections. At most 35 pages depend on nothing else.
+
+## Counts
+
+"Either" is the number of pages that Firefox or Safari passes, and "both" the number that both pass. `webrtc/simulcast` is counted under [later areas](#what-the-later-areas-need).
+
+| Failing pages | Pages | Either | Both |
+| --- | ---: | ---: | ---: |
+| All of `webrtc/` | 225 | 197 | 144 |
+| Use tracks, transceivers or codecs | 180 | 159 | 116 |
+| The rest: transports, data channels, certificates, back/forward cache | 45 | 38 | 28 |
+
+The request for this investigation counted 160, 140 and 103 from path patterns. Paths miss pages such as `RTCDtlsTransport-state.html` and `RTCIceTransport.html`, which call `addTransceiver`. The 180 were chosen by searching each page’s own source for the interfaces. They overlap the transport and statistics investigation: 38 of them also need work from it (step 4, except the 5 pages for DTMF, sources and jitter targets), and so do 21 of the media pages.
+
+| What the page needs | Pages | Either | Both | Failing assertions |
+| --- | ---: | ---: | ---: | ---: |
+| Objects, descriptions and candidate gathering | 100 | 94 | 69 | 578 |
+| A connection, but no media | 29 | 25 | 20 | 153 |
+| RTP | 45 | 39 | 27 | 196 |
+| Something else | 6 | 1 | 0 | 287 |
+
+The six are the two `idlharness` pages, which need every interface, `historical.html?rest`, which wants old members removed, `RTCPeerConnection-onicecandidateerror.https.html`, which needs STUN or TURN, and two pages that need H.264 or H.265 profiles that the Chromium used here did not offer.
+
+An assertion that never ran because an earlier one stopped the page may be missing from the counts.
+
+### How the pages were classified
+
+Chromium 159 ran every page three times over: normally, with all UDP dropped, and with only RTP and RTCP dropped. Dropping packets left the page unaware of the change. A page that still passes without UDP needs no connection. One that passes only without RTP needs a connection but no media.
+
+This classified 124 of the 180 pages. Pages that passed only with connections or media were run again with a 65 second limit, and none changed. The other 56 do not fully pass in Chromium here, so they were classified by reading the test and its failing assertions. Treat those as less certain. Some of them, such as `RTCPeerConnection-iceGatheringState.html`, failed because gathering never finished in the isolated network, not because of Chromium.
+
+### Failure messages
+
+The 239 failing pages of `webrtc/`, simulcast included, ran again on a new Linux build of `rtcenable`. All 601 assertion passes were reproduced. One page differed: `RTCCertificate-postMessage-to-workers.https.html` timed out. Nearly every track page stops at the first missing method, mostly `addTransceiver`, then `addTrack`. This hides what the page needs next, so the messages alone understate the work.
+
+16 pages, all on insecure origins, fail with `navigator.mediaDevices.getUserMedia is not a function`. They want a generated video track. The shared helper makes one with `canvas.captureStream`, which is behind `dom_canvas_capture_enabled`, and falls back to `getUserMedia` without it.
+
+## What Servo has
+
+`dom_webrtc_transceiver_enabled` adds `addTransceiver`, `RTCRtpSender` and `RTCRtpTransceiver`. [Upstream added them in 2020](https://github.com/servo/servo/pull/27265) as stubs:
+
+* `addTransceiver` ignores its first argument and returns an object that the connection does not keep. Offers have no media section.
+* `direction` stores a value. `getParameters` returns empty lists and `setParameters` resolves without doing anything.
+* There is no receiver, `mid`, `currentDirection`, `stop`, `sender.track`, `addTrack`, `getSenders` or `getTransceivers`.
+* `RTCTrackEvent` only has `track`. `MediaStreamTrack` lacks `stop`, `enabled`, `muted`, `readyState` and its events, and `MediaStream` lacks `id`, `active` and its events.
+
+One run of the 239 pages with and without the preference, both at the same time:
+
+| Preference | Pages | Assertions | Timeouts | Test time |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 0 | 601 | 11 | 10.5 min |
+| On | 9 | 659 | 29 | 19 min |
+
+It gained 70 assertions and lost 12. The gains are misleading. `recvonly-transceiver-can-become-sendrecv.https.html` and `protocol/handover.html`, for example, exchange descriptions without media and never check for it. Turning it on would also tell pages that transceivers work. Replace the stub instead.
+
+## `rtc` or libwebrtc
+
+### `rtc`
+
+`rtc` has RTP and SRTP, packetizers for Opus, VP8, VP9, AV1, H.264 and H.265, retransmission, a jitter buffer and congestion control. It has no encoders or decoders. The WebCodecs stages have some, but only with GStreamer. The dummy media backend that the runs use has none.
+
+The problem for these pages is negotiation. A small program called 0.21.4 directly:
+
+| Step | Specification | `rtc` 0.21.4 |
+| --- | --- | --- |
+| `addTransceiver("audio")` with the default `sendrecv` | Works without encodings | Error |
+| `addTransceiver` with `inactive` | Works | Error |
+| Create an offer without applying it | `mid` stays null | `mid` is set |
+| Add a track, then remove it | The sender stays, with a null track | The sender is gone |
+| Apply a remote offer with a track | `track` event follows at once | Nothing until the first RTP packet |
+| Stop a transceiver, then make an offer | The section is rejected with port 0, and can be reused | The section stays, as `inactive`, and is not reused |
+| Remote offer without `a=mid` | Accepted | Error |
+| Remote offer with an unknown media type | Accepted, and that section is rejected | Error |
+| Remote offer without a bundle group | Each section gets its own transport | The answer rejects the audio section |
+
+The driver already works around `rtc` for offers without media and for checking descriptions, and `rtc` rejects separate ICE credentials per section. Extending that approach to transceivers would mean keeping two models in step. It is safer for Servo to own the transceivers and write and read the descriptions itself, and to give `rtc` only what its transport needs. Whether `rtc` accepts such descriptions in every case is untested. It appears to handle bundled media only, so `max-compat`, unbundled peers and `split.https.html` would remain gaps.
+
+### libwebrtc
+
+Chromium’s negotiation is libwebrtc’s, and Chromium passes 124 of the 180 pages here. That includes 77 of the 100 that need no connection and 30 of the 45 that need RTP. It also brings codecs, a jitter buffer, statistics and simulcast, which [the later areas](#what-the-later-areas-need) need. These are results for Chromium, not for libwebrtc inside Servo.
+
+`webrtc-sys` 0.4.2 exposes senders, receivers, transceivers, capabilities, parameters, statistics and frame transforms. These costs come with it:
+
+* It has no DTMF, contributing sources, DTLS or ICE transport objects, or certificates. Those need our own C++ bindings.
+* The build downloads a prebuilt library for each target. The one for Linux x86_64 is a 156 MB archive with an 86 MB static library. Building libwebrtc ourselves needs Chromium’s tools.
+* The Linux library is built with FFmpeg’s `Chrome` branding, H.264 and H.265. Check the patent and licence position before shipping it.
+* The [earlier comparison](webrtc-data-channels.md#libwebrtc) measured 25 MB of growth against 5 MB, and a data channel label that is not UTF-8 aborted the process.
+* `rtclocaladdress` hides local addresses through `rtc`. It would have to be done again for libwebrtc, and checked before use.
+
+### Side by side
+
+| | `rtc` with our own negotiation | libwebrtc |
+| --- | --- | --- |
+| 100 pages without a connection | We write and maintain the negotiation | Comes with the library |
+| 45 pages with RTP | Needs encoders, decoders and playout in the test build | Comes with the library |
+| Later areas | Simulcast and encoded transforms are more of our work | Mostly bindings |
+| Data channels | Done | Move them, or keep two backends |
+| Language, build and size | Rust, 5 MB | C++, prebuilt download, 25 MB |
+| Memory safety | Mostly Rust | Network input parsed in C++ |
+
+libwebrtc is the smaller amount of work and the higher ceiling. `rtc` is the better choice if a Rust-only build matters more than media, or if stopping after step 4 is acceptable. Do not start with `rtc` negotiation and plan to move later, because the largest piece of our own work would be thrown away.
+
+`rtci`, a fork of `rtc`, is the third candidate. An upstream proposal suggests it. Reading its 1.1.0 source shows that `addTransceiver` accepts the default direction and that it has receive jitter buffers and codecs in companion crates. It was first published on 24 November 2026, has one maintainer and had 30 releases in its first month. It has not been built or run here. Look again when it has settled.
+
+## Upstream
+
+As of 22 December 2026:
+
+* No merged or open pull request that implements tracks or transceivers was found. The search read the first page of results only. [The request for them](https://github.com/servo/servo/issues/26860) dates from 2020.
+* [Enabling WebRTC](https://github.com/servo/servo/issues/41396) is on the roadmap, assigned and active. It says libwebrtc is “probably the way to go” but leaves the choice open. The configuration, description attributes and server checks of `RTCPeerConnection` merged between 20 and 22 December.
+* Upstream now has its own `components/webrtc`, a backend whose methods do nothing yet. Ours has the same path, so the next rebase will conflict.
+* [A proposal for `rtci`](https://github.com/servo/servo/issues/50945) was opened on 18 December, with no decision.
+* [A large pull request](https://github.com/servo/servo/pull/49330) with transceivers on GStreamer was closed in October without merging.
+
+Ask upstream which backend it expects before starting. The answer decides how much of this could ever be shared.
+
+## Plan
+
+Pages are the ones left after the earlier steps, and an upper limit: each also has to get everything else right. **Expected pages and sizes are estimates**, judged from the page sources and from `webrtcbackend`, which added about 3,200 lines, and `rtcnegotiation`, which added about 800.
+
+| Step | Upper limit | Either | Expected | Added lines, libwebrtc | Added lines, `rtc` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0. Move the peer connection to libwebrtc | 0 | 0 | 0 | 2,000–3,000 | None |
+| 1. Transceivers and SDP | 35 | 32 | 22–28 | 1,500–2,500 | 3,500–5,000 |
+| 2. Local tracks | 24 | 23 | 15–20 | 800–1,500 | 800–1,500 |
+| 3. Codecs and parameters | 27 | 25 | 15–22 | 600–1,000 | 1,200–2,000 |
+| 4. Transports, connection state, ICE restart, DTMF, statistics | 43 | 39 | 20–30 | 1,500–2,500 | 2,500–4,000 |
+| 5. Media | 45 | 39 | 25–35 | 1,500–2,500 | 5,000 or more |
+
+1. **Transceivers and SDP.** `addTransceiver` with a kind, senders, receivers, `getTransceivers`, `mid`, `direction`, `currentDirection`, `stop`, remote transceivers, `ontrack` with streams, rollback and `negotiationneeded`. It is the first patch either way.
+2. **Local tracks.** `addTrack`, `removeTrack`, `replaceTrack`, `setStreams`, the missing members of `MediaStreamTrack` and `MediaStream`, and `canvas.captureStream`. The media capture investigation needs the same members, so agree who adds them.
+3. **Codecs and parameters.** `getCapabilities`, `setCodecPreferences`, `getParameters` and `setParameters`. No frame has to be encoded.
+4. **The rest without media.** Most of this belongs to the transport and statistics investigation. 28 pages need transports, connection state, certificates or ICE restart, 10 need statistics, and 5 need DTMF, contributing sources or a jitter buffer target.
+5. **Media.** Encoding, decoding, playing remote tracks in `<video>` and `<audio>`, and the statistics of 21 of these pages. Remote tracks must also reach the dummy media backend, or the runs will not see the gain.
+
+Steps 1 to 3 have at most 86 pages, of which Firefox or Safari passes 80.
+
+## What the later areas need
+
+The same three Chromium runs over the failing pages. Many do not pass in Chromium here, so these splits are weaker.
+
+| Area | Pages | Either | No connection | Connection | RTP | Not passing here |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `webrtc-encoded-transform` | 43 | 15 | 1 | 8 | 19 | 15 |
+| `mediacapture-insertable-streams` | 20 | 7 | 4 | 0 | 2 | 14 |
+| `webrtc/simulcast` | 14 | 13 | 2 | 0 | 5 | 7 |
+| `webrtc-extensions` | 14 | 4 | 3 | 1 | 5 | 5 |
+| `webrtc-svc` | 5 | 0 | 1 | 0 | 4 | 0 |
+| `webrtc-identity` | 4 | 1 | 0 | 0 | 0 | 4 |
+| `webrtc-priority` | 2 | 1 | 1 | 1 | 0 | 0 |
+
+* Simulcast is worth the most after step 5. It needs several encodings per sender, and codecs that can produce them.
+* Encoded transforms need step 5 and a hook between the encoder and the packetizer that runs in a worker.
+* Insertable streams for capture need `VideoFrame` streams over tracks, and mostly not a peer connection.
+* Extensions, scalable coding and priority add parameters to step 3 and behaviour to step 5. Identity needs an identity provider and is not worth doing for one page.
+
+## Risks and gaps in this note
+
+* libwebrtc was not built into Servo for this. Step 0 should stop and report if it falls short of the 49 page passes and 1,019 assertion passes that `rtc` has on the 430 pages of the data channel work.
+* Real tracks make the open `getUserMedia` problem worse: it does not ask for permission. Fix that before using a build with real devices.
+* Exposing `addTrack` makes more pages wait for events, as the preference run shows. Watch the test time.
+* Everything was run on Linux x86_64. The runs shared four processors with a Servo build, except for the Servo runs, which only shared them with each other.
+* The classification says what Chromium needs. Servo’s results may differ where the two gather candidates or time events differently.
+
+## Pages behind each step
+
+Paths are below `webrtc/`.
+
+<details><summary>Step 1, transceivers and SDP (33)</summary>
+
+* `RTCConfiguration-bundlePolicy.html`
+* `RTCPeerConnection-SLD-SRD-timing.https.html`
+* `RTCPeerConnection-addIceCandidate-timing.https.html`
+* `RTCPeerConnection-candidate-in-sdp.https.html`
+* `RTCPeerConnection-createOffer.html?rest`
+* `RTCPeerConnection-description-candidate-replaced.https.html`
+* `RTCPeerConnection-getTransceivers.html`
+* `RTCPeerConnection-perfect-negotiation-stress-glare-linear.https.html`
+* `RTCPeerConnection-perfect-negotiation-stress-glare.https.html`
+* `RTCPeerConnection-pranswer-description-types.html`
+* `RTCPeerConnection-setDescription-transceiver.html`
+* `RTCPeerConnection-setLocalDescription-answer.html`
+* `RTCPeerConnection-setLocalDescription-offer.html?rest`
+* `RTCPeerConnection-setLocalDescription-parameterless.https.html?rest`
+* `RTCPeerConnection-setLocalDescription-pranswer-parameterless.html`
+* `RTCPeerConnection-setLocalDescription-rollback.html`
+* `RTCPeerConnection-setRemoteDescription-nomsid.html`
+* `RTCPeerConnection-setRemoteDescription-offer.html?interop-2026`
+* `RTCPeerConnection-setRemoteDescription-offer.html?rest`
+* `RTCRtpTransceiver-direction.html`
+* `RTCTrackEvent-constructor.html`
+* `RTCTrackEvent-fire.html`
+* `legacy/munge-dont.html`
+* `protocol/RTCPeerConnection-payloadTypes.html`
+* `protocol/codecs-subsequent-offer.https.html`
+* `protocol/direction.html`
+* `protocol/fingerprint-change-requires-ice-restart.html`
+* `protocol/missing-fields.html`
+* `protocol/msid-parse.html`
+* `protocol/rtp-headerextensions.html`
+* `protocol/sdes-dont-dont-dont.html`
+* `protocol/transceiver-mline-recycling.html`
+* `recvonly-transceiver-can-become-sendrecv.https.html`
+
+</details>
+
+<details><summary>Step 1, also needs a connection (2)</summary>
+
+* `RTCDataChannel-send.html`
+* `RTCPeerConnection-perfect-negotiation.https.html`
+
+</details>
+
+<details><summary>Step 2, local tracks (22)</summary>
+
+* `RTCPeerConnection-add-track-no-deadlock.https.html`
+* `RTCPeerConnection-onnegotiationneeded.html`
+* `RTCPeerConnection-ontrack.https.html`
+* `RTCPeerConnection-remote-track-properties.https.html?interop-2026`
+* `RTCPeerConnection-remote-track-properties.https.html?rest`
+* `RTCPeerConnection-removeTrack.https.html`
+* `RTCPeerConnection-setLocalDescription.html`
+* `RTCPeerConnection-setRemoteDescription-replaceTrack.https.html`
+* `RTCPeerConnection-setRemoteDescription-simulcast.https.html`
+* `RTCRtpSender-encode-same-track-twice.https.html`
+* `RTCRtpSender-setStreams.https.html`
+* `RTCRtpTransceiver-stopping.https.html?interop-2026`
+* `RTCRtpTransceiver-stopping.https.html?rest`
+* `RollbackEvents.https.html`
+* `legacy/RTCPeerConnection-createOffer-offerToReceive.optional.html`
+* `legacy/RTCRtpTransceiver-with-OfferToReceive-options.optional.https.html`
+* `legacy/onaddstream.https.html`
+* `protocol/msid-generate.html`
+* `protocol/rtx-codecs.https.html`
+* `protocol/transceiver-direction-match.html`
+* `protocol/unknown-mediatypes.html`
+* `receiver-track-live.https.html`
+
+</details>
+
+<details><summary>Step 2, also needs a connection (2)</summary>
+
+* `RTCPeerConnection-onsignalingstatechanged.https.html`
+* `protocol/ice-state.https.html`
+
+</details>
+
+<details><summary>Step 3, codecs and parameters (27)</summary>
+
+* `RTCPeerConnection-addTransceiver.https.html?interop-2026`
+* `RTCPeerConnection-addTransceiver.https.html?rest`
+* `RTCPeerConnection-transceivers.https.html`
+* `RTCRtpParameters-codecs.html?interop-2026`
+* `RTCRtpParameters-codecs.html?rest`
+* `RTCRtpParameters-encodings.html?interop-2026`
+* `RTCRtpParameters-encodings.html?rest`
+* `RTCRtpParameters-headerExtensions.html`
+* `RTCRtpParameters-maxFramerate.html`
+* `RTCRtpParameters-rtcp.html`
+* `RTCRtpParameters-transactionId.html?interop-2026`
+* `RTCRtpParameters-transactionId.html?rest`
+* `RTCRtpReceiver-getCapabilities.html`
+* `RTCRtpReceiver-getParameters.html?interop-2026`
+* `RTCRtpReceiver-getParameters.html?rest`
+* `RTCRtpSender-getCapabilities.html`
+* `RTCRtpSender-getParameters.html`
+* `RTCRtpSender-setParameters.html?interop-2026`
+* `RTCRtpSender-setParameters.html?rest`
+* `RTCRtpTransceiver-setCodecPreferences.html?interop-2026`
+* `RTCRtpTransceiver-setCodecPreferences.html?rest`
+* `protocol/av1-profile-asymmetry.https.html`
+* `protocol/codecs-filtered-by-direction.https.html`
+* `protocol/rtp-extension-support.html`
+* `protocol/simulcast-answer.html`
+* `protocol/simulcast-offer.html`
+* `protocol/video-codecs.https.html`
+
+</details>
+
+<details><summary>Step 4, transports, connection state and ICE restart (28)</summary>
+
+* `RTCConfiguration-iceTransportPolicy.html?rest`
+* `RTCDtlsTransport-getRemoteCertificates.html`
+* `RTCDtlsTransport-getRemoteCertificates.https.html`
+* `RTCDtlsTransport-onerror.html`
+* `RTCDtlsTransport-state.html`
+* `RTCIceTransport.html?interop-2026`
+* `RTCIceTransport.html?rest`
+* `RTCPeerConnection-addIceCandidate-connectionSetup.html`
+* `RTCPeerConnection-addTrack.https.html`
+* `RTCPeerConnection-connectionState.https.html`
+* `RTCPeerConnection-createDataChannel.html?rest`
+* `RTCPeerConnection-explicit-rollback-iceGatheringState.html`
+* `RTCPeerConnection-iceConnectionState-disconnected.https.html`
+* `RTCPeerConnection-iceConnectionState.https.html`
+* `RTCPeerConnection-iceGatheringState.html?interop-2026`
+* `RTCPeerConnection-iceGatheringState.html?rest`
+* `RTCPeerConnection-restartIce-onnegotiationneeded.https.html`
+* `RTCPeerConnection-restartIce.https.html`
+* `RTCPeerConnection-setRemoteDescription-rollback.html?interop-2026`
+* `RTCPeerConnection-setRemoteDescription-rollback.html?rest`
+* `RTCRtpReceiver.https.html`
+* `RTCRtpSender-transport.https.html`
+* `RTCRtpSender.https.html`
+* `RTCRtpTransceiver-stop.html`
+* `no-media-call.html`
+* `protocol/handover.html`
+* `protocol/pt-no-bundle.html`
+* `protocol/unknown-media-types-negotiation.html`
+
+</details>
+
+<details><summary>Step 4, DTMF, sources and jitter target (5)</summary>
+
+* `RTCDTMFSender-insertDTMF.https.html`
+* `RTCDTMFSender-ontonechange-long.https.html`
+* `RTCDTMFSender-ontonechange.https.html`
+* `RTCRtpReceiver-getContributingSources.https.html`
+* `RTCRtpReceiver-jitterBufferTarget.html`
+
+</details>
+
+<details><summary>Step 4, statistics without media (10)</summary>
+
+* `RTCIceConnectionState-candidate-pair.https.html`
+* `RTCIceTransport-peer-reflexive-remote.html`
+* `RTCPeerConnection-certificateStats.https.html`
+* `RTCPeerConnection-getStats.https.html?rest`
+* `RTCPeerConnection-operations.https.html?interop-2026`
+* `RTCPeerConnection-operations.https.html?rest`
+* `RTCRtpParameters-codec.html?interop-2026`
+* `outbound-rtp-encoding-index.https.html`
+* `protocol/additional-codecs.html`
+* `protocol/crypto-suite.https.html`
+
+</details>
+
+<details><summary>Step 5, media (24)</summary>
+
+* `RTCPeerConnection-GC.https.html`
+* `RTCPeerConnection-capture-video.https.html`
+* `RTCPeerConnection-relay-canvas.https.html`
+* `RTCPeerConnection-remote-track-currentTime.https.html`
+* `RTCPeerConnection-remote-track-mute.https.html`
+* `RTCPeerConnection-remote-track-unmute-after-rollback.https.html`
+* `RTCPeerConnection-setRemoteDescription-tracks.https.html`
+* `RTCPeerConnection-video-element-loadedmetadata-event.html`
+* `RTCPeerConnection-videoDetectorTest.html`
+* `RTCRtpEncodingParameters-codec-opus-stereo.https.html`
+* `RTCRtpReceiver-getSynchronizationSources.https.html`
+* `RTCRtpReceiver-track-settings.tentative.html`
+* `RTCRtpSender-replaceTrack.https.html`
+* `RTCRtpTransceiver.https.html?interop-2026`
+* `RTCRtpTransceiver.https.html?rest`
+* `legacy/simplecall_callbacks.optional.https.html`
+* `protocol/bundle.https.html?interop-2026`
+* `protocol/bundle.https.html?rest`
+* `protocol/rtp-clockrate.html`
+* `protocol/rtp-demuxing.html`
+* `protocol/split.https.html`
+* `protocol/vp8-fmtp.html`
+* `simplecall-no-ssrcs.https.html`
+* `simplecall.https.html`
+
+</details>
+
+<details><summary>Step 5, media and statistics (21)</summary>
+
+* `RTCPeerConnection-addTransceiver-renegotiation.https.html`
+* `RTCPeerConnection-getStats-timestamp.https.html`
+* `RTCPeerConnection-getStats.https.html?interop-2026`
+* `RTCPeerConnection-helper-test.html`
+* `RTCPeerConnection-mandatory-getStats.https.html`
+* `RTCRtpParameters-codec.html?rest`
+* `RTCRtpReceiver-audio-jitterBufferTarget-stats.https.html`
+* `RTCRtpReceiver-getStats.https.html?interop-2026`
+* `RTCRtpReceiver-getStats.https.html?rest`
+* `RTCRtpReceiver-video-anyCodec.html`
+* `RTCRtpReceiver-video-jitterBufferTarget-stats.html`
+* `RTCRtpSender-getStats.https.html`
+* `RTCRtpSender-maxFramerate.https.html`
+* `protocol/h264-fmtp-modifies-level.https.html`
+* `protocol/h264-profile-levels.https.html?interop-2026`
+* `protocol/h264-profile-levels.https.html?rest`
+* `protocol/h265-loopback.https.html`
+* `protocol/handover-failure.html`
+* `protocol/handover-media.html`
+* `protocol/handover-torture.html`
+* `rtp-stats-lifetime.https.html`
+
+</details>
+
+<details><summary>Other (6)</summary>
+
+* `RTCPeerConnection-onicecandidateerror.https.html`
+* `historical.html?rest`
+* `idlharness.https.window.html?exclude=(RTCSessionDescription|RTCPeerConnectionIceErrorEvent|RTCRtpReceiver|RTCDtlsTransport|RTCIceTransport|RTCDTMFToneChangeEvent|RTCError|RTCErrorEvent)`
+* `idlharness.https.window.html?include=(RTCSessionDescription|RTCPeerConnectionIceErrorEvent|RTCRtpReceiver|RTCDtlsTransport|RTCIceTransport|RTCDTMFToneChangeEvent|RTCError|RTCErrorEvent)`
+* `protocol/h264-unidirectional-codec-offer.https.html`
+* `protocol/h265-level-id.https.html`
+
+</details>
