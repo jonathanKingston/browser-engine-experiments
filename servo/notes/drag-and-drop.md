@@ -62,12 +62,12 @@ These finish with failures:
 * An element that does not cancel `dragenter` is still the target. The specification moves the target to the body. The WPT pages rely on canceling `dragover` alone.
 * When a page does not cancel `drop`, `dragend` still reports the operation from the last `dragover`.
 * `drag` and `dragover` follow mouse input. They do not repeat every 350 ms while the pointer is still.
-* The `input` events for a text drop are queued, as they are for a paste, so they arrive after `dragend`.
+* The `input` events for a text drop are queued, as they are for a paste, so they arrive after `dragend`. `dropevents` below changes that.
 
 ## Left out
 
 * Dragging to or from another application, and drag images. Both need the embedder.
-* Dropping into `contenteditable`. Servo cannot paste there yet either.
+* Dropping into `contenteditable`, which has [its own entries](#dropping-into-editable-content) now.
 * Drags that start from touch.
 * Drags between frames in different script threads.
 * Dragging `object` images by default.

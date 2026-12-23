@@ -512,14 +512,15 @@ def free_port():
 
 class Browser:
     """A WebDriver session in its own process."""
-    def __init__(self, binary, chrome):
+    def __init__(self, binary, chrome, prefs=()):
         self.port = free_port()
         self.is_servo = not chrome
         self.profile = tempfile.mkdtemp()
         env = {key: value for key, value in os.environ.items() if "proxy" not in key.lower()}
         if self.is_servo:
             command = [binary, f"--webdriver={self.port}", "--headless", "--temporary-storage",
-                       "--pref", "dom_exec_command_enabled", "about:blank"]
+                       "--pref", "dom_exec_command_enabled",
+                       *(f"--pref={pref}" for pref in prefs), "about:blank"]
             cwd = Path(binary).resolve().parents[2]
             options = {}
         else:
@@ -648,6 +649,7 @@ def main():
     parser.add_argument("--chrome", help="the browser for chromedriver")
     parser.add_argument("--wpt", type=Path, help="drive the manual pages of this WPT checkout")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--pref", action="append", default=[], help="a Servo preference to set")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--compare", nargs=2, type=Path)
     args = parser.parse_args()
@@ -663,7 +665,7 @@ def main():
     binary = str(Path(shutil.which(args.binary) or args.binary).absolute())
 
     def run(name):
-        browser = Browser(binary, args.chrome)
+        browser = Browser(binary, args.chrome, args.pref)
         try:
             result = (run_page if args.wpt else run_case)(browser, origin, name)
         except Exception as error:

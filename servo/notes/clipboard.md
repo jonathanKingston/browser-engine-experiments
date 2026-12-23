@@ -59,4 +59,4 @@ The 15 pages that still time out did so before. Two of them concern this area: `
 - `InputEvent.data` stays null in editable content, where the data is in `dataTransfer`.
 - The clipboard of the OpenHarmony port still holds only text.
 
-[Drag and drop](drag-and-drop.md) left out dropping into editable content because Servo could not paste there. `insert_content_at_selection` makes it possible now: `EditingContext::dropping_enabled` still returns false for editable content, and a drop has to move the selection to the pointer first.
+Dropping into editable content uses `insert_content_at_selection` and the same sanitizer. See [drag and drop](drag-and-drop.md#dropping-into-editable-content).
