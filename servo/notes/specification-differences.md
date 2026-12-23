@@ -31,6 +31,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | 1266 `prefetchpolicy` | [CSP](https://www.w3.org/TR/CSP/#does-resource-hint-violate-policy): the source list of `default-src` cannot allow a prefetch | Lets it | `default-src 'self'` would otherwise block every prefetch. WPT expects otherwise | `compat_prefetch_default_src_enabled` |
 | 1283 `streamloaddelay` | [HTML](https://html.spec.whatwg.org/multipage/media.html#media-element-load-algorithm): a media element delays the load event until it has data | Fires the load event without waiting for a media stream | A stream may never have data, and then the event never fires. The patch author says that other browsers do not wait | `compat_media_stream_load_event_enabled` |
 | `mediarecorder` | [MediaStream Recording](https://w3c.github.io/mediacapture-record/#blobevent-section): `BlobEvent.timecode` is a `DOMHighResTimeStamp`, which cannot be NaN | Returns NaN when the page gives no `timecode` | WPT | `dom_media_recorder_enabled` |
+| `linkheaderprefetch` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=prefetch` has no steps | Prefetches the resource | Chrome and Firefox do | `compat_link_header_prefetch_enabled` |
+| `linkheadermodulepreload` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=modulepreload` has no steps | Preloads the module | Chrome, Firefox and Safari do | `compat_link_header_modulepreload_enabled` |
 
 `compatcsp` adds the preferences for `styleerrorevent`, `javascripturltarget` and `prefetchpolicy`. Turning them off was checked with small pages, not with WPT. `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
@@ -39,6 +41,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 `compatworkers` adds the service worker, `blob:` and credential ones. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build ([results](../results/focused/compatworkers.json.gz)). With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
 
 `blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
+
+`linkheaderprefetch` and `linkheadermodulepreload` add their own preferences. See [their measurements](headers-modules-and-canvases.md).
 
 ## Without a preference yet
 
