@@ -1,6 +1,6 @@
 # Servo WPT experiments
 
-This integration branch contains all 55 open PR heads from the frozen snapshot. See [integration validation](integration/README.md) for its scope, build identities and merge gate. Imported focused results and stage numbers in the narrative describe the original PR measurements; they do not validate the combined candidate.
+This integration branch contains all 52 open PR heads from the refreshed frozen snapshot. The initial 55-PR snapshot remains in history. See [integration validation](integration/README.md) for its scope, build identities and merge gate. Imported focused results and stage numbers in the narrative describe the original PR measurements; they do not validate the combined candidate.
 
 [Running support table](results/progress.md) · [Scores by area](results/areas.csv) · [Misses other browsers pass](results/peers/README.md) · [Upstream issues](upstream.md) · [Source pins](pins.json) · [Browser runs](results/browsers.json)
 

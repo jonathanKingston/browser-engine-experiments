@@ -6,7 +6,19 @@ Both Servo builds succeed. All 974 stages replay, the original 92 repository che
 
 The fresh three-page smoke comparison loses **3 page passes and 35 assertion passes**. The baseline passes all three pages and 153 assertions; the candidate passes none of the three pages completely. The affected pages are `css/css-viewport/zoom/computed-initial.html`, `css/css-sizing/button-min-width.html`, and `css/cssom-view/client-props-zoom.html`. See the [summary and build identities](smoke-summary.json), [paired outcomes](smoke.json.gz), and raw [baseline](smoke-baseline-wptreport.json.gz) / [candidate](smoke-candidate-wptreport.json.gz) reports.
 
-The fresh full six-shard comparison is running, starting with the baseline. The smoke result is not a full-suite result. This branch is **blocked from merging** while the lost passes remain unresolved.
+The initial full comparison and paired loss rerun are complete. Each endpoint covered the exact **128,648-URL** pinned inventory across six shards, with matching platform metadata and no missing or duplicate URLs.
+
+| Initial full comparison | Baseline `textcount` | Candidate `columnedges` |
+|---|---:|---:|
+| Complete URL passes | 101,152 | 103,024 |
+
+The candidate gains **1,975** complete URL passes and loses **103**, plus **332** assertion passes. There are also **1,065** changed outcomes entering errors, timeouts, crashes, not-run or precondition failures, and **97** missing assertion identities. These categories overlap and need individual review.
+
+A matched rerun of all **347** selected URLs loses **81** page passes and **249** assertion passes. It reproduces **324** original loss rows, adds **6** loss rows, and does not reproduce **111** original rows. Non-reproduction alone does not clear an original loss. The rerun has **983** severe changes and **68** missing assertion identities.
+
+The [full summary and identities](initial/full-summary.json), [full normalized pair](initial/full-pair.json.gz), [raw selected full results](initial/full-raw-losses.json.gz), [full loss list](initial/full-losses.csv), [repeat summary](initial/repeat-summary.json), and [per-URL review list](initial/loss-review.json) preserve this initial comparison. The raw repeat reports and complete changed rows are in the same directory. They measure source commit `69a74409587a453a0841c23ccadc535e940ad764`, before regression repairs.
+
+Regression repairs are in progress. This branch is **blocked from merging** until the losses are resolved and the repaired build and eventual merge base are validated. The initial results remain unchanged when later repair measurements are added.
 
 The comparison baseline is stage `textcount` (855). The integration candidate ends at `columnedges` (974), using Servo `875075355c13ed501ee9018ed0ba992d526addb6` and WPT `c154e12b61df783fb65da501f1b414c4a35db3bb` on Linux x86_64 with the dummy media backend. Both endpoints must use the same environment and test selection.
 
