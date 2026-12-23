@@ -1,0 +1,1 @@
+**Zoom the document in an iframe as a whole.** Its viewport gets the unzoomed size and a larger device pixel ratio, and painting scales it into the box. Input, scrolling and intersection observers follow the same scale.
