@@ -1685,6 +1685,8 @@ Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and
 
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
+`python3 scripts/servo_interop.py` counts the pages left in each focus area of the yearly Interop project, from the areas saved in `results/interop.json.xz`. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
+
 ### First 22 patches
 
 The first full comparison went from 92,640 to 94,003 passing URLs. There were 1,406 gains and 43 losses. The Chrome and Safari priority set gained 1,192 and lost 22. Individual assertions gained 5,433 passes and lost 251.
