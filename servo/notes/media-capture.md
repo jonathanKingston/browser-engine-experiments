@@ -81,7 +81,7 @@ This gained 16 pages and lost no page or assertion. The 24 pages that changed ra
 
 #### What still fails
 
-These are the remaining failures in `mediacapture-streams`, `mediacapture-extensions` and `mediacapture-fromelement`, and the pages elsewhere that play a stream.
+These are the remaining failures in `mediacapture-streams`, `mediacapture-extensions` and `mediacapture-fromelement`, and the pages elsewhere that play a stream. Most of `mediacapture-image` still needs `ImageCapture` and the mock camera that only Chromium provides, and `audio-output` needs step 7.
 
 | Cause | Pages |
 | --- | --- |
@@ -93,6 +93,7 @@ These are the remaining failures in `mediacapture-streams`, `mediacapture-extens
 | `createScriptProcessor` | `MediaStreamTrack-MediaElement-disabled-audio-is-silence` |
 | `contentWindow` on `<frame>` | `crashtests/enumerateDevices-after-discard-1` |
 | Expects Chrome’s limit on the length of an ideal `groupId` | One of 17 tests in `MediaStreamTrack-applyConstraints` |
+| Optional effects such as background blur, which no backend has | The three `GUM-*` pages of `mediacapture-extensions` |
 | Captures from a media element | The `HTMLMediaElement-captureStream` pages |
 
 #### How it works
@@ -135,7 +136,7 @@ The same pages also ran on a build with the GStreamer backend. It denied every r
 ## Still unsafe with real devices
 
 * **Nothing shows that capture is running.** This is a decision for servoshell.
-* **`enabled = false` does not turn the device off, and clones can defeat it.** With `trackenabled`, a disabled microphone is silent and a disabled camera is black. The device stays open and its light stays on. With GStreamer, a track and its clones share one source. If a page keeps an enabled clone, for example for a volume meter, the disabled original still carries sound. This was only tried with test signals.
+* **`enabled = false` does not turn the device off, and clones can defeat it.** With `trackenabled`, a disabled microphone is silent and a disabled camera is black. The device stays open and its light stays on. With GStreamer, a track and its clones share one source. If a page keeps an enabled clone, for example for a volume meter, the disabled original still carries sound. This was only tried with test signals. What was captured just before still arrives.
 * **`muted` is always false**, and no `mute`, `unmute` or `ended` events fire.
 * **Revoking a permission does not stop a capture that is running.**
 * **A prompt stays on screen after its page has gone.** Its answer has no effect.
@@ -165,8 +166,10 @@ The adapted check differs in what it exposes and when, in handling late answers,
 * The final stage builds with the GStreamer backend (GStreamer 1.24.2), and the unit tests of the `servo-media-gstreamer` crate pass. Two of them are new and cover removing a source. **No real camera or microphone was used.** The WPT runs all use the dummy backend.
 * Each step was measured on stage 1058, and all ten together on stage 1279. Every stage passes the rooting lint on its own.
 * The fake devices and the GStreamer backend were tried before the rebase only.
-* For steps 4 and 5, the unit tests of the `servo-media-streams` and `servo-media-gstreamer` crates pass. One of them disables a microphone and a camera made of test signals and checks every byte. @@GST@@
+* For steps 4 and 5, the unit tests of the `servo-media-streams` and `servo-media-gstreamer` crates pass. One of them disables a microphone and a camera made of test signals and checks every byte.
 * A local page changed streams from script: constraints on a playing video, disabled tracks and their clones, tracks added after the end, streams that start empty, another `srcObject`, a removed and adopted element, and huge, tiny and empty constraints. It found that a frame rate of 0 was accepted, which is fixed.
+* The browser was also built with GStreamer on the current `main` and these entries, and ran the same local pages with GStreamer’s test sources. **Playing captured video crashes the page there.** The code that encodes video sets `error-resilient` and `picture-id-mode` from text, which GStreamer 1.24.2 refuses. The unpatched pin has the same two lines. The entries leave it alone, because a fix would make real cameras easier to use while the list above stands, and sending tracks shares the code.
+* With those two lines changed in a throwaway build, 14 of the 16 `srcObject` tests in the local copy pass. In the other two, time keeps moving while the element is paused. A disabled camera was black at the first sample, 0.12 seconds later, and stayed black for 2.5 seconds. Frames already on their way are still shown, which took longer than 0.15 seconds right after playback started. A second element could not play the same microphone, and size constraints fail because the test sources do not report their sizes.
 * The machine has no IPv6, which the runner’s HTTP/3 server needs, so the runs left that server out on all builds. No selected page passes or fails because of it.
 * The runner read preferences from the unpatched checkout before. It now uses those of each stage, since Servo stops at a name it does not know.
 * Comments in the patches cite specification steps that were not checked against the current text.
