@@ -36,7 +36,7 @@ The pseudo-elements inherit the zoom of the root element, so the geometry that l
 
 ## Results
 
-I compared 2,217 pages on one Linux build setup: all the view transition tests, plus Navigation API, HTML, CSS and Web Animations tests as controls. The base is `svgimagesize`.
+I compared 2,217 pages on one Linux build setup: all the view transition tests, plus Navigation API, HTML, CSS and Web Animations tests as controls. The base is `svgimagesize`. The entries are being moved to stage 1504, `svgcsstransform`, and will be measured again there.
 
 | Comparison | Entries | Pages gained | Pages lost |
 |---|---|---|---|
@@ -67,15 +67,12 @@ Some passes prove less than their names suggest:
 | `dialog-in-top-layer-during-transition-new`, `-old` | A named `::backdrop` is not captured. Images belong to elements, not to their pseudo-elements |
 | `new-content-flat-transform-ancestor` | Servo's cumulative transforms do not flatten at a flat ancestor |
 | `fractional-translation-from-transform`, `new-content-subpixel-last-frame` | An image is snapped to whole pixels at a different step than its element |
-| `navigation/pageswap-traverse-navigation-no-bfcache` | The test needs `navigator.locks` to keep a page out of the back/forward cache |
+| `navigation/pageswap-traverse-navigation-no-bfcache` | `navigation.back()` rejects when Servo no longer has the document of the entry, which the test makes sure of. This is part of the Navigation API |
 | `navigation/no-view-transition-with-cross-origin-redirect` | After a redirect through another origin, reading a same-origin `window.opener` throws `SecurityError`. This also happens without these entries |
 
 ## Differences from the specification
 
-Neither of these has a preference yet:
-
-- The old state is captured after all documents have painted in a rendering update. The specification captures it for each document before that. An image of a page would then show the previous frame of its iframes. The next refresh should add a `compat_*` preference and list it in [the differences](specification-differences.md).
-- The `ready` promise of the outgoing page's transition is marked as handled from the start. If `pageswap` skips the transition, the page therefore gets no `unhandledrejection` event. The next refresh should do this only when the page is replaced, which removes the difference.
+The old state is captured after all documents have painted in a rendering update. The specification captures it for each document before that. An image of a page would then show the previous frame of its iframes. `dom_view_transitions_enabled` turns this off together with the rest of the feature, and it is in [the list of differences](specification-differences.md).
 
 ## What I did not test
 
