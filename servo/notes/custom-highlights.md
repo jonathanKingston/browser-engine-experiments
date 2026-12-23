@@ -1,6 +1,6 @@
 # CSS custom highlights
 
-Four pending entries add the [CSS Custom Highlight API](https://drafts.csswg.org/css-highlight-api-1/) for text. They were measured together after `opaqueorigins`.
+Four pending entries add the [CSS Custom Highlight API](https://drafts.csswg.org/css-highlight-api-1/) for text. They were measured together after `zoomtypedom`, stage 1103.
 
 | Entry | Contents |
 | --- | --- |
