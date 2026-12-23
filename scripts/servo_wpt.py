@@ -3,7 +3,9 @@ import argparse
 import os
 from pathlib import Path
 import resource
+import subprocess
 import sys
+import tempfile
 
 TEST_TYPES = ["testharness", "reftest", "crashtest", "wdspec", "test262"]
 
@@ -86,8 +88,13 @@ def main():
         return info
 
     wpttest.get_run_info = pinned_run_info
-    sys.argv[1:] = options
-    return wptrunner.main()
+    with tempfile.TemporaryDirectory() as downloads:
+        # Builds with this option save the downloads of tests, by default in the user's folder.
+        usage = subprocess.run([binary, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if b"--download-dir" in usage.stdout:
+            options.insert(-1, f"--binary-arg=--download-dir={downloads}")
+        sys.argv[1:] = options
+        return wptrunner.main()
 
 
 if __name__ == "__main__":
