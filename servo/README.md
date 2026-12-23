@@ -1285,6 +1285,10 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1202. **Enable `visualViewport` with the other experimental features.** Turn on `dom_visual_viewport_enabled` in the configuration that the runs use. It reports pinch zoom and its scroll offset. It stays off by default.
 1203. **Enable `-webkit-text-fill-color` with the other experimental features.** Turn on `layout_css_webkit_text_fill_color_enabled` in the configuration that the runs use. Text already painted with this color once the property parsed. It stays off by default.
 1204. **Enable `CompositionEvent` with the other experimental features.** Turn on `dom_composition_event_enabled` in the configuration that the runs use. Text fields already fired these events, but the interface was hidden. It stays off by default.
+1205. **Keep a new image request's URL when an empty `src` came first.** An empty `src` queues a task that clears the URL. If the page set another `src` before it ran, the new image lost its URL. The task now checks that no later update has started. This one also applies without the experimental features.
+1206. **Reject views on shared memory in the bindings.** Only `[AllowShared]` arguments may take one, and mozjs panics when it borrows one. `TextEncoder.encodeInto()` allows them, so it stores the bytes atomically.
+1207. **Give SpiderMonkey a way to run delayed tasks.** `Atomics.waitAsync()` with a timeout calls it without a null check.
+1208. **Expose `Atomics`.** Pages are never cross-origin isolated, so `SharedArrayBuffer` stays hidden and shared memory cannot leave its agent. See [the notes](notes/atomics.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
