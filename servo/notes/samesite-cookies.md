@@ -71,22 +71,23 @@ A compromised process can lie about each. It could already ask for the cookies o
 
 ## Measurements
 
-These numbers are from before `Lax` became the default and before the last change to `cookiecontext`. They are being measured again.
-
 Each entry was compared on the same 1,701 pages on Linux, just after `cookiecontext`, so without the blocking of third-party cookies. The pages cover cookies, Cookie Store, fetch, service workers, workers, navigation, history, forms, WebSockets, XHR, beacons, storage access, Content Security Policy and WebDriver.
 
 | Build | Pages passed | Assertions passed |
 |---|---:|---:|
-| `cookiecontext` | 1,271 | 11,114 |
-| `samesitecookies` | 1,282 | 11,145 |
-| `samesitelaxdefault`, off | 1,282 | 11,143 |
-| `samesitelaxdefault`, on | 1,289 | 11,169 |
+| `cookiecontext` | 1,268 | 11,111 |
+| `samesitecookies` | 1,281 | 11,141 |
+| `samesitelaxdefault` | 1,290 | 11,181 |
 
-The saved comparisons also have assertions that were lost: five with `samesitecookies` and five with `samesitelaxdefault` off, where nothing should change. None is about cookies. Sixteen pages that changed ran six more times on the builds before and after `samesitecookies`. The only steady difference was in `/service-workers/service-worker/same-site-cookies.https.html`, where four more assertions pass. The lost assertions either failed without the patch too or passed every time. With the default on, the one steady loss is the WebSocket page below.
+With the preference off, the 483 cookie and service worker pages among them give the results of `samesitecookies`, apart from one page about timing that varies on every build.
 
-Requests with 150 cookies are not measurably slower. In 20 rounds of 1,500 fetches, the builds with the patches took a median of 0.03 ms longer for a fetch of about 1.1 ms. A second run of the build without them took 0.02 ms longer than the first.
+The one steady loss is the WebSocket page below. The other lost assertions are not about cookies, and vary between runs of the same build: `beacon-basic`, `iframe-src-204`, `send-redirect`, `window-open-popup`, `navigation-unload-same-origin-fragment` and `unload/004`. The last one crashed once with `samesitecookies`, in `OneshotTimers::fire_timer`: a timer fired after the list of timers was emptied. These patches don't touch that code, and ten more runs on each build passed.
 
-The entries were also built together with all of the entries for third-party cookies. With blocking off, `scripts/servo_samesite.py` gives the same results as without those entries, in one process and in several.
+An earlier version of the patches, with the same cookie code, was timed. Requests with 150 cookies are not measurably slower. In 20 rounds of 1,500 fetches, the builds with the patches took a median of 0.03 ms longer for a fetch of about 1.1 ms. A second run of the build without them took 0.02 ms longer than the first.
+
+The entries were also built together with all of the entries for third-party cookies. With blocking off, `scripts/servo_samesite.py` gives the same results as without those entries. With blocking on, the 483 pages lose assertions that want `None` cookies in cross-site requests, which blocking withholds.
+
+The new default needed changes to eleven existing unit tests. They used cookies without the attribute in cross-site requests.
 
 ## WPT pages that still fail
 
