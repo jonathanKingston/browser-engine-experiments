@@ -47,6 +47,8 @@ OLD = "2016"
 INTEROP = RESULTS / "interop.json.xz"
 # Features that a browser plans to remove, with their tests. notes/features-being-removed.md says how they were chosen.
 REMOVALS = DATA / "removals.json"
+# What a stable browser tracks, kept by hand, with how other browsers follow each check.
+READINESS = DATA / "readiness.json"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -184,6 +186,37 @@ def by_removal(data, inventory, priority, ahead, browsers):
             "pages": [[test, [number for number, (_, tests) in enumerate(features) if test in tests],
                        [product for product in MAJOR if test in browsers[product]]]
                       for test in sorted(every - ahead)]}
+
+
+def readiness(checklist, measures, modules, areas):
+    """Fill the checklist with the numbers the saved runs have.
+
+    A check names WPT directories or areas to add up, or one of the measures. A check
+    with neither has no saved result, unless its entry gives a value. The best browser
+    is the one that passes the most of a check's pages.
+    """
+    groups = []
+    for group in checklist:
+        checks = []
+        for check in group["checks"]:
+            check = dict(check)
+            if names := check.pop("directories", None):
+                counts = Counter()
+                for name in names:
+                    table = areas if "/" in name else modules
+                    if name not in table:
+                        raise ValueError(f"No WPT directory or area named {name}")
+                    counts.update(table[name])
+                check.update(passed=counts["latest"], urls=counts["urls"],
+                             browsers={product: counts[product] for product in MAJOR},
+                             best=max(MAJOR, key=lambda product: counts[product]))
+            elif key := check.pop("measure", None):
+                check.update(measures[key])
+            if not check.get("link", "https://").startswith("https://"):
+                check["link"] = REPOSITORY + check["link"]
+            checks.append(check)
+        groups.append({"name": group["name"], "checks": checks})
+    return groups
 
 
 def counted(name, counts):
@@ -411,6 +444,20 @@ def build():
     # The media backends are shown side by side and never added to a score.
     media = servo_media.load(servo, browsers)
 
+    focus = by_focus_area(focus_areas(), tests, priority, ahead, browsers)
+    measures = {
+        # Chrome and Safari pass all of these by definition, so Firefox is the one to compare with.
+        "priority": {"passed": last_full["priority"], "urls": len(priority), "best": "firefox",
+                     "browsers": {product: len(browsers[product] & priority) for product in MAJOR}},
+        # Whole pages after the estimate, as in the table of focus areas.
+        "interop": {"passed": focus["totals"][0]["expected"], "urls": focus["totals"][0]["urls"], "estimated": True},
+        "crashes": {"count": last_full["crashes"], "unpatched": nightly["crashes"]},
+        "timeouts": {"count": last_full["timeouts"], "unpatched": nightly["timeouts"]},
+        "media": {key: sum(row[source] for row in media["areas"])
+                  for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
+        "patches": {"count": len(PINS["patches"])},
+    }
+
     # Split the URLs at least two browsers pass by exactly which ones pass.
     combinations = defaultdict(Counter)
     for test in two:
@@ -453,9 +500,9 @@ def build():
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
         "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
         "burndown": old,
-        "focus": {**{key: interop()[key] for key in ("date", "wpt")},
-                  **by_focus_area(focus_areas(), tests, priority, ahead, browsers)},
+        "focus": {**{key: interop()[key] for key in ("date", "wpt")}, **focus},
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
+        "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
