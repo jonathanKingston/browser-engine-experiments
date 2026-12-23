@@ -1,23 +1,42 @@
 # Media capture
 
-These ten pending stages carry out the first three steps of the [media capture plan](webrtc-gap-capture.md). They give tracks and streams their state, put `navigator.mediaDevices` behind its own preference, and ask before opening a camera or microphone.
+Stages 1280 to 1289 carry out the first three steps of the [media capture plan](webrtc-gap-capture.md). They give tracks and streams their state, put `navigator.mediaDevices` behind its own preference, and ask before opening a camera or microphone.
 
 **Do not use this with real devices yet.** The permission check works with fake devices, but no real camera or microphone was tried. See [what is still unsafe](#still-unsafe-with-real-devices).
 
 ## Results
 
-All comparisons run the same 2,161 pages with the standard experimental options, the dummy media backend and four processes. They cover the capture directories from the plan, all of `webrtc*`, `mediacapture-record`, `mediacapture-insertable-streams`, `permissions`, `permissions-policy` and `html/semantics/embedded-content/media-elements`, every `idlharness` page, and other pages that use the changed interfaces. The base is `workerfetchbody`, stage 1058.
+### Where the stages landed
+
+The ten stages were rebased on stage 1279, `weblocksnames`, and measured again there.
+
+| Build | Pages | Assertions | Timeouts | Errors | Crashes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `weblocksnames` | 763 / 2,161 | 36,252 / 49,244 | 106 | 243 | 0 |
+| [`capturedeviceids`](../results/batches/weblocksnames-capturedeviceids.json.gz) | 780 / 2,161 | 36,403 / 49,302 | 110 | 126 | 0 |
+
+This gained 20 pages and lost three. The gains are the 19 reliable ones [listed below](#pages-gained) and `GUM-permissions-query`. Each page that changed ran five more times on both builds.
+
+* The two `not-allowed` pages were lost every time, for the reason [given below](#losses).
+* `resource-selection-source-media-env-change` was lost once and is not caused by these stages. It failed in all five repeats on both builds, and passed only in the first run of `weblocksnames`. It does not use capture.
+* The camera page of `permissions` lost one assertion and gained two every time.
+* The four new timeouts are the same pages as below, and repeated every time.
+* `enumerateDevices-with-navigation` timed out on both builds in the full runs. It then passed in all five repeats with the stages and in none without.
+
+### Where they were developed
+
+All these comparisons run the same 2,161 pages with the standard experimental options, the dummy media backend and four processes. They cover the capture directories from the plan, all of `webrtc*`, `mediacapture-record`, `mediacapture-insertable-streams`, `permissions`, `permissions-policy` and `html/semantics/embedded-content/media-elements`, every `idlharness` page, and other pages that use the changed interfaces. The base is `workerfetchbody`, stage 1058.
 
 | Build | Pages | Assertions | Timeouts | Errors | Crashes |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `workerfetchbody` | 724 / 2,161 | 34,816 / 49,065 | 126 | 244 | 0 |
-| [`canvascapture`](../pending/canvascapture/focused.json.gz), step 1 | 738 / 2,161 | 34,942 / 49,105 | 129 | 127 | 0 |
-| [`mediadevicespref`](../pending/mediadevicespref/focused.json.gz), step 2 | 739 / 2,161 | 34,943 / 49,105 | 129 | 127 | 0 |
-| [`capturedeviceids`](../pending/capturedeviceids/focused.json.gz), step 3 | 742 / 2,161 | 34,968 / 49,123 | 130 | 127 | 0 |
+| [`canvascapture`](../results/focused/canvascapture.json.gz), step 1 | 738 / 2,161 | 34,942 / 49,105 | 129 | 127 | 0 |
+| [`mediadevicespref`](../results/focused/mediadevicespref.json.gz), step 2 | 739 / 2,161 | 34,943 / 49,105 | 129 | 127 | 0 |
+| [`capturedeviceids`](../results/focused/capturedeviceids.json.gz), step 3 | 742 / 2,161 | 34,968 / 49,123 | 130 | 127 | 0 |
 
 Every page that lost something, newly timed out or was in doubt ran five more times on all four builds. All of those results repeated except `enumerateDevices-with-navigation`, which is covered below. The sum of all test times stayed at about 75 minutes.
 
-### Pages gained
+#### Pages gained
 
 **Step 1 gained 14 pages, not the 11 in the plan.** Firefox or Safari passes all of them, and both pass ten. The plan had not measured this step without the permission check.
 
@@ -31,7 +50,7 @@ Another 113 pages no longer stop with an error, mostly because `stop()` exists. 
 
 **Step 3 gained four pages:** `GUM-empty-option-param`, `GUM-unknownkey-option-param`, `MediaDevices-after-discard` and `GUM-deny`. No other browser passes the last one. It also gained `enumerateDevices-with-navigation`, but not reliably. That page passed in 8 of 12 runs on the last build and in none of 12 on `workerfetchbody`. It timed out in 3 of 12 with the patches and in 5 of 12 without, so the timeout is not new. It failed once because the old document had not become inactive yet.
 
-### Losses
+#### Losses
 
 | Page | What changed | Cause |
 | --- | --- | --- |
@@ -47,7 +66,7 @@ Four pages newly time out in step 1. `MediaStream-MediaElement-firstframe`, `Med
 * `getUserMedia` asks for the microphone and then the camera, and opens nothing until both are allowed. It rejects with `NotAllowedError` when the answer is no, and with `NotFoundError` when a device is missing.
 * A request for neither audio nor video rejects with a `TypeError`.
 * A dismissed prompt, or an embedder that does not handle the request, counts as a denial. An embedder that keeps the request without answering leaves the promise pending and opens nothing.
-* If the page navigates or its frame goes away while a prompt is open, a late answer is ignored.
+* If the page navigates or its frame goes away while a prompt is open, a late answer is ignored. The answers for its camera and microphone go back to “prompt”, also in its workers.
 * `enumerateDevices` shows names and ids of a kind only after that document has captured from that kind. Before the first capture it lists one unnamed microphone and one unnamed camera without looking for devices, so they may not exist.
 * Each origin gets its own random ids.
 * Frames from another site than the top-level page are always denied, even with `allow`. That stays until Permissions Policy works.
@@ -97,8 +116,8 @@ The adapted check differs in what it exposes and when, in handling late answers,
 
 * Everything ran on Ubuntu 24.04 x86_64. macOS, Windows, Android and OpenHarmony were not tested or compiled.
 * The final stage builds with the GStreamer backend (GStreamer 1.24.2), and the unit tests of the `servo-media-gstreamer` crate pass. Two of them are new and cover removing a source. **No real camera or microphone was used.** The WPT runs all use the dummy backend.
-* The entries were measured on stage 1058. Together they also apply, compile and pass the lint at the end of the current series, stage 1210, with `canvascapture` rebased onto its preference list. They were not run there.
-* Every stage compiles and passes the rooting lint on its own.
+* Each step was measured on stage 1058, and all ten together on stage 1279. Every stage passes the rooting lint on its own.
+* The fake devices and the GStreamer backend were tried before the rebase only.
 * The machine has no IPv6, which the runner’s HTTP/3 server needs, so the runs left that server out on all builds. No selected page passes or fails because of it.
 * The runner read preferences from the unpatched checkout before. It now uses those of each stage, since Servo stops at a name it does not know.
 * Comments in the patches cite specification steps that were not checked against the current text.
