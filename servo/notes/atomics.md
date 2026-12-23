@@ -2,7 +2,7 @@
 
 Servo turned off SpiderMonkey's `sharedMemoryAndAtomics` realm option, which hides `Atomics` as well as `SharedArrayBuffer`. JavaScript always has `Atomics`. Only the `SharedArrayBuffer` constructor depends on cross-origin isolation. The entries `sharedviews`, `waitasynctimeout` and `atomics` share one matched pair, saved with `atomics`, against `rtcdatachannels`. All builds ran on Ubuntu 24.04 x86_64 with the dummy media backend.
 
-The three shared memory entries gain 136 of 6,971 pages and lose none. That is all 108 `Atomics` pages Chrome and Safari passed, and 28 others in encoding, compression, WebAssembly, Web Crypto, web audio, structured cloning and navigation. By assertion they gain 492. Three assertions in `html/cross-origin-opener-policy/resource-popup.https.html` were lost. That page gives a different mix on nearly every run, on both builds. The URLs are the 232 test262 pages from the dashboard, every page that mentions shared memory or isolation, the directories for workers, messaging, isolation, WebAssembly, encoding and binary data, and a sample of the rest.
+The three shared memory entries gain 136 of 6,971 pages and lose none. That is all 108 `Atomics` pages Chrome and Safari passed, and 28 others in encoding, compression, WebAssembly, Web Crypto, web audio, structured cloning and navigation. By assertion they gain 497. Five assertions in `html/cross-origin-opener-policy/resource-popup.https.html` were lost. That page gives a different mix on nearly every run, on both builds. The URLs are the 232 test262 pages from the dashboard, every page that mentions shared memory or isolation, the directories for workers, messaging, isolation, WebAssembly, encoding and binary data, and a sample of the rest.
 
 ## Shared memory
 
