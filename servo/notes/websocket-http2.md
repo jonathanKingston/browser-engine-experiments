@@ -31,6 +31,8 @@ Two of the gains, `element-meta-refresh.optional.sub.html` and `xmlhttprequest-t
 
 After both comparisons, two `use http` lines in `websocket_loader.rs` were merged for rustfmt. The entries record the trees with that edit. A new build of them kept the same Rust test results and the same 182 passes on the 219 HTTP/2 and target pages with the server that acknowledges data.
 
+The entries also build on the series through `workerrequestbody`, where the same 136 target pages pass with that server. `unload-a-document/001.html?default` missed its one-second deadline once in that run and passed seven of seven repeats there, on the measured build and without these stages.
+
 The HTTP/3 server's startup check needs IPv6, which this machine lacks. Both builds ran without `--enable-webtransport-h3`, so the 237 HTTP/3 variants and `webtransport` were not tested.
 
 ## WPT's server stalls shared connections
