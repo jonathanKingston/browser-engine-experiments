@@ -1,0 +1,143 @@
+diff --git a/components/webrtc/driver.rs b/components/webrtc/driver.rs
+index 10b82d833a30ada02d9af602fce10fe0e76bcdf1..d85c1bf143b5abb57aa59114023eea500a018267 100644
+--- a/components/webrtc/driver.rs
++++ b/components/webrtc/driver.rs
+@@ -119,6 +119,8 @@ pub(crate) struct Driver {
+     connection_state: PeerConnectionState,
+     transport_state: TransportState,
+     selected_candidate_pair: Option<SelectedCandidatePair>,
++    /// The address of the remote candidate in `selected_candidate_pair`.
++    selected_remote_address: Option<(String, u16)>,
+     /// The last states of `rtc`, which are reported as failed while everything is blocked.
+     rtc_states: (RTCIceConnectionState, RTCPeerConnectionState),
+     /// Whether the Content Security Policy prohibits all candidates.
+@@ -174,6 +176,7 @@ impl Driver {
+             connection_state: PeerConnectionState::New,
+             transport_state: TransportState::default(),
+             selected_candidate_pair: None,
++            selected_remote_address: None,
+             rtc_states: (RTCIceConnectionState::New, RTCPeerConnectionState::New),
+             is_prohibited: false,
+             is_relay_only: false,
+@@ -498,21 +501,32 @@ impl Driver {
+             self.signaller.update_transport_state(state);
+         }
+ 
+-        let pair = self.selected_candidate_pair();
+-        if pair != self.selected_candidate_pair {
++        let (pair, remote_address) = self.selected_candidate_pair().unzip();
++        // An ICE restart removes the candidates that were signaled, but script still knows them.
++        let is_known = remote_address.is_some() &&
++            remote_address == self.selected_remote_address &&
++            pair.as_ref().is_some_and(|pair| {
++                matches!(pair.remote, SelectedCandidate::PeerReflexive { .. })
++            });
++        if pair != self.selected_candidate_pair && !is_known {
+             self.selected_candidate_pair = pair.clone();
++            self.selected_remote_address = remote_address;
+             self.signaller.update_selected_candidate_pair(pair);
+         }
+     }
+ 
+-    fn selected_candidate_pair(&self) -> Option<SelectedCandidatePair> {
++    /// The selected candidates, and the address of the remote one.
++    fn selected_candidate_pair(&self) -> Option<(SelectedCandidatePair, (String, u16))> {
+         let sctp = self.peer.sctp()?;
+         let ice = sctp.transport().ice_transport();
+         let pair = ice.get_selected_candidate_pair()?;
+-        Some(SelectedCandidatePair {
++        let remote = pair.remote();
++        let remote_address = (remote.address.clone(), remote.port);
++        let pair = SelectedCandidatePair {
+             local: selected_candidate(pair.local(), &[]),
+-            remote: selected_candidate(pair.remote(), &ice.get_remote_candidates()),
+-        })
++            remote: selected_candidate(remote, &ice.get_remote_candidates()),
++        };
++        Some((pair, remote_address))
+     }
+ 
+     fn transport_state(&self) -> TransportState {
+diff --git a/components/webrtc/tests/peer_connection.rs b/components/webrtc/tests/peer_connection.rs
+index 13fa4dbbae158ab690489135484b4f196492c7a0..521fc0e1598c1a48251150fff856aeda2b020b9a 100644
+--- a/components/webrtc/tests/peer_connection.rs
++++ b/components/webrtc/tests/peer_connection.rs
+@@ -53,6 +53,10 @@ impl RecordingSignaller {
+                 format!("DTLS {:?}, SCTP {:?}", state.dtls, state.sctp)
+             },
+             Signal::DataChannel(id, event) => format!("{id}: {}", name(event)),
++            Signal::SelectedCandidatePair(Some(pair)) => match pair.remote {
++                SelectedCandidate::Known(_) => "selected known".to_owned(),
++                SelectedCandidate::PeerReflexive { .. } => "selected unknown".to_owned(),
++            },
+             _ => String::new(),
+         };
+         self.history.lock().unwrap().push(entry);
+@@ -1662,6 +1666,67 @@ fn channels_stay_open_while_ice_restarts() {
+     check();
+ }
+ 
++/// `rtc` tells a peer that it is disconnected after five seconds without checks.
++#[test]
++fn ice_restarts_that_are_not_answered_change_nothing() {
++    let (local, remote) = (Peer::new(), Peer::new());
++    let id = local.create_channel(labelled("channel"));
++    negotiate_with_candidates(&local, &remote);
++    local.wait_for_history(&format!("{id}: Open"));
++    let username_fragment = |peer: &Peer| {
++        let transport = peer.statistics().transport.unwrap();
++        transport.ice_username_fragment.unwrap()
++    };
++    let before = [&local, &remote].map(username_fragment);
++    let restart = || {
++        local.controller.restart_ice();
++        local.set_local(implicit(SdpType::Offer)).unwrap()
++    };
++
++    // The local peer rolls back its offer, or the remote peer does.
++    restart();
++    local.set_local(implicit(SdpType::Rollback)).unwrap();
++    let offer = restart();
++    remote.set_remote(offer.pending_local.unwrap()).unwrap();
++    remote.set_remote(implicit(SdpType::Rollback)).unwrap();
++    local.set_local(implicit(SdpType::Rollback)).unwrap();
++    // It never uses its offer, and answers another one.
++    local.controller.restart_ice();
++    local.create_offer().unwrap();
++    negotiate_with_candidates(&remote, &local);
++    assert_eq!([&local, &remote].map(username_fragment), before);
++
++    // It takes a while to answer.
++    let offer = restart();
++    let offer = offer.pending_local.unwrap();
++    remote.set_remote(offer).unwrap();
++    thread::sleep(Duration::from_secs(7));
++    for peer in [&local, &remote] {
++        assert_eq!(peer.history("ICE Checking").len(), 1);
++        assert!(peer.history("ICE Disconnected").is_empty());
++    }
++    let answer = remote.set_local(implicit(SdpType::Answer)).unwrap();
++    local.set_remote(answer.current_local.unwrap()).unwrap();
++    for peer in [&local, &remote] {
++        assert!(!before.contains(&username_fragment(peer)));
++    }
++    local.send_text(id, "after");
++    let deadline = Instant::now() + TIMEOUT;
++    while !remote
++        .history("")
++        .iter()
++        .any(|e| e.ends_with("text \"after\""))
++    {
++        assert!(Instant::now() < deadline);
++        thread::sleep(Duration::from_millis(5));
++    }
++    // The new pair has the same candidates.
++    for peer in [&local, &remote] {
++        assert_eq!(peer.history("selected known").len(), 1);
++        assert!(peer.history("selected unknown").len() <= 1);
++    }
++}
++
+ #[test]
+ fn prohibited_candidates_fail_the_connection() {
+     let (local, remote) = (Peer::new(), Peer::new());
