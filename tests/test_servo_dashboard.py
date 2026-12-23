@@ -8,7 +8,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, build, burndown, by_age, estimate, first_added, priority_changes, readiness, run_summary, write,
+    READINESS, build, burndown, by_age, estimate, first_added, priority_changes, readiness, run_summary,
+    site_measures, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS
 from setup import ROOT
@@ -85,6 +86,23 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(gap, checks[2])
         with self.assertRaisesRegex(ValueError, "wasn"):
             readiness([{"name": "Group", "checks": [{"name": "Typo", "directories": ["wasn"]}]}], {}, modules, areas)
+
+    def test_site_checks_stay_empty_until_a_run_is_saved(self):
+        self.assertEqual(site_measures(None), {"sites": {}, "site_failures": {}})
+        row = dict.fromkeys(("load", "error"), 0)
+        rows = {"servo": {**row, "timeout": 3, "crash": 1, "shown": 60},
+                "nightly": {**row, "timeout": 5, "crash": 4, "shown": 50},
+                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80},
+                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78}}
+        found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
+        # Chrome reaches every site in the share by definition, so Firefox is the one to compare with.
+        self.assertEqual(found["sites"], {"passed": 60, "urls": 80, "best": "firefox",
+                                          "browsers": {"chrome": 80, "firefox": 78}})
+        self.assertEqual(found["site_failures"], {"count": 4, "unpatched": 9})
+        del rows["nightly"], rows["firefox"]
+        found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
+        self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
+                                 "site_failures": {"count": 4}})
 
     def test_saved_results_add_up(self):
         data = build()
