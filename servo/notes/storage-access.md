@@ -27,9 +27,9 @@ The driver accepts the names in Servo's `PermissionName` enum and answers any ot
 
 Making the permission mean something requires blocking or partitioning third-party cookies. That is a decision about Servo's defaults and is left open.
 
-## A promise that never settles
+## A promise that may never settle
 
-`srcdoc-lifecycle-crash-crbug-1472607.https.html` changed from a failure to a timeout. It used to stop because the method was missing. Now it waits for a promise requested on the initial `about:blank` document, and the `srcdoc` navigation drops the queued task. The build without these entries does the same to `navigator.storage.persisted()` in a new `srcdoc` frame, so the cause is older than this API.
+`srcdoc-lifecycle-crash-crbug-1472607.https.html` used to fail and now usually times out: eight of ten runs did, and the promise settled in the other two. It used to stop because the method was missing. Now it waits for a promise requested on the initial `about:blank` document, and the `srcdoc` navigation can drop the queued task. The build without these entries does the same to `navigator.storage.persisted()` in a new `srcdoc` frame, so the cause is older than this API.
 
 ## Local Network Access
 
