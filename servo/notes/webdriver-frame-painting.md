@@ -31,13 +31,26 @@ Both comparisons ran without the WebTransport server, because the machines have 
 
 `wdframepaint` waits only for the frame that the client has switched to. Input sent from the parent document was still hit tested against the last rendered display lists, so it reached the wrong document just after a frame was shown, hidden, moved, swapped or covered. `wdlatestframe` waits for every document in the WebView.
 
-On a page with 6,000 shadowed boxes, stage `rtcdatachannels` sent 6 of 75 mouse presses, 1 of 30 touches and none of 60 wheel events to the right document. With the change, all of them arrived. It also fixed the case that `wdframepaint` covers: 20 of 40 clicks sent from inside a frame that was shown again were lost before, and none after. Check whether `wdframepaint` is still needed when these land.
+On a page with 6,000 shadowed boxes, stage `rtcdatachannels` sent 6 of 75 mouse presses, 1 of 30 touches and none of 60 wheel events to the right document. With the change, all of them arrived. It also fixed the case that `wdframepaint` covers: 20 of 40 clicks sent from inside a frame that was shown again were lost before, and none after.
 
 The [matched pair](../results/focused/wdlatestframe.json.gz) covers 3,324 pages on Ubuntu 24.04 x86_64. Both builds passed 1,510.
 
 * `pointerevent_pointercapture_in_frame.html` lost two assertions with `?pen` and two with `?touch`. They only passed because input arrived before the page was rendered. In a copy that keeps these two tests, the earlier build passed 9 of 24 runs. When the copy waited a second before starting, it passed none of 24. With this stage and `wdinputprompt` it passed none either way. Servo sends the end of a touch to the frame under it, and not the frame where the touch began, on both builds.
 * The same page waits for 8.7 to 10 seconds against a limit of 10, so it can also time out on either build.
 * `scroll-marker-in-display-none-column-crash.html` timed out once. It sends no input and passed all 43 repeats across the builds.
+
+## `wdframepaint` is no longer needed
+
+`wdlatestframe` (stage 1148) covers what `wdframepaint` (stage 1059) does. Both make input wait, and the later stage waits for the parent's latest display list as well as the frame's. Two builds at the end of the series, stage 1210, compare it with and without `wdframepaint`, on Ubuntu 24.04 x86_64.
+
+* With a parent that is slow to paint, clicks sent from inside a frame that was shown again all arrived: 25 of 25 with the patch and 50 of 50 without it. Stage 1031, which has neither patch, lost 15 of 25.
+* Ten clicks each in a frame that was shown again, inserted, nested, cross-origin or moved all arrived on both builds. So did ten uses of Element Click, and ten clicks in a cross-origin frame with `--multiprocess`.
+* On the 1,206 pages that `wdframepaint` was measured on, neither of two comparisons lost a page or an assertion without it. The first passed 667 on both builds. The [second](../results/focused/dropwdframepaint.json.gz) passed 666 with the patch and 667 without. That page is `multiple-pickers-crash.html`, whose result depends on the page that ran before it, as described above.
+* Input to a frame with `display: none` waits for five seconds on both builds.
+
+Stage 1290, `dropwdframepaint`, backs the patch out. It was measured at stage 1210. On a build of stage 1290, all 25 clicks in a frame that was shown again arrived, and so did the mouse input sent from the parent. It is a new stage at the end, because deleting stage 1059 would change the recorded tree of every later one. If the series is rebuilt, drop both. One hunk was merged by hand, because stage 1099 (`zoomiframe`) edited the lines next to it.
+
+Stages 1148 and 1149 were measured at stage 1031. At stage 1210, mouse and wheel input sent from the parent just after a frame changed all arrived, and `webdriver-hangs.py` passes its `dialog` case.
 
 ## Dialogs opened by input
 
