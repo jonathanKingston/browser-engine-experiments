@@ -1,1 +1,1 @@
-**Open links with dangling markup in `target` in a new window.** The invalid name was dropped before that check, so the link replaced the current page.
+**Open links with dangling markup in `target` in a new window.** The invalid name was dropped before that check, so the link replaced the current page. [Causes and measurements](notes/timeout-triage.md).
