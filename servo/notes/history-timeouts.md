@@ -57,3 +57,11 @@ Earlier drafts did lose passes, and each loss led to a fix in the patches:
 - After a response without a document (204, 205 or a download), `document.open()` still aborts fetches, as it did before.
 - `reloadedframes` and the pending `noopenergroup` add the same `noopener` field, because only the window that was opened knows whether it has an opener. Whichever lands second should drop its copy.
 - `reloadedframes` and the pending `frameunload` both add an argument to `unload_document`, so the second to land needs a small rebase.
+
+## Found after the runs
+
+`replacedentry` (pull request 357) fixes a different bug: a navigation that replaces the current entry after `pushState()` also replaced the document's older entries. None of the 27 pages was traced to it. It changes the same part of `change_session_history` as `reloadedframes`, so its patch does not apply on top of these six. The second to land needs a rebase, and has to keep both rules.
+
+`unload/006` was reported as a further history timeout. It passes with these patches.
+
+`prompt/004` was reported too, and still times out. Both loads in its frame replace the entry, so the frame has nothing to go back to, and `history.go(-1)` takes the test page itself back to the page the WPT runner loaded first. A copy of the test passes when it is the first page in the window and hangs when another page came before it, with or without these patches.
