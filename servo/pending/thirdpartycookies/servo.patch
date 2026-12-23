@@ -1,0 +1,216 @@
+Subject: [PATCH] servo: Withhold cookies from third-party contexts
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index e8264a0d586e83099b55e14d5035a3baa0d2dded..0e5b0c58ca13bae7a982b7be0a8cc7fdcef89b96 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -643,7 +643,8 @@ pub struct Preferences {
+     /// default), then `rustls-platform-verifier` will be used, except on Android where
+     /// `rust-webpki` is always used.
+     pub network_use_webpki_roots: bool,
+-    /// Keep cookies with the `Partitioned` attribute in a jar for each top-level site.
++    /// Withhold cookies from third-party contexts. Those with the `Partitioned` attribute are
++    /// allowed there, and are kept in a jar for each top-level site.
+     pub network_third_party_cookie_blocking_enabled: bool,
+     /// The maximum content size we will forward for preallocation, defaults to 5MB
+     pub network_max_content_length: u64,
+diff --git a/components/net/cookie.rs b/components/net/cookie.rs
+index 3ef029369180a2029d69c270afd3f9432538c72c..5d41267766bf2f99c013941e891f59e42ceaaab8 100644
+--- a/components/net/cookie.rs
++++ b/components/net/cookie.rs
+@@ -392,8 +392,13 @@ impl ServoCookie {
+         if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
+             return false;
+         }
+-        // A partitioned cookie is only for the partition it was set in.
+-        if self.partition.is_some() && self.partition != context.partition_key(url) {
++        // A partitioned cookie is only for the partition it was set in. All others are withheld from
++        // third-party contexts.
++        let is_withheld = match &self.partition {
++            Some(partition) => context.partition_key(url).as_ref() != Some(partition),
++            None => context.blocks_unpartitioned_cookies(url),
++        };
++        if is_withheld {
+             return false;
+         }
+         // TODO: Apply same site checks
+diff --git a/components/net/cookie_storage.rs b/components/net/cookie_storage.rs
+index e0c6870b064b5b0499d3b03d24e2db49efc4ad0b..e2ae1e03cf81763742c89ec9ce5c90f5795a1b79 100644
+--- a/components/net/cookie_storage.rs
++++ b/components/net/cookie_storage.rs
+@@ -278,6 +278,8 @@ impl CookieStorage {
+             if cookie.partition.is_none() {
+                 return;
+             }
++        } else if context.blocks_unpartitioned_cookies(url) {
++            return;
+         }
+ 
+         let Ok(old_cookie) = self.remove(&cookie, url, source) else {
+diff --git a/components/net/tests/cookie.rs b/components/net/tests/cookie.rs
+index d010cc376344a8a03059142c4135c405a08a3ebf..5369138d8345a52ce4545b600e83cc37d3b781c7 100644
+--- a/components/net/tests/cookie.rs
++++ b/components/net/tests/cookie.rs
+@@ -903,3 +903,35 @@ fn test_saved_cookies_with_and_without_partitions() {
+         servo_base::read_json_from_file(directory.path(), file).unwrap();
+     assert_eq!(cookies(&mut loaded, &url, &top_level), "id=top");
+ }
++
++#[test]
++fn test_third_party_cookies_are_withheld() {
++    let mut storage = CookieStorage::new(5);
++    let url = ServoUrl::parse("https://widget.example/").unwrap();
++    let top_level = CookieContext::top_level();
++    set_cookie(
++        &mut storage,
++        &url,
++        &top_level,
++        "id=top; Secure; SameSite=None",
++    );
++
++    for ancestors in [
++        &["https://a.example/"][..],
++        // The site itself with another one in between, and an ancestor without a site.
++        &["https://widget.example/", "https://a.example/"],
++        &["data:text/html,"],
++        // Sites have a scheme.
++        &["http://widget.example/"],
++    ] {
++        let context = embedded_by(ancestors);
++        assert_eq!(cookies(&mut storage, &url, &context), "");
++        // Neither new cookies nor changes to existing ones are stored.
++        set_cookie(&mut storage, &url, &context, "other=1; Secure");
++        set_cookie(&mut storage, &url, &context, "id=; Secure; Max-Age=0");
++    }
++    assert_eq!(cookies(&mut storage, &url, &top_level), "id=top");
++
++    let same_site = embedded_by(&["https://www.widget.example/", "https://widget.example/"]);
++    assert_eq!(cookies(&mut storage, &url, &same_site), "id=top");
++}
+diff --git a/components/script/dom/cookiestore/cookiestore.rs b/components/script/dom/cookiestore/cookiestore.rs
+index b28d84eb9bbe6d8acd853a7330cd42cb0d2baf22..04846034a9a70908c7496c3bdc8dc63a2a04272a 100644
+--- a/components/script/dom/cookiestore/cookiestore.rs
++++ b/components/script/dom/cookiestore/cookiestore.rs
+@@ -590,7 +590,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+             partitioned: false,
+             maxAge: None,
+         };
+-        let Some(cookie) = CookieStore::set_a_cookie(&creation_url, &properties) else {
++        let Some(cookie) = self.set_an_allowed_cookie(&creation_url, &properties) else {
+             // 6.2. If r is failure, then reject p with a TypeError and abort these steps.
+             p.reject_error(cx, Error::Type(c"Invalid cookie".to_owned()));
+             return p;
+@@ -649,7 +649,7 @@ impl CookieStoreMethods<crate::DomTypeHolder> for CookieStore {
+         // 6.1. Let r be the result of running set a cookie with url, options["name"], options["value"],
+         // options["expires"], options["domain"], options["path"], options["sameSite"], options["partitioned"],
+         // and options["maxAge"].
+-        let Some(cookie) = CookieStore::set_a_cookie(&creation_url, options) else {
++        let Some(cookie) = self.set_an_allowed_cookie(&creation_url, options) else {
+             // 6.2. If r is failure, then reject p with a TypeError and abort these steps.
+             p.reject_error(cx, Error::Type(c"Invalid cookie".to_owned()));
+             return p;
+@@ -820,6 +820,23 @@ impl CookieStore {
+         value.trim_matches([' ', '\t']).into()
+     }
+ 
++    /// Like [`Self::set_a_cookie`], but also a failure if the cookie store would ignore the cookie
++    /// because it is withheld from this context.
++    fn set_an_allowed_cookie(
++        &self,
++        url: &ServoUrl,
++        properties: &CookieInit,
++    ) -> Option<Cookie<'static>> {
++        if !properties.partitioned &&
++            self.global()
++                .cookie_context()
++                .blocks_unpartitioned_cookies(url)
++        {
++            return None;
++        }
++        CookieStore::set_a_cookie(url, properties)
++    }
++
+     /// <https://cookiestore.spec.whatwg.org/#set-cookie-algorithm>
+     fn set_a_cookie(url: &ServoUrl, properties: &CookieInit) -> Option<Cookie<'static>> {
+         // 1. Normalize name.
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index cdbe2577ba791dcd9f354f290cd1cc35d50e23e3..187554ef4c67d10d852eaaa2ce0b5f21cf136b06 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -6937,6 +6937,15 @@ impl Document {
+                 .is_some_and(|origin| origin.is_tuple())
+     }
+ 
++    /// Whether this document can use its cookies without the `Partitioned` attribute.
++    fn has_unpartitioned_cookie_access(&self) -> bool {
++        !self
++            .window()
++            .as_global_scope()
++            .cookie_context()
++            .blocks_unpartitioned_cookies(&self.cookie_url())
++    }
++
+     /// <https://fetch.spec.whatwg.org/#determine-the-network-partition-key>
+     pub(crate) fn determine_the_network_partition_key(&self) -> Option<Site> {
+         // Step 1. Let topLevelOrigin be environment’s top-level origin.
+@@ -9024,14 +9033,15 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         // Step 10.1. Let explicitSetting be the result of determining whether the user agent
+         // explicitly allows unpartitioned cookie access with (topLevelSite, embeddedSite).
+         //
+-        // Note: Servo neither blocks nor partitions third-party cookies, which is "allow" for
+-        // every pair of sites. The permission state is only used when the result is "none".
++        // Note: This is "allow" for every pair of sites if third-party cookies are not blocked.
+         // Step 10.3. Queue a global task on the networking task source given global to:
+         // Step 10.3.2. If explicitSetting is "allow", resolve p with true and abort these steps.
++        // TODO: The permission is not supported, so a third-party document has no access.
++        let has_access = self.has_unpartitioned_cookie_access();
+         self.owner_global()
+             .task_manager()
+             .networking_task_source()
+-            .queue(TrustedPromise::from(&promise).resolve_task(true));
++            .queue(TrustedPromise::from(&promise).resolve_task(has_access));
+ 
+         // Step 11. Return p.
+         promise
+@@ -9073,12 +9083,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+         // explicitly allows unpartitioned cookie access with (topLevelSite, embeddedSite).
+         // Step 16.4. If explicitSetting is "allow", run process permission state with granted.
+         //
+-        // Note: As in HasStorageAccess, this is always "allow". User activation and the
+-        // permission are only needed when the result is "none".
+-        self.owner_global()
+-            .task_manager()
+-            .networking_task_source()
+-            .queue(TrustedPromise::from(&promise).resolve_task(()));
++        // Note: As in HasStorageAccess, this is "allow" if third-party cookies are not blocked.
++        // TODO: The permission is not supported, so it can't be granted to a third-party document.
++        let promise_task = TrustedPromise::from(&promise);
++        let global = self.owner_global();
++        let task_source = global.task_manager().networking_task_source();
++        if self.has_unpartitioned_cookie_access() {
++            task_source.queue(promise_task.resolve_task(()));
++        } else {
++            task_source.queue(promise_task.reject_task(Error::NotAllowed(None)));
++        }
+ 
+         // Step 17. Return p.
+         promise
+diff --git a/components/shared/net/cookie_context.rs b/components/shared/net/cookie_context.rs
+index 4fa6b3617f92543ddf117135efe8243127445e10..d4ebf25b62e8d389e9cff2fead65ade0e03b886b 100644
+--- a/components/shared/net/cookie_context.rs
++++ b/components/shared/net/cookie_context.rs
+@@ -55,6 +55,14 @@ impl CookieContext {
+             .is_some_and(|ancestor_sites| ancestor_sites.is_third_party(&http_origin(url)))
+     }
+ 
++    /// Whether the cookies of `url` without the `Partitioned` attribute are withheld.
++    ///
++    /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-third-party-cookies>
++    /// > user agents MAY enforce a cookie policy that restricts access to cookies
++    pub fn blocks_unpartitioned_cookies(&self, url: &ServoUrl) -> bool {
++        pref!(network_third_party_cookie_blocking_enabled) && self.is_third_party(url)
++    }
++
+     /// The partition for the `Partitioned` cookies of `url`. `None` if there is none to use, because
+     /// the preference is off or the top-level document has an opaque origin.
+     pub fn partition_key(&self, url: &ServoUrl) -> Option<CookiePartitionKey> {
