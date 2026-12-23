@@ -1,6 +1,6 @@
 # What service workers intercept
 
-These entries follow `workerfetchbody`. They cover which clients a service worker controls, and what the responses it hands on may be used for. The batch is being measured again without `redirectedorigin`, which `opaqueorigins` made redundant. The results below come from the earlier run, which included it.
+These entries follow `workerfetchbody`. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/cspevaldirective/focused.json.gz) compare `workerfetchbody` with `cspevaldirective` as one batch, on a series that already had `opaqueorigins`. That patch made `redirectedorigin` redundant, so the batch no longer has it.
 
 ## Where the patches differ from the specifications
 
@@ -25,7 +25,7 @@ Servo does not have `crossOriginIsolated`, so an incomplete policy does not unlo
 
 ## Which patch gains which pages
 
-Each gained page ran on the build after every patch. The builds were made before `workerfetchbody` was added below them.
+Each gained page ran on the build after every patch. The builds were made before `workerfetchbody` was added below them, when the batch still had `redirectedorigin`.
 
 | Entry | Pages gained |
 | --- | ---: |
@@ -43,17 +43,23 @@ Each gained page ran on the build after every patch. The builds were made before
 
 ## Losses in the comparison
 
-The comparison covers 3,593 pages and gains 46. It also records five lost pages. Both builds then ran each of them six more times, one page at a time.
+The comparison covers 3,593 pages. Pages that changed ran twice more on both builds. 45 pages gained in all three runs and one lost. The 45 are the pages the batch gained before, without `http-to-https-redirect-and-register.https.html`, which `opaqueorigins` now gains.
+
+`registration-updateviacache.https.html` loses 10 of its 25 assertions, because of `authentry`. The patch remembers a login and sends it with every later request to that origin, and `HttpCache` never stores a response to a request with an `Authorization` header. The test expects an imported script to come from the cache. It passes on its own and after pages without a login. It fails after pages that log in, such as `fetch-cors-xhr.https.html` and `fetch-response-taint.https.html`. The same order passes without the batch. The rule in `HttpCache` is for shared caches, and a browser cache is private, so the cache is the place to fix this.
+
+The saved pair also lists five other lost pages and six more gains. They gave different results between runs of the same build:
 
 | Page | Passes before | Passes after |
 | --- | ---: | ---: |
-| `request-keepalive-quota.html?include=slow-3` | 6 of 6 | 6 of 6 |
-| `report-only-require-corp.https.html` | 6 of 6 | 6 of 6 |
-| `redirect-keepalive.https.any.html` | 3 of 6 | 5 of 6 |
-| `multiple-content-disposition.tentative.any.html` | 5 of 6 | 6 of 6 |
-| `stale-script.html` | 2 of 6 | 3 of 6 |
+| `document-write-iframe.html` | 3 of 3 | 2 of 3 |
+| `request-cache-no-store.any.worker.html` | 3 of 3 | 2 of 3 |
+| `fetch-mixed-content-to-inscope.https.html` | 3 of 3 | 2 of 3 |
+| `ready.https.window.html` | 3 of 3 | 2 of 3 |
+| `stylesheet-cssrules-serviceworker-passthrough-redirect.https.html` | 1 of 3 | 0 of 3 |
 
-`fetch-event.https.h2.html` once received the chunks of a streaming upload out of order. It did not happen again in six runs of either build. These patches do not touch request bodies.
+One browser ran out of memory in the first run of each build. `request-cache-no-store.any.worker.html` was open when that happened after the patches.
+
+The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
 ## Clients
 
