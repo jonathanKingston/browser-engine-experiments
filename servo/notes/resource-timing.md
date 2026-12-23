@@ -4,7 +4,7 @@ This started from pages in `/resource-timing/` and `/server-timing/` that time o
 
 ## Per stage
 
-Each stage was built and run on the 186 pages in the two directories. No stage lost a page or an assertion.
+Each stage was built on `workerrequestbody` and run on the 186 pages in the two directories. `responsestatus` later changed one line's formatting. No stage lost a page or an assertion.
 
 | Stage | Page passes gained | Assertions gained | Cause |
 |---|---:|---:|---|
@@ -28,13 +28,16 @@ The nested context pages call `pushState()` and then navigate before the load ev
 
 ## Comparison
 
-The [saved pair](../results/focused/timingschemes.json.gz) covers 1,567 pages: the two directories, `/performance-timeline/`, `/navigation-timing/`, `/user-timing/`, `/eventsource/`, `/content-security-policy/reporting/`, `/html/browsers/history/`, `/html/browsers/browsing-the-web/` and `/navigation-api/`. It gains 18 page passes and loses three. Five more runs of the three on the base, `servertiming` and `replacedentry` failed on every build:
+The [saved pair](../results/focused/timingschemes.json.gz) starts at `controlledprefetch` and covers 1,567 pages: the two directories, `/performance-timeline/`, `/navigation-timing/`, `/user-timing/`, `/eventsource/`, `/content-security-policy/reporting/`, `/html/browsers/history/`, `/html/browsers/browsing-the-web/` and `/navigation-api/`. It gains 19 page passes and loses two. Eighteen of the gains are the ones above. An earlier pair on `workerrequestbody` gave the same 18.
 
-| Page | Base | `servertiming` | `replacedentry` |
+These pages changed in one pair or the other, and none is credited to these stages. Counts are failures over repeated runs:
+
+| Page | Without these stages | With `replacedentry` | With all seven |
 |---|---:|---:|---:|
-| `same-document-traversal-cross-document-traversal.html` | 4 of 5 | 5 of 5 | 4 of 5 |
-| `the-history-interface/001.html` | 1 of 5 | 1 of 5 | 2 of 5 |
-| `measure_associated_with_navigation_timing.html` | 3 of 5 | 3 of 5 | 4 of 5 |
+| `same-document-traversal-cross-document-traversal.html` | 4 of 5 | 4 of 5 | |
+| `the-history-interface/001.html` | 8 of 20 | 2 of 5 | 6 of 15 |
+| `measure_associated_with_navigation_timing.html` | 3 of 5 | 4 of 5 | |
+| `focus-reset/autofocus.html?delayed-checkpoint` | 0 of 15 | | 0 of 15 |
 
 `droppedentriescount.any.html` stops timing out and fails instead. Its observers now run, but `droppedEntriesCount` is missing.
 
