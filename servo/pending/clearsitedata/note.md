@@ -1,0 +1,1 @@
+**Let `Clear-Site-Data` clear service workers.** The `storage` and `*` types remove the registrations of the response’s origin at once. `compat_clear_service_workers_at_once_enabled` turns off what differs from the specification.

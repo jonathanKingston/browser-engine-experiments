@@ -1,0 +1,1387 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 915344520..d12ec41fa 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -300,6 +300,9 @@ pub struct Preferences {
+     /// Fire an `error` event at a `<style>` element whose contents a policy blocks, as other browsers
+     /// do. The specification fires none.
+     pub compat_style_error_event_enabled: bool,
++    /// Block responses from other sites that a page can't use, as Chromium and Firefox do. The
++    /// check is not in the Fetch Standard yet.
++    pub compat_opaque_response_blocking_enabled: bool,
+     pub fonts_default: String,
+     pub fonts_serif: String,
+     pub fonts_sans_serif: String,
+@@ -807,6 +810,7 @@ impl Preferences {
+             compat_window_bars_enabled: true,
+             compat_removed_frame_unload_enabled: true,
+             compat_style_error_event_enabled: true,
++            compat_opaque_response_blocking_enabled: true,
+             fonts_default: String::new(),
+             fonts_default_monospace_size: 13,
+             fonts_default_size: 16,
+diff --git a/components/net/fetch/opaque_response_blocking.rs b/components/net/fetch/opaque_response_blocking.rs
+new file mode 100644
+index 000000000..6bb69dedb
+--- /dev/null
++++ b/components/net/fetch/opaque_response_blocking.rs
+@@ -0,0 +1,476 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Opaque-response blocking keeps the body of a response that a page can't use for anything, such
++//! as the HTML of another site in an `<img>`, out of the process of the page.
++//!
++//! It is not in the Fetch Standard yet. This follows <https://github.com/whatwg/fetch/pull/1755>
++//! at 45a0d19c1528d166ac35856399024dd67ece1699.
++
++use std::collections::VecDeque;
++use std::sync::LazyLock;
++use std::sync::atomic::Ordering;
++
++use http::header::CONTENT_RANGE;
++use http::{HeaderValue, StatusCode};
++use mime::Mime;
++use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
++use net_traits::mime_classifier::MimeClassifier;
++use net_traits::request::{MediaRequestState, Request};
++use net_traits::response::{Response, ResponseBody};
++use parking_lot::Mutex;
++use servo_arc::Arc;
++use servo_base::id::PipelineId;
++use servo_url::ServoUrl;
++use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
++
++use crate::async_runtime::spawn_task;
++use crate::fetch::methods::{Data, DoneChannel, FetchContext};
++
++/// How much of a response is sniffed. Most signatures need far less, but AAC in ADTS takes a whole
++/// frame and the start of the next.
++const SNIFFED_BYTES: usize = 8193;
++
++static CLASSIFIER: LazyLock<MimeClassifier> = LazyLock::new(MimeClassifier::default);
++
++/// The "ORB media URLs" of all fetch groups: which URLs had a response that sniffed as audio or
++/// video. This is not kept with the fetch group, since a page must not be able to change it.
++#[derive(Default)]
++pub struct MediaUrls(VecDeque<(Option<PipelineId>, ServoUrl)>);
++
++impl MediaUrls {
++    /// Net does not learn when a fetch group is gone, so old URLs make room for new ones. Another
++    /// range of a forgotten URL is sniffed again, and probably blocked.
++    const CAPACITY: usize = 1024;
++
++    fn contains(&self, request: &Request, url: &ServoUrl) -> bool {
++        self.0.iter().any(|(pipeline_id, media_url)| {
++            *pipeline_id == request.pipeline_id && media_url.is_equal_excluding_fragments(url)
++        })
++    }
++
++    fn insert(&mut self, request: &Request, url: &ServoUrl) {
++        if self.contains(request, url) {
++            return;
++        }
++        if self.0.len() == Self::CAPACITY {
++            self.0.pop_front();
++        }
++        self.0.push_back((request.pipeline_id, url.clone()));
++    }
++}
++
++/// An "opaque-response-safelisted MIME type".
++fn is_safelisted(mime_type: &Mime) -> bool {
++    MimeClassifier::is_javascript(mime_type) ||
++        matches!(
++            mime_type.essence_str(),
++            "application/dash+xml" |
++                "application/vnd.apple.mpegurl" |
++                "audio/aac" |
++                "audio/aacp" |
++                "audio/mpeg" |
++                "audio/mpegurl" |
++                "image/svg+xml" |
++                "multipart/x-mixed-replace" |
++                "text/css" |
++                "text/vtt"
++        )
++}
++
++/// An "opaque-response-blocklisted MIME type".
++fn is_blocklisted(mime_type: &Mime) -> bool {
++    MimeClassifier::is_html(mime_type) ||
++        MimeClassifier::is_json(mime_type) ||
++        MimeClassifier::is_xml(mime_type)
++}
++
++/// An "opaque-response-blocklisted-never-sniffed MIME type".
++fn is_blocklisted_and_never_sniffed(mime_type: &Mime) -> bool {
++    matches!(
++        mime_type.essence_str(),
++        "application/gzip" |
++            "application/msexcel" |
++            "application/mspowerpoint" |
++            "application/msword" |
++            "application/msword-template" |
++            "application/pdf" |
++            "application/vnd.ces-quickpoint" |
++            "application/vnd.ces-quicksheet" |
++            "application/vnd.ces-quickword" |
++            "application/vnd.ms-excel" |
++            "application/vnd.ms-excel.sheet.macroenabled.12" |
++            "application/vnd.ms-powerpoint" |
++            "application/vnd.ms-powerpoint.presentation.macroenabled.12" |
++            "application/vnd.ms-word" |
++            "application/vnd.ms-word.document.12" |
++            "application/vnd.ms-word.document.macroenabled.12" |
++            "application/vnd.msword" |
++            "application/vnd.openxmlformats-officedocument.presentationml.presentation" |
++            "application/vnd.openxmlformats-officedocument.presentationml.template" |
++            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" |
++            "application/vnd.openxmlformats-officedocument.spreadsheetml.template" |
++            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" |
++            "application/vnd.openxmlformats-officedocument.wordprocessingml.template" |
++            "application/vnd.presentation-openxml" |
++            "application/vnd.presentation-openxmlm" |
++            "application/vnd.spreadsheet-openxml" |
++            "application/vnd.wordprocessing-openxml" |
++            "application/x-gzip" |
++            "application/x-protobuf" |
++            "application/x-protobuffer" |
++            "application/zip" |
++            "multipart/byteranges" |
++            "multipart/signed" |
++            "text/csv" |
++            "text/event-stream"
++    )
++}
++
++/// The opaque-response-safelist check. Returns whether the page may have the response.
++///
++/// This waits for as much of the body as it needs. The messages about the body that arrive
++/// meanwhile are back in `done_chan` afterwards.
++pub(crate) async fn opaque_response_safelist_check(
++    request: &Request,
++    response: &Response,
++    done_chan: &mut DoneChannel,
++    context: &FetchContext,
++) -> bool {
++    // Step 1. Let mimeType be the result of extracting a MIME type from response’s header list.
++    let mime_type = extract_mime_type_as_mime(&response.headers);
++    // Step 2. Let nosniff be the result of determining nosniff given response’s header list.
++    let nosniff = determine_nosniff(&response.headers);
++    let is_partial = response.status == StatusCode::PARTIAL_CONTENT;
++
++    // Step 3. If mimeType is not failure, then:
++    if let Some(mime_type) = &mime_type {
++        // Step 3.1. If mimeType is an opaque-response-safelisted MIME type, then return true.
++        if is_safelisted(mime_type) {
++            return true;
++        }
++        // Step 3.2. If mimeType is an opaque-response-blocklisted-never-sniffed MIME type, then
++        // return false.
++        if is_blocklisted_and_never_sniffed(mime_type) {
++            return false;
++        }
++        // Step 3.3. If response’s status is 206 and mimeType is an opaque-response-blocklisted
++        // MIME type, then return false.
++        // Step 3.4. If nosniff is true and mimeType is an opaque-response-blocklisted MIME type or
++        // its essence is "text/plain", then return false.
++        if (is_partial || nosniff) && is_blocklisted(mime_type) ||
++            nosniff && mime_type.essence_str() == "text/plain"
++        {
++            return false;
++        }
++    }
++
++    // Step 4. If request’s no-cors media request state is "subsequent", and its client’s fetch
++    // group’s ORB media URLs contains response’s URL, then return true.
++    let media_urls = &context.state.opaque_response_media_urls;
++    let media_request_state = request.media_request_state;
++    let url = response.url_list.last();
++    if media_request_state == MediaRequestState::Subsequent &&
++        url.is_some_and(|url| media_urls.lock().contains(request, url))
++    {
++        return true;
++    }
++
++    // Step 5. If response’s status is 206 and validate a partial response given 0 and response
++    // returns invalid, then return false.
++    if is_partial &&
++        response
++            .headers
++            .get(CONTENT_RANGE)
++            .and_then(first_byte_position) !=
++            Some(0)
++    {
++        return false;
++    }
++
++    // Step 6. Let bytes be the result of running obtain a copy of the first bytes of response
++    // given response.
++    // Step 7. If bytes is failure, then return false.
++    let mut body = BodyPeeker::new(response, done_chan);
++    let is_safelisted =
++        check_body(&mut body, request, mime_type.as_ref(), nosniff, media_urls).await;
++    body.finish(done_chan);
++    is_safelisted.unwrap_or(false)
++}
++
++/// The steps of the opaque-response-safelist check from the first ones that need the body.
++async fn check_body(
++    body: &mut BodyPeeker<'_>,
++    request: &Request,
++    mime_type: Option<&Mime>,
++    nosniff: bool,
++    media_urls: &Mutex<MediaUrls>,
++) -> Result<bool, BodyError> {
++    let response = body.response;
++    let media_request_state = request.media_request_state;
++    match body.sniff().await? {
++        // Step 8. If the audio or video type pattern matching algorithm given bytes does not
++        // return undefined, then:
++        Some(Sniffed::AudioOrVideo) => {
++            // Step 8.1. If request’s no-cors media request state is "initial", then:
++            if media_request_state == MediaRequestState::Initial {
++                // Step 8.1.1. If response’s status is not 200 or 206, then return false.
++                if response.status != StatusCode::OK &&
++                    response.status != StatusCode::PARTIAL_CONTENT
++                {
++                    return Ok(false);
++                }
++                // Step 8.1.2. Append response’s URL to the ORB media URLs.
++                if let Some(url) = response.url_list.last() {
++                    media_urls.lock().insert(request, url);
++                }
++            }
++            // Step 8.2. Return true.
++            return Ok(true);
++        },
++        // Step 9. If the image type pattern matching algorithm given bytes does not return
++        // undefined, then return true.
++        Some(Sniffed::Image) => return Ok(true),
++        None => {},
++    }
++
++    // Step 10. If request’s no-cors media request state is not "none", then return false.
++    // Step 11. If nosniff is true, then return false.
++    // Step 12. If response’s status is not an ok status, then return false.
++    if media_request_state != MediaRequestState::None || nosniff || !response.status.is_success() {
++        return Ok(false);
++    }
++
++    // Step 13. If mimeType is failure, then return true.
++    let Some(mime_type) = mime_type else {
++        return Ok(true);
++    };
++
++    // Step 14. If mimeType’s essence starts with "audio/", "image/", or "video/", then return
++    // false.
++    // TODO Step 15. Return the result of determining if response is JavaScript and not JSON.
++    Ok(!matches!(
++        mime_type.type_(),
++        mime::AUDIO | mime::IMAGE | mime::VIDEO
++    ))
++}
++
++/// Replace the body of a response that the page may know about, but not read.
++///
++/// The cache can have the same response, so its body stays as it is.
++pub(crate) fn remove_body(
++    request: &Request,
++    response: &mut Response,
++    done_chan: &mut DoneChannel,
++    context: &FetchContext,
++) {
++    stop_loading_body(request, response, done_chan, context);
++    response.body = Arc::new(Mutex::new(ResponseBody::Empty));
++}
++
++/// Let the cache have the body of a prefetched response, but not the page.
++///
++/// The page still learns when it has loaded.
++pub(crate) fn withhold_body(response: &mut Response, done_chan: &mut DoneChannel) {
++    if let Some(loader_channel) = done_chan.take() {
++        let (sender, receiver) = unbounded_channel();
++        *done_chan = Some((sender.clone(), receiver));
++        forward_messages(loader_channel, sender, |message| {
++            !matches!(message, Data::ContentLength(_) | Data::Payload(..))
++        });
++    }
++    response.body = Arc::new(Mutex::new(ResponseBody::Empty));
++}
++
++/// Stop loading a body that nothing reads, since it can be large or never end.
++pub(crate) fn stop_loading_body(
++    request: &Request,
++    response: &Response,
++    done_chan: &mut DoneChannel,
++    context: &FetchContext,
++) {
++    let Some((sender, mut receiver)) = done_chan.take() else {
++        return;
++    };
++    // Keep the cache from using the incomplete response.
++    response.aborted.store(true, Ordering::Release);
++    context.cancellation_listener.cancel();
++
++    // Other fetches can wait for the cache to have all of this response. Tell them that it won't.
++    let state = context.state.clone();
++    let request = request.clone();
++    let response = response.clone();
++    spawn_task(async move {
++        let _sender = sender;
++        while let Some(Data::ContentLength(_) | Data::Payload(..)) = receiver.recv().await {}
++        state
++            .http_cache
++            .update_awaiting_consumers(&request, &response)
++            .await;
++    });
++}
++
++/// The first position in the result of
++/// "[parse a single byte content-range value](https://github.com/whatwg/fetch/pull/1755)".
++fn first_byte_position(value: &HeaderValue) -> Option<u64> {
++    const TAB_OR_SPACE: [char; 2] = ['\t', ' '];
++
++    fn number(value: &str) -> Option<u64> {
++        let value = value.trim_matches(TAB_OR_SPACE);
++        // Note: `parse()` also accepts a plus sign.
++        value
++            .bytes()
++            .all(|byte| byte.is_ascii_digit())
++            .then(|| value.parse().ok())?
++    }
++
++    let (unit, range) = value.to_str().ok()?.split_once(' ')?;
++    if !unit
++        .trim_matches(TAB_OR_SPACE)
++        .eq_ignore_ascii_case("bytes")
++    {
++        return None;
++    }
++    let (positions, complete_length) = range.split_once('/')?;
++    let (first, last) = positions.split_once('-')?;
++    let (first, last) = (number(first)?, number(last)?);
++    let complete_length = complete_length.trim_start_matches(TAB_OR_SPACE);
++    let is_valid = first <= last &&
++        (complete_length == "*" ||
++            // Unlike the other numbers, this can't have anything after it.
++            !complete_length.ends_with(TAB_OR_SPACE) && number(complete_length)? > last);
++    is_valid.then_some(first)
++}
++
++enum Sniffed {
++    AudioOrVideo,
++    Image,
++}
++
++/// Loading the body failed.
++struct BodyError;
++
++/// Reads the body of a response while it loads, and keeps the messages about it for the fetch.
++struct BodyPeeker<'a> {
++    response: &'a Response,
++    /// This is `None` if the whole body was there from the start.
++    channel: DoneChannel,
++    messages: Vec<Data>,
++    is_complete: bool,
++}
++
++impl<'a> BodyPeeker<'a> {
++    fn new(response: &'a Response, done_chan: &mut DoneChannel) -> Self {
++        let channel = done_chan.take();
++        Self {
++            response,
++            is_complete: channel.is_none(),
++            channel,
++            messages: Vec::new(),
++        }
++    }
++
++    /// Wait for more of the body.
++    async fn load_more(&mut self) -> Result<(), BodyError> {
++        let Some((_, receiver)) = &mut self.channel else {
++            return Ok(());
++        };
++        let message = match receiver.recv().await {
++            // Nothing has decided whether to accept backpressure. Until then, the body would stop
++            // at the limit, which can be before the bytes that this needs.
++            Some(Data::Payload(bytes, _)) => Data::Payload(bytes, None),
++            Some(message) => message,
++            None => Data::Cancelled,
++        };
++        let result = match message {
++            Data::Payload(..) | Data::ContentLength(_) => Ok(()),
++            Data::Done => {
++                self.is_complete = true;
++                Ok(())
++            },
++            Data::Cancelled | Data::Error(_) => {
++                self.is_complete = true;
++                Err(BodyError)
++            },
++        };
++        self.messages.push(message);
++        result
++    }
++
++    /// Run a function on the part of the body that has arrived.
++    fn with_bytes<T>(&self, function: impl FnOnce(&[u8]) -> T) -> T {
++        match &*self.response.body.lock() {
++            ResponseBody::Empty => function(&[]),
++            ResponseBody::Receiving(bytes) | ResponseBody::Done(bytes) => function(bytes),
++        }
++    }
++
++    /// Match the first bytes with the signatures. This stops waiting as soon as there is a match,
++    /// or can't be one.
++    async fn sniff(&mut self) -> Result<Option<Sniffed>, BodyError> {
++        loop {
++            let (sniffed, needs_more) = self.with_bytes(|bytes| {
++                let first_bytes = &bytes[..bytes.len().min(SNIFFED_BYTES)];
++                let sniffed = if CLASSIFIER.is_audio_or_video_signature(first_bytes) {
++                    Some(Sniffed::AudioOrVideo)
++                } else if CLASSIFIER.is_image_signature(first_bytes) {
++                    Some(Sniffed::Image)
++                } else {
++                    None
++                };
++                let needs_more = first_bytes.len() < SNIFFED_BYTES &&
++                    CLASSIFIER.can_have_signature_with_more(first_bytes);
++                (sniffed, needs_more)
++            });
++            if sniffed.is_some() || !needs_more || self.is_complete {
++                return Ok(sniffed);
++            }
++            self.load_more().await?;
++        }
++    }
++
++    /// Give the messages back, followed by the ones that are still to come.
++    fn finish(self, done_chan: &mut DoneChannel) {
++        let Some((loader_sender, loader_receiver)) = self.channel else {
++            return;
++        };
++        if self.messages.is_empty() {
++            *done_chan = Some((loader_sender, loader_receiver));
++            return;
++        }
++
++        let (sender, receiver) = unbounded_channel();
++        for message in self.messages {
++            let _ = sender.send(message);
++        }
++        *done_chan = Some((sender.clone(), receiver));
++        if self.is_complete {
++            return;
++        }
++        forward_messages((loader_sender, loader_receiver), sender, |_| true);
++    }
++}
++
++/// Send the messages that are still to come on to another channel, except for those that `keep`
++/// leaves out.
++fn forward_messages(
++    (loader_sender, mut loader_receiver): (UnboundedSender<Data>, UnboundedReceiver<Data>),
++    sender: UnboundedSender<Data>,
++    keep: fn(&Data) -> bool,
++) {
++    spawn_task(async move {
++        // The end of the messages is a message, so the channel must not close before it.
++        let _loader_sender = loader_sender;
++        loop {
++            let message = tokio::select! {
++                message = loader_receiver.recv() => message.unwrap_or(Data::Cancelled),
++                _ = sender.closed() => return,
++            };
++            let is_end = matches!(message, Data::Done | Data::Cancelled | Data::Error(_));
++            if keep(&message) && sender.send(message).is_err() || is_end {
++                return;
++            }
++        }
++    });
++}
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index 2868a5cde..3c3099802 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -51,10 +51,10 @@ use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
+ use net_traits::pub_domains::is_same_site;
+ use net_traits::request::{
+     BackpressureMode, BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination,
+-    Initiator, Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
+-    ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts, get_cors_unsafe_header_names,
+-    is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
+-    is_cors_safelisted_request_header,
++    Initiator, Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestInitiatorType,
++    RequestMode, ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts,
++    get_cors_unsafe_header_names, is_cors_non_wildcard_request_header_name,
++    is_cors_safelisted_method, is_cors_safelisted_request_header,
+ };
+ use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
+ use net_traits::{
+@@ -107,6 +107,9 @@ use crate::fetch::methods::{
+     BackpressureListener, CancellationListener, Data, DoneChannel, FetchContext, Target, fetch,
+     main_fetch,
+ };
++use crate::fetch::opaque_response_blocking::{
++    MediaUrls, opaque_response_safelist_check, remove_body, stop_loading_body, withhold_body,
++};
+ use crate::hsts::HstsList;
+ use crate::http_cache::{
+     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
+@@ -148,6 +151,7 @@ pub struct HttpState {
+     pub client: ServoClient,
+     pub override_manager: CertificateErrorOverrideManager,
+     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
++    pub opaque_response_media_urls: Mutex<MediaUrls>,
+ }
+ 
+ impl HttpState {
+@@ -1031,6 +1035,47 @@ pub(crate) async fn http_fetch(
+         )
+         .await;
+ 
++        // If request’s response tainting is "opaque", and response is not a redirect that will be
++        // followed, then: <https://github.com/whatwg/fetch/pull/1755>
++        // Note: the page does not get a download, so there is nothing to keep from it.
++        let request = &fetch_params.request;
++        let is_followed_redirect = || {
++            fetch_result
++                .status
++                .try_code()
++                .is_some_and(is_redirect_status) &&
++                location_url_for_response(&fetch_result, None).is_some()
++        };
++        if pref!(compat_opaque_response_blocking_enabled) &&
++            request.response_tainting == ResponseTainting::Opaque &&
++            request.initiator != Initiator::Download &&
++            !fetch_result.is_network_error() &&
++            !is_followed_redirect()
++        {
++            // Note: the standard would block most prefetches, so that they never get to the cache.
++            if request.initiator == Initiator::Prefetch {
++                withhold_body(&mut fetch_result, done_chan);
++            }
++            // If request’s initiator type is "beacon" or "ping", then set response’s body to null.
++            else if request.initiator_type == RequestInitiatorType::Beacon {
++                remove_body(request, &mut fetch_result, done_chan, context);
++            }
++            // Otherwise, if the opaque-response-safelist check given request and response returns
++            // false, then:
++            else if !opaque_response_safelist_check(request, &fetch_result, done_chan, context)
++                .await
++            {
++                // If request’s initiator type is "fetch", then set response’s body to null.
++                // Otherwise, return a network error.
++                if request.initiator_type == RequestInitiatorType::Fetch {
++                    remove_body(request, &mut fetch_result, done_chan, context);
++                } else {
++                    stop_loading_body(request, &fetch_result, done_chan, context);
++                    return Response::network_error(NetworkError::CrossOriginResponse);
++                }
++            }
++        }
++
+         // Step 4.4. If request’s response tainting is "cors" and a CORS check for request
+         // and response returns failure, then return a network error.
+         if cors_flag && cors_check(&fetch_params.request, &fetch_result).is_err() {
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index 86de685e1..bc24e2cc6 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -37,6 +37,7 @@ pub mod fetch {
+     pub mod fetch_params;
+     pub mod headers;
+     pub mod methods;
++    pub mod opaque_response_blocking;
+ }
+ 
+ /// A module for re-exports of items used in unit tests.
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 016c2a87d..59462ab60 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -244,6 +244,7 @@ fn create_http_states(
+         )),
+         override_manager,
+         embedder_proxy: embedder_proxy.clone(),
++        opaque_response_media_urls: Default::default(),
+     };
+ 
+     let override_manager = CertificateErrorOverrideManager::new();
+@@ -262,6 +263,7 @@ fn create_http_states(
+         )),
+         override_manager,
+         embedder_proxy,
++        opaque_response_media_urls: Default::default(),
+     };
+ 
+     (Arc::new(http_state), Arc::new(private_http_state))
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index 922dfa524..0a14fcbcb 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -21,6 +21,7 @@ mod hsts;
+ mod http_cache;
+ mod http_loader;
+ mod image_cache;
++mod opaque_response_blocking;
+ mod resource_thread;
+ mod service_workers;
+ mod subresource_integrity;
+@@ -137,6 +138,7 @@ fn create_http_state(
+         )),
+         override_manager,
+         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
++        opaque_response_media_urls: Default::default(),
+     }
+ }
+ 
+diff --git a/components/net/tests/opaque_response_blocking.rs b/components/net/tests/opaque_response_blocking.rs
+new file mode 100644
+index 000000000..f8406c32f
+--- /dev/null
++++ b/components/net/tests/opaque_response_blocking.rs
+@@ -0,0 +1,505 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Duration;
++
++use http::header::{CACHE_CONTROL, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION};
++use http::{HeaderMap, StatusCode};
++use http_body_util::combinators::BoxBody;
++use http_body_util::{BodyExt, StreamBody};
++use hyper::body::{Bytes, Frame, Incoming};
++use hyper::{Request as HyperRequest, Response as HyperResponse};
++use net::fetch::methods::FetchContext;
++use net::test::HttpState;
++use net::test_util::Server;
++use net_traits::NetworkError;
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::request::{
++    Destination, Initiator, MediaRequestState, Origin, Referrer, Request, RequestBuilder,
++    RequestInitiatorType,
++};
++use net_traits::response::{Response, ResponseBody, ResponseType};
++use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
++use servo_url::ImmutableOrigin;
++use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
++use tokio_stream::StreamExt;
++use tokio_stream::wrappers::UnboundedReceiverStream;
++
++use crate::{fetch_with_context, make_body, make_server, new_fetch_context};
++
++const PNG: &[u8] = b"\x89PNG\r\n\x1A\n and the rest";
++const OGG: &[u8] = b"OggS\0 and the rest";
++const ENDLESS_MP4: &[u8] = &{
++    let mut bytes = [b' '; 10_000];
++    bytes[4] = b'f';
++    bytes[5] = b't';
++    bytes[6] = b'y';
++    bytes[7] = b'p';
++    bytes
++};
++const HTML: &[u8] = b"<!DOCTYPE html><p>Secret</p>";
++
++/// Serve the same response to all requests.
++fn serve(
++    status: u16,
++    headers: &[(HeaderName, &'static str)],
++    body: &[u8],
++) -> (Server, UrlWithBlobClaim) {
++    let status = StatusCode::from_u16(status).unwrap();
++    let headers: HeaderMap = headers
++        .iter()
++        .map(|(name, value)| (name.clone(), HeaderValue::from_static(value)))
++        .collect();
++    let body = body.to_vec();
++    make_server(
++        move |_: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            *response.status_mut() = status;
++            *response.headers_mut() = headers.clone();
++            *response.body_mut() = make_body(body.clone());
++        },
++    )
++}
++
++/// A no-CORS request from another origin.
++fn request(url: &UrlWithBlobClaim) -> RequestBuilder {
++    RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
++        .origin(ImmutableOrigin::new_opaque())
++        .pipeline_id(Some(TEST_PIPELINE_ID))
++        .policy_container(Default::default())
++}
++
++fn is_blocked(response: &Response) -> bool {
++    match response.get_network_error() {
++        Some(NetworkError::CrossOriginResponse) => true,
++        Some(error) => panic!("Unexpected {error:?}"),
++        None => {
++            assert_eq!(response.response_type, ResponseType::Opaque);
++            false
++        },
++    }
++}
++
++/// The body of the internal response.
++fn body(response: &Response) -> Vec<u8> {
++    match &*response.actual_response().body.lock() {
++        ResponseBody::Empty => Vec::new(),
++        ResponseBody::Done(bytes) => bytes.clone(),
++        ResponseBody::Receiving(_) => panic!("The body should be complete"),
++    }
++}
++
++fn fetch(request: Request) -> Response {
++    fetch_with_context(request, &mut new_fetch_context(None, None, None))
++}
++
++/// Fetches have their own contexts, but share the cache.
++fn context_with_state(state: &Arc<HttpState>) -> FetchContext {
++    let mut context = new_fetch_context(None, None, None);
++    context.state = state.clone();
++    context
++}
++
++fn is_response_blocked(
++    status: u16,
++    headers: &[(HeaderName, &'static str)],
++    message: &[u8],
++) -> bool {
++    let (server, url) = serve(status, headers, message);
++    let response = fetch(request(&url).build());
++    let _ = server.close();
++    let is_blocked = is_blocked(&response);
++    if !is_blocked {
++        assert_eq!(body(&response), message);
++    }
++    is_blocked
++}
++
++const NOSNIFF: (HeaderName, &str) = (http::header::X_CONTENT_TYPE_OPTIONS, "nosniff");
++
++#[test]
++fn test_mime_types() {
++    for (mime_type, message, expected) in [
++        // Safelisted.
++        ("text/css", HTML, false),
++        ("text/javascript", HTML, false),
++        ("image/svg+xml", b"<svg/>", false),
++        ("text/vtt", b"WEBVTT", false),
++        ("audio/mpeg", b"\0\0", false),
++        // Never sniffed.
++        ("application/pdf", PNG, true),
++        ("text/csv", b"run()", true),
++        // Sniffed.
++        ("text/html", PNG, false),
++        ("text/html", OGG, false),
++        ("text/html", b"run()", false),
++        ("application/json; charset=utf-16le", b"r\0u\0n\0", false),
++        ("application/json", b"", false),
++        ("application/octet-stream", b"wOF2\0\x01", false),
++        ("image/png", b"run()", true),
++        ("video/mp4", b"run()", true),
++        ("font/woff2", b"run()", false),
++    ] {
++        assert_eq!(
++            is_response_blocked(200, &[(CONTENT_TYPE, mime_type)], message),
++            expected,
++            "{mime_type} {message:?}"
++        );
++    }
++    assert!(!is_response_blocked(200, &[], HTML));
++}
++
++#[test]
++fn test_nosniff() {
++    for (mime_type, message, expected) in [
++        ("text/html", PNG, true),
++        ("application/json", PNG, true),
++        ("text/plain", b"run()".as_slice(), true),
++        ("text/javascript", b"run()", false),
++        ("application/octet-stream", PNG, false),
++        ("application/octet-stream", b"run()", true),
++    ] {
++        assert_eq!(
++            is_response_blocked(200, &[(CONTENT_TYPE, mime_type), NOSNIFF], message),
++            expected,
++            "{mime_type} {message:?}"
++        );
++    }
++}
++
++#[test]
++fn test_status() {
++    // An image of an error page can show, but nothing else can.
++    assert!(!is_response_blocked(404, &[], PNG));
++    assert!(is_response_blocked(404, &[], b"run()"));
++    assert!(!is_response_blocked(
++        404,
++        &[(CONTENT_TYPE, "text/javascript")],
++        b"run()"
++    ));
++    // This is not a redirect, since it does not say where to.
++    assert!(is_response_blocked(302, &[], HTML));
++    assert!(!is_response_blocked(302, &[], PNG));
++}
++
++#[test]
++fn test_content_range() {
++    for (range, expected) in [
++        (Some("bytes 0-3/10"), false),
++        (Some("BYTES 0-3/*"), false),
++        (Some("bytes \t0 - 3 / 10"), false),
++        (Some("bytes 1-3/10"), true),
++        (Some("bytes 0-10/10"), true),
++        (Some("bytes 3-0/10"), true),
++        (Some("bytes +0-3/10"), true),
++        (Some("bytes -3/10"), true),
++        (Some("bytes 0-99999999999999999999999/*"), true),
++        (Some("bytes */10"), true),
++        (Some("bytes 0-3"), true),
++        (Some("lines 0-3/10"), true),
++        (Some(""), true),
++        (None, true),
++    ] {
++        let mut headers = vec![(CONTENT_TYPE, "audio/ogg")];
++        headers.extend(range.map(|range| (CONTENT_RANGE, range)));
++        assert_eq!(
++            is_response_blocked(206, &headers, OGG),
++            expected,
++            "{range:?}"
++        );
++    }
++    assert!(is_response_blocked(
++        206,
++        &[(CONTENT_TYPE, "text/html"), (CONTENT_RANGE, "bytes 0-3/10")],
++        OGG
++    ));
++}
++
++#[test]
++fn test_fetch_and_beacon_get_an_empty_body() {
++    let (server, url) = serve(200, &[(CONTENT_TYPE, "image/png")], HTML);
++    let response = fetch(
++        request(&url)
++            .initiator_type(RequestInitiatorType::Fetch)
++            .build(),
++    );
++    assert!(!is_blocked(&response));
++    assert!(body(&response).is_empty());
++    let _ = server.close();
++
++    let (server, url) = serve(200, &[(CONTENT_TYPE, "text/javascript")], b"run()");
++    let response = fetch(
++        request(&url)
++            .initiator_type(RequestInitiatorType::Fetch)
++            .build(),
++    );
++    assert_eq!(body(&response), b"run()");
++    let response = fetch(
++        request(&url)
++            .initiator_type(RequestInitiatorType::Beacon)
++            .build(),
++    );
++    assert!(!is_blocked(&response));
++    assert!(body(&response).is_empty());
++    let _ = server.close();
++}
++
++#[test]
++fn test_same_origin_request_is_not_checked() {
++    let (server, url) = serve(200, &[(CONTENT_TYPE, "text/html")], HTML);
++    let response = fetch(request(&url).origin(url.origin()).build());
++    let _ = server.close();
++    assert_eq!(response.response_type, ResponseType::Basic);
++    assert_eq!(body(&response), HTML);
++}
++
++#[test]
++fn test_redirect_is_followed() {
++    let (server, url) = make_server(
++        |request: HyperRequest<Incoming>,
++         response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            if request.uri().path() == "/image" {
++                *response.body_mut() = make_body(PNG.to_vec());
++                return;
++            }
++            *response.status_mut() = StatusCode::FOUND;
++            let headers = response.headers_mut();
++            headers.insert(LOCATION, HeaderValue::from_static("/image"));
++            headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
++            *response.body_mut() = make_body(HTML.to_vec());
++        },
++    );
++    let response = fetch(request(&url).build());
++    let _ = server.close();
++    assert!(!is_blocked(&response));
++    assert_eq!(body(&response), PNG);
++}
++
++#[test]
++fn test_connection_error_stays_the_same() {
++    let (server, url) = serve(200, &[], b"");
++    let _ = server.close();
++    std::thread::sleep(Duration::from_millis(100));
++    let response = fetch(request(&url).build());
++    assert!(!matches!(
++        response.get_network_error(),
++        None | Some(NetworkError::CrossOriginResponse)
++    ));
++}
++
++#[test]
++fn test_media_ranges() {
++    let (server, url) = make_server(
++        |request: HyperRequest<Incoming>,
++         response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            let headers = response.headers_mut();
++            headers.insert(CONTENT_TYPE, HeaderValue::from_static("video/ogg"));
++            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
++            if request.headers().contains_key("range") {
++                headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 100-104/200"));
++                *response.status_mut() = StatusCode::PARTIAL_CONTENT;
++                *response.body_mut() = make_body(b"later".to_vec());
++            } else {
++                *response.body_mut() = make_body(OGG.to_vec());
++            }
++        },
++    );
++    let state = new_fetch_context(None, None, None).state;
++    let media_request = |state| {
++        request(&url)
++            .destination(Destination::Video)
++            .media_request_state(state)
++    };
++    let mut range_headers = HeaderMap::new();
++    range_headers.insert("range", HeaderValue::from_static("bytes=100-"));
++    let fetch_range = |pipeline_id| {
++        let request = media_request(MediaRequestState::Subsequent)
++            .headers(range_headers.clone())
++            .pipeline_id(pipeline_id)
++            .build();
++        is_blocked(&fetch_with_context(
++            request,
++            &mut context_with_state(&state),
++        ))
++    };
++
++    // Nothing says that this is a part of a media file.
++    assert!(fetch_range(Some(TEST_PIPELINE_ID)));
++
++    let initial = media_request(MediaRequestState::Initial).build();
++    let response = fetch_with_context(initial, &mut context_with_state(&state));
++    assert!(!is_blocked(&response));
++    assert!(!fetch_range(Some(TEST_PIPELINE_ID)));
++    // That is only for the page that loaded the start.
++    assert!(fetch_range(None));
++    let _ = server.close();
++
++    // A media element does not get a script, or media with an error status.
++    for (status, message) in [(200, b"run()".as_slice()), (404, OGG)] {
++        let (server, url) = serve(status, &[], message);
++        let request = request(&url)
++            .media_request_state(MediaRequestState::Initial)
++            .build();
++        assert!(is_blocked(&fetch(request)));
++        let _ = server.close();
++    }
++}
++
++/// Serve a body that arrives in pieces. This returns the sender of the pieces, and counts the
++/// requests.
++fn serve_stream(
++    content_type: &'static str,
++) -> (
++    Server,
++    UrlWithBlobClaim,
++    UnboundedSender<&'static [u8]>,
++    Arc<AtomicUsize>,
++) {
++    let (sender, receiver) = unbounded_channel::<&'static [u8]>();
++    let receiver = parking_lot::Mutex::new(Some(receiver));
++    let requests = Arc::new(AtomicUsize::new(0));
++    let counter = requests.clone();
++    let (server, url) = make_server(
++        move |_: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            counter.fetch_add(1, Ordering::SeqCst);
++            let headers = response.headers_mut();
++            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
++            headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=100"));
++            *response.body_mut() = match receiver.lock().take() {
++                Some(receiver) => BoxBody::new(StreamBody::new(
++                    UnboundedReceiverStream::new(receiver)
++                        .map(|bytes| Ok(Frame::data(Bytes::from_static(bytes)))),
++                ))
++                .boxed(),
++                None => make_body(HTML.to_vec()),
++            };
++        },
++    );
++    (server, url, sender, requests)
++}
++
++fn with_timeout<T: Send + 'static>(function: impl FnOnce() -> T + Send + 'static) -> T {
++    let (sender, receiver) = std::sync::mpsc::channel();
++    std::thread::spawn(move || sender.send(function()));
++    receiver
++        .recv_timeout(Duration::from_secs(10))
++        .expect("The fetch should not wait for the end of the body")
++}
++
++#[test]
++fn test_body_in_pieces() {
++    let (server, url, sender, _) = serve_stream("text/html");
++    let pieces: [&'static [u8]; 4] = [b"\x89P", b"NG\r\n", b"\x1A\n", b" and the rest"];
++    let handle = std::thread::spawn(move || {
++        for piece in pieces {
++            std::thread::sleep(Duration::from_millis(20));
++            sender.send(piece).unwrap();
++        }
++    });
++    let response = with_timeout(move || fetch(request(&url).build()));
++    handle.join().unwrap();
++    let _ = server.close();
++    assert!(!is_blocked(&response));
++    assert_eq!(body(&response), PNG);
++}
++
++/// A body that never ends must not keep a response from being blocked.
++#[test]
++fn test_endless_body() {
++    for (content_type, start) in [
++        ("application/pdf", b"%PDF".as_slice()),
++        ("image/png", b"run()"),
++        // This is the start of an MP4 whose first box is huge. It takes all of the bytes that are
++        // sniffed.
++        ("video/mp4", ENDLESS_MP4),
++    ] {
++        let (server, url, sender, _) = serve_stream(content_type);
++        sender.send(start).unwrap();
++        let response = with_timeout(move || fetch(request(&url).build()));
++        assert!(is_blocked(&response), "{content_type}");
++        drop(sender);
++        let _ = server.close();
++    }
++}
++
++/// A request that waits for the cache to have a response must not get what is left of one that was
++/// blocked.
++#[test]
++fn test_blocked_response_in_cache() {
++    let (server, url, sender, requests) = serve_stream("image/png");
++    let state = new_fetch_context(None, None, None).state;
++    let start = |request: Request| {
++        let mut context = context_with_state(&state);
++        let handle = std::thread::spawn(move || {
++            with_timeout(move || fetch_with_context(request, &mut context))
++        });
++        std::thread::sleep(Duration::from_millis(100));
++        handle
++    };
++    let blocked = start(request(&url).build());
++    let also_blocked = start(request(&url).build());
++    let same_origin = start(request(&url).origin(url.origin()).build());
++    assert_eq!(requests.load(Ordering::SeqCst), 1);
++
++    sender.send(&[b' '; 10_000]).unwrap();
++    assert!(is_blocked(&blocked.join().unwrap()));
++    assert!(is_blocked(&also_blocked.join().unwrap()));
++    assert_eq!(body(&same_origin.join().unwrap()), HTML);
++    drop(sender);
++    let _ = server.close();
++}
++
++/// The page learns when a prefetch has loaded, and the cache has all of it.
++#[test]
++fn test_prefetch() {
++    let (server, url, sender, requests) = serve_stream("text/html");
++    let state = new_fetch_context(None, None, None).state;
++    let handle = std::thread::spawn(move || {
++        for piece in [b"<!DOCTYPE html>".as_slice(), b"<p>Secret</p>"] {
++            std::thread::sleep(Duration::from_millis(50));
++            sender.send(piece).unwrap();
++        }
++    });
++    let prefetch = request(&url).initiator(Initiator::Prefetch).build();
++    let response = fetch_with_context(prefetch, &mut context_with_state(&state));
++    assert!(handle.is_finished());
++    assert!(!is_blocked(&response));
++    assert!(body(&response).is_empty());
++
++    let same_origin = request(&url).origin(url.origin()).build();
++    let response = fetch_with_context(same_origin, &mut context_with_state(&state));
++    assert_eq!(body(&response), HTML);
++    assert_eq!(requests.load(Ordering::SeqCst), 1);
++    let _ = server.close();
++}
++
++/// The response in the cache keeps its body when a page gets an empty one.
++#[test]
++fn test_empty_body_is_not_cached() {
++    let (server, url) = serve(
++        200,
++        &[(CONTENT_TYPE, "image/png"), (CACHE_CONTROL, "max-age=100")],
++        HTML,
++    );
++    let state = new_fetch_context(None, None, None).state;
++    let opaque = request(&url)
++        .initiator_type(RequestInitiatorType::Fetch)
++        .build();
++    let response = fetch_with_context(opaque, &mut context_with_state(&state));
++    assert!(body(&response).is_empty());
++
++    let same_origin = request(&url).origin(url.origin()).build();
++    assert!(matches!(same_origin.origin, Origin::Origin(_)));
++    assert_eq!(
++        body(&fetch_with_context(
++            same_origin,
++            &mut context_with_state(&state)
++        )),
++        HTML
++    );
++    let _ = server.close();
++}
+diff --git a/components/shared/net/mime_classifier.rs b/components/shared/net/mime_classifier.rs
+index 522d5751b..4bb78f469 100644
+--- a/components/shared/net/mime_classifier.rs
++++ b/components/shared/net/mime_classifier.rs
+@@ -235,6 +235,25 @@ impl MimeClassifier {
+         }
+     }
+ 
++    /// Whether <https://mimesniff.spec.whatwg.org/#image-type-pattern-matching-algorithm>
++    /// finds a type.
++    pub fn is_image_signature(&self, data: &[u8]) -> bool {
++        self.image_classifier.classify(data).is_some()
++    }
++
++    /// Whether <https://mimesniff.spec.whatwg.org/#audio-or-video-type-pattern-matching-algorithm>
++    /// finds a type.
++    pub fn is_audio_or_video_signature(&self, data: &[u8]) -> bool {
++        self.audio_video_classifier.classify(data).is_some()
++    }
++
++    /// Whether data that starts like this can get an image, audio or video signature once there is
++    /// more of it. This saves waiting for the rest of most other files.
++    pub fn can_have_signature_with_more(&self, data: &[u8]) -> bool {
++        self.image_classifier.can_match_with_more(data) ||
++            self.audio_video_classifier.can_match_with_more(data)
++    }
++
+     pub fn validate(&self) -> Result<(), String> {
+         self.image_classifier.validate()?;
+         self.audio_video_classifier.validate()?;
+@@ -273,7 +292,7 @@ impl MimeClassifier {
+     /// <https://mimesniff.spec.whatwg.org/#xml-mime-type>
+     /// SVG is worth distinguishing from other XML MIME types:
+     /// <https://mimesniff.spec.whatwg.org/#mime-type-miscellaneous>
+-    fn is_xml(mt: &Mime) -> bool {
++    pub fn is_xml(mt: &Mime) -> bool {
+         !Self::is_image(mt) &&
+             (mt.suffix() == Some(mime::XML) ||
+                 mt.essence_str() == "text/xml" ||
+@@ -281,7 +300,7 @@ impl MimeClassifier {
+     }
+ 
+     /// <https://mimesniff.spec.whatwg.org/#html-mime-type>
+-    fn is_html(mt: &Mime) -> bool {
++    pub fn is_html(mt: &Mime) -> bool {
+         mt.essence_str() == "text/html"
+     }
+ 
+@@ -425,6 +444,10 @@ impl MimeClassifier {
+ // Interface used for composite types
+ trait MIMEChecker {
+     fn classify(&self, data: &[u8]) -> Option<Mime>;
++    /// Whether data that starts like this can match once there is more of it.
++    fn can_match_with_more(&self, _data: &[u8]) -> bool {
++        true
++    }
+     /// Validate the MIME checker configuration
+     fn validate(&self) -> Result<(), String>;
+ }
+@@ -467,6 +490,20 @@ impl MIMEChecker for ByteMatcher {
+         self.matches(data).map(|_| self.content_type.clone())
+     }
+ 
++    fn can_match_with_more(&self, data: &[u8]) -> bool {
++        let mut data = data
++            .iter()
++            .skip_while(|byte| self.leading_ignore.contains(byte));
++        for (&pattern, &mask) in self.pattern.iter().zip(self.mask.iter()) {
++            match data.next() {
++                Some(&byte) if byte & mask == pattern => {},
++                Some(_) => return false,
++                None => return true,
++            }
++        }
++        false
++    }
++
+     fn validate(&self) -> Result<(), String> {
+         if self.pattern.is_empty() {
+             return Err(format!("Zero length pattern for {:?}", self.content_type));
+@@ -583,6 +620,15 @@ impl MIMEChecker for Mp4Matcher {
+         }
+     }
+ 
++    fn can_match_with_more(&self, data: &[u8]) -> bool {
++        let Some((box_size, data_after_size)) = data.split_first_chunk() else {
++            return true;
++        };
++        let length = data_after_size.len().min(4);
++        data_after_size[..length] == b"ftyp"[..length] &&
++            data.len() < (u32::from_be_bytes(*box_size) as usize).max(12)
++    }
++
+     fn validate(&self) -> Result<(), String> {
+         Ok(())
+     }
+@@ -591,6 +637,8 @@ impl MIMEChecker for Mp4Matcher {
+ /// Matches a signature that takes more than a pattern and a mask.
+ struct SignatureMatcher {
+     matches: fn(&[u8]) -> bool,
++    /// See [`MIMEChecker::can_match_with_more`].
++    can_match_with_more: fn(&[u8]) -> bool,
+     content_type: Mime,
+ }
+ 
+@@ -604,6 +652,7 @@ impl SignatureMatcher {
+                     .and_then(mp3_frame_size)
+                     .is_some()
+             },
++            can_match_with_more: |data| data.first().is_none_or(|byte| *byte == 0xFF),
+             content_type: "audio/mpeg".parse().unwrap(),
+         }
+     }
+@@ -624,6 +673,7 @@ impl SignatureMatcher {
+                     (usize::from(data[5]) >> 5);
+                 frame_length >= 7 && data.get(frame_length..).is_some_and(starts_with_sync_word)
+             },
++            can_match_with_more: |data| data.first().is_none_or(|byte| *byte == 0xFF),
+             content_type: "audio/aac".parse().unwrap(),
+         }
+     }
+@@ -633,6 +683,9 @@ impl SignatureMatcher {
+         SignatureMatcher {
+             // A stream is a sequence of 188-byte packets, each with the same first byte.
+             matches: |data| (0..5).all(|packet| data.get(packet * 188) == Some(&0x47)),
++            can_match_with_more: |data| {
++                (0..5).all(|packet| data.get(packet * 188).is_none_or(|byte| *byte == 0x47))
++            },
+             content_type: "video/mp2t".parse().unwrap(),
+         }
+     }
+@@ -678,6 +731,10 @@ impl MIMEChecker for SignatureMatcher {
+         (self.matches)(data).then(|| self.content_type.clone())
+     }
+ 
++    fn can_match_with_more(&self, data: &[u8]) -> bool {
++        (self.can_match_with_more)(data)
++    }
++
+     fn validate(&self) -> Result<(), String> {
+         Ok(())
+     }
+@@ -828,6 +885,12 @@ impl MIMEChecker for GroupedClassifier {
+             .find_map(|matcher| matcher.classify(data))
+     }
+ 
++    fn can_match_with_more(&self, data: &[u8]) -> bool {
++        self.byte_matchers
++            .iter()
++            .any(|matcher| matcher.can_match_with_more(data))
++    }
++
+     fn validate(&self) -> Result<(), String> {
+         for byte_matcher in &self.byte_matchers {
+             byte_matcher.validate()?
+diff --git a/components/shared/net/tests/mime_classifier.rs b/components/shared/net/tests/mime_classifier.rs
+index 1366d1efa..9501492ee 100644
+--- a/components/shared/net/tests/mime_classifier.rs
++++ b/components/shared/net/tests/mime_classifier.rs
+@@ -687,3 +687,63 @@ fn test_flac_and_hls_playlist() {
+         "application/vnd.apple.mpegurl"
+     );
+ }
++
++#[test]
++fn test_can_have_signature_with_more() {
++    let classifier = MimeClassifier::default();
++    let has_signature = |data: &[u8]| {
++        classifier.is_image_signature(data) || classifier.is_audio_or_video_signature(data)
++    };
++
++    let mut mp4 = b"\0\0\0\x20ftypxxxx\0\0\0\0".to_vec();
++    mp4.extend_from_slice(b"xxxxxxxxxxxxisom");
++    let mut mpeg_ts = vec![0; 188 * 5];
++    for packet in 0..5 {
++        mpeg_ts[packet * 188] = 0x47;
++    }
++    // An MPEG-1 layer III frame of 417 bytes, and the header of the next.
++    let mut mp3 = vec![0; 421];
++    for frame in [0, 417] {
++        mp3[frame..frame + 4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0]);
++    }
++    // A frame of 16 bytes, and the start of the next.
++    let mut aac = vec![0; 18];
++    aac[..7].copy_from_slice(&[0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC]);
++    aac[16..].copy_from_slice(&[0xFF, 0xF1]);
++
++    for file in [
++        b"GIF89a".as_slice(),
++        b"\x89PNG\r\n\x1A\n",
++        b"RIFF\x01\x02\x03\x04WEBPVP",
++        b"RIFF\x01\x02\x03\x04WAVE",
++        b"\xFF\xD8\xFF",
++        b"OggS\0",
++        b"fLaC",
++        b"\x1A\x45\xDF\xA3",
++        &mp4,
++        &mpeg_ts,
++        &mp3,
++        &aac,
++    ] {
++        assert!(has_signature(file), "{file:?}");
++        for length in 0..file.len() {
++            let start = &file[..length];
++            assert!(
++                has_signature(start) || classifier.can_have_signature_with_more(start),
++                "{start:?}"
++            );
++        }
++    }
++
++    for start in [
++        b"run()".as_slice(),
++        b"......",
++        b"{\"a\": 1}",
++        b"<!DOCTYPE html>",
++        b"Game()\0",
++        b"\0\0\0\x20moov",
++    ] {
++        let can_match = classifier.can_have_signature_with_more(start);
++        assert_eq!(can_match, start[0] == b'G', "{start:?}");
++    }
++}
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index 3da3734fb..fb13b6576 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -75,6 +75,7 @@
+               "compat_media_stream_load_event_enabled",
+               "compat_prefetch_default_src_enabled",
+               "compat_style_error_event_enabled",
++              "compat_opaque_response_blocking_enabled",
+           ],
+       };
+ 

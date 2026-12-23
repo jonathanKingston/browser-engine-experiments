@@ -70,4 +70,4 @@ The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
 ## Clients
 
-A worker that a service worker controls tells the manager so, and tells it again when it ends. The manager does not hear when a shared worker ends, so shared workers do not. A registration can replace a worker that still controls one.
+A worker that a service worker controls tells the manager so, and tells it again when it ends. Shared workers did not, because the manager never heard when one ended. The pending entry `sharedworkeruse` lets them, now that [the constellation lists workers](service-worker-clients.md#workers-as-clients).
