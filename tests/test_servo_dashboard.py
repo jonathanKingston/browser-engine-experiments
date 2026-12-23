@@ -108,10 +108,11 @@ class DashboardTests(unittest.TestCase):
     def test_site_checks_stay_empty_until_a_run_is_saved(self):
         self.assertEqual(site_measures(None), {"sites": {}, "site_failures": {}})
         row = dict.fromkeys(("load", "error"), 0)
-        rows = {"servo": {**row, "timeout": 3, "crash": 1, "shown": 60},
-                "nightly": {**row, "timeout": 5, "crash": 4, "shown": 50},
-                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80},
-                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78}}
+        # A hang counts only on a site Chrome shows.
+        rows = {"servo": {**row, "timeout": 5, "crash": 1, "shown": 60, "stuck": 4},
+                "nightly": {**row, "timeout": 7, "crash": 4, "shown": 50, "stuck": 9},
+                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80, "stuck": 0},
+                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78, "stuck": 1}}
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         # Chrome reaches every site in the share by definition, so Firefox is the one to compare with.
         self.assertEqual(found["sites"], {"passed": 60, "urls": 80, "best": "firefox",
