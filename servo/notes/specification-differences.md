@@ -33,6 +33,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | `mediarecorder` | [MediaStream Recording](https://w3c.github.io/mediacapture-record/#blobevent-section): `BlobEvent.timecode` is a `DOMHighResTimeStamp`, which cannot be NaN | Returns NaN when the page gives no `timecode` | WPT | `dom_media_recorder_enabled` |
 | `linkheaderprefetch` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=prefetch` has no steps | Prefetches the resource | Chrome and Firefox do | `compat_link_header_prefetch_enabled` |
 | `linkheadermodulepreload` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=modulepreload` has no steps | Preloads the module | Chrome, Firefox and Safari do | `compat_link_header_modulepreload_enabled` |
+| `samesitelaxdefault` | [RFC 6265bis](https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-samesite-attribute-2): a cookie without a `SameSite` attribute is treated as `Lax` | Does not restrict it | Firefox and Safari don't either. [To be decided](samesite-cookies.md#to-decide-should-lax-be-the-default) | `network_cookie_lax_by_default_enabled`, which turns the difference off when it is on |
 
 `compatcsp` adds the preferences for `styleerrorevent`, `javascripturltarget` and `prefetchpolicy`. Turning them off was checked with small pages, not with WPT. `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
@@ -55,6 +56,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | 1115 `webtransport` | WebTransport: parse the URL against the page’s base URL | Rejects a relative URL | Other browsers and WPT |
 | 1181 `dragselection` and `dropevents`, pending | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): moving text into a text field inserts it at `drop`, and deletes the original after `dragend` | Deletes the original first, and does both before `dragend` | Chromium does, and the WPT pages in `html/editing/dnd/drop` expect `deleteByDrag` first. A preference would need a second way to move text |
 | 1185 `servertiming` | Server Timing: any text up to the next separator is a name or value | Accepts only an HTTP token or a complete quoted string | Other browsers do |
+| `samesitecookies` | [Fetch](https://fetch.spec.whatwg.org/#determine-the-same-site-mode): withholds `Lax` cookies from every top-level navigation that another site starts, and `Strict` ones from every one with `GET` | Sends them as RFC 6265bis says | The two specifications disagree here. Other browsers and WPT follow RFC 6265bis, and by Fetch's steps, following a link from another site would look logged out |
 
 This list comes from the comments in the patches. A patch that differs without saying so is not in it. The reasons are the patch authors’ own and were not checked again.
 
