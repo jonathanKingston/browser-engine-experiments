@@ -4,7 +4,7 @@ The stages are `opfsstorage`, `opfsdirectories`, `opfsiteration`, `opfsgetfile`,
 
 ## Results
 
-Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `workerimports`, plus `opaqueorigins`. Each patch was also compiled on its own. The full set also compiles on stage `rtcdatachannels`, but was not measured there. Each build ran the list three times. The saved pair is the first run of each.
+Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `workerimports`, plus `opaqueorigins`. Each patch was also compiled on its own. The patches have since been rebased onto stage `webtransportstats`. That version has not been built or measured yet. Each build ran the list three times. The saved pair is the first run of each.
 
 | Pages | Count | Passed before | Passed after |
 |---|---:|---:|---:|
@@ -62,7 +62,5 @@ A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone su
 * A `File` from before an in-place write by a sync access handle reads the new bytes. It should fail with a `NotReadableError`.
 * The comments cite steps that come from the tests and earlier knowledge of the specification. They have not been checked against its current text.
 * macOS and Windows have not been tested. Private browsing has only been tested through the shared temporary directory code.
-
-* The pending service worker entry `workermanagernet` also adds a value to what `new_resource_threads` returns, so it needs merging by hand with `opfsgetfile`. The two have not been built together.
 
 Two older bugs in blobs also affect these files. The blob URL of a slice cannot be fetched, and a slice of a slice can read past the end of the first one. Both also happen with blobs in memory on the baseline.
