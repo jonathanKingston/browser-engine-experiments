@@ -52,11 +52,11 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | `remotelocation` | [HTML](https://html.spec.whatwg.org/multipage/document-sequences.html#allowed-to-navigate): a sandboxed document can navigate an ancestor that is not top-level | Throws a `SecurityError`, if the ancestor is in another event loop | Other browsers and WPT | `compat_sandboxed_parent_navigation_enabled` |
 | 988 `flexmincontent` | [Flexbox](https://drafts.csswg.org/css-flexbox-1/#intrinsic-main-sizes): add up the items’ min-content contributions, or use an ideal algorithm that is not web compatible. An item that can’t shrink contributes at least its flex base size | Adds up the contributions, but lets such an item contribute less than a flex basis that comes from its content | WPT expects it, and Blink does it | `compat_flex_min_content_enabled` |
 | 1113 `workermessagesource` | [Service Workers](https://w3c.github.io/ServiceWorker/#service-worker-postmessage-options): the incumbent global is the source of a message | Names the client that the `ServiceWorker` object belongs to | Other browsers and WPT | `compat_service_worker_message_source_enabled` |
-| [`compat_flex_min_content_enabled`](../results/controls/compatflexbox-flexmincontent-off.json.gz) | 2,339 | Reverses the 19 changes that stage 988 recorded in `css-flexbox`: 3 pages stop passing and `row-008.html` passes |
-| [`compat_navigation_preload_header_enabled`](../results/controls/compatflexbox-navigationpreloadheader-off.json.gz) | 340 | `navigation-preload/get-state` fails |
-| [`compat_service_worker_removed_frame_enabled`](../results/controls/compatflexbox-serviceworkerremovedframe-off.json.gz) | 340 | `detached-context` fails |
-| [`compat_service_worker_message_source_enabled`](../results/controls/compatflexbox-serviceworkermessagesource-off.json.gz) | 340 | `extendable-message-event` and `navigate-window` time out, because they listen for replies in the frame that owns the worker object |
-| [`compat_webtransport_absolute_url_enabled`](../results/controls/compatflexbox-webtransportabsoluteurl-off.json.gz) | 155 | The four `constructor` pages fail for `null`, `''` and `'no-scheme'` |
+| 1066 `workerpreloadstate` | [Service Workers](https://w3c.github.io/ServiceWorker/#navigation-preload-manager-setheadervalue): trim a navigation preload header value, then validate it | Validates it first, so a leading or trailing newline is an error | Other browsers and WPT | `compat_navigation_preload_header_enabled` |
+| 1110 `workergonepostmessage` | [Service Workers](https://w3c.github.io/ServiceWorker/#service-worker-postmessage-options): has no check for a removed frame | `ServiceWorker.postMessage()` throws an `InvalidStateError` there | Other browsers and WPT | `compat_service_worker_removed_frame_enabled` |
+| 1115 `webtransport` | [WebTransport](https://w3c.github.io/webtransport/#webtransport-constructor): parse the URL against the page’s base URL | Rejects a relative URL | Other browsers and WPT | `compat_webtransport_absolute_url_enabled` |
+| 1185 `servertiming` | [Server Timing](https://w3c.github.io/server-timing/#parse-a-server-timing-header-field): any text up to the next separator is a name or value | Accepts only an HTTP token or a complete quoted string, matches parameter names in any case, and rejects a duration with other text after it | WPT expects it, and Chromium 159 does it apart from the cases below | `compat_server_timing_enabled` |
+| `svgctm` | [SVG](https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM): `getCTM()` and `getScreenCTM()` return null for an element outside the document | Return a matrix there | Other browsers do, and charts measure detached elements | `compat_disconnected_svg_matrix_enabled` |
 
 `compatcsp` adds the preferences for `styleerrorevent`, `javascripturltarget` and `prefetchpolicy`. Turning them off was checked with small pages, not with WPT. `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
@@ -68,17 +68,40 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 
 `linkheaderprefetch` and `linkheadermodulepreload` add their own preferences. See [their measurements](headers-modules-and-canvases.md).
 
+Turning `compat_report_only_once_enabled` off was checked with 144 small cases, not with WPT. It brings the second report back ([results](report-only-policies.md#what-is-reported)).
+
+Nine `html/semantics` entries, from `clickthrough` to `remotelocation` in the table, add their own preferences. Each was turned off and stops passing at least one page that way.
+
+`compatservertiming` adds the one for `Server-Timing`. On [188 resource and server timing pages](../pending/compatservertiming/focused.json.gz), the default changes no result: 83 pass before and after. [With it off](../results/controls/compatservertiming-off.json.gz), only `server_timing_header-parsing` changes. It loses 36 assertions, because WPT expects the token rules there. On 428 fixed and random headers, turning it off gave the same results as a separate copy of the specified steps, while the default differed on 323.
+
+The specified steps never store a parameter’s value, although `duration` and `description` read it. The patch stores it. They also stay at the `=` after an empty or repeated name, so the next name starts there: `a;dur=1;dur=2;desc=x` has no description.
+
+Of the 27 fixed headers, Chromium 159 differs from the default on five. It reads `dur=+2` as 2 and `dur=1.` as 1, where Servo gives 0, and reads `dur=1e999` as infinity. It also ignores parameters after an empty one, as in `a;;dur=1` and `a;=x;dur=1`. The preference does not change these defaults. Firefox and Safari were not run.
+
+`compatserviceworkers`, `compatwebtransport` and `compatflexbox` add those for `flexmincontent`, `webtransport` and three service worker stages. On [a local page](../bench/compat-preferences.html), turning one off changes only its own result, and Chromium 159 agrees with the defaults.
+
+The [saved pair](../pending/compatflexbox/focused.json.gz) covers all 2,834 pages of `css-flexbox`, `css-sizing`, `service-workers` and `webtransport`. With the defaults, 2,321 pages pass before and 2,323 after. Seven pages differ, and none of those differences held up when repeated:
+
+- `flexbox-mbp-horiz-003`, `flexbox-mbp-horiz-003v` and `fetch-request-body-cancel` vary on both builds.
+- `getregistration`, `ready`, `static-router-main-resource` and `static-router-subresource` gave the same results on both builds in 18 more runs of each.
+
+One repeat with the patches lost the browser on `activation-after-registration`, which stopped responding without a panic. That page uses none of the changed code, and passed 100 more times on each build. The cause is unknown.
+
+Each preference was then turned off once, and changed these pages:
+
+| Preference | Pages run | Pages that change |
+|---|---:|---|
+| [`compat_flex_min_content_enabled`](../results/controls/compatflexbox-flexmincontent-off.json.gz) | 2,339 | Reverses the 19 changes that stage 988 recorded in `css-flexbox`: 3 pages stop passing and `row-008.html` passes |
+| [`compat_navigation_preload_header_enabled`](../results/controls/compatflexbox-navigationpreloadheader-off.json.gz) | 340 | `navigation-preload/get-state` fails |
+| [`compat_service_worker_removed_frame_enabled`](../results/controls/compatflexbox-serviceworkerremovedframe-off.json.gz) | 340 | `detached-context` fails |
+| [`compat_service_worker_message_source_enabled`](../results/controls/compatflexbox-serviceworkermessagesource-off.json.gz) | 340 | `extendable-message-event` and `navigate-window` time out, because they listen for replies in the frame that owns the worker object |
+| [`compat_webtransport_absolute_url_enabled`](../results/controls/compatflexbox-webtransportabsoluteurl-off.json.gz) | 155 | The four `constructor` pages fail for `null`, `''` and `'no-scheme'` |
+
 ## Without a preference yet
 
 | Stage | Specification | What the patch does | Why |
 |---|---|---|---|
-| 988 `flexmincontent` | Flexbox: its own algorithm for the min-content size of a single-line container | Adds up the items’ min-content contributions | Blink, Gecko and WebKit do, and the specified one breaks pages |
-| 1066 `workerpreloadstate` | Service Workers: trim a navigation preload header value, then validate it | Validates it first, so a leading or trailing newline is an error | Other browsers and WPT |
-| 1110 `workergonepostmessage` | Service Workers: has no check for a removed frame | `ServiceWorker.postMessage()` throws an `InvalidStateError` there | Other browsers do |
-| 1113 `workermessagesource` | Service Workers: the caller’s global is the source of a message | Names the client that the `ServiceWorker` object belongs to | Other browsers do |
-| 1115 `webtransport` | WebTransport: parse the URL against the page’s base URL | Rejects a relative URL | Other browsers and WPT |
 | 1181 `dragselection` and `dropevents`, pending | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): moving text into a text field inserts it at `drop`, and deletes the original after `dragend` | Deletes the original first, and does both before `dragend` | Chromium does, and the WPT pages in `html/editing/dnd/drop` expect `deleteByDrag` first. A preference would need a second way to move text |
-| 1185 `servertiming` | Server Timing: any text up to the next separator is a name or value | Accepts only an HTTP token or a complete quoted string | Other browsers do |
 
 This list comes from the comments in the patches. A patch that differs without saying so is not in it. The reasons are the patch authors’ own and were not checked again.
 
