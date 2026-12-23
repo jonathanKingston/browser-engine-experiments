@@ -149,7 +149,9 @@ def ordered(entries, landed):
 
     def add(entry):
         result.append(entry)
-        for other in entries:
+        batch = entry.get("batch", entry["name"])
+        # An entry can be built on the middle of a batch. Finish the batch first.
+        for other in sorted(entries, key=lambda other: other.get("batch", other["name"]) != batch):
             if other["after"] == entry["name"]:
                 add(other)
 
