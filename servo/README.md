@@ -1658,6 +1658,14 @@ The [Servo build workflow](../.github/workflows/servo-build.yml) runs these step
 
 For a full run, replace `--urls` and its argument with `--shard N` for each N from 1 to 6, using a different report file for each shard. The runner partitions by WPT’s URL hash, uses six processes for focused checks and twelve per full shard, and reuses the generated manifest. Run full shards serially. Focused comparisons can use a separate checkout with non-overlapping WPT server ports.
 
+WPT's HTTP/2 server stalls once a page, or a connection shared by several pages, has sent it 65,535 bytes. Which pages then time out depends on the order of the run. New focused comparisons should use the [server fix](harness/README.md#http2-uploads-that-stall) on both sides, as the build workflow does:
+
+```sh
+python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
+```
+
+Then add `--harness h2flow` to both `servo_wpt.py` commands. Each report records it, and a pair or full run can't mix reports with and without it. Full runs still use the unmodified server, so that they compare with the earlier ones.
+
 The [optional Servo runner cleanup](harness/README.md) has a separate manifest at the same WPT pin, a patch digest and paired lifecycle tests. Its dedicated checkout requires `--harness servoprocess`; the default remains the pristine pinned runner. It is not an engine stage and gives no support-score credit.
 
 ## Check rooting

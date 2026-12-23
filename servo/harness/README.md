@@ -40,3 +40,22 @@ The opt-in path checks the WPT revision, exact staged tree, absence of other cha
 In the interrupted 6,379-URL focused run, the original fifth browser process never completed the 300-second TCP readiness wait. This happened before it received a test. The runner requested forced cleanup, but the Servo adapter returned after an HTTP connection failure while the process still existed. The next startup replaced its handle and reused the occupied port. Five replacement processes then failed to bind. Those failures belong to one startup cascade; they are not five independent engine regressions.
 
 The report retained 5,694 completed URLs and zero CRASH results, leaving 685 URLs to resume. The orphan's sample showed idle dispatcher and script threads; it did not establish why initial TCP readiness failed. This fix addresses process ownership and cleanup, not that unproven cause. When the pinned WPT adapter incorporates equivalent cleanup, drop the patch after replaying these same lifecycle tests.
+
+## HTTP/2 uploads that stall
+
+`h2flow.patch` fixes WPT's test server, not Servo. An HTTP/2 client may send 65,535 bytes on a stream, and on a whole connection, until the server sends a `WINDOW_UPDATE`. WPT's server never sends one. A page that uploads more than that times out, and so can a later page that shares its connection. The patch hands the space back, keeps request bodies in a temporary file and turns off the TCP delay that held the small window updates back.
+
+It has its own [manifest](h2flow.json) at the same WPT pin. It changes `tools/wptserve/wptserve/server.py` and adds two tests to `tools/wptserve/tests/functional/test_server.py`. No test page changes. WPT's [BSD license](LICENSE.wpt) applies.
+
+On 219 pages, mostly the `?wpt_flags=h2` ones, a Linux build of the series through stage 1031 with the pending WebSockets over HTTP/2 entries passed 150 on the unmodified server and 182 on the patched one. Timeouts fell from 31 to none, and no page or assertion was lost. Two runs on each server gave the same counts.
+
+```sh
+wpt=.runs/servo-wpt-tests
+python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
+"$python" scripts/servo_wpt.py --out .runs/servo-pair --wpt "$wpt" --harness h2flow \
+  --stage selectors --urls .runs/servo-pair/urls.txt --report .runs/servo-pair/selectors.json
+```
+
+`--test` runs the two new tests, which need `httpx[http2]`. With `--through base`, which adds only the tests, both time out.
+
+Use it for both sides of a comparison. Reports record the harness, and `servo_results.py` and `servo_full.py` refuse to mix them. Pages gained by changing the server aren't engine gains. Drop the patch when the WPT pin includes a fix.

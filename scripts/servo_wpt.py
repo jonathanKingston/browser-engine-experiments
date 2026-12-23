@@ -16,8 +16,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="replay_servo.py directory")
     parser.add_argument("--wpt", type=Path, required=True, help="full clean WPT checkout")
-    parser.add_argument("--harness", choices=["servoprocess"],
-                        help="opt in to the separately pinned Servo runner cleanup")
+    parser.add_argument("--harness", choices=["servoprocess", "h2flow"],
+                        help="opt in to a separately pinned WPT runner or server patch")
     parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])],
                         required=True)
     parser.add_argument("--report", type=Path, required=True)
@@ -30,7 +30,7 @@ def main():
     out = args.out.resolve()
     if args.harness:
         from replay_servo_harness import check_harness
-        wpt = check_harness(args.wpt.resolve(), PINS["wpt"])
+        wpt = check_harness(args.wpt.resolve(), PINS["wpt"], args.harness)
     else:
         wpt = check_wpt(args.wpt.resolve(), PINS["wpt"], full=True)
     engine = out / "servo"
@@ -83,6 +83,8 @@ def main():
         # wptrunner reads the revision from the current directory, which is Servo's.
         info = run_info(*args, **kwargs)
         info["revision"] = PINS["wpt"]
+        if args.harness:
+            info["harness"] = args.harness
         return info
 
     wpttest.get_run_info = pinned_run_info
