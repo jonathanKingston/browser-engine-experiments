@@ -1,0 +1,1 @@
+**Cache fonts per `@font-face` rule.** Rules that share a URL also shared a font, so each could get the `font-feature-settings`, family name or metrics of the other, depending on which loaded first. Drop when upstream Servo keeps them apart.

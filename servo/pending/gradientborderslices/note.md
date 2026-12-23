@@ -1,0 +1,1 @@
+**Size gradient border images from their slices.** With `border-image-width: auto`, other engines use the slices even for a gradient or color. CSS Backgrounds asks for the border width, so `compat_border_image_auto_width_enabled` turns this off. Drop when upstream Servo does the same, or the specification is followed elsewhere.
