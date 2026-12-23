@@ -525,6 +525,40 @@ def popup_on_another_site(browser):
     return result
 
 
+FRAME_ON = """
+    const frame = window.frame = document.createElement("iframe");
+    const ready = new Promise(resolve => addEventListener("message", resolve, {once: true}));
+    const loaded = new Promise(resolve => frame.onload = () => resolve(true));
+    frame.name = "inner";
+    frame.src = args[0] + "/frame";
+    document.body.append(frame);
+    await ready;
+    return Promise.race([loaded, wait(() => false)]);"""
+ASK = """
+    const {port1, port2} = new MessageChannel();
+    const reply = new Promise(resolve => port1.onmessage = ({data}) => resolve(data));
+    frame.contentWindow.postMessage({name: args[0], value: args[1] || new ArrayBuffer(70 << 20)}, "*", [port2]);
+    return Promise.race([reply, wait(() => false, 10000)]);"""
+
+
+@case({"load": True, "70 MiB": 0, "found by name": True, "parent goes on": "value",
+       "load again": True, "message again": "t"})
+def frame_whose_process_ends(browser):
+    tab = browser.tab()
+    before = browser.content_processes()
+    result = {"load": browser.js(tab, FRAME_ON, browser.origins[1]),
+              "70 MiB": browser.js(tab, ASK, "buffer"),
+              "found by name": browser.js(tab, "return open('', 'inner') === frame.contentWindow")}
+    for pid in browser.content_processes() - before:
+        os.kill(pid, signal.SIGKILL)
+    time.sleep(0.5)
+    result["parent goes on"] = browser.js(tab, "localStorage.key = 'value'; return localStorage.key")
+    browser.js(tab, "frame.remove()")
+    result["load again"] = browser.js(tab, FRAME_ON, browser.origins[1])
+    result["message again"] = browser.js(tab, ASK, "text", "t")
+    return result
+
+
 @case({"back": ["/page?1", "kept"], "forward": "/page?2", "length": 3})
 def history_across_sites(browser):
     tab = browser.tab(0, "/page?1")
