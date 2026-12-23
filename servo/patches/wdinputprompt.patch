@@ -1,0 +1,285 @@
+Subject: [PATCH] servo: Return from input commands when an event handler opens a dialog
+
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 4e4f48735c03634efc12c8692fcad78efd24b76f..eda6a380f05f2fa1df310b9e1a5400eaeec1a137 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -1965,7 +1965,8 @@ pub(crate) fn handle_element_clear(
+                 clear_a_resettable_element(cx, &element)
+             }),
+         )
+-        .unwrap();
++        // The command returns early if an event handler opens a dialog.
++        .unwrap_or_else(|error| debug!("Could not send WebDriver response: {error}"));
+ }
+ 
+ fn get_option_parent(node: &Node) -> Option<DomRoot<Element>> {
+@@ -2102,7 +2103,8 @@ pub(crate) fn handle_element_click(
+                 }
+             }),
+         )
+-        .unwrap();
++        // The command returns early if an event handler opens a dialog.
++        .unwrap_or_else(|error| debug!("Could not send WebDriver response: {error}"));
+ }
+ 
+ /// <https://w3c.github.io/webdriver/#dfn-in-view>
+diff --git a/components/webdriver_server/actions.rs b/components/webdriver_server/actions.rs
+index 0935f891911dcf7f5951713922e1e15cc55bce80..ec966f438ccd728bb68e656c6ae2bffcdb20ebea 100644
+--- a/components/webdriver_server/actions.rs
++++ b/components/webdriver_server/actions.rs
+@@ -6,6 +6,7 @@ use std::collections::HashMap;
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 
++use crossbeam_channel::RecvTimeoutError;
+ use embedder_traits::{
+     InputEvent, KeyboardEvent, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, TouchEvent,
+     TouchEventType, TouchId, TouchPointerType, WebDriverCommandMsg, WebDriverScriptCommand,
+@@ -28,7 +29,7 @@ use webdriver::actions::{
+ };
+ use webdriver::error::{ErrorStatus, WebDriverError};
+ 
+-use crate::timeout::RENDERING_TIMEOUT;
++use crate::timeout::{RENDERING_TIMEOUT, USER_PROMPT_INTERVAL};
+ use crate::{
+     Handler, MAXIMUM_SAFE_INTEGER, VerifyBrowsingContextIsOpen, WebElement,
+     wait_for_oneshot_response,
+@@ -352,11 +353,22 @@ impl Handler {
+         }
+     }
+ 
++    /// Wait until the pending input events have been handled. An event handler that opens a
++    /// dialog doesn't return until a later command closes that, so stop waiting and return an
++    /// error with [`ErrorStatus::UnexpectedAlertOpen`] in that case.
+     fn wait_for_input_event_handled(&mut self) -> Result<(), ErrorStatus> {
+         let pending_receivers = std::mem::take(&mut self.pending_input_event_receivers);
++        let webview_id = self.verified_webview_id();
+ 
+         for receiver in pending_receivers {
+-            let _ = receiver.recv();
++            while let Err(RecvTimeoutError::Timeout) = receiver.recv_timeout(USER_PROMPT_INTERVAL) {
++                if self
++                    .is_blocked_by_user_prompt(webview_id)
++                    .map_err(|error| error.error)?
++                {
++                    return Err(ErrorStatus::UnexpectedAlertOpen);
++                }
++            }
+         }
+ 
+         Ok(())
+@@ -1064,6 +1076,12 @@ impl Handler {
+         {
+             self.verify_browsing_context_is_open(browsing_context_id)
+                 .map_err(|error| error.error)?;
++            if self
++                .is_blocked_by_user_prompt(self.verified_webview_id())
++                .map_err(|error| error.error)?
++            {
++                break;
++            }
+             if start.elapsed() >= RENDERING_TIMEOUT {
+                 warn!("Sending input to {browsing_context_id}, which has not been rendered.");
+                 break;
+@@ -1075,7 +1093,7 @@ impl Handler {
+ 
+     /// Hit tests choose the frame that receives an event from the last rendered display lists.
+     /// Wait for those to include all changes that were made before the input, in any document of
+-    /// the `WebView`. Give up after [`RENDERING_TIMEOUT`].
++    /// the `WebView`. Give up after [`RENDERING_TIMEOUT`], or if a user prompt blocks the page.
+     fn wait_until_changes_are_rendered(&self) {
+         let start = Instant::now();
+         let webview_id = self.verified_webview_id();
+@@ -1091,9 +1109,14 @@ impl Handler {
+ 
+         let mut epochs = Vec::new();
+         loop {
+-            match receiver.try_recv_timeout(RENDERING_TIMEOUT.saturating_sub(start.elapsed())) {
++            match receiver.try_recv_timeout(USER_PROMPT_INTERVAL) {
+                 Ok(epoch) => epochs.push(epoch),
+                 Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => break,
++                Err(TryReceiveError::Empty) if start.elapsed() < RENDERING_TIMEOUT => {
++                    if self.is_blocked_by_user_prompt(webview_id).unwrap_or(true) {
++                        return;
++                    }
++                },
+                 Err(_) => {
+                     warn!("Sending input before all documents have been rendered.");
+                     return;
+diff --git a/components/webdriver_server/lib.rs b/components/webdriver_server/lib.rs
+index d3d0a8f823a3be6f74abbef108bf542f001b1411..ecb9f34e6fc8fcf5af2b76abebb0e65085fc355a 100644
+--- a/components/webdriver_server/lib.rs
++++ b/components/webdriver_server/lib.rs
+@@ -2077,7 +2077,8 @@ impl Handler {
+ 
+         // Step 6. Dispatch actions with current browsing context
+         match self.dispatch_actions(actions_by_tick, browsing_context) {
+-            Ok(_) => Ok(WebDriverResponse::Void),
++            // If an action opened a user prompt, leave that to the next command.
++            Ok(_) | Err(ErrorStatus::UnexpectedAlertOpen) => Ok(WebDriverResponse::Void),
+             Err(error) => Err(WebDriverError::new(error, "")),
+         }
+     }
+@@ -2098,7 +2099,7 @@ impl Handler {
+         // only one command can run at a time, so this will never block."
+ 
+         // Step 6. Let undo actions be input cancel list in reverse order.
+-        let undo_actions = self
++        let undo_actions: Vec<_> = self
+             .session_mut()?
+             .input_cancel_list
+             .drain(..)
+@@ -2106,8 +2107,17 @@ impl Handler {
+             .map(|(id, action_item)| Vec::from([(id, action_item)]))
+             .collect();
+         // Step 7. Dispatch undo actions with current browsing context.
+-        if let Err(err) = self.dispatch_actions(undo_actions, browsing_context_id) {
+-            return Err(WebDriverError::new(err, "Failed to dispatch undo actions"));
++        for undo_action in undo_actions {
++            match self.dispatch_actions(vec![undo_action], browsing_context_id) {
++                // Release the other inputs even if one of them opened a user prompt.
++                Ok(_) | Err(ErrorStatus::UnexpectedAlertOpen) => {},
++                Err(error) => {
++                    return Err(WebDriverError::new(
++                        error,
++                        "Failed to dispatch undo actions",
++                    ));
++                },
++            }
+         }
+ 
+         // Step 8. Reset the input state of session's current top-level browsing context.
+@@ -2272,7 +2282,7 @@ impl Handler {
+ 
+         // File input and non-typeable form control should have
+         // been handled in `webdriver_handler.rs`.
+-        if !wait_for_ipc_response_flatten(receiver)? {
++        if self.wait_for_response_or_user_prompt(receiver)? != Some(true) {
+             return Ok(WebDriverResponse::Void);
+         }
+ 
+@@ -2302,10 +2312,13 @@ impl Handler {
+                     };
+                     let actions =
+                         vec![(id.clone(), ActionItem::Key(KeyActionItem::Key(key_action)))];
+-                    if let Err(e) =
+-                        self.dispatch_a_list_of_actions(actions, self.browsing_context_id()?)
+-                    {
+-                        error!("handle_element_send_keys: dispatch_actions failed: {:?}", e);
++                    match self.dispatch_a_list_of_actions(actions, self.browsing_context_id()?) {
++                        Ok(_) => {},
++                        // The page can't handle more keys until the user prompt is closed.
++                        Err(ErrorStatus::UnexpectedAlertOpen) => break,
++                        Err(e) => {
++                            error!("handle_element_send_keys: dispatch_actions failed: {:?}", e);
++                        },
+                     }
+                 },
+                 DispatchStringEvent::Composition(event) => {
+@@ -2359,7 +2372,7 @@ impl Handler {
+         let cmd = WebDriverScriptCommand::ElementClear(element.to_string(), sender);
+         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+ 
+-        wait_for_ipc_response_flatten(receiver)?;
++        self.wait_for_response_or_user_prompt(receiver)?;
+         Ok(WebDriverResponse::Void)
+     }
+ 
+@@ -2379,7 +2392,7 @@ impl Handler {
+         let cmd = WebDriverScriptCommand::ElementClick(element.to_string(), sender);
+         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+ 
+-        match wait_for_ipc_response_flatten(receiver)? {
++        match self.wait_for_response_or_user_prompt(receiver)?.flatten() {
+             Some(element_id) => {
+                 self.perform_element_click(element_id)?;
+ 
+@@ -2464,8 +2477,9 @@ impl Handler {
+         ];
+ 
+         // Step 8.16. Dispatch a list of actions with session's current browsing context
+-        if let Err(e) = self.dispatch_a_list_of_actions(actions, self.browsing_context_id()?) {
+-            error!("handle_element_click: dispatch_actions failed: {:?}", e);
++        match self.dispatch_a_list_of_actions(actions, self.browsing_context_id()?) {
++            Ok(_) | Err(ErrorStatus::UnexpectedAlertOpen) => {},
++            Err(e) => error!("handle_element_click: dispatch_actions failed: {:?}", e),
+         }
+ 
+         // Step 8.17 Remove an input source with input state and input id.
+diff --git a/components/webdriver_server/timeout.rs b/components/webdriver_server/timeout.rs
+index 5efeeaf8c4f4fa448d43712f5b82fe7bfb433f69..4bb93e09be15486c6ddeb28639d55c12fbe8ad5e 100644
+--- a/components/webdriver_server/timeout.rs
++++ b/components/webdriver_server/timeout.rs
+@@ -27,6 +27,9 @@ pub(crate) const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+ /// How long to wait for a browsing context to be rendered before sending it pointer input.
+ pub(crate) const RENDERING_TIMEOUT: Duration = Duration::from_secs(5);
+ 
++/// How often to check for a user prompt that blocks the page while waiting for the page.
++pub(crate) const USER_PROMPT_INTERVAL: Duration = Duration::from_millis(16);
++
+ /// <https://w3c.github.io/webdriver/#dfn-timeouts-configuration>
+ /// A `None` timeout means waiting indefinitely.
+ pub(crate) struct TimeoutsConfiguration {
+diff --git a/components/webdriver_server/user_prompt.rs b/components/webdriver_server/user_prompt.rs
+index e373e2840a02981dea23f16b2aeb93c458c3fd7f..96576b9f0066fb75946dcf6ce235cee5485916ca 100644
+--- a/components/webdriver_server/user_prompt.rs
++++ b/components/webdriver_server/user_prompt.rs
+@@ -6,12 +6,14 @@ use std::borrow::Cow;
+ use std::collections::{BTreeMap, HashMap};
+ 
+ use embedder_traits::{WebDriverCommandMsg, WebDriverUserPrompt, WebDriverUserPromptAction};
++use serde::{Deserialize, Serialize};
+ use serde_json::{Map, Value};
+-use servo_base::generic_channel;
++use servo_base::generic_channel::{self, GenericReceiver, TryReceiveError};
+ use servo_base::id::WebViewId;
+ use webdriver::error::{ErrorStatus, WebDriverError, WebDriverResult};
+ use webdriver::response::{ValueResponse, WebDriverResponse};
+ 
++use crate::timeout::USER_PROMPT_INTERVAL;
+ use crate::{Handler, wait_for_oneshot_response};
+ 
+ const KNOWN_PROMPT_HANDLERS: [&str; 5] = [
+@@ -350,4 +352,41 @@ impl Handler {
+         self.send_message_to_embedder(WebDriverCommandMsg::CurrentUserPrompt(webview_id, sender))?;
+         wait_for_oneshot_response(receiver)
+     }
++
++    /// Whether a dialog is open that blocks the page until a command closes it. Pages keep
++    /// running while a file picker is open.
++    pub(crate) fn is_blocked_by_user_prompt(&self, webview_id: WebViewId) -> WebDriverResult<bool> {
++        Ok(self
++            .current_user_prompt(webview_id)?
++            .is_some_and(|prompt| prompt != WebDriverUserPrompt::File))
++    }
++
++    /// Wait for a response from a page that may run event handlers first. Return `None` if one of
++    /// them opens a user prompt, because the page can't respond until a later command closes that.
++    pub(crate) fn wait_for_response_or_user_prompt<T>(
++        &self,
++        receiver: GenericReceiver<Result<T, ErrorStatus>>,
++    ) -> WebDriverResult<Option<T>>
++    where
++        T: for<'de> Deserialize<'de> + Serialize,
++    {
++        let webview_id = self.webview_id()?;
++        loop {
++            match receiver.try_recv_timeout(USER_PROMPT_INTERVAL) {
++                Ok(response) => {
++                    return response
++                        .map(Some)
++                        .map_err(|error| WebDriverError::new(error, ""));
++                },
++                Err(TryReceiveError::Empty) => {
++                    if self.is_blocked_by_user_prompt(webview_id)? {
++                        return Ok(None);
++                    }
++                },
++                Err(TryReceiveError::ReceiveError(_)) => {
++                    return Err(WebDriverError::new(ErrorStatus::NoSuchWindow, ""));
++                },
++            }
++        }
++    }
+ }

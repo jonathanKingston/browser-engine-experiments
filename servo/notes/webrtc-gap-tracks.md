@@ -1,9 +1,9 @@
 # WebRTC tracks and transceivers: what is missing
 
-An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. Nothing here is implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
+An investigation of the `webrtc/` pages that fail with WebRTC on because tracks and transceivers are missing. [Step 1](#step-1-transceivers) of the plan is a pending entry, and the rest is not implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
 
 * Most of the gap needs no media. Of 180 pages, 100 only need the JavaScript objects and session descriptions, 29 also need a connection, and 45 need RTP to flow. The other 6 need something else.
-* `dom_webrtc_transceiver_enabled` should stay off. It exposes a stub that is not connected to anything.
+* `dom_webrtc_transceiver_enabled` should stay off. Without step 1 it exposes a stub that is not connected to anything, and with it no media flows yet.
 * `rtc` 0.21.4 can carry RTP, but its offers and answers do not follow the specification closely enough for these pages. We would have to write that layer ourselves.
 * **Recommendation:** use libwebrtc for tracks and media, if a prebuilt C++ library is acceptable. Otherwise keep `rtc` for the transport and write the negotiation layer in Servo. [The choice](#rtc-or-libwebrtc) comes before the first patch.
 * The smallest useful first patch is `addTransceiver`, the objects it returns and their media sections. At most 35 pages depend on nothing else.
@@ -143,6 +143,80 @@ Pages are the ones left after the earlier steps, and an upper limit: each also h
 
 Steps 1 to 3 have at most 86 pages, of which Firefox or Safari passes 80.
 
+## Step 1: transceivers
+
+`rtctransceivers` carries out step 1 on [the libwebrtc backend](webrtc-libwebrtc.md). It replaces the stub behind `dom_webrtc_transceiver_enabled`, which stays off, and needs the `libwebrtc` feature. The same 430 pages after stage 1289, on Linux x86_64 with the dummy media backend and four processes, with [the saved comparison](../results/controls/rtctransceivers-libwebrtc.json.gz) of the first and last rows:
+
+| Build with libwebrtc | Preference | Pages | Assertions | Timeouts |
+| --- | --- | ---: | ---: | ---: |
+| `rtclibtransports` | Off | 103 | 1,591 / 3,577 | 16 |
+| `rtclibtransports`, the stub | On | 114 | 1,654 / 3,577 | 41 |
+| `rtctransceivers` | Off | 102 | 1,591 / 3,577 | 12 |
+| `rtctransceivers` | On | 142 | 1,903 / 3,577 | 17 |
+
+* **Gained:** 39 pages, and none is lost or crashes. 29 are among the 35 of step 1, where 22 to 28 were expected. Seven belong to later steps, and three were not listed.
+* **Lost:** six assertions that a `TypeError` is thrown for wrong `sendEncodings`. They passed because the method was missing. Step 3 checks the encodings.
+* **Off:** the difference is `enumerateDevices-with-navigation.https.html`, which passes in some runs only and has no connection.
+* **Rebased since:** the entry now follows `rtcdtlsrole`, at the end of the series after stage 1299. With the preference on, that build passes 144 pages. The two more are `protocol/dtls-setup.https.html` and `webrtc-priority/RTCPeerConnection-ondatachannel.html`, which the entries before it are for.
+* **Added lines:** 1,728, of which 187 are tests.
+
+The default build, with `rtc` and the preference off, passes the same 101 pages and 1,582 assertions before and after. It grows by 0.1 MB.
+
+What to know:
+
+* **Who does what.** Script owns the objects and decides when negotiation is needed. libwebrtc matches transceivers with media sections and reports the state of all of them with each description. Script changes the objects in the same task as the descriptions, so a page never sees one without the other.
+* **The preference needs libwebrtc.** With `rtc`, `addTransceiver()` returns an object that is never negotiated, and `negotiationneeded` fires again after each answer.
+* **Codecs.** Descriptions offer Opus, G.722, PCMU, PCMA, VP8, VP9 and AV1, although nothing is encoded. H.264 is left out until its licence is settled, and `protocol/codecs-subsequent-offer.https.html` needs it. The binary of the measured build grows from 253.4 MB to 263.1 MB. The default build has no codecs.
+* **Tracks.** Remote tracks stay muted. `addTransceiver()` accepts a local track and `sender.track` returns it, but it is not sent.
+* **Stopping before an offer.** A transceiver that is stopped before it was in any description stays in the list, and `negotiationneeded` fires after every answer. The specification says so. A page that always answers the event with an offer would not stop.
+
+Four step 1 pages, besides the one for H.264, still fail:
+
+| Page | Missing |
+| --- | --- |
+| `RTCConfiguration-bundlePolicy.html` | The policy does not reach libwebrtc. Its `balanced` also gathers for a second audio section. This belongs with the transports of step 4. |
+| `RTCPeerConnection-description-candidate-replaced.https.html` | A candidate should replace the description object. Ours changes it, with data channels too. |
+| `RTCPeerConnection-setRemoteDescription-offer.html?rest` | libwebrtc calls a repeated `msid` a syntax error, so the page gets an `RTCError` and not an `OperationError`. |
+| `protocol/missing-fields.html` | `addTrack()`. It passes with [step 2](#step-2-local-tracks). |
+
+`RTCDataChannel-send.html` needs no transceivers after all. It sends a message longer than `maxMessageSize`.
+
+`components/webrtc` has six new tests, for libwebrtc only: states after an offer and an answer, a new direction, stopping and reusing a section, rollback, a connection without data, and unknown ids. Outside WPT, a page tried 60 transceivers, wrong kinds and directions, stream ids that are 100,000 characters long, contain spaces or are not ASCII, and closing the connection inside events.
+
+## Step 2: local tracks
+
+`rtclocaltracks` adds `addTrack()`, `removeTrack()`, `replaceTrack()`, `setStreams()` and the options `offerToReceiveAudio` and `offerToReceiveVideo`. `canvas.captureStream()` was there already. The members that `MediaStreamTrack` lacks come with the media capture work. The same 430 pages after stage 1299, on libwebrtc with the preference on, with [the saved comparison](../results/controls/rtclocaltracks-libwebrtc.json.gz):
+
+| Build with libwebrtc | Pages | Assertions | Timeouts |
+| --- | ---: | ---: | ---: |
+| `rtctransceivers` | 144 | 1,907 / 3,577 | 17 |
+| `rtclocaltracks` | 166 | 2,246 / 3,933 | 41 |
+
+* **Gained:** 22 pages, and none is lost or crashes. Of the 24 pages of step 2, 19 pass now, where 15 to 20 were expected. A second run had the same totals.
+* **Timeouts:** 24 more pages time out. They stopped at `addTrack()` before, and now wait for media or for what later steps add.
+* **Lost:** three assertions, in `RTCPeerConnection-getStats.https.html?interop-2026` and `protocol/bundle.https.html?rest`. Both pages now time out in an earlier test, so these do not run.
+* **Added lines:** 763, of which 79 are tests.
+
+The default build, with `rtc` and the preference off, passes 102 pages and 1,584 assertions. Before step 1 and the entries that `rtctransceivers` now follows, those were 101 and 1,582. The one page more is `webrtc-priority/RTCPeerConnection-ondatachannel.html`, which `rtcpriority` is for.
+
+What to know:
+
+* **Nothing is sent yet.** libwebrtc gets a silent audio track or a video track without frames in place of each local track, because its negotiation treats a sender without a track as unused. Step 5 has to pass on the content. `replaceTrack()` accepts any track of the right kind, whatever was negotiated.
+* **Offers use added tracks.** Only a transceiver from `addTrack()` can answer for a section of a remote offer. libwebrtc knows which ones are, so `addTrack()` is a command of its own in the backend.
+* **`addTrack()` during `setRemoteDescription(offer)`** adds a second transceiver, where the specification uses one. libwebrtc has matched the offer before it hears of the track. One assertion of `RTCPeerConnection-addTrack.https.html` checks this.
+
+Five step 2 pages still fail:
+
+| Page | Missing |
+| --- | --- |
+| `RTCPeerConnection-setRemoteDescription-simulcast.https.html` | libwebrtc does not use an existing transceiver for a simulcast offer. |
+| `legacy/RTCRtpTransceiver-with-OfferToReceive-options.optional.https.html` | `RTCRtpTransceiver.stopped`, which is no longer in the specification. |
+| `legacy/onaddstream.https.html` | The `addstream` event, which is no longer in the specification. |
+| `protocol/ice-state.https.html` | The `disconnected` state, from step 4. |
+| `receiver-track-live.https.html` | Media, from step 5. |
+
+`components/webrtc` has four new tests, for libwebrtc only: a remote offer that uses an added track, a track on an existing transceiver, rollback, and changed streams. Outside WPT, a page tried 100 tracks, 200 streams, senders of another connection, tracks of the wrong kind, closing the connection during `replaceTrack()`, and a sender whose frame is gone.
+
 ## What the later areas need
 
 The same three Chromium runs over the failing pages. Many do not pass in Chromium here, so these splits are weaker.
@@ -164,7 +238,7 @@ The same three Chromium runs over the failing pages. Many do not pass in Chromiu
 
 ## Risks and gaps in this note
 
-* libwebrtc was not built into Servo for this. Step 0 should stop and report if it falls short of the 49 page passes and 1,019 assertion passes that `rtc` has on the 430 pages of the data channel work.
+* [Step 0 has since been built](webrtc-libwebrtc.md) and measured. It passes 59 of the 430 pages of the data channel work, and `rtc` passes 49. The later steps are still estimates.
 * Real tracks make the open `getUserMedia` problem worse: it does not ask for permission. Fix that before using a build with real devices.
 * Exposing `addTrack` makes more pages wait for events, as the preference run shows. Watch the test time.
 * Everything was run on Linux x86_64. The runs shared four processors with a Servo build, except for the Servo runs, which only shared them with each other.

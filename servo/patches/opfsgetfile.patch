@@ -1,0 +1,813 @@
+Subject: [PATCH] servo: Add FileSystemFileHandle.getFile()
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ecabffbdbce9f349fef49ec7c551458d1174a666..c14947ee1f33f8616843fec4de818110339310e2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10508,6 +10508,7 @@ dependencies = [
+  "malloc_size_of_derive",
+  "serde",
+  "servo-base",
++ "servo-embedder-traits",
+  "servo-malloc-size-of",
+  "servo-net-traits",
+  "servo-profile-traits",
+diff --git a/components/net/filemanager_thread.rs b/components/net/filemanager_thread.rs
+index 92b6cca76c1cd21cedf1cdaffcd622be2600b6d7..f9db98cca06d02da82dc26b948f4c80e2fe46c50 100644
+--- a/components/net/filemanager_thread.rs
++++ b/components/net/filemanager_thread.rs
+@@ -16,7 +16,7 @@ use http::header::{CONTENT_TYPE, HeaderValue};
+ use log::warn;
+ use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
+ use net_traits::filemanager_thread::{
+-    FileManagerResult, FileManagerThreadError, FileManagerThreadMsg, FileTokenCheck,
++    FileManagerResult, FileManagerThreadError, FileManagerThreadMsg, FileRegistry, FileTokenCheck,
+     GetTokenForFileReply, ReadFileProgress, RelativePos,
+ };
+ use net_traits::response::{Response, ResponseBody};
+@@ -61,6 +61,8 @@ struct FileStoreEntry {
+ #[derive(Clone)]
+ struct FileMetaData {
+     path: PathBuf,
++    /// The name that script sees, which is not always the one on disk.
++    name: PathBuf,
+     size: u64,
+ }
+ 
+@@ -83,6 +85,18 @@ pub struct FileManager {
+     blob_token_communicator: Arc<Mutex<BlobTokenCommunicator>>,
+ }
+ 
++impl FileRegistry for FileManager {
++    fn register_file(
++        &self,
++        path: PathBuf,
++        name: String,
++        origin: ImmutableOrigin,
++    ) -> FileManagerResult<SelectedFile> {
++        self.store
++            .create_named_entry(&path, PathBuf::from(name), origin, None)
++    }
++}
++
+ impl FileManager {
+     pub fn new(
+         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+@@ -631,6 +645,21 @@ impl FileManagerStore {
+         file_path: &Path,
+         origin: ImmutableOrigin,
+         relative_path: Option<String>,
++    ) -> Result<SelectedFile, FileManagerThreadError> {
++        let file_name = file_path
++            .file_name()
++            .ok_or(FileManagerThreadError::FileSystemError(
++                "Invalid filepath".to_string(),
++            ))?;
++        self.create_named_entry(file_path, PathBuf::from(file_name), origin, relative_path)
++    }
++
++    fn create_named_entry(
++        &self,
++        file_path: &Path,
++        name: PathBuf,
++        origin: ImmutableOrigin,
++        relative_path: Option<String>,
+     ) -> Result<SelectedFile, FileManagerThreadError> {
+         use net_traits::filemanager_thread::FileManagerThreadError::FileSystemError;
+ 
+@@ -641,12 +670,10 @@ impl FileManagerStore {
+             .modified()
+             .map_err(|e| FileSystemError(e.to_string()))?;
+         let file_size = metadata.len();
+-        let file_name = file_path
+-            .file_name()
+-            .ok_or(FileSystemError("Invalid filepath".to_string()))?;
+ 
+         let file_impl = FileImpl::MetaDataOnly(FileMetaData {
+             path: file_path.to_path_buf(),
++            name: name.clone(),
+             size: file_size,
+         });
+ 
+@@ -664,15 +691,14 @@ impl FileManagerStore {
+             },
+         );
+ 
+-        let filename_path = Path::new(file_name);
+-        let type_string = match mime_guess::from_path(filename_path).first() {
++        let type_string = match mime_guess::from_path(&name).first() {
+             Some(x) => format!("{}", x),
+             None => String::new(),
+         };
+ 
+         Ok(SelectedFile {
+             id,
+-            filename: filename_path.to_path_buf(),
++            filename: name,
+             modified,
+             size: file_size,
+             type_string,
+@@ -711,13 +737,9 @@ impl FileManagerStore {
+                         create_entry is called.
+                 */
+ 
+-                let opt_filename = metadata
+-                    .path
+-                    .file_name()
+-                    .and_then(|osstr| osstr.to_str())
+-                    .map(|s| s.to_string());
++                let opt_filename = metadata.name.to_str().map(|s| s.to_string());
+ 
+-                let mime = mime_guess::from_path(&metadata.path).first();
++                let mime = mime_guess::from_path(&metadata.name).first();
+                 let range = rel_pos.to_abs_range(metadata.size as usize);
+ 
+                 let mut file = tokio::fs::File::open(&metadata.path)
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index 016c2a87db0f5ffe04ba432e08e552a896107ded..9afa29d01b15f51cfb10386c819bb9d7f78cb402 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -18,7 +18,7 @@ use hyper_serde::Serde;
+ use log::{debug, trace};
+ use malloc_size_of_derive::MallocSizeOf;
+ use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
+-use net_traits::filemanager_thread::FileTokenCheck;
++use net_traits::filemanager_thread::{FileRegistry, FileTokenCheck};
+ use net_traits::pub_domains::public_suffix_list_size_of;
+ use net_traits::request::{
+     BackpressureMode, Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId,
+@@ -101,6 +101,7 @@ pub fn new_resource_threads(
+     ResourceThreads,
+     ResourceThreads,
+     CoreResourceThread,
++    Arc<dyn FileRegistry>,
+     Box<dyn AsyncRuntime>,
+ ) {
+     // Initialize the async runtime, and get a handle to it for use in clean shutdown.
+@@ -114,21 +115,23 @@ pub fn new_resource_threads(
+         })
+         .unwrap_or_default();
+ 
+-    let (public_core, private_core, service_worker_managers) = new_core_resource_thread(
+-        devtools_sender,
+-        time_profiler_chan,
+-        mem_profiler_chan,
+-        embedder_proxy,
+-        storage_directory,
+-        cache_directory,
+-        ca_certificates,
+-        ignore_certificate_errors,
+-        protocols,
+-    );
++    let (public_core, private_core, service_worker_managers, file_registry) =
++        new_core_resource_thread(
++            devtools_sender,
++            time_profiler_chan,
++            mem_profiler_chan,
++            embedder_proxy,
++            storage_directory,
++            cache_directory,
++            ca_certificates,
++            ignore_certificate_errors,
++            protocols,
++        );
+     (
+         ResourceThreads::new(public_core),
+         ResourceThreads::new(private_core),
+         service_worker_managers,
++        file_registry,
+         async_runtime,
+     )
+ }
+@@ -148,7 +151,12 @@ pub fn new_core_resource_thread(
+     ca_certificates: CACertificates<'static>,
+     ignore_certificate_errors: bool,
+     protocols: Arc<ProtocolRegistry>,
+-) -> (CoreResourceThread, CoreResourceThread, CoreResourceThread) {
++) -> (
++    CoreResourceThread,
++    CoreResourceThread,
++    CoreResourceThread,
++    Arc<dyn FileRegistry>,
++) {
+     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
+     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
+     let (service_worker_sender, service_worker_receiver) = generic_channel::channel().unwrap();
+@@ -160,6 +168,8 @@ pub fn new_core_resource_thread(
+         revoke_sender,
+         refresh_token_sender: refresh_sender,
+     }));
++    let filemanager = FileManager::new(embedder_proxy.clone(), blob_token_communicator);
++    let file_registry = Arc::new(filemanager.clone());
+     thread::Builder::new()
+         .name("ResourceManager".to_owned())
+         .spawn(move || {
+@@ -169,7 +179,7 @@ pub fn new_core_resource_thread(
+                 embedder_proxy.clone(),
+                 ca_certificates.clone(),
+                 ignore_certificate_errors,
+-                blob_token_communicator,
++                filemanager,
+             );
+ 
+             let mut channel_manager = ResourceChannelManager {
+@@ -201,7 +211,12 @@ pub fn new_core_resource_thread(
+             );
+         })
+         .expect("Thread spawning failed");
+-    (public_setup_chan, private_setup_chan, service_worker_sender)
++    (
++        public_setup_chan,
++        private_setup_chan,
++        service_worker_sender,
++        file_registry,
++    )
+ }
+ 
+ struct ResourceChannelManager {
+@@ -824,11 +839,11 @@ impl CoreResourceManager {
+         embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+         ca_certificates: CACertificates<'static>,
+         ignore_certificate_errors: bool,
+-        blob_token_communicator: Arc<Mutex<BlobTokenCommunicator>>,
++        filemanager: FileManager,
+     ) -> CoreResourceManager {
+         CoreResourceManager {
+             devtools_sender,
+-            filemanager: FileManager::new(embedder_proxy.clone(), blob_token_communicator),
++            filemanager,
+             request_interceptor: RequestInterceptor::new(embedder_proxy),
+             ca_certificates,
+             ignore_certificate_errors,
+diff --git a/components/net/tests/resource_thread.rs b/components/net/tests/resource_thread.rs
+index 1fad471c4aa667d98f2a1a009a9580d220f892ac..869f1e2b4fd45acdee9e84818bde1a018340bc71 100644
+--- a/components/net/tests/resource_thread.rs
++++ b/components/net/tests/resource_thread.rs
+@@ -37,7 +37,7 @@ fn test_exit() {
+     let (mtx, _mrx) = generic_channel::channel().unwrap();
+     let (sender, receiver) = generic_channel::oneshot().unwrap();
+     let temporary_directory = TempDir::new().unwrap();
+-    let (resource_thread, _private_resource_thread, _) = new_core_resource_thread(
++    let (resource_thread, _private_resource_thread, _, _) = new_core_resource_thread(
+         None,
+         ProfilerChan(Some(tx)),
+         MemProfilerChan(mtx),
+@@ -202,7 +202,7 @@ fn test_backpressure_end_to_end() {
+     let temporary_directory = TempDir::new().unwrap();
+     let temporary_directory_path = temporary_directory.path().to_path_buf();
+ 
+-    let (resource_thread, _private_resource_thread, _) = new_core_resource_thread(
++    let (resource_thread, _private_resource_thread, _, _) = new_core_resource_thread(
+         None,
+         ProfilerChan(Some(tx)),
+         MemProfilerChan(mtx),
+diff --git a/components/script/dom/file/file.rs b/components/script/dom/file/file.rs
+index def0f9267fba936299a569954ae8d20e0705373f..adb0e6a094b83c4705b8a4cd0ef7685769fabd7b 100644
+--- a/components/script/dom/file/file.rs
++++ b/components/script/dom/file/file.rs
+@@ -27,7 +27,6 @@ use crate::dom::bindings::root::DomRoot;
+ use crate::dom::bindings::str::{DOMString, USVString};
+ use crate::dom::blob::{Blob, normalize_type_string, process_blob_parts};
+ use crate::dom::globalscope::GlobalScope;
+-use crate::dom::window::Window;
+ 
+ #[dom_struct]
+ pub(crate) struct File {
+@@ -103,7 +102,7 @@ impl File {
+     // Construct from selected file message from file manager thread
+     pub(crate) fn new_from_selected(
+         cx: &mut JSContext,
+-        window: &Window,
++        global: &GlobalScope,
+         selected: SelectedFile,
+     ) -> DomRoot<File> {
+         let name = DOMString::from(
+@@ -115,7 +114,7 @@ impl File {
+ 
+         Self::new_with_proto(
+             cx,
+-            window.upcast(),
++            global,
+             None,
+             BlobImpl::new_from_file(
+                 selected.id,
+diff --git a/components/script/dom/filesystem/filesystemfilehandle.rs b/components/script/dom/filesystem/filesystemfilehandle.rs
+index 5026bf4061eafd6a747afd216ab872f42cd49d7e..fce244ebec2bc1d12de410531f2a7fcf25a1d5c9 100644
+--- a/components/script/dom/filesystem/filesystemfilehandle.rs
++++ b/components/script/dom/filesystem/filesystemfilehandle.rs
+@@ -5,11 +5,18 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::reflect_dom_object;
+-use storage_traits::client_storage::connection::{FileSystemEntryKind, FileSystemPath};
++use storage_traits::client_storage::connection::{
++    FileSystemEntryKind, FileSystemPath, FileSystemRequest, FileSystemResponse,
++};
+ 
++use crate::dom::bindings::codegen::Bindings::FileSystemFileHandleBinding::FileSystemFileHandleMethods;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
+ use crate::dom::bindings::root::DomRoot;
++use crate::dom::file::File;
+ use crate::dom::filesystemhandle::FileSystemHandle;
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::RootedPromise;
+ 
+ /// <https://fs.spec.whatwg.org/#filesystemfilehandle>
+ #[dom_struct]
+@@ -32,3 +39,20 @@ impl FileSystemFileHandle {
+         )
+     }
+ }
++
++impl FileSystemFileHandleMethods<crate::DomTypeHolder> for FileSystemFileHandle {
++    /// <https://fs.spec.whatwg.org/#dom-filesystemfilehandle-getfile>
++    fn GetFile(&self, cx: &mut JSContext) -> RootedPromise {
++        let request = FileSystemRequest::GetFile {
++            path: self.handle.path().clone(),
++        };
++        let this = Trusted::new(self);
++        self.global()
++            .request_file_system(cx, request, move |cx, promise, response| {
++                if let FileSystemResponse::File(file) = response {
++                    let file = File::new_from_selected(cx, &this.root().global(), file);
++                    promise.resolve_native(cx, &file);
++                }
++            })
++    }
++}
+diff --git a/components/script/dom/html/form_controls/input_type/file_input_type.rs b/components/script/dom/html/form_controls/input_type/file_input_type.rs
+index 8be2071cff9cbaebd1d3088157a083db37faa07d..fb8b69f403ea7ffab3afe262be4c87a0d0eb046d 100644
+--- a/components/script/dom/html/form_controls/input_type/file_input_type.rs
++++ b/components/script/dom/html/form_controls/input_type/file_input_type.rs
+@@ -91,7 +91,7 @@ impl FileInputType {
+         files.extend(
+             response_files
+                 .into_iter()
+-                .map(|file| File::new_from_selected(cx, &window, file)),
++                .map(|file| File::new_from_selected(cx, window.upcast(), file)),
+         );
+ 
+         // Only use the last file if this isn't a multi-select or webkitdirectory file input. This could
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 5cb73b83672145524ae316a9274a7b638554b74a..566df6639e824748f338152ae600c434c150731b 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -702,6 +702,10 @@ DOMInterfaces = {
+     'cx': ['Next'],
+ },
+ 
++'FileSystemFileHandle': {
++    'cx': ['GetFile'],
++},
++
+ 'FileSystemHandle': {
+     'cx': ['IsSameEntry'],
+ },
+diff --git a/components/script_bindings/webidls/FileSystemFileHandle.webidl b/components/script_bindings/webidls/FileSystemFileHandle.webidl
+index 55463ee7587e7d24f19eba26d590793bc7058115..0334d6c9ede8be4ba14c1643375f5129384abf3c 100644
+--- a/components/script_bindings/webidls/FileSystemFileHandle.webidl
++++ b/components/script_bindings/webidls/FileSystemFileHandle.webidl
+@@ -6,4 +6,6 @@
+ 
+ [Exposed=(Window,Worker), SecureContext, Pref="dom_origin_private_file_system_enabled"]
+ interface FileSystemFileHandle : FileSystemHandle {
++  [NewObject]
++  Promise<File> getFile();
+ };
+diff --git a/components/servo/servo.rs b/components/servo/servo.rs
+index 6d370e65e8bd5fbb069a0ae336c644c8a592e84f..659ded3c7556c786df3a9e3fe5963c9e615eaeb2 100644
+--- a/components/servo/servo.rs
++++ b/components/servo/servo.rs
+@@ -1161,6 +1161,7 @@ impl Servo {
+             public_resource_threads,
+             private_resource_threads,
+             service_worker_managers,
++            file_registry,
+             async_runtime,
+         ) = new_resource_threads(
+             devtools_sender.clone(),
+@@ -1178,6 +1179,7 @@ impl Servo {
+             mem_profiler_chan.clone(),
+             &storage_directory,
+             &private_storage_directory,
++            Some(file_registry),
+         );
+ 
+         create_constellation(
+diff --git a/components/shared/net/filemanager_thread.rs b/components/shared/net/filemanager_thread.rs
+index ced7f094fc1ed60423bd1ab2d1f40c7912420934..32cef3754429ab12f6ed52e15b4e5e5310ad8f87 100644
+--- a/components/shared/net/filemanager_thread.rs
++++ b/components/shared/net/filemanager_thread.rs
+@@ -4,8 +4,11 @@
+ 
+ use std::cmp::{max, min};
+ use std::ops::Range;
++use std::path::PathBuf;
+ 
+-use embedder_traits::{EmbedderControlId, EmbedderControlResponse, FilePickerRequest};
++use embedder_traits::{
++    EmbedderControlId, EmbedderControlResponse, FilePickerRequest, SelectedFile,
++};
+ use malloc_size_of_derive::MallocSizeOf;
+ use num_traits::ToPrimitive;
+ use profile_traits::generic_callback::GenericCallback;
+@@ -17,6 +20,21 @@ use uuid::Uuid;
+ use crate::CoreResourceMsg;
+ use crate::blob_url_store::{BlobBuf, BlobURLStoreError};
+ 
++/// Makes files that Servo keeps on disk available to script as `File` objects.
++///
++/// This is not a [`FileManagerThreadMsg`], because a content process could then
++/// use it to read any file: it must only be reachable from threads that choose
++/// the path themselves.
++pub trait FileRegistry: Send + Sync {
++    /// Lets `origin` read the file at `path`, which is called `name` in script.
++    fn register_file(
++        &self,
++        path: PathBuf,
++        name: String,
++        origin: ImmutableOrigin,
++    ) -> FileManagerResult<SelectedFile>;
++}
++
+ /// A token modulating access to a file for a blob URL.
+ #[derive(Clone, Debug)]
+ pub enum FileTokenCheck {
+diff --git a/components/shared/storage/Cargo.toml b/components/shared/storage/Cargo.toml
+index aebe724669bb741b0e1f18a646ae63e0da442b11..282991108735b11d9a945485e0f7b86a2180190a 100644
+--- a/components/shared/storage/Cargo.toml
++++ b/components/shared/storage/Cargo.toml
+@@ -14,6 +14,7 @@ name = "storage_traits"
+ path = "lib.rs"
+ 
+ [dependencies]
++embedder_traits = { workspace = true }
+ malloc_size_of = { workspace = true }
+ malloc_size_of_derive = { workspace = true }
+ net_traits = { workspace = true }
+diff --git a/components/shared/storage/client_storage/connection.rs b/components/shared/storage/client_storage/connection.rs
+index 81b7db3c38edf8c883bef2f18cd3fe696db3693a..f4e48cca29c9cb5ecafbe0560969c5f067a4fac8 100644
+--- a/components/shared/storage/client_storage/connection.rs
++++ b/components/shared/storage/client_storage/connection.rs
+@@ -7,6 +7,7 @@
+ //! This specializes the generic connection mechanism in [`crate::connection`]
+ //! with client-storage-specific request and response types.
+ 
++use embedder_traits::SelectedFile;
+ use malloc_size_of_derive::MallocSizeOf;
+ use serde::{Deserialize, Serialize};
+ 
+@@ -84,6 +85,8 @@ pub enum FileSystemRequest {
+         kind: FileSystemEntryKind,
+         create: bool,
+     },
++    /// Makes the file at `path` readable by the client, as a `File`.
++    GetFile { path: FileSystemPath },
+     /// Finds the child of `directory` whose name follows `after`, or the first
+     /// one.
+     NextEntry {
+@@ -96,9 +99,10 @@ pub enum FileSystemRequest {
+     },
+ }
+ 
+-#[derive(Debug, Deserialize, PartialEq, Serialize)]
++#[derive(Debug, Deserialize, Serialize)]
+ pub enum FileSystemResponse {
+     Done,
++    File(SelectedFile),
+     /// The name and kind of the next child, or `None` after the last one.
+     NextEntry(Option<(String, FileSystemEntryKind)>),
+ }
+diff --git a/components/storage/client_storage/file_system.rs b/components/storage/client_storage/file_system.rs
+index ead4aab5ad4d09dec65aa93cf392873b12fecdaf..4d17ce5055fa5319fc4d232728a0a6e0df05c363 100644
+--- a/components/storage/client_storage/file_system.rs
++++ b/components/storage/client_storage/file_system.rs
+@@ -17,6 +17,7 @@ use std::io;
+ use std::path::PathBuf;
+ 
+ use log::warn;
++use net_traits::filemanager_thread::FileRegistry;
+ use rusqlite::{Connection, OptionalExtension, params};
+ use rustc_hash::FxHashSet;
+ use storage_traits::client_storage::StorageIdentifier;
+@@ -211,6 +212,15 @@ impl FileSystem {
+         Ok(directory)
+     }
+ 
++    /// Returns the ids of the file at `path` and of its contents.
++    fn file(&self, path: &[String]) -> Result<(i64, Uuid), FileSystemError> {
++        let (name, parent) = path.split_last().ok_or(FileSystemError::NotFound)?;
++        let entry = self.child(self.directory(parent)?, name)?;
++        entry
++            .and_then(|entry| Some((entry.id, entry.content?)))
++            .ok_or(FileSystemError::NotFound)
++    }
++
+     /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getfilehandle>
+     /// <https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-getdirectoryhandle>
+     fn get_entry(
+@@ -336,6 +346,7 @@ impl FileSystem {
+ 
+ pub(super) fn handle_file_system_request<E: RegistryEngine>(
+     engine: &mut E,
++    file_registry: Option<&dyn FileRegistry>,
+     origin: &OriginState,
+     request: FileSystemRequest,
+ ) -> Result<FileSystemResponse, FileSystemError> {
+@@ -348,6 +359,19 @@ pub(super) fn handle_file_system_request<E: RegistryEngine>(
+         FileSystemRequest::GetEntry { path, kind, create } => file_system
+             .get_entry(&path, kind, create)
+             .map(|()| FileSystemResponse::Done),
++        FileSystemRequest::GetFile { path } => {
++            let file_registry =
++                file_registry.ok_or_else(|| internal_error("Files are unavailable"))?;
++            let content = file_system.file(&path)?.1;
++            file_registry
++                .register_file(
++                    file_system.content_path(content),
++                    path.last().cloned().unwrap_or_default(),
++                    origin.storage_key.origin().clone(),
++                )
++                .map(FileSystemResponse::File)
++                .map_err(|error| internal_error(format!("{error:?}")))
++        },
+         FileSystemRequest::NextEntry { directory, after } => file_system
+             .next_entry(&directory, after.as_deref())
+             .map(FileSystemResponse::NextEntry),
+diff --git a/components/storage/client_storage/mod.rs b/components/storage/client_storage/mod.rs
+index 9fb23af036b347d1cdcb1dec716204f83e3372e3..c206b85dba7831ec258d863d3b9aa84463e1be7b 100644
+--- a/components/storage/client_storage/mod.rs
++++ b/components/storage/client_storage/mod.rs
+@@ -27,10 +27,12 @@
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::rc::{Rc, Weak};
++use std::sync::Arc;
+ use std::thread;
+ 
+ use crossbeam_channel::{Receiver, Select};
+ use log::warn;
++use net_traits::filemanager_thread::FileRegistry;
+ use servo_base::generic_channel::{
+     self, GenericCallback, GenericReceiver, GenericSender, RoutedReceiver,
+ };
+@@ -57,11 +59,17 @@ mod origin;
+ mod storage_manager;
+ 
+ pub trait ClientStorageThreadFactory {
+-    fn new(storage_directory: &DataDirectory) -> Self;
++    /// `file_registry` makes the contents of files available to script. Without
++    /// it, script can't read them.
++    fn new(storage_directory: &DataDirectory, file_registry: Option<Arc<dyn FileRegistry>>)
++    -> Self;
+ }
+ 
+ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
+-    fn new(storage_directory: &DataDirectory) -> ClientStorageThreadHandle {
++    fn new(
++        storage_directory: &DataDirectory,
++        file_registry: Option<Arc<dyn FileRegistry>>,
++    ) -> ClientStorageThreadHandle {
+         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+         let storage_directory = storage_directory.subdirectory("client-storage-v1");
+         std::fs::create_dir_all(&storage_directory)
+@@ -74,7 +82,8 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
+                     warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
+                     SqliteEngine::memory(storage_directory).unwrap()
+                 });
+-                ClientStorageThread::new(sender_clone, generic_receiver, engine).start();
++                ClientStorageThread::new(sender_clone, generic_receiver, engine, file_registry)
++                    .start();
+             })
+             .expect("Thread spawning failed");
+ 
+@@ -86,6 +95,7 @@ struct ClientStorageThread<E: RegistryEngine> {
+     receiver: RoutedReceiver<ClientStorageThreadMessage>,
+     sender: GenericSender<ClientStorageThreadMessage>,
+     engine: E,
++    file_registry: Option<Arc<dyn FileRegistry>>,
+     acceptor: Acceptor<ClientStorageProtocol>,
+     client_storage_connections: HashMap<ConnectionId, ClientStorageConnection>,
+     /// The state of each storage key that has at least one connection.
+@@ -148,12 +158,14 @@ where
+         sender: GenericSender<ClientStorageThreadMessage>,
+         receiver: GenericReceiver<ClientStorageThreadMessage>,
+         engine: E,
++        file_registry: Option<Arc<dyn FileRegistry>>,
+     ) -> ClientStorageThread<E> {
+         let (event_sender, events) = crossbeam_channel::unbounded();
+         ClientStorageThread {
+             sender,
+             receiver: receiver.route_preserving_errors(),
+             engine,
++            file_registry,
+             acceptor: Acceptor::new(event_sender),
+             client_storage_connections: HashMap::new(),
+             origins: HashMap::new(),
+@@ -331,6 +343,7 @@ where
+         let response = match request {
+             Request::FileSystem(request) => Response::FileSystem(handle_file_system_request(
+                 &mut self.engine,
++                self.file_registry.as_deref(),
+                 &connection.origin,
+                 request,
+             )),
+@@ -370,7 +383,7 @@ mod tests {
+         let storage_directory = DataDirectory::temporary_with_fallback(None);
+         let (sender, receiver) = generic_channel::channel().unwrap();
+         let engine = SqliteEngine::memory(storage_directory.path().to_owned()).unwrap();
+-        let mut thread = ClientStorageThread::new(sender, receiver, engine);
++        let mut thread = ClientStorageThread::new(sender, receiver, engine, None);
+ 
+         let mut connect = |url: &str| {
+             let (connection, client) = ClientStorageConnection::new().unwrap();
+@@ -422,7 +435,7 @@ mod tests {
+         let storage_directory = DataDirectory::temporary_with_fallback(None);
+         let (sender, receiver) = generic_channel::channel().unwrap();
+         let engine = SqliteEngine::memory(storage_directory.path().to_owned()).unwrap();
+-        let mut thread = ClientStorageThread::new(sender, receiver, engine);
++        let mut thread = ClientStorageThread::new(sender, receiver, engine, None);
+ 
+         let (connection, client) = ClientStorageConnection::new().unwrap();
+         thread.add_client_storage_connection(storage_key("https://example.com"), client);
+@@ -448,8 +461,10 @@ mod tests {
+     fn test_temporary_storage_directory_removed_on_drop() {
+         let storage_directory = DataDirectory::temporary_with_fallback(None);
+         let directory = storage_directory.path();
+-        let handle =
+-            <ClientStorageThreadHandle as ClientStorageThreadFactory>::new(&storage_directory);
++        let handle = <ClientStorageThreadHandle as ClientStorageThreadFactory>::new(
++            &storage_directory,
++            None,
++        );
+ 
+         // Shut the thread down the way the constellation does before Servo
+         // drops its data directories: send Exit and wait for the reply.
+diff --git a/components/storage/indexeddb/engines/sqlite.rs b/components/storage/indexeddb/engines/sqlite.rs
+index 89a1a0cc23474e503d698f0841c3a2304273002a..62bb1c9f420b88bf2b0c9e20a1c4a61deb29ef98 100644
+--- a/components/storage/indexeddb/engines/sqlite.rs
++++ b/components/storage/indexeddb/engines/sqlite.rs
+@@ -1311,7 +1311,8 @@ mod tests {
+             install_test_namespace();
+         }
+         let storage_directory = DataDirectory::temporary_with_fallback(None);
+-        let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
++        let handle: ClientStorageThreadHandle =
++            ClientStorageThreadFactory::new(&storage_directory, None);
+ 
+         let storage_proxy_map = handle
+             .obtain_a_storage_bottle_map(
+diff --git a/components/storage/storage_thread.rs b/components/storage/storage_thread.rs
+index 375adcf52b6b4ea15e8ec746ed1ada4ed69e98d2..214d0bff6baa6ef668ec69a9b09fe5c9d3bca61f 100644
+--- a/components/storage/storage_thread.rs
++++ b/components/storage/storage_thread.rs
+@@ -7,6 +7,7 @@ use std::sync::Arc;
+ use std::thread;
+ 
+ use log::{info, warn};
++use net_traits::filemanager_thread::FileRegistry;
+ use profile_traits::mem::ProfilerChan as MemProfilerChan;
+ use servo_base::generic_channel::GenericSender;
+ use storage_traits::StorageThreads;
+@@ -39,12 +40,13 @@ fn new_storage_thread_group(
+     storage_thread_type: StorageThreadType,
+     storage_directory: &DataDirectory,
+     mem_profiler_chan: MemProfilerChan,
++    file_registry: Option<Arc<dyn FileRegistry>>,
+ ) -> StorageThreads {
+     let label = storage_thread_type.label();
+     // IndexedDB needs to write to disk even when private storage is activated, so the private
+     // `DataDirectory` is passed here when creating a private storage thread group.
+     let client_storage: ClientStorageThreadHandle =
+-        ClientStorageThreadFactory::new(storage_directory);
++        ClientStorageThreadFactory::new(storage_directory, file_registry);
+     let idb: GenericSender<IndexedDBThreadMsg> = IndexedDBThreadFactory::new(
+         mem_profiler_chan.clone(),
+         format!("indexedDB-reporter-{label}"),
+@@ -73,16 +75,19 @@ pub fn new_storage_threads(
+     mem_profiler_chan: MemProfilerChan,
+     storage_directory: &DataDirectory,
+     private_storage_directory: &DataDirectory,
++    file_registry: Option<Arc<dyn FileRegistry>>,
+ ) -> (StorageThreads, StorageThreads) {
+     let private_storage_threads = new_storage_thread_group(
+         StorageThreadType::Private,
+         private_storage_directory,
+         mem_profiler_chan.clone(),
++        file_registry.clone(),
+     );
+     let public_storage_threads = new_storage_thread_group(
+         StorageThreadType::Public,
+         storage_directory,
+         mem_profiler_chan,
++        file_registry,
+     );
+ 
+     (private_storage_threads, public_storage_threads)
+diff --git a/components/storage/tests/client_storage.rs b/components/storage/tests/client_storage.rs
+index 3b2557b184b7d2aa545316825681c513cf0563b7..309f24784d0a1a90625e99e99040f3516fc3f4f9 100644
+--- a/components/storage/tests/client_storage.rs
++++ b/components/storage/tests/client_storage.rs
+@@ -54,7 +54,8 @@ fn obtain_bottle_map(
+ #[test]
+ fn test_exit() {
+     let storage_directory = DataDirectory::temporary_with_fallback(None);
+-    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
++    let handle: ClientStorageThreadHandle =
++        ClientStorageThreadFactory::new(&storage_directory, None);
+ 
+     let (sender, receiver) = generic_channel::channel().unwrap();
+     handle
+@@ -91,7 +92,8 @@ fn test_disconnected_storage_requests() {
+ fn test_workflow() {
+     install_test_namespace();
+     let storage_directory = DataDirectory::temporary_with_fallback(None);
+-    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
++    let handle: ClientStorageThreadHandle =
++        ClientStorageThreadFactory::new(&storage_directory, None);
+ 
+     let url = ServoUrl::parse("https://example.com").unwrap();
+ 
+@@ -157,7 +159,8 @@ fn test_workflow() {
+ fn test_repeated_local_obtain_reuses_same_logical_rows() {
+     install_test_namespace();
+     let storage_directory = DataDirectory::temporary_with_fallback(None);
+-    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
++    let handle: ClientStorageThreadHandle =
++        ClientStorageThreadFactory::new(&storage_directory, None);
+ 
+     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+     let webview = Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID));
+@@ -211,7 +214,8 @@ fn test_repeated_local_obtain_reuses_same_logical_rows() {
+ fn test_repeated_session_obtain_reuses_same_logical_rows() {
+     install_test_namespace();
+     let storage_directory = DataDirectory::temporary_with_fallback(None);
+-    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
++    let handle: ClientStorageThreadHandle =
++        ClientStorageThreadFactory::new(&storage_directory, None);
+ 
+     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+     let webview = Some(WebViewId::new(servo_base::id::TEST_PAINTER_ID));
+@@ -266,7 +270,8 @@ fn test_repeated_session_obtain_reuses_same_logical_rows() {
+ fn test_local_persistence_and_estimate() {
+     install_test_namespace();
+     let storage_directory = DataDirectory::temporary_with_fallback(None);
+-    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
++    let handle: ClientStorageThreadHandle =
++        ClientStorageThreadFactory::new(&storage_directory, None);
+ 
+     let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+     let webview = WebViewId::new(servo_base::id::TEST_PAINTER_ID);
+@@ -317,7 +322,8 @@ fn test_local_persistence_and_estimate() {
+ fn test_storage_manager_operations_fail_for_opaque_origins() {
+     install_test_namespace();
+     let storage_directory = DataDirectory::temporary_with_fallback(None);
+-    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
++    let handle: ClientStorageThreadHandle =
++        ClientStorageThreadFactory::new(&storage_directory, None);
+ 
+     let origin = ServoUrl::parse("data:text/plain,hello").unwrap().origin();
+ 
+@@ -335,7 +341,7 @@ fn test_storage_manager_operations_fail_for_opaque_origins() {
+ }
+ 
+ fn start_thread(storage_directory: &DataDirectory) -> ClientStorageThreadHandle {
+-    <ClientStorageThreadHandle as ClientStorageThreadFactory>::new(storage_directory)
++    <ClientStorageThreadHandle as ClientStorageThreadFactory>::new(storage_directory, None)
+ }
+ 
+ /// Opens a connection the way the constellation does once it approved the
+diff --git a/components/storage/tests/storage_thread.rs b/components/storage/tests/storage_thread.rs
+index f78aa38430f347f9685fa66f223d6fa487c4cd73..573345dd388d3611549ab3dd5e5967f3a48d8061 100644
+--- a/components/storage/tests/storage_thread.rs
++++ b/components/storage/tests/storage_thread.rs
+@@ -52,7 +52,7 @@ fn test_new_storage_threads_create_independent_groups() {
+     let mem_profiler_chan = profile_mem::Profiler::create();
+     let data_directory = DataDirectory::temporary_with_fallback(None);
+     let (private_storage_threads, public_storage_threads) =
+-        storage::new_storage_threads(mem_profiler_chan, &data_directory, &data_directory);
++        storage::new_storage_threads(mem_profiler_chan, &data_directory, &data_directory, None);
+ 
+     shutdown_storage_group(&private_storage_threads);
+     shutdown_storage_group(&public_storage_threads);
+diff --git a/components/storage/tests/webstorage.rs b/components/storage/tests/webstorage.rs
+index 981f01a582abd12619ae0a6d13e7e8beb4f020dc..e21f34f1f2d427af1aeb838c02e9c25fe6d70fd6 100644
+--- a/components/storage/tests/webstorage.rs
++++ b/components/storage/tests/webstorage.rs
+@@ -32,6 +32,7 @@ impl WebStorageTest {
+             mem_profiler_chan,
+             &data_directory,
+             &private_data_directory,
++            None,
+         );
+         (data_directory, private_data_directory, threads)
+     }
+@@ -64,6 +65,7 @@ impl WebStorageTest {
+             mem_profiler_chan,
+             &data_directory,
+             &private_data_directory,
++            None,
+         );
+ 
+         Self {

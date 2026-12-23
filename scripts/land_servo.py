@@ -144,23 +144,35 @@ def load(name):
 
 
 def ordered(entries, landed):
-    """Follow each entry with those built on it. This also keeps a batch together."""
+    """Follow each entry with those built on it. This also keeps a batch together.
+
+    An entry measured on one stage can need another one first, which lands_after names.
+    """
     result = []
+    placed = set(landed)
+
+    def parents(entry):
+        return {entry["after"], entry.get("lands_after", entry["after"])}
 
     def add(entry):
         result.append(entry)
-        for other in entries:
-            if other["after"] == entry["name"]:
+        placed.add(entry["name"])
+        batch = entry.get("batch", entry["name"])
+        # An entry can be built on the middle of a batch. Finish the batch first.
+        for other in sorted(entries, key=lambda other: other.get("batch", other["name"]) != batch):
+            if other["name"] not in placed and entry["name"] in parents(other) <= placed:
                 add(other)
 
     for entry in entries:
         if entry["name"] == "base" or entry["name"] in landed:
             raise ValueError(f"{entry['name']} is already in the series")
-        if entry["after"] in landed:
+    for entry in entries:
+        if entry["name"] not in placed and parents(entry) <= set(landed):
             add(entry)
     for entry in entries:
         if entry not in result:
-            raise ValueError(f"{entry['name']} was built on {entry['after']}, which has not landed")
+            missing = " and ".join(sorted(parents(entry) - placed))
+            raise ValueError(f"{entry['name']} was built on {missing}, which has not landed")
     return result
 
 
@@ -273,8 +285,8 @@ def plan(out, entries, sources=None, measured=True):
     return stages
 
 
-def check(out, names, sources=None):
-    """Try entries at the end of the series, measured or not, without landing them."""
+def pending(out, names, sources=None):
+    """Work out the trees of entries and their pending ancestors at the end of the series."""
     landed = [stage["name"] for stage in PINS["patches"]]
     entries = {}
     names = list(names)
@@ -283,13 +295,19 @@ def check(out, names, sources=None):
             entries[name] = load(name)
             # Include pending ancestors and the endpoint of a changed batch.
             entry = entries[name]
-            if (DATA / PENDING / entry["after"]).exists():
-                names.append(entry["after"])
+            for parent in (entry["after"], entry.get("lands_after", entry["after"])):
+                if (DATA / PENDING / parent).exists():
+                    names.append(parent)
             if entry.get("batch", name) != name:
                 names.append(entry["batch"])
     entries = ordered(list(entries.values()), landed)
     prepare(out, sources)
-    stages = plan(out, entries, sources, measured=False)[len(landed):]
+    return entries, plan(out, entries, sources, measured=False)[len(landed):]
+
+
+def check(out, names, sources=None):
+    """Try entries at the end of the series, measured or not, without landing them."""
+    entries, stages = pending(out, names, sources)
     failures = 0
     for repo in SOURCES:
         patches = [(entry["patches"][repo], stage["trees"][repo])

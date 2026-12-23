@@ -1,0 +1,205 @@
+Subject: [PATCH] servo: Report a violation of a report-only policy once
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index f0e6ee28b5d0a6ec580cda92b5527bfa7426c303..1213eb8759d4351bc59595f90fafcf5bc9e03b08 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -256,6 +256,9 @@ macro_rules! pref {
+ /// [experimental features documentation](https://book.servo.org/design-documentation/experimental-features.html).
+ #[derive(Clone, Deserialize, Serialize, ServoPreferences)]
+ pub struct Preferences {
++    /// Report a request that violates a report-only policy once, as other browsers do. The
++    /// specification reports it again when its response arrives.
++    pub compat_report_only_once_enabled: bool,
+     /// Return false from `sendBeacon()` for a beacon blocked as mixed content, as other browsers
+     /// do. The specification returns true.
+     pub compat_beacon_mixed_content_enabled: bool,
+@@ -829,6 +832,7 @@ impl Preferences {
+             dom_visual_viewport_enabled: false,
+             accessibility_enabled: false,
+             expensive_accessibility_test_assertions_enabled: false,
++            compat_report_only_once_enabled: true,
+             compat_beacon_mixed_content_enabled: true,
+             compat_blank_document_pagehide_enabled: true,
+             compat_bullet_spacing_enabled: true,
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 84970407e7c1eb80252a53504106eae11cccf41c..e632ec7c38fa845ac38f625aa5b6222a7aaf3c43 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -431,6 +431,7 @@ pub fn report_violations_for_request_by_csp(
+         .unwrap_or_default()
+ }
+ 
++/// <https://www.w3.org/TR/CSP/#should-block-response>
+ fn should_response_be_blocked_by_csp(
+     csp_request: &csp::Request,
+     response: &Response,
+@@ -463,11 +464,24 @@ fn should_response_be_blocked_by_csp(
+             .into_url(),
+         redirect_count: csp_request.redirect_count,
+     };
+-    policy_container
++    let (result, mut violations) = policy_container
+         .csp_list
+         .as_ref()
+         .map(|c| c.should_response_to_request_be_blocked(csp_request, &csp_response))
+-        .unwrap_or((csp::CheckResult::Allowed, Vec::new()))
++        .unwrap_or((csp::CheckResult::Allowed, Vec::new()));
++
++    // Note: the specification reports the violations of report-only policies here as well, although
++    // `report_violations_for_request_by_csp` has already done so for this URL. A response from
++    // another URL, such as one that a service worker chose, has not been reported yet.
++    // https://github.com/w3c/webappsec-csp/issues/781
++    if pref!(compat_report_only_once_enabled) &&
++        csp_response.url[..csp::Position::AfterQuery] ==
++            csp_request.current_url[..csp::Position::AfterQuery]
++    {
++        violations
++            .retain(|violation| violation.policy.disposition == csp::PolicyDisposition::Enforce);
++    }
++    (result, violations)
+ }
+ 
+ /// [Main fetch](https://fetch.spec.whatwg.org/#concept-main-fetch)
+@@ -785,6 +799,8 @@ pub async fn main_fetch(
+             should_be_blocked_due_to_mime_type(request.destination, &response.headers);
+         let should_replace_with_mixed_content = !response_is_network_error &&
+             should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
++        // Note: redirects have changed the request since it was checked in step 7.
++        let csp_request = convert_request_to_csp_request(request);
+         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
+             let (check_result, violations) = should_response_be_blocked_by_csp(
+                 &csp_request,
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index cf34f86540fdc4100fd31ae984b70ce5d4ca9c4f..ac64cd3df808e1dc6eaeb7f7fc95c2427660caa4 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -38,6 +38,7 @@ use net::request_interceptor::RequestInterceptor;
+ use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
+ use net_traits::filemanager_thread::FileTokenCheck;
+ use net_traits::http_status::HttpStatus;
++use net_traits::policy_container::PolicyContainer;
+ use net_traits::request::{
+     Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
+ };
+@@ -752,6 +753,108 @@ fn test_fetch_response_is_opaque_redirect_filtered() {
+     }
+ }
+ 
++/// Fetch `/0`, which redirects to `/1` and so on up to `last`, and return the disposition of each
++/// reported violation. `{url}` in a policy stands for the root of the server.
++fn violations_for_redirected_fetch(
++    last: u32,
++    policies: &[(&str, csp::PolicyDisposition)],
++) -> (Response, Vec<csp::PolicyDisposition>) {
++    struct ViolationCollector {
++        sender: Sender<csp::PolicyDisposition>,
++        response: Option<tokio::sync::oneshot::Sender<Response>>,
++    }
++
++    impl FetchTaskTarget for ViolationCollector {
++        fn process_request_body(&mut self, _: &Request) {}
++        fn process_response(&mut self, _: &Request, _: &Response) {}
++        fn process_response_chunk(&mut self, _: &Request, _: Bytes) {}
++        fn process_response_eof(&mut self, _: &Request, response: &Response) {
++            let _ = self.response.take().unwrap().send(response.clone());
++        }
++        fn process_csp_violations(&mut self, _: &Request, violations: Vec<csp::Violation>) {
++            for violation in violations {
++                self.sender.send(violation.policy.disposition).unwrap();
++            }
++        }
++        fn process_response_length_hint(&mut self, _: &Request, _: usize) {}
++    }
++
++    let handler =
++        move |request: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            let hop = request.uri().path()[1..].parse::<u32>().unwrap();
++            if hop < last {
++                *response.status_mut() = StatusCode::FOUND;
++                let location = HeaderValue::from_str(&format!("/{}", hop + 1)).unwrap();
++                response.headers_mut().insert(header::LOCATION, location);
++            }
++        };
++    let (server, url) = make_server(handler);
++
++    let mut csp_list = csp::CspList(vec![]);
++    for (policy, disposition) in policies {
++        let policy = policy.replace("{url}", url.as_str());
++        csp_list.append(csp::CspList::parse(
++            &policy,
++            csp::PolicySource::Header,
++            *disposition,
++        ));
++    }
++    let mut policy_container = PolicyContainer::default();
++    policy_container.set_csp_list(Some(csp_list));
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::new(url.join("/0").unwrap(), None),
++        Referrer::NoReferrer,
++    )
++    .origin(url.origin())
++    .destination(Destination::Image)
++    .policy_container(policy_container.into())
++    .build();
++
++    let (sender, receiver) = unbounded();
++    let (response_sender, response_receiver) = tokio::sync::oneshot::channel();
++    let mut target = ViolationCollector {
++        sender,
++        response: Some(response_sender),
++    };
++    let context = new_fetch_context(None, None, None);
++    let response = spawn_blocking_task(async move {
++        methods::fetch(request, &mut target, &context).await;
++        response_receiver.await.unwrap()
++    });
++    let _ = server.close();
++    (response, receiver.try_iter().collect())
++}
++
++#[test]
++fn test_report_only_policy_reports_each_request_once() {
++    use csp::PolicyDisposition::{Enforce, Report};
++
++    let none = "img-src 'none'";
++    let first_path = "img-src {url}0";
++    for (last, policies, expected) in [
++        (0, &[(none, Report)][..], &[Report][..]),
++        (0, &[(none, Report), (none, Report)], &[Report, Report]),
++        // Every request of a redirected fetch is checked.
++        (1, &[(none, Report)], &[Report, Report]),
++        // Only the first request violates this one, as paths are ignored after a redirect.
++        (1, &[("img-src {url}1", Report)], &[Report]),
++        (1, &[(first_path, Report)], &[]),
++        (1, &[(first_path, Enforce)], &[]),
++        (0, &[("img-src *", Enforce), (none, Report)], &[Report]),
++    ] {
++        let (response, violations) = violations_for_redirected_fetch(last, policies);
++        assert!(!response.is_network_error(), "{policies:?}");
++        assert_eq!(violations, expected, "{policies:?}");
++    }
++
++    let (response, violations) =
++        violations_for_redirected_fetch(0, &[(none, Report), (none, Enforce)]);
++    assert!(response.is_network_error());
++    assert_eq!(violations, [Report, Enforce]);
++}
++
+ #[test]
+ fn test_fetch_with_local_urls_only() {
+     // If flag `local_urls_only` is set, fetching a non-local URL must result in network error.
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index b43c4f029cefa1da619544778035c68bf73f63ed..c48c4c08113c228835839a8e2d5b2a3cafd29686 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -85,6 +85,7 @@
+               "compat_drop_html_enabled",
+               "compat_color_glyph_alpha_enabled",
+               "compat_color_glyph_srgb_gradients_enabled",
++              "compat_report_only_once_enabled",
+           ],
+       };
+ 

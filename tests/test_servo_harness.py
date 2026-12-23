@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import replay_servo_harness as harness
+from servo_results import read, save_pair
+from servo_score import PINS
 from setup import RESOURCES, TABLES, WPT_PATHS, check_wpt, git
 
 
@@ -112,6 +114,35 @@ class HarnessReplayTests(unittest.TestCase):
         git(self.out, "config", "core.sparseCheckout", "true")
         with self.assertRaisesRegex(SystemExit, "full checkout"):
             harness.check_harness(self.out, self.pins["wpt"])
+
+
+class FlowControlTests(unittest.TestCase):
+    def test_patch_changes_only_the_server_and_its_tests(self):
+        pins = harness.manifest("h2flow")
+        self.assertEqual(pins["wpt"], PINS["wpt"])
+        text = (harness.DATA / pins["patch"]).read_text()
+        self.assertEqual(sorted(re.findall(r"^diff --git a/(\S+) b/\S+$", text, re.MULTILINE)),
+                         [pins["tests"], "tools/wptserve/wptserve/server.py"])
+
+    def test_results_from_different_harnesses_are_not_compared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def report(stage, **extra):
+                path = Path(directory) / f"{stage}{len(extra)}.json"
+                path.write_text(json.dumps({
+                    "run_info": {"product": "servo", "browser_version": stage, "revision": PINS["wpt"],
+                                 "os": "linux", "processor": "x86_64", "os_version": "1", "debug": False,
+                                 **extra},
+                    "results": [{"test": "/a.html", "status": "PASS"}]}))
+                return path
+
+            before, after = report("before"), report("after", harness="h2flow")
+            self.assertNotIn("harness", read([before], "before")[1])
+            with self.assertRaisesRegex(ValueError, "Different platforms"):
+                save_pair(before, after, ["before", "after"])
+            with self.assertRaisesRegex(ValueError, "Different platforms"):
+                save_pair(before, report("after", multiprocess=True, x=1), ["before", "after"])
+            saved = save_pair(report("before", harness="h2flow"), after, ["before", "after"])
+            self.assertEqual(saved["platform"]["harness"], "h2flow")
 
 
 class HarnessEvidenceTests(unittest.TestCase):
