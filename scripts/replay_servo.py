@@ -174,7 +174,7 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False):
     engine = out / "servo"
     config = out / "stylo.toml"
     lines = ['[patch."https://github.com/servo/stylo"]']
@@ -191,8 +191,10 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
     config.write_text("\n".join(lines) + "\n")
     lock = engine / "Cargo.lock"
     original = lock.read_bytes()
-    env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
-               CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
+    # A quick build is enough to run tests. Timings need Servo's own release settings.
+    quick = {} if optimized else {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "1", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "64",
+                                  "CARGO_PROFILE_RELEASE_INCREMENTAL": "true"}
+    env = dict(os.environ, **quick)
     if lint:
         # The series patches crown, so use the version from this stage.
         crown = out / "crown"
@@ -211,8 +213,9 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
     finally:
         lock.write_bytes(original)
     target = engine / "target/release"
-    shutil.copy2(target / "servoshell", target / name)
-    print(target / name)
+    binary = target / (name + "-optimized" if optimized else name)
+    shutil.copy2(target / "servoshell", binary)
+    print(binary)
 
 
 def main():
@@ -229,6 +232,8 @@ def main():
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--lint", action="store_true",
                         help="check the stage with crown, Servo's rooting lint")
+    parser.add_argument("--optimized", action="store_true",
+                        help="build with Servo's release settings, for timings, and save STAGE-optimized")
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
@@ -243,7 +248,7 @@ def main():
     if args.lint:
         build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
-        build(out, stage, args.jobs, pins, args.media_stack)
+        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized)
 
 
 if __name__ == "__main__":
