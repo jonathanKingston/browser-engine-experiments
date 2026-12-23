@@ -1,0 +1,1 @@
+**Start and end SVG animations with any DOM event.** `begin` and `end` accept every event name, on any element with that ID or on the target itself. Only `beginEvent`, `endEvent` and `repeatEvent` worked, and only with an ID.
