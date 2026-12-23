@@ -7,17 +7,19 @@ Each patch was built and measured alone on `opaqueorigins`, with release builds 
 | Patch | Pages | Before | After | Gained | Lost | Timeouts |
 |---|---:|---:|---:|---:|---:|---:|
 | `beaconmixed` | 685 | 488 | 492 | 4 | 0 | 9 to 5 |
-| `fontfaceuse` | 2,233 | 1,417 | 1,420 | 3 | 0 | 18 to 17 |
-| `autostatechange` | 2,118 | 1,426 | 1,433 | 7 | 0 | 31 to 26 |
+| `fontfaceuse` | 2,233 | 1,417 | 1,421 | 4 | 0 | 18 to 17 |
+| `autostatechange` | 2,118 | 1,426 | 1,432 | 7 | 1 | 31 to 26 |
 
-No page crashed. All 14 gains passed five more runs. The machine has no IPv6, so both sides ran without the WebTransport server.
+No page crashed. Fourteen of the 15 gains failed on the base and come from these patches. Each also passed five repeats. The machine has no IPv6, so both sides ran without the WebTransport server.
 
-Two pages changed individual assertions without a page result changing:
+The other changes are noise:
 
+* `intersection-observer/v2/animated-opacity.html` is the one lost page. It uses no `content-visibility`, and allows two seconds for part of an animation. It failed 5 of 12 more runs on the base and 4 of 12 with the patch.
+* `css/css-fonts/font-feature-settings-descriptor-01.html` is a gain that is not credited to `fontfaceuse`. It passed 12 more runs on both builds.
 * `beacon/beacon-basic.https.window.html` lost one assertion and gained another. It checks that two beacons in flight share a size limit, and fails if the first finishes early. In 20 more runs of each build it passed 17 times on both.
-* `css/css-fonts/variations/at-font-face-font-matching.html` lost three listed assertions and gained two. In five more runs, both builds failed the same seven assertions every time and a different few in each run.
+* `css/css-fonts/variations/at-font-face-font-matching.html` changes a few assertions in every run. In five more runs, both builds failed the same seven assertions every time and a different few in each run.
 
-A build with all three patches passes the ten target pages they cover. The layout fuzzer ran 225 pages on the base, `fontfaceuse` and `autostatechange`. The one failure, `svg-24`, is the same on all three.
+All three patches also build together on stage 1077, where the ten target pages they cover pass. The layout fuzzer ran 225 pages on the base, `fontfaceuse` and `autostatechange`. The one failure, `svg-24`, is the same on all three.
 
 ## `beaconmixed`
 
