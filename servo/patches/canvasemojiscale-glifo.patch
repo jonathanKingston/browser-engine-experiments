@@ -1,0 +1,190 @@
+Subject: [PATCH] glifo: Halve large images of bitmap glyphs before drawing them small
+
+Copyright 2025 the Vello Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+diff --git a/glifo/src/bitmap.rs b/glifo/src/bitmap.rs
+index 1c755e5c4ca5f78319e46b6c84107e63d986576a..d3b6603da9a9f047f611d9239cc9f6f05771e486 100644
+--- a/glifo/src/bitmap.rs
++++ b/glifo/src/bitmap.rs
+@@ -4,6 +4,7 @@
+ //! Decoded images of bitmap glyphs.
+ 
+ use crate::Pixmap;
++use crate::color::PremulRgba8;
+ use crate::glyph::FontInfo;
+ use alloc::sync::Arc;
+ use core::cell::RefCell;
+@@ -13,13 +14,14 @@ std::thread_local! {
+     static IMAGES: RefCell<BitmapCache> = RefCell::default();
+ }
+ 
+-/// Identifies an image in a font. A glyph has one image for each strike.
++/// Identifies an image in a font. A glyph has one image for each strike and size.
+ #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+ struct BitmapKey {
+     font_id: u64,
+     font_index: u32,
+     glyph_id: u32,
+     ppem_bits: u32,
++    halvings: u32,
+ }
+ 
+ /// The images used last on a thread.
+@@ -59,7 +61,42 @@ impl BitmapCache {
+     }
+ }
+ 
+-/// Decode the PNG image of a glyph, or return the image from an earlier call.
++/// How often to halve the size of an image before drawing it at `scale`.
++///
++/// Drawing reads at most four neighboring pixels of the image for each pixel on the canvas.
++/// Below half the size it would skip some of them, which leaves jagged edges.
++pub(crate) fn halvings(scale: f64) -> u32 {
++    // The size of an image fits in 16 bits.
++    (1..=16)
++        .take_while(|n| scale * f64::from(1 << n) <= 1.0)
++        .count() as u32
++}
++
++/// Average each square of 2 × 2 pixels. Pixels past an odd edge count as transparent.
++fn halve(source: &Pixmap) -> Pixmap {
++    let (width, height) = (source.width(), source.height());
++    let mut target = Pixmap::new(width.div_ceil(2), height.div_ceil(2));
++    let rows = source.data().chunks(usize::from(width).max(1) * 2);
++    let target_width = usize::from(target.width()).max(1);
++    for (rows, target_row) in rows.zip(target.data_mut().chunks_mut(target_width)) {
++        let (top, bottom) = rows.split_at(usize::from(width));
++        let mut bottom = bottom.chunks(2);
++        for (top, pixel) in top.chunks(2).zip(target_row) {
++            let mut sum = [0_u16; 4];
++            for source in top.iter().chain(bottom.next().unwrap_or_default()) {
++                for (sum, channel) in sum.iter_mut().zip(source.to_u8_array()) {
++                    *sum += u16::from(channel);
++                }
++            }
++            *pixel = PremulRgba8::from_u8_array(sum.map(|sum| ((sum + 2) / 4) as u8));
++        }
++    }
++    target.recompute_may_have_transparency();
++    target
++}
++
++/// Decode the PNG image of a glyph and halve its size `halvings` times, or return the image
++/// from an earlier call.
+ ///
+ /// A renderer keeps the image of every glyph until it has drawn the scene, so sharing them
+ /// saves memory as well as time.
+@@ -67,6 +104,7 @@ pub(crate) fn decode_png(
+     font_info: FontInfo,
+     glyph_id: u32,
+     ppem: f32,
++    halvings: u32,
+     data: &[u8],
+ ) -> Option<Arc<Pixmap>> {
+     let key = BitmapKey {
+@@ -74,10 +112,15 @@ pub(crate) fn decode_png(
+         font_index: font_info.index,
+         glyph_id,
+         ppem_bits: ppem.to_bits(),
++        halvings,
+     };
+     IMAGES.with_borrow_mut(|images| {
+         images.get(&key).or_else(|| {
+-            let pixmap = Arc::new(Pixmap::from_png(std::io::Cursor::new(data)).ok()?);
++            let mut pixmap = Pixmap::from_png(std::io::Cursor::new(data)).ok()?;
++            for _ in 0..halvings {
++                pixmap = halve(&pixmap);
++            }
++            let pixmap = Arc::new(pixmap);
+             images.insert(key, pixmap.clone());
+             Some(pixmap)
+         })
+diff --git a/glifo/src/glyph.rs b/glifo/src/glyph.rs
+index a4d9b8a3800445106c46b34458e1a06828209bc4..2a5f667ba5e1a7c623ffc71a1100015d3c91bf89 100644
+--- a/glifo/src/glyph.rs
++++ b/glifo/src/glyph.rs
+@@ -618,12 +618,21 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
+ 
+             // ── Bitmap Glyphs ────────────────────────────────────────────
+             let mut bitmap_unavailable_reason = None;
++            // How often the size of the image was halved.
++            let mut halvings = 0;
+             let bitmap_data: Option<(skrifa::bitmap::BitmapGlyph<'_>, Arc<Pixmap>)> = bitmaps
+                 .glyph_for_size(Size::new(draw_props.font_size), glyph_id)
+                 .and_then(|g| match g.data {
+                     #[cfg(feature = "png")]
+                     BitmapData::Png(data) => {
+-                        match crate::bitmap::decode_png(font_info, glyph.id, g.ppem_y, data) {
++                        let (x_vec, y_vec) = x_y_advances(&draw_props.effective_transform);
++                        halvings = crate::bitmap::halvings(
++                            x_vec.length().max(y_vec.length())
++                                * f64::from(draw_props.font_size / g.ppem_y),
++                        );
++                        match crate::bitmap::decode_png(
++                            font_info, glyph.id, g.ppem_y, halvings, data,
++                        ) {
+                             Some(pixmap) => Some((g, pixmap)),
+                             None => {
+                                 bitmap_unavailable_reason =
+@@ -648,16 +657,17 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
+             if let Some((bitmap_glyph, pixmap)) = bitmap_data {
+                 // Bitmaps use the strike's own ppem, not the run's, because the
+                 // image was pre-rendered at that specific size.
+-                let bitmap_ppem = bitmap_glyph.ppem_x;
++                let image_scale = f64::from(1 << halvings);
++                let bitmap_ppem = bitmap_glyph.ppem_x / image_scale as f32;
+                 let outline_transform = calculate_bitmap_transform(
+                     glyph,
+-                    &pixmap,
+                     draw_props,
+                     draw_props.font_size,
+                     font_info.upem,
+                     &bitmap_glyph,
+                     is_apple_color_emoji,
+-                );
++                )
++                .pre_scale(image_scale);
+ 
+                 // Bitmaps are not hinted and have no sub-pixel offset or
+                 // context color; variation coords are irrelevant for fixed strikes.
+@@ -1344,7 +1354,6 @@ fn create_bitmap_glyph(pixmap: Arc<Pixmap>) -> GlyphType<'static> {
+ /// - Special handling for Apple Color Emoji
+ fn calculate_bitmap_transform(
+     glyph: Glyph,
+-    pixmap: &Pixmap,
+     draw_props: DrawProps,
+     font_size: f32,
+     upem: f32,
+@@ -1371,7 +1380,7 @@ fn calculate_bitmap_transform(
+         Origin::TopLeft => Vec2::default(),
+         Origin::BottomLeft => Vec2 {
+             x: 0.,
+-            y: -f64::from(pixmap.height()),
++            y: -f64::from(bitmap_glyph.height),
+         },
+     };
+ 

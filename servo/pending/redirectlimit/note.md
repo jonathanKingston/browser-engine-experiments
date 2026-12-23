@@ -1,0 +1,1 @@
+**Show the error page when a navigation redirects too often.** Net stopped following at the limit but told no one, so a redirect loop kept the page loading for ever, and nothing else could navigate it. The navigation now gets the network error. [Cause and checks](notes/navigation-redirect-limit.md).

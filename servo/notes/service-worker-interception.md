@@ -70,4 +70,40 @@ The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
 ## Clients
 
-A worker that a service worker controls tells the manager so, and tells it again when it ends. The manager does not hear when a shared worker ends, so shared workers do not. A registration can replace a worker that still controls one.
+A worker that a service worker controls tells the manager so, and tells it again when it ends. Shared workers did not, because the manager never heard when one ended. The pending entry `sharedworkeruse` lets them, now that [the constellation lists workers](service-worker-clients.md#workers-as-clients).
+
+## Images and other subresources
+
+`cssimagecredentials` to `svgtarget` pass 39 more pages and lose none. Six are service worker pages, 32 are CSS shapes pages and one is a mask page. They fail three runs out of three on `opfssync` and pass three out of three with the entries. The comparison covers all of `/service-workers/`, Content Security Policy, fetch, forms, scripts, workers, messaging, SVG, and the CSS image and float pages.
+
+The saved comparison holds one full run of 9,021 pages on each build. It also shows two more gains, `background-size-042.html` and `abort-after-receive.any.worker.html`, and five losses: `document-write-iframe.html`, `background-size-041.html`, `static-router-multiple-caches.https.html`, `send-redirect.htm` and `abort-during-headers-received.window.html`, which crashed. In six repeats of each, `send-redirect.htm` fails on both builds some of the time and the others always pass on both, so none of them comes from these entries. The crash left no message and its cause is not known. `performance-timeline.https.html` varies on both builds too.
+
+The entries were first measured on `weblocksnames`, with the same 39 gains. They have since been rebased onto `svgcsstransform` without changing what they do. On a build there, the 39 gained pages pass three runs out of three. The full comparison was not repeated.
+
+| Entry | Service worker page |
+|---|---|
+| `cssimagecredentials`, `shapeoutsideimage`, `portmicrotasks` | `fetch-request-css-images.https.html` |
+| `cspredirectcount`, `cspworkerpath` | `fetch-csp.https.html` |
+| `mutedfunctions` | `opaque-script.https.html` |
+| `multipartimage` | `multipart-image.https.html` |
+| `formdatafiletype` | `fetch-request-xhr.https.html` |
+| `svgtarget` | `svg-target-reftest.https.html` |
+
+Limits:
+
+- `mutedfunctions` goes by the URL of the script. If a page loads one URL both with and without CORS, errors in its functions stay hidden for both. A function called through another window, and reported there, still shows its error.
+- An error in a string that a cross-origin script passes to a timer is visible, as the specification and WPT expect. That includes one thrown by a function of that script that the string calls.
+- `multipartimage` shows only the first image and does not animate.
+- A huge `shape-margin`, such as `1e9px`, removes the float area of an image. Gradients and `circle()` do the same without these entries.
+
+### Still failing
+
+| Page | Why |
+|---|---|
+| `fetch-canvas-tainting-video.https.html`, its `-cache` and `-with-range-request` variants, and three audio cases in `fetch-request-redirect.https.html` | The dummy media backend loads nothing, not even a WAV file without a service worker. The tainting checks need a run with GStreamer |
+| `fetch-audio-tainting.https.html` | Servo has no `createScriptProcessor()`. The page also needs decoded audio, so this belongs with Web Audio |
+| `embed-and-object-are-not-intercepted.https.html` | Servo does not load HTML in `<embed>`. The `embeddocument` entry of [#311](https://github.com/jonathanKingston/browser-engine-experiments/pull/311) adds that, but was not tried here |
+
+### Left out on purpose
+
+`xsl-base-url.https.html` needs XSLT, which browsers are removing. [Interoperability focus areas](interop-focus-areas.md) and [the oldest parts of the platform](oldest-platform.md) leave XSLT out for the same reason.

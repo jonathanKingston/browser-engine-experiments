@@ -157,7 +157,9 @@ def ordered(entries, landed):
     def add(entry):
         result.append(entry)
         placed.add(entry["name"])
-        for other in entries:
+        batch = entry.get("batch", entry["name"])
+        # An entry can be built on the middle of a batch. Finish the batch first.
+        for other in sorted(entries, key=lambda other: other.get("batch", other["name"]) != batch):
             if other["name"] not in placed and entry["name"] in parents(other) <= placed:
                 add(other)
 
@@ -283,8 +285,8 @@ def plan(out, entries, sources=None, measured=True):
     return stages
 
 
-def check(out, names, sources=None):
-    """Try entries at the end of the series, measured or not, without landing them."""
+def pending(out, names, sources=None):
+    """Work out the trees of entries and their pending ancestors at the end of the series."""
     landed = [stage["name"] for stage in PINS["patches"]]
     entries = {}
     names = list(names)
@@ -300,7 +302,12 @@ def check(out, names, sources=None):
                 names.append(entry["batch"])
     entries = ordered(list(entries.values()), landed)
     prepare(out, sources)
-    stages = plan(out, entries, sources, measured=False)[len(landed):]
+    return entries, plan(out, entries, sources, measured=False)[len(landed):]
+
+
+def check(out, names, sources=None):
+    """Try entries at the end of the series, measured or not, without landing them."""
+    entries, stages = pending(out, names, sources)
     failures = 0
     for repo in SOURCES:
         patches = [(entry["patches"][repo], stage["trees"][repo])

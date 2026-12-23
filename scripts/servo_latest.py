@@ -5,11 +5,14 @@ This writes a separate latest.json, which the dashboard shows beside them.
 
 One chart line counts the URLs that the newest builds of Chrome and Safari both
 pass. It uses a saved copy, so that it only moves when --save rewrites that copy.
+
+Another chart follows each browser over a year. It uses a saved copy too, which
+--history rewrites.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 import json
 import lzma
@@ -32,6 +35,10 @@ CHANNELS = {
     "servo": {"experimental": "nightly"},
 }
 NIGHTLIES = RESULTS / "nightlies.json.xz"
+# The build of each browser that the chart of a year follows, with a run every thirty days.
+YEAR = {"chrome": "stable", "firefox": "stable", "safari": "stable", "ladybird": "experimental", "servo": "experimental"}
+POINTS = 13
+HISTORY = RESULTS / "history.json.xz"
 
 
 def fetch(url):
@@ -54,9 +61,10 @@ def count(summary, inventory):
             "missing": len(inventory) - len(found)}
 
 
-def newest(product, label):
-    """Describe the newest run and fetch its summary."""
-    query = {"product": product, "labels": f"{label},master", "max-count": 1}
+def newest(product, label, before=None):
+    """Describe the newest run, or the newest before a time, and fetch its summary."""
+    query = {"product": product, "labels": f"{label},master", "max-count": 1,
+             **({"to": before.strftime("%Y-%m-%dT%H:%M:%SZ")} if before else {})}
     run = fetch(API + urlencode(query))[0]
     return {"product": product, "channel": CHANNELS[product][label],
             "version": run["browser_version"], "date": run["time_start"][:10],
@@ -100,15 +108,61 @@ def nightlies(priority, path=NIGHTLIES):
     return data["runs"], priority - set(data["dropped"]) | set(data["added"])
 
 
+def save_history(now, path=HISTORY):
+    """Keep a year of runs of each browser, counted on the URLs that every one of those runs has.
+
+    WPT gains tests all the time, so an older run lacks many of today's URLs. On the shared
+    URLs a count only moves when a browser passes more of the same tests. Each run is also
+    counted on the shared URLs of the priority set, the measure the dashboard leads with.
+    """
+    inventory, browsers = reference()
+    priority, _ = targets(browsers)
+
+    def read(job):
+        run, summary = newest(*job)
+        # Sixty-five summaries name the same tests. Share the names to save memory.
+        rows = {sys.intern(test.removeprefix("/")): row for test, row in summary.items()}
+        have = inventory.keys() & rows.keys()
+        return run, have, {test for test in have if summary_pass(rows[test])}
+
+    times = [now - timedelta(days=30 * back) for back in reversed(range(POINTS))]
+    with ThreadPoolExecutor(4) as pool:
+        found = list(pool.map(read, [(product, label, time) for product, label in YEAR.items() for time in times]))
+    common = set(inventory).intersection(*(have for _, have, _ in found))
+    data = {"reference": PINS["reference_sha256"], "common": sorted(common),
+            "runs": [{**run, "passed": len(passed & common), "priority": len(passed & common & priority)}
+                     for run, _, passed in found]}
+    path.write_bytes(lzma.compress(json.dumps(data, separators=(",", ":")).encode(), preset=9))
+
+
+def history(latest, priority, path=HISTORY):
+    """Return the saved year of runs, and count the URLs our own run passes among the shared ones.
+
+    The counts come twice: on every shared URL, and on those in the priority set.
+    """
+    data = json.loads(lzma.decompress(path.read_bytes()))
+    if data["reference"] != PINS["reference_sha256"]:
+        raise ValueError("The reference results changed. Run scripts/servo_latest.py --history")
+    common = set(data["common"])
+    return {"urls": len(common), "local": len(latest & common),
+            "priority": {"urls": len(common & priority), "local": len(latest & common & priority)},
+            "runs": data["runs"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / ".runs" / "servo-dashboard",
                         help="directory of the dashboard")
     parser.add_argument("--save", action="store_true",
                         help="rewrite the saved URLs that the newest Chrome and Safari both pass instead")
+    parser.add_argument("--history", action="store_true",
+                        help="rewrite the saved year of runs of each browser instead")
     args = parser.parse_args()
     if args.save:
         save_nightlies()
+        return
+    if args.history:
+        save_history(datetime.now(timezone.utc))
         return
     out = args.out
     runs = build(reference()[0].keys())

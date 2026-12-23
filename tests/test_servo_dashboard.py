@@ -9,8 +9,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
-    READINESS, REMOVALS, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
-    multiprocess_measure, run_summary, site_measures, write,
+    READINESS, REMOVALS, advisory_measure, baseline_measure, build, burndown, by_age, by_removal, devtools_measure, estimate,
+    first_added, footprint_measure, isolation_measure, priority_changes, privacy_measure, readiness,
+    multiprocess_measure, release_measure, run_summary, screenreader_measure, site_measures, site_report_measure,
+    tls_measure, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -108,10 +110,11 @@ class DashboardTests(unittest.TestCase):
     def test_site_checks_stay_empty_until_a_run_is_saved(self):
         self.assertEqual(site_measures(None), {"sites": {}, "site_failures": {}})
         row = dict.fromkeys(("load", "error"), 0)
-        rows = {"servo": {**row, "timeout": 3, "crash": 1, "shown": 60},
-                "nightly": {**row, "timeout": 5, "crash": 4, "shown": 50},
-                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80},
-                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78}}
+        # A hang counts only on a site Chrome shows.
+        rows = {"servo": {**row, "timeout": 5, "crash": 1, "shown": 60, "stuck": 4},
+                "nightly": {**row, "timeout": 7, "crash": 4, "shown": 50, "stuck": 9},
+                "chrome": {**row, "timeout": 0, "crash": 0, "shown": 80, "stuck": 0},
+                "firefox": {**row, "timeout": 1, "crash": 0, "shown": 78, "stuck": 1}}
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         # Chrome reaches every site in the share by definition, so Firefox is the one to compare with.
         self.assertEqual(found["sites"], {"passed": 60, "urls": 80, "best": "firefox",
@@ -121,6 +124,92 @@ class DashboardTests(unittest.TestCase):
         found = site_measures({"counts": {"sites": 100, "reference": 80, "browsers": rows}})
         self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
                                  "site_failures": {"count": 4}})
+
+    def test_advisory_check_counts_only_vulnerabilities(self):
+        found = [{"kind": "vulnerability", "builds": ["base", "patched"]}, {"kind": "vulnerability", "builds": ["patched"]},
+                 {"kind": "unmaintained", "builds": ["base", "patched"]}]
+        self.assertEqual(advisory_measure({"found": found}), {"count": 2, "unpatched": 1})
+
+    def test_baseline_check_counts_the_widely_available_features_with_pages(self):
+        features = {"grid": {"level": "high", "mapped": 2, "javascript": False, "tests": ["a", "b"]},
+                    "flex": {"level": "high", "mapped": 1, "javascript": False, "tests": ["c"]},
+                    "array": {"level": "high", "mapped": 0, "javascript": True, "tests": []},
+                    "popover": {"level": "low", "mapped": 1, "javascript": False, "tests": ["d"]}}
+        passed = {"servo": {"a", "d"}, "chrome": {"a", "b", "c"}, "firefox": {"a", "b", "c", "d"}, "safari": {"c"}}
+        found = baseline_measure(features, passed)
+        # Half of a feature's pages are enough, and a feature with no page is left out.
+        self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best")},
+                         {"passed": 1, "urls": 2, "browsers": {"chrome": 2, "firefox": 2, "safari": 1}, "best": "chrome"})
+        self.assertIn("newly available ones Servo passes 1 of 1. Another 1 features have no page", found["note"])
+
+    def test_developer_tools_check_counts_the_newest_saved_stage(self):
+        def panel(*reasons):
+            return {"Console": {str(number): list(runs) for number, runs in enumerate(reasons)}}
+
+        works, fails = ["", "", ""], ["no answer", "no answer", ""]
+        saved = {"browsers": {"base": panel(works, fails, fails), "a": panel(works, fails, fails),
+                              "b": panel(works, works, fails), "firefox": panel(works, works, works)}}
+        self.assertEqual(devtools_measure(saved, ["a", "b", "c"]),
+                         {"passed": 2, "urls": 3, "browsers": {"firefox": 3}, "best": "firefox"})
+
+    def test_footprint_check_gives_the_memory_of_a_blank_page(self):
+        def samples(page, key, values):
+            return [{"page": page, "status": "ok", "browser": name, key: value}
+                    for name, value in values.items() for _ in range(3)]
+
+        saved = {"machine": {"cores": 4},
+                 "sizes": {"servo": {"gzip": 75.3e6}, "chrome": {"gzip": 175e6}},
+                 "samples": [*samples("blank", "peak_mb", {"servo": 206.3, "chrome": 387.9, "firefox": 499.8}),
+                             *samples("images", "peak_mb", {"servo": 469.6, "chrome": 456.7, "firefox": 518.5}),
+                             *samples("start", "paint_ms", {"servo": 116.2, "chrome": 223.9})]}
+        found = footprint_measure(saved)
+        self.assertEqual(found["value"], "206 MB with a blank page")
+        self.assertIn("Chrome uses 388 MB and Firefox 500 MB. A page of images takes Servo 470 MB and Chrome 457 MB. "
+                      "A blank page paints 116 ms after launch, Chrome's after 224 ms. "
+                      "The whole build compressed is 75 MB, Chrome's 175 MB.", found["note"])
+
+    def test_isolation_check_counts_what_holds_at_the_newest_saved_stage(self):
+        def result(browser, build, mode, apart, locked):
+            return {"browser": browser, "build": build, "modes": {mode: {
+                "separation": {"tabs": apart, "frames": True}, "protection": {"filter": locked, "network": None}}}}
+
+        saved = [result("chromium", "159", "default", True, True), result("servo", "old", "multiprocess", True, True),
+                 result("servo", "new", "multiprocess", False, False), result("servo", "nightly-1", "multiprocess", True, True)]
+        self.assertEqual(isolation_measure(saved, ["old", "middle", "new"]),
+                         {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome"})
+
+    def test_screen_reader_check_counts_the_series_with_accessibility_on(self):
+        saved = {"series": {"passed": 36, "total": 155}, "series-default": {"passed": 0, "total": 155},
+                 "nightly": {"passed": 30, "total": 155}, "chrome": {"passed": 150, "total": 155}}
+        self.assertEqual(screenreader_measure(saved),
+                         {"passed": 36, "urls": 155, "browsers": {"chrome": 150}, "best": "chrome"})
+
+    def test_tls_check_counts_the_cases_that_match_chrome(self):
+        rows = {name: {"matches": matches} for name, matches in (("servo", 27), ("base", 26), ("chrome", 43), ("firefox", 39))}
+        # Chrome matches itself in every case, so Firefox is the one to compare with.
+        self.assertEqual(tls_measure({"counts": {"cases": 43, "browsers": rows}}),
+                         {"passed": 27, "urls": 43, "browsers": {"chrome": 43, "firefox": 39}, "best": "firefox"})
+
+    def test_privacy_check_counts_the_checks_that_apply_and_stays_preliminary(self):
+        def results(partitioning, https):
+            return {"results": {"supercookies": {str(number): {"outcome": outcome} for number, outcome in enumerate(partitioning)},
+                                "https": {str(number): {"outcome": outcome} for number, outcome in enumerate(https)}}}
+
+        saved = {"preliminary": True, "browsers": {
+            "servo": results(["pass", "fail", "unsupported"], ["fail", "fail"]),
+            "chrome": results(["pass", "pass", "fail"], ["pass", "fail"])}}
+        found = privacy_measure(saved)
+        # A check Servo cannot run is left out of its total.
+        self.assertEqual({key: found[key] for key in ("passed", "urls", "browsers", "best", "preliminary")},
+                         {"passed": 1, "urls": 4, "browsers": {"chrome": 3}, "best": "chrome", "preliminary": True})
+        self.assertIn("Servo passes 1 of 2 and Chrome 2 of 3.", found["note"])
+
+    def test_release_and_site_report_checks_read_the_saved_counts(self):
+        self.assertEqual(release_measure({"nightlies": {"built": {"30": 30, "90": 88}}}), {"value": "88 of 90 days"})
+        reports = {str(number): {"open": number % 2 == 0, "created": "2026-10-0{}T00:00:00Z".format(number)}
+                   for number in range(1, 4)}
+        saved = {"first": "2026-10-01", "last": "2026-10-14", "reports": reports}
+        self.assertEqual(site_report_measure(saved), {"value": "1.5 new a week"})
 
     def test_a_landing_check_does_not_replace_the_wide_comparison(self):
         self.assertEqual(multiprocess_measure({}), {})
@@ -164,6 +253,10 @@ class DashboardTests(unittest.TestCase):
                              if {"chrome", "safari"} <= set(row["browsers"])), totals["priority"])
         self.assertEqual(totals["firefox_safari"], 94029)
         self.assertEqual([run["product"] for run in data["nightlies"]], ["chrome", "safari"])
+        history = data["history"]
+        self.assertEqual({run["product"] for run in history["runs"]}, {*PRODUCTS, "servo"})
+        for passed in [history["local"], *(run["passed"] for run in history["runs"])]:
+            self.assertTrue(0 < passed < history["urls"] < totals["urls"])
         for run in [data["nightly"], *data["runs"], data["estimate"], data["waiting"]]:
             self.assertLessEqual(run["nightlies"], min(run["passed"], totals["nightlies"]))
         for run in [data["nightly"], *data["runs"]]:
@@ -184,7 +277,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [0, 2])
         for check in checks:
             self.assertTrue(check["others"])
-            self.assertIn(check.get("state"), (None, "running"))
+            self.assertIn(check.get("state"), (None, "running", "absent"))
             if "urls" in check:
                 self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
         for group in json.loads(READINESS.read_text()):

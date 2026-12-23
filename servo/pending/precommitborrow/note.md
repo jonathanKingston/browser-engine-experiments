@@ -1,0 +1,1 @@
+**Release the deferred commit before resuming it.** `navprecommit` kept the cell that holds a deferred commit borrowed while the commit ran, and a commit can run script. The cell is not traced and nothing else borrows it, so no page changes. [The borrow check](#borrows-held-across-a-collection) no longer lists a guard that the series adds.
