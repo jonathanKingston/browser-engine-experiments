@@ -54,7 +54,7 @@ Four tests expected the exact output or timing of `rtc` and now accept both.
 A C++ shim of about 790 lines has a plain C interface, and a driver of about 890 lines replaces the one for `rtc`. The `webrtc-sys` crate is not used: it aborts on a data channel label that is not UTF-8, and lacks interfaces that later steps need. With the shim, such a label arrives with replacement characters.
 
 * Calls are posted to libwebrtc’s thread, and its callbacks only queue events. Neither side waits for the other, except when a connection ends.
-* `bufferedAmount` is reported from libwebrtc’s thread. Through the driver, a message could reach another connection of the page before the sender knew that it was sent.
+* `bufferedAmount` and the ids of channels are reported from libwebrtc’s thread. Through the driver, another connection of the page could see the message or the channel first.
 * Media sections are rejected, by an engine without codecs. Without any engine, libwebrtc crashes on an offer that has media.
 * Changing the fingerprint without an ICE restart is refused, which libwebrtc does not check. Invalid ICE credentials are refused before the description is applied, because libwebrtc reports some of them as an internal error.
 * libwebrtc’s log is off, because it includes ICE passwords.
