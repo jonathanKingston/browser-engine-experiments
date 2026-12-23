@@ -28,6 +28,19 @@ One page, `two-unreferenced-varyings`, crashed in the second run. An earlier run
 
 A page of 267 checks covers zero, negative, huge and overflowing sizes and offsets, unpack layouts, pixel buffers, image sources, copies, mipmaps and S3TC. All pass. Another 36 checks confirm that cross-origin images and canvases throw, with and without a 3D texture bound.
 
+## The crash that `teximage3dcheck` fixes
+
+On the unpatched pin, any page that can use WebGL 2 can crash Servo with one `texImage3D` call. This one passes a 1 KB array for a texture that needs about 4.3 GB:
+
+```js
+gl.bindTexture(gl.TEXTURE_3D, gl.createTexture());
+gl.texImage3D(gl.TEXTURE_3D, 0, gl.R11F_G11F_B10F, 1222, 1979, 148, 0, gl.RGB, gl.FLOAT, new Float32Array(256));
+```
+
+The expected size, 12 × 1222 × 1979 × 148 bytes, wraps in 32 bits to 992. The array passes the size check, the driver reads past its end, and the WebGL thread segfaults. That was the result in both runs. A depth of 147 doesn't wrap and is refused with `INVALID_OPERATION`.
+
+With `teximage3dcheck`, both depths are refused and nothing crashes. A read that stayed inside mapped memory could in principle copy other data from the process into a texture. That has not been tried.
+
 ## What still fails
 
 | Pages | Cause |
@@ -47,4 +60,4 @@ SVG upload is the next change worth making, since it blocks the same pages in 2D
 - `compressedTexImage3D` and `compressedTexSubImage3D` don't read pixel buffers.
 - `copyTexSubImage3D` doesn't refuse a multisampled read framebuffer, because Servo doesn't record the sample count.
 - The results come from builds on stage 1290. The patches also apply after stage 1299, but have not been built there.
-- The size check for 2D uploads still uses 32-bit arithmetic. It has not been tested for the overflow that `teximage3dcheck` fixes.
+- The size check for 2D uploads still uses 32-bit arithmetic. It may crash in the same way as `texImage3D` did, but that has not been tested.
