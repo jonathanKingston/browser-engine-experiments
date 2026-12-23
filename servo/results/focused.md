@@ -445,3 +445,4 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [webrtcbackend](focused/webrtcbackend.json.gz) on `iteratorremoval` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcnegotiation](focused/rtcnegotiation.json.gz) on `webrtcbackend` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcdatachannels](focused/rtcdatachannels.json.gz) on `rtcnegotiation` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [wdframepaint – wdfileprompt](focused/wdfileprompt.json.gz) on `wdparentframe` (recorded trees) | 637 / 1,206 (52.82%) | 637 / 1,206 (52.82%) | 0 | 0 | 0 | 0 | 1 | 3 | 0 | 0 |

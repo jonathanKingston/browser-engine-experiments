@@ -1,6 +1,6 @@
 # WebDriver clicks in frames that are shown again
 
-`wdframepaint` and `wdfileprompt` finish the work in stages 912–918. The [matched pair](../pending/wdfileprompt/focused.json.gz) compares `wdparentframe` and `wdfileprompt` on 1,206 pages on Ubuntu 24.04 x86_64. Both builds passed 637 pages. The later build gained one assertion and lost three.
+`wdframepaint` and `wdfileprompt` finish the work in stages 912–918. The [matched pair](../results/focused/wdfileprompt.json.gz) compares `wdparentframe` and `wdfileprompt` on 1,206 pages on Ubuntu 24.04 x86_64. Both builds passed 637 pages. The later build gained one assertion and lost three.
 
 * `wdframepaint` covers a frame that is hidden and shown again. WebRender has already rendered that frame, so stage 918 does not wait. With a parent that is slow to paint, 76 of 80 clicks reached the parent instead of the frame. After the change, all 80 reached the frame.
 * `wdfileprompt` covers `show-picker-disabled-readonly.html`. It ended in an error in 2 of 50 runs at stage 918 and passed all 50 after the change. WebDriver took a picker that was correctly open for a user prompt.

@@ -1,1 +1,0 @@
-**Do not report a file picker as a WebDriver user prompt.** The specification lists only alert, beforeunload, confirm and prompt dialogs. Servo could not dismiss the picker either, so every command failed while one was open.
