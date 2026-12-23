@@ -13,8 +13,11 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 | 1180 `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
 | `sandboxedblob` | Mixed Content: only a potentially trustworthy URL may load, and an opaque origin is not | Loads a `blob:` URL with an opaque origin, such as a worker of a sandboxed page | WPT | `compat_opaque_blob_enabled` |
 | `authentry` | Fetch: makes an authentication entry whatever the response is | Forgets credentials that the server answers with a 401 | Sending them again would only fail again | `compat_forget_refused_credentials_enabled` |
+| `styleerrorevent` | HTML: a `<style>` element whose contents a policy blocks gets no event | Fires `error` at it | Other browsers and WPT | `compat_style_error_event_enabled` |
+| `javascripturltarget` | [CSP](https://www.w3.org/TR/CSP/#should-block-navigation-request): only the policies of the document that started the navigation apply to a `javascript:` URL | Also checks the policies of the document it runs in | Chrome and Safari do, and WPT tests it. See [whatwg/html#4651](https://github.com/whatwg/html/issues/4651) | `compat_javascript_url_target_policy_enabled` |
+| `prefetchpolicy` | [CSP](https://www.w3.org/TR/CSP/#does-resource-hint-violate-policy): the source list of `default-src` cannot allow a prefetch | Lets it | `default-src 'self'` would otherwise block every prefetch. WPT expects otherwise | `compat_prefetch_default_src_enabled` |
 
-`compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
+`compatcsp` adds the preferences for `styleerrorevent`, `javascripturltarget` and `prefetchpolicy`. Turning them off was checked with small pages, not with WPT. `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
 ## Without a preference yet
 

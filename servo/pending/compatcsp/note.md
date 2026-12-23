@@ -1,0 +1,1 @@
+**Add preferences for three differences from the policy specifications.** `styleerrorevent`, `javascripturltarget` and `prefetchpolicy` use them. [All such preferences](notes/specification-differences.md).
