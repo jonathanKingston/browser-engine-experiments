@@ -1,0 +1,1977 @@
+Subject: [PATCH] servo: Paint COLR version 1 glyphs in page text
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 1ca9f8d7711ea67dee62adea792e7f75ee43ce4a..96732009d1e5e622be4c62b9872e853acbf95f4a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9427,6 +9427,7 @@ dependencies = [
+  "unicode-script",
+  "url",
+  "uuid",
++ "vello_cpu",
+  "webrender_api",
+  "winapi",
+  "xml",
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 5fcc2c5ffe99c4fc959765a1f7eae9a9cfe5a8dc..fa52cc99ca66d68d627aafa3d0dd676857dd1df8 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -250,6 +250,9 @@ pub struct Preferences {
+     /// Apply the alpha of the text color to the palette colors of layered color glyphs, as
+     /// Chromium does. The specification says that `color` has no effect on them.
+     pub compat_color_glyph_alpha_enabled: bool,
++    /// Interpolate the gradients of color glyphs between sRGB values, as Chromium does. The
++    /// specification asks for linear light.
++    pub compat_color_glyph_srgb_gradients_enabled: bool,
+     /// Keep an element as the drag target if it does not cancel `dragenter`, as other browsers do.
+     /// The specification replaces it with the body element.
+     pub compat_drag_target_enabled: bool,
+@@ -728,6 +731,7 @@ impl Preferences {
+             expensive_accessibility_test_assertions_enabled: false,
+             compat_beacon_mixed_content_enabled: true,
+             compat_color_glyph_alpha_enabled: true,
++            compat_color_glyph_srgb_gradients_enabled: true,
+             compat_drag_target_enabled: true,
+             fonts_default: String::new(),
+             fonts_default_monospace_size: 13,
+diff --git a/components/fonts/Cargo.toml b/components/fonts/Cargo.toml
+index 7a3047566b58a7140e618706b8ec88f39a14fede..652fd8f23f550154602a7af2874cb17185962818 100644
+--- a/components/fonts/Cargo.toml
++++ b/components/fonts/Cargo.toml
+@@ -66,6 +66,7 @@ unicode-properties = { workspace = true }
+ unicode-script = { workspace = true }
+ url = { workspace = true }
+ uuid = { workspace = true, features = ["v4"] }
++vello_cpu = { workspace = true }
+ webrender_api = { workspace = true }
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+diff --git a/components/fonts/color_glyph_painter.rs b/components/fonts/color_glyph_painter.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45a9ce0f89937986d9da42478003fc9db0b69a4b
+--- /dev/null
++++ b/components/fonts/color_glyph_painter.rs
+@@ -0,0 +1,814 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Measures and paints the color glyphs that version 1 of the `COLR` table describes as graphs of
++//! clips, gradients, transforms and blend modes.
++
++use std::rc::Rc;
++
++use color::{ColorSpaceTag, DynamicColor, HueDirection};
++use kurbo::{Affine, BezPath, Point, Rect, Shape};
++use peniko::{
++    BlendMode, Color, Compose, Extend, Gradient, LinearGradientPosition, Mix,
++    RadialGradientPosition, SweepGradientPosition,
++};
++use read_fonts::TableProvider;
++use read_fonts::tables::colr::{Colr, Paint};
++use read_fonts::types::{BoundingBox, Matrix};
++use rustc_hash::FxHashMap;
++use servo_config::pref;
++use skrifa::GlyphId;
++use skrifa::font::glyph::color::{
++    Brush, ColorGlyph, ColorGlyphVersion, ColorStop, CompositeMode, Extend as GlyphExtend,
++    PaintSink,
++};
++use skrifa::font::glyph::outline::{DrawOptions, OutlineGlyphs, PathSink};
++use style::color::AbsoluteColor;
++use vello_cpu::{Pixmap, RenderContext, RenderSettings, Resources, color, kurbo, peniko};
++
++use crate::color_glyphs::FOREGROUND_PALETTE_INDEX;
++
++/// How deep and how large a paint graph can be. `read-fonts` has the same limits, but it reads
++/// every stop of every gradient on the way, so the number of stops needs a limit as well.
++const MAX_DEPTH: usize = 64;
++const MAX_NODES: usize = 16_384;
++const MAX_COLOR_STOPS: usize = 1 << 17;
++
++/// The largest number of path elements in the outlines that one glyph is clipped to.
++const MAX_PATH_ELEMENTS: usize = 1 << 19;
++
++/// Coordinates beyond this are not painted. The rasterizer uses single precision.
++const MAX_COORDINATE: f64 = (1 << 24) as f64;
++
++/// Where stops go that are at the end of a color line but are not the last one there.
++const BEFORE_LAST_STOP: f32 = 1.0 - 1.0 / 4096.0;
++
++/// The result of measuring a color glyph.
++#[derive(Clone, Copy, Debug)]
++pub enum MeasuredColorGlyph {
++    /// The description of the glyph is broken or too large. The value is the cost of finding that
++    /// out, in the same unit as [`PaintedGlyphInfo::operations`].
++    Unusable(usize),
++    /// The glyph does not paint anything.
++    Empty(usize),
++    /// The glyph can be painted.
++    Painted(PaintedGlyphInfo),
++}
++
++/// What it takes to paint a color glyph.
++#[derive(Clone, Copy, Debug)]
++pub struct PaintedGlyphInfo {
++    /// An area that contains all of the glyph, in font units with an upward y axis.
++    pub bounds: Rect,
++    /// Whether the glyph uses the color of the text.
++    pub uses_foreground: bool,
++    /// Whether the glyph has blend modes other than the usual one, which need separate layers.
++    has_blend_modes: bool,
++    /// The cost of painting this glyph that does not depend on its size. This is roughly the
++    /// number of paint operations.
++    pub operations: usize,
++    /// The sum of the areas that all paint operations cover, in square font units.
++    pub painted_area: f64,
++}
++
++/// The number of nodes and gradient stops that a traversal of a paint graph reads.
++#[derive(Default)]
++struct GraphSize {
++    nodes: usize,
++    color_stops: usize,
++}
++
++impl GraphSize {
++    /// Add a paint and everything below it. Returns `None` if the graph is broken or too large.
++    fn add(&mut self, colr: &Colr, paint: &Paint, depth: usize) -> Option<()> {
++        self.nodes += 1;
++        if self.nodes > MAX_NODES || depth > MAX_DEPTH {
++            return None;
++        }
++
++        let color_stops = match paint {
++            Paint::ColrLayers(layers) => {
++                let first = layers.first_layer_index() as usize;
++                for index in first..first.checked_add(usize::from(layers.num_layers()))? {
++                    self.add(colr, &colr.v1_layer(index)?.0, depth + 1)?;
++                }
++                return Some(());
++            },
++            Paint::ColrGlyph(glyph) => {
++                let (paint, _) = colr.v1_base_glyph(glyph.glyph_id().into())?;
++                return self.add(colr, &paint, depth + 1);
++            },
++            Paint::Composite(composite) => {
++                self.add(colr, &composite.backdrop_paint().ok()?, depth + 1)?;
++                return self.add(colr, &composite.source_paint().ok()?, depth + 1);
++            },
++            Paint::Solid(_) | Paint::VarSolid(_) => return Some(()),
++            Paint::LinearGradient(paint) => paint.color_line().ok()?.num_stops(),
++            Paint::VarLinearGradient(paint) => paint.color_line().ok()?.num_stops(),
++            Paint::RadialGradient(paint) => paint.color_line().ok()?.num_stops(),
++            Paint::VarRadialGradient(paint) => paint.color_line().ok()?.num_stops(),
++            Paint::SweepGradient(paint) => paint.color_line().ok()?.num_stops(),
++            Paint::VarSweepGradient(paint) => paint.color_line().ok()?.num_stops(),
++            Paint::Glyph(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::Glyph2(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::Transform(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::VarTransform(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::Translate(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::VarTranslate(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::Scale(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::VarScale(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::ScaleAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::VarScaleAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::ScaleUniform(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::VarScaleUniform(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::ScaleUniformAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::VarScaleUniformAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::Rotate(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::VarRotate(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::RotateAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::VarRotateAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::Skew(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::VarSkew(paint) => return self.add(colr, &paint.paint().ok()?, depth + 1),
++            Paint::SkewAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++            Paint::VarSkewAroundCenter(paint) => {
++                return self.add(colr, &paint.paint().ok()?, depth + 1);
++            },
++        };
++        self.color_stops += usize::from(color_stops);
++        (self.color_stops <= MAX_COLOR_STOPS).then_some(())
++    }
++}
++
++/// The transforms, clips and outlines that measuring and painting both have to keep track of.
++struct GraphState<'a> {
++    transforms: Vec<Affine>,
++    /// The bounds of each clip and all of the clips below it.
++    clips: Vec<Rect>,
++    outlines: OutlineGlyphs<'a>,
++    outline_cache: FxHashMap<GlyphId, Option<Rc<BezPath>>>,
++}
++
++impl<'a> GraphState<'a> {
++    fn new(font: &'a skrifa::Font, transform: Affine) -> Self {
++        Self {
++            transforms: vec![transform],
++            clips: Vec::new(),
++            outlines: font.outline_glyphs(),
++            outline_cache: Default::default(),
++        }
++    }
++
++    fn transform(&self) -> Affine {
++        self.transforms.last().copied().unwrap_or_default()
++    }
++
++    fn push_transform(&mut self, transform: Matrix<f32>) {
++        self.transforms.push(self.transform() * affine(transform));
++    }
++
++    /// The outline of a glyph in font units, if it has one.
++    fn outline(&mut self, glyph: GlyphId) -> Option<Rc<BezPath>> {
++        let outlines = &self.outlines;
++        self.outline_cache
++            .entry(glyph)
++            .or_insert_with(|| {
++                let mut path = OutlinePath(BezPath::new());
++                outlines
++                    .get(glyph)?
++                    .draw(&DrawOptions::new(), Default::default(), &mut path)
++                    .ok()?;
++                Some(Rc::new(path.0))
++            })
++            .clone()
++    }
++
++    /// The area that a path covers inside of the current clip.
++    fn clipped_bounds(&self, path: &BezPath) -> Rect {
++        let bounds = self
++            .transform()
++            .transform_rect_bbox(path.control_box())
++            .intersect(self.clips.last().copied().unwrap_or(Rect::new(
++                -MAX_COORDINATE,
++                -MAX_COORDINATE,
++                MAX_COORDINATE,
++                MAX_COORDINATE,
++            )));
++        let is_paintable =
++            is_paintable(self.transform(), path.control_box()) && bounds.area().is_finite();
++        if is_paintable { bounds } else { Rect::ZERO }
++    }
++
++    fn push_clip(&mut self, path: &BezPath) {
++        self.clips.push(self.clipped_bounds(path));
++    }
++}
++
++/// Whether the transformed box only has coordinates that the rasterizer can handle.
++fn is_paintable(transform: Affine, bounds: Rect) -> bool {
++    let bounds = transform.transform_rect_bbox(bounds);
++    // Comparisons with NaN are false.
++    transform.is_finite() &&
++        bounds.x0 >= -MAX_COORDINATE &&
++        bounds.y0 >= -MAX_COORDINATE &&
++        bounds.x1 <= MAX_COORDINATE &&
++        bounds.y1 <= MAX_COORDINATE
++}
++
++/// Finds out how large a glyph is and how much work it takes to paint it.
++struct GlyphMeasurer<'a> {
++    state: GraphState<'a>,
++    bounds: Option<Rect>,
++    uses_foreground: bool,
++    has_blend_modes: bool,
++    operations: usize,
++    path_elements: usize,
++    painted_area: f64,
++    /// The number of paint operations that are not clipped, so that they cover the whole glyph.
++    unclipped_operations: usize,
++}
++
++impl GlyphMeasurer<'_> {
++    fn outline(&mut self, glyph: GlyphId) -> Rc<BezPath> {
++        self.operations += 1;
++        // Loading outlines is slow, so do not load more than necessary to exceed the limit.
++        if self.path_elements > MAX_PATH_ELEMENTS {
++            return Default::default();
++        }
++        let outline = self.state.outline(glyph).unwrap_or_default();
++        self.path_elements += outline.elements().len();
++        outline
++    }
++
++    fn fill_bounds(&mut self, bounds: Rect, brush: &Brush) {
++        self.painted_area += bounds.area();
++        if !bounds.is_zero_area() {
++            self.bounds = Some(self.bounds.map_or(bounds, |other| other.union(bounds)));
++        }
++        self.add_brush(brush);
++    }
++
++    fn add_brush(&mut self, brush: &Brush) {
++        self.operations += 1;
++        let color_stops = match brush {
++            Brush::Solid { palette_index, .. } => {
++                self.uses_foreground |= *palette_index == FOREGROUND_PALETTE_INDEX;
++                return;
++            },
++            Brush::LinearGradient { color_stops, .. } |
++            Brush::RadialGradient { color_stops, .. } |
++            Brush::SweepGradient { color_stops, .. } => color_stops,
++        };
++        self.uses_foreground |= color_stops
++            .iter()
++            .any(|stop| stop.palette_index == FOREGROUND_PALETTE_INDEX);
++    }
++}
++
++impl PaintSink for GlyphMeasurer<'_> {
++    fn push_transform(&mut self, transform: Matrix<f32>) {
++        self.state.push_transform(transform);
++    }
++
++    fn pop_transform(&mut self) {
++        self.state.transforms.pop();
++    }
++
++    fn push_clip_glyph(&mut self, glyph: GlyphId) {
++        let outline = self.outline(glyph);
++        self.state.push_clip(&outline);
++    }
++
++    fn push_clip_box(&mut self, clip_box: BoundingBox<f32>) {
++        self.state.push_clip(&rect(clip_box).to_path(0.1));
++    }
++
++    fn pop_clip(&mut self) {
++        self.state.clips.pop();
++    }
++
++    fn fill(&mut self, brush: Brush<'_>) {
++        match self.state.clips.last() {
++            Some(bounds) => self.fill_bounds(*bounds, &brush),
++            // This is only useful with a blend mode that limits it to another part of the glyph.
++            None => {
++                self.unclipped_operations += 1;
++                self.add_brush(&brush);
++            },
++        }
++    }
++
++    fn fill_glyph(&mut self, glyph: GlyphId, _: Option<Matrix<f32>>, brush: Brush<'_>) {
++        let outline = self.outline(glyph);
++        let bounds = self.state.clipped_bounds(&outline);
++        self.fill_bounds(bounds, &brush);
++    }
++
++    fn push_layer(&mut self, mode: CompositeMode) {
++        self.operations += 1;
++        self.has_blend_modes |= blend_mode(mode) != BlendMode::default();
++        // Every layer is blended with the one below.
++        match self.state.clips.last() {
++            Some(bounds) => self.painted_area += bounds.area(),
++            None => self.unclipped_operations += 1,
++        }
++    }
++}
++
++fn paint_graph(font: &skrifa::Font, glyph_id: GlyphId) -> Option<ColorGlyph<'_>> {
++    font.color_glyphs()
++        .get_with_version(glyph_id, ColorGlyphVersion::ColrV1)
++}
++
++/// Find out how large a glyph is and what it takes to paint it.
++pub(crate) fn measure_glyph(font: &skrifa::Font, glyph_id: GlyphId) -> MeasuredColorGlyph {
++    let mut size = GraphSize::default();
++    let is_usable = font.tables().colr().is_ok_and(|colr| {
++        colr.v1_base_glyph(glyph_id)
++            .is_some_and(|(paint, _)| size.add(&colr, &paint, 0).is_some())
++    });
++    let mut measurer = GlyphMeasurer {
++        state: GraphState::new(font, Affine::IDENTITY),
++        bounds: None,
++        uses_foreground: false,
++        has_blend_modes: false,
++        operations: size.nodes + size.color_stops / 8,
++        path_elements: 0,
++        painted_area: 0.0,
++        unclipped_operations: 0,
++    };
++    let is_usable = is_usable &&
++        paint_graph(font, glyph_id).is_some_and(|glyph| glyph.paint(&mut measurer).is_ok()) &&
++        measurer.path_elements <= MAX_PATH_ELEMENTS;
++
++    let operations = measurer.operations + measurer.path_elements / 8;
++    if !is_usable {
++        return MeasuredColorGlyph::Unusable(operations);
++    }
++    let Some(bounds) = measurer.bounds else {
++        return MeasuredColorGlyph::Empty(operations);
++    };
++    MeasuredColorGlyph::Painted(PaintedGlyphInfo {
++        bounds,
++        uses_foreground: measurer.uses_foreground,
++        has_blend_modes: measurer.has_blend_modes,
++        operations,
++        painted_area: measurer.painted_area + measurer.unclipped_operations as f64 * bounds.area(),
++    })
++}
++
++/// Paints a glyph with the same rasterizer that canvas elements use.
++struct GlyphPainter<'a> {
++    state: GraphState<'a>,
++    context: RenderContext,
++    palette: &'a [AbsoluteColor],
++    foreground: AbsoluteColor,
++    has_blend_modes: bool,
++}
++
++impl GlyphPainter<'_> {
++    /// A color of the palette or of the text. Returns `None` if the palette does not have it.
++    fn color(&self, palette_index: u16, alpha: f32) -> Option<Color> {
++        let color = match palette_index {
++            FOREGROUND_PALETTE_INDEX => &self.foreground,
++            _ => self.palette.get(usize::from(palette_index))?,
++        }
++        .into_srgb_legacy();
++        let components = color.raw_components();
++        let alpha = components[3].clamp(0.0, 1.0) * alpha.clamp(0.0, 1.0);
++        Some(Color::new([
++            components[0].clamp(0.0, 1.0),
++            components[1].clamp(0.0, 1.0),
++            components[2].clamp(0.0, 1.0),
++            alpha,
++        ]))
++    }
++
++    fn color_stops(&self, stops: &[ColorStop]) -> Option<Vec<peniko::ColorStop>> {
++        let mut stops: Vec<_> = stops
++            .iter()
++            .map(|stop| {
++                Some(peniko::ColorStop {
++                    offset: stop.offset.clamp(0.0, 1.0),
++                    color: self.color(stop.palette_index, stop.alpha)?.into(),
++                })
++            })
++            .collect::<Option<_>>()?;
++        // The rasterizer continues with the first of several stops at the end, not with the last.
++        if let Some((_, others)) = stops.split_last_mut() {
++            for stop in others.iter_mut().rev() {
++                if stop.offset <= BEFORE_LAST_STOP {
++                    break;
++                }
++                stop.offset = BEFORE_LAST_STOP;
++            }
++        }
++        Some(stops)
++    }
++
++    /// Use a brush for what is painted next. Returns whether there is anything to paint.
++    fn set_brush(&mut self, brush: Brush<'_>) -> bool {
++        let (kind, stops, extend) = match brush {
++            Brush::Solid {
++                palette_index,
++                alpha,
++            } => {
++                let color = self.color(palette_index, alpha);
++                if let Some(color) = color {
++                    self.context.set_paint(color);
++                }
++                return color.is_some();
++            },
++            Brush::LinearGradient {
++                p0,
++                p1,
++                color_stops,
++                extend,
++            } => {
++                let position = LinearGradientPosition::new(point(p0), point(p1));
++                (position.into(), self.color_stops(color_stops), extend)
++            },
++            Brush::RadialGradient {
++                c0,
++                r0,
++                c1,
++                r1,
++                color_stops,
++                extend,
++            } => {
++                let stops = self.color_stops(color_stops);
++                let gradient = RadialGradientPosition {
++                    start_center: point(c0),
++                    start_radius: r0,
++                    end_center: point(c1),
++                    end_radius: r1,
++                };
++                match stops.and_then(|stops| without_negative_radii(gradient, stops, extend)) {
++                    Some((gradient, stops)) => (gradient.into(), Some(stops), extend),
++                    None => return false,
++                }
++            },
++            Brush::SweepGradient {
++                c0,
++                start_angle,
++                mut end_angle,
++                color_stops,
++                extend,
++            } => {
++                // An empty sweep is a sharp edge between the first and the last color.
++                if end_angle - start_angle < 0.01 {
++                    end_angle = start_angle + 0.01;
++                }
++                // The angles are clockwise, but the y axis points up.
++                let position = SweepGradientPosition {
++                    center: Point::new(f64::from(c0.x), -f64::from(c0.y)),
++                    start_angle: start_angle.to_radians(),
++                    end_angle: end_angle.to_radians(),
++                };
++                let transform = *self.context.paint_transform() * Affine::FLIP_Y;
++                self.context.set_paint_transform(transform);
++                (position.into(), self.color_stops(color_stops), extend)
++            },
++        };
++        let Some(stops) = stops else {
++            return false;
++        };
++        self.context.set_paint(Gradient {
++            kind,
++            extend: match extend {
++                GlyphExtend::Repeat => Extend::Repeat,
++                GlyphExtend::Reflect => Extend::Reflect,
++                _ => Extend::Pad,
++            },
++            stops: stops.as_slice().into(),
++            interpolation_cs: interpolation_color_space(),
++            ..Default::default()
++        });
++        true
++    }
++}
++
++impl PaintSink for GlyphPainter<'_> {
++    fn push_transform(&mut self, transform: Matrix<f32>) {
++        self.state.push_transform(transform);
++    }
++
++    fn pop_transform(&mut self) {
++        self.state.transforms.pop();
++    }
++
++    fn push_clip_glyph(&mut self, glyph: GlyphId) {
++        let outline = self.state.outline(glyph).unwrap_or_default();
++        self.push_clip(&outline);
++    }
++
++    fn push_clip_box(&mut self, clip_box: BoundingBox<f32>) {
++        self.push_clip(&rect(clip_box).to_path(0.1));
++    }
++
++    fn pop_clip(&mut self) {
++        self.state.clips.pop();
++        self.context.pop_clip();
++    }
++
++    fn fill(&mut self, brush: Brush<'_>) {
++        let image = Rect::new(
++            0.0,
++            0.0,
++            f64::from(self.context.width()),
++            f64::from(self.context.height()),
++        );
++        let bounds = self.state.clips.last().copied().unwrap_or(image);
++        if bounds.is_zero_area() {
++            return;
++        }
++        // The clip has antialiased edges already.
++        let bounds = bounds.expand();
++        self.context.set_transform(Affine::IDENTITY);
++        self.context.set_paint_transform(self.state.transform());
++        if self.set_brush(brush) {
++            self.context.fill_rect(&bounds);
++        }
++    }
++
++    fn fill_glyph(
++        &mut self,
++        glyph: GlyphId,
++        brush_transform: Option<Matrix<f32>>,
++        brush: Brush<'_>,
++    ) {
++        let Some(outline) = self.state.outline(glyph) else {
++            return;
++        };
++        if self.state.clipped_bounds(&outline).is_zero_area() {
++            return;
++        }
++        self.context.set_transform(self.state.transform());
++        self.context
++            .set_paint_transform(brush_transform.map(affine).unwrap_or_default());
++        if self.set_brush(brush) {
++            self.context.fill_path(&outline);
++        }
++    }
++
++    fn push_layer(&mut self, mode: CompositeMode) {
++        if self.has_blend_modes {
++            self.context.push_blend_layer(blend_mode(mode));
++        }
++    }
++
++    fn pop_layer(&mut self) {
++        if self.has_blend_modes {
++            self.context.pop_layer();
++        }
++    }
++}
++
++impl GlyphPainter<'_> {
++    fn push_clip(&mut self, path: &BezPath) {
++        self.state.push_clip(path);
++        if self
++            .state
++            .clips
++            .last()
++            .is_some_and(|clip| clip.is_zero_area())
++        {
++            // This hides everything, and avoids passing on coordinates that are out of range.
++            self.context.set_transform(Affine::IDENTITY);
++            self.context.push_clip_path(&BezPath::new());
++        } else {
++            self.context.set_transform(self.state.transform());
++            self.context.push_clip_path(path);
++        }
++    }
++}
++
++/// Paint a glyph to an image of the given size, as premultiplied RGBA pixels. The transform
++/// converts from font units with an upward y axis to pixels with a downward y axis.
++pub(crate) fn paint_glyph(
++    font: &skrifa::Font,
++    glyph_id: GlyphId,
++    info: &PaintedGlyphInfo,
++    palette: &[AbsoluteColor],
++    foreground: AbsoluteColor,
++    transform: Affine,
++    (width, height): (u16, u16),
++) -> Vec<u8> {
++    let settings = RenderSettings {
++        num_threads: 0,
++        ..Default::default()
++    };
++    let mut painter = GlyphPainter {
++        state: GraphState::new(font, transform),
++        context: RenderContext::new_with(width, height, settings),
++        palette,
++        foreground,
++        has_blend_modes: info.has_blend_modes,
++    };
++    // Measuring the glyph has already shown that this succeeds.
++    let _ = paint_graph(font, glyph_id).map(|glyph| glyph.paint(&mut painter));
++
++    let mut pixmap = Pixmap::new(width, height);
++    painter
++        .context
++        .render(&mut pixmap, &mut Resources::default());
++    pixmap.data_as_u8_slice().to_vec()
++}
++
++/// Radii can become negative when the color line starts before 0 or ends after 1. Nothing is
++/// painted there, so remove that part of the color line, or start at a later repetition.
++fn without_negative_radii(
++    mut gradient: RadialGradientPosition,
++    mut stops: Vec<peniko::ColorStop>,
++    extend: GlyphExtend,
++) -> Option<(RadialGradientPosition, Vec<peniko::ColorStop>)> {
++    let (r0, r1) = (gradient.start_radius, gradient.end_radius);
++    if r0 >= 0.0 && r1 >= 0.0 {
++        return Some((gradient, stops));
++    }
++    let center = gradient.end_center - gradient.start_center;
++    let difference = r1 - r0;
++    let at = |offset: f32| {
++        (
++            gradient.start_center + center * f64::from(offset),
++            (r0 + difference * offset).max(0.0),
++        )
++    };
++
++    if matches!(extend, GlyphExtend::Repeat | GlyphExtend::Reflect) {
++        if difference == 0.0 {
++            return None;
++        }
++        // Reflected color lines only look the same after an even number of repetitions.
++        let period = if extend == GlyphExtend::Reflect {
++            2.0
++        } else {
++            1.0
++        };
++        let repetitions = (-r0.min(r1) / difference.abs() / period).ceil() * period;
++        let shift = repetitions * difference.signum();
++        let (start, end) = (at(shift), at(shift + 1.0));
++        (gradient.start_center, gradient.start_radius) = start;
++        (gradient.end_center, gradient.end_radius) = end;
++        return Some((gradient, stops));
++    }
++
++    if r0 <= 0.0 && r1 <= 0.0 {
++        return None;
++    }
++    let zero = (-r0 / difference).clamp(0.0, 1.0);
++    let color = color_at(&stops, zero)?;
++    let boundary = peniko::ColorStop {
++        offset: zero,
++        color: color.into(),
++    };
++    if r0 < 0.0 {
++        stops.retain(|stop| stop.offset > zero);
++        stops.insert(0, boundary);
++        for stop in &mut stops {
++            stop.offset = ((stop.offset - zero) / (1.0 - zero)).clamp(0.0, 1.0);
++        }
++        (gradient.start_center, gradient.start_radius) = at(zero);
++        gradient.start_radius = 0.0;
++    } else {
++        stops.retain(|stop| stop.offset < zero);
++        stops.push(boundary);
++        for stop in &mut stops {
++            stop.offset = (stop.offset / zero).clamp(0.0, 1.0);
++        }
++        (gradient.end_center, gradient.end_radius) = at(zero);
++        gradient.end_radius = 0.0;
++    }
++    Some((gradient, stops))
++}
++
++/// The color space that gradients interpolate colors in. The specification asks for linear light,
++/// but other browsers use the encoded values.
++fn interpolation_color_space() -> ColorSpaceTag {
++    if pref!(compat_color_glyph_srgb_gradients_enabled) {
++        ColorSpaceTag::Srgb
++    } else {
++        ColorSpaceTag::LinearSrgb
++    }
++}
++
++/// The color of a color line at the given offset, interpolated with premultiplied alpha.
++fn color_at(stops: &[peniko::ColorStop], offset: f32) -> Option<Color> {
++    let next = stops.partition_point(|stop| stop.offset <= offset);
++    let color = |index: usize| -> Option<Color> { Some(stops.get(index)?.color.to_alpha_color()) };
++    let Some(previous) = next.checked_sub(1) else {
++        return color(0);
++    };
++    if next == stops.len() {
++        return color(previous);
++    }
++    let (start, end) = (stops[previous].offset, stops[next].offset);
++    let interpolator = DynamicColor::from_alpha_color(color(previous)?).interpolate(
++        DynamicColor::from_alpha_color(color(next)?),
++        interpolation_color_space(),
++        HueDirection::default(),
++    );
++    Some(
++        interpolator
++            .eval((offset - start) / (end - start))
++            .to_alpha_color(),
++    )
++}
++
++/// Collects an outline as a path.
++struct OutlinePath(BezPath);
++
++impl PathSink for OutlinePath {
++    fn move_to(&mut self, x: f32, y: f32) {
++        self.0.move_to((x, y));
++    }
++
++    fn line_to(&mut self, x: f32, y: f32) {
++        self.0.line_to((x, y));
++    }
++
++    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
++        self.0.quad_to((cx0, cy0), (x, y));
++    }
++
++    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
++        self.0.curve_to((cx0, cy0), (cx1, cy1), (x, y));
++    }
++
++    fn close(&mut self) {
++        self.0.close_path();
++    }
++}
++
++fn affine(matrix: Matrix<f32>) -> Affine {
++    Affine::new([
++        f64::from(matrix.xx),
++        f64::from(matrix.yx),
++        f64::from(matrix.xy),
++        f64::from(matrix.yy),
++        f64::from(matrix.dx),
++        f64::from(matrix.dy),
++    ])
++}
++
++fn point(point: read_fonts::types::Point<f32>) -> Point {
++    Point::new(f64::from(point.x), f64::from(point.y))
++}
++
++fn rect(bounds: BoundingBox<f32>) -> Rect {
++    Rect::new(
++        f64::from(bounds.x_min),
++        f64::from(bounds.y_min),
++        f64::from(bounds.x_max),
++        f64::from(bounds.y_max),
++    )
++}
++
++fn blend_mode(mode: CompositeMode) -> BlendMode {
++    match mode {
++        CompositeMode::Clear => Compose::Clear.into(),
++        CompositeMode::Src => Compose::Copy.into(),
++        CompositeMode::Dest => Compose::Dest.into(),
++        CompositeMode::DestOver => Compose::DestOver.into(),
++        CompositeMode::SrcIn => Compose::SrcIn.into(),
++        CompositeMode::DestIn => Compose::DestIn.into(),
++        CompositeMode::SrcOut => Compose::SrcOut.into(),
++        CompositeMode::DestOut => Compose::DestOut.into(),
++        CompositeMode::SrcAtop => Compose::SrcAtop.into(),
++        CompositeMode::DestAtop => Compose::DestAtop.into(),
++        CompositeMode::Xor => Compose::Xor.into(),
++        CompositeMode::Plus => Compose::Plus.into(),
++        CompositeMode::Screen => Mix::Screen.into(),
++        CompositeMode::Overlay => Mix::Overlay.into(),
++        CompositeMode::Darken => Mix::Darken.into(),
++        CompositeMode::Lighten => Mix::Lighten.into(),
++        CompositeMode::ColorDodge => Mix::ColorDodge.into(),
++        CompositeMode::ColorBurn => Mix::ColorBurn.into(),
++        CompositeMode::HardLight => Mix::HardLight.into(),
++        CompositeMode::SoftLight => Mix::SoftLight.into(),
++        CompositeMode::Difference => Mix::Difference.into(),
++        CompositeMode::Exclusion => Mix::Exclusion.into(),
++        CompositeMode::Multiply => Mix::Multiply.into(),
++        CompositeMode::HslHue => Mix::Hue.into(),
++        CompositeMode::HslSaturation => Mix::Saturation.into(),
++        CompositeMode::HslColor => Mix::Color.into(),
++        CompositeMode::HslLuminosity => Mix::Luminosity.into(),
++        CompositeMode::SrcOver | CompositeMode::Unknown => BlendMode::default(),
++    }
++}
+diff --git a/components/fonts/color_glyphs.rs b/components/fonts/color_glyphs.rs
+index 040942e3093085de78873f90d640b4ce2d26ce8d..96bf736fb36d9d38e5d34c0d0d0b80447f9128c2 100644
+--- a/components/fonts/color_glyphs.rs
++++ b/components/fonts/color_glyphs.rs
+@@ -6,11 +6,15 @@ use read_fonts::TableProvider;
+ use read_fonts::tables::colr::Colr;
+ use read_fonts::tables::cpal::PaletteType;
+ use style::color::AbsoluteColor;
++use vello_cpu::kurbo::Affine;
+ 
+ use crate::GlyphId;
++use crate::color_glyph_painter::{
++    MeasuredColorGlyph, PaintedGlyphInfo, measure_glyph, paint_glyph,
++};
+ 
+ /// The palette index that stands for the text color instead of a palette entry.
+-const FOREGROUND_PALETTE_INDEX: u16 = 0xFFFF;
++pub(crate) const FOREGROUND_PALETTE_INDEX: u16 = 0xFFFF;
+ 
+ /// The color of one layer of a color glyph.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -21,12 +25,13 @@ pub enum ColorGlyphLayerColor {
+     Palette(AbsoluteColor),
+ }
+ 
+-/// The color glyphs of a font that are described as stacks of single-color outlines, which is
+-/// what version 0 of the [`COLR`] table provides. Glyphs that only have a version 1 description
+-/// are not included.
++/// The color glyphs of a font that are described in the [`COLR`] table. Version 0 describes glyphs
++/// as stacks of single-color outlines. Version 1 has gradients, transforms and blend modes too, so
++/// those glyphs are painted to images here.
+ ///
+ /// [`COLR`]: https://learn.microsoft.com/en-us/typography/opentype/spec/colr
+ pub struct ColorGlyphs<'a> {
++    font: &'a skrifa::Font,
+     colr: Colr<'a>,
+     palette: &'a [AbsoluteColor],
+     glyph_count: u32,
+@@ -35,6 +40,7 @@ pub struct ColorGlyphs<'a> {
+ impl<'a> ColorGlyphs<'a> {
+     pub(crate) fn new(font: &'a skrifa::Font, palette: &'a [AbsoluteColor]) -> Option<Self> {
+         Some(Self {
++            font,
+             colr: font.tables().colr().ok()?,
+             palette,
+             glyph_count: font.num_glyphs(),
+@@ -46,16 +52,59 @@ impl<'a> ColorGlyphs<'a> {
+         Self { palette, ..self }
+     }
+ 
+-    /// The number of layers in the given glyph, or `None` if the glyph has no layers or refers to
+-    /// layers that are not in the font. Such a glyph should be painted as an ordinary outline.
++    /// The colors that palette indices refer to.
++    pub fn palette(&self) -> &'a [AbsoluteColor] {
++        self.palette
++    }
++
++    /// The size of the font in the units of its outlines.
++    pub fn units_per_em(&self) -> u16 {
++        self.font.units_per_em()
++    }
++
++    /// Whether the given glyph has a version 1 description, which should be preferred.
++    pub fn is_painted(&self, glyph_id: GlyphId) -> bool {
++        self.colr.v1_base_glyph(glyph_id.into()).is_some()
++    }
++
++    /// Find out how large the version 1 glyph is and what it takes to paint it.
++    pub fn measure(&self, glyph_id: GlyphId) -> MeasuredColorGlyph {
++        measure_glyph(self.font, glyph_id.into())
++    }
++
++    /// Paint a version 1 glyph to an image with the given width and height. The result has
++    /// premultiplied RGBA pixels. The transform converts from font units with an upward y axis to
++    /// pixels with a downward y axis.
++    pub fn paint(
++        &self,
++        glyph_id: GlyphId,
++        info: &PaintedGlyphInfo,
++        foreground: AbsoluteColor,
++        transform: Affine,
++        size: (u16, u16),
++    ) -> Vec<u8> {
++        paint_glyph(
++            self.font,
++            glyph_id.into(),
++            info,
++            self.palette,
++            foreground,
++            transform,
++            size,
++        )
++    }
++
++    /// The number of version 0 layers in the given glyph, or `None` if the glyph has no layers or
++    /// refers to layers that are not in the font. Such a glyph should be painted as an ordinary
++    /// outline.
+     pub fn layer_count(&self, glyph_id: GlyphId) -> Option<usize> {
+         let layers = self.colr.v0_base_glyph(glyph_id.into())?;
+         self.colr.v0_layer(layers.end.checked_sub(1)?)?;
+         (!layers.is_empty()).then_some(layers.len())
+     }
+ 
+-    /// The outline and color of each layer of the given glyph, from bottom to top. Layers with an
+-    /// outline or a palette entry that the font does not have are skipped.
++    /// The outline and color of each version 0 layer of the given glyph, from bottom to top.
++    /// Layers with an outline or a palette entry that the font does not have are skipped.
+     pub fn layers(
+         &self,
+         glyph_id: GlyphId,
+@@ -79,10 +128,27 @@ impl<'a> ColorGlyphs<'a> {
+     }
+ }
+ 
+-/// The colors of the given palette of the font. This is `None` for a font without layered glyphs or
+-/// without that palette.
++/// Whether the font has color glyphs with version 1 descriptions.
++fn has_painted_glyphs(font: &skrifa::Font) -> bool {
++    font.tables()
++        .colr()
++        .is_ok_and(|colr| matches!(colr.base_glyph_list(), Some(Ok(_))))
++}
++
++/// The colors of the first palette of the font. This is `None` for a font without color glyphs in
++/// its `COLR` table, or if they need a palette that the font does not have. Version 1 glyphs can
++/// use only the color of the text.
++pub(crate) fn default_palette_colors(font: &skrifa::Font) -> Option<Vec<AbsoluteColor>> {
++    palette_colors(font, 0).or_else(|| has_painted_glyphs(font).then(Vec::new))
++}
++
++/// The colors of the given palette of the font. This is `None` for a font without color glyphs in
++/// its `COLR` table or without that palette.
+ pub(crate) fn palette_colors(font: &skrifa::Font, index: u16) -> Option<Vec<AbsoluteColor>> {
+-    font.tables().colr().ok()?.base_glyph_records()?.ok()?;
++    let has_layered_glyphs = matches!(font.tables().colr().ok()?.base_glyph_records(), Some(Ok(_)));
++    if !has_layered_glyphs && !has_painted_glyphs(font) {
++        return None;
++    }
+     let cpal = font.tables().cpal().ok()?;
+     let start = usize::from(cpal.color_record_indices().get(usize::from(index))?.get());
+     let end = start + usize::from(cpal.num_palette_entries());
+diff --git a/components/fonts/font.rs b/components/fonts/font.rs
+index 7207a0f413fa7d068bcf800288b94ac95d3159fe..d8e5728336eaa5af0f8ca1d91eb505a48da5991f 100644
+--- a/components/fonts/font.rs
++++ b/components/fonts/font.rs
+@@ -53,7 +53,7 @@ use webrender_api::{
+     FontVariation, SyntheticItalics,
+ };
+ 
+-use crate::color_glyphs::{ColorGlyphs, palette_colors};
++use crate::color_glyphs::{ColorGlyphs, default_palette_colors};
+ use crate::font_context::SkrifaFontCache;
+ use crate::font_feature_values::ResolvedFontVariantAlternates;
+ use crate::math::MathShape;
+@@ -1283,10 +1283,10 @@ impl Font {
+         })
+     }
+ 
+-    /// The layered color glyphs of this font that the caller has to paint one layer at a time.
++    /// The color glyphs of this font that the caller has to paint one layer at a time, or as images.
+     ///
+-    /// WebRender only paints layers itself on macOS and Windows, where it uses the system's text
+-    /// APIs. With FreeType it paints color bitmaps, which take precedence over layers here.
++    /// WebRender only paints these itself on macOS and Windows, where it uses the system's text
++    /// APIs. With FreeType it paints color bitmaps, which take precedence here.
+     pub fn color_glyphs(&self) -> Option<ColorGlyphs<'_>> {
+         if cfg!(any(target_os = "macos", target_os = "windows")) {
+             return None;
+@@ -1295,7 +1295,7 @@ impl Font {
+             if self.table_for_tag(SBIX).is_some() || self.table_for_tag(CBDT).is_some() {
+                 return None;
+             }
+-            palette_colors(&self.skrifa_font, 0)
++            default_palette_colors(&self.skrifa_font)
+         });
+         ColorGlyphs::new(&self.skrifa_font, palette.as_deref()?)
+     }
+diff --git a/components/fonts/font_context.rs b/components/fonts/font_context.rs
+index be08dc7a6ceb54bf629e0740fa42083e89a9a782..30449c5d915cef8d08115309f0d09a5e890d1ef0 100644
+--- a/components/fonts/font_context.rs
++++ b/components/fonts/font_context.rs
+@@ -57,7 +57,7 @@ use webrender_api::{
+     FontVariation,
+ };
+ 
+-use crate::color_glyphs::palette_colors;
++use crate::color_glyphs::default_palette_colors;
+ use crate::font::{Font, FontFamilyDescriptor, FontGroup, FontRef, FontSearchScope};
+ use crate::font_feature_values::{
+     AlternateKindRequiringResolution, FontFeatureValue, FontFeatureValueMap,
+@@ -333,7 +333,7 @@ impl FontContext {
+         font_group
+     }
+ 
+-    /// The `unicode-range` of a web font with layered color glyphs. Font faces that split the same
++    /// The `unicode-range` of a web font with color glyphs that have palettes. Font faces that split the same
+     /// resource can belong to families with different palettes, so they do not share a [`Font`].
+     /// Other fonts do share one, because text is not shaped across different fonts.
+     fn palette_unicode_range(
+@@ -343,7 +343,7 @@ impl FontContext {
+         let unicode_range = font_template.descriptor().unicode_range.clone()?;
+         let web_fonts = self.skrifa_font_cache.web_fonts.read();
+         let skrifa_font = web_fonts.get(&*font_template.identifier())?.as_ref()?;
+-        palette_colors(skrifa_font, 0).map(|_| unicode_range)
++        default_palette_colors(skrifa_font).map(|_| unicode_range)
+     }
+ 
+     /// Returns a font matching the parameters. Fonts are cached, so repeated calls will return a
+diff --git a/components/fonts/font_palette_values.rs b/components/fonts/font_palette_values.rs
+index bd18def480f1806a02f0104cc959c0bc2f41af3b..94eb7ba8adc24f2b990d08fe8c31ec2090dc5e98 100644
+--- a/components/fonts/font_palette_values.rs
++++ b/components/fonts/font_palette_values.rs
+@@ -14,7 +14,7 @@ use style::stylesheets::font_palette_values_rule::FontPaletteBase;
+ use style::stylist::Stylist;
+ use style::values::computed::font::{FontPalette, SingleFontFamily};
+ 
+-use crate::color_glyphs::{palette_colors, palette_with_type};
++use crate::color_glyphs::{default_palette_colors, palette_colors, palette_with_type};
+ use crate::{Font, FontContext, FontTemplateRefMethods};
+ 
+ /// The active [`@font-palette-values`] rules of a document.
+@@ -138,7 +138,7 @@ impl FontContext {
+                 .and_then(|index| u16::try_from(index).ok())
+                 .and_then(|index| palette_colors(skrifa_font, index)),
+         }
+-        .or_else(|| palette_colors(skrifa_font, 0))?;
++        .or_else(|| default_palette_colors(skrifa_font))?;
+         for (index, color) in rule
+             .override_colors
+             .iter()
+diff --git a/components/fonts/lib.rs b/components/fonts/lib.rs
+index 281b46501bd26df8b16c6470b890e1fb12365390..60135441fe282338ccd331390df90012a8535f16 100644
+--- a/components/fonts/lib.rs
++++ b/components/fonts/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ #![deny(unsafe_code)]
+ 
++mod color_glyph_painter;
+ mod color_glyphs;
+ mod font;
+ mod font_context;
+@@ -19,6 +20,7 @@ mod system_font_service;
+ mod system_font_service_proxy;
+ 
+ // These items are not meant to be part of the public API but are used for integration tests
++pub use color_glyph_painter::{MeasuredColorGlyph, PaintedGlyphInfo};
+ pub use color_glyphs::{ColorGlyphLayerColor, ColorGlyphs};
+ pub use font::{
+     BaselineSet, Font, FontFamilyDescriptor, FontGroup, FontMetrics, FontRef, FontSearchScope,
+diff --git a/components/layout/display_list/color_glyph_images.rs b/components/layout/display_list/color_glyph_images.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c51528cc1edd64a0eb4e514dcbb3378fe0adc864
+--- /dev/null
++++ b/components/layout/display_list/color_glyph_images.rs
+@@ -0,0 +1,461 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Images of the color glyphs that WebRender cannot paint, which are those with version 1
++//! descriptions in the [`COLR`] table. They can have gradients, blend modes and transforms.
++//!
++//! [`COLR`]: https://learn.microsoft.com/en-us/typography/opentype/spec/colr
++
++use std::hash::{Hash, Hasher};
++use std::sync::Arc;
++
++use fonts::{ColorGlyphs, Font, FontRef, MeasuredColorGlyph, PaintedGlyphInfo};
++use kurbo::{Affine, Vec2};
++use net_traits::image_cache::ImageCache;
++use paint_api::{ImageUpdate, SerializableImageData};
++use rayon::iter::{IntoParallelIterator, ParallelIterator};
++use rustc_hash::FxHashMap;
++use servo_base::generic_channel::GenericSharedMemory;
++use servo_config::pref;
++use style::color::AbsoluteColor;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D};
++use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey};
++
++/// The largest width and height of an image. Larger glyphs are scaled up.
++const MAX_IMAGE_SIZE: f64 = 2048.0;
++
++/// The largest number of pixels in the images of a display list, which take up 128 MiB. If the
++/// images are larger than that, all of them get a lower resolution.
++const MAX_PIXELS: f64 = (1 << 25) as f64;
++
++/// The largest number of pixels that all paint operations of the images of a display list cover.
++/// A single glyph can cover its area thousands of times. This also lowers the resolution.
++const MAX_PAINTED_PIXELS: f64 = (1 << 28) as f64;
++
++/// The largest number of paint operations for the images of a display list. Color glyphs that do
++/// not fit are painted in another way. All emoji of a typical font take a million operations.
++const MAX_OPERATIONS: usize = 1 << 21;
++
++/// The cost of an image that does not depend on the glyph.
++const OPERATIONS_PER_IMAGE: usize = 32;
++
++/// Transforms that scale by a factor outside of this range do not change the size of images.
++const TRANSFORM_SCALES: std::ops::RangeInclusive<f32> = 0.0625..=16.0;
++
++/// The number of image sizes for each doubling of the scale of a transform. Having few sizes
++/// means that most frames of an animation can use the images of the previous frame.
++const SIZES_PER_DOUBLING: f32 = 8.0;
++
++#[derive(Clone, Copy, Eq, Hash, PartialEq)]
++struct ImageId {
++    /// The font, which [`ColorGlyphImages::fonts`] keeps alive.
++    font: *const Font,
++    glyph_id: u32,
++    /// The bits of the transform from font units to pixels, which has no translation.
++    transform: [u64; 4],
++    palette: usize,
++    /// The bits of the text color, if the glyph uses it.
++    foreground: Option<[u32; 4]>,
++    /// Whether this is an entirely white image for shadows.
++    is_silhouette: bool,
++    /// The preference for how gradients interpolate colors.
++    has_srgb_gradients: bool,
++}
++
++struct CachedFont {
++    font: FontRef,
++    last_used: usize,
++    /// The measured glyphs and the last display list that they were part of.
++    glyphs: FxHashMap<u32, (MeasuredColorGlyph, usize)>,
++}
++
++struct CachedImage {
++    key: ImageKey,
++    last_used: usize,
++    info: PaintedGlyphInfo,
++    palette: Arc<[AbsoluteColor]>,
++    foreground: AbsoluteColor,
++    /// The transform from font units to pixels of the image at its full size.
++    transform: Affine,
++    /// The width and height at the full size.
++    size: (f64, f64),
++    /// The width and height that the image was painted with, if it was painted.
++    painted_size: Option<(u16, u16)>,
++}
++
++/// The colors of a palette. Two of these are only equal if they have the same bits.
++struct PaletteKey(Arc<[AbsoluteColor]>);
++
++impl PaletteKey {
++    fn bits(&self) -> impl Iterator<Item = [u32; 4]> + '_ {
++        self.0.iter().map(color_bits)
++    }
++}
++
++impl PartialEq for PaletteKey {
++    fn eq(&self, other: &Self) -> bool {
++        self.bits().eq(other.bits())
++    }
++}
++
++impl Eq for PaletteKey {}
++
++impl Hash for PaletteKey {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        for bits in self.bits() {
++            bits.hash(state);
++        }
++    }
++}
++
++fn color_bits(color: &AbsoluteColor) -> [u32; 4] {
++    let color = color.into_srgb_legacy();
++    color.raw_components().map(f32::to_bits)
++}
++
++/// How to paint some glyphs that have the same font and style.
++pub(crate) struct ColorGlyphRun<'a> {
++    pub font: &'a FontRef,
++    pub color_glyphs: &'a ColorGlyphs<'a>,
++    /// The transform from upright glyphs to glyphs in the orientation of the text, both with an
++    /// upward y axis.
++    pub orientation: Affine,
++    /// The transform from the text to the root of the document.
++    pub transform: LayoutTransform,
++    pub device_pixel_ratio: f32,
++    /// The color of the text, or `None` for an image that can cast shadows.
++    pub foreground: Option<AbsoluteColor>,
++}
++
++/// What to paint instead of a color glyph.
++pub(crate) enum ColorGlyphImage {
++    /// The glyph is painted in some other way.
++    Unavailable,
++    /// The glyph does not paint anything.
++    Empty,
++    Image(ImageKey, LayoutRect),
++}
++
++/// The images of the color glyphs of a document. Images are kept for as long as consecutive
++/// display lists use them.
++#[derive(Default)]
++pub(crate) struct ColorGlyphImages {
++    /// The number of display lists so far.
++    display_list: usize,
++    fonts: FxHashMap<*const Font, CachedFont>,
++    images: FxHashMap<ImageId, CachedImage>,
++    /// The palettes, with a unique number and the last display list that used each of them.
++    palettes: FxHashMap<PaletteKey, (usize, usize)>,
++    next_palette: usize,
++    /// The palettes of the current display list, which does not change or free any of them.
++    current_palettes: FxHashMap<*const AbsoluteColor, (usize, Arc<[AbsoluteColor]>)>,
++    /// The number of operations for all glyphs and images of the current display list. This
++    /// includes those that are cached, so that the result does not depend on earlier ones.
++    operations: usize,
++}
++
++impl ColorGlyphImages {
++    /// Prepare for a new display list.
++    pub(crate) fn begin(&mut self) {
++        self.display_list += 1;
++        self.operations = 0;
++        self.current_palettes.clear();
++    }
++
++    pub(crate) fn is_empty(&self) -> bool {
++        self.images.is_empty()
++    }
++
++    /// Find or create the image of a glyph with its origin at the given point.
++    pub(crate) fn get(
++        &mut self,
++        run: &ColorGlyphRun,
++        glyph_id: u32,
++        origin: LayoutPoint,
++        image_cache: &dyn ImageCache,
++    ) -> ColorGlyphImage {
++        if !run.color_glyphs.is_painted(glyph_id) {
++            return ColorGlyphImage::Unavailable;
++        }
++        let info = match self.measure(run, glyph_id) {
++            Some(MeasuredColorGlyph::Painted(info)) => info,
++            Some(MeasuredColorGlyph::Empty(_)) => return ColorGlyphImage::Empty,
++            Some(MeasuredColorGlyph::Unusable(_)) | None => return ColorGlyphImage::Unavailable,
++        };
++
++        let raster_scale = raster_scale(&run.transform);
++        let pixels_per_unit = f64::from(run.font.descriptor.pt_size.to_f32_px()) *
++            f64::from(run.device_pixel_ratio) *
++            f64::from(raster_scale) /
++            f64::from(run.color_glyphs.units_per_em());
++        let transform =
++            Affine::scale_non_uniform(pixels_per_unit, -pixels_per_unit) * run.orientation;
++        // Ordinary glyphs are at whole pixels as well.
++        let bounds = transform.transform_rect_bbox(info.bounds).expand();
++        // This is false for NaN.
++        if !(bounds.area() > 0.0 && bounds.area().is_finite()) {
++            return ColorGlyphImage::Unavailable;
++        }
++
++        let (palette_id, palette) = self.palette(run.color_glyphs.palette());
++        let coefficients = transform.as_coeffs();
++        let foreground = run.foreground.unwrap_or(AbsoluteColor::BLACK);
++        let id = ImageId {
++            font: &***run.font,
++            glyph_id,
++            transform: [0, 1, 2, 3].map(|index| coefficients[index].to_bits()),
++            palette: palette_id,
++            foreground: (info.uses_foreground && run.foreground.is_some())
++                .then(|| color_bits(&foreground)),
++            is_silhouette: run.foreground.is_none(),
++            has_srgb_gradients: pref!(compat_color_glyph_srgb_gradients_enabled),
++        };
++
++        let previous_use = self.images.get(&id).map(|image| image.last_used);
++        if previous_use != Some(self.display_list) {
++            let operations = info.operations + OPERATIONS_PER_IMAGE;
++            if self.operations + operations > MAX_OPERATIONS {
++                // Do not measure any more glyphs either.
++                self.operations = MAX_OPERATIONS;
++                return ColorGlyphImage::Unavailable;
++            }
++            self.operations += operations;
++        }
++        let key = match self.images.get_mut(&id) {
++            Some(image) => {
++                image.last_used = self.display_list;
++                image.key
++            },
++            None => {
++                let Some(key) = image_cache.get_image_key() else {
++                    return ColorGlyphImage::Unavailable;
++                };
++                self.images.insert(
++                    id,
++                    CachedImage {
++                        key,
++                        last_used: self.display_list,
++                        info,
++                        palette,
++                        foreground,
++                        transform: transform.then_translate(-bounds.origin().to_vec2()),
++                        size: (bounds.width(), bounds.height()),
++                        painted_size: None,
++                    },
++                );
++                key
++            },
++        };
++
++        let pixels_per_layout_pixel = run.device_pixel_ratio * raster_scale;
++        let offset = LayoutVector2D::new(bounds.x0 as f32, bounds.y0 as f32);
++        let size = LayoutSize::new(bounds.width() as f32, bounds.height() as f32);
++        ColorGlyphImage::Image(
++            key,
++            LayoutRect::from_origin_and_size(
++                origin + offset / pixels_per_layout_pixel,
++                size / pixels_per_layout_pixel,
++            ),
++        )
++    }
++
++    /// The result of measuring a glyph, or `None` if measuring it exceeds the limit.
++    fn measure(&mut self, run: &ColorGlyphRun, glyph_id: u32) -> Option<MeasuredColorGlyph> {
++        let font = self
++            .fonts
++            .entry(&***run.font)
++            .or_insert_with(|| CachedFont {
++                font: run.font.clone(),
++                last_used: 0,
++                glyphs: Default::default(),
++            });
++        font.last_used = self.display_list;
++        let cached = font.glyphs.get_mut(&glyph_id);
++        if let Some((info, last_used)) = &cached &&
++            *last_used == self.display_list
++        {
++            return Some(*info);
++        }
++        if self.operations >= MAX_OPERATIONS {
++            return None;
++        }
++        let info = match cached {
++            Some((info, last_used)) => {
++                *last_used = self.display_list;
++                *info
++            },
++            None => {
++                let info = run.color_glyphs.measure(glyph_id);
++                font.glyphs.insert(glyph_id, (info, self.display_list));
++                info
++            },
++        };
++        // The cost of painting counts for each image. Measuring takes less time than painting.
++        self.operations += match info {
++            MeasuredColorGlyph::Unusable(operations) | MeasuredColorGlyph::Empty(operations) => {
++                operations
++            },
++            MeasuredColorGlyph::Painted(_) => 0,
++        };
++        Some(info)
++    }
++
++    /// A unique number for the colors of a palette, and a copy of them.
++    fn palette(&mut self, colors: &[AbsoluteColor]) -> (usize, Arc<[AbsoluteColor]>) {
++        self.current_palettes
++            .entry(colors.as_ptr())
++            .or_insert_with(|| {
++                let palette: Arc<[AbsoluteColor]> = colors.into();
++                let (id, last_used) = self
++                    .palettes
++                    .entry(PaletteKey(palette.clone()))
++                    .or_insert_with(|| {
++                        self.next_palette += 1;
++                        (self.next_palette, 0)
++                    });
++                *last_used = self.display_list;
++                (*id, palette)
++            })
++            .clone()
++    }
++
++    /// Paint the images of the current display list that have not been painted yet.
++    pub(crate) fn paint(&mut self, thread_pool: Option<&rayon::ThreadPool>) -> Vec<ImageUpdate> {
++        let mut pixels = 0.0;
++        let mut painted_pixels = 0.0;
++        let mut images = Vec::new();
++        for (id, image) in &mut self.images {
++            if image.last_used != self.display_list {
++                continue;
++            }
++            // A single glyph can be too large as well.
++            let (width, height) = image.size;
++            let scale = (MAX_IMAGE_SIZE / width.max(height)).min(1.0);
++            pixels += width * height * scale * scale;
++            painted_pixels +=
++                image.info.painted_area * image.transform.determinant().abs() * scale * scale;
++            images.push((*id, image, scale));
++        }
++
++        // Use steps, so that the size of all images does not change with every new one.
++        let excess = (pixels / MAX_PIXELS).max(painted_pixels / MAX_PAINTED_PIXELS);
++        let page_scale = if excess > 1.0 {
++            (-0.5 * excess.log2().ceil()).exp2()
++        } else {
++            1.0
++        };
++
++        let fonts = &self.fonts;
++        let images: Vec<_> = images
++            .into_iter()
++            .filter_map(|(id, image, scale)| {
++                let size = |length: f64| {
++                    (length * scale * page_scale)
++                        .ceil()
++                        .clamp(1.0, MAX_IMAGE_SIZE) as u16
++                };
++                let size = (size(image.size.0), size(image.size.1));
++                let is_new = image.painted_size.is_none();
++                if image.painted_size.replace(size) == Some(size) {
++                    return None;
++                }
++                Some((id, &fonts.get(&id.font)?.font, &*image, size, is_new))
++            })
++            // Pointers cannot be used in other threads.
++            .map(|(id, font, image, size, is_new)| {
++                (id.glyph_id, id.is_silhouette, font, image, size, is_new)
++            })
++            .collect();
++
++        let paint = |(glyph_id, is_silhouette, font, image, size, is_new): (
++            u32,
++            bool,
++            &FontRef,
++            &CachedImage,
++            (u16, u16),
++            bool,
++        )| {
++            let mut data = font
++                .color_glyphs()
++                .map(|color_glyphs| {
++                    let scale = Vec2::new(
++                        f64::from(size.0) / image.size.0,
++                        f64::from(size.1) / image.size.1,
++                    );
++                    color_glyphs.with_palette(&image.palette).paint(
++                        glyph_id,
++                        &image.info,
++                        image.foreground,
++                        Affine::scale_non_uniform(scale.x, scale.y) * image.transform,
++                        size,
++                    )
++                })
++                .unwrap_or_default();
++            data.resize(usize::from(size.0) * usize::from(size.1) * 4, 0);
++            if is_silhouette {
++                // WebRender multiplies images with the color of the shadow.
++                for pixel in data.chunks_exact_mut(4) {
++                    pixel.fill(pixel[3]);
++                }
++            }
++            let descriptor = ImageDescriptor::new(
++                i32::from(size.0),
++                i32::from(size.1),
++                ImageFormat::RGBA8,
++                ImageDescriptorFlags::empty(),
++            );
++            let data = SerializableImageData::Raw(GenericSharedMemory::from_vec(data));
++            if is_new {
++                ImageUpdate::AddImage(image.key, descriptor, data, false)
++            } else {
++                ImageUpdate::UpdateImage(image.key, descriptor, data, None)
++            }
++        };
++        match thread_pool {
++            Some(thread_pool) if images.len() > 1 => {
++                thread_pool.install(|| images.into_par_iter().map(paint).collect())
++            },
++            _ => images.into_iter().map(paint).collect(),
++        }
++    }
++
++    /// Forget what neither the current display list nor the previous one uses. The previous one
++    /// can still be on the screen.
++    pub(crate) fn remove_unused(&mut self) -> Vec<ImageUpdate> {
++        let is_used = |last_used: usize| last_used + 1 >= self.display_list;
++        let unused = self
++            .images
++            .extract_if(|_, image| !is_used(image.last_used))
++            .map(|(_, image)| ImageUpdate::DeleteImage(image.key))
++            .collect();
++        self.fonts.retain(|_, font| is_used(font.last_used));
++        self.palettes
++            .retain(|_, (_, last_used)| is_used(*last_used));
++        unused
++    }
++
++    /// Forget everything.
++    pub(crate) fn remove_all(&mut self) -> Vec<ImageUpdate> {
++        std::mem::take(self)
++            .images
++            .into_values()
++            .map(|image| ImageUpdate::DeleteImage(image.key))
++            .collect()
++    }
++}
++
++/// How much larger than usual the images have to be for text with the given transform. This is
++/// rounded up, except that there is no difference if the transform does not scale.
++fn raster_scale(transform: &LayoutTransform) -> f32 {
++    let scale =
++        f32::hypot(transform.m11, transform.m12).max(f32::hypot(transform.m21, transform.m22));
++    if !scale.is_finite() {
++        return 1.0;
++    }
++    let doublings = scale
++        .clamp(*TRANSFORM_SCALES.start(), *TRANSFORM_SCALES.end())
++        .log2();
++    // This tolerates the rounding errors of rotations.
++    ((doublings * SIZES_PER_DOUBLING - 0.001).ceil() / SIZES_PER_DOUBLING).exp2()
++}
+diff --git a/components/layout/display_list/custom_highlight.rs b/components/layout/display_list/custom_highlight.rs
+index 073cf52d9fd9955500547ab810c0dbbf586f4d8c..6bfaba3d77056dc10d41ab78e88a2b28b6c84dc2 100644
+--- a/components/layout/display_list/custom_highlight.rs
++++ b/components/layout/display_list/custom_highlight.rs
+@@ -416,7 +416,7 @@ impl TextFragment {
+ 
+     /// Paint the shadows of some glyphs and decorations, but not the glyphs and decorations.
+     #[expect(clippy::too_many_arguments)]
+-    fn build_text_shadows(
++    pub(super) fn build_text_shadows(
+         &self,
+         builder: &mut DisplayListBuilder,
+         state: &TraversalState,
+@@ -466,7 +466,7 @@ impl TextFragment {
+                 );
+             }
+         }
+-        builder.push_glyphs(common, glyph_bounds, glyphs, self, None);
++        builder.push_glyphs(state, common, glyph_bounds, glyphs, self, None);
+         builder.wr().pop_all_shadows();
+     }
+ }
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index 449f6e52e7a3b14bf2e770b9a046a31f62cfb13a..e67173770e192354ba9245ceea3ec93608f45d9e 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -4,6 +4,7 @@
+ 
+ use std::cell::{OnceCell, RefCell};
+ use std::collections::VecDeque;
++use std::f64::consts::FRAC_PI_2;
+ use std::ops::Range;
+ use std::rc::Rc;
+ use std::sync::atomic::Ordering;
+@@ -18,6 +19,7 @@ use fonts::{
+     TypographicMode,
+ };
+ use gradient::WebRenderGradient;
++use kurbo::Affine;
+ use layout_api::{LayoutImageDestination, ReflowStatistics, WritingModeExt};
+ use net_traits::image_cache::{Image as CachedImage, ImageCacheRequest, RasterizationSize};
+ use net_traits::request::InternalRequest;
+@@ -58,8 +60,8 @@ use webrender_api::units::{
+ use webrender_api::{
+     self as wr, BorderDetails, BorderRadius, BorderSide, BoxShadowClipMode, BuiltDisplayList,
+     ClipChainId, ClipMode, ColorF, CommonItemProperties, ComplexClipRegion, ExternalScrollId,
+-    GlyphInstance, MixBlendMode, NinePatchBorder, NinePatchBorderSource, NormalBorder,
+-    PrimitiveFlags, PropertyBinding, PropertyBindingKey, RasterSpace, SpatialId,
++    FontInstanceFlags, GlyphInstance, MixBlendMode, NinePatchBorder, NinePatchBorderSource,
++    NormalBorder, PrimitiveFlags, PropertyBinding, PropertyBindingKey, RasterSpace, SpatialId,
+     StackingContextFlags, TransformStyle, units,
+ };
+ use wr::LineOrientation;
+@@ -85,6 +87,7 @@ use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
+ 
+ mod background;
+ mod clip;
++mod color_glyph_images;
+ mod column_slice;
+ mod conversions;
+ mod custom_highlight;
+@@ -96,6 +99,8 @@ mod paint_traversal;
+ mod painted_region;
+ mod stacking_context;
+ 
++pub(crate) use color_glyph_images::ColorGlyphImages;
++use color_glyph_images::{ColorGlyphImage, ColorGlyphRun};
+ pub(crate) use custom_highlight::{HighlightedTextMap, TextHighlight};
+ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+ pub(crate) use paint_timing_handler::{
+@@ -238,6 +243,9 @@ pub(crate) struct DisplayListBuilder<'a> {
+     /// How many more layers of color glyphs this display list may contain.
+     remaining_color_glyph_layers: usize,
+ 
++    /// The images of color glyphs that WebRender cannot paint.
++    color_glyph_images: &'a mut ColorGlyphImages,
++
+     /// The `@font-palette-values` rules of the document.
+     font_palette_values: &'a FontPaletteValues,
+ 
+@@ -307,6 +315,7 @@ impl DisplayListBuilder<'_> {
+         highlighted_text: &HighlightedTextMap,
+         font_palette_values: &FontPaletteValues,
+         font_context: &FontContext,
++        color_glyph_images: &mut ColorGlyphImages,
+     ) -> BuiltDisplayList {
+         // Build the rest of the display list which inclues all of the WebRender primitives.
+         let paint_info = &mut stacking_context_tree.paint_info;
+@@ -356,6 +365,7 @@ impl DisplayListBuilder<'_> {
+             frame_focused,
+             glyph_buffer: Vec::new(),
+             remaining_color_glyph_layers: MAX_COLOR_GLYPH_LAYERS,
++            color_glyph_images,
+             font_palette_values,
+             font_context,
+             font_palettes: Default::default(),
+@@ -363,6 +373,8 @@ impl DisplayListBuilder<'_> {
+             highlighted_text,
+         };
+ 
++        builder.color_glyph_images.begin();
++
+         // Clear any caret color from previous display list constructions.
+         builder.paint_info.caret_property_binding = None;
+ 
+@@ -1594,9 +1606,10 @@ impl DisplayListBuilder<'_> {
+ 
+     /// Push glyphs of a text fragment in the given text color, or only their shadows if there is
+     /// no color. The layers of a color glyph are outlines in the same font, so they become one run
+-    /// of text for each change of color.
++    /// of text for each change of color. Color glyphs that are more than that become images.
+     fn push_glyphs(
+         &mut self,
++        state: &TraversalState,
+         common: &CommonItemProperties,
+         bounds: LayoutRect,
+         glyphs: &[GlyphInstance],
+@@ -1624,7 +1637,65 @@ impl DisplayListBuilder<'_> {
+             1.0
+         };
+         let mut layers = Vec::with_capacity(glyphs.len());
++        let mut image_run = None;
+         for glyph in glyphs {
++            if color_glyphs.is_painted(glyph.index) {
++                let run = image_run.get_or_insert_with(|| ColorGlyphRun {
++                    font: &fragment.font,
++                    color_glyphs: &color_glyphs,
++                    orientation: fragment.color_glyph_orientation(),
++                    transform: self
++                        .paint_info
++                        .scroll_tree
++                        .cumulative_node_to_root_transform(state.spatial_id)
++                        .to_transform()
++                        .into_owned(),
++                    device_pixel_ratio: self.device_pixel_ratio.get(),
++                    foreground: text_color.map(|color| {
++                        // The image as a whole gets the alpha of the text color below.
++                        let alpha = if pref!(compat_color_glyph_alpha_enabled) {
++                            1.0
++                        } else {
++                            color.a
++                        };
++                        AbsoluteColor::new(ColorSpace::Srgb, color.r, color.g, color.b, alpha)
++                            .into_srgb_legacy()
++                    }),
++                });
++                let image = self.color_glyph_images.get(
++                    run,
++                    glyph.index,
++                    glyph.point,
++                    &*self.image_resolver.image_cache,
++                );
++                match image {
++                    ColorGlyphImage::Unavailable => {},
++                    ColorGlyphImage::Empty => continue,
++                    ColorGlyphImage::Image(key, rect) => {
++                        self.push_glyph_layers(common, bounds, font_key, &mut layers);
++                        let common = CommonItemProperties {
++                            clip_rect: rect,
++                            ..*common
++                        };
++                        // WebRender multiplies the image with this color.
++                        let color = if text_color.is_some() {
++                            ColorF::new(1.0, 1.0, 1.0, palette_alpha)
++                        } else {
++                            ColorF::TRANSPARENT
++                        };
++                        self.wr().push_image(
++                            &common,
++                            rect,
++                            wr::ImageRendering::Auto,
++                            wr::AlphaType::PremultipliedAlpha,
++                            key,
++                            color,
++                        );
++                        continue;
++                    },
++                }
++            }
++
+             let layer_count = color_glyphs
+                 .layer_count(glyph.index)
+                 .filter(|count| *count <= self.remaining_color_glyph_layers);
+@@ -1648,6 +1719,17 @@ impl DisplayListBuilder<'_> {
+             }
+         }
+ 
++        self.push_glyph_layers(common, bounds, font_key, &mut layers);
++    }
++
++    /// Push glyphs that each have a color, and remove them from the vector.
++    fn push_glyph_layers(
++        &mut self,
++        common: &CommonItemProperties,
++        bounds: LayoutRect,
++        font_key: wr::FontInstanceKey,
++        layers: &mut Vec<(ColorF, GlyphInstance)>,
++    ) {
+         let mut run = Vec::new();
+         for layers in layers.chunk_by(|first, second| first.0 == second.0) {
+             run.clear();
+@@ -1655,6 +1737,34 @@ impl DisplayListBuilder<'_> {
+             self.wr()
+                 .push_text(common, bounds, &run, font_key, layers[0].0, None);
+         }
++        layers.clear();
++    }
++}
++
++impl TextFragment {
++    /// Whether any of the glyphs has to be painted as an image.
++    fn has_painted_color_glyphs(&self, glyphs: &[GlyphInstance]) -> bool {
++        self.font.color_glyphs().is_some_and(|color_glyphs| {
++            glyphs
++                .iter()
++                .any(|glyph| color_glyphs.is_painted(glyph.index))
++        })
++    }
++
++    /// The same transform that WebRender applies to the outlines of the font instance, from
++    /// upright glyphs to glyphs in the orientation of the text, with an upward y axis.
++    fn color_glyph_orientation(&self) -> Affine {
++        let rotation = match self.orientation {
++            TypesetOrientation::Horizontal | TypesetOrientation::VerticalUpright => {
++                Affine::IDENTITY
++            },
++            TypesetOrientation::VerticalSidewaysRight => Affine::rotate(-FRAC_PI_2),
++            TypesetOrientation::VerticalSidewaysLeft => Affine::rotate(FRAC_PI_2),
++        };
++        let options = self
++            .font
++            .webrender_font_instance_options(FontInstanceFlags::empty());
++        rotation * Affine::skew(f64::from(options.synthetic_italics.to_skew()), 0.0)
+     }
+ }
+ 
+@@ -1819,7 +1929,24 @@ impl Fragment {
+         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
+         // back). Those of highlighted text are already below the highlights.
+         let shadows = &parent_style.get_inherited_text().text_shadow;
+-        let has_shadows = !is_highlighted && !shadows.0.is_empty();
++        let mut has_shadows = !is_highlighted && !shadows.0.is_empty();
++        if has_shadows && fragment.has_painted_color_glyphs(&builder.glyph_buffer) {
++            // WebRender would multiply the images with the color of the shadow.
++            let glyphs = std::mem::take(&mut builder.glyph_buffer);
++            fragment.build_text_shadows(
++                builder,
++                state,
++                &common,
++                glyph_bounds,
++                shadows,
++                &parent_style.get_inherited_text().color,
++                &glyphs,
++                &[(text_run_baseline, state.text_decorations.to_vec())],
++                metrics,
++            );
++            builder.glyph_buffer = glyphs;
++            has_shadows = false;
++        }
+         for shadow in shadows.0.iter().rev().filter(|_| has_shadows) {
+             builder.wr().push_shadow(
+                 &wr::SpaceAndClipInfo {
+@@ -1887,11 +2014,19 @@ impl Fragment {
+                 &builder.glyph_buffer,
+                 glyph_fill_color,
+             ) {
+-                builder.push_glyphs(&common, glyph_bounds, &glyphs, fragment, Some(rgba(color)));
++                builder.push_glyphs(
++                    state,
++                    &common,
++                    glyph_bounds,
++                    &glyphs,
++                    fragment,
++                    Some(rgba(color)),
++                );
+             }
+         } else {
+             let glyphs = std::mem::take(&mut builder.glyph_buffer);
+             builder.push_glyphs(
++                state,
+                 &common,
+                 glyph_bounds,
+                 &glyphs,
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 54917b9e0908dc5d6a0906ae09e7a914c5aa4ec3..1fa919a0b46ad9a076785d54df1adc8c4a75c8c6 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -33,8 +33,8 @@ use layout_api::{
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+ use net_traits::image_cache::{ImageCache, ImageCacheRequest};
+-use paint_api::CrossProcessPaintApi;
+ use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
++use paint_api::{CrossProcessPaintApi, ImageUpdate};
+ use parking_lot::{Mutex, RwLock};
+ use profile_traits::mem::{Report, ReportKind};
+ use profile_traits::time::{
+@@ -101,8 +101,8 @@ use crate::context::{
+ };
+ use crate::counters::{CounterValues, affects_counters};
+ use crate::display_list::{
+-    DisplayListBuilder, HighlightedTextMap, HitTest, PaintTimingHandler, StackingContextTree,
+-    TextHighlight, TopLayerContents,
++    ColorGlyphImages, DisplayListBuilder, HighlightedTextMap, HitTest, PaintTimingHandler,
++    StackingContextTree, TextHighlight, TopLayerContents,
+ };
+ use crate::dom::NodeExt;
+ use crate::query::{
+@@ -363,6 +363,9 @@ pub struct LayoutThread {
+     /// The `@font-palette-values` rules. Only painting uses them.
+     font_palette_values: FontPaletteValues,
+ 
++    /// The images of color glyphs that WebRender cannot paint.
++    color_glyph_images: RefCell<ColorGlyphImages>,
++
+     /// Handler for all Paint Timings
+     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
+ 
+@@ -403,6 +406,7 @@ impl LayoutFactory for LayoutFactoryImpl {
+ 
+ impl Drop for LayoutThread {
+     fn drop(&mut self) {
++        self.update_images(self.color_glyph_images.borrow_mut().remove_all());
+         let (keys, instance_keys) = self
+             .font_context
+             .collect_unused_webrender_resources(true /* all */);
+@@ -411,6 +415,15 @@ impl Drop for LayoutThread {
+     }
+ }
+ 
++impl LayoutThread {
++    fn update_images(&self, updates: Vec<ImageUpdate>) {
++        if !updates.is_empty() {
++            self.paint_api
++                .update_images(self.webview_id.into(), updates.into());
++        }
++    }
++}
++
+ impl Layout for LayoutThread {
+     fn device(&self) -> &Device {
+         self.stylist.device()
+@@ -1171,6 +1184,7 @@ impl LayoutThread {
+             svg_path_clips: Default::default(),
+             highlighted_text: Default::default(),
+             font_palette_values: Default::default(),
++            color_glyph_images: Default::default(),
+             paint_timing_handler: Default::default(),
+             pending_container_timing_records: Default::default(),
+             user_stylesheets: config.user_stylesheets,
+@@ -2090,6 +2104,7 @@ impl LayoutThread {
+             },
+         };
+ 
++        let mut color_glyph_images = self.color_glyph_images.borrow_mut();
+         let built_display_list = DisplayListBuilder::build(
+             stacking_context_tree,
+             fragment_tree,
+@@ -2103,7 +2118,12 @@ impl LayoutThread {
+             &self.highlighted_text.borrow(),
+             &self.font_palette_values,
+             &self.font_context,
++            &mut color_glyph_images,
+         );
++        if !color_glyph_images.is_empty() {
++            let rayon_pool = STYLE_THREAD_POOL.lock();
++            self.update_images(color_glyph_images.paint(rayon_pool.pool().as_ref()));
++        }
+ 
+         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
+         let (paint_timing_report, lcp_candidate) = paint_timing_handler.mark_paint_timing(
+@@ -2132,6 +2152,7 @@ impl LayoutThread {
+             &stacking_context_tree.paint_info,
+             built_display_list,
+         );
++        self.update_images(color_glyph_images.remove_unused());
+ 
+         let (keys, instance_keys) = self
+             .font_context
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index 96fe36745aa9861ab22a2378d84cb1b0477abab9..672978547133f3c0aca925f95da8d6315d784f4f 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -58,7 +58,7 @@
+           "http-cache": ["network_http_cache_enabled"],
+           "more-experimental": [],
+           "user-agent": ["user_agent"],
+-          "web-compat": ["compat_beacon_mixed_content_enabled", "compat_color_glyph_alpha_enabled", "compat_drag_target_enabled"],
++          "web-compat": ["compat_beacon_mixed_content_enabled", "compat_color_glyph_alpha_enabled", "compat_color_glyph_srgb_gradients_enabled", "compat_drag_target_enabled"],
+       };
+ 
+       const userAgents = {
