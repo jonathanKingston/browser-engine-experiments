@@ -1778,7 +1778,7 @@ It prints the guards that the series adds and that stay alive across a call give
 
 `--pin` also lists what the pin already has. `--blocks` adds guards held for a whole block that passes no context on, which can still be borrowed again from inside. `--tree DIR` lists everything in another Servo checkout. The script reads the source as text and knows functions only by name, so read each line it prints.
 
-At stage 1289 it lists 12 guards, 11 of them the pin's. Four of those are traced and held across a call that can collect, the one in the issue among them. The series adds `FinishNavigation::handler` in `navprecommit`, whose cell is untraced.
+At stage 1289 it lists 12 guards, 11 of them the pin's. Four of those are traced and held across a call that can collect, the one in the issue among them. The series adds `FinishNavigation::handler` in `navprecommit`, whose cell is untraced, and `precommitborrow` takes the value out first.
 
 ### Park and land stages
 
