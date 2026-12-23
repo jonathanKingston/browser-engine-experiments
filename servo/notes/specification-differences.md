@@ -13,8 +13,13 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | `scrolltimelines`, pending | [Web Animations 2](https://drafts.csswg.org/web-animations-2/#play-an-animation): playing stops while the hold time is unresolved | Skips that step for scroll and view timelines | The animation would never get its start time | `layout_css_scroll_driven_animations_enabled` |
 | `scrolltimelines`, pending | [Scroll-driven Animations](https://drafts.csswg.org/scroll-animations-1/#viewtimeline-interface): a view timeline is inactive if its container does not overflow | Keeps it active | WPT needs it, and the formula for its progress has no such condition | `layout_css_scroll_driven_animations_enabled` |
 | `scrolltimelines`, pending | [Web Animations 2](https://drafts.csswg.org/web-animations-2/): no exception found for infinite iterations | `updateTiming({iterations: Infinity})` throws a `TypeError` with a scroll or view timeline | WPT | `layout_css_scroll_driven_animations_enabled` |
+| `textfragments`, pending | [Text fragments](https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment): a text directive needs user activation and a top-level page, also in a document that is already loaded | Lets a script use one in a loaded document of its own origin without either, and refuses other origins | Chromium and Firefox do not need user activation there, and WPT pages rely on both | `compat_text_fragment_same_document_enabled` |
+| `textfragments`, pending | [Text fragments](https://wicg.github.io/scroll-to-text-fragment/#parse-a-text-directive): a `-` inside a term makes the directive invalid | Accepts it | WebKit does, and WPT has a term with one. Chromium rejects it | `compat_text_fragment_hyphen_enabled` |
+| `textfragments`, pending | [Text fragments](https://wicg.github.io/scroll-to-text-fragment/#navigating-to-text-fragment): open the hidden ancestors of the first element that contains the whole match | Opens those of the start of the match | Chromium and Firefox do. The draft lists this as an open issue | `compat_text_fragment_reveal_enabled` |
 
-`compatprefs` adds both `compat_*` preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
+`compatprefs` adds the first two `compat_*` preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
+
+`textfragments` adds the other three. On its 46 pages, 21 assertions stop passing with all three off.
 
 ## Without a preference yet
 
