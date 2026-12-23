@@ -1,1 +1,0 @@
-**Keep scroll containers snapped after layout changes.** Follow the same snap areas, or choose the closest ones if they are gone, and tell the renderer and script about the new offset. Focused and `:target` elements win when several areas are aligned.

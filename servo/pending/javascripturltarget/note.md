@@ -1,1 +1,0 @@
-**Check the policies of the document that a `javascript:` URL runs in.** Only the policies of the document that started the navigation applied, so a page could run script in a frame whose policy forbids it. [Pages that still time out](notes/csp-violation-reports.md).

@@ -2,7 +2,7 @@
 
 Servo could copy from a page and could cut and paste in text fields. `execCommand()` had no clipboard commands, editable content could not be cut or pasted, and the clipboard held only plain text.
 
-The patches add these, with the events that pages wait for. They are pending entries that share one comparison, saved with `focusselection`.
+The patches add these, with the events that pages wait for. They are stages 1249 to 1257 and share one comparison, saved with `focusselection`.
 
 ## Causes and entries
 
