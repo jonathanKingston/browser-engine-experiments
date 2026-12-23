@@ -1,0 +1,25 @@
+# Service worker clients
+
+The `controlledprefetch` batch adds the service worker Clients API and what its pages depend on: message sources, workers that outlive the document that registered them, and immutable global prototypes. It builds on the [stream and preload stages](service-worker-streams-and-preload.md). The patches come from [#293](https://github.com/jonathanKingston/browser-engine-experiments/pull/293).
+
+## Comparison
+
+Two release builds ran 4,264 pages on Linux x86_64 with four processes: service workers, workers, Fetch, XHR, streams, messaging, cookie store, Web IDL, and history, iframe and window controls. Both were built on stage 1077, so the saved pair records its original source trees.
+
+| Build | Pages passing | Assertions passing | Timeouts | Crashes |
+|---|---:|---:|---:|---:|
+| `workerrequestbody` | 3,368 | 33,972 | 144 | 1 |
+| `controlledprefetch` ([pair](../pending/controlledprefetch/focused.json.gz)) | 3,409 | 34,193 | 97 | 0 |
+
+42 pages are gained and one is lost. The lost page and the two lost assertions are flaky on both builds:
+
+* **`fetch/stale-while-revalidate/stale-css.html`** ran 12 more times on each. It failed 8 times before and 6 times after.
+* **`preload/prefetch-document.html`** loses one assertion in half of 30 runs, and **`xhr/send-redirect.htm`** fails in 12 of 30. The [stream and preload stages](service-worker-streams-and-preload.md) measured both on two older builds.
+
+## Still failing
+
+* `claim-shared-worker-fetch`, `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker`, `clients-matchall-client-types` and `clients-matchall-include-uncontrolled` need workers to be clients too. The pending [interception patches](service-worker-interception.md) let service workers control them. They must then be listed here.
+* `partitioned`, `partitioned-claim` and `partitioned-getRegistrations` need storage partitioned by top-level site.
+* `openWindow()`, `focus()` and `navigate()` always reject, and `ancestorOrigins` is missing.
+* A page reached through a cross-origin redirect is not listed, because the constellation still checks the first URL of the navigation.
+* A window opened with `noopener` is reported as `auxiliary`.
