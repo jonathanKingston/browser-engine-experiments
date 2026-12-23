@@ -1202,6 +1202,10 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1119. **Add request and response headers to WebTransport.** Filter the `headers` option like the headers of a request, and expose `responseHeaders` without `Set-Cookie`.
 1120. **Schedule WebTransport streams by send group and order.** Map the order within each group to `quinn` stream priorities. Groups share the bandwidth only approximately.
 1121. **Report WebTransport session statistics.** `getStats()` returns the counters of the connection and of its datagrams, and keeps the last values after the session closes. The statistics of single streams are missing.
+1122. **Run module service workers as modules.** `register()` ignored `type: "module"` and ran the script as a classic one. A module with top-level await is rejected, and registering again with another type now installs a new worker.
+1123. **Compare imported scripts when a service worker is updated.** `update()` only looked at the main script. It now also finds changes in scripts from `importScripts()` and in static module imports.
+1124. **Update service workers after a navigation.** Each redirect counts, and so do failed loads and workers without a fetch handler. The update starts a second later, so that it does not compete with the page. The check for workers older than a day is still missing.
+1125. **Treat a response body that breaks off as a network error.** Invalid chunks or a body shorter than its `Content-Length` used to end the load as if it were complete. Secure connections that close without notice still count as complete if the length is unknown. [Measurements and remaining failures](notes/service-worker-modules-and-updates.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
