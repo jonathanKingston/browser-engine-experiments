@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from servo_browser import WINDOW, Browser, WebDriverError
 from setup import ROOT
 
-SITES = ROOT / "servo/bench/sites"
+SITES = ROOT / "servo/bench/site-compare"
 OBSERVE = SITES / "observe.js"
 MEASURE = SITES / "measure.js"
 FIELD = """
