@@ -16,6 +16,7 @@ import subprocess
 from blitz_overlap import STAGE
 from parity import area, changes
 import servo_combined
+import servo_media
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
@@ -385,6 +386,9 @@ def build():
              "focused": [STAGE, index[STAGE],
                          sum(row[STAGE] == "PASS" for row in overlap.values())]}
 
+    # The media backends are shown side by side and never added to a score.
+    media = servo_media.load(servo, browsers)
+
     # Split the URLs at least two browsers pass by exactly which ones pass.
     combinations = defaultdict(Counter)
     for test in two:
@@ -433,6 +437,7 @@ def build():
         "tops": [counted(name, counts) for name, counts in by_size],
         "focused": measured, "patch_list": patch_rows,
         "crashes": crashes, "recurring": recurring, "blitz": blitz,
+        "media": {**media, "number": index[media["stage"]]},
     }
 
 

@@ -1,6 +1,8 @@
 # Why the MediaRecorder tests fail
 
-Servo has no `MediaRecorder` and no `BlobEvent`. All 120 pages under `mediacapture-record` fail. Firefox or Safari passes 94 of them, and both pass 83. This note covers the causes and a plan. It adds no stage.
+Servo has no `MediaRecorder` and no `BlobEvent`. All 120 pages under `mediacapture-record` fail. Firefox or Safari passes 94 of them, and both pass 83. This note covers the causes and a plan.
+
+**Nothing records yet.** The pending entry [`mediarecorder`](../pending/mediarecorder/note.md) carries out step 2 of the plan: it adds the interfaces and refuses every recording. See [what it does](#the-refusing-recorder). The rest of this note describes `rtcenable`, before that entry.
 
 Most of the pages do not need a recording. Many check `isTypeSupported` first and stop, or expect the constructor to throw, if the browser cannot record the type in their URL. A prototype that refuses to record anything passed 73 of the 120 pages. Gains here say little about whether recording works.
 
@@ -154,13 +156,31 @@ Steps 1 and 2 gain most of the score without letting any page record. Sites that
 2. **Steps 1 to 4 as one series**, landing only when VP8 and Opus work. The score never runs ahead of the feature, but nothing lands for longer.
 3. **Steps 1 and 2 only.** This is the cheapest, and the gain is mostly refusals.
 
+The first choice was taken on 23 December 2026.
+
+## The refusing recorder
+
+The entry builds on `capturedeviceids`, the last of the [media capture entries](media-capture.md). Those cover step 1 and turn on `captureStream`. They also fix the hang: a stream without frames held back the load event of the page, and `streamloaddelay` stops that. `HTMLCanvasElement-getImageData-noframe.html` now passes.
+
+| Build | Pages | Assertions | Timeouts | Errors | Crashes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `capturedeviceids` | 742 / 2,161 | 34,968 / 49,123 | 130 | 127 | 0 |
+| [`mediarecorder`](../pending/mediarecorder/focused.json.gz) | 815 / 2,161 | 35,550 / 49,412 | 130 | 125 | 0 |
+
+Both builds ran the pages of the media capture comparison. The 73 pages gained are all in `mediacapture-record`, and are the ones the refusing prototype passed. No page or assertion was lost.
+
+* **What it refuses.** `start()` always throws `NotSupportedError`. The constructor throws it for any type. `isTypeSupported()` is true only for the empty string, which names no type. The state is always `inactive`, so `pause()`, `resume()` and `requestData()` throw `InvalidStateError`, `stop()` does nothing and no event fires.
+* **Who sees it.** `dom_media_recorder_enabled` is off by default and set only in `wpt-prefs.json`. The experimental features do not turn it on, because a site that finds the interface could offer recording and then fail. Turn it on by default only once step 4 works.
+* **What it leaves out.** The state machine and the messages from a stream to its recorders are not in the patch, since nothing could reach them. Add them with step 4. `audioBitrateMode` is always `variable`.
+* **`BlobEvent.timecode`** is NaN when the page gives none. WPT tests for that, although the interface definition does not allow NaN.
+
 ## Risks
 
 * Upstream can land its own version of steps 1 and 2. Drop ours then. Contact the authors of the two drafts before sending anything upstream.
 * A recorder holds on to its stream and tracks, and they must reach the recorder. Check that both can still be collected, and what happens when a frame goes away while recording.
 * A page can record without limit. Blobs need to move out of memory or have a bound.
 * A canvas with content from another origin must not be recorded. Neither the tests here nor the prototype check it.
-* Turning on `captureStream` before step 3 exposes a track that never has frames.
+* `captureStream` is on for the experimental features before step 3, so it exposes a track that never has frames.
 
 ## Not verified
 
