@@ -461,8 +461,7 @@ class LandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "a was built on c, which has not landed"):
             ordered(entries[:2], ["main"])
         entries = [{"name": "a", "after": "b", "lands_after": "main"}, {"name": "b", "after": "main"}]
-        with self.assertRaisesRegex(ValueError, "a was built on b, which lands later"):
-            ordered(entries, ["main"])
+        self.assertEqual([entry["name"] for entry in ordered(entries, ["main"])], ["b", "a"])
 
     def test_check_includes_the_entry_to_land_after(self):
         self.append("first", "servo", "two", "first")
