@@ -33,6 +33,20 @@ class ExtraSuiteTests(unittest.TestCase):
             results.group("/_webgpu/webgpu/cts.https.html?q=webgpu:api,validation,buffer:*"),
             "api,validation")
 
+    def test_webgpu_sample_is_fixed_and_covers_every_group(self):
+        names = [f"?q=webgpu:api,operation,a:t{n}:*" for n in range(9)] + ["?q=webgpu:util,texture,b:t:*", "?q=webgpu:examples:a:*"]
+        html = self.root / "cts.https.html"
+        texts = ["\n".join(f"<meta name=variant content='{n}'>" for n in order)
+                 for order in (names, names[::-1])]
+        picks = []
+        for text in texts:
+            html.write_text(text)
+            picks.append(servo_extra.sample(html, 2))
+        self.assertEqual(picks[0], picks[1])
+        self.assertEqual([results.group(url) for url in picks[0]],
+                         ["api,operation", "api,operation", "util,texture"])
+        self.assertTrue(picks[0][0].startswith("/_webgpu/webgpu/cts.https.html?q=webgpu:"))
+
     def test_a_page_without_assertions_does_not_pass(self):
         self.assertEqual([r[0] for r in results.parse("OK 0/0;OK 2/2;OK 1/2;TIMEOUT 2/2")],
                          [False, True, False, False])

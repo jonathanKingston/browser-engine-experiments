@@ -3,12 +3,16 @@
 These suites are outside the shared WPT inventory. Nothing here changes a score.
 """
 import argparse
-import json
+from collections import defaultdict
+from hashlib import sha256
 import os
 from pathlib import Path
+import re
 import resource
 import shlex
 import sys
+
+from servo_extra_results import group
 
 # Servo keeps both suites beside its WPT copy, at these addresses.
 SUITES = {"webgl": "/_webgl/", "webgpu": "/_webgpu/"}
@@ -44,6 +48,21 @@ def driver_wrapper(driver, path):
                     f'exec {shlex.quote(str(driver))} "$@"\n')
     path.chmod(0o755)
     return path
+
+
+def sample(page, count):
+    """Pick the same COUNT WebGPU variants from each main group, in no chosen order.
+
+    Hashing the URL fixes the sample without anyone picking pages. Groups with
+    fewer variants are taken whole. The suite's own examples are not tests.
+    """
+    groups = defaultdict(list)
+    for query in re.findall(r"<meta name=variant content='([^']+)'", page.read_text()):
+        url = f"{SUITES['webgpu']}webgpu/{page.name}{query}"
+        if "," in group(url):
+            groups[group(url)].append(url)
+    return sorted(url for urls in groups.values()
+                  for url in sorted(urls, key=lambda u: sha256(u.encode()).digest())[:count])
 
 
 def options(args, engine, wpt, meta):
@@ -99,6 +118,7 @@ def main():
     parser.add_argument("--label", default="chrome", help="name for the Chrome run")
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--urls", type=Path, help="signed URLs, one per line")
+    parser.add_argument("--sample", type=int, help="run this many WebGPU variants from each main group")
     parser.add_argument("--shard", help="N/TOTAL")
     parser.add_argument("--processes", type=int, default=os.cpu_count())
     parser.add_argument("--timeout-multiplier", type=float, default=1)
@@ -110,6 +130,8 @@ def main():
         parser.error(f"Report already exists at {args.report}")
     if args.urls and not args.urls.read_text().strip():
         parser.error("Empty URL list")
+    if args.sample and (args.suite != "webgpu" or args.urls or args.shard):
+        parser.error("--sample picks its own pages, and only from webgpu")
     for name in ("chrome", "chromedriver"):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).absolute())
@@ -120,6 +142,10 @@ def main():
     (meta / args.suite).mkdir(parents=True, exist_ok=True)
     # Every process that starts together writes the same bytes.
     (meta / f"{args.suite}.ini").write_text(config(args.suite, engine, meta))
+    if args.sample:
+        args.urls = meta / f"sample-{args.sample}.txt"
+        page = engine / "tests/wpt/webgpu/tests/webgpu/cts.https.html"
+        args.urls.write_text("\n".join(sample(page, args.sample)) + "\n")
     if args.chrome:
         args.chromedriver = driver_wrapper(args.chromedriver, meta / "chromedriver")
     chosen = options(args, engine, wpt, meta)
