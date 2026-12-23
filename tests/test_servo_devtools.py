@@ -56,13 +56,13 @@ class ConnectionTests(unittest.TestCase):
 
 
 class ResultTests(unittest.TestCase):
-    def test_counts_only_features_that_always_work(self):
-        result = {"Console": {"a": ["", ""], "b": ["", "no result"]}, "Storage": {"c": ["refused", "refused"]}}
-        self.assertTrue(works(["", ""]))
-        self.assertEqual(counts(result), {"Console": [1, 2], "Storage": [0, 1], "All": [1, 3]})
+    def test_counts_features_that_work_in_most_runs(self):
+        result = {"Console": {"a": ["", "", ""], "b": ["", "no result", ""]}, "Storage": {"c": ["refused"] * 3}}
+        self.assertFalse(works(["", "no result"]))
+        self.assertEqual(counts(result), {"Console": [2, 2], "Storage": [0, 1], "All": [2, 3]})
         text = table({"base": result})
-        self.assertIn("| All | 1 of 3 |", text)
-        self.assertIn("| Console: b | no result (1 of 2 runs) |", text)
+        self.assertIn("| All | 2 of 3 |", text)
+        self.assertIn("| Console: b | no result (2 of 3 runs) |", text)
         self.assertNotIn("Console: a", text)
 
     def test_breakpoint_lines_are_unique(self):

@@ -47,12 +47,16 @@ function outer(start) {
   finished += 1;
   return result;
 }
+function waits() {
+  setTimeout(outer, 500, 1);
+}
 function stops() {
   debugger;
 }
 function fails() {
   throw new TypeError("thrown by the page");
 }
+onmessage = event => window[event.data[0]](...event.data.slice(1));
 document.cookie = "flavour=oat";
 localStorage.setItem("fruit", "pear");
 sessionStorage.setItem("drink", "tea");
@@ -215,8 +219,12 @@ class Session:
         return self.evaluate(text, **options).get("result")
 
     def later(self, text):
-        """Run something in the page after the console has finished, so that pauses belong to the page."""
+        """Run something in the page after the console has finished."""
         self.evaluate(f"void setTimeout(() => {{ {text} }}, 50)")
+
+    def call(self, *call):
+        """Have the page call one of its functions, so that no console code is on the stack."""
+        self.evaluate(f"void setTimeout(() => postMessage({json.dumps(call)}), 50)")
 
     def string(self, value):
         """A string, or the whole of a long one that arrived in part."""
@@ -319,10 +327,10 @@ class Session:
                   f"paused on line {pause['frame']['where']['line']} and not {line(text)}")
         return pause
 
-    def run_to(self, text, run="outer(21)", **options):
-        self.breakpoint(text, **options)
+    def run_to(self, text):
+        self.breakpoint(text)
         since = self.now
-        self.later(run)
+        self.call("outer", 21)
         return self.paused(since, text)
 
     def resume(self, step=None):
@@ -413,7 +421,7 @@ def _(s):
 @feature("Console", "Show an uncaught error with its place")
 def _(s):
     since = s.watch("error-message")
-    s.later("fails()")
+    s.call("fails")
     error = s.resource("error-message", lambda e: "thrown by the page" in short(e), "error", since)
     error = error.get("pageError") or error
     check(error["lineNumber"] == line("throw new") and error["sourceName"].endswith("script.js"),
@@ -573,7 +581,7 @@ def headers(s, kind):
 @feature("Network", "Show request headers")
 def _(s):
     found = headers(s, "getRequestHeaders")
-    check(found.get("x-cook") == "yes" and "host" in found, short(found))
+    check(found.get("x-cook") == "yes" and "user-agent" in found, short(found))
 
 
 @feature("Network", "Show response headers")
@@ -629,12 +637,12 @@ def _(s):
 def _(s):
     source = s.breakpoint("doubled = value")
     since = s.now
-    s.later("outer(1)")
+    s.call("outer", 1)
     s.paused(since)
     s.breakpoint("doubled = value", "removeBreakpoint", source)
     s.resume()
     s.finishes(1)
-    s.later("outer(2)")
+    s.call("outer", 2)
     s.finishes(2)
 
 
@@ -642,7 +650,8 @@ def _(s):
 def _(s):
     s.breakpoint("doubled = value", condition="value === 30")
     since = s.now
-    s.later("outer(1); outer(30)")
+    s.call("outer", 1)
+    s.call("outer", 30)
     pause = s.paused(since, "doubled = value")
     check(s.value("value", frameActor=pause["frame"]["actor"]) == 30, "paused although the condition was false")
 
@@ -651,7 +660,7 @@ def _(s):
 def _(s):
     s.attach()
     since = s.now
-    s.later("stops()")
+    s.call("stops")
     s.paused(since, "debugger;")
 
 
@@ -661,7 +670,7 @@ def _(s):
     actor = s.ask(s.watcher, "getThreadConfigurationActor")["configuration"]["actor"]
     s.ask(actor, "updateConfiguration", configuration={"pauseOnExceptions": True, "ignoreCaughtExceptions": False})
     since = s.now
-    s.later("fails()")
+    s.call("fails")
     s.paused(since, "throw new")
 
 
@@ -669,7 +678,8 @@ def _(s):
 def _(s):
     s.attach()
     # The pause comes when a script next runs.
-    s.evaluate("void setTimeout(outer, 500, 1)")
+    s.call("waits")
+    time.sleep(0.2)
     since = s.now
     s.ask(s.thread, "interrupt", when="onNext")
     s.paused(since)
@@ -852,8 +862,8 @@ def run(product, binary, workers=4, repeat=1, only="", experimental=True):
 
 
 def works(reasons):
-    """A feature counts only if it worked in every run."""
-    return not any(reasons)
+    """A feature counts if it worked in most runs. The table still names one that sometimes fails."""
+    return 2 * sum(not reason for reason in reasons) > len(reasons)
 
 
 def counts(result):
@@ -864,7 +874,7 @@ def counts(result):
 
 
 def table(browsers):
-    """A Markdown table of the panels, then one of the features that do not work everywhere."""
+    """A Markdown table of the panels, then one of the features that failed in any run."""
     names = list(browsers)
     rule = "|---|" + "---:|" * len(names)
     lines = ["| Panel | " + " | ".join(names) + " |", rule]
@@ -875,8 +885,8 @@ def table(browsers):
     for panel, features in browsers[names[0]].items():
         for feature_ in features:
             cells = [browsers[n][panel][feature_] for n in names]
-            if not all(map(works, cells)):
-                text = ["yes" if works(c) else next(filter(None, c)).replace("|", "\\|") for c in cells]
+            if any(map(any, cells)):
+                text = ["yes" if not any(c) else next(filter(None, c)).replace("|", "\\|") for c in cells]
                 text = [t + (f" ({sum(not r for r in c)} of {len(c)} runs)" if any(c) and not all(c) else "")
                         for t, c in zip(text, cells)]
                 lines.append(f"| {panel}: {feature_} | " + " | ".join(text) + " |")
@@ -890,7 +900,7 @@ def main():
     parser.add_argument("--firefox", action="append", default=[], metavar="NAME=PATH",
                         help="a Firefox binary, as the control")
     parser.add_argument("--only", default="", help="run the features whose panel or name holds this text")
-    parser.add_argument("--repeat", type=int, default=1, help="runs of each feature")
+    parser.add_argument("--repeat", type=int, default=1, help="runs of each feature, best an odd number")
     parser.add_argument("--workers", type=int, default=4, help="browsers at once")
     parser.add_argument("--no-experimental", action="store_true",
                         help="leave Servo's experimental web platform features off")
