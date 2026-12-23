@@ -154,6 +154,9 @@ class Browser:
                 time.sleep(0.2)
         self.session = reply["sessionId"]
         self.call("POST", "/timeouts", {"script": 10000, "pageLoad": 20000, "implicit": 0})
+        if self.kind == "chromium":
+            # Headless pages start without focus, so focus events would not fire.
+            self.call("POST", "/goog/cdp/execute", {"cmd": "Emulation.setFocusEmulationEnabled", "params": {"enabled": True}})
 
     def tail(self):
         return self.log.read_bytes()[-1500:].decode("utf-8", "replace")
