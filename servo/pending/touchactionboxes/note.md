@@ -1,1 +1,0 @@
-**Ignore touch-action where it does not apply.** Skip non-replaced inline boxes and table rows, row groups, columns and column groups when working out the effective touch-action. Corrects `touchactions`. [servo/servo#50937](https://github.com/servo/servo/pull/50937) has the same gap, so drop this when upstream closes it.
