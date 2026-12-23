@@ -13,3 +13,28 @@
 
 * `multiple-pickers-crash.html` timed out in 10 of 10 runs on both Linux builds when it followed `disabled-file-input-click-crash.html`. WebDriver rejects the actions command with an invalid argument error, because the first page used the same input ID for another type of input. No picker or frame is involved.
 * `mousemove-between.html` passed all 10 runs on both Linux builds, so the ordering failure did not reproduce there. The page has no frame or picker.
+
+## Input just after a frame changed
+
+`wdframepaint` waits only for the frame that the client has switched to. Input sent from the parent document was still hit tested against the last rendered display lists, so it reached the wrong document just after a frame was shown, hidden, moved, swapped or covered. `wdlatestframe` waits for every document in the WebView.
+
+On a page with 6,000 shadowed boxes, stage `rtcdatachannels` sent 6 of 75 mouse presses, 1 of 30 touches and none of 60 wheel events to the right document. With the change, all of them arrived. It also fixed the case that `wdframepaint` covers: 20 of 40 clicks sent from inside a frame that was shown again were lost before, and none after. Check whether `wdframepaint` is still needed when these land.
+
+The [matched pair](../pending/wdlatestframe/focused.json.gz) covers 3,324 pages on Ubuntu 24.04 x86_64. Both builds passed 1,510.
+
+* `pointerevent_pointercapture_in_frame.html` lost two assertions with `?pen` and two with `?touch`. They only passed because input arrived before the page was rendered. In a copy that keeps these two tests, the earlier build passed 9 of 24 runs. When the copy waited a second before starting, it passed none of 24. With this stage and `wdinputprompt` it passed none either way. Servo sends the end of a touch to the frame under it, and not the frame where the touch began, on both builds.
+* The same page waits for 8.7 to 10 seconds against a limit of 10, so it can also time out on either build.
+* `scroll-marker-in-display-none-column-crash.html` timed out once. It sends no input and passed all 43 repeats across the builds.
+
+## Dialogs opened by input
+
+`wdinputprompt` fixes a hang. Actions, Element Click, Element Clear and Element Send Keys waited for the page to handle the input, but a dialog blocks the page until a later command closes it. [webdriver-hangs.py](../bench/webdriver-hangs.py) reproduces this with `dialog`. A dialog that belongs to another window can still hang the session if it blocks the page that received the input.
+
+The [matched pair](../pending/wdinputprompt/focused.json.gz) covers the same pages. Passes went from 1,510 to 1,511, but none of the changes come from this stage.
+
+* `nested-hover-pseudo-class-removal.html` and `select-appearance-active.html` timed out in all 22 repeats that ran straight after `customizable-combobox-appearance.html`, and in none of 53 others, whichever build ran them. That page uses the same input ID for another type of input, so the next actions command is rejected.
+* `intercept-cross-origin-focus-without-user-activation.html` lost an assertion once. That did not happen again in 32 repeats, and the cause is not known. The page is intermittent at stage `rtcdatachannels` too, where the same assertion timed out in 5 of 40 runs. It did not time out in 73 runs with the new stages.
+
+## Unpatched Servo
+
+Both bugs are in the pinned Servo revision. On the page with 6,000 boxes, 21 of 24 mouse presses and 15 of 16 wheel events went to the wrong document or were lost just after a frame changed. `webdriver-hangs.py` hangs on its `dialog` case.
