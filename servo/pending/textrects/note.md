@@ -1,0 +1,1 @@
+**Find the rectangles of text nodes.** Text fragments don't know their position, so a range that selected a text node had no rectangles for it. Look them up from the box that contains the text. Partially selected text still returns the whole node.

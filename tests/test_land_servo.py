@@ -454,6 +454,11 @@ class LandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already in the series"):
             ordered(entries, ["main", "a"])
 
+    def test_an_entry_built_inside_a_batch_waits_for_its_end(self):
+        entries = [{"name": "other", "after": "a"}, {"name": "a", "after": "main", "batch": "b"},
+                   {"name": "b", "after": "a"}]
+        self.assertEqual([entry["name"] for entry in ordered(entries, ["main"])], ["a", "b", "other"])
+
 
 if __name__ == "__main__":
     unittest.main()

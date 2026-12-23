@@ -1,0 +1,973 @@
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index 8c309ca711..336922321c 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -271,6 +271,9 @@ pub(crate) struct StackingContextTree {
+ 
+     /// The snap positions of all scroll containers.
+     pub scroll_snap_data: ScrollSnapData,
++
++    /// The viewport offset included in the layout of fixed boxes that follow an anchor.
++    anchor_viewport_offset: PhysicalVec<Au>,
+ }
+ 
+ #[derive(MallocSizeOf)]
+@@ -289,6 +292,7 @@ impl StackingContextTree {
+         pipeline_id: wr::PipelineId,
+         top_layer_contents: TopLayerContents<'_>,
+         svg_path_clips: Arc<layout_api::SVGPathClips>,
++        anchor_viewport_offset: PhysicalVec<Au>,
+         first_reflow: bool,
+         debug: &DiagnosticsLogging,
+     ) -> Self {
+@@ -346,6 +350,7 @@ impl StackingContextTree {
+             svg_path_clips,
+             column_fragments: Default::default(),
+             scroll_snap_data: Default::default(),
++            anchor_viewport_offset,
+         };
+ 
+         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
+@@ -923,8 +928,17 @@ impl BoxFragment {
+                 bounds(),
+             )
+         };
++        // Layout has already moved the box by the offset at that time.
++        let mut offset = tree.anchor_viewport_offset;
++        if lock_x.is_some() {
++            offset.x = Au::zero();
++        }
++        if lock_y.is_some() {
++            offset.y = Au::zero();
++        }
+         ContainingBlock {
+             scroll_node_id,
++            rect: cb.rect.translate(offset),
+             ..cb.clone()
+         }
+     }
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+index 279789340d..727886fc5d 100644
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -160,7 +160,7 @@ pub(super) enum LayoutBox {
+ }
+ 
+ impl LayoutBox {
+-    fn parent(&self) -> Option<LayoutBox> {
++    pub(crate) fn parent(&self) -> Option<LayoutBox> {
+         match self {
+             LayoutBox::Text(text_run) => text_run
+                 .borrow()
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 37f7fe2423..79f18ef92c 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -1115,6 +1115,15 @@ impl Layout for LayoutThread {
+         self.need_new_display_list.get()
+     }
+ 
++    fn anchors_moved(&self) -> bool {
++        let inputs = self.anchor_inputs.lock();
++        inputs.uses_offsets() &&
++            self.stacking_context_tree
++                .borrow()
++                .as_ref()
++                .is_some_and(|tree| inputs.anchors_moved(&tree.paint_info.scroll_tree, self.id))
++    }
++
+     fn set_needs_new_display_list(&self) {
+         self.need_new_display_list.set(true);
+     }
+@@ -1860,42 +1869,56 @@ impl LayoutThread {
+                 let _span = profile_traits::trace_span!("Styling").entered();
+                 let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(&traversal);
+                 let token = RecalcStyle::pre_traverse(dirty_root, shared);
+-                if !token.should_traverse() {
+-                    let root = layout_context.style_context.stylist.rule_tree().root();
+-                    unsafe {
+-                        root.maybe_gc();
+-                    }
+-                    break;
+-                }
+-                driver::traverse_dom(&traversal, token, rayon_pool)
+-                    .as_node()
+-                    .layout_node()
++                token.should_traverse().then(|| {
++                    driver::traverse_dom(&traversal, token, rayon_pool)
++                        .as_node()
++                        .layout_node()
++                })
+             };
+-            let counters_removed = self.counters_removed.take();
+-            let counters_changed = traversal.counters_dirty() ||
+-                (pass == 0 &&
+-                    !layout_context.counter_values.is_empty() &&
+-                    (reflow_request.stylesheets_changed() || counters_removed));
+-            if pass == 0 &&
+-                dangerous_root_element
+-                    .has_selector_flags(ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE)
+-            {
+-                layout_context.intrinsic_queries = Some(Default::default());
++            if let Some(styled_root) = styled_root {
++                let counters_removed = self.counters_removed.take();
++                let counters_changed = traversal.counters_dirty() ||
++                    (pass == 0 &&
++                        !layout_context.counter_values.is_empty() &&
++                        (reflow_request.stylesheets_changed() || counters_removed));
++                if pass == 0 &&
++                    dangerous_root_element
++                        .has_selector_flags(ElementSelectorFlags::HAS_SIZE_QUERY_IN_SUBTREE)
++                {
++                    layout_context.intrinsic_queries = Some(Default::default());
++                }
++                let result = self.layout_styled_tree(
++                    &mut layout_context,
++                    dangerous_root_element,
++                    styled_root,
++                    counters_changed,
++                    device_changed,
++                    rayon_pool,
++                    accessibility_damage.as_deref_mut(),
++                );
++                phases.insert(result);
++                if let Some(queries) = layout_context.intrinsic_queries.take() &&
++                    let Some(queries) = queries.into_inner()
++                {
++                    intrinsic = queries.into_inner();
++                }
++            } else {
++                let root = layout_context.style_context.stylist.rule_tree().root();
++                unsafe {
++                    root.maybe_gc();
++                }
+             }
+-            let result = self.layout_styled_tree(
+-                &mut layout_context,
++            let followed_anchors = self.follow_moved_anchors(
++                &layout_context,
+                 dangerous_root_element,
+-                styled_root,
+-                counters_changed,
+-                device_changed,
++                reflow_request,
+                 rayon_pool,
+                 accessibility_damage.as_deref_mut(),
+             );
+-            phases.insert(result);
+-            if let Some(queries) = layout_context.intrinsic_queries.take() &&
+-                let Some(queries) = queries.into_inner()
+-            {
+-                intrinsic = queries.into_inner();
++            if followed_anchors {
++                phases.insert(ReflowPhasesRun::RanLayout);
++            } else if styled_root.is_none() {
++                break;
+             }
+             if pass + 1 == MAX_QUERY_PASSES ||
+                 !update_query_containers(
+@@ -2026,21 +2049,7 @@ impl LayoutThread {
+ 
+         insert_accessibility_damage_if_necessary(root_node);
+ 
+-        let box_tree = &*box_tree;
+-        let viewport_size = self.stylist.device().au_viewport_size();
+-        let run_layout = || {
+-            box_tree
+-                .as_ref()
+-                .unwrap()
+-                .layout(layout_context, viewport_size)
+-        };
+-        let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
+-            pool.install(run_layout)
+-        } else {
+-            run_layout()
+-        });
+-
+-        *self.fragment_tree.borrow_mut() = Some(fragment_tree);
++        self.layout_box_tree(box_tree.as_ref().unwrap(), layout_context, rayon_pool);
+ 
+         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
+             println!(
+@@ -2065,6 +2074,105 @@ impl LayoutThread {
+         ReflowPhasesRun::RanLayout
+     }
+ 
++    fn layout_box_tree(
++        &self,
++        box_tree: &BoxTree,
++        layout_context: &LayoutContext,
++        rayon_pool: Option<&rayon::ThreadPool>,
++    ) {
++        let viewport_size = self.stylist.device().au_viewport_size();
++        let run_layout = || box_tree.layout(layout_context, viewport_size);
++        let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
++            pool.install(run_layout)
++        } else {
++            run_layout()
++        });
++        *self.fragment_tree.borrow_mut() = Some(fragment_tree);
++    }
++
++    /// Anchors move with their scroll containers and with sticky positioning. The
++    /// spatial tree has these offsets, so it comes before the boxes that follow them.
++    /// <https://drafts.csswg.org/css-anchor-position-1/#scroll>
++    fn follow_moved_anchors<'dom>(
++        &self,
++        layout_context: &LayoutContext,
++        root_element: ServoDangerousStyleElement<'dom>,
++        reflow_request: &ReflowRequest,
++        rayon_pool: Option<&rayon::ThreadPool>,
++        accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
++    ) -> bool {
++        // Each pass can move an anchor that a later box in the chain uses. A box can
++        // also change the scrollable area that clamps the offsets, so bound the work.
++        const MAX_ANCHOR_PASSES: usize = 8;
++        if !self.anchor_inputs.lock().uses_offsets() {
++            return false;
++        }
++        let mut scroll_offsets = self
++            .stacking_context_tree
++            .borrow()
++            .as_ref()
++            .map(|tree| tree.paint_info.scroll_tree.scroll_offsets())
++            .unwrap_or_default();
++        let mut ran_layout = false;
++        for pass in 0..=MAX_ANCHOR_PASSES {
++            if self.need_new_stacking_context_tree.get() ||
++                self.stacking_context_tree.borrow().is_none()
++            {
++                self.need_new_display_list.set(true);
++                let resnapped = self.resnapped_scroll_nodes.borrow().len();
++                self.build_stacking_context_tree(
++                    reflow_request.viewport_details,
++                    reflow_request.document,
++                    reflow_request.scroll_snap_preferences,
++                );
++                // The previous pass can have had a smaller scrollable area. Containers
++                // that have just snapped again keep their new position.
++                if let Some(tree) = self.stacking_context_tree.borrow_mut().as_mut() {
++                    for id in &self.resnapped_scroll_nodes.borrow()[resnapped..] {
++                        if let Some(offset) = tree.paint_info.scroll_tree.scroll_offset(*id) {
++                            scroll_offsets.insert(*id, offset);
++                        }
++                    }
++                    tree.paint_info
++                        .scroll_tree
++                        .set_all_scroll_offsets(&scroll_offsets);
++                }
++            }
++            let is_last_pass = pass == MAX_ANCHOR_PASSES;
++            let moved = self
++                .stacking_context_tree
++                .borrow()
++                .as_ref()
++                .is_some_and(|tree| {
++                    self.anchor_inputs.lock().update_offsets(
++                        &tree.paint_info.scroll_tree,
++                        self.id,
++                        !is_last_pass,
++                    )
++                });
++            if !moved || is_last_pass {
++                break;
++            }
++            let box_tree = self.box_tree.borrow();
++            let Some(box_tree) = box_tree.as_ref() else {
++                break;
++            };
++            self.layout_box_tree(box_tree, layout_context, rayon_pool);
++            self.need_new_stacking_context_tree.set(true);
++            self.need_new_display_list.set(true);
++            ran_layout = true;
++        }
++        if ran_layout && let Some(damage) = accessibility_damage {
++            let root = root_element.as_node().layout_node();
++            damage
++                .entry(root.opaque())
++                .or_insert((root, AccessibilityDamage::empty()))
++                .1
++                .insert(AccessibilityDamage::Layout);
++        }
++        ran_layout
++    }
++
+     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
+         if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+             .contains(ReflowPhases::StackingContextTreeConstruction)
+@@ -2110,6 +2218,7 @@ impl LayoutThread {
+             self.id.into(),
+             TopLayerContents::new(&self.top_layer.borrow()),
+             self.svg_path_clips.clone(),
++            self.anchor_inputs.lock().viewport_offset(),
+             !self.have_ever_generated_display_list.get(),
+             &self.debug,
+         );
+diff --git a/components/layout/positioned.rs b/components/layout/positioned.rs
+index 0e4cf0264e..c7bda88c27 100644
+--- a/components/layout/positioned.rs
++++ b/components/layout/positioned.rs
+@@ -575,7 +575,11 @@ impl HoistedAbsolutelyPositionedBox {
+             let mut anchors = AnchorMap::collect(
+                 fragments,
+                 absolute_containing_block.containing_boxes(),
+-                layout_context.anchor_tree,
++                matches!(
++                    absolute_containing_block,
++                    AbsoluteContainingBlock::InitialContainingBlock(..)
++                ),
++                layout_context,
+                 boxes.iter().filter_map(|item| {
+                     let item = item.absolutely_positioned_box.borrow();
+                     item.context.base_fragment_info().tag
+@@ -670,6 +674,11 @@ impl HoistedAbsolutelyPositionedBox {
+                 area: None,
+                 anchor: None,
+                 scroll_axes: FragmentFlags::empty(),
++                fixed: style.get_box().position == Position::Fixed &&
++                    matches!(
++                        absolute_containing_block,
++                        AbsoluteContainingBlock::InitialContainingBlock(..)
++                    ),
+                 missing_default_anchor: Default::default(),
+                 writing_mode: containing_block_style.writing_mode,
+                 style: style.clone(),
+diff --git a/components/layout/positioned/anchor.rs b/components/layout/positioned/anchor.rs
+index 3282b6d752..cbec56defb 100644
+--- a/components/layout/positioned/anchor.rs
++++ b/components/layout/positioned/anchor.rs
+@@ -6,13 +6,16 @@
+ //! content coordinates until an individual positioned box selects its area.
+ 
+ use std::cell::{Cell, RefCell};
+-use std::sync::{Arc, OnceLock};
++use std::sync::{Arc, OnceLock, Weak};
+ 
+ use app_units::Au;
++use euclid::Vector2D;
+ use layout_api::{LayoutElement, LayoutNode};
++use paint_api::display_list::ScrollTree;
+ use rustc_hash::FxHashMap;
+ use script::layout_dom::ServoLayoutElement;
+ use servo_arc::Arc as ServoArc;
++use servo_base::id::PipelineId;
+ use servo_geometry::FastLayoutTransform;
+ use style::Zero;
+ use style::context::SharedStyleContext;
+@@ -35,6 +38,7 @@ use style::values::specified::position::{
+     PositionAnchorKeyword, PositionArea, PositionAreaTrack, PositionTryFallbacksItem,
+     PositionTryOrder,
+ };
++use webrender_api::ExternalScrollId;
+ use webrender_api::units::{LayoutTransform, LayoutVector2D};
+ 
+ use super::{AbsolutelyPositionedBox, Position};
+@@ -43,7 +47,9 @@ use crate::containing_block::{ConstraintSpace, DefiniteContainingBlock};
+ use crate::context::LayoutContext;
+ use crate::formatting_contexts::IndependentFormattingContext;
+ use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, Tag};
+-use crate::geom::{AuOrAuto, LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
++use crate::geom::{
++    AuOrAuto, LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalVec,
++};
+ use crate::motion::ContainingBoxes;
+ use crate::query::transform_au_rectangle;
+ use crate::sizing::{Size, SizeConstraint};
+@@ -231,12 +237,25 @@ impl AnchorScopes for AnchorTree<'_> {
+ #[derive(Clone)]
+ struct AnchorBox {
+     tag: Tag,
++    /// Ignores scroll offsets and sticky positioning inside the containing block.
+     rect: PhysicalRect<Au>,
++    scrolled_rect: PhysicalRect<Au>,
++    /// The nearest scroll container inside the containing block.
++    scroller: Option<Tag>,
++    /// Whether the box is fixed to the viewport.
++    fixed: bool,
+     path: Arc<AnchorPath>,
+     scroll_axes: FragmentFlags,
+     invisible: bool,
+ }
+ 
++impl AnchorBox {
++    fn add_fragment(&mut self, other: &Self) {
++        self.rect = self.rect.union(&other.rect);
++        self.scrolled_rect = self.scrolled_rect.union(&other.scrolled_rect);
++    }
++}
++
+ const BOTH_AXES: FragmentFlags =
+     FragmentFlags::ANCHOR_SCROLL_X.union(FragmentFlags::ANCHOR_SCROLL_Y);
+ 
+@@ -275,6 +294,8 @@ impl AnchorCoordinates {
+ #[derive(Clone, Default)]
+ struct AnchorSpace {
+     coordinates: AnchorCoordinates,
++    scrolled_coordinates: AnchorCoordinates,
++    scroller: Option<Tag>,
+     boxes: ContainingBoxes,
+     path: Arc<AnchorPath>,
+     /// A fixed subtree may itself follow an earlier anchor.
+@@ -289,21 +310,69 @@ struct AnchorSpace {
+ #[derive(Clone, Default)]
+ struct AnchorPath {
+     transforms: Vec<OpaqueNode>,
++    offsets: Vec<AnchorOffset>,
++}
++
++/// Something that moves its contents without laying them out again.
++#[derive(Clone, Copy, Eq, Hash, PartialEq)]
++enum OffsetSource {
++    Viewport,
++    Scroll(Tag),
++    Sticky(Tag),
++}
++
++#[derive(Clone)]
++struct AnchorOffset {
++    source: OffsetSource,
++    /// The value that layout has used.
++    value: PhysicalVec<Au>,
++    fragment: Weak<BoxFragment>,
++}
++
++impl AnchorOffset {
++    fn current(&self, tree: &ScrollTree, pipeline_id: PipelineId) -> PhysicalVec<Au> {
++        let scroll_offset = |id| tree.scroll_offset(id).unwrap_or_default();
++        let offset = match self.source {
++            OffsetSource::Viewport => scroll_offset(pipeline_id.root_scroll_id()),
++            OffsetSource::Scroll(tag) => -scroll_offset(ExternalScrollId(
++                tag.to_display_list_fragment_id(),
++                pipeline_id.into(),
++            )),
++            OffsetSource::Sticky(_) => {
++                let Some(node) = self
++                    .fragment
++                    .upgrade()
++                    .and_then(|fragment| fragment.spatial_tree_node())
++                else {
++                    return self.value;
++                };
++                tree.sticky_offset(node)
++            },
++        };
++        Vector2D::new(Au::from_f32_px(offset.x), Au::from_f32_px(offset.y))
++    }
+ }
+ 
+ impl AnchorPath {
+     fn is_empty(&self) -> bool {
+-        self.transforms.is_empty()
++        self.transforms.is_empty() && self.offsets.is_empty()
+     }
+ }
+ 
+ impl AnchorSpace {
+-    fn for_box(&self, fragment: &BoxFragment) -> Self {
++    fn for_box(&self, fragment: &Arc<BoxFragment>, offsets: &AnchorOffsets) -> Self {
+         let mut space = self.clone();
+         let flags = fragment.base.flags;
+         let style = fragment.style();
+-        if fragment.base.tag.is_some() && style.get_box().position == Position::Fixed {
+-            space.fixed = Some(flags & BOTH_AXES);
++        let insets = style.physical_box_offsets();
++        if let Some(tag) = fragment.base.tag &&
++            style.get_box().position == Position::Sticky &&
++            !(insets.top.is_auto() &&
++                insets.right.is_auto() &&
++                insets.bottom.is_auto() &&
++                insets.left.is_auto())
++        {
++            space.move_by(OffsetSource::Sticky(tag), fragment, offsets);
+         }
+         space.hidden |= flags.contains(FragmentFlags::IS_HIDDEN_BY_POSITION_VISIBILITY);
+         // <https://drafts.csswg.org/css-anchor-position-1/#determining-position>
+@@ -317,33 +386,132 @@ impl AnchorSpace {
+             if let Some(transform) = fragment.calculate_transform_matrix(&border_rect, &self.boxes)
+             {
+                 space.coordinates.apply_transform(&border_rect, transform);
++                space
++                    .scrolled_coordinates
++                    .apply_transform(&border_rect, transform);
+             }
+         }
+         space
+     }
++
++    fn enter(&mut self, origin: PhysicalPoint<Au>, boxes: ContainingBoxes) {
++        let origin = origin.to_vector();
++        self.coordinates.origin += origin;
++        self.scrolled_coordinates.origin += origin;
++        self.boxes = boxes;
++    }
++
++    fn move_by(
++        &mut self,
++        source: OffsetSource,
++        fragment: &Arc<BoxFragment>,
++        offsets: &AnchorOffsets,
++    ) {
++        let value = offsets.get(&source).copied().unwrap_or_default();
++        self.scrolled_coordinates.origin += value;
++        Arc::make_mut(&mut self.path).offsets.push(AnchorOffset {
++            source,
++            value,
++            fragment: Arc::downgrade(fragment),
++        });
++    }
+ }
+ 
+-/// Styles that move an anchor after layout. The boxes using it need layout
+-/// again when they change. Each entry covers the boxes laid out together and
+-/// lasts as long as the first of them that has an anchor query.
++type AnchorOffsets = FxHashMap<OffsetSource, PhysicalVec<Au>>;
++
++/// Transforms and offsets that move an anchor after layout. The boxes using
++/// it need layout again when they change. Each entry covers the boxes laid out
++/// together and lasts as long as the first of them that has an anchor query.
+ #[derive(Default)]
+-pub(crate) struct AnchorInputs(FxHashMap<Tag, AnchorInput>);
++pub(crate) struct AnchorInputs {
++    boxes: FxHashMap<Tag, AnchorInput>,
++    offsets: Arc<AnchorOffsets>,
++}
+ 
+ struct AnchorInput {
+     query: WeakRefCell<AbsolutelyPositionedBox>,
+     paths: Vec<Arc<AnchorPath>>,
++    offsets: Vec<AnchorOffset>,
++}
++
++impl AnchorInput {
++    fn moved(&self, tree: &ScrollTree, pipeline_id: PipelineId) -> bool {
++        self.offsets
++            .iter()
++            .any(|offset| offset.value != offset.current(tree, pipeline_id))
++    }
++
++    /// The containing block reads the anchors, so lay it out again, as well as
++    /// everything between it and the positioned box.
++    fn invalidate(&self) {
++        let Some(query) = self.query.upgrade() else {
++            return;
++        };
++        let mut parent = query.borrow().context.base.parent_box();
++        while let Some(layout_box) = parent {
++            layout_box.with_base(|base| base.clear_fragments_and_dirty_fragment_cache());
++            parent = layout_box.parent();
++        }
++    }
+ }
+ 
+ impl AnchorInputs {
+     pub(crate) fn uses_transform(&self, node: OpaqueNode) -> bool {
+-        self.0
++        self.boxes
+             .values()
+             .flat_map(|input| &input.paths)
+             .any(|path| path.transforms.contains(&node))
+     }
+ 
+     pub(crate) fn remove_dropped_boxes(&mut self) {
+-        self.0.retain(|_, input| input.query.upgrade().is_some());
++        self.boxes
++            .retain(|_, input| input.query.upgrade().is_some());
++    }
++
++    pub(crate) fn uses_offsets(&self) -> bool {
++        self.boxes.values().any(|input| !input.offsets.is_empty())
++    }
++
++    /// The offset of the viewport that fixed boxes following an anchor include.
++    pub(crate) fn viewport_offset(&self) -> PhysicalVec<Au> {
++        self.offsets
++            .get(&OffsetSource::Viewport)
++            .copied()
++            .unwrap_or_default()
++    }
++
++    /// Whether an anchor has moved since layout, because of scrolling or of
++    /// sticky positioning.
++    pub(crate) fn anchors_moved(&self, tree: &ScrollTree, pipeline_id: PipelineId) -> bool {
++        self.boxes
++            .values()
++            .any(|input| input.moved(tree, pipeline_id))
++    }
++
++    /// Use the current offsets in the next layout. Returns whether any box has used
++    /// different ones, and invalidates these boxes if they will be laid out again.
++    pub(crate) fn update_offsets(
++        &mut self,
++        tree: &ScrollTree,
++        pipeline_id: PipelineId,
++        will_layout: bool,
++    ) -> bool {
++        let mut moved = false;
++        let mut offsets = AnchorOffsets::default();
++        for input in self.boxes.values_mut() {
++            if input.moved(tree, pipeline_id) {
++                moved = true;
++                if will_layout {
++                    input.invalidate();
++                }
++            }
++            for offset in &mut input.offsets {
++                offset.value = offset.current(tree, pipeline_id);
++                offsets.insert(offset.source, offset.value);
++            }
++        }
++        self.offsets = Arc::new(offsets);
++        moved
+     }
+ }
+ 
+@@ -355,8 +523,13 @@ pub(super) struct AnchorMap<'a> {
+     origins: FxHashMap<Tag, Option<AnchorBox>>,
+     // The boxes of the element that establishes the containing block.
+     containing_boxes: ContainingBoxes,
++    // Whether the boxes are in the initial containing block, where fixed boxes
++    // don't scroll with the absolutely positioned ones.
++    initial: bool,
++    offsets: Arc<AnchorOffsets>,
+     // The paths to the anchors that a query has used.
+     used: RefCell<Vec<Arc<AnchorPath>>>,
++    used_offsets: RefCell<Vec<AnchorOffset>>,
+ }
+ 
+ /// <https://drafts.csswg.org/css-anchor-position-1/#implicit>
+@@ -447,10 +620,16 @@ impl<'a> AnchorMap<'a> {
+     }
+ 
+     pub(super) fn add(&mut self, fragment: &Fragment) {
+-        let space = AnchorSpace {
++        let mut space = AnchorSpace {
+             boxes: self.containing_boxes,
+             ..Default::default()
+         };
++        if self.initial &&
++            let Some(fragment) = fragment.retrieve_box_fragment() &&
++            fragment.style().get_box().position == Position::Fixed
++        {
++            space.fixed = Some(fragment.base.flags & BOTH_AXES);
++        }
+         self.add_descendants(fragment, &space);
+     }
+ 
+@@ -458,17 +637,21 @@ impl<'a> AnchorMap<'a> {
+         let (children, space) = match fragment {
+             Fragment::LayoutRoot(root) => return self.add_descendants(&root.inner(), space),
+             Fragment::Box(child) | Fragment::Float(child) => {
+-                let mut space = space.for_box(child);
++                let mut space = space.for_box(child, &self.offsets);
+                 self.add_box(child, &space);
+-                space.coordinates.origin += child.content_rect().origin.to_vector();
+-                space.boxes = child.containing_boxes();
++                space.enter(child.content_rect().origin, child.containing_boxes());
++                if let Some(tag) = child.base.tag &&
++                    child.style().establishes_scroll_container(child.base.flags)
++                {
++                    space.scroller = Some(tag);
++                    space.move_by(OffsetSource::Scroll(tag), child, &self.offsets);
++                }
+                 (&child.children, space)
+             },
+             Fragment::Positioning(child) => {
+-                let rect = child.base.rect();
+                 let mut space = space.clone();
+-                space.coordinates.origin += rect.origin.to_vector();
+-                space.boxes = ContainingBoxes::from_size(rect.size);
++                let rect = child.base.rect();
++                space.enter(rect.origin, ContainingBoxes::from_size(rect.size));
+                 (&child.children, space)
+             },
+             _ => return,
+@@ -493,13 +676,16 @@ impl<'a> AnchorMap<'a> {
+         let anchor = AnchorBox {
+             tag,
+             rect: space.coordinates.map(child.border_rect()),
++            scrolled_rect: space.scrolled_coordinates.map(child.border_rect()),
++            scroller: space.scroller,
++            fixed: space.fixed.is_some(),
+             path: space.path.clone(),
+             scroll_axes: space.fixed.unwrap_or(BOTH_AXES),
+             invisible: space.hidden || style.get_inherited_box().visibility != Visibility::Visible,
+         };
+         if let Some(origin) = origin {
+             let previous = origin.get_or_insert_with(|| anchor.clone());
+-            previous.rect = previous.rect.union(&anchor.rect);
++            previous.add_fragment(&anchor);
+         }
+         for name in names.value.0.iter() {
+             let Some(scope) = self.tree.scope(tag.node, names.scope, name) else {
+@@ -512,7 +698,7 @@ impl<'a> AnchorMap<'a> {
+                 .entry((scope, name.clone()))
+                 .and_modify(|previous| {
+                     if previous.tag == tag {
+-                        previous.rect = previous.rect.union(&anchor.rect);
++                        previous.add_fragment(&anchor);
+                     } else if !tag.pseudo_element_chain.is_empty() ||
+                         !previous.tag.pseudo_element_chain.is_empty() ||
+                         !self.tree.precedes(tag.node, previous.tag.node)
+@@ -528,18 +714,22 @@ impl<'a> AnchorMap<'a> {
+     pub(super) fn collect(
+         fragments: &[Fragment],
+         containing_boxes: ContainingBoxes,
+-        tree: &'a dyn AnchorScopes,
++        initial: bool,
++        context: &LayoutContext<'a>,
+         queries: impl Iterator<Item = Tag>,
+     ) -> Self {
+         let mut anchors = Self {
+-            tree,
++            tree: context.anchor_tree,
+             boxes: FxHashMap::default(),
+             origins: queries
+                 .filter_map(originating_element)
+                 .map(|tag| (tag, None))
+                 .collect(),
+             containing_boxes,
++            initial,
++            offsets: context.anchor_inputs.lock().offsets.clone(),
+             used: RefCell::default(),
++            used_offsets: RefCell::default(),
+         };
+         // The element that generates the containing block is not laid out
+         // before the positioned box, so it is not an acceptable anchor.
+@@ -559,11 +749,17 @@ impl<'a> AnchorMap<'a> {
+             return;
+         };
+         let paths = self.used.into_inner();
++        let offsets = self.used_offsets.into_inner();
+         let mut inputs = context.anchor_inputs.lock();
+-        if paths.is_empty() {
+-            inputs.0.remove(&tag);
++        if paths.is_empty() && offsets.is_empty() {
++            inputs.boxes.remove(&tag);
+         } else {
+-            inputs.0.insert(tag, AnchorInput { query, paths });
++            let input = AnchorInput {
++                query,
++                paths,
++                offsets,
++            };
++            inputs.boxes.insert(tag, input);
+         }
+     }
+ 
+@@ -574,6 +770,13 @@ impl<'a> AnchorMap<'a> {
+             used.push(target.path.clone());
+         }
+     }
++
++    fn note_offset(&self, offset: AnchorOffset) {
++        let mut used = self.used_offsets.borrow_mut();
++        if !used.iter().any(|previous| previous.source == offset.source) {
++            used.push(offset);
++        }
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -584,6 +787,8 @@ pub(crate) struct AnchorQuery<'a> {
+     pub(super) area: Option<PositionArea>,
+     pub(super) anchor: Option<LogicalRect<Au>>,
+     pub(super) scroll_axes: FragmentFlags,
++    /// Whether this box is fixed to the viewport.
++    pub(super) fixed: bool,
+     /// Only actual default references count, including ones with usable length fallbacks.
+     pub(super) missing_default_anchor: Cell<bool>,
+     pub(super) writing_mode: WritingMode,
+@@ -591,12 +796,11 @@ pub(crate) struct AnchorQuery<'a> {
+ }
+ 
+ impl AnchorQuery<'_> {
+-    fn rect(&self, name: &TreeScoped<DashedIdent>) -> Option<PhysicalRect<Au>> {
++    fn target(&self, name: &TreeScoped<DashedIdent>) -> Option<AnchorBox> {
+         if name.value.is_empty() {
+             return self.default_anchor();
+         }
+         self.named_anchor(name.scope, &name.value)
+-            .map(|target| target.rect)
+     }
+ 
+     /// <https://drafts.csswg.org/css-anchor-position-1/#position-visibility>
+@@ -607,12 +811,53 @@ impl AnchorQuery<'_> {
+                 self.default_target().is_some_and(|anchor| anchor.invisible))
+     }
+ 
+-    fn default_anchor(&self) -> Option<PhysicalRect<Au>> {
++    fn default_anchor(&self) -> Option<AnchorBox> {
+         let target = self.default_target();
+         if target.is_none() {
+             self.missing_default_anchor.set(true);
+         }
+-        target.map(|target| target.rect)
++        target
++    }
++
++    /// The current position of an anchor, including the scroll offsets and the
++    /// sticky positioning between it and the containing block.
++    fn scrolled_rect(&self, target: &AnchorBox) -> PhysicalRect<Au> {
++        for offset in &target.path.offsets {
++            self.anchors.note_offset(offset.clone());
++        }
++        // Fixed boxes don't scroll with the rest of the initial containing block.
++        if !self.anchors.initial || self.fixed == target.fixed {
++            return target.scrolled_rect;
++        }
++        let source = OffsetSource::Viewport;
++        let value = self
++            .anchors
++            .offsets
++            .get(&source)
++            .copied()
++            .unwrap_or_default();
++        self.anchors.note_offset(AnchorOffset {
++            source,
++            value,
++            fragment: Weak::new(),
++        });
++        target
++            .scrolled_rect
++            .translate(if self.fixed { -value } else { value })
++    }
++
++    /// <https://drafts.csswg.org/css-anchor-position-1/#scroll>
++    /// Only follow the scroll containers of the default anchor.
++    fn position_rect(&self, name: &TreeScoped<DashedIdent>) -> Option<PhysicalRect<Au>> {
++        let target = self.target(name)?;
++        let follows = self.default_target().is_some_and(|default| {
++            default.scroller == target.scroller && default.fixed == target.fixed
++        });
++        Some(if follows {
++            self.scrolled_rect(&target)
++        } else {
++            target.rect
++        })
+     }
+ 
+     /// <https://drafts.csswg.org/css-anchor-position-1/#position-anchor>
+@@ -644,10 +889,10 @@ impl AnchorQuery<'_> {
+ 
+     fn relative_to_containing_block(&self, target: &AnchorBox) -> AnchorBox {
+         self.anchors.note_used(target);
++        let origin = -self.containing_block.origin.to_vector();
+         AnchorBox {
+-            rect: target
+-                .rect
+-                .translate(-self.containing_block.origin.to_vector()),
++            rect: target.rect.translate(origin),
++            scrolled_rect: target.scrolled_rect.translate(origin),
+             ..target.clone()
+         }
+     }
+@@ -657,11 +902,14 @@ impl AnchorQuery<'_> {
+     fn resolve_position(&mut self) {
+         self.missing_default_anchor.set(false);
+         let area = self.style.get_position().position_area;
++        // <https://drafts.csswg.org/css-anchor-position-1/#scroll>
++        // These always follow the default anchor when it scrolls.
+         if (!area.is_none() ||
+             self.style.get_justify_self().0.value() == AlignFlags::ANCHOR_CENTER ||
+             self.style.get_align_self().0.value() == AlignFlags::ANCHOR_CENTER) &&
+             let Some(anchor) = self.default_anchor()
+         {
++            let anchor = self.scrolled_rect(&anchor);
+             self.select_area(area, anchor);
+         }
+         self.resolve_lengths();
+@@ -953,7 +1201,7 @@ impl AnchorQuery<'_> {
+ 
+     /// <https://drafts.csswg.org/css-anchor-position-1/#funcdef-anchor-size>
+     fn size<F>(&self, function: &GenericAnchorSizeFunction<F>, horizontal: bool) -> Option<Au> {
+-        let rect = self.rect(&function.target_element)?;
++        let rect = self.target(&function.target_element)?.rect;
+         let width = match function.size {
+             AnchorSizeKeyword::None => horizontal,
+             AnchorSizeKeyword::Width => true,
+@@ -985,7 +1233,7 @@ impl AnchorQuery<'_> {
+         let resolved = calc.resolve_anchors(|node| {
+             let length = match node {
+                 CalcNode::Anchor(function) => {
+-                    let rect = self.rect(&function.target_element)?;
++                    let rect = self.position_rect(&function.target_element)?;
+                     let offset = self.offset(rect, side, &AnchorSide::from(&function.side))?;
+                     uses_position.set(true);
+                     offset
+@@ -1009,7 +1257,7 @@ impl AnchorQuery<'_> {
+         loop {
+             let (length, fallback) = match value {
+                 Inset::AnchorFunction(function) => (
+-                    self.rect(&function.target_element)
++                    self.position_rect(&function.target_element)
+                         .and_then(|rect| self.offset(rect, side, &function.side)),
+                     function.fallback.as_ref(),
+                 ),
+@@ -1137,7 +1385,7 @@ impl AnchorQuery<'_> {
+         // <https://drafts.csswg.org/css-anchor-position-1/#scroll>
+         // A size query alone does not bind either axis to the anchor.
+         self.scroll_axes = FragmentFlags::empty();
+-        if style.get_box().position == Position::Fixed &&
++        if self.fixed &&
+             let Some(target) = self.default_target()
+         {
+             if self.area.is_some() {
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index e9bb4303d9..b891e1c37e 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -1579,6 +1579,10 @@ impl Document {
+             condition.insert(RestyleReason::PendingRestyles);
+         }
+ 
++        if self.window.layout().anchors_moved() {
++            condition.insert(RestyleReason::AnchorsMoved);
++        }
++
+         condition
+     }
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index f1d708f097..a63c217dd5 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -502,6 +502,9 @@ pub trait Layout {
+     /// Returns true if this layout needs to produce a new display list for rendering updates.
+     fn needs_new_display_list(&self) -> bool;
+ 
++    /// Returns true if boxes need to follow an anchor that has scrolled since the last layout.
++    fn anchors_moved(&self) -> bool;
++
+     /// Marks that this layout needs to produce a new display list for rendering updates.
+     fn set_needs_new_display_list(&self);
+ 
+@@ -888,6 +891,7 @@ bitflags! {
+         const ViewportChanged = 1 << 5;
+         const PaintWorkletLoaded = 1 << 6;
+         const TopLayerChanged = 1 << 7;
++        const AnchorsMoved = 1 << 8;
+     }
+ }
+ 
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index f51007164f..f3929d8c2d 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -765,6 +765,17 @@ impl ScrollTree {
+             .cumulative_sticky_offsets
+     }
+ 
++    /// The offset of the sticky positioned box that has created the given node, or
++    /// zero for any other kind of node.
++    pub fn sticky_offset(&self, node_id: ScrollTreeNodeId) -> LayoutVector2D {
++        let node = self.get_node(node_id);
++        if !matches!(node.info, SpatialTreeNodeInfo::Sticky(_)) {
++            return LayoutVector2D::zero();
++        }
++        let parent = node.parent.map(|id| self.cumulative_sticky_offsets(id));
++        self.cumulative_sticky_offsets(node_id) - parent.unwrap_or_default()
++    }
++
+     #[servo_tracing::instrument(name = "ScrollTree::cumulative_node_transform", skip_all)]
+     fn cumulative_node_transform(
+         &self,

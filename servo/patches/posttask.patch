@@ -1,0 +1,664 @@
+diff --git a/components/script/dom/abort/abortsignal.rs b/components/script/dom/abort/abortsignal.rs
+index 024a1a788..e46e58af9 100644
+--- a/components/script/dom/abort/abortsignal.rs
++++ b/components/script/dom/abort/abortsignal.rs
+@@ -33,6 +33,7 @@ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::internalclosewatcher::InternalCloseWatcher;
+ use crate::dom::readablestream::PipeTo;
+ use crate::dom::request::Request;
++use crate::dom::scheduling::scheduler::{Scheduler, SchedulerTaskId};
+ use crate::dom::scheduling::tasksignal::TaskSignal;
+ use crate::fetch::fetch::DeferredFetchRecordId;
+ use crate::realms::enter_auto_realm;
+@@ -55,6 +56,8 @@ pub(crate) enum AbortAlgorithm {
+     FetchLater(#[no_trace] DeferredFetchRecordId),
+     /// <https://html.spec.whatwg.org/multipage/#dom-closewatcher>
+     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
++    /// <https://wicg.github.io/scheduling-apis/#dom-scheduler-posttask>
++    PostedTask(Dom<Scheduler>, #[no_trace] SchedulerTaskId),
+ }
+ 
+ #[derive(Clone, JSTraceable, MallocSizeOf)]
+@@ -176,6 +179,14 @@ impl AbortSignal {
+         }
+     }
+ 
++    /// <https://dom.spec.whatwg.org/#abortsignal-remove>
++    pub(crate) fn remove(&self, is_algorithm: impl Fn(&AbortAlgorithm) -> bool) {
++        // While the algorithms run they can't be changed, and all are removed afterwards.
++        if let Ok(mut algorithms) = self.abort_algorithms.try_borrow_mut() {
++            algorithms.retain(|algorithm| !is_algorithm(algorithm));
++        }
++    }
++
+     pub(crate) fn is_dependent(&self) -> bool {
+         self.dependent.get()
+     }
+@@ -218,6 +229,11 @@ impl AbortSignal {
+             AbortAlgorithm::CloseWatcher(close_watcher) => {
+                 close_watcher.destroy(cx.no_gc());
+             },
++            AbortAlgorithm::PostedTask(scheduler, id) => {
++                rooted!(&in(cx) let mut reason = UndefinedValue());
++                reason.set(self.abort_reason.get());
++                scheduler.abort_task(cx, *id, reason.handle());
++            },
+         }
+     }
+ 
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index 1a50bb04c..d672e25e3 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -135,6 +135,7 @@ use crate::dom::performance::performance::Performance;
+ use crate::dom::performance::performanceentry::EntryType;
+ use crate::dom::promise::RootedPromise;
+ use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
++use crate::dom::scheduling::scheduler::Scheduler;
+ use crate::dom::serviceworker::ServiceWorker;
+ use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+@@ -300,6 +301,9 @@ pub(crate) struct GlobalScope {
+     #[cfg(feature = "webgpu")]
+     gpu_devices: DomRefCell<HashMapTracedValues<WebGPUDevice, WeakRef<GPUDevice>, FxBuildHasher>>,
+ 
++    /// <https://wicg.github.io/scheduling-apis/#windoworworkerglobalscope-scheduler>
++    scheduler: MutNullableDom<Scheduler>,
++
+     // https://w3c.github.io/performance-timeline/#supportedentrytypes-attribute
+     frozen_supported_performance_entry_types: CachedFrozenArray,
+ 
+@@ -476,6 +480,7 @@ impl GlobalScope {
+             gpu_id_hub,
+             #[cfg(feature = "webgpu")]
+             gpu_devices: DomRefCell::new(HashMapTracedValues::new_fx()),
++            scheduler: Default::default(),
+             frozen_supported_performance_entry_types: CachedFrozenArray::new(),
+             console_group_stack: DomRefCell::new(Vec::new()),
+             console_count_map: Default::default(),
+@@ -2981,6 +2986,16 @@ impl GlobalScope {
+         unreachable!();
+     }
+ 
++    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
++    pub(crate) fn scheduler(&self, cx: &mut JSContext) -> DomRoot<Scheduler> {
++        self.scheduler.or_init(|| Scheduler::new(cx, self))
++    }
++
++    /// This global's scheduler, if anything has used it.
++    pub(crate) fn existing_scheduler(&self) -> Option<DomRoot<Scheduler>> {
++        self.scheduler.get()
++    }
++
+     /// <https://w3c.github.io/performance-timeline/#supportedentrytypes-attribute>
+     pub(crate) fn supported_performance_entry_types(
+         &self,
+diff --git a/components/script/dom/scheduling/mod.rs b/components/script/dom/scheduling/mod.rs
+index be90bd1ef..11b68cd97 100644
+--- a/components/script/dom/scheduling/mod.rs
++++ b/components/script/dom/scheduling/mod.rs
+@@ -4,6 +4,7 @@
+ 
+ //! <https://wicg.github.io/scheduling-apis/>
+ 
++pub(crate) mod scheduler;
+ pub(crate) mod taskcontroller;
+ pub(crate) mod taskprioritychangeevent;
+ pub(crate) mod tasksignal;
+diff --git a/components/script/dom/scheduling/scheduler.rs b/components/script/dom/scheduling/scheduler.rs
+new file mode 100644
+index 000000000..7f8f905b3
+--- /dev/null
++++ b/components/script/dom/scheduling/scheduler.rs
+@@ -0,0 +1,385 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::cell::Cell;
++use std::cmp::Reverse;
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::jsval::UndefinedValue;
++use js::rust::HandleValue;
++use rustc_hash::FxBuildHasher;
++use script_bindings::callback::{RootedCallback, TracedCallback};
++use script_bindings::cell::DomRefCell;
++use script_bindings::js::JS_IsExceptionPending;
++use script_bindings::reflector::{Reflector, reflect_dom_object};
++
++use crate::dom::abortsignal::{AbortAlgorithm, AbortSignal};
++use crate::dom::bindings::callback::ExceptionHandling;
++use crate::dom::bindings::codegen::Bindings::AbortSignalBinding::AbortSignalMethods;
++use crate::dom::bindings::codegen::Bindings::SchedulerBinding::{
++    SchedulerMethods, SchedulerPostTaskCallback, SchedulerPostTaskOptions,
++};
++use crate::dom::bindings::codegen::Bindings::TaskSignalBinding::TaskPriority;
++use crate::dom::bindings::error::Error;
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::Trusted;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::{Dom, DomRoot};
++use crate::dom::bindings::str::DOMString;
++use crate::dom::bindings::trace::{HashMapTracedValues, RootedTraceableBox};
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::Promise;
++use crate::dom::scheduling::tasksignal::TaskSignal;
++use crate::dom::window::Window;
++use crate::dom::{RootedPromise, TracedPromise};
++use crate::event_loop::script_thread::ScriptThread;
++use crate::realms::enter_auto_realm;
++
++/// Identifies a task among those of its scheduler.
++#[derive(Clone, Copy, Eq, Hash, MallocSizeOf, PartialEq)]
++pub(crate) struct SchedulerTaskId(u64);
++
++/// A task that has neither finished nor been aborted, along with its handle.
++/// <https://wicg.github.io/scheduling-apis/#task-handle>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct SchedulerTask {
++    callback: TracedCallback<SchedulerPostTaskCallback>,
++    /// The promise that postTask() returned.
++    result: TracedPromise,
++    /// <https://wicg.github.io/scheduling-apis/#scheduling-state-abort-source>
++    abort_source: Option<Dom<AbortSignal>>,
++    priority_source: PrioritySource,
++}
++
++/// <https://wicg.github.io/scheduling-apis/#scheduling-state-priority-source>
++#[derive(Clone, JSTraceable, MallocSizeOf, PartialEq)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++enum PrioritySource {
++    /// A signal with fixed priority.
++    Fixed(TaskPriority),
++    Signal(Dom<TaskSignal>),
++}
++
++impl PrioritySource {
++    fn priority(&self) -> TaskPriority {
++        match self {
++            Self::Fixed(priority) => *priority,
++            Self::Signal(signal) => signal.priority(),
++        }
++    }
++}
++
++/// <https://wicg.github.io/scheduling-apis/#scheduler-task-queue>
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct SchedulerTaskQueue {
++    priority_source: PrioritySource,
++    /// The enqueue order and id of each task. This can include tasks that were aborted.
++    #[no_trace]
++    tasks: VecDeque<(u64, SchedulerTaskId)>,
++}
++
++/// <https://wicg.github.io/scheduling-apis/#scheduler>
++///
++/// The task queues of a scheduler are not visible to the event loop. Instead, a scheduler
++/// that has tasks keeps a single task, its turn, on an ordinary task source. A turn runs
++/// one task: the next one of all schedulers on the event loop, by priority and then age. If
++/// there are more, the scheduler queues its next turn behind everything that arrived in
++/// the meantime. The priorities thus only order these tasks among themselves, and don't
++/// delay input, rendering or the tasks of any other source.
++#[dom_struct]
++pub(crate) struct Scheduler {
++    reflector_: Reflector,
++
++    tasks: DomRefCell<HashMapTracedValues<SchedulerTaskId, SchedulerTask, FxBuildHasher>>,
++
++    /// The static and dynamic priority task queue maps. Empty queues are removed.
++    /// <https://wicg.github.io/scheduling-apis/#scheduler-static-priority-task-queue-map>
++    /// <https://wicg.github.io/scheduling-apis/#scheduler-dynamic-priority-task-queue-map>
++    queues: DomRefCell<Vec<SchedulerTaskQueue>>,
++
++    next_task_id: Cell<u64>,
++
++    /// Whether this scheduler's turn is on the event loop.
++    turn_queued: Cell<bool>,
++}
++
++impl Scheduler {
++    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Scheduler> {
++        reflect_dom_object(
++            cx,
++            Box::new(Scheduler {
++                reflector_: Reflector::new(),
++                tasks: DomRefCell::new(HashMapTracedValues::new_fx()),
++                queues: Default::default(),
++                next_task_id: Cell::new(0),
++                turn_queued: Cell::new(false),
++            }),
++            global,
++        )
++    }
++
++    /// <https://wicg.github.io/scheduling-apis/#schedule-a-posttask-task>, the steps that
++    /// queue the task.
++    fn enqueue(&self, id: SchedulerTaskId) {
++        // <https://wicg.github.io/scheduling-apis/#event-loop-next-enqueue-order>
++        // This also counts the tasks of other event loops, which keeps their relative order.
++        static NEXT_ENQUEUE_ORDER: AtomicU64 = AtomicU64::new(0);
++
++        let tasks = self.tasks.borrow();
++        // The task may have been aborted during its delay.
++        let Some(task) = tasks.get(&id) else {
++            return;
++        };
++        let entry = (NEXT_ENQUEUE_ORDER.fetch_add(1, Ordering::Relaxed), id);
++
++        // <https://wicg.github.io/scheduling-apis/#select-the-scheduler-task-queue>
++        {
++            let mut queues = self.queues.borrow_mut();
++            match queues
++                .iter_mut()
++                .find(|queue| queue.priority_source == task.priority_source)
++            {
++                Some(queue) => queue.tasks.push_back(entry),
++                None => queues.push(SchedulerTaskQueue {
++                    priority_source: task.priority_source.clone(),
++                    tasks: VecDeque::from([entry]),
++                }),
++            }
++        }
++        self.queue_turn();
++    }
++
++    /// Queue this scheduler's next turn on the event loop.
++    fn queue_turn(&self) {
++        if self.turn_queued.replace(true) {
++            return;
++        }
++        let this = Trusted::new(self);
++        self.global()
++            .task_manager()
++            .posted_task_source()
++            .queue(task!(scheduler_turn: move |cx| {
++                this.root().take_turn(cx);
++            }));
++    }
++
++    fn take_turn(&self, cx: &mut JSContext) {
++        self.turn_queued.set(false);
++        self.run_next_task_of_event_loop(cx);
++        if self.next_task().is_some() {
++            self.queue_turn();
++        }
++    }
++
++    /// Run the next task of all schedulers on this event loop.
++    /// <https://wicg.github.io/scheduling-apis/#select-the-next-scheduler-task-queue-from-all-schedulers>
++    fn run_next_task_of_event_loop(&self, cx: &mut JSContext) {
++        let schedulers = if self.global().is::<Window>() {
++            ScriptThread::fully_active_windows()
++                .iter()
++                .filter_map(|window| window.as_global_scope().existing_scheduler())
++                .collect()
++        } else {
++            vec![DomRoot::from_ref(self)]
++        };
++        let next = schedulers
++            .iter()
++            .filter_map(|scheduler| Some((scheduler, scheduler.next_task()?)))
++            .min_by_key(|(_, (priority, order, _))| (Reverse(rank(*priority)), *order));
++        if let Some((scheduler, (_, _, id))) = next {
++            scheduler.run_task(cx, id);
++        }
++    }
++
++    /// The highest priority task of this scheduler, or the oldest one of those, with its
++    /// priority and enqueue order.
++    fn next_task(&self) -> Option<(TaskPriority, u64, SchedulerTaskId)> {
++        let tasks = self.tasks.borrow();
++        let mut queues = self.queues.borrow_mut();
++        queues.retain_mut(|queue| {
++            while queue
++                .tasks
++                .front()
++                .is_some_and(|(_, id)| !tasks.contains_key(id))
++            {
++                queue.tasks.pop_front();
++            }
++            !queue.tasks.is_empty()
++        });
++        queues
++            .iter()
++            .filter_map(|queue| {
++                let (order, id) = *queue.tasks.front()?;
++                Some((queue.priority_source.priority(), order, id))
++            })
++            .min_by_key(|(priority, order, _)| (Reverse(rank(*priority)), *order))
++    }
++
++    /// <https://wicg.github.io/scheduling-apis/#schedule-a-posttask-task>, the steps of the
++    /// task itself.
++    fn run_task(&self, cx: &mut JSContext, id: SchedulerTaskId) {
++        // Take the task out of its queue. It stays in the map while it runs, because it can
++        // still be aborted.
++        for queue in self.queues.borrow_mut().iter_mut() {
++            if queue.tasks.front().is_some_and(|(_, front)| *front == id) {
++                queue.tasks.pop_front();
++                break;
++            }
++        }
++        let (callback, result) = {
++            let tasks = self.tasks.borrow();
++            let Some(task) = tasks.get(&id) else {
++                return;
++            };
++            (task.callback.root(cx), task.result.root(cx))
++        };
++
++        let global = self.global();
++        let mut realm = enter_auto_realm(cx, &*global);
++        let cx = &mut realm.current_realm();
++
++        // Let callbackResult be the result of invoking callback with « » and "rethrow". If
++        // that threw an exception, then reject result with that. Otherwise, resolve result
++        // with callbackResult.
++        rooted!(&in(cx) let mut callback_result = UndefinedValue());
++        let outcome = callback.Call__(cx, callback_result.handle_mut(), ExceptionHandling::Rethrow);
++
++        // Run handle’s task complete steps.
++        // Note: this has no effect if the task was aborted while it ran, and neither does
++        // settling its promise again.
++        self.remove_task(id);
++        match outcome {
++            Ok(()) => result.resolve(cx, callback_result.handle()),
++            // Terminating a worker stops the callback without an exception.
++            Err(Error::JSFailed) if !JS_IsExceptionPending(cx) => {},
++            Err(error) => result.reject_error(cx, error),
++        }
++    }
++
++    /// Remove a task that has completed or was aborted.
++    fn remove_task(&self, id: SchedulerTaskId) -> Option<RootedTraceableBox<SchedulerTask>> {
++        let task = self
++            .tasks
++            .borrow_mut()
++            .remove(&id)
++            .map(RootedTraceableBox::new)?;
++        if let Some(signal) = task.abort_source.as_ref() {
++            signal.remove(|algorithm| {
++                matches!(algorithm, AbortAlgorithm::PostedTask(scheduler, task_id)
++                    if std::ptr::eq(&**scheduler, self) && *task_id == id)
++            });
++        }
++        Some(task)
++    }
++
++    /// <https://wicg.github.io/scheduling-apis/#task-handle-abort-steps>
++    pub(crate) fn abort_task(&self, cx: &mut JSContext, id: SchedulerTaskId, reason: HandleValue) {
++        // Note: the queues skip tasks that no longer exist.
++        if let Some(task) = self.remove_task(id) {
++            task.result.root(cx).reject(cx, reason);
++        }
++    }
++}
++
++/// Tasks with a higher rank run first.
++fn rank(priority: TaskPriority) -> u8 {
++    match priority {
++        TaskPriority::User_blocking => 2,
++        TaskPriority::User_visible => 1,
++        TaskPriority::Background => 0,
++    }
++}
++
++impl SchedulerMethods<crate::DomTypeHolder> for Scheduler {
++    /// <https://wicg.github.io/scheduling-apis/#dom-scheduler-posttask>
++    fn PostTask(
++        &self,
++        cx: &mut JSContext,
++        callback: RootedCallback<SchedulerPostTaskCallback>,
++        options: &SchedulerPostTaskOptions,
++    ) -> RootedPromise {
++        // The postTask(callback, options) method steps are to return the result of
++        // scheduling a postTask task for this given callback and options.
++        // <https://wicg.github.io/scheduling-apis/#schedule-a-posttask-task>
++
++        // Step 1. Let result be a new promise.
++        let global = self.global();
++        let result = Promise::new(cx, &global);
++
++        // Step 2. Let signal be options["signal"] if options["signal"] exists, or otherwise
++        // null.
++        let signal = options.signal.as_deref();
++
++        // Step 3. If signal is not null and it is aborted, then reject result with signal’s
++        // abort reason and return result.
++        if let Some(signal) = signal &&
++            signal.aborted()
++        {
++            rooted!(&in(cx) let mut reason = UndefinedValue());
++            signal.Reason(reason.handle_mut());
++            result.reject(cx, reason.handle());
++            return result;
++        }
++
++        // Step 4. Let state be a new scheduling state.
++        // Step 5. Set state’s abort source to signal.
++        // Step 6. If options["priority"] exists, then set state’s priority source to the
++        // result of creating a fixed priority unabortable task signal given
++        // options["priority"].
++        // Step 7. Otherwise if signal is not null and implements the TaskSignal interface,
++        // then set state’s priority source to signal.
++        // Step 8. If state’s priority source is null, then set state’s priority source to
++        // the result of creating a fixed priority unabortable task signal given
++        // "user-visible".
++        let id = SchedulerTaskId(self.next_task_id.get());
++        self.next_task_id.set(id.0 + 1);
++        let task_signal = signal.and_then(|signal| signal.downcast::<TaskSignal>());
++        // Step 9. Let handle be the result of creating a task handle given result and signal.
++        self.tasks.borrow_mut().insert(
++            id,
++            SchedulerTask {
++                callback: callback.to_traced(),
++                result: result.to_traced(),
++                abort_source: signal.map(Dom::from_ref),
++                priority_source: match (options.priority, task_signal) {
++                    (Some(priority), _) => PrioritySource::Fixed(priority),
++                    (None, Some(signal)) if signal.has_fixed_priority() => {
++                        PrioritySource::Fixed(signal.priority())
++                    },
++                    (None, Some(signal)) => PrioritySource::Signal(Dom::from_ref(signal)),
++                    (None, None) => PrioritySource::Fixed(TaskPriority::User_visible),
++                },
++            },
++        );
++
++        // Step 10. If signal is not null, then add handle’s abort steps to signal.
++        if let Some(signal) = signal {
++            signal.add(&AbortAlgorithm::PostedTask(Dom::from_ref(self), id));
++        }
++
++        // Step 11. Let enqueueSteps be the steps that queue the task.
++        // Step 12. Let delay be options["delay"].
++        // Step 13. If delay is greater than 0, then run steps after a timeout given scheduler’s
++        // relevant global object, "scheduler-postTask", delay, and enqueueSteps.
++        // Step 14. Otherwise, run enqueueSteps.
++        if options.delay > 0 {
++            let this = Trusted::new(self);
++            global.run_steps_after_a_timeout(
++                DOMString::from_static("scheduler-postTask"),
++                i64::try_from(options.delay).unwrap_or(i64::MAX),
++                move |_cx, _global| this.root().enqueue(id),
++            );
++        } else {
++            self.enqueue(id);
++        }
++
++        // Step 15. Return result.
++        result
++    }
++}
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 4759b894f..2678e450d 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -186,6 +186,7 @@ use crate::dom::performanceresourcetiming::InitiatorType;
+ use crate::dom::promise::RootedPromise;
+ use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
+ use crate::dom::reporting::reportingobserver::ReportingObserver;
++use crate::dom::scheduling::scheduler::Scheduler;
+ use crate::dom::scrolling_box::ScrollAxisState;
+ use crate::dom::selection::Selection;
+ use crate::dom::selection_range::RootedSelectionBoundary;
+@@ -1980,6 +1981,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+             .or_init(|| Performance::new(cx, self.as_global_scope(), self.navigation_start.get()))
+     }
+ 
++    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
++    fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<Scheduler> {
++        self.as_global_scope().scheduler(cx)
++    }
++
+     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
+     global_event_handlers!();
+ 
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 9bd5c6768..ea3bac8b1 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -96,6 +96,7 @@ use crate::dom::performance::performanceresourcetiming::InitiatorType;
+ use crate::dom::promise::RootedPromise;
+ use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
+ use crate::dom::reporting::reportingobserver::ReportingObserver;
++use crate::dom::scheduling::scheduler::Scheduler;
+ use crate::dom::serviceworker::cachestorage::CacheStorage;
+ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
+ use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
+@@ -1296,6 +1297,11 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
+         Fetch(self.upcast(), input, init, realm)
+     }
+ 
++    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
++    fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<Scheduler> {
++        self.upcast::<GlobalScope>().scheduler(cx)
++    }
++
+     /// <https://w3c.github.io/hr-time/#the-performance-attribute>
+     fn Performance(&self, cx: &mut JSContext) -> DomRoot<Performance> {
+         self.performance.or_init(|| {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index cd462b6d7..a267eda31 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -762,6 +762,18 @@ impl ScriptThread {
+         with_script_thread(|script_thread| script_thread.documents.borrow().find_document(id))
+     }
+ 
++    pub(crate) fn fully_active_windows() -> Vec<DomRoot<Window>> {
++        with_script_thread(|script_thread| {
++            script_thread
++                .documents
++                .borrow()
++                .iter()
++                .filter(|(_, document)| document.is_fully_active())
++                .map(|(_, document)| DomRoot::from_ref(document.window()))
++                .collect()
++        })
++    }
++
+     /// Creates a guard that sets user_is_interacting to true and returns the
+     /// state of user_is_interacting on drop of the guard.
+     /// Notice that you need to use `let _guard = ...` as `let _ = ...` is not enough
+diff --git a/components/script/tasks/task_manager.rs b/components/script/tasks/task_manager.rs
+index 0dba13b8f..3f65a6d6b 100644
+--- a/components/script/tasks/task_manager.rs
++++ b/components/script/tasks/task_manager.rs
+@@ -155,6 +155,7 @@ impl TaskManager {
+     task_source_functions!(self, networking_task_source, Networking);
+     task_source_functions!(self, performance_timeline_task_source, PerformanceTimeline);
+     task_source_functions!(self, port_message_queue, PortMessage);
++    task_source_functions!(self, posted_task_source, PostedTask);
+     task_source_functions!(self, remote_event_task_source, RemoteEvent);
+     task_source_functions!(self, timer_task_source, Timer);
+     task_source_functions!(self, user_interaction_task_source, UserInteraction);
+diff --git a/components/script/tasks/task_source.rs b/components/script/tasks/task_source.rs
+index 6ffa7ff1f..f0ae93a2d 100644
+--- a/components/script/tasks/task_source.rs
++++ b/components/script/tasks/task_source.rs
+@@ -43,6 +43,8 @@ pub(crate) enum TaskSourceName {
+     Networking,
+     PerformanceTimeline,
+     PortMessage,
++    /// The turns of a [`Scheduler`](crate::dom::scheduler::Scheduler).
++    PostedTask,
+     UserInteraction,
+     RemoteEvent,
+     /// <https://html.spec.whatwg.org/multipage/#rendering-task-source>
+@@ -85,6 +87,7 @@ impl From<TaskSourceName> for ScriptThreadEventCategory {
+                 ScriptThreadEventCategory::PerformanceTimelineTask
+             },
+             TaskSourceName::PortMessage => ScriptThreadEventCategory::PortMessage,
++            TaskSourceName::PostedTask => ScriptThreadEventCategory::ScriptEvent,
+             TaskSourceName::UserInteraction => ScriptThreadEventCategory::InputEvent,
+             TaskSourceName::RemoteEvent => ScriptThreadEventCategory::NetworkEvent,
+             TaskSourceName::Rendering => ScriptThreadEventCategory::Rendering,
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 86741c187..5f7e75d41 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1382,6 +1382,10 @@ DOMInterfaces = {
+         'Storage', 'Plugins', 'UserActivation', 'WakeLock', 'Xr', 'MediaDevices', 'MediaSession', 'Permissions', 'GetGamepads'],
+ },
+ 
++'Scheduler': {
++    'cx': ['PostTask'],
++},
++
+ 'SVGAngle': {
+     'cx': ['ConvertToSpecifiedUnits', 'NewValueSpecifiedUnits', 'SetValue',
+            'SetValueAsString', 'SetValueInSpecifiedUnits'],
+@@ -2380,6 +2384,7 @@ DOMInterfaces = {
+         'PostMessage',
+         'PostMessage_',
+         'ReportError',
++        'Scheduler',
+         'Screen',
+         'Scroll',
+         'Scroll_',
+@@ -2417,7 +2422,7 @@ DOMInterfaces = {
+ },
+ 
+ 'WorkerGlobalScope': {
+-    'cx': ['Caches', 'Crypto', 'ImportScripts', 'ReportError', 'SetInterval', 'SetTimeout', 'TrustedTypes', 'StructuredClone', 'IndexedDB', 'QueueMicrotask', 'Location', 'Navigator', 'Performance', 'Fonts'],
++    'cx': ['Caches', 'Crypto', 'ImportScripts', 'ReportError', 'Scheduler', 'SetInterval', 'SetTimeout', 'TrustedTypes', 'StructuredClone', 'IndexedDB', 'QueueMicrotask', 'Location', 'Navigator', 'Performance', 'Fonts'],
+     'realm': ['CreateImageBitmap', 'CreateImageBitmap_', 'Fetch'],
+ },
+ 
+diff --git a/components/script_bindings/webidls/Scheduler.webidl b/components/script_bindings/webidls/Scheduler.webidl
+new file mode 100644
+index 000000000..1817d13ad
+--- /dev/null
++++ b/components/script_bindings/webidls/Scheduler.webidl
+@@ -0,0 +1,24 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://wicg.github.io/scheduling-apis/#sec-scheduler
++dictionary SchedulerPostTaskOptions {
++  AbortSignal signal;
++  TaskPriority priority;
++  [EnforceRange] unsigned long long delay = 0;
++};
++
++callback SchedulerPostTaskCallback = any ();
++
++[Pref="dom_scheduler_enabled", Exposed=(Window, Worker)]
++interface Scheduler {
++  Promise<any> postTask(SchedulerPostTaskCallback callback,
++                        optional SchedulerPostTaskOptions options = {});
++  // Promise<undefined> yield();
++};
++
++// https://wicg.github.io/scheduling-apis/#sec-patches-html-windoworworkerglobalscope
++partial interface mixin WindowOrWorkerGlobalScope {
++  [Pref="dom_scheduler_enabled", Replaceable] readonly attribute Scheduler scheduler;
++};

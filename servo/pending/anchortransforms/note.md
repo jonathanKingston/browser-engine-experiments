@@ -1,0 +1,1 @@
+**Include transforms in anchor positions.** An anchor's position is the bounding box of its transformed border box, seen from the positioned box's containing block. A transform that changes or animates without layout now lays out the boxes that use the anchor again.
