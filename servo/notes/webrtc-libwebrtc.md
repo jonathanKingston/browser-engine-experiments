@@ -30,10 +30,11 @@ No page is lost and nothing crashed. Two pages now time out while they wait for 
 
 The `send-close` pages take 0.2 to 0.8 seconds instead of 1.6 to 2.6.
 
-Of the 32 tests in `components/webrtc`, 30 pass with either backend. libwebrtc passes the two that are ignored for `rtc`, and these two are ignored for libwebrtc:
+Of the 36 tests in `components/webrtc`, 34 pass with `rtc` and 33 with libwebrtc. libwebrtc passes the two that are ignored for `rtc`, and these three are ignored for libwebrtc:
 
 * `a_local_offer_can_follow_a_rollback`: after a local offer is rolled back, libwebrtc gathers no candidates for the next one. Chromium 159 does the same.
 * `a_remote_offer_can_follow_a_rollback`: answering an offer can fail with “Failed to start SCTP transport” if an earlier remote offer was rolled back. The same steps worked in Chromium 159 when tried by hand, so this may be ours. The cause is not known.
+* `local_descriptions_offer_trickle_ice_once`: libwebrtc writes `ice-options` for each media section instead of once for the session. Chromium does the same.
 
 Four tests expected the exact output or timing of `rtc` and now accept both.
 
@@ -55,7 +56,7 @@ A C++ shim of about 790 lines has a plain C interface, and a driver of about 890
 * Calls are posted to libwebrtc’s thread, and its callbacks only queue events. Neither side waits for the other, except when a connection ends.
 * `bufferedAmount` is reported from libwebrtc’s thread. Through the driver, a message could reach another connection of the page before the sender knew that it was sent.
 * Media sections are rejected, by an engine without codecs. Without any engine, libwebrtc crashes on an offer that has media.
-* Changing the fingerprint without an ICE restart is refused. libwebrtc does not check that.
+* Changing the fingerprint without an ICE restart is refused, which libwebrtc does not check. Invalid ICE credentials are refused before the description is applied, because libwebrtc reports some of them as an internal error.
 * libwebrtc’s log is off, because it includes ICE passwords.
 
 ## Local addresses
@@ -67,4 +68,4 @@ Pages see one random `.local` name for each connection, as [with `rtc`](webrtc-g
 * A connection between two machines, or to another browser.
 * A build with GStreamer, which uses the same crate and so changes backend too, and any target but Linux x86_64.
 * The licence position. The archive has notices that a distributed build must include, and [codecs need a check](webrtc-gap-tracks.md#libwebrtc) before step 5.
-* Whether the checks in [the data channel fixes](https://github.com/jonathanKingston/browser-engine-experiments/pull/318) are needed for libwebrtc. Those entries change the same files, so whichever lands second needs a merge.
+* The pages on the current end of the series. Both results come from builds on `workerfetchbody`. The tests of `components/webrtc` ran on `svgimagesize`, after `rtcsdpchecks`.
