@@ -71,7 +71,7 @@ These also happen without these entries. Only the first one is fixed here.
 
 ## The whole stack
 
-All entries were built together after `backdroplayout` and compared with the same series without them, on Linux.
+All entries were built together after `backdroplayout` and compared with the same series without them, on Linux. The text fragment entries joined the series after that. A new build with them gave the same results on the first three sets.
 
 | Pages | Before | After |
 |---|---:|---:|
