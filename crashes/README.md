@@ -40,7 +40,7 @@ wptrunner records `CRASH` whenever WebDriver stops answering, so the status alon
 |---|---|---|
 | `dom/nodes/crashtests/multiple-append-mutated-in-unload.https.html` | `CRASH` in 5 of 5 | The test reloads its iframe forever. Servo stays responsive but never fires the page's `load` event. |
 | `navigation-api/navigate-event/navigate-anchor-download.html` | `CRASH` in 4 of 5, `ERROR` in 1 | `NavigateEvent.downloadRequest` is never set, so the test throws before `preventDefault()` and the page navigates away. The pending `downloadrequest` stage sets it, and the test passes. |
-| `content-security-policy/inheritance/blob-url-in-main-window-self-navigate-inherits.sub.html` | `CRASH` in 3 of 4, `TIMEOUT` in 1 | A blob document does not inherit the page's policy, so its `alert()` runs and blocks WebDriver. |
+| `content-security-policy/inheritance/blob-url-in-main-window-self-navigate-inherits.sub.html` | `CRASH` in 3 of 4, `TIMEOUT` in 1 | A blob document does not inherit the page's policy, so its `alert()` runs and blocks WebDriver. The pending `localurlpolicy` stage makes it inherit, and the test passes. |
 | `html/cross-origin-opener-policy/reporting/navigation-reporting/report-only-four-reports.https.html` | OK in 4 of 4 | Did not repeat. |
 
 The full run at `scrollsettle` has ten `CRASH` rows. The first two tests above are among them. The other eight finished in all five repeats.

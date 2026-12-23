@@ -1,0 +1,1 @@
+**Choose the target of a violation event when it fires.** An element can move after its violation, for example out of the fragment that `innerHTML` parsed it in. If it is not in the document by then, the document gets the event.

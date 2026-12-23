@@ -1,0 +1,1 @@
+**Carry the policies of the document that starts a navigation.** A page's `frame-src` now covers frames it navigates with `location`, `window.open()`, links and forms, and the new `about:blank` document inherits the policies.
