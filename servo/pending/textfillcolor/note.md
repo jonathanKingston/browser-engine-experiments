@@ -1,0 +1,1 @@
+**Enable `-webkit-text-fill-color` with the other experimental features.** Turn on `layout_css_webkit_text_fill_color_enabled` in the configuration that the runs use. Text already painted with this color once the property parsed. It stays off by default.

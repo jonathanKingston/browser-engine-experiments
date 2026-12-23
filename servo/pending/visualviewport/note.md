@@ -1,0 +1,1 @@
+**Enable `visualViewport` with the other experimental features.** Turn on `dom_visual_viewport_enabled` in the configuration that the runs use. It reports pinch zoom and its scroll offset. It stays off by default.
