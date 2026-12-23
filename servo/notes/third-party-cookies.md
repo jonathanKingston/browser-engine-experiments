@@ -9,6 +9,7 @@ Servo withholds cookies from third-party contexts. The preference `network_third
 | `thirdpartycookies` | Withholds all other cookies from third-party contexts. |
 | `storageaccesspermission` | Adds the `storage-access` permission. |
 | `storageaccesscookies` | Gives a frame its cookies back through the Storage Access API. |
+| `storageaccessdefault` | Turns that API on by default. |
 
 They need `storagekeysites` and the entries it stands on, which record the sites of a document's ancestors.
 
@@ -23,7 +24,8 @@ The rule is the one that `storagekeysites` uses for storage. A use of cookies is
 - A popup is a top-level document, whoever opens it.
 - An `about:blank` or `srcdoc` frame has the origin and the ancestors of a child of its creator.
 - A document with an opaque origin, such as a sandboxed frame, has no site in common with anything. Its requests are third-party.
-- A worker has the context of its owner.
+- A worker has the context of its owner. That includes a service worker that passes on a navigation with `fetch(event.request)`.
+- A navigation preload request has the context of the new document.
 
 `document.cookie`, `CookieStore`, HTTP requests, `Set-Cookie` headers and WebSocket handshakes all follow this. `cookieStore.set()` rejects in a context where the cookie would be ignored. The embedder's own cookie calls count as top-level.
 
@@ -62,9 +64,19 @@ A document keeps the access when it navigates itself within its origin. The spec
 
 The permission belongs to the pair of top-level and embedded site. A page that queries it sees `prompt` instead of `denied`, as the specification asks. Like Servo's other permissions, it is not saved and is not shared between script threads. A new document in the same thread does find it, which other permissions don't do yet.
 
-`dom_storage_access_enabled` still turns the API itself on. It is off by default and on in the experimental configuration.
+### On by default
+
+`storageaccessdefault` turns the API on in the default configuration, because cookies are withheld there. `dom_storage_access_enabled` still turns it off. Then a frame has no way to ask, and stays without its unpartitioned cookies.
+
+- Servoshell on the desktop opens a dialog with the origin of the frame and the buttons Allow and Deny. The page waits for the answer.
+- An embedder that doesn't implement `request_permission` refuses, because an unanswered request is a refusal. Headless, Android and OpenHarmony servoshell do that.
+- With the blocking preference off, the methods resolve without a question, because nothing is withheld. A user who turns only that off gets no dialogs.
+
+[`storage-access.py`](../cookies/storage-access.py) checks this without the experimental features that WPT always enables. It covers a granted, denied and unanswered request, no click, sandboxed frames with and without the token, an insecure page, and blocking turned off. All eight cases pass with one content process and with several. The dialog was tried by hand on a virtual display, with both answers in both modes.
 
 ## Results
+
+These numbers are from stage 1299. The entries have since moved to the end of the service worker entries on stage 1504, and are being measured again there.
 
 All 3,372 pages of these directories, the sandboxing pages included, ran on three builds of stage 1299 with one content process:
 

@@ -1,0 +1,1 @@
+**Turn the Storage Access API on by default.** Third-party cookies are withheld by default, and this is how a frame asks for them. The embedder has to allow it, and no answer is a refusal. `dom_storage_access_enabled` still turns it off. See the [note](notes/third-party-cookies.md).
