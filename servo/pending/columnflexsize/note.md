@@ -1,1 +1,1 @@
-**Size columns of flex items from their flex base sizes.** An automatic height is the sum of the hypothetical sizes, as in other engines, and a wrapping container takes the longest line. Drop when upstream Servo matches.
+**Size columns of flex items from their flex base sizes.** An automatic height is the sum of the hypothetical sizes, as in other engines, and a wrapping container takes the longest line. CSS Flexbox also uses the flex factors, so `compat_flex_column_size_enabled` turns this off. Drop when upstream Servo does the same.
