@@ -1,5 +1,107 @@
 Subject: [PATCH] stylo: Style generated view transition groups
 
+diff --git a/style/context.rs b/style/context.rs
+index eda91cd0a4c0078c10f9ed0ca361f9b0fde50e66..3faa5de3df9abfc5119525f79c94e75be9dc94b5 100644
+--- a/style/context.rs
++++ b/style/context.rs
+@@ -6,7 +6,7 @@
+ 
+ use crate::FxHashMap;
+ #[cfg(feature = "servo")]
+-use crate::animation::DocumentAnimationSet;
++use crate::animation::{AnimationSetKey, DocumentAnimationSet, Transition};
+ use crate::bloom::StyleBloom;
+ use crate::computed_value_flags::ComputedValueFlags;
+ use crate::data::{EagerPseudoStyles, ElementData};
+@@ -31,9 +31,10 @@ use crate::values::computed::TreeCountingResult;
+ use app_units::Au;
+ use euclid::Scale;
+ use euclid::default::Size2D;
++#[cfg(feature = "servo")]
++use parking_lot::RwLock;
+ use selectors::OpaqueElement;
+ use selectors::context::SelectorCaches;
+-#[cfg(feature = "gecko")]
+ use servo_arc::Arc;
+ use std::fmt;
+ use std::ops;
+@@ -119,6 +120,65 @@ impl Default for StyleSystemOptions {
+     }
+ }
+ 
++/// Size container queries can take several rounds of style and layout. All of
++/// them belong to one style change event, so transitions start from the style
++/// before the first round.
++/// <https://drafts.csswg.org/css-conditional-5/#animated-containers>
++#[cfg(feature = "servo")]
++pub struct BeforeQueryStyles {
++    /// Whether the document had no styles before the first round.
++    unstyled: bool,
++    /// Whether this is the first round.
++    first: bool,
++    styles: RwLock<FxHashMap<AnimationSetKey, BeforeQueryStyle>>,
++}
++
++/// The style and the transitions from before the first round.
++#[cfg(feature = "servo")]
++type BeforeQueryStyle = (Option<Arc<ComputedValues>>, Vec<Transition>);
++
++#[cfg(feature = "servo")]
++impl BeforeQueryStyles {
++    /// Prepare for the first round.
++    pub fn new(unstyled: bool) -> Self {
++        Self {
++            unstyled,
++            first: true,
++            styles: Default::default(),
++        }
++    }
++
++    /// Move on to a repeated round.
++    pub fn set_repeated(&mut self) {
++        self.first = false;
++    }
++
++    /// Return the state to use instead of the result of an earlier round. If
++    /// the element was not styled in one, record its current state.
++    pub(crate) fn get_or_record(
++        &self,
++        key: &AnimationSetKey,
++        style: &Option<Arc<ComputedValues>>,
++        animations: &DocumentAnimationSet,
++    ) -> Option<BeforeQueryStyle> {
++        if self.unstyled {
++            return (!self.first).then(Default::default);
++        }
++        let mut styles = self.styles.write();
++        if let Some(before) = styles.get(key) {
++            return Some(before.clone());
++        }
++        let transitions = animations
++            .sets
++            .read()
++            .get(key)
++            .map(|set| set.transitions.clone())
++            .unwrap_or_default();
++        styles.insert(key.clone(), (style.clone(), transitions));
++        None
++    }
++}
++
+ /// A shared style context.
+ ///
+ /// There's exactly one of these during a given restyle traversal, and it's
+@@ -153,6 +213,10 @@ pub struct SharedStyleContext<'a> {
+     #[cfg(feature = "servo")]
+     pub animations: DocumentAnimationSet,
+ 
++    /// Set if size container queries may repeat this restyle.
++    #[cfg(feature = "servo")]
++    pub before_query_styles: Option<BeforeQueryStyles>,
++
+     /// Paint worklets
+     #[cfg(feature = "servo")]
+     pub registered_speculative_painters: &'a dyn RegisteredSpeculativePainters,
 diff --git a/style/dom.rs b/style/dom.rs
 index c2a1cf324e31f2873095167ec40b330a08ac54be..178d490dd3d74e9be4ff128dee606ee49f3e633c 100644
 --- a/style/dom.rs
@@ -37,6 +139,135 @@ index c2a1cf324e31f2873095167ec40b330a08ac54be..178d490dd3d74e9be4ff128dee606ee4
      /// Returns element's local name.
      fn local_name(&self) -> &<SelectorImpl as selectors::parser::SelectorImpl>::BorrowedLocalName;
  
+diff --git a/style/matching.rs b/style/matching.rs
+index 74fb44cc0d3084382b5705d5e82e8d81322302e3..bc89f39208fb309b5dc33232c26d577cbf9b76b2 100644
+--- a/style/matching.rs
++++ b/style/matching.rs
+@@ -25,6 +25,8 @@ use crate::properties::longhands::display::computed_value::T as Display;
+ use crate::rule_tree::RuleCascadeFlags;
+ use crate::rule_tree::{CascadeLevel, CascadeOrigin};
+ use crate::selector_parser::{PseudoElement, RestyleDamage};
++#[cfg(feature = "servo")]
++use crate::style_resolver::PrimaryStyle;
+ use crate::style_resolver::StyleResolverForElement;
+ use crate::style_resolver::{PseudoElementResolution, ResolvedElementStyles};
+ use crate::stylesheets::layer_rule::LayerOrder;
+@@ -497,6 +499,11 @@ trait PrivateMatchMethods: TElement {
+             /* pseudo_element = */ None,
+         );
+ 
++        // The starting style of a pseudo-element inherits from the after-change
++        // style, not from the transitions that just started.
++        // <https://drafts.csswg.org/css-transitions-2/#starting-style>
++        let mut after_change_primary = None;
++
+         // If we have modified animation or transitions, we recascade style for this node.
+         if style_changed {
+             let rule_tree = context.shared.stylist.rule_tree();
+@@ -528,13 +535,18 @@ trait PrivateMatchMethods: TElement {
+                     included_cascade_flags: RuleCascadeFlags::empty(),
+                 };
+ 
+-                new_resolved_styles.primary.style = StyleResolverForElement::new(
++                let style = StyleResolverForElement::new(
+                     *self,
+                     context,
+                     RuleInclusion::All,
+                     PseudoElementResolution::IfApplicable,
+                 )
+                 .cascade_style_and_visited_with_default_parents(inputs);
++                let primary = &mut new_resolved_styles.primary;
++                after_change_primary = Some(PrimaryStyle {
++                    style: std::mem::replace(&mut primary.style, style),
++                    reused_via_rule_node: primary.reused_via_rule_node,
++                });
+             }
+         }
+ 
+@@ -558,12 +570,14 @@ trait PrivateMatchMethods: TElement {
+             context,
+             old_styles,
+             new_resolved_styles,
++            after_change_primary.as_ref(),
+             PseudoElement::Before,
+         );
+         self.process_animations_for_pseudo(
+             context,
+             old_styles,
+             new_resolved_styles,
++            after_change_primary.as_ref(),
+             PseudoElement::After,
+         );
+     }
+@@ -574,6 +588,7 @@ trait PrivateMatchMethods: TElement {
+         context: &mut StyleContext<Self>,
+         old_styles: &ElementStyles,
+         new_resolved_styles: &mut ResolvedElementStyles,
++        after_change_primary: Option<&PrimaryStyle>,
+         pseudo_element: PseudoElement,
+     ) {
+         use crate::animation::AnimationSetKey;
+@@ -607,7 +622,10 @@ trait PrivateMatchMethods: TElement {
+             context,
+             &old_style,
+             &style,
+-            Some((&pseudo_element, &new_resolved_styles.primary)),
++            Some((
++                &pseudo_element,
++                after_change_primary.unwrap_or(&new_resolved_styles.primary),
++            )),
+         );
+ 
+         if !self.may_have_animations() {
+@@ -670,12 +688,13 @@ trait PrivateMatchMethods: TElement {
+         context: &mut StyleContext<Self>,
+         old_values: &Option<Arc<ComputedValues>>,
+         new_values: &Arc<ComputedValues>,
+-        pseudo: Option<(&PseudoElement, &crate::style_resolver::PrimaryStyle)>,
++        pseudo: Option<(&PseudoElement, &PrimaryStyle)>,
+     ) -> bool {
+         use crate::animation::{AnimationSetKey, AnimationState};
+         use crate::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ 
+         let pseudo_element = pseudo.map(|(pseudo, _)| *pseudo);
++        let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
+         // We need to call this before accessing the `ElementAnimationSet` from the
+         // map because this call will do a RwLock::read().
+         let needs_animations_update = self.needs_animations_update(
+@@ -685,6 +704,13 @@ trait PrivateMatchMethods: TElement {
+             pseudo_element,
+         );
+ 
++        let before_query = context
++            .shared
++            .before_query_styles
++            .as_ref()
++            .and_then(|styles| styles.get_or_record(&key, old_values, &context.shared.animations));
++        let old_values = before_query.as_ref().map_or(old_values, |(style, _)| style);
++
+         // An element that was not rendered at the last style change has
+         // no before-change style. Only transitions use this synthetic
+         // starting point. CSS animation matching still uses the real style.
+@@ -725,7 +751,6 @@ trait PrivateMatchMethods: TElement {
+             after_change_style = self.after_change_style(context, new_values);
+         }
+ 
+-        let key = AnimationSetKey::new(self.as_node().opaque(), pseudo_element);
+         let shared_context = context.shared;
+         let mut animation_set = shared_context
+             .animations
+@@ -733,6 +758,11 @@ trait PrivateMatchMethods: TElement {
+             .write()
+             .remove(&key)
+             .unwrap_or_default();
++        if let Some((_, transitions)) = &before_query {
++            // Undo the transitions that an earlier round started.
++            animation_set.transitions.clone_from(transitions);
++            animation_set.dirty = true;
++        }
+ 
+         // The keyframes can depend on the siblings of the element or on inherited values,
+         // which may have changed without affecting its animation style.
 diff --git a/style/rule_collector.rs b/style/rule_collector.rs
 index f0361a7258172188e2958d20c6723a65f8ac8ab7..f22bb4b2bf410c761b965cb15920363edcdbfda6 100644
 --- a/style/rule_collector.rs
@@ -109,6 +340,25 @@ index af0ef12278722eb3f19e39af591bb86d92d79c82..4412f7b784677bc3063b9cbd0ea54fc0
      /// Get the guard for a given stylesheet origin.
      pub fn for_origin(&self, origin: Origin) -> &SharedRwLockReadGuard<'a> {
          match origin {
+diff --git a/style/stylist.rs b/style/stylist.rs
+index dbae8a5c480d422c4532232efea1a78029f012ad..e1010afa9b115ec3f023e053a637371a7fddb732 100644
+--- a/style/stylist.rs
++++ b/style/stylist.rs
+@@ -1042,6 +1042,14 @@ impl Stylist {
+         ExtraStyleDataIterator(self.cascade_data.iter_origins_rev())
+     }
+ 
++    /// Whether any rule of the document is inside an `@container` rule.
++    pub fn has_container_rules(&self) -> bool {
++        // The first condition stands for rules outside of any container rule.
++        self.cascade_data
++            .iter_origins()
++            .any(|(data, _)| data.container_conditions.len() > 1)
++    }
++
+     /// Returns the number of selectors.
+     pub fn num_selectors(&self) -> usize {
+         self.cascade_data
 diff --git a/style/values/specified/animation.rs b/style/values/specified/animation.rs
 index ded9bd272fbc45839d975235496d84ecace811a4..d251d5cd8bbb5572132faa857d71c7126c5856ce 100644
 --- a/style/values/specified/animation.rs
