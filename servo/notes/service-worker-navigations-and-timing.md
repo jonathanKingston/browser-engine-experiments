@@ -30,10 +30,10 @@ Every page that changed ran three more times on each build, with a new browser e
 
 ## Lost pages
 
-No page fails on the newer build alone. Eight pages stop passing in the pair, and more varied in later runs.
+No page fails every time on the newer build alone. Eight pages stop passing in the pair, and more varied in later runs.
 
 * **Test order.** `fetch-cors-exposed-header-names.https.html` leaves a worker registered for `resources/simple.html`. Any of `fetch-event`, `fetch-event-within-sw`, `static-router-fetch-event`, `static-router-main-resource` and `static-router-multiple-caches` then fails in the same browser, three times out of three on both builds. `navigation-headers`, `navigation-preload/redirect` and `same-site-cookies` used to time out, which restarted the browser. They finish now, so the worker can reach more pages.
-* **`update-not-allowed.https.html`** sometimes never ends, on both builds. How often is still being measured.
+* **`update-not-allowed.https.html`** rarely hangs in its last assertion. In new browsers that happened in 2 of 300 runs, and in none of 300 before. It also happened once on each build in a browser that had run other tests. The cause is unknown.
 * **`clients-get.https.html`** times out in 6 of 60 runs, and in 2 of 60 before. The page can miss a message that its frame sends before the page listens.
 * These also vary on both builds. Each count is out of 30 runs unless noted. The stale, preload and `iframe-src-204` runs came before the last fix to `workerbodysize`:
 
