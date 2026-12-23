@@ -54,3 +54,35 @@ A bar in the window lists each download with its site, progress and a button to 
 
 Everything here ran on Linux. The code for Windows and macOS is untested. Android and OpenHarmony have no folder that servoshell can use, so it refuses the download and logs that. The bar was checked by hand in a window under Xvfb, where its Cancel button stopped a transfer and removed the incomplete file. No test covers the bar.
 
+## Measurements
+
+The release builds of `querytransition` and `linkdownload` ran 2,228 WPT pages with the same settings: every page about downloads, attachments and their sandbox, and controls for fetch, XHR, beacons, service workers, links, frames, history and the Navigation API. The runs were on Linux x86_64 without WPT's HTTP/3 server, because the machine has no IPv6. Then every page that changed ran four more times on both builds.
+
+32 assertions on 14 pages never pass without the patches and pass in all five runs with them. There is no crash.
+
+| Pages | Assertions gained |
+|---|---:|
+| `download-referrerpolicy` and its two variants | 16 |
+| `a-download-click` and its `-404` and `-redirect-to-javascript` variants, `area-download-click` | 4 |
+| `iframe_sandbox_*_download_*` | 7 |
+| `fetch/metadata/generated/element-a` and `element-area` | 4 |
+| `navigation-api/ordering-and-transition/anchor-download` | 1 |
+
+The saved comparison holds one run of each build and also shows changes on `beacon-basic`, `stale-image`, `stale-script`, `window-open-204`, `the-history-interface/001`, `fetch-request-body-cancel` and `send-redirect`. These vary between runs of the same build. The one lost assertion is on `stale-script`. In 15 more runs it failed five times without the patches and four times with them.
+
+Pages about downloads that still fail:
+
+- 18 `header-origin*` and `header-referrer*` pages test link pings.
+- Four `fetch-event-download*` pages load a worker script that is missing from the pinned WPT revision.
+- `resource-timing/iframe-with-download` and `back-204-205-download` fail as before. In the first, the frame still gets a timing entry. In the second, the page is unloaded before a response without content.
+- The WebDriver BiDi pages did not run.
+
+WPT cannot see a saved file. `servo/bench/downloads.py` runs servoshell headless with a local server and checks the names and bytes on disk:
+
+```sh
+python3 servo/bench/downloads.py .runs/servo/servo/target/release/linkdownload
+```
+
+Its 55 cases cover hostile, empty and long names, cross-origin links, sandboxed frames, existing files and symbolic links, a connection that breaks off, navigating away, stopping or closing the page during a download, exiting, and files of 1 GB. They pass by default, with `--multiprocess --temporary-storage`, and with permanent storage. Unit tests in `net`, `servo` and servoshell cover the API, canceling, the pauses and the names.
+
+The comparison was made on `querytransition`, the end of the series at the time. The patches also apply after `svgimagesize`, but no WPT pages ran there.
