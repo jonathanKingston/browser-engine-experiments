@@ -44,6 +44,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 `blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
 
 `linkheaderprefetch` and `linkheadermodulepreload` add their own preferences. See [their measurements](headers-modules-and-canvases.md).
+
 `storagekeysites` adds the partitioning one. With it off, a local page of 14 checks gives the results of the build without these patches. The `/service-workers/` pages have not been run that way yet.
 
 ## Without a preference yet
