@@ -1,6 +1,6 @@
 # The pending patches together
 
-A [macOS run of 63 patches](pending-together-stage-1210.md) has replaced this one in the dashboard.
+Later macOS runs, [at stage 1210](pending-together-stage-1210.md) and [at stage 1299](pending-together-stage-1299.md), have replaced this one in the dashboard.
 
 This run measured the 115 patches in `servo/pending` at `1a09b917a2` as one build. The series then ended at `serviceworkers`. The [saved pair](https://github.com/jonathanKingston/browser-engine-experiments/blob/fc4a71d7215af8ae7d47f6ea48dec60d9fba34bb/servo/results/combined/pending.json.xz) covers all 128,648 URLs on both builds, with Servo `875075355c`, WPT `c154e12b61`, experimental features and dummy media. It ran on Linux x86_64, so its totals don't belong with the macOS full runs. The snapshot stayed fixed while other patches landed. Of the 115 patches, 93 have landed since.
 
