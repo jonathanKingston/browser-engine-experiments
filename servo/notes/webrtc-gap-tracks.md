@@ -164,7 +164,7 @@ The same three Chromium runs over the failing pages. Many do not pass in Chromiu
 
 ## Risks and gaps in this note
 
-* libwebrtc was not built into Servo for this. Step 0 should stop and report if it falls short of the 49 page passes and 1,019 assertion passes that `rtc` has on the 430 pages of the data channel work.
+* [Step 0 has since been built](webrtc-libwebrtc.md) and measured. It passes 59 of the 430 pages of the data channel work, and `rtc` passes 49. The later steps are still estimates.
 * Real tracks make the open `getUserMedia` problem worse: it does not ask for permission. Fix that before using a build with real devices.
 * Exposing `addTrack` makes more pages wait for events, as the preference run shows. Watch the test time.
 * Everything was run on Linux x86_64. The runs shared four processors with a Servo build, except for the Servo runs, which only shared them with each other.
