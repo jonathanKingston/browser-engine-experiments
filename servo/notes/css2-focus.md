@@ -36,6 +36,7 @@ Each entry below was measured against the entry before it, on all 6,376 pages in
 | `extracolumns` | 1 |
 | `floatnegativemargin` | 2, and 2 lost |
 
+* `css-tables/caption-orthogonal-margin-in-table-block-axis.html` fails about half of the time on every stage that was repeated, before and after `captionorder`.
 * `visudet/inline-block-baseline-with-block-in-inline-001.html` races its web font. It failed 3 of 6 runs without these entries, so the table leaves it out.
 * `linebottom` loses `selectors/first-line-pseudo-013.xht`, which only passed because the `::first-line` selector was invalid. `firstline` brings it back, so its 20 pages include that one.
 * `firstline` also gained 49 page passes outside CSS 2, from a list of 188 pages that use `::first-line`, and lost `css-text-decor/text-decoration-color-selection-pseudo-01.html`. Before, neither the page nor its reference showed the styles it is about.
