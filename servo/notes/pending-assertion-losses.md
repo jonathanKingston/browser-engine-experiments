@@ -31,11 +31,11 @@ On the unpatched pin, `Object.defineProperty(location, "hid", {value: 1})` makes
 
 The test loads a frame through a cross-site redirect that has no `Cross-Origin-Resource-Policy` header. The frame reports over a `BroadcastChannel`, and the test passes if nothing arrives.
 
-The old pass was false. With `postMessage` instead, the message arrives on the unpatched pin, both with and without an embedder policy on the parent. So the frame always loaded, and only its report was lost. The constellation compared the sender’s origin with the URL from before the redirect and dropped the message. `opaqueorigins` and `redirectedorigin` each fix that comparison, so only one is needed.
+The old pass was false. With `postMessage` instead, the message arrives on the unpatched pin, both with and without an embedder policy on the parent. So the frame always loaded, and only its report was lost. The constellation compared the sender’s origin with the URL from before the redirect and dropped the message. `opaqueorigins` fixed that comparison.
 
 The check itself was missing. HTML checks every response of a frame navigation, including redirects, against the origin and embedder policy of the document that contains the frame. The initiator can be another document, so `navigationcorp` attaches the container’s settings where each frame navigation reaches its container. Net then checks each response before script sees it or its redirect target. A blocked response becomes a network error.
 
-It needs `embedderpolicy` and `cachecorp`, so it follows `cspevaldirective` in the pending chain. Local pages cover:
+It needs `embedderpolicy` and `cachecorp`, so it follows `compatworkers`, the end of that pending chain. Local pages cover:
 
 * direct responses and chains of redirects
 * a link with a target, `location` set from outside, and going back to a blocked entry
@@ -64,4 +64,4 @@ The five assertions that `navigationcorp` loses are each a whole page, in `anony
 
 `navigationcorp` also ran over 1,624 pages, twice per build with ten processes. That added service workers, navigation, resource timing and `Cross-Origin-Opener-Policy`. Other pages changed there, so all 39 ran four more times per build, and three of them ten more times. Only the same 13 assertions changed every time. One of the runs lost a browser process at startup and skipped 156 pages. A complete run replaced it.
 
-All of these runs used the series through `rtcdatachannels`, stage 1031. `navigationcorp` ran on top of the pending chain through `cspevaldirective`, which then included `redirectedorigin`.
+`cellbaseline`, `enumerablekeys` and the 1,624-page run used the series through `rtcdatachannels`, stage 1031. The 595-page comparison of `navigationcorp` was run again after `svgimagesize`, stage 1210, on top of the pending chain through `compatworkers`. The same 13 assertions changed. All three patches were also built together there, and the pages they change gave the same results.
