@@ -1,7 +1,8 @@
 """Write a one-page HTML dashboard of the saved Servo WPT results.
 
 The page reads only files in this repository: the reference results, the full
-runs, the focused pairs, the patch notes and the recurring crash list.
+runs, the focused pairs, the patch notes, the recurring crash list and the
+saved Speedometer comparison.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -50,6 +51,9 @@ INTEROP = RESULTS / "interop.json.xz"
 REMOVALS = DATA / "removals.json"
 # What a stable browser tracks, kept by hand, with how other browsers follow each check.
 READINESS = DATA / "readiness.json"
+ACID_PICTURES = {"acid/acid2/reftest.html", "acid/acid3/test.html"}
+# The newest saved Speedometer comparison. The table of suites has the same name, as CSV.
+SPEED = DATA / "bench" / "compare" / "speedometer-baseline.json"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -238,6 +242,22 @@ def site_measures(saved):
         "site_failures": {"count": stuck["servo"],
                           **({"unpatched": stuck["nightly"]} if "nightly" in stuck else {})},
     }
+
+
+def speed(index):
+    """Compare the patched build's Speedometer times with unpatched Servo's, slowest suite first."""
+    about = json.loads(SPEED.read_text())
+    with SPEED.with_suffix(".csv").open() as stream:
+        rows = [{"name": row["suite"], "slower": row["beyond_noise"] == "slower",
+                 **{key: float(row[f"{build}_median_ms"])
+                    for key, build in (("unpatched", "unpatched"), ("patched", "series"), ("chrome", "chromium"))},
+                 **{key: float(row[f"series_vs_unpatched{end}"])
+                    for key, end in (("ratio", ""), ("low", "_lo"), ("high", "_hi"))}}
+                for row in csv.DictReader(stream)]
+    # The last row is the geometric mean of the suites.
+    total = rows.pop()
+    return {**about, "note": REPOSITORY + about["note"], "number": index[about["stage"]], "total": total,
+            "suites": sorted(rows, key=lambda row: (-row["ratio"], row["name"]))}
 
 
 def counted(name, counts):
@@ -465,11 +485,18 @@ def build():
     # The media backends are shown side by side and never added to a score.
     media = servo_media.load(servo, browsers)
 
+    timed = speed(index)
     focus = by_focus_area(focus_areas(), tests, priority, ahead, browsers)
+    numbered = full[-1][2]["acid/acid3/numbered-tests.html"][1]
     measures = {
         # Chrome and Safari pass all of these by definition, so Firefox is the one to compare with.
         "priority": {"passed": last_full["priority"], "urls": len(priority), "best": "firefox",
                      "browsers": {product: len(browsers[product] & priority) for product in MAJOR}},
+        # Acid3 counts its hundred numbered tests. Its picture and Acid2's are judged apart, as whole pages.
+        "acid3": {"value": "{} of {}".format(sum(status == "PASS" for _, status in numbered), len(numbered))},
+        "acid_rendering": {"passed": len(ACID_PICTURES & latest), "urls": len(ACID_PICTURES),
+                           "best": max(MAJOR, key=lambda product: len(ACID_PICTURES & browsers[product])),
+                           "browsers": {product: len(ACID_PICTURES & browsers[product]) for product in MAJOR}},
         # Whole pages after the estimate, as in the table of focus areas.
         "interop": {"passed": focus["totals"][0]["expected"], "urls": focus["totals"][0]["urls"], "estimated": True},
         "crashes": {"count": last_full["crashes"], "unpatched": nightly["crashes"]},
@@ -478,6 +505,7 @@ def build():
                   for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
         "patches": {"count": len(PINS["patches"])},
         **site_measures(sampled := servo_sites.load()),
+        "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
     }
 
     # Split the URLs at least two browsers pass by exactly which ones pass.
@@ -526,6 +554,7 @@ def build():
         "removals": by_removal(json.loads(REMOVALS.read_text()), tests, priority, ahead, browsers),
         "readiness": readiness(json.loads(READINESS.read_text()), measures, modules, areas),
         "sites": sampled and {**sampled, "number": index[sampled["stage"]]},
+        "speed": timed,
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],

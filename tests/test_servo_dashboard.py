@@ -2,6 +2,7 @@ from collections import Counter
 import csv
 from pathlib import Path
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -163,6 +164,9 @@ class DashboardTests(unittest.TestCase):
         checks = [check for group in data["readiness"] for check in group["checks"]]
         self.assertEqual(len({check["name"] for check in checks}), len(checks))
         self.assertEqual([checks[0][key] for key in ("passed", "urls")], [latest["priority"], totals["priority"]])
+        named = {check["name"]: check for check in checks}
+        self.assertEqual(named["Acid3 score"]["value"], "100 of 100")
+        self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [0, 2])
         for check in checks:
             self.assertTrue(check["others"])
             self.assertIn(check.get("state"), (None, "running"))
@@ -231,6 +235,16 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
             self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
                              [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
+        speed = data["speed"]
+        ratios = [row["ratio"] for row in speed["suites"]]
+        self.assertEqual(ratios, sorted(ratios, reverse=True))
+        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["total"]["ratio"], places=3)
+        self.assertEqual(speed["total"]["name"], "Geometric mean of 31")
+        self.assertEqual(PINS["patches"][speed["number"] - 1]["name"], speed["stage"])
+        self.assertFalse(set(speed["unfinished"]) & {row["name"] for row in speed["suites"]})
+        for row in [*speed["suites"], speed["total"]]:
+            self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
+            self.assertLessEqual(row["slower"], row["low"] > 1)
         self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
