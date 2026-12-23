@@ -45,10 +45,10 @@ The [matched pair](../results/focused/wdlatestframe.json.gz) covers 3,324 pages 
 
 * With a parent that is slow to paint, clicks sent from inside a frame that was shown again all arrived: 25 of 25 with the patch and 50 of 50 without it. Stage 1031, which has neither patch, lost 15 of 25.
 * Ten clicks each in a frame that was shown again, inserted, nested, cross-origin or moved all arrived on both builds. So did ten uses of Element Click, and ten clicks in a cross-origin frame with `--multiprocess`.
-* On the 1,206 pages that `wdframepaint` was measured on, both builds passed 667. The build without it gained one assertion and lost none.
+* On the 1,206 pages that `wdframepaint` was measured on, neither of two comparisons lost a page or an assertion without it. The first passed 667 on both builds. The [second](../pending/dropwdframepaint/focused.json.gz) passed 666 with the patch and 667 without. That page is `multiple-pickers-crash.html`, whose result depends on the page that ran before it, as described below.
 * Input to a frame with `display: none` waits for five seconds on both builds.
 
-Backing the patch out changes three files. One hunk needs a manual merge, because stage 1099 (`zoomiframe`) edited the lines next to it.
+The pending stage `dropwdframepaint` backs the patch out. It is a new stage at the end, because deleting stage 1059 would change the recorded tree of every later one. If the series is rebuilt, drop both. One hunk was merged by hand, because stage 1099 (`zoomiframe`) edited the lines next to it.
 
 Stages 1148 and 1149 were measured at stage 1031. At stage 1210, mouse and wheel input sent from the parent just after a frame changed all arrived, and `webdriver-hangs.py` passes its `dialog` case.
 
