@@ -40,3 +40,15 @@ One absolute box is not enough, because its own list then holds the fixed box. T
 Each absolute box now records whether it passed any descendants up. An outer box that holds one of these doesn't keep its last fragment. It still uses its cached contents, and lays out its absolute children again, as block layout already did. Other absolute boxes keep their fragments as before.
 
 The check can also refuse a fragment that was safe to keep, such as when a transform on the outer box makes it contain the fixed box. That costs time but doesn't change the result.
+
+## Checks
+
+[The test page](../bench/nested-fixed.html) changes the height of a box above 29 arrangements, then compares the result with a fresh layout and with the page loaded in its final state. It covers flex, grid, table and inline-block containers, deeper nesting, insets, transforms, vertical and right-to-left text, and empty, tiny and huge changes. Chromium passes all of them.
+
+| Build | Test page | `dom-30` | Shrunk page |
+|---|---:|---|---|
+| Unpatched pin | 6 of 29 | crashes | passes |
+| Series through `dropwdframepaint` | 6 of 29 | stale in 3 of 3 runs | stale |
+| With `nestedfixed` | 29 of 29 | passes in 3 of 3 runs | passes |
+
+WPT results are the same before and after on 3,298 pages, with the same result for every assertion. They cover positioning, anchor positioning, dialogs, popovers, `content-visibility`, CSSOM View, absolute boxes in flex and grid containers, and every CSS or HTML test whose source contains `position: fixed`. This pair was measured on Linux x86-64.
