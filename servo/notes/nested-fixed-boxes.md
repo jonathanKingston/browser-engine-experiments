@@ -1,6 +1,6 @@
 # Fixed boxes that stay behind
 
-`nestedfixed` fixes a `position: fixed` element that keeps its old place when content above it changes size. It needs an absolutely positioned element inside another one, with the fixed element inside both and no insets on it:
+`nestedfixedreuse` fixes a `position: fixed` element that keeps its old place when content above it changes size. It needs an absolutely positioned element inside another one, with the fixed element inside both and no insets on it:
 
 ```html
 <div id="above" style="height: 10px"></div>
@@ -49,6 +49,6 @@ The check can also refuse a fragment that was safe to keep, such as when a trans
 |---|---:|---|---|
 | Unpatched pin | 6 of 29 | crashes | passes |
 | Series through `dropwdframepaint` | 6 of 29 | stale in 3 of 3 runs | stale |
-| With `nestedfixed` | 29 of 29 | passes in 3 of 3 runs | passes |
+| With `nestedfixedreuse` | 29 of 29 | passes in 3 of 3 runs | passes |
 
 WPT results are the same before and after on 3,298 pages, with the same result for every assertion. They cover positioning, anchor positioning, dialogs, popovers, `content-visibility`, CSSOM View, absolute boxes in flex and grid containers, and every CSS or HTML test whose source contains `position: fixed`. This pair was measured on Linux x86-64.
