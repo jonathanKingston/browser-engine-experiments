@@ -16,9 +16,13 @@ SUITES = {"webgl": "/_webgl/", "webgpu": "/_webgpu/"}
 # because it also disables most of the WebGL 2 suite.
 SERVO_ARGS = {"webgl": [], "webgpu": ["--pref=dom_webgpu_enabled=true"]}
 # Draw WebGL with the system's OpenGL driver, as Servo does, not Chrome's SwiftShader.
+# After a page crashes the GPU process, Chrome refuses WebGL to the pages that follow.
+# Chromium's own WebGL tests turn that off with the same two switches.
+KEEP_GPU = ["--disable-domain-blocking-for-3d-apis", "--disable-gpu-process-crash-limit"]
 CHROME_ARGS = {
-    "webgl": ["--use-gl=angle", "--use-angle=gl-egl", "--ignore-gpu-blocklist"],
-    "webgpu": ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--ignore-gpu-blocklist"],
+    "webgl": ["--use-gl=angle", "--use-angle=gl-egl", "--ignore-gpu-blocklist", *KEEP_GPU],
+    "webgpu": ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--ignore-gpu-blocklist",
+               *KEEP_GPU],
 }
 
 
