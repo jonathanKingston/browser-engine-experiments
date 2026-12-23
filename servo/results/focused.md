@@ -517,3 +517,6 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [frameunload – visibilityhandler](focused/visibilityhandler.json.gz) on `compatprefs` (recorded trees) | 1,464 / 2,272 (64.44%) | 1,468 / 2,272 (64.61%) | 8 | 4 | 5 | 3 | 98 | 2 | 0 | 1 |
 | [compatcsp – javascripturltarget](focused/javascripturltarget.json.gz) | 1,882 / 3,221 (58.43%) | 1,910 / 3,221 (59.30%) | 31 | 3 | 19 | 2 | 85 | 9 | 0 | 0 |
 | [weblocksthread – weblocksnames](focused/weblocksnames.json.gz) | 10 / 402 (2.49%) | 84 / 402 (20.90%) | 74 | 0 | 62 | 0 | 432 | 0 | 0 | 0 |
+| [trackstate – canvascapture](focused/canvascapture.json.gz) on `workerfetchbody` (recorded trees) | 724 / 2,161 (33.50%) | 738 / 2,161 (34.15%) | 14 | 0 | 11 | 0 | 126 | 0 | 0 | 0 |
+| [mediadevicespref](focused/mediadevicespref.json.gz) on `canvascapture` (recorded trees) | 738 / 2,161 (34.15%) | 739 / 2,161 (34.20%) | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
+| [capturepermission – capturedeviceids](focused/capturedeviceids.json.gz) on `mediadevicespref` (recorded trees) | 739 / 2,161 (34.20%) | 742 / 2,161 (34.34%) | 5 | 2 | 2 | 0 | 29 | 4 | 0 | 0 |
