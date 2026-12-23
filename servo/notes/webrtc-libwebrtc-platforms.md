@@ -7,8 +7,7 @@ What it costs to build [the libwebrtc backend](webrtc-libwebrtc.md) on more than
 **Keep `rtc` as the default for now.** Use libwebrtc for the scored runs on Linux x86_64 and macOS arm64 once these are done:
 
 1. The whole browser builds with it on a Mac, and a pair of WPT runs there loses nothing. Only the WebRTC crate has been built and tested on macOS so far.
-2. CI tests the feature. [The job below](#ci) adds about two minutes to pull requests that change a WebRTC entry.
-3. The notices of the archive are in `license.html`.
+2. The notices of the archive are in `license.html`.
 
 It cannot be the default on every platform Servo supports. There is no archive for OpenHarmony, and the one for Windows does not fit Servo’s C runtime. `rtc` has to stay for those, or they lose WebRTC. Before codecs are linked, [the patent position of H.264 and H.265](#licenses) needs a decision that this page cannot make.
 
@@ -104,22 +103,9 @@ Today’s Linux build links WebRTC, Abseil, BoringSSL with Fiat, libsrtp, libyuv
 
 The build script needs the archive and compiles the shim even for `cargo check`, so a job that only checks types saves little. `servo-webrtc` does not depend on SpiderMonkey, which keeps a full test cheap.
 
-`ubuntu-latest` has clang 21.1.8, so nothing else is downloaded. This step would go at the end of the `verify` job in `servo.yml`, which has already replayed the series:
+A step in the `verify` job of `servo.yml` runs `scripts/servo_webrtc.py` on pull requests, on the series that the job has already replayed. `ubuntu-latest` has clang 21.1.8, so no other compiler is downloaded.
 
-```yaml
-      - name: Test libwebrtc if a WebRTC entry changed
-        if: github.event_name == 'pull_request'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.1
-          LIBWEBRTC_CXX: clang++-21
-        run: |
-          if git diff --name-only --diff-filter=d HEAD^1 HEAD -- 'servo/pending/rtc*' | grep -q .; then
-            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-            python3 scripts/servo_webrtc.py rtclibplatforms --out .runs/servo
-          fi
-```
-
-`servo_webrtc.py` applies the named entry and the ones it builds on. Name the newest WebRTC entry there.
+The script looks for changed patches that touch `components/webrtc` or the media crates that it uses, and does nothing if there are none. It then tests every stack of pending entries that holds a changed one. Stacks are tested apart because they can conflict until they are rebased. `rtclibtransports` is always included while it is pending, because the feature does not compile before it. After the entries land, a changed patch in the series tests the end of the series. If the feature is missing there, Cargo fails and says so.
 
 | Cost | Amount | How it is known |
 | --- | --- | --- |
@@ -130,11 +116,11 @@ The build script needs the archive and compiles the shim even for `cargo check`,
 | Build directory | 2.2 GB | The same |
 | Cache | None | Restoring one would take about as long as it saves |
 
-So expect about two minutes. The step has not run on GitHub. The repository is public, and GitHub’s documentation says that standard runners are free there. It is not turned on.
+So expect about two minutes, and half a minute more for a second stack. The repository is public, and GitHub’s documentation says that standard runners are free there.
 
 The same test on macOS took 13.5 minutes on the runner’s 3 cores: 8.6 to replay the series and 4.6 to build and test, of which Cargo took 2.9. It would need a job of its own. Run it by hand when the archive or the build script changes.
 
-It would catch a patch that breaks the shim, the driver or their tests. It would not catch a page that breaks, a build with the feature of the whole browser, or anything on macOS. The stages between `rtctransports` and `rtclibtransports` still do not compile with the feature, so it tests the end of the stack and not each stage.
+It would catch a patch that breaks the shim, the driver or their tests. It would not catch a page that breaks, a build with the feature of the whole browser, or anything on macOS. The stages between `rtctransports` and `rtclibtransports` still do not compile with the feature, so it tests the end of each stack and not each stage.
 
 ## Not checked
 
