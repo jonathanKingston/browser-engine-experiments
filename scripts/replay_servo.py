@@ -57,6 +57,8 @@ CRATES = {
     "resvg": Crate("https://github.com/linebender/resvg.git", "resvg", "0.50.0",
                    "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c",
                    "crates/resvg"),
+    "simplecss": Crate("https://github.com/linebender/simplecss.git", "simplecss", "0.2.2",
+                       "7a9c6883ca9c3c7c90e888de77b7a5c849c779d25d74a1269b0218b14e8b136c"),
     "rtc-sctp": Crate("https://github.com/webrtc-rs/rtc.git", "rtc-sctp", "0.21.5",
                       "5819c9bcf16e079d29c449cff1d26819f48986dcc0ca747215a70c3f9a776ac7",
                       "rtc-sctp"),
@@ -68,6 +70,9 @@ CRATES = {
     "glifo": Crate("https://github.com/linebender/vello.git", "glifo", "0.5.0",
                    "9ae2e3b09ea1cc45c994a405e4d4154901d4caa867d3e1be3a02be641f62fefa",
                    "glifo"),
+    "webrender": Crate("https://github.com/servo/webrender.git", "webrender", "0.70.1",
+                       "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca",
+                       "webrender"),
 }
 STYLO = {
     "selectors": "selectors",
@@ -206,12 +211,14 @@ def local_sources(out, crates, pins=PINS):
         lock.write_bytes(original)
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False):
     engine = out / "servo"
     active = source_pins(pins)[name]
     crates = [key for key in CRATES if key in active]
-    env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
-               CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
+    # A quick build is enough to run tests. Timings need Servo's own release settings.
+    quick = {} if optimized else {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "1", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "64",
+                                  "CARGO_PROFILE_RELEASE_INCREMENTAL": "true"}
+    env = dict(os.environ, **quick)
     if lint:
         # The series patches crown, so use the version from this stage.
         crown = out / "crown"
@@ -227,8 +234,9 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
         subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
     target = engine / "target/release"
-    shutil.copy2(target / "servoshell", target / name)
-    print(target / name)
+    binary = target / (name + "-optimized" if optimized else name)
+    shutil.copy2(target / "servoshell", binary)
+    print(binary)
 
 
 def main():
@@ -245,6 +253,8 @@ def main():
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--lint", action="store_true",
                         help="check the stage with crown, Servo's rooting lint")
+    parser.add_argument("--optimized", action="store_true",
+                        help="build with Servo's release settings, for timings, and save STAGE-optimized")
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
@@ -259,7 +269,7 @@ def main():
     if args.lint:
         build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
-        build(out, stage, args.jobs, pins, args.media_stack)
+        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized)
 
 
 if __name__ == "__main__":

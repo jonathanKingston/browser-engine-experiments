@@ -1,0 +1,1 @@
+**Keep the sandbox when history reloads a document.** Reuse the snapshot of the container's sandboxing flags from the navigation that created the document. A sandboxed frame got its real origin back before.
