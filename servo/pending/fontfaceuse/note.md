@@ -1,0 +1,1 @@
+**Load a script-created `FontFace` when text needs it.** A face added to `document.fonts` stayed `unloaded` until the page called `load()`. Layout and canvas text now start the load for the best matching faces. [Measurements and limits](notes/small-timeout-gaps.md).
