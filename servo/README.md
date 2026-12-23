@@ -1168,6 +1168,40 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1085. **Do not report skipped contents to `ResizeObserver`.** Elements inside `content-visibility: hidden` never change size for an observer. Hold back their observations until the contents are shown, then report the size if it differs from the last one reported. The ancestor walk only runs for an element whose size has changed. Drop when Servo's observer follows skipped contents.
 1086. **Animate path data.** `<animate>` and `<set>` can now change `d`, through `from`, `to`, `by` and `values`, with `additive` and `accumulate`. Blend the absolute commands. Paths whose commands differ switch halfway, as other browsers do, and cannot be added to each other. The result overrides the `d` property and the path data in the drawn image. Additive and to-animations start from the attribute, so changing it samples them again. They do not start from a `d` set in CSS, which the animation still overrides. Drop when Servo animates path data itself.
 1087. **Let script in a window stop without an exception.** Servo interrupts script when it quits, or when a content process closes its page. A callback stopped this way failed the same assertion that `workerstopped` relaxed for workers. Use the existing `can_continue_running()` check for both. See [the page](../crashes/servo/quit-during-callback.html) and [the counts](notes/script-stopped-in-a-callback.md). Drop this when upstream Servo handles script stopped without an exception.
+1088. **Set zoom from `element.style`.** The property only existed in style sheets, because Stylo left experimental properties out of the script interface. It still depends on the zoom preference.
+1089. **Zoom initial and keyword border widths.** Stylo skipped the zoom for `thin`, `medium`, `thick` and the initial border, outline and column rule widths, then removed it when script read them.
+1090. **Zoom the lengths in matrix transforms.** Scale the translation in `matrix()` and `matrix3d()` and divide the perspective entries, as for `translate()` and `perspective()`.
+1091. **Lay out again when only the zoom changes.** Images, frames and SVG use the zoom directly, even when no other computed value changes.
+1092. **Keep the zoom out of registered custom properties.** Properties that use them through `var()` apply their own zoom. Reading one back divided it by a zoom it never had. Lengths inside `<image>` values can still include it.
+1093. **Rescale every inherited length.** Explicit `inherit` below another zoom copied the zoomed length for types missing from Stylo's list, such as border radii, transforms and grid tracks.
+1094. **Remove the zoom from resolved values.** `getComputedStyle()` returned zoomed used lengths for sizes, insets, line heights, grid tracks and transforms.
+1095. **Remove the zoom from the client size.** Layout now returns the exact rectangle, so `clientWidth` and similar values round once, after the zoom is removed.
+1096. **Use unzoomed scroll offsets and sizes in script.** This covers `scrollTop`, `scrollWidth` and the element scroll methods.
+1097. **Report unzoomed resize observer sizes.** Device pixel sizes keep the zoom.
+1098. **End the offset parent search where the zoom changes.** Web platform tests expect this, so that `offsetLeft` only covers one scale.
+1099. **Zoom the document in an iframe as a whole.** Its viewport gets the unzoomed size and a larger device pixel ratio, and painting scales it into the box. Input, scrolling and intersection observers follow the same scale.
+1100. **Give inline SVG an unzoomed viewport.** The image scales to the zoomed box, so percentages and transforms inside it must not include the zoom again.
+1101. **Remove the zoom from SVG geometry in script.** This covers `getBBox()` and the lengths of paths and shapes.
+1102. **Zoom the natural size used by `object-view-box`.** Its insets already include the zoom.
+1103. **Remove the zoom from typed computed values.** `computedStyleMap()` now matches `getComputedStyle()` for lengths.
+1104. **Give every document a service worker client.** It keeps the id that was reserved for its navigation, whether it is controlled or not. The constellation checks its origin.
+1105. **Add `Clients.matchAll()`.** The constellation lists the active documents of the manager's own origin, so a worker cannot name another one. Workers are not listed yet.
+1106. **Add `Clients.get()`.** For a navigation that is still loading, wait until its document is active or gone.
+1107. **Add `Clients.claim()`.** The service worker manager checks that the caller is active, then changes the controller of each matching document.
+1108. **Drop pages from the session history when a service worker claims or messages them.** They could not react, so going back loads them again.
+1109. **Add `Clients.openWindow()`, `WindowClient.focus()` and `navigate()` as rejections.** The first two need a user activation, which a service worker never gets here, and navigation is not supported yet.
+1110. **Reject `ServiceWorker.postMessage()` from a removed frame.** It throws an `InvalidStateError`, as other browsers do.
+1111. **Make the prototype chain of a global object immutable.** This covers the prototype objects of windows and workers as well as the global itself.
+1112. **Let a service worker outlive the document that registered it.** Remember the origin that was checked, so `BroadcastChannel` and storage keep working.
+1113. **Name the owner of a `ServiceWorker` object as the source of its messages.** A call into a frame used the caller's document instead.
+1114. **Do not prefetch resources for a controlled document.** The response of a service worker is not in the HTTP cache, so the worker got each request twice. [Measurements and remaining failures](notes/service-worker-clients.md).
+1115. **Establish and close WebTransport sessions.** Add the `WebTransport` constructor, `ready`, `closed`, `draining`, `close()`, application protocols and `WebTransportError`. The network process runs each session on its own HTTP/3 connection through `quinn`, and the request goes through fetch for CSP, mixed content and blocked ports. Sessions end with their document or worker. See [the notes](notes/webtransport.md).
+1116. **Add WebTransport streams.** Open and accept bidirectional and unidirectional streams using the existing Streams code. A script asks the network for each chunk and each incoming stream, and QUIC flow control limits a server that sends more.
+1117. **Add WebTransport datagrams.** Send and receive them through queues with a maximum age and length. The network delivers at most 256 that the script has not handled and drops older ones.
+1118. **Accept WebTransport servers by certificate hash.** `serverCertificateHashes` replaces the usual verification, so allow only X.509v3 certificates with a P-256 key that are valid now and for at most 14 days. A policy with `connect-src` must contain `'unsafe-webtransport-hashes'`.
+1119. **Add request and response headers to WebTransport.** Filter the `headers` option like the headers of a request, and expose `responseHeaders` without `Set-Cookie`.
+1120. **Schedule WebTransport streams by send group and order.** Map the order within each group to `quinn` stream priorities. Groups share the bandwidth only approximately.
+1121. **Report WebTransport session statistics.** `getStats()` returns the counters of the connection and of its datagrams, and keeps the last values after the session closes. The statistics of single streams are missing.
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 

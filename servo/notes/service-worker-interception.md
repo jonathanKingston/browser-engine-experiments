@@ -39,7 +39,7 @@ Each gained page ran on the build after every patch. The builds were made before
 | `workercspreport` | 2 |
 | `cspevaldirective` | 6 |
 
-`insecureancestor`, `sandboxedblob` and `sandboxedparent` gain no page yet. Their tests also need `clients.claim()` or `clients.matchAll()`. Copies of `secure-context`, `sandboxed-iframe-fetch-event` and `worker-in-sandboxed-iframe-by-csp-fetch-event` that ask the worker with a fetch instead fail before these patches and pass after them. `workercsperror` is needed by the pages that `workercspreport` gains.
+`insecureancestor`, `sandboxedblob` and `sandboxedparent` gain no page yet. Their tests also need `clients.claim()` or `clients.matchAll()`, which [stages 1104–1114](service-worker-clients.md) add. This comparison is older. Copies of `secure-context`, `sandboxed-iframe-fetch-event` and `worker-in-sandboxed-iframe-by-csp-fetch-event` that ask the worker with a fetch instead fail before these patches and pass after them. `workercsperror` is needed by the pages that `workercspreport` gains.
 
 ## Losses in the comparison
 
