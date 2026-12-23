@@ -1,0 +1,544 @@
+Subject: [PATCH] servo: Resolve offset paths against their reference box
+
+diff --git a/components/layout/display_list/clip.rs b/components/layout/display_list/clip.rs
+index fefd477e22f222dc555dbeaeef0a42208c7ad1a8..b01928b7c6b75082ac202d7503d7ffe68959ee45 100644
+--- a/components/layout/display_list/clip.rs
++++ b/components/layout/display_list/clip.rs
+@@ -175,9 +175,15 @@ impl StackingContextTreeClipStore {
+         }
+         let node = box_fragment.base.tag?.node;
+         // An inline box around a block-level box has no area of its own, so mask the block.
+-        let block = block_in_inline(box_fragment.box_fragment, containing_blocks.in_flow.origin);
++        let block = block_in_inline(
++            box_fragment.box_fragment,
++            containing_blocks.in_flow.rect.origin,
++        );
+         let (masked, origin) = block.as_ref().map_or(
+-            (box_fragment.box_fragment, containing_blocks.in_flow.origin),
++            (
++                box_fragment.box_fragment,
++                containing_blocks.in_flow.rect.origin,
++            ),
+             |(block, origin)| (block, *origin),
+         );
+         let masked = masked.with_style();
+diff --git a/components/layout/display_list/mask.rs b/components/layout/display_list/mask.rs
+index c8a4c74a2a1821654ba7827734f0fe34ccac9036..05e1101bcb4319e503b2fed73fe3d08f3483d35c 100644
+--- a/components/layout/display_list/mask.rs
++++ b/components/layout/display_list/mask.rs
+@@ -26,8 +26,9 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+ use super::background::{get_cyclic, layout_tiles};
+ use super::{DisplayListBuilder, OUTLINE_AUTO_WIDTH, ToWebRender, gradient, rgba};
+ use crate::context::{ResolveImageError, ResolvedImage};
+-use crate::fragment_tree::{BoxFragment, Fragment};
++use crate::fragment_tree::{BoxFragment, BoxFragmentWithStyle, Fragment};
+ use crate::geom::PhysicalRect;
++use crate::motion::ContainingBoxes;
+ use crate::replaced::NaturalSizes;
+ use crate::style_ext::ComputedValuesExt;
+ 
+@@ -55,12 +56,19 @@ pub(crate) struct MaskedContent {
+     pub containing_blocks: ContainingRects,
+ }
+ 
++/// A containing block, and the boxes that an `offset-path` in it can refer to.
++#[derive(Clone, Copy, MallocSizeOf)]
++pub(crate) struct ContainingRect {
++    pub rect: PhysicalRect<Au>,
++    pub boxes: ContainingBoxes,
++}
++
+ /// The containing blocks of a fragment's descendants, by their `position`.
+ #[derive(Clone, Copy, MallocSizeOf)]
+ pub(crate) struct ContainingRects {
+-    pub in_flow: PhysicalRect<Au>,
+-    pub absolute: PhysicalRect<Au>,
+-    pub fixed: PhysicalRect<Au>,
++    pub in_flow: ContainingRect,
++    pub absolute: ContainingRect,
++    pub fixed: ContainingRect,
+ }
+ 
+ impl MaskImage {
+@@ -87,7 +95,10 @@ impl MaskImage {
+         self.unclipped.as_ref().map_or(self.border_rect, |content| {
+             let containing_blocks = &content.containing_blocks;
+             containing_blocks
+-                .painted_bounds(&content.fragment, &containing_blocks.in_flow)
++                .painted_bounds(
++                    &content.fragment.with_style(),
++                    &containing_blocks.in_flow.rect,
++                )
+                 .union(&self.border_rect)
+         })
+     }
+@@ -119,7 +130,7 @@ impl ContainingRects {
+     /// one em around it.
+     fn painted_bounds(
+         &self,
+-        fragment: &BoxFragment,
++        fragment: &BoxFragmentWithStyle<'_>,
+         containing_block: &PhysicalRect<Au>,
+     ) -> LayoutRect {
+         let style = fragment.style();
+@@ -147,7 +158,10 @@ impl ContainingRects {
+ 
+         let overflow = style.effective_overflow(fragment.base.flags);
+         if overflow.x == ComputedOverflow::Visible || overflow.y == ComputedOverflow::Visible {
+-            let in_flow = fragment.content_rect().translate(origin);
++            let in_flow = ContainingRect {
++                rect: fragment.content_rect().translate(origin),
++                boxes: fragment.containing_boxes(),
++            };
+             let all = style.establishes_containing_block_for_all_descendants(fragment.base.flags);
+             let absolute = all ||
+                 style.establishes_containing_block_for_absolute_descendants(fragment.base.flags);
+@@ -186,7 +200,7 @@ impl ContainingRects {
+     }
+ 
+     fn painted_bounds_of_child(&self, fragment: &Fragment) -> LayoutRect {
+-        let origin = self.in_flow.origin.to_vector();
++        let origin = self.in_flow.rect.origin.to_vector();
+         match fragment {
+             Fragment::Box(fragment) | Fragment::Float(fragment)
+                 if !fragment
+@@ -207,11 +221,15 @@ impl ContainingRects {
+                     _ => LayoutRect::zero(),
+                 }
+             },
+-            Fragment::Positioning(fragment) => Self {
+-                in_flow: fragment.base.rect().translate(origin),
+-                ..*self
+-            }
+-            .painted_bounds_of_all(&fragment.children),
++            Fragment::Positioning(fragment) => {
++                let rect = fragment.base.rect().translate(origin);
++                let boxes = ContainingBoxes::from_size(rect.size);
++                Self {
++                    in_flow: ContainingRect { rect, boxes },
++                    ..*self
++                }
++                .painted_bounds_of_all(&fragment.children)
++            },
+             Fragment::Text(fragment) => {
+                 let style = fragment.style();
+                 let ink = style.get_font().font_size.computed_size().px();
+@@ -244,17 +262,17 @@ impl ContainingRects {
+             ComputedPosition::Absolute => self.absolute,
+             _ => self.in_flow,
+         };
+-        let bounds = self.painted_bounds(&fragment, &containing_block);
++        let bounds = self.painted_bounds(&fragment, &containing_block.rect);
+         if !style.has_effective_transform_or_perspective(fragment.base.flags) {
+             return bounds;
+         }
+         // The matrix is relative to the corner of the border box.
+         let border_rect = fragment.border_rect();
+-        let corner = (border_rect.origin + containing_block.origin.to_vector())
++        let corner = (border_rect.origin + containing_block.rect.origin.to_vector())
+             .to_webrender()
+             .to_vector();
+         fragment
+-            .calculate_transform_matrix(&border_rect, containing_block.size)
++            .calculate_transform_matrix(&border_rect, &containing_block.boxes)
+             .and_then(|transform| {
+                 transform.outer_transformed_rect(&bounds.translate(-corner).to_rect())
+             })
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index e31f7d33d19d746c3e7ca7559ec80650d756e66d..3e4b37e49f222e36cef671ae7bac9d35c181edfb 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -44,7 +44,7 @@ use wr::units::{LayoutPixel, LayoutSize};
+ 
+ use super::ClipId;
+ use super::clip::StackingContextTreeClipStore;
+-use super::mask::ContainingRects;
++use super::mask::{ContainingRect, ContainingRects};
+ use crate::display_list::conversions::ToWebRender;
+ use crate::display_list::{
+     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
+@@ -57,6 +57,7 @@ use crate::geom::{
+     AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
+     PhysicalVec,
+ };
++use crate::motion::ContainingBoxes;
+ use crate::style_ext::{ComputedValuesExt, TransformExt};
+ 
+ #[derive(Clone)]
+@@ -85,6 +86,9 @@ pub(crate) struct ContainingBlock {
+ 
+     /// Whether current containing block established a scroll frame.
+     established_scroll_frame: bool,
++
++    /// The boxes that an `offset-path` in this containing block can refer to.
++    boxes: ContainingBoxes,
+ }
+ 
+ impl ContainingBlock {
+@@ -103,12 +107,14 @@ impl ContainingBlock {
+             rect,
+             accumulated_reference_frame_offset,
+             established_scroll_frame,
++            boxes: ContainingBoxes::from_size(rect.size),
+         }
+     }
+ 
+     pub(crate) fn new_replacing_rect(&self, rect: &PhysicalRect<Au>) -> Self {
+         ContainingBlock {
+             rect: *rect,
++            boxes: ContainingBoxes::from_size(rect.size),
+             ..*self
+         }
+     }
+@@ -117,13 +123,17 @@ impl ContainingBlock {
+ pub(crate) type ContainingBlockInfo<'a> = ContainingBlockManager<'a, ContainingBlock>;
+ 
+ impl ContainingRects {
+-    /// The containing blocks for a box whose own containing block is `rect`.
+-    fn new(rect: &PhysicalRect<Au>, info: &ContainingBlockInfo) -> Self {
++    /// The containing blocks for a box in `containing_block`.
++    fn new(containing_block: &ContainingBlock, info: &ContainingBlockInfo) -> Self {
+         let fixed = info.for_absolute_and_fixed_descendants;
++        let with_boxes = |containing_block: &ContainingBlock| ContainingRect {
++            rect: containing_block.rect,
++            boxes: containing_block.boxes,
++        };
+         Self {
+-            in_flow: *rect,
+-            absolute: info.for_absolute_descendants.unwrap_or(fixed).rect,
+-            fixed: fixed.rect,
++            in_flow: with_boxes(containing_block),
++            absolute: with_boxes(info.for_absolute_descendants.unwrap_or(fixed)),
++            fixed: with_boxes(fixed),
+         }
+     }
+ }
+@@ -887,7 +897,7 @@ impl BoxFragment {
+         parent_info: &StackingContextParentInfo,
+     ) {
+         let reference_frame_data =
+-            match self.transform_reference_frame_data_if_necessary(&containing_block.rect) {
++            match self.transform_reference_frame_data_if_necessary(containing_block) {
+                 Some(reference_frame_data) => reference_frame_data,
+                 None => {
+                     return self.build_stacking_context_tree_maybe_creating_stacking_context(
+@@ -1022,7 +1032,7 @@ impl BoxFragment {
+                 spatial_id.unwrap_or(containing_block.scroll_node_id),
+                 clip_id.unwrap_or(containing_block.clip_id),
+                 with_style,
+-                ContainingRects::new(&containing_block.rect, containing_block_info),
++                ContainingRects::new(containing_block, containing_block_info),
+             )
+             .or(clip_id);
+ 
+@@ -1167,7 +1177,7 @@ impl BoxFragmentWithStyle<'_> {
+         let content_rect = self
+             .content_rect()
+             .translate(containing_block.rect.origin.to_vector());
+-        let containing_block_for_descendants = ContainingBlock::new(
++        let mut containing_block_for_descendants = ContainingBlock::new(
+             content_rect,
+             new_scroll_node_id,
+             new_scroll_frame_size,
+@@ -1175,6 +1185,7 @@ impl BoxFragmentWithStyle<'_> {
+             containing_block.accumulated_reference_frame_offset,
+             established_scroll_frame,
+         );
++        containing_block_for_descendants.boxes = self.containing_boxes();
+ 
+         // Create a new `ContainingBlockInfo` for descendants depending on
+         // whether or not this fragment establishes a containing block for
+@@ -1590,16 +1601,16 @@ impl BoxFragment {
+     /// building it.
+     fn transform_reference_frame_data_if_necessary(
+         &self,
+-        containing_block_rect: &PhysicalRect<Au>,
++        containing_block: &ContainingBlock,
+     ) -> Option<ReferenceFrameData> {
+         if !self.style().has_effective_transform(self.base.flags) {
+             return None;
+         }
+ 
+         let relative_border_rect = self.border_rect();
+-        let border_rect = relative_border_rect.translate(containing_block_rect.origin.to_vector());
++        let border_rect = relative_border_rect.translate(containing_block.rect.origin.to_vector());
+         let transform =
+-            self.calculate_transform_matrix(&relative_border_rect, containing_block_rect.size)?;
++            self.calculate_transform_matrix(&relative_border_rect, &containing_block.boxes)?;
+         Some(ReferenceFrameData {
+             origin: border_rect.origin,
+             transform,
+@@ -1616,7 +1627,7 @@ impl BoxFragment {
+     pub fn calculate_transform_matrix(
+         &self,
+         border_rect: &Rect<Au, CSSPixel>,
+-        containing_size: PhysicalSize<Au>,
++        containing_boxes: &ContainingBoxes,
+     ) -> Option<LayoutTransform> {
+         let style = self.style();
+         let list = &style.get_box().transform;
+@@ -1671,10 +1682,7 @@ impl BoxFragment {
+         ) && let Some(offset) = crate::motion::offset_transform(
+             &style,
+             border_rect,
+-            LayoutSize::new(
+-                containing_size.width.to_f32_px(),
+-                containing_size.height.to_f32_px(),
+-            ),
++            containing_boxes,
+             LayoutPoint::new(transform_origin_x, transform_origin_y),
+         ) {
+             transform = transform.then(&offset);
+diff --git a/components/layout/fragment_tree/box_fragment.rs b/components/layout/fragment_tree/box_fragment.rs
+index 47e3dd97b48a215ece1bd68275f46730068269dc..973bbafb2429956169a6d19ebb91c280c187d36b 100644
+--- a/components/layout/fragment_tree/box_fragment.rs
++++ b/components/layout/fragment_tree/box_fragment.rs
+@@ -37,6 +37,7 @@ use crate::geom::{
+     AuOrAuto, LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
+     PhysicalSize, SyncPhysicalRectAu,
+ };
++use crate::motion::ContainingBoxes;
+ use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
+ use crate::table::SpecificTableGridInfo;
+ use crate::taffy::SpecificTaffyGridInfo;
+@@ -876,9 +877,20 @@ impl<'a> BoxFragmentWithStyle<'a> {
+         }
+     }
+ 
++    /// The boxes that an `offset-path` can refer to in the containing block
++    /// that this fragment establishes.
++    pub(crate) fn containing_boxes(&self) -> ContainingBoxes {
++        ContainingBoxes {
++            size: self.content_rect().size,
++            padding: self.padding(),
++            border: self.border(),
++            border_radius: self.border_radius(),
++        }
++    }
++
+     pub(crate) fn scrollable_overflow_for_parent(
+         &self,
+-        containing_size: PhysicalSize<Au>,
++        containing_boxes: &ContainingBoxes,
+     ) -> PhysicalRect<Au> {
+         let style = self.style();
+         let mut overflow = self.border_rect();
+@@ -914,7 +926,7 @@ impl<'a> BoxFragmentWithStyle<'a> {
+         //
+         // TODO(stevennovaryo): We are supposed to handle perspective transform and 3d
+         // contexts, but it is yet to happen.
+-        self.calculate_transform_matrix(&self.border_rect(), containing_size)
++        self.calculate_transform_matrix(&self.border_rect(), containing_boxes)
+             .and_then(|transform| {
+                 transform.outer_transformed_rect(&overflow.to_webrender().to_rect())
+             })
+@@ -979,12 +991,13 @@ impl<'a> BoxFragmentWithStyle<'a> {
+         // overflow together, but from the specification it seems that if the border
+         // box of an item is in the "wholly unreachable scrollable overflow region", but
+         // its scrollable overflow is not, it should also be excluded.
++        let boxes = self.containing_boxes();
+         let mut scrollable_overflow =
+             self.children
+                 .iter()
+                 .fold(physical_padding_rect, |acc, child| {
+                     let scrollable_overflow_from_child = child
+-                        .scrollable_overflow_for_parent(content_rect.size)
++                        .scrollable_overflow_for_parent(&boxes)
+                         .translate(content_origin);
+ 
+                     // Note that this doesn't just exclude the wholly unreachable
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+index 69a9f211472a607d183e63c7d185a4d7478730df..160a3d7fbf1476a2a426a58925fe76ca4c27ce45 100644
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -34,6 +34,7 @@ use crate::geom::{
+     LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize,
+ };
+ use crate::layout_impl::LayoutThread;
++use crate::motion::ContainingBoxes;
+ 
+ #[derive(Clone, MallocSizeOf)]
+ pub(crate) enum Fragment {
+@@ -232,7 +233,11 @@ impl Fragment {
+ 
+     pub(crate) fn scrolling_area(&self, layout_thread: &LayoutThread) -> PhysicalRect<Au> {
+         self.retrieve_box_fragment().map_or_else(
+-            || self.scrollable_overflow_for_parent(PhysicalSize::zero()),
++            || {
++                self.scrollable_overflow_for_parent(&ContainingBoxes::from_size(
++                    PhysicalSize::zero(),
++                ))
++            },
+             |box_fragment| {
+                 box_fragment.offset_by_cumulative_content_offset(
+                     &box_fragment.with_style().scrollable_overflow(),
+@@ -260,15 +265,15 @@ impl Fragment {
+ 
+     pub(crate) fn scrollable_overflow_for_parent(
+         &self,
+-        containing_size: PhysicalSize<Au>,
++        containing_boxes: &ContainingBoxes,
+     ) -> PhysicalRect<Au> {
+         match self {
+             Fragment::LayoutRoot(layout_root) => layout_root
+                 .inner()
+-                .scrollable_overflow_for_parent(containing_size),
++                .scrollable_overflow_for_parent(containing_boxes),
+             Fragment::Box(fragment) | Fragment::Float(fragment) => fragment
+                 .with_style()
+-                .scrollable_overflow_for_parent(containing_size),
++                .scrollable_overflow_for_parent(containing_boxes),
+             Fragment::Positioning(fragment) => fragment.scrollable_overflow_for_parent(),
+             Fragment::Text(fragment) => fragment.scrollable_overflow_for_parent(),
+             Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
+diff --git a/components/layout/fragment_tree/fragment_tree.rs b/components/layout/fragment_tree/fragment_tree.rs
+index fc88a3d508308cb3cbc91791689285f47265aa9b..e7aeba3ced1ab9d741a600238437f24792026a50 100644
+--- a/components/layout/fragment_tree/fragment_tree.rs
++++ b/components/layout/fragment_tree/fragment_tree.rs
+@@ -14,6 +14,7 @@ use style::computed_values::position::T as Position;
+ use super::{BoxFragment, Fragment};
+ use crate::fragment_tree::FragmentFlags;
+ use crate::geom::PhysicalRect;
++use crate::motion::ContainingBoxes;
+ 
+ #[derive(MallocSizeOf)]
+ pub struct FragmentTree {
+@@ -112,10 +113,9 @@ impl FragmentTree {
+                         return overflow;
+                     }
+ 
+-                    overflow.union(
+-                        &fragment
+-                            .scrollable_overflow_for_parent(self.initial_containing_block.size),
+-                    )
++                    overflow.union(&fragment.scrollable_overflow_for_parent(
++                        &ContainingBoxes::from_size(self.initial_containing_block.size),
++                    ))
+                 });
+ 
+         // Ensure that scrollable overflow that is unreachable is not included in the final
+diff --git a/components/layout/fragment_tree/positioning_fragment.rs b/components/layout/fragment_tree/positioning_fragment.rs
+index 1f0775295ddb613b87b75e9ba58e3a4018f80408..6ceeddc70be41c9d7716f96093e1e5f927cd68e9 100644
+--- a/components/layout/fragment_tree/positioning_fragment.rs
++++ b/components/layout/fragment_tree/positioning_fragment.rs
+@@ -18,6 +18,7 @@ use crate::SharedStyle;
+ use crate::fragment_tree::debug::PrintableRect;
+ use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
+ use crate::geom::{LogicalSides1D, LogicalVec2, PhysicalRect, PhysicalSize, SyncPhysicalRectAu};
++use crate::motion::ContainingBoxes;
+ 
+ /// Can contain child fragments with relative coordinates, but does not contribute to painting
+ /// itself. [`PositioningFragment`]s may be completely anonymous, or just non-painting Fragments
+@@ -172,7 +173,9 @@ impl PositioningFragment {
+             .fold(PhysicalRect::zero(), |acc, child| {
+                 acc.union(
+                     &child
+-                        .scrollable_overflow_for_parent(self.base.rect().size)
++                        .scrollable_overflow_for_parent(&ContainingBoxes::from_size(
++                            self.base.rect().size,
++                        ))
+                         .translate(self.base.rect().origin.to_vector()),
+                 )
+             })
+diff --git a/components/layout/motion.rs b/components/layout/motion.rs
+index 4b345caec54d99e5e71f4958906400d90f2cfd94..56facc621c3ecdb6f6715a9af7f2ddbe2142ce06 100644
+--- a/components/layout/motion.rs
++++ b/components/layout/motion.rs
+@@ -7,6 +7,7 @@
+ 
+ use app_units::Au;
+ use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg};
++use malloc_size_of_derive::MallocSizeOf;
+ use style::properties::ComputedValues;
+ use style::values::computed::basic_shape::BasicShape;
+ use style::values::computed::motion::OffsetPathFunction;
+@@ -14,9 +15,47 @@ use style::values::computed::{
+     Length, LengthPercentage, OffsetPath, OffsetPosition, Position, PositionOrAuto,
+ };
+ use style::values::generics::motion::RaySize;
++use style::values::specified::motion::CoordBox;
++use webrender_api::BorderRadius;
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutTransform};
+ 
+-use crate::geom::PhysicalRect;
++use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize};
++
++/// The boxes of the element that establishes the containing block. Their
++/// coordinates are relative to its content box, like those of its children.
++#[derive(Clone, Copy, MallocSizeOf)]
++pub(crate) struct ContainingBoxes {
++    pub size: PhysicalSize<Au>,
++    pub padding: PhysicalSides<Au>,
++    pub border: PhysicalSides<Au>,
++    pub border_radius: BorderRadius,
++}
++
++impl ContainingBoxes {
++    /// A containing block without padding or borders.
++    pub(crate) fn from_size(size: PhysicalSize<Au>) -> Self {
++        Self {
++            size,
++            padding: PhysicalSides::zero(),
++            border: PhysicalSides::zero(),
++            border_radius: BorderRadius::zero(),
++        }
++    }
++
++    /// <https://drafts.csswg.org/motion-1/#valdef-offset-path-coord-box>
++    /// Outside SVG, `fill-box` is the content box, and both `stroke-box` and
++    /// `view-box` are the border box.
++    fn reference_box(&self, coord_box: CoordBox) -> PhysicalRect<Au> {
++        let content = PhysicalRect::new(PhysicalPoint::zero(), self.size);
++        match coord_box {
++            CoordBox::ContentBox | CoordBox::FillBox => content,
++            CoordBox::PaddingBox => content.outer_rect(self.padding),
++            CoordBox::BorderBox | CoordBox::StrokeBox | CoordBox::ViewBox => {
++                content.outer_rect(self.padding + self.border)
++            },
++        }
++    }
++}
+ 
+ /// Return the point and the direction of travel along a path, without
+ /// allocating a flattened copy of the curve.
+@@ -236,20 +275,34 @@ fn ray_length(size: LayoutSize, start: LayoutPoint, ray: RaySize, dx: f32, dy: f
+ pub(crate) fn offset_transform(
+     style: &ComputedValues,
+     border: &PhysicalRect<Au>,
+-    containing_size: LayoutSize,
++    containing_boxes: &ContainingBoxes,
+     origin: LayoutPoint,
+ ) -> Option<LayoutTransform> {
+     let style_box = style.get_box();
+-    let OffsetPath::OffsetPath { path, .. } = &style_box.offset_path else {
+-        return None;
++    let (path, coord_box) = match &style_box.offset_path {
++        OffsetPath::OffsetPath { path, coord_box } => (Some(&**path), *coord_box),
++        OffsetPath::CoordBox(coord_box) => (None, *coord_box),
++        OffsetPath::None => return None,
+     };
+-    let (point, tangent) = match &**path {
+-        OffsetPathFunction::Shape(shape) => {
++    let reference_box = containing_boxes.reference_box(coord_box);
++    let containing_size = LayoutSize::new(
++        reference_box.size.width.to_f32_px(),
++        reference_box.size.height.to_f32_px(),
++    );
++    // Resolve the path from the corner of its reference box.
++    let border = &border.translate(-reference_box.origin.to_vector());
++    let (point, tangent) = match path {
++        None => {
++            let bounds = LayoutRect::from_size(containing_size);
++            let path = rectangle_path(bounds, containing_boxes.border_radius)?;
++            sample(&path, &style_box.offset_distance)?
++        },
++        Some(OffsetPathFunction::Shape(shape)) => {
+             let center = starting_position(style.get_offset_position(), border, containing_size);
+             let path = shape_path(shape, containing_size, center, style.effective_zoom.value())?;
+             sample(&path, &style_box.offset_distance)?
+         },
+-        OffsetPathFunction::Ray(ray) => {
++        Some(OffsetPathFunction::Ray(ray)) => {
+             let start = match &ray.position {
+                 PositionOrAuto::Position(position) => resolve_position(position, containing_size),
+                 PositionOrAuto::Auto => {
