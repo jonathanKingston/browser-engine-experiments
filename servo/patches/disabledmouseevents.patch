@@ -1,0 +1,174 @@
+Subject: [PATCH] servo: Stop mouse events at disabled form controls
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index def2ee6c04988b38ed44449e179e0febddf661a1..5df6b3ac250814285cb4b7e03573d8207c99d5ef 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -309,6 +309,9 @@ pub struct Preferences {
+     /// Match `:optional` on inputs to which `required` does not apply, as other browsers do. The
+     /// specification leaves them out.
+     pub compat_optional_inputs_enabled: bool,
++    /// Keep `mousedown`, `mouseup` and `dblclick` from disabled form controls, as other browsers do.
++    /// The specification only covers `click`.
++    pub compat_disabled_control_mouse_events_enabled: bool,
+     pub fonts_default: String,
+     pub fonts_serif: String,
+     pub fonts_sans_serif: String,
+@@ -822,6 +825,7 @@ impl Preferences {
+             compat_radio_reactivation_enabled: true,
+             compat_image_source_error_enabled: true,
+             compat_optional_inputs_enabled: true,
++            compat_disabled_control_mouse_events_enabled: true,
+             fonts_default: String::new(),
+             fonts_default_monospace_size: 13,
+             fonts_default_size: 16,
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index f26e92b9cdb948768f7ed0fc055aec97197d65b0..d221dbac16b7839ba1f19b739aca0282760168ed 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -1505,16 +1505,11 @@ impl DocumentEventHandler {
+             }
+         }
+ 
+-        // https://w3c.github.io/uievents/#hit-test
+-        // <https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls:-the-disabled-attribute>
+-        // > A form control that is disabled must prevent any click events that are queued on the
+-        // > user interaction task source from being dispatched on the element.
+-        if element
++        // Pointer events are still dispatched at a disabled form control. `Event::dispatch` drops
++        // the mouse events that must not reach it, so only the default actions need this check.
++        let is_disabled_form_control = element
+             .downcast::<HTMLElement>()
+-            .is_some_and(|html_element| html_element.is_form_element_disabled(cx.no_gc()))
+-        {
+-            return;
+-        }
++            .is_some_and(|html_element| html_element.is_form_element_disabled(cx.no_gc()));
+ 
+         let mouse_event_type = match mouse_button_event.action {
+             embedder_traits::MouseButtonAction::Up => atom!("mouseup"),
+@@ -1659,7 +1654,7 @@ impl DocumentEventHandler {
+ 
+                 // Step 8. If result is true and target is a focusable area
+                 // that is click focusable, then Run the focusing steps at target.
+-                if result {
++                if result && !is_disabled_form_control {
+                     // Note that this differs from the specification, because we are going to look
+                     // for the first inclusive ancestor that is click focusable and then focus it.
+                     // See documentation for [`Node::find_click_focusable_area`].
+@@ -1822,13 +1817,17 @@ impl DocumentEventHandler {
+         };
+         // An earlier handler may have detached, adopted, or disabled the target.
+         if !element.is_connected() ||
+-            !std::ptr::eq(&**element.owner_window_unrooted(cx.no_gc()), &*self.window) ||
+-            element
+-                .downcast::<HTMLElement>()
+-                .is_some_and(|html| html.is_form_element_disabled(cx.no_gc()))
++            !std::ptr::eq(&**element.owner_window_unrooted(cx.no_gc()), &*self.window)
+         {
+             return;
+         }
++        // A disabled form control does not get `click`, but it does get `auxclick`.
++        let is_disabled_form_control = element
++            .downcast::<HTMLElement>()
++            .is_some_and(|html| html.is_form_element_disabled(cx.no_gc()));
++        if is_disabled_form_control && event.button == MouseButton::Primary {
++            return;
++        }
+ 
+         let mut dispatch_click = |event_name: Atom, click_count: usize| {
+             let click = self.activation_event(
+@@ -1898,7 +1897,8 @@ impl DocumentEventHandler {
+             MouseButton::Other(..) => {
+                 let event_flags = dispatch_click(Atom::from("auxclick"), click_count);
+                 if !event_flags.intersects(EventFlags::Canceled | EventFlags::Handled) &&
+-                    event.button == MouseButton::Auxiliary
++                    event.button == MouseButton::Auxiliary &&
++                    !is_disabled_form_control
+                 {
+                     self.maybe_activate_link_due_to_auxiliary_click(cx, element.upcast());
+                 }
+diff --git a/components/script/dom/event/event.rs b/components/script/dom/event/event.rs
+index b709e7f7e1aaa6c32e2a7a076751a1df0804d7ef..f79f98aea9c5ee376d420eb8f3272370b6972785 100644
+--- a/components/script/dom/event/event.rs
++++ b/components/script/dom/event/event.rs
+@@ -46,6 +46,7 @@ use crate::dom::element::Element;
+ use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
+ use crate::dom::globalscope::GlobalScope;
+ use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
++use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::html::htmlslotelement::HTMLSlotElement;
+ use crate::dom::mouseevent::MouseEvent;
+ use crate::dom::node::virtualmethods::vtable_for;
+@@ -329,6 +330,11 @@ impl Event {
+         legacy_target_override: bool,
+         legacy_output_did_listeners_throw: Option<&Cell<bool>>,
+     ) -> bool {
++        let stops_at_disabled_controls = self.stops_at_disabled_controls();
++        if stops_at_disabled_controls && is_disabled_form_control(cx, target) {
++            return true;
++        }
++
+         // From <https://html.spec.whatwg.org/multipage/#user-activation-processing-model>:
+         // > When a user interaction causes firing of an activation triggering
+         // > input event in a Document document, the user agent must perform
+@@ -454,6 +460,10 @@ impl Event {
+ 
+             // Step 6.9. While parent is non-null:
+             while let Some(parent) = parent_or_none.clone() {
++                if stops_at_disabled_controls && is_disabled_form_control(cx, &parent) {
++                    break;
++                }
++
+                 // Step 6.9.1. If slottable is non-null:
+                 if slottable.is_some() {
+                     // Step 6.9.1.1. Assert: parent is a slot.
+@@ -792,6 +802,23 @@ impl Event {
+         !self.DefaultPrevented()
+     }
+ 
++    /// Whether this event is neither fired at a disabled form control nor passed on by one.
++    ///
++    /// <https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls:-the-disabled-attribute>
++    /// only covers click events. Other browsers treat these mouse events the same way, but still
++    /// dispatch pointer events, `mousemove`, `auxclick` and `contextmenu`.
++    fn stops_at_disabled_controls(&self) -> bool {
++        self.is_trusted.get() &&
++            self.is::<MouseEvent>() &&
++            match &*self.type_() {
++                "click" => true,
++                "mousedown" | "mouseup" | "dblclick" => {
++                    pref!(compat_disabled_control_mouse_events_enabled)
++                },
++                _ => false,
++            }
++    }
++
+     #[inline]
+     pub(crate) fn dispatching(&self) -> bool {
+         self.has_flag(EventFlags::Dispatch)
+@@ -1376,6 +1403,12 @@ impl TaskOnce for SimpleEventTask {
+     }
+ }
+ 
++fn is_disabled_form_control(cx: &JSContext, target: &EventTarget) -> bool {
++    target
++        .downcast::<HTMLElement>()
++        .is_some_and(|element| element.is_form_element_disabled(cx.no_gc()))
++}
++
+ /// <https://dom.spec.whatwg.org/#concept-event-listener-invoke>
+ fn invoke(
+     cx: &mut JSContext,
+diff --git a/resources/resource_protocol/preferences.html b/resources/resource_protocol/preferences.html
+index afa0321ba2b4cbea9e3d255a65864868ea6063ae..50ab413b44b4c529997232a99a4a2182d541b29b 100644
+--- a/resources/resource_protocol/preferences.html
++++ b/resources/resource_protocol/preferences.html
+@@ -78,6 +78,7 @@
+               "compat_radio_reactivation_enabled",
+               "compat_image_source_error_enabled",
+               "compat_optional_inputs_enabled",
++              "compat_disabled_control_mouse_events_enabled",
+           ],
+       };
+ 

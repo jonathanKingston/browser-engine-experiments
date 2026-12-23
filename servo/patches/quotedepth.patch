@@ -1,0 +1,315 @@
+Subject: [PATCH] servo: Track the depth of quotes in document order
+
+diff --git a/components/layout/counters.rs b/components/layout/counters.rs
+index 0bced3c3259d575c58c28c360ea8e22d1c1223ea..6879c44143c18a5912d615c191ed14a5e83d888d 100644
+--- a/components/layout/counters.rs
++++ b/components/layout/counters.rs
+@@ -2,7 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-//! CSS counters follow the flattened tree, including generated content. Resolve
++//! CSS counters and quotes follow the flattened tree, including generated content. Resolve
+ //! them in tree order before independent subtrees start building boxes in parallel.
+ 
+ use std::sync::LazyLock;
+@@ -22,7 +22,7 @@ use style::values::computed::{Contain, Content, ContentItem};
+ use web_atoms::local_name;
+ 
+ use crate::counter_style::{MAX_COUNTER_BYTES, counter_text};
+-use crate::dom_traversal::NodeAndStyleInfo;
++use crate::dom_traversal::{NodeAndStyleInfo, quotation_mark};
+ use crate::lists::marker_string;
+ use crate::style_ext::ComputedValuesExt;
+ 
+@@ -93,6 +93,18 @@ impl CounterValues {
+     }
+ }
+ 
++/// Whether this `content` item is a counter or a quotation mark, whose text depends on
++/// the boxes that precede it.
++fn depends_on_preceding_boxes(item: &ContentItem) -> bool {
++    matches!(
++        item,
++        ContentItem::Counter(..) |
++            ContentItem::Counters(..) |
++            ContentItem::OpenQuote |
++            ContentItem::CloseQuote
++    )
++}
++
+ /// Check only styles already computed by the parallel style traversal.
+ /// Markers are lazy, so their presence depends on the originating display.
+ pub(crate) fn uses_counters(styles: &ElementStyles, custom_marker: impl Fn() -> bool) -> bool {
+@@ -117,10 +129,22 @@ pub(crate) fn uses_counters(styles: &ElementStyles, custom_marker: impl Fn() ->
+         let Content::Items(items) = &style.get_counters().content else {
+             return false;
+         };
+-        items
+-            .items
+-            .iter()
+-            .any(|item| matches!(item, ContentItem::Counter(..) | ContentItem::Counters(..)))
++        items.items.iter().any(depends_on_preceding_boxes)
++    })
++}
++
++fn changes_quote_depth(content: &Content) -> bool {
++    let Content::Items(items) = content else {
++        return false;
++    };
++    items.items.iter().any(|item| {
++        matches!(
++            item,
++            ContentItem::OpenQuote |
++                ContentItem::CloseQuote |
++                ContentItem::NoOpenQuote |
++                ContentItem::NoCloseQuote
++        )
+     })
+ }
+ 
+@@ -133,7 +157,8 @@ pub(crate) fn affects_counters(styles: &ElementStyles) -> bool {
+             (!display.is_none() &&
+                 !(counters.counter_reset.is_empty() &&
+                     counters.counter_increment.is_empty() &&
+-                    counters.counter_set.is_empty()))
++                    counters.counter_set.is_empty() &&
++                    !changes_quote_depth(&counters.content)))
+     };
+     styles.get_primary().is_some_and(|style| affects(style)) ||
+         styles
+@@ -204,6 +229,8 @@ struct CounterState {
+     box_index: usize,
+     automatic: Vec<ReversedStart>,
+     initial: std::vec::IntoIter<i32>,
++    /// <https://drafts.csswg.org/css-content/#quotation-depth>
++    quote_depth: usize,
+ }
+ 
+ impl CounterState {
+@@ -335,6 +362,21 @@ impl CounterState {
+                         }
+                         text.push(result);
+                     },
++                    ContentItem::OpenQuote => {
++                        text.push(quotation_mark(context, info, self.quote_depth, true));
++                        self.quote_depth += 1;
++                    },
++                    ContentItem::NoOpenQuote => self.quote_depth += 1,
++                    // Without an open quote to close, there is no quotation mark.
++                    ContentItem::CloseQuote => text.push(if self.quote_depth > 0 {
++                        self.quote_depth -= 1;
++                        quotation_mark(context, info, self.quote_depth, false)
++                    } else {
++                        String::new()
++                    }),
++                    ContentItem::NoCloseQuote => {
++                        self.quote_depth = self.quote_depth.saturating_sub(1)
++                    },
+                     _ => {},
+                 }
+             }
+@@ -463,13 +505,11 @@ impl CounterPass<'_> {
+         // Children of display: contents (including slots) participate in
+         // their enclosing box's scope, just like the adjacent siblings.
+         let establishes_scope = !display.is_contents();
++        let quote_depth = self.state.quote_depth;
+         let depth = depth + usize::from(establishes_scope);
+-        let boundary =
+-            if establishes_scope && style.effective_containment().contains(Contain::STYLE) {
+-                depth
+-            } else {
+-                boundary
+-            };
++        let contains_style =
++            establishes_scope && style.effective_containment().contains(Contain::STYLE);
++        let boundary = if contains_style { depth } else { boundary };
+         let mut changed = display.is_list_item() && self.marker(node, depth, boundary);
+         changed |= self.pseudo(node, PseudoElement::Before, depth, boundary);
+         let mut descendants = false;
+@@ -480,6 +520,10 @@ impl CounterPass<'_> {
+         if establishes_scope {
+             self.state.unwind(mark);
+         }
++        // Quotes inside of style containment don't affect the depth outside of it.
++        if contains_style {
++            self.state.quote_depth = quote_depth;
++        }
+         if owns_list {
+             self.state.stacks.get_mut(&*LIST_ITEM).unwrap().pop();
+         }
+diff --git a/components/layout/dom_traversal.rs b/components/layout/dom_traversal.rs
+index bd47975f66a9568364402efe46d3054f4684ca98..81bef86754d4162c7ff1c9db508bfcf64ab768d8 100644
+--- a/components/layout/dom_traversal.rs
++++ b/components/layout/dom_traversal.rs
+@@ -11,6 +11,7 @@ use layout_api::{
+ };
+ use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
+ use servo_arc::Arc as ServoArc;
++use style::context::SharedStyleContext;
+ use style::dom::NodeInfo;
+ use style::properties::ComputedValues;
+ use style::selector_parser::PseudoElement;
+@@ -411,14 +412,45 @@ impl NonReplacedContents {
+     }
+ }
+ 
+-fn get_quote_from_pair<I, S>(item: &ContentItem<I>, opening: &S, closing: &S) -> String
+-where
+-    S: ToString + ?Sized,
+-{
+-    match item {
+-        ContentItem::OpenQuote => opening.to_string(),
+-        ContentItem::CloseQuote => closing.to_string(),
+-        _ => unreachable!("Got an unexpected ContentItem type when processing quotes."),
++/// The quotation mark for an `open-quote` or `close-quote`, nested in `depth` other quotes.
++/// <https://drafts.csswg.org/css-content/#quotes-property>
++pub(crate) fn quotation_mark(
++    context: &SharedStyleContext,
++    info: &NodeAndStyleInfo,
++    depth: usize,
++    is_opening: bool,
++) -> String {
++    let choose = |opening: &dyn ToString, closing: &dyn ToString| {
++        if is_opening {
++            opening.to_string()
++        } else {
++            closing.to_string()
++        }
++    };
++    match &info.style.get_list().quotes {
++        // The last pair is repeated for any deeper quotes.
++        Quotes::QuoteList(quote_list) => quote_list
++            .0
++            .get(depth)
++            .or(quote_list.0.last())
++            .map(|quote_pair| choose(&&*quote_pair.opening, &&*quote_pair.closing))
++            .unwrap_or_default(),
++        // <https://drafts.csswg.org/css-content/#valdef-quotes-auto>
++        // > A typographically appropriate quotation mark system is automatically chosen
++        // > by the UA based on the content language of the parent (or, if there is no
++        // > parent, of the element itself).
++        //
++        // Note that "parent" is a bit ambiguous, here we use the parent of the ultimate
++        // originating element. See <https://github.com/w3c/csswg-drafts/issues/14944>.
++        Quotes::Auto => {
++            let parent_style = info.node.parent_element_style(context);
++            let lang = parent_style.as_ref().unwrap_or(&info.style).get__x_lang();
++            let quotes = quotes_for_lang(lang.0.as_ref(), depth);
++            choose(&quotes.opening, &quotes.closing)
++        },
++        Quotes::MatchParent => {
++            todo!("Disabled behind layout.css.quotes.match-parent.enabled")
++        },
+     }
+ }
+ 
+@@ -427,78 +459,37 @@ pub(crate) fn generate_pseudo_element_content(
+     pseudo_element_info: &NodeAndStyleInfo,
+     context: &LayoutContext,
+ ) -> Vec<PseudoElementContentItem> {
+-    let mut counters = context.counter_values.get(pseudo_element_info.node).iter();
++    let mut generated_text = context.counter_values.get(pseudo_element_info.node).iter();
+     match &pseudo_element_info.style.get_counters().content {
+-        Content::Items(items) => {
+-            items
+-                .items
+-                .iter()
+-                .filter_map(|item| {
+-                    match item {
+-                        ContentItem::String(s) => {
+-                            Some(PseudoElementContentItem::Text(s.to_string()))
+-                        },
+-                        ContentItem::Image(image) => {
+-                            ReplacedContents::from_image(pseudo_element_info.node, context, image)
+-                                .map(PseudoElementContentItem::Replaced)
+-                        },
+-                        ContentItem::OpenQuote | ContentItem::CloseQuote => {
+-                            // TODO(xiaochengh): calculate quote depth
+-                            let maybe_quote = match &pseudo_element_info.style.get_list().quotes {
+-                                Quotes::QuoteList(quote_list) => {
+-                                    quote_list.0.first().map(|quote_pair| {
+-                                        get_quote_from_pair(
+-                                            item,
+-                                            &*quote_pair.opening,
+-                                            &*quote_pair.closing,
+-                                        )
+-                                    })
+-                                },
+-                                // <https://drafts.csswg.org/css-content/#valdef-quotes-auto>
+-                                // > A typographically appropriate quotation mark system is automatically chosen
+-                                // > by the UA based on the content language of the parent (or, if there is no
+-                                // > parent, of the element itself).
+-                                //
+-                                // Note that "parent" is a bit ambiguous, here we use the parent of the ultimate
+-                                // originating element. See <https://github.com/w3c/csswg-drafts/issues/14944>.
+-                                Quotes::Auto => {
+-                                    let parent_style = pseudo_element_info
+-                                        .node
+-                                        .parent_element_style(&context.style_context);
+-                                    let lang = parent_style
+-                                        .as_ref()
+-                                        .unwrap_or(&pseudo_element_info.style)
+-                                        .get__x_lang();
+-                                    let quotes = quotes_for_lang(lang.0.as_ref(), 0);
+-                                    Some(get_quote_from_pair(
+-                                        item,
+-                                        &quotes.opening,
+-                                        &quotes.closing,
+-                                    ))
+-                                },
+-                                Quotes::MatchParent => {
+-                                    todo!("Disabled behind layout.css.quotes.match-parent.enabled")
+-                                },
+-                            };
+-                            maybe_quote.map(PseudoElementContentItem::Text)
+-                        },
+-                        ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
+-                            let text = counters.next().cloned().unwrap_or_else(|| {
+-                                counter_text(
+-                                    &context.style_context,
+-                                    pseudo_element_info,
+-                                    style,
+-                                    0,
+-                                    false,
+-                                )
+-                            });
+-                            Some(PseudoElementContentItem::Text(text))
+-                        },
+-                        ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
+-                    }
+-                })
+-                .collect()
+-        },
++        Content::Items(items) => items
++            .items
++            .iter()
++            .filter_map(|item| match item {
++                ContentItem::String(s) => Some(PseudoElementContentItem::Text(s.to_string())),
++                ContentItem::Image(image) => {
++                    ReplacedContents::from_image(pseudo_element_info.node, context, image)
++                        .map(PseudoElementContentItem::Replaced)
++                },
++                ContentItem::OpenQuote | ContentItem::CloseQuote => {
++                    let text = generated_text.next().cloned().unwrap_or_else(|| {
++                        quotation_mark(
++                            &context.style_context,
++                            pseudo_element_info,
++                            0,
++                            matches!(item, ContentItem::OpenQuote),
++                        )
++                    });
++                    (!text.is_empty()).then_some(PseudoElementContentItem::Text(text))
++                },
++                ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
++                    let text = generated_text.next().cloned().unwrap_or_else(|| {
++                        counter_text(&context.style_context, pseudo_element_info, style, 0, false)
++                    });
++                    Some(PseudoElementContentItem::Text(text))
++                },
++                ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
++            })
++            .collect(),
+         Content::Normal | Content::None => unreachable!(),
+     }
+ }
