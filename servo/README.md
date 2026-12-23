@@ -1760,6 +1760,8 @@ Use `python3 scripts/servo_full.py --changes "$stage"` for every changed URL and
 
 That workflow also runs daily, so that the page can show the newest stable and nightly runs on wpt.fyi. `python3 scripts/servo_latest.py` counts them on the same URLs and writes `latest.json` beside the page. The charts, scores and comparisons don't use it. They keep the runs in [browsers.json](results/browsers.json).
 
+The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
+
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.

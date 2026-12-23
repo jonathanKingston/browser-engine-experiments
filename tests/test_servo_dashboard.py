@@ -28,7 +28,7 @@ class DashboardTests(unittest.TestCase):
     def test_top_areas_break_ties_by_name(self):
         results = {f"css/{name}/test.html": "PASS" for name in "fedcba"}
         results["css/e/other.html"] = "PASS"
-        groups = dict.fromkeys(("priority", "broader", "firefox_safari", "two", "three", "any", "every"), set())
+        groups = dict.fromkeys(("priority", "broader", "nightlies", "firefox_safari", "two", "three", "any", "every"), set())
         browsers = dict.fromkeys(PRODUCTS, set())
         summary, _ = run_summary("current", results, browsers, groups, previous=set())
         self.assertEqual(summary["areas"], [["css/e", 2], ["css/a", 1], ["css/b", 1], ["css/c", 1]])
@@ -92,6 +92,9 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(sum(row["urls"] for row in data["combinations"]
                              if {"chrome", "safari"} <= set(row["browsers"])), totals["priority"])
         self.assertEqual(totals["firefox_safari"], 94029)
+        self.assertEqual([run["product"] for run in data["nightlies"]], ["chrome", "safari"])
+        for run in [data["nightly"], *data["runs"], data["estimate"], data["waiting"]]:
+            self.assertLessEqual(run["nightlies"], min(run["passed"], totals["nightlies"]))
         for run in [data["nightly"], *data["runs"]]:
             self.assertGreaterEqual(run["firefox_safari_misses"], run["three_misses"])
             for product in ("firefox", "safari"):

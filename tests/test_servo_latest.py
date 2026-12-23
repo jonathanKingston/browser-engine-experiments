@@ -2,6 +2,7 @@ import contextlib
 import io
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,24 @@ class LatestTests(unittest.TestCase):
         self.assertEqual(runs[0], {"product": "chrome", "channel": "stable", "version": "1", "date": "2026-12-23",
                                    "url": "https://wpt.fyi/results/?run_id=7", "passed": 1, "missing": 1})
         self.assertEqual(len(log.getvalue().splitlines()), 4)
+
+    def test_saved_nightlies_keep_only_urls_that_both_pass(self):
+        inventory = dict.fromkeys(("both", "new", "lost", "chrome-only"), "FAIL")
+        browsers = {"chrome": {"both", "lost"}, "safari": {"both", "lost"}, "firefox": set()}
+        passes = {"chrome": ("both", "new", "chrome-only", "outside"), "safari": ("both", "new", "outside")}
+
+        def newest(product, label):
+            self.assertEqual(label, "experimental")
+            return {"product": product}, {"/" + test: {"s": "P", "c": [0, 0]} for test in passes[product]}
+
+        with (tempfile.TemporaryDirectory() as directory, patch.object(servo_latest, "newest", newest),
+              patch.object(servo_latest, "reference", lambda: (inventory, browsers))):
+            path = Path(directory) / "nightlies.json.xz"
+            servo_latest.save_nightlies(path)
+            self.assertEqual(servo_latest.nightlies({"both", "lost"}, path),
+                             ([{"product": "chrome"}, {"product": "safari"}], {"both", "new"}))
+            with patch.dict(servo_latest.PINS, reference_sha256="other"), self.assertRaises(ValueError):
+                servo_latest.nightlies({"both", "lost"}, path)
 
     def test_covers_every_browser_on_the_page(self):
         self.assertEqual(set(servo_latest.CHANNELS), {*PRODUCTS, "servo"})
