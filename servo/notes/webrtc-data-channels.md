@@ -2,6 +2,8 @@
 
 The stages are `webrtcbackend`, `rtcnegotiation`, `rtcdatachannels`, `rtclocaladdress` and `rtcenable`, in that order. `rtcenable` turns WebRTC on in the experimental configuration that the runs use. It stays off by default. `dom_webrtc_transceiver_enabled` stays off everywhere.
 
+The pending entries `rtccandidate`, `rtctrickle`, `rtciceerror`, `rtciceevent`, `rtcpoolsize`, `rtccertificates` and `rtcsdpchecks` add [small missing attributes and checks](#small-attributes-and-checks).
+
 ## Data channels with a preference
 
 The first three focused pairs run the same 430 WebRTC, media capture and related pages with the standard preferences. All 6 page passes and 135 assertion passes stayed the same at every stage.
@@ -33,7 +35,8 @@ The address could reach a page in these places:
 * The foundation of the candidate. `rtc` uses a CRC-32C of the address, which is easy to reverse. It is now always 1.
 * The origin and connection lines of descriptions. They were already `0.0.0.0`.
 * Remote descriptions and candidates only repeat what the page passed in. An address that a remote name resolves to is not shown.
-* Statistics, `icecandidateerror`, the selected candidate pair and the address attributes of `RTCIceCandidate` do not exist yet. Hide the address there, too, when adding them.
+* The attributes of `RTCIceCandidate`. They are parsed from the string that the page can already read, so `address` is the name for our own candidates.
+* Statistics, `icecandidateerror` and the selected candidate pair do not exist yet. Hide the address there, too, when adding them. `RTCPeerConnectionIceErrorEvent` has an `address`, but Servo does not fire that event.
 
 `local_addresses_are_hidden` in `components/webrtc/tests/peer_connection.rs` checks the first four through a whole connection and a second offer. The tests of the crate pass with a network, with only a loopback interface, and with port 5353 taken. The backend gathers one IPv4 candidate and no IPv6 ones. `rtc` neither hides nor publishes IPv6 addresses, so gathering them needs more work first.
 
@@ -75,6 +78,25 @@ The saved pairs were measured after stage 919. The same pages ran again on [buil
 | `rtcenable` | 426 / 1,463 | 33,876 / 47,237 | 65 | 0 |
 
 The page changes are the same, with 49 gained and the same three lost. Two more assertions are lost. Both check that a plain object can be posted to a service worker, in `MediaStreamTrack-transfer-to-shared-and-service-workers.https.html` and `MediaStreamTrackHandle-transfer-to-shared-and-service-workers.https.html`. The other stages made them pass, but with WebRTC on, the pages get a track and then fail to clean it up, because `stop()` is missing. The harness stops there and never runs that check. 17 pages newly time out and two stop doing so. All lost and newly timed out pages gave the same results in two more runs on both builds. The connection to Chromium and the tests of the crate also pass on that build.
+
+## Small attributes and checks
+
+These seven entries were measured together, on the same 1,463 pages. They gained nine pages and 107 assertions. No page, assertion or status was lost, and the same pages time out.
+
+| Build | Pages | Assertions | Timeouts | Crashes |
+| --- | ---: | ---: | ---: | ---: |
+| `rtcenable` | 426 / 1,463 | 33,876 / 47,236 | 65 | 0 |
+| `rtcsdpchecks` | 435 / 1,463 | 33,983 / 47,236 | 65 | 0 |
+
+The nine pages also passed in a second run. This container has no IPv6, so both sides ran without WPT’s HTTP/3 server. The only `webtransport` pages in the list are eight `idlharness` ones, and they did not change.
+
+* **Candidates.** The parser follows the grammar of RFC 8839 and RFC 6544. If the string does not match, all the parsed attributes are null. Chromium accepts more, such as an `a=` prefix, a priority of 0, TCP without `tcptype`, and `rport` without `raddr`. This only affects the attributes: `addIceCandidate` gets the original string.
+* **Trickle.** `rtc` accepts candidates that follow a description but does not say so. The driver adds `a=ice-options:trickle` to our descriptions and removes it again before `rtc` sees them. Without it, `canTrickleIceCandidates` is false in the remote peer.
+* **Certificates.** The WebIDL has `sequence<object>` until there is an `RTCCertificate`. Any element throws the `TypeError` that the conversion would.
+* **Candidate pool.** `setConfiguration` refuses a new size once `setLocalDescription` has been called, as specified. Chromium 159 allows it when the first call has not finished.
+* **Remote descriptions.** The checks are in the driver because `rtc` accepts these descriptions. Media sections with port 0 do not need `rtcp-mux`.
+
+`rtcsdpchecks` connected to Chromium 159 on the same Linux machine with each browser making the offer and Chromium’s addresses hidden and visible. It also connected when only one side passed on its candidates. Messages of up to 65,535 bytes and 100 ordered messages arrived intact in both directions. The descriptions, the candidates and all their attributes on Servo’s page never contained a local address. The tests of the crate pass with a network and with only a loopback interface.
 
 ## Known gaps
 
