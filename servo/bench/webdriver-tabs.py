@@ -1,10 +1,12 @@
 """Check what pages in separate tabs and sites share, in one process and in several.
 
 WPT runs one page at a time, so few of its pages cover two tabs that were opened separately.
-Run from the repository root with a Servo build, while its source is still checked out at that stage. Each case runs with and without --multiprocess:
+Run from the repository root with a Servo build, while its source is still checked out at that
+stage. Each case runs with and without --multiprocess:
 webdriver-tabs.py .runs/servo-pair/servo/target/release/STAGE --out tabs.json
 
-The script exits with an error if the modes differ or a result is not the expected one.
+The script prints every result that is not the expected one. Failures listed in KNOWN don't count as
+errors, but a known failure that passes does, so that it gets removed from the list.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -565,8 +567,12 @@ def frame_whose_process_ends(browser):
     time.sleep(0.5)
     result["parent goes on"] = browser.js(tab, "localStorage.item1 = 'value'; return localStorage.item1")
     browser.js(tab, "frame.remove()")
-    result["load again"] = browser.js(tab, FRAME_ON, browser.origins[1])
-    result["message again"] = browser.js(tab, ASK, "text", "t")
+    result["load again"] = result["message again"] = "timed out"
+    try:
+        result["load again"] = browser.js(tab, FRAME_ON, browser.origins[1])
+        result["message again"] = browser.js(tab, ASK, "text", "t")
+    except TimeoutError:
+        pass  # Keep what the case found before the tab hung.
     return result
 
 
@@ -713,6 +719,46 @@ def closing_a_busy_tab(browser):
     return result
 
 
+# Failures with a known cause or scope: what each case returns in place of the expected values, and
+# why. Don't add one before repeating it and finding where it comes from.
+NAMED_FRAME = "open() doesn't find a named frame on another site. The unpatched pin does the same."
+KNOWN = {
+    ("database-of-ended-process", "multi"): (
+        {"upgraded": "timed out", "value": None},
+        "The connection of a killed process keeps blocking an upgrade. The unpatched pin does the same."),
+    ("frame-whose-process-ends", "single"): ({"found by name": False}, NAMED_FRAME),
+    ("frame-whose-process-ends", "ipc"): ({"found by name": False}, NAMED_FRAME),
+    ("frame-whose-process-ends", "multi"): (
+        {"found by name": False, "load again": "timed out", "message again": "timed out"},
+        NAMED_FRAME + " A site whose process was killed can't load in a frame again, also on the pin."),
+    **{("popup-on-another-site", mode): (
+        {"closed": [False, "timed out"]},
+        "close() leaves a popup on another site open. The unpatched pin does the same.")
+       for mode in MODES},
+    **{("blob-urls", mode): (
+        {"after closing": "text"},
+        "A blob URL outlives the tab that made it. The unpatched pin does the same.")
+       for mode in MODES},
+}
+# This one depends on timing, so it can't be required to appear.
+KNOWN_PANIC = re.compile(r"UnregisterReporter: 'system-content-\d+' name is unknown \(thread MemoryProfiler, ")
+
+
+def judge(name, mode, outcome):
+    """Return whether an outcome is acceptable, and what to print about it, if anything."""
+    expected = CASES[name][1]
+    result, panics = outcome["result"], outcome["panics"]
+    changes, reason = KNOWN.get((name, mode), ({}, None))
+    unknown = [panic for panic in panics if not KNOWN_PANIC.match(panic)]
+    if reason and result == expected:
+        return False, "a known failure passes now, so remove it from KNOWN"
+    if unknown or result != {**expected, **changes}:
+        return False, f"expected {json.dumps(expected, ensure_ascii=False)}"
+    if reason:
+        return True, f"known: {reason}"
+    return True, "known: the memory profiler panics about a process it has no record of" if panics else None
+
+
 def run_case(binary, mode, port, name, prefs):
     browser = None
     try:
@@ -723,7 +769,7 @@ def run_case(binary, mode, port, name, prefs):
     except Exception as error:
         result = f"{type(error).__name__}: {error}"
     panics = browser.close() if browser else []
-    return {"result": result, "panics": panics} if panics else result
+    return {"result": result, "panics": panics}
 
 
 def main():
@@ -748,14 +794,18 @@ def main():
     with ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(
             lambda run: run_case(binary, run[1], server.server_port, run[0], args.pref), runs))
-    found, wrong = {}, 0
+    found, wrong, known = {}, 0, 0
     for (name, mode), result in zip(runs, results):
         found.setdefault(name, {}).setdefault(mode, []).append(result)
-        if result != CASES[name][1]:
-            wrong += 1
-            print(f"{name} ({mode}): {json.dumps(result, ensure_ascii=False)}\n"
-                  f"  expected {json.dumps(CASES[name][1], ensure_ascii=False)}")
-    print(f"{len(runs) - wrong} of {len(runs)} runs gave the expected result")
+        accepted, message = judge(name, mode, result)
+        if message:
+            wrong += not accepted
+            known += accepted
+            shown = result if result["panics"] else result["result"]
+            print(f"{'known' if accepted else 'WRONG'} {name} ({mode}): "
+                  f"{json.dumps(shown, ensure_ascii=False)}\n  {message}")
+    print(f"{len(runs) - wrong - known} of {len(runs)} runs gave the expected result, "
+          f"{known} failed as known and {wrong} were wrong")
     if args.out:
         args.out.write_text(json.dumps(found, indent=1, ensure_ascii=False) + "\n")
     return bool(wrong)

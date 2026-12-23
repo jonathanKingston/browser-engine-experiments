@@ -28,7 +28,7 @@ The memory profiler panics about five times in each multiprocess run, with `Unre
 
 ## Tabs
 
-[webdriver-tabs.py](../bench/webdriver-tabs.py) drives several tabs and frames over WebDriver, and ends content processes to see what survives. It takes about 15 seconds:
+[webdriver-tabs.py](../bench/webdriver-tabs.py) drives several tabs and frames over WebDriver, and ends content processes to see what survives. It takes under a minute:
 
 ```sh
 python3 servo/bench/webdriver-tabs.py path/to/servo/target/release/servoshell
@@ -42,6 +42,8 @@ Storage, broadcast channels, shared and service workers, locks, cookies, the cli
 | `database-of-ended-process` | An upgrade stays blocked by a connection whose process was killed | Upstream |
 | `frame-whose-process-ends` | Loading the same site in a frame again hangs | Upstream. Nothing tells the constellation that the event loop is gone, so it probably reuses it; this was not confirmed |
 
+The script lists these failures in `KNOWN`, each with its reason, except `device-ids`. It prints them but only exits with an error for anything else that fails, or for a known failure that passes.
+
 Three checks fail in both modes and on the pin, so they are not about processes. A blob URL still loads after the tab that made it closes, `popup.close()` leaves a popup on another site open, and `open("", name)` does not find a named frame on another site.
 
 The pin has no locks, media devices or data channels to compare. Its service worker case fails in both modes.
@@ -50,7 +52,7 @@ The ids still change when Servo restarts, in both modes. The specification asks 
 
 ## Checking a batch
 
-[multiprocess-urls.txt](../bench/multiprocess-urls.txt) has 404 of the pages above. They gave the same results in all four runs of the large sample, and leave out the known differences. Run them twice in each mode:
+[multiprocess-urls.txt](../bench/multiprocess-urls.txt) has 404 of the pages above. They gave the same results in all four runs of the large sample, and leave out the known differences. On the last build of a batch, run them twice in each mode, then run the tab test:
 
 ```sh
 for run in 1 2
@@ -63,9 +65,18 @@ do
   done
 done
 python3 scripts/servo_modes.py --single "$out"/single?.json --multi "$out"/multi?.json
+python3 servo/bench/webdriver-tabs.py "$out/servo/target/release/$stage"
 ```
 
-`$out` and `$wpt` are the directories from [Replay a patch](../README.md#replay-a-patch). Each run took 39 to 43 seconds with four processes, so all four add just under three minutes. The first check found no difference in 3,663 results. The report records the mode, and a run stops if no content process appeared.
+`$out` and `$wpt` are the directories from [Replay a patch](../README.md#replay-a-patch). Each run took 39 to 43 seconds with four processes, so all four add just under three minutes. The first check found no difference in 3,663 results. The report records the mode, and a run fails if no content process appeared. `device-ids` needs `sharedids`, so builds before that stage fail it.
+
+If either script reports a difference:
+
+1. Repeat it. `servo_modes.py` lists a page that varies within a mode apart from one that differs.
+2. Run it on the build before the batch and on the unpatched pin, in both modes, to see where it starts.
+3. Trace the cause. Fix it if it is ours, and note it here if it is upstream.
+
+Don't add a failure to `KNOWN`, or drop a page from the list, without a cause. When a known failure starts to pass, remove it from `KNOWN` and from the table above.
 
 ## What `--force-ipc` shows
 
