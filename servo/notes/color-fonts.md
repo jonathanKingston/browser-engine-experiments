@@ -84,7 +84,7 @@ Painting a page of 7,500 text fragments 200 times took a median of 14.0 seconds 
 | `OffscreenCanvas`, also from `transferControlToOffscreen()` | The font's default |
 | A palette name in the `ctx.font` string | The string is invalid, so it is ignored |
 
-This is what Chromium 159 does. [HTML Canvas 2D Context](https://www.w3.org/TR/2015/REC-2dcontext-20151119/) gives canvas text the initial value of `font-palette`, which is the font's default palette. That is a 2015 copy. The current HTML standard could not be opened from the machine that did this work, so check it before proposing the patch upstream. [CSS Fonts](https://drafts.csswg.org/css-fonts-4/#font-palette-prop) says that the `font` shorthand neither sets nor resets `font-palette`. `compat_canvas_font_palette_enabled` turns the difference off, and then every canvas paints as it did before the patch.
+This is what Chromium 159 does. [HTML](https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm) lists the CSS properties that canvas text sets, and gives all others their initial values. `font-palette` is not on the list, so the specified palette is the font's default. [CSS Fonts](https://drafts.csswg.org/css-fonts-4/#font-palette-prop) says that the `font` shorthand neither sets nor resets `font-palette`. `compat_canvas_font_palette_enabled` turns the difference off, and then every canvas paints as it did before the patch.
 
 ### How it works
 
