@@ -1,0 +1,1 @@
+**Follow the stream in media elements.** An element ends when its stream has nothing left to play, and `play()` starts it again once there is. Streams can’t be preloaded, sought, looped or played at another rate, and their tracks keep their ids and labels. Resetting `playbackRate` on load now fires `ratechange`, for other media too. See [the notes](notes/media-capture.md).

@@ -1,0 +1,296 @@
+diff --git a/components/media/backends/dummy/lib.rs b/components/media/backends/dummy/lib.rs
+index fee07517291ea94daeb6a279a82fe9a3740e0a75..a31b96593fb329489c339774708f03bc65d47633 100644
+--- a/components/media/backends/dummy/lib.rs
++++ b/components/media/backends/dummy/lib.rs
+@@ -305,6 +305,7 @@ pub struct DummyMediaStream {
+     /// The name of the fake capture device. Empty for other sources.
+     label: &'static str,
+     stopped: bool,
++    enabled: bool,
+     width: u32,
+     height: u32,
+     frame_rate: f64,
+@@ -317,6 +318,7 @@ impl DummyMediaStream {
+             ty,
+             label,
+             stopped: false,
++            enabled: true,
+             width: 640,
+             height: 480,
+             frame_rate: 30.,
+@@ -355,6 +357,10 @@ impl MediaStream for DummyMediaStream {
+         self.stopped = true;
+     }
+ 
++    fn set_enabled(&mut self, enabled: bool) {
++        self.enabled = enabled;
++    }
++
+     fn set_settings(&mut self, settings: &Settings) {
+         let number = |property| match settings.get(&property) {
+             Some(Value::Number(value)) => Some(*value),
+diff --git a/components/media/backends/dummy/player.rs b/components/media/backends/dummy/player.rs
+index a8e23c62b39de17dfb26c529490580d8c02f025b..f4f77cf18d07be373c308c5ea9cb7be2d877d631 100644
+--- a/components/media/backends/dummy/player.rs
++++ b/components/media/backends/dummy/player.rs
+@@ -45,6 +45,7 @@ struct Video {
+     width: u32,
+     height: u32,
+     interval: Duration,
++    enabled: bool,
+ }
+ 
+ impl StreamPlayer {
+@@ -208,6 +209,7 @@ impl State {
+             Some(Video {
+                 width: stream.width,
+                 height: stream.height,
++                enabled: stream.enabled,
+                 interval: Duration::try_from_secs_f64(stream.frame_rate.recip())
+                     .unwrap_or(LONGEST_INTERVAL)
+                     .min(LONGEST_INTERVAL),
+@@ -220,11 +222,15 @@ impl State {
+ struct FakeFrame(#[conditional_malloc_size_of] Arc<Vec<u8>>);
+ 
+ impl FakeFrame {
+-    /// A white bar that moves over a green background.
++    /// A white bar that moves over a green background, or black for a disabled track.
+     fn new(video: &Video, frames: usize) -> Self {
+         const BACKGROUND: [u8; 4] = [0, 128, 0, 255];
+         const BAR: [u8; 4] = [255, 255, 255, 255];
++        const BLACK: [u8; 4] = [0, 0, 0, 255];
+         let width = video.width as usize;
++        if !video.enabled {
++            return Self(Arc::new(BLACK.repeat(width * video.height as usize)));
++        }
+         let bar = width / 16;
+         let start = frames * bar % width.max(1);
+         let mut row = BACKGROUND.repeat(width);
+diff --git a/components/media/backends/gstreamer/media_stream.rs b/components/media/backends/gstreamer/media_stream.rs
+index d9d085fd0982f1648f32aa641ce30f7366409cdd..eb7f07e4eecf26cedd32a08c8b4b56300aa51a94 100644
+--- a/components/media/backends/gstreamer/media_stream.rs
++++ b/components/media/backends/gstreamer/media_stream.rs
+@@ -39,6 +39,8 @@ pub struct GStreamerMediaStream {
+     /// The name of the capture device. Empty for other sources.
+     label: String,
+     stopped: bool,
++    /// The element that silences a capture device or makes it black.
++    disabler: Option<gstreamer::Element>,
+ }
+ 
+ impl MediaStream for GStreamerMediaStream {
+@@ -67,6 +69,20 @@ impl MediaStream for GStreamerMediaStream {
+         &self.label
+     }
+ 
++    fn set_enabled(&mut self, enabled: bool) {
++        let Some(disabler) = &self.disabler else {
++            return;
++        };
++        match self.type_ {
++            MediaStreamType::Audio => disabler.set_property("mute", !enabled),
++            MediaStreamType::Video => {
++                let (brightness, saturation) = if enabled { (0., 1.) } else { (-1., 0.) };
++                disabler.set_property("brightness", brightness);
++                disabler.set_property("saturation", saturation);
++            },
++        }
++    }
++
+     fn stop(&mut self) {
+         if std::mem::replace(&mut self.stopped, true) {
+             return;
+@@ -109,6 +125,7 @@ impl GStreamerMediaStream {
+             pipeline: None,
+             label: String::new(),
+             stopped: false,
++            disabler: None,
+         }
+     }
+ 
+@@ -118,12 +135,17 @@ impl GStreamerMediaStream {
+         source: gstreamer::Element,
+         label: String,
+     ) -> MediaStreamId {
+-        let elements = match type_ {
+-            MediaStreamType::Audio => Self::audio_elements(source),
+-            MediaStreamType::Video => Self::video_elements(source),
++        let (mut elements, disabler) = match type_ {
++            MediaStreamType::Audio => (Self::audio_elements(source), "volume"),
++            MediaStreamType::Video => (Self::video_elements(source), "videobalance"),
+         };
++        // Before the last queue, after the media has been converted to a format that the element
++        // supports.
++        let disabler = gstreamer::ElementFactory::make(disabler).build().unwrap();
++        elements.insert(elements.len() - 1, disabler.clone());
+         let mut stream = Self::new(type_, elements);
+         stream.label = label;
++        stream.disabler = Some(disabler);
+         register_stream(Arc::new(Mutex::new(stream)))
+     }
+ 
+@@ -376,6 +398,7 @@ impl MediaSocket for GstreamerMediaSocket {
+ 
+ #[cfg(test)]
+ mod tests {
++    use std::str::FromStr;
+     use std::thread::sleep;
+     use std::time::Duration;
+ 
+@@ -460,4 +483,65 @@ mod tests {
+             unregister_stream(&id);
+         }
+     }
++    #[test]
++    fn disabling_a_capture_stream_silences_it() {
++        gstreamer::init().unwrap();
++        for (type_, factory, format) in [
++            (
++                MediaStreamType::Audio,
++                "audiotestsrc",
++                "audio/x-raw,format=S16LE",
++            ),
++            (
++                MediaStreamType::Video,
++                "videotestsrc",
++                "video/x-raw,format=RGB",
++            ),
++        ] {
++            // The first frame of the default test picture has bright bars.
++            let source = gstreamer::ElementFactory::make(factory).build().unwrap();
++            let id = GStreamerMediaStream::create_capture_from(type_, source, "x".into());
++            let stream = get_stream(&id).unwrap();
++            let mut stream = stream.lock().unwrap();
++            let stream = stream
++                .as_mut_any()
++                .downcast_mut::<GStreamerMediaStream>()
++                .unwrap();
++            let convert = match type_ {
++                MediaStreamType::Audio => "audioconvert",
++                MediaStreamType::Video => "videoconvert",
++            };
++            let convert = gstreamer::ElementFactory::make(convert).build().unwrap();
++            let caps = gstreamer::Caps::from_str(format).unwrap();
++            let sink = gstreamer_app::AppSink::builder()
++                .caps(&caps)
++                .sync(false)
++                .max_buffers(1)
++                .build();
++            let pipeline = gstreamer::Pipeline::new();
++            pipeline
++                .add_many([&convert, sink.upcast_ref::<gstreamer::Element>()])
++                .unwrap();
++            stream.attach_to_pipeline(&pipeline);
++            stream.src_element().link(&convert).unwrap();
++            convert.link(&sink).unwrap();
++            pipeline.set_state(gstreamer::State::Playing).unwrap();
++
++            let is_silent = || {
++                let sample = sink.pull_sample().unwrap();
++                let buffer = sample.buffer().unwrap().map_readable().unwrap();
++                buffer.iter().all(|byte| *byte == 0)
++            };
++            // Media from before a change can still be in the queues.
++            let becomes = |silent| (0..1000).any(|_| is_silent() == silent);
++            assert!(becomes(false));
++            stream.set_enabled(false);
++            assert!(becomes(true));
++            assert!((0..20).all(|_| is_silent()));
++            stream.set_enabled(true);
++            assert!(becomes(false));
++            pipeline.set_state(gstreamer::State::Null).unwrap();
++            unregister_stream(&id);
++        }
++    }
+ }
+diff --git a/components/media/streams/lib.rs b/components/media/streams/lib.rs
+index e0393186a4b078f5e9da9c14a0e76fd8cfc5645e..8312fd4841c1a1154e0916a6310d549f4a647b89 100644
+--- a/components/media/streams/lib.rs
++++ b/components/media/streams/lib.rs
+@@ -33,6 +33,8 @@ pub trait MediaStream: Any + Send {
+     /// The stream remains registered for existing consumers, but must not restart
+     /// its source if another consumer attaches later.
+     fn stop(&mut self) {}
++    /// Provide silence or black frames while no track that uses the stream is enabled.
++    fn set_enabled(&mut self, _enabled: bool) {}
+     /// Follow the settings that were chosen from the device's configurations.
+     fn set_settings(&mut self, _settings: &Settings) {}
+     /// Another stream from the same source with settings of its own. `None` if the backend has no
+diff --git a/components/script/dom/media/mediadevices.rs b/components/script/dom/media/mediadevices.rs
+index 86f2cdfd73a089b0725fb67c21dd00022a27889e..1ba78c077fd970c55faba005923fb54f6d9ad24e 100644
+--- a/components/script/dom/media/mediadevices.rs
++++ b/components/script/dom/media/mediadevices.rs
+@@ -30,6 +30,7 @@ use crate::dom::bindings::codegen::Bindings::MediaDeviceInfoBinding::MediaDevice
+ use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::{
+     MediaDevicesMethods, MediaStreamConstraints, MediaTrackSupportedConstraints,
+ };
++use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
+ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
+     PermissionName, PermissionState,
+ };
+@@ -120,6 +121,23 @@ impl MediaDevices {
+             !tracks.iter().any(|other| other.source() == Some(source))
+         {
+             stop_source(source);
++            return;
++        }
++        drop(tracks);
++        if let Some(source) = track.source() {
++            self.update_source_enabled(source);
++        }
++    }
++
++    /// Silence the source, or make it black, unless one of its live tracks is enabled.
++    pub(crate) fn update_source_enabled(&self, source: MediaStreamId) {
++        let enabled = self
++            .capture_tracks
++            .borrow()
++            .iter()
++            .any(|track| track.source() == Some(source) && track.Enabled());
++        if let Some(stream) = get_stream(&source) {
++            stream.lock().unwrap().set_enabled(enabled);
+         }
+     }
+ 
+diff --git a/components/script/dom/media/mediastreamtrack.rs b/components/script/dom/media/mediastreamtrack.rs
+index 957e06d953b2d4b5e38c2c24e849a8ed6b42db89..e65f2f1c5dcb01ea4860a5a01911c60df0b787b7 100644
+--- a/components/script/dom/media/mediastreamtrack.rs
++++ b/components/script/dom/media/mediastreamtrack.rs
+@@ -201,6 +201,15 @@ impl MediaStreamTrack {
+         Ok(())
+     }
+ 
++    fn update_source_enabled(&self) {
++        if self.capture &&
++            let Some(source) = self.source &&
++            let Some(devices) = self.global().as_window().maybe_media_devices()
++        {
++            devices.update_source_enabled(source);
++        }
++    }
++
+     fn set_settings(&self, settings: Settings) {
+         if let Some(stream) = self.source.as_ref().and_then(get_stream) {
+             stream.lock().unwrap().set_settings(&settings);
+@@ -263,8 +272,11 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+ 
+     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-enabled>
+     fn SetEnabled(&self, enabled: bool) {
+-        // TODO: Replace the media of a disabled track with silence or black frames.
+-        self.enabled.set(enabled);
++        // TODO: Replace the media of a disabled track with silence or black frames if its source is
++        // not a capture device, or if an enabled clone shares the source.
++        if self.enabled.replace(enabled) != enabled {
++            self.update_source_enabled();
++        }
+     }
+ 
+     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-muted>
+@@ -322,6 +334,7 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
+             let Some(devices) = global.as_window().maybe_media_devices()
+         {
+             devices.register_capture_track(&clone);
++            clone.update_source_enabled();
+         }
+         clone
+     }
