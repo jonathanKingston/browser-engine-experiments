@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -533,7 +534,7 @@ class Browser:
                 "--headless=new", "--no-sandbox", f"--user-data-dir={self.profile}"]}}
         self.log = open(Path(self.profile) / "log", "w+")
         self.process = subprocess.Popen(command, cwd=cwd, env=env, stdout=self.log,
-                                        stderr=self.log)
+                                        stderr=self.log, start_new_session=True)
         for _ in range(100):
             try:
                 self.command("GET", "/status")
@@ -589,7 +590,8 @@ class Browser:
             self.command("DELETE", self.session)
         except (OSError, RuntimeError, AttributeError):
             pass
-        self.process.kill()
+        # The installed chromedriver can be a wrapper, so stop the processes it started too.
+        os.killpg(self.process.pid, signal.SIGKILL)
         self.process.wait()
         self.log.seek(0)
         panics = [line for line in self.log.read().splitlines() if "panicked" in line]
