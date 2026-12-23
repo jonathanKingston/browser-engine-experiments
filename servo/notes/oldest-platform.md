@@ -62,12 +62,14 @@ Checked and kept:
 
 ## Outcomes
 
-The patches from `webkitgradientline` to `xmlsingleroot` in `servo/pending` work through the oldest unclaimed pages, in order of age. Both builds here use the same Linux setup, and the clean one stops at stage 1210.
+The patches from `webkitgradientline` to `navigationconnection` in `servo/pending` work through the oldest unclaimed pages, in order of age. The last one, `navigationconnection`, ends the batch.
+
+**These numbers were measured on stage 1210.** The entries have since been rebased onto later stages and not measured again, so they have no saved comparison yet. Both builds here use the same Linux setup.
 
 | Pages | Clean series | With the patches | Still failing |
 | --- | ---: | ---: | ---: |
 | Oldest 200 | 17 | 77 | 123 |
-| Oldest 350 | 37 | 127 | 223 |
+| Oldest 350 | 37 | 128 | 222 |
 
 Some pages already pass on the clean series because later stages fixed them after the scored run.
 
@@ -82,7 +84,7 @@ Every page that still fails, by cause:
 | Navigation and history | 7 | 13 | Needs changes to how navigations start, stop or are replayed. #360 and #343 cover this area. |
 | Needs cross-origin isolation | 1 | 10 | `SharedArrayBuffer` waits for opener policy, #335 and #319. |
 | Workers and service workers | 0 | 8 | Needs shared worker clients, preloads or cookie clearing. #331 covers part of it. |
-| XML parser gaps | 3 | 5 | Needs internal DTD subsets, or an XML fragment parser for `innerHTML` in XHTML. |
+| XML parser gaps | 3 | 4 | Needs internal DTD subsets, stricter doctype system identifiers, or character decoding from entities. |
 | Reflected attributes | 4 | 4 | #329 and #311. |
 | WebRTC | 2 | 4 | Covered by the WebRTC pull requests. |
 | Selection inside text fields | 3 | 3 | Expects the page selection to follow a text field. No specification says so. |
@@ -312,7 +314,6 @@ Every page that still fails, by cause:
 - `xhr/responsetext-decoding.htm`
 - `dom/nodes/Element-firstElementChild-entity-xhtml.xhtml`
 - `dom/nodes/Element-firstElementChild-entity.svg`
-- `domparsing/insert_adjacent_html-xhtml.xhtml`
 - `domparsing/DOMParser-parseFromString-xml-doctype.html`
 
 **Reflected attributes**
@@ -435,3 +436,16 @@ Every page that still fails, by cause:
 - `shadow-dom/MouseEvent-prototype-offsetX-offsetY.html`
 
 </details>
+
+### Pages next to the changes
+
+The other lists cover the modules that the patches touch. Of their 13,292 pages, 9,804 pass on the clean build and 9,967 with the patches. These got worse:
+
+| Page | What changed | Cause |
+| --- | --- | --- |
+| `dom/collections/HTMLCollection-supported-property-indices.html` | 1 check | Deleting an index has to fail. `indexeddelete` in #311 does that. |
+| `uievents/mouse/offset_and_page_after_dispatch.tentative.html` | 2 checks | They only passed because `offsetX` was wrong in the same way before and after the event. The page asks for something that CSSOM View doesn't say. |
+| `uievents/interface/keyboard-accesskey-click-event.html` | 1 check | It only passed because `offsetX` was wrong. A click from the keyboard should have offsets of 0, and Servo gives it the position of the element. |
+| `svg/text/reftests/xml-lang-attribute.svg` | Stops passing | It only passed because the clean build draws nothing. SVG text still ignores the language. |
+
+Some other pages differed in one run. Pages with frames and history often vary on the clean build too. `moveBefore-range-iframe-crash.html`, `base-url-javascript-nav.https.window.html` and `print-during-unload.html` still have to be repeated.
