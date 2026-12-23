@@ -1714,6 +1714,35 @@ python3 scripts/servo_drift.py --out .runs/servo-drift --servo REVISION --wpt RE
 
 A resolved patch replaces the merge for its stage. It must apply to the new trees and keep no conflict markers. The series then continues to the next stop. For a stage that is already upstream, compare its saved pair on the new base before dropping it from `pins.json`.
 
+### Rebase in progress
+
+[rebase/target.json](rebase/target.json) names the Servo and WPT revisions that the series is being moved to, and [rebase/patches](rebase/patches) holds the stages resolved against them. `--rebase` uses both in place of `--servo`, `--wpt` and `--resolved`. The drift workflow reports this rebase after the nightly check, with the stage that stops it. Each resolution moves that stop.
+
+To resolve the stop, check out the refreshed series and apply the conflicting stage to the working trees. Use `-stylo.patch` in the Stylo checkout when the stage has one.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift
+python3 scripts/replay_servo.py --series .runs/servo-drift/series --out .runs/servo-new
+git -C .runs/servo-new/servo apply "$PWD/.runs/servo-drift/series/conflict/patches/STAGE.patch"
+```
+
+Edit the files, then save the unstaged changes as the stage's resolved patches. This runs the check again and prints the next stop.
+
+```sh
+python3 scripts/servo_drift.py --rebase --out .runs/servo-drift --save .runs/servo-new
+```
+
+Restore both working trees with `git restore .` before replaying the longer series.
+
+* Read what upstream did to the lines first, with `git -C .runs/servo-drift/servo diff PIN TARGET -- FILE`. Both revisions are already fetched.
+* Resolve the stage and not only its markers. A hunk that merged can still call something upstream changed. Only a build finds those.
+* Where upstream now does part of the stage's job, take upstream's side and shrink the patch. A repository left without changes is saved as a patch with no diff, which drops that file from the stage.
+* Keep what later stages use. `servo_index.py --file` lists them. The count of stages that fail after a conflict should not grow.
+* Format the changed files with the settings in `scripts/check_patch_format.py`.
+* Add an entry to [rebase/notes.md](rebase/notes.md) with what upstream changed, what the resolution does and what to recheck.
+
+Add the `servo-rebase` label to the pull request to build it. The [Servo build workflow](../.github/workflows/servo-build.yml) refreshes the series, builds both sides of the newest comparison it reaches and runs that comparison's saved URLs on the pinned WPT revision. Compare the result with the saved row. A pass the stage no longer gains needs a reason: the first build already passes it because upstream caught up, or the resolution lost it. The saved pairs mostly come from macOS, so judge the two Linux builds against each other.
+
 ## Record full runs
 
 [Local runs](results/full/runs.json) start with the unpatched local `base`. Record new builds in patch order, after testing their separate focused pairs. Use all six shards from the same stage on the same platform. For a fresh series use a separate experiment checkout with an empty `servo/results/full` directory.

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 from replay_servo import CRATES, SOURCES
 from servo_index import label, pairs, patched_files, patched_paths, test_urls, url_index
@@ -22,6 +23,9 @@ CHANGES = {"A": "added", "D": "removed", "M": "changed", "T": "changed"}
 POSITIONS = re.compile(rb"^(index [0-9a-f]+\.\.[0-9a-f]+|@@ -\d+(,\d+)? \+\d+(,\d+)? @@).*$", re.M)
 MARKERS = re.compile(rb"^\+(<<<<<<<|>>>>>>>) ", re.M)
 ROWS = 30
+# A rebase in progress: target.json names the Servo and WPT revisions, and
+# patches holds the stages resolved against them.
+REBASE = DATA / "rebase"
 
 
 def read_patch(file):
@@ -132,7 +136,8 @@ def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patc
     moved, landed when the newer revision already has all of one patch, or
     a conflict. A stage can instead use resolved patches with its file names.
     A conflicting stage is left out. It names an earlier conflict that patched
-    one of its files, which may be the cause.
+    one of its files, which may be the cause. A resolved patch with no diff
+    drops that file from the stage.
     """
     stages = pins["patches"]
     trees = {name: tree(repo, revisions[name]) for name, repo in repos.items()}
@@ -152,6 +157,9 @@ def replay(repos, pins, revisions, work, moved=(), resolved=None, read=read_patc
             if replacement and replacement.exists():
                 entry["result"] = "resolved"
                 raw = replacement.read_bytes()
+                if b"diff --git" not in raw:
+                    entry.setdefault("dropped", []).append(name)
+                    continue
                 merged = None if MARKERS.search(raw) else apply(
                     repo, work / f"{name}.index", raw, trees[name])
                 if merged:
@@ -212,13 +220,42 @@ def write_series(series, repos, pins, revisions, results, read=read_patch):
             for name in entry.get("marked", {}):
                 save(series / "conflict", stage["files"][name], name, entry["marked"])
             break
-        for name, file in stage["files"].items():
+        files = {name: file for name, file in stage["files"].items()
+                 if name not in entry.get("dropped", ())}
+        for name, file in files.items():
             save(series, file, name, entry["trees"])
         trees = entry["trees"]
-        kept.append({**stage, "trees": {**stage["trees"], **trees}})
+        kept.append({**stage, "files": files, "trees": {**stage["trees"], **trees}})
     refreshed = {**pins, **{name: revisions[name] for name in repos}, "patches": kept}
     (series / "pins.json").write_text(json.dumps(refreshed, indent=2) + "\n")
     return len(kept)
+
+
+def save_resolved(checkout, stage, directory, read=read_patch):
+    """Save a replayed checkout's unstaged changes as the stage's resolved patches.
+
+    Each patch keeps the stage's header. A repository without changes gives a
+    patch with no diff.
+    """
+    patches = {}
+    for name in SOURCES.keys() & stage["files"].keys():
+        repo, file = checkout / name, stage["files"][name]
+        with tempfile.TemporaryDirectory() as work:
+            # Stage new and removed files too, without touching the checkout's index.
+            index = Path(work) / "index"
+            shutil.copy2(run(repo, "rev-parse", "--absolute-git-dir").stdout.decode().strip()
+                         + "/index", index)
+            run(repo, "add", "-A", index=index)
+            after = run(repo, "write-tree", index=index).stdout.decode().strip()
+        raw = read(file)
+        body = diff(repo, run(repo, "write-tree").stdout.decode().strip(), after)
+        if MARKERS.search(body):
+            raise ValueError(f"{name} still has conflict markers")
+        patches[Path(file).name] = raw[:raw.index(b"diff --git")] + body
+    directory.mkdir(parents=True, exist_ok=True)
+    for file, raw in patches.items():
+        (directory / file).write_bytes(raw)
+    return sorted(patches)
 
 
 def changed_urls(changes, tests):
@@ -380,8 +417,27 @@ def main():
     parser.add_argument("--wpt", help="WPT revision to compare instead of master")
     parser.add_argument("--resolved", type=Path,
                         help="directory of patches to use in place of a stage's own, by file name")
+    parser.add_argument("--rebase", action="store_true",
+                        help="use the revisions and resolved patches recorded in servo/rebase")
+    parser.add_argument("--save", type=Path, metavar="CHECKOUT",
+                        help="first save a replayed checkout's unstaged changes as the resolved "
+                             "patches of the stage that stopped the last run")
     args = parser.parse_args()
     out = args.out.resolve()
+    if args.rebase:
+        if args.servo or args.wpt or args.resolved:
+            parser.error("--rebase takes its revisions and patches from servo/rebase")
+        target = json.loads((REBASE / "target.json").read_text())
+        args.servo, args.wpt, args.resolved = target["servo"], target["wpt"], REBASE / "patches"
+    if args.save:
+        if not args.resolved:
+            parser.error("--save needs --rebase or --resolved")
+        if not (out / "drift.json").exists():
+            parser.error("--save needs the report of an earlier run in --out")
+        kept = json.loads((out / "drift.json").read_text())["series"]["stages"]
+        stage = PINS["patches"][kept]
+        saved = save_resolved(args.save.resolve(), stage, args.resolved.resolve())
+        print(f"Saved {', '.join(saved)} for {stage['name']}.\n")
     revisions = {name: getattr(args, name) or upstream(SOURCES.get(name, WPT), branch)
                  for name, branch in BRANCHES.items()}
     report, affected = survey(out, revisions, args.resolved and args.resolved.resolve())

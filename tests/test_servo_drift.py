@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from replay_servo import CRATES, prepare
 from servo_drift import (
     changed, changed_urls, expectation_changes, fetch, locked, materialize, render, replay,
-    saved_rows, toolchain, write_series,
+    save_resolved, saved_rows, toolchain, write_series,
 )
 from setup import git
 
@@ -179,6 +179,45 @@ class DriftTests(unittest.TestCase):
         self.assertIn(b"\n-theirs\n+ours\n", same)
         # A failed resolution has no merge to save.
         self.assertFalse((self.series / "conflict").exists())
+
+    def test_saved_checkout_changes_become_resolved_patches(self):
+        # The source checkout stands in for a replayed one, on the upstream revision.
+        servo, resolved = self.sources / "servo", self.directory / "resolved"
+        stage = self.pins["patches"][2]
+        (servo / "clash").write_text(edited(2, "<<<<<<< 0"))
+        with self.assertRaisesRegex(ValueError, "servo still has conflict markers"):
+            save_resolved(self.sources, stage, resolved, self.patches.__getitem__)
+        self.assertFalse(resolved.exists())
+        (servo / "clash").write_text(edited(2, "resolved", edited(11, "theirs").splitlines(True)))
+        (servo / "extra").write_text("new\n")
+        saved = save_resolved(self.sources, stage, resolved, self.patches.__getitem__)
+        self.assertEqual(saved, ["both-stylo.patch", "both.patch"])
+        # The checkout keeps its index, so the changes stay unstaged.
+        self.assertEqual(git(servo, "status", "--short"), "M clash\n?? extra")
+        both = (resolved / "both.patch").read_bytes()
+        self.assertTrue(both.startswith(b"Subject: [PATCH] servo: both\n\ndiff --git a/clash"))
+        self.assertIn(b"\n+resolved\n", both)
+        self.assertIn(b"diff --git a/extra b/extra\nnew file mode", both)
+        self.assertEqual((resolved / "both-stylo.patch").read_bytes(),
+                         b"Subject: [PATCH] stylo: both\n\n")
+
+        # A patch with no diff drops that file from the stage.
+        results = self.replay(self.head, resolved=resolved)
+        self.assertEqual(self.outcomes(results)[2:4], [
+            {"name": "both", "result": "resolved", "dropped": ["stylo"]},
+            {"name": "same", "result": "conflict", "files": ["servo:clash"]},
+        ])
+        kept, pins = self.write_series(self.head, results)
+        self.assertEqual(kept, 3)
+        self.assertEqual(pins["patches"][2]["files"], {"servo": "patches/both.patch"})
+        self.assertEqual(pins["patches"][2]["trees"]["stylo"],
+                         git(self.repos["stylo"], "rev-parse", self.head["stylo"] + "^{tree}"))
+        self.assertFalse((self.series / "patches/both-stylo.patch").exists())
+        out = self.directory / "replayed"
+        out.mkdir()
+        self.assertEqual(prepare(out, self.sources, pins=pins, data=self.series), "both")
+        self.assertEqual((out / "servo/extra").read_text(), "new\n")
+        self.assertEqual((out / "stylo/style").read_text(), "old\n")
 
     def test_moved_crate_blocks_its_stages(self):
         last = self.pins["patches"][-1]
