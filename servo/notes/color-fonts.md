@@ -10,6 +10,7 @@ A layered color font describes each glyph as a stack of ordinary outlines, one c
 | `fonttech` | Accepts `tech()` in `@font-face` and answers `@supports font-tech()` |
 | `palettemix` | Parses, computes and paints `palette-mix()` |
 | `palettemixanim` | Animates `font-palette` smoothly, through a `palette-mix()` |
+| `canvasfontpalette` | Uses the palette in canvas text. See [below](#canvas-text) |
 
 ## How it works
 
@@ -45,8 +46,8 @@ Gecko keeps its own `FontPalette` type and discrete animation. The property code
 
 | Kind of font | Page text on Linux | Canvas text |
 |---|---|---|
-| `COLR` version 0 | Yes, new | Yes, as before, but always with the first palette |
-| `COLR` version 1 | Yes, new | Yes, as before, but always with the first palette |
+| `COLR` version 0 | Yes, new | Yes, as before, and palettes with `canvasfontpalette` |
+| `COLR` version 1 | Yes, new | Yes, as before, and palettes with `canvasfontpalette` |
 | Bitmaps (`CBDT`, `sbix`) | Unchanged | Unchanged |
 
 A glyph with both versions uses version 1. `text-stroke` and `background-clip: text` do not work for any text in this build.
@@ -65,7 +66,7 @@ macOS and Windows are not tested. The new code is turned off there, because WebR
 | Build glyphs from display list items | Needs clips in the shape of a glyph, sweep and two-circle gradients, and `src-in` and similar modes, none of which WebRender has | Sharp at every scale, but each glyph would need several offscreen surfaces per frame |
 | Let WebRender's glyph rasterizer paint them | A patched WebRender crate, and a way to send it the palette | The palette would become part of the glyph cache key. Another crate to carry |
 
-`components/fonts/color_glyph_painter.rs` paints with `vello_cpu`, the rasterizer that canvas already uses. It does not use `glifo`, which canvas uses on top of that, because `glifo` ignores palettes and panics on a palette index out of range.
+`components/fonts/color_glyph_painter.rs` paints with `vello_cpu`, the rasterizer that canvas already uses. It does not use `glifo`, which canvas uses on top of that, because `glifo` ignored palettes and panicked on a palette index out of range when this was written. `canvasfontpalette` and `canvaspalette` have since fixed those.
 
 `components/layout/display_list/color_glyph_images.rs` keeps the images. An image is found by font, glyph, size, orientation, palette and, if the glyph uses it, text color. The font includes its variation settings. An image goes away once two display lists in a row do not use it.
 
@@ -178,7 +179,7 @@ The font sanitizer rejects web fonts with a broken `COLR` or `CPAL` table, so th
 
 A layer costs about 6 µs per frame. The limit keeps the worst page at about 0.4 seconds per frame.
 
-Canvas text still has an older bug: an installed font with a palette index out of range panics in the `glifo` crate, and that canvas stays blank. The unpatched build does the same. Canvas text also ignores `globalAlpha` for layered glyphs. Neither is fixed here.
+Before `canvaspalette`, canvas text had an older bug: an installed font with a palette index out of range panicked in the `glifo` crate, and that canvas stayed blank. The unpatched build does the same. Canvas text also ignored `globalAlpha` for layered glyphs, which `canvasglyphalpha` fixes. See [the notes](canvas-color-glyphs.md).
 
 ## Results
 
@@ -258,3 +259,65 @@ In 160 random sequences of 40 changes to rules, styles and paused animations, 40
 ## Not done
 
 * Palettes in canvas text.
+## Canvas text
+
+`canvasfontpalette` draws canvas text with the `font-palette` of the `<canvas>` element, for both versions of `COLR`. It needs `canvasglyphalpha`, and `fonttech`, which brings in `fontpalette` and `colrpaint`.
+
+| Case | Palette |
+| `font-palette` on the canvas, or inherited | That one |
+| `display: none` on a canvas in the document | The canvas's |
+| `font-palette` changes after `ctx.font` is set | The old one, until `ctx.font` is set again. The same string will do |
+| A `@font-palette-values` rule changes | The new colors, from the next `fillText()` or `strokeText()` |
+| `ctx.restore()` | The one saved with the font |
+| The canvas is not in the document | The font's default |
+| `OffscreenCanvas`, also from `transferControlToOffscreen()` | The font's default |
+| A palette name in the `ctx.font` string | The string is invalid, so it is ignored |
+
+This is what Chromium 159 does. [HTML](https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm) lists the CSS properties that canvas text sets, and gives all others their initial values. `font-palette` is not on the list, so the specified palette is the font's default. [CSS Fonts](https://drafts.csswg.org/css-fonts-4/#font-palette-prop) says that the `font` shorthand neither sets nor resets `font-palette`. `compat_canvas_font_palette_enabled` turns the difference off, and then every canvas paints as it did before the patch.
+
+### How it works
+
+`ctx.font` already resolved the style of the canvas element, so the canvas state has the palette. Drawing looks up its colors with the code for page text and sends them with the text to `glifo`, which takes an optional list of colors. The alternative was to give `glifo` a copy of the font with a rewritten `CPAL` table. That keeps a copy of the whole font in the canvas thread for each palette.
+
+`glifo` can cache painted `COLR` glyphs. It does not cache those with a list of colors, because the list is not in its key. Servo does not turn that cache on.
+
+### Speed
+
+400 calls to `fillText()`, each with one layered glyph, in ms:
+
+| Entries in the palette | Before | Default palette | `light` |
+|---:|---:|---:|---:|
+| 3 | 19–20 | 17–19 | 17 |
+| 6,000 | 19–20 | 17–19 | 17 |
+| 20,000 | 19–20 | 17–19 | 17–19 |
+
+Ordinary text takes 2–3 ms with or without the patch. The document keeps the last eight palettes, until a rule or web font changes. Without that, 20,000 entries took 73–75 ms.
+
+In multiprocess mode, which is off by default, every call sends a copy of the palette to another process. The same test then takes 21 ms with the default palette, 99 ms with a palette of 6,000 entries and 324 ms with 20,000. The cost is per call, however long the text is. Text in the default palette sends no colors.
+
+### Checks
+
+[canvas-font-palette.html](../bench/canvas-font-palette.html) has 76 checks. All pass in Chromium and in the patched build.
+
+117 more canvases were compared with Chromium. They cover the table above, strokes, shadows, alpha, `currentColor` layers with gradient and pattern fills, resizing, and drawing before the font loads. 94 match exactly. The rest differ for reasons other than the palette:
+
+* A `fillStyle` or `globalAlpha` with alpha, and `maxWidth`: [older gaps](canvas-color-glyphs.md).
+* A gradient between colors with alpha differs by up to 34 levels of 255. The build without the patch does this too, if the font's default palette has alpha.
+* Chromium ignores `ctx.font` when it gets the string that it already has. After `ctx.restore()`, or once the canvas leaves the document, it therefore keeps the old palette until another string is set. That looks like a side effect of a cache, so it is not copied.
+
+A canvas without a palette paints the same pixels as before. In 1,800 random changes to rules, elements and fonts, each canvas matched a new one in the same state.
+
+The WPT pair runs 4,874 pages: all of `html/canvas` and `css-fonts`, and pages for color fonts, emoji and text. No page result changes in the saved pair, and none was expected to, because WPT has no page for palettes in canvas text. The list ran twice without the patch and four times with it. The saved pair is the last run of each. These pages moved between runs:
+
+| Page | Without | With | Why |
+| `font-feature-settings-descriptor-01.html` | Passed 2 of 2 | Passed 1 of 4 | A race in Servo, explained below |
+| `createImageBitmap-drawImage.html` | Reported its assertions in 2 of 2 | In 0 of 4 | Noise. In 12 more runs of each build, it reported them in 6 without the patch and 9 with it |
+| Three more `createImageBitmap` pages | Each stopped early once | Never | The same |
+| `at-font-face-font-matching.html` | Varies | Varies | Changes on every run, as before |
+
+`font-feature-settings-descriptor-01.html` has two `@font-face` rules with the same URL, and only one sets `font-feature-settings`. Servo keeps one font for both, and the rule that is used first decides its features. The rules are added one at a time once the file has loaded, so a layout in between creates the font from the wrong one. The key of that cache and that loop are the same in unpatched Servo. The page also failed with the same pixels in a build without this entry and `colrpaint`. A page that uses the rules in the other order fails every time, with or without the patch. It is not fixed here.
+
+macOS and Windows are not tested. Nothing in this entry is turned off there.
+
+
+* `palette-mix()` and smooth interpolation of `font-palette`. Stylo does not parse the function.
