@@ -4,6 +4,8 @@ Run from the repository root: webdriver-hangs.py SERVO_CHECKOUT/target/release/S
 
 no-content: a page navigates to a 204 response before its own load event.
 close-race: popups close themselves while the client switches to them.
+dialog: an event handler opens a dialog while a command sends input.
+removed-frame: a page removes an iframe when the client presses the mouse in it.
 """
 import argparse
 import http.client
@@ -23,11 +25,29 @@ PAGE = b"""<!doctype html><script async src=/slow.js></script>
 POPUPS = """const [origin, delay] = arguments;
 const popups = [0, 1, 2, 3].map(i => open(origin + "/popup" + i));
 setTimeout(() => popups.forEach(popup => popup.close()), delay);"""
+ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
+DIALOGS = {"click": ("button", {}), "clear": ("input", {}), "value": ("input", {"text": "a"}),
+           "actions": ("body", {"actions": [
+               {"type": "key", "id": "key", "actions": [{"type": "keyDown", "value": "a"}]}]})}
+CONTROLS = """document.body.innerHTML = "<button>Open</button><input value=1>";
+const show = () => alert("dialog");
+document.querySelector("button").onclick = show;
+document.querySelector("input").onchange = show;
+document.onkeydown = show;"""
+FRAME = b"""<!doctype html><body>Frame<script>
+onmousedown = () => parent.postMessage("remove", "*");
+</script>"""
+ADD_FRAME = """const [url, resolve] = arguments;
+const frame = document.createElement("iframe");
+onmessage = () => frame.remove();
+frame.onload = () => resolve(frame);
+frame.src = url;
+document.body.append(frame);"""
 
 
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = PAGE if self.path == "/page" else b""
+        body = {"/page": PAGE, "/frame": FRAME}.get(self.path, b"")
         if self.path == "/slow.js":
             time.sleep(3)
         elif self.path.startswith("/popup"):
@@ -51,8 +71,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("case", choices=["no-content", "close-race"])
-    parser.add_argument("--rounds", type=int, default=250, help="popup rounds for close-race")
+    parser.add_argument("case", choices=["no-content", "close-race", "dialog", "removed-frame"])
+    parser.add_argument("--rounds", type=int, default=250, help="rounds for close-race and removed-frame")
     args = parser.parse_args()
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
@@ -89,6 +109,37 @@ def main():
                 print("PASS")
                 return 0
             command("POST", session + "/url", {"url": origin + "/"})
+            if args.case == "dialog":
+                for name, (selector, body) in DIALOGS.items():
+                    step = name
+                    command("POST", session + "/execute/sync", {"script": CONTROLS, "args": []})
+                    element = command("POST", session + "/element",
+                                      {"using": "css selector", "value": selector})[1][ELEMENT]
+                    path = "/actions" if name == "actions" else f"/element/{element}/{name}"
+                    command("POST", session + path, body)
+                    step = f"close the dialog from {name}"
+                    status, value = command("POST", session + "/alert/accept", {})
+                    if status != 200:
+                        print(f"FAIL {step}: {value['error']}")
+                        return 1
+                print("PASS")
+                return 0
+            if args.case == "removed-frame":
+                # Another host is another site, so its frame has its own script thread.
+                hosts = ["127.0.0.1", "localhost"]
+                for index in range(args.rounds):
+                    host = hosts[index % len(hosts)]
+                    step = f"round {index}: click in a frame from {host}"
+                    frame = command("POST", session + "/execute/async", {
+                        "script": ADD_FRAME,
+                        "args": [f"http://{host}:{server.server_port}/frame"]})[1]
+                    command("POST", session + "/frame", {"id": frame})
+                    body = command("POST", session + "/element",
+                                   {"using": "css selector", "value": "body"})[1]
+                    command("POST", f"{session}/element/{next(iter(body.values()))}/click", {})
+                    command("POST", session + "/frame", {"id": None})
+                print(f"PASS {args.rounds} rounds")
+                return 0
             main_window = command("GET", session + "/window")[1]
             for index in range(args.rounds):
                 step = f"round {index}: open popups"

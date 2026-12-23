@@ -1,0 +1,1 @@
+**Clear the active flag and boxes of cues that no longer apply.** Unset the flag when a cue or its track is removed, the track is disabled, its source changes or the media is reset. Remove the cue's boxes too, and show active cues again when a hidden track starts showing.
