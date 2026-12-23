@@ -19,11 +19,10 @@ import subprocess
 
 import servo_dashboard
 from servo_age import source
+from servo_dashboard import focus_areas
 from servo_pending import FOCUSED, PENDING, URLS
-from servo_score import DATA, PINS, RESULTS, reference, targets
+from servo_score import DATA, PINS, reference, targets
 from setup import ROOT
-
-SAVED = RESULTS / "interop.json.xz"
 
 
 def save(areas, metadata):
@@ -41,23 +40,7 @@ def save(areas, metadata):
     if missing := used - tests.keys():
         raise ValueError(f"No tests for {', '.join(sorted(missing))}")
     data = {"years": years, "labels": {label: sorted(found) for label, found in sorted(tests.items())}}
-    SAVED.write_bytes(lzma.compress(json.dumps(data, separators=(",", ":")).encode(), preset=9))
-
-
-def load():
-    return json.loads(lzma.decompress(SAVED.read_bytes()))
-
-
-def focus_areas(data):
-    """Merge the years. An area whose tests are all part of a later, wider one has no row of its own."""
-    found = {}
-    for year, areas in data["years"].items():
-        for name, labels, scored in areas.values():
-            key = frozenset(labels)
-            years = found.get(key, (None, []))[1]
-            found[key] = name, years + [int(year)] * scored
-    return [(name, years, set().union(*(data["labels"][label] for label in key)))
-            for key, (name, years) in found.items() if not any(key < other for other in found)]
+    servo_dashboard.INTEROP.write_bytes(lzma.compress(json.dumps(data, separators=(",", ":")).encode(), preset=9))
 
 
 def expected_passes():
@@ -135,7 +118,7 @@ def main():
     for ref in args.claimed:
         for test in claims(ref):
             owners[test].append(ref.removeprefix("origin/"))
-    areas = focus_areas(load())
+    areas = focus_areas()
     files = None
     if args.wpt:
         files = set(git("-C", str(args.wpt.resolve()), "ls-tree", "-r", "--name-only", PINS["wpt"]).decode().split("\n"))

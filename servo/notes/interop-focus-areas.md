@@ -7,14 +7,14 @@ Should the interop reports become another list of work for Servo? Two different 
 
 ## Recommendation
 
-**Add the Interop areas to the dashboard as a small table and a filter. Don't build a separate burndown, and don't use the W3C reports as a list of work.**
+**Show the Interop areas on the dashboard as a small table and a filter. Don't build a separate burndown, and don't use the W3C reports as a list of work.**
 
 - Servo is expected to fail 2,021 of the 10,376 Interop tests. 1,729 of those (86%) are already on the dashboard's priority list, the pages that Chrome and Safari both pass.
 - Another 155 are passed by two of Chrome, Firefox and Safari, so the dashboard already counts them there. The remaining 137 are passed by one of the three or by none, which makes them weak targets.
 - For 2026, 772 tests are left and open pull requests claim 645. A burndown of the other 127 would be short, and 57 of them are WebRTC.
 - The areas do add something: a name and a reason for a group of pages. 1,729 of the 6,767 pages left on the priority list are in one.
 
-The effort is one small pull request. The areas and their tests are already saved in `servo/results/interop.json.xz`. What is missing is a table by area, a filter on the lists of pages, and a test. Someone would refresh the file when the WPT pin moves and when a new year starts. Claims from open pull requests should stay out of the page, because it reads only files in this repository.
+The dashboard now has this as “Interop focus areas”: a table by area with a filter by year, and a list of the pages left with filters by area, browser support and name. It reads the areas and their tests from `servo/results/interop.json.xz`. Refresh that file when the WPT pin moves and when a new year starts. Claims from open pull requests are only in this note, because the page reads only files in this repository.
 
 ## Where the work is
 
@@ -126,9 +126,9 @@ I read the 433 specifications under `www.w3.org/TR/` in the W3C's list of browse
 |---|---:|---|
 | Live results for a WPT directory on wpt.fyi | 59 | None. It is a directory, and we already have newer results for it. |
 | A page that names WPT tests | 14 | Little, see below. |
-| Another page: features, documents, other test suites, or an index of results | 74 | None. Many are for data formats that Servo doesn't implement. |
+| Another page: features, documents, other test suites, or an index of results | 79 | None. Many are for data formats that Servo doesn't implement. |
 | The old CSS test harness, `test.csswg.org` and similar | 13 | None. The three `test.csswg.org` links I followed redirect to the home page of the CSS wiki. |
-| A page that I couldn't open | 10 | Unknown, see below. |
+| A page that I couldn't open | 5 | Unknown, see below. |
 
 Another 94 mention an implementation report without a link that I recognized. Most are CSS drafts with standard wording.
 
@@ -156,10 +156,18 @@ Together they lead to about 318 pages, and all of those are on the priority list
 
 **As a ranking.** A report shows that a specification is trying to advance, not that its pages matter more. The status of the specification says the same thing more directly, and every specification has one. If we want to rank by maturity, use that status.
 
-**Not read:**
+**Read from their source.** Two sites were blocked, but they publish from GitHub:
 
-- Blocked by the network settings: `webassembly.org` (three WebAssembly specifications), `webaudio.github.io` (Web Audio 1.0), `dvcs.w3.org` (DOM Parsing) and `lists.w3.org` (XML entity names).
-- Not found: the report for RDF 1.2 Concepts and Semantics, and one for content negotiation by profile. `dev.w3.org` and `w3c-test.org` did not resolve.
+- **WebAssembly** (three specifications): a table of features by engine, last changed on 21 December 2026. It doesn't mention WPT.
+- **Web Audio 1.0:** a report from February 2021. Its detailed results name only two WPT tests, and neither is on the list of priority pages left.
+
+**DOM Parsing** has only a placeholder from 2014, which says that the test suite isn't complete.
+
+**Still not read:**
+
+- XML entity names: the link goes to a W3C member list that needs a login.
+- RDF 1.2 Concepts and Semantics, and one of the two reports for content negotiation by profile: the pages don't exist.
+- Links to `dev.w3.org` and `w3c-test.org`: the names did not resolve.
 
 ## Method and limits
 
@@ -168,7 +176,7 @@ python3 scripts/servo_interop.py --wpt .runs/wpt origin/BRANCH... > areas.md
 python3 scripts/servo_interop.py --pages origin/BRANCH... > servo/notes/interop-focus-areas.tsv
 ```
 
-Everything was fetched on 23 December 2026, between 09:40 and 09:50 UTC.
+Everything was fetched on 23 December 2026. The counts are from 09:50 UTC, and the reports read from source or on a second try came later that day.
 
 | Source | Revision |
 |---|---|

@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import servo_interop
-from servo_interop import focus_areas, load, save
+from servo_dashboard import by_focus_area, focus_areas
+from servo_interop import save
 from servo_score import reference
 
 
@@ -24,12 +24,12 @@ class InteropTests(unittest.TestCase):
 
     def saved(self, metadata):
         with tempfile.TemporaryDirectory() as directory, \
-                patch.object(servo_interop, "SAVED", Path(directory) / "interop.json.xz"):
+                patch("servo_dashboard.INTEROP", Path(directory) / "interop.json.xz"):
             save(self.areas, metadata)
-            return load()
+            return focus_areas()
 
     def test_a_wider_area_replaces_its_parts_and_only_scored_years_count(self):
-        found = focus_areas(self.saved(self.metadata))
+        found = self.saved(self.metadata)
         self.assertEqual(sorted(found, key=lambda area: area[0]), [
             ("Layout", [2022], {"a.html", "b.html?x"}), ("Sticky", [2021], {"c.html"})])
 
@@ -37,8 +37,18 @@ class InteropTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No tests for s"):
             self.saved({test: links for test, links in self.metadata.items() if test != "/c.html"})
 
+    def test_totals_count_a_shared_test_once_and_skip_tests_without_a_result(self):
+        areas = [("Old", [2024], {"a", "b", "new"}), ("Wide", [2024, 2025], {"b", "c"})]
+        browsers = {"chrome": {"a", "b"}, "firefox": {"c"}, "safari": {"b"}}
+        data = by_focus_area(areas, {"a", "b", "c", "d"}, {"b"}, {"a"}, browsers)
+        self.assertEqual([(row["name"], row["urls"], row["expected"], row["left"], row["priority_left"])
+                          for row in data["areas"] + data["totals"]],
+                         [("Wide", 2, 0, 2, 1), ("Old", 2, 1, 1, 1),
+                          ("Every year", 3, 1, 2, 1), ("2025", 2, 0, 2, 1), ("2024", 3, 1, 2, 1)])
+        self.assertEqual(data["pages"], [["b", [0, 1], ["chrome", "safari"]], ["c", [0], ["firefox"]]])
+
     def test_saved_tests_match_the_pinned_inventory(self):
-        tests = set().union(*(tests for _, _, tests in focus_areas(load())))
+        tests = set().union(*(tests for _, _, tests in focus_areas()))
         self.assertLessEqual(len(tests - reference()[0].keys()), 1)
 
 
