@@ -1861,6 +1861,8 @@ The Speed section compares Speedometer 3 times with unpatched Servo. It reads `s
 
 The first chart has a second line for the URLs that the newest Chrome Canary and Safari Preview both pass. It uses the saved copy in `results/nightlies.json.xz`, so the line doesn't move from day to day. `python3 scripts/servo_latest.py --save` refreshes the copy. Do that after the reference results change, too.
 
+A chart beside the other browsers follows each of them over a year, with our latest full run above the newest Servo nightly. It takes a public run of each browser about every thirty days, and counts only the URLs that all of those runs include, so a line rises when a browser passes more of the same tests and not when WPT gains tests. For now that leaves out the test262 suite, which the public runs gained between April and May 2026. The runs and the URLs are saved in `results/history.json.xz`. `python3 scripts/servo_latest.py --history` rewrites that file with the year up to today. Do that about once a month and after the reference results change.
+
 The page takes test ages from `results/first-added.tsv.xz`. When the WPT pin or the reference results change, rewrite it with `python3 scripts/servo_age.py --wpt .runs/wpt --save`. The script says how to fetch the history it needs.
 
 It takes the Interop focus areas and their tests from `results/interop.json.xz`. `python3 scripts/servo_interop.py --save` rewrites that file when the WPT pin moves or a new year starts, and the script says what to download. Without `--save` it prints the same table, with the pages that open pull requests claim. [The note on it](notes/interop-focus-areas.md) compares that list with the priority list.
