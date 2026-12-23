@@ -46,3 +46,12 @@ Differences from Chromium that remain:
 ## The list of reports
 
 A violation of a policy with `report-to` goes to the page's reporting observers and to an endpoint. Servo keeps one list for both, and added the violation to it twice. The endpoint got it twice, and so did an observer that asks for buffered reports. This happened for enforced policies too. `reporttoonce` adds it once.
+
+## Measurements
+
+The saved pair covers 1,104 pages on Linux: all of `/content-security-policy/` and `/reporting/`, and the service worker pages about fetches and redirects. Six pages are gained:
+
+* `img-src/revalidated_image_reports_once.html`
+* `reporting/report-multiple-violations-01.html`
+* `inside-worker/dedicatedworker-report-only.html`, `serviceworker-report-only.https.sub.html` and `sharedworker-report-only.sub.html`
+* `/reporting/cross-origin-reports-isolated.https.sub.html`, from `reporttoonce`

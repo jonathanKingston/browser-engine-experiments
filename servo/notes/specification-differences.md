@@ -19,6 +19,8 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 
 `compatworkers`, which has not landed, adds the other three. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build ([results](../pending/compatworkers/focused.json.gz)). With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
 
+Turning `compat_report_only_once_enabled` off was checked with 144 small cases, not with WPT. It brings the second report back ([results](report-only-policies.md#what-is-reported)).
+
 ## Without a preference yet
 
 | Stage | Specification | What the patch does | Why |
