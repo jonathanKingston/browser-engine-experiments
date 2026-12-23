@@ -1371,6 +1371,7 @@ python3 scripts/servo_score.py --rebase-changes upstream104
 1288. **Name the site in permission prompts.** Pass the requesting origin to the embedder and show it in servoshell’s dialog. This covers every permission.
 1289. **Give each site its own device ids.** Replace the names that the media backend uses with random ids for each origin. They last as long as the process.
 1290. **Stop tracking when a parent first shows each frame.** This backs out stage 1059. Stage 1148 waits for the latest display list of every document in the WebView, including the parent, so the earlier wait has no effect. The change around `zoomiframe` was merged by hand.
+1291. **Draw emphasis marks with `text-emphasis`.** Set a half-size mark beside each character, and make the line taller if `line-height` is less than the text and its marks need. It uses the experimental preference `layout_css_text_emphasis_enabled`. [Placement, results and what still fails](notes/text-emphasis.md).
 
 In the selector pair the `:modal` fullscreen-exit assertion changed from timeout to failure, and the next assertion changed from not run to timeout. Neither passed on the baseline. The separate fullscreen-removal assertion passed after a timeout. The three `contain-size-replaced-003` media cases crashed on both dummy-media builds. All remain visible in the saved evidence.
 
