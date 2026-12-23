@@ -16,7 +16,7 @@ Pages were compared before and after on Linux x86_64, with all nine stages in on
 * `IndexedDB/idbtransaction-oncomplete.any` was unstable on both builds in earlier rounds, but not in this one. Two read-only transactions race, and the test expects the first to finish first.
 * Three `FileSystemObserver.https.tentative.any` pages went from `OK` to `ERROR`. They used to fail at `getDirectory()`. Now they go further and need `FileSystemObserver`, which is missing. They lost no passing assertion.
 
-Three earlier rounds, on stages `serviceworkers` and `workerimports`, gained the same 77 pages. The same patches also apply unchanged and compile on stage `querytransition`, but were not measured there.
+Three earlier rounds, on stages `serviceworkers` and `workerimports`, gained the same 77 pages. The patches have since been rebased onto stage `svgimagesize`, which only changed surrounding lines. That version has not been measured yet.
 
 35 pages in `/fs/` and `/file-system-access/` still fail. They need `move()`, `remove()`, `getUniqueId()`, `FileSystemObserver`, lock modes, storage buckets, the back/forward cache, or the file pickers and their permission methods. Chrome and Firefox do not both pass any of them.
 
