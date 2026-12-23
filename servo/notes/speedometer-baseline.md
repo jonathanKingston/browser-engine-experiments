@@ -25,9 +25,9 @@ Each has one profile on the unpatched build and one on the series, sampled every
 
 | Suite | Time | What takes longer |
 |---|---:|---|
-| `TodoMVC-Backbone-Complex-DOM` | 1.71 | Restyling, 144 to 574 ms. About 185 ms of it compares custom properties in `compute_style_difference`. Adding items is the slow step |
+| `TodoMVC-Backbone-Complex-DOM` | 1.71 | Restyling, 144 to 574 ms. About 185 ms of it compares custom properties in `compute_style_difference`. Inline SVG, 0 to 40 ms. Adding items is the slow step |
 | `Charts-observable-plot` | 1.27 | Serialising inline SVG, 0 to 70 ms, and restyling, 8 to 42 ms |
-| `TodoMVC-jQuery-Complex-DOM` | 1.19 | Restyling, 160 to 524 ms. Form validity, 0 to 230 ms. Removing nodes, 1,214 to 1,464 ms |
+| `TodoMVC-jQuery-Complex-DOM` | 1.19 | Restyling, 160 to 524 ms. Form validity, 0 to 230 ms. Removing nodes, 1,214 to 1,464 ms. Inline SVG, 0 to 46 ms |
 | `TodoMVC-Preact-Complex-DOM` | 1.13 | Resolving styles, 66 to 114 ms. Inline SVG, 0 to 48 ms |
 | `TodoMVC-WebComponents-Complex-DOM` | 1.13 | Inline SVG, 0 to 48 ms |
 | `TodoMVC-Preact` | 1.12 | Too short to tell |
@@ -39,7 +39,7 @@ Each has one profile on the unpatched build and one on the series, sampled every
 Where to look first:
 
 * **Restyling.** It explains most of the two slowest TodoMVC suites. Unpatched Servo compares custom properties too, so the question is why more elements get that far.
-* **Inline SVG.** `serialize_and_cache_subtree` shows up in six of the ten. Unpatched Servo has the function. Stages 352 `svgcsssize`, 597 `svgtimeline`, 603 `svganimatedpaint` and 604 `svgframeclockrunner` change it or code around it.
+* **Inline SVG.** `serialize_and_cache_subtree` takes 36 ms or more in eight of the ten. Unpatched Servo has the function. Stages 352 `svgcsssize`, 597 `svgtimeline`, 603 `svganimatedpaint` and 604 `svgframeclockrunner` change it or code around it.
 * **Form validity.** `update_validity_of_form_owner_and_fieldsets` comes from stage 899, `formvalidity`.
 
 ## A suite that no longer finishes
