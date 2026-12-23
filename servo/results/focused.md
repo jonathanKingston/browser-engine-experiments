@@ -446,6 +446,10 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [rtcnegotiation](focused/rtcnegotiation.json.gz) on `webrtcbackend` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcdatachannels](focused/rtcdatachannels.json.gz) on `rtcnegotiation` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [maskgeometry – screenshotimages](focused/screenshotimages.json.gz) | 797 / 1,179 (67.60%) | 821 / 1,179 (69.64%) | 26 | 2 | 13 | 0 | 64 | 0 | 0 | 0 |
+| [rtclocaladdress](focused/rtclocaladdress.json.gz) on `rtcdatachannels` (recorded trees) | 371 / 1,463 (25.36%) | 371 / 1,463 (25.36%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcenable](focused/rtcenable.json.gz) on `rtclocaladdress` (recorded trees) | 371 / 1,463 (25.36%) | 417 / 1,463 (28.50%) | 49 | 3 | 39 | 2 | 900 | 3 | 0 | 0 |
+| [cacheopaqueorigin – streamlocked](focused/streamlocked.json.gz) on `workerimports` (recorded trees) | 903 / 1,587 (56.90%) | 940 / 1,587 (59.23%) | 38 | 1 | 19 | 1 | 633 | 5 | 0 | 0 |
+| [workerimportbypass – workerfetchbody](focused/workerfetchbody.json.gz) on `streamlocked` (recorded trees) | 940 / 1,587 (59.23%) | 1,001 / 1,587 (63.07%) | 67 | 6 | 50 | 6 | 536 | 87 | 0 | 0 |
 | [audiocompressor](focused/audiocompressor.json.gz) on `locationvalueof` (recorded trees) | 224 / 423 (52.96%) | 229 / 423 (54.14%) | 5 | 0 | 4 | 0 | 115 | 0 | 0 | 0 |
 | [backdroproot](focused/backdroproot.json.gz) on `audiocompressor` (recorded trees) | 445 / 667 (66.72%) | 452 / 667 (67.77%) | 8 | 1 | 6 | 0 | 0 | 0 | 0 | 0 |
 | [touchactions](focused/touchactions.json.gz) on `backdroproot` (recorded trees) | 378 / 788 (47.97%) | 383 / 788 (48.60%) | 6 | 1 | 6 | 0 | 7 | 7 | 0 | 0 |
