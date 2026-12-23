@@ -1852,6 +1852,8 @@ It takes the Interop focus areas and their tests from `results/interop.json.xz`.
 
 The dashboard counts the tests of features that a browser plans to remove, from `removals.json`. They stay in every score. [The note](notes/features-being-removed.md) lists them and says how to refresh the list.
 
+The dashboard's two real-site checks come from [`results/sites.json`](results/sites.json), once a run is saved there. [`sites.txt`](sites.txt) is the sample: 100 origins drawn from the 1,000 most visited in the Chrome UX Report, less adult, gambling and piracy sites. Live sites change between visits and turn away browsers they don't know, so `python3 scripts/servo_sites.py --record DIR --browser chrome=PATH` first loads each home page in Chrome and keeps every answer as a HAR file. `--replay DIR --browser servo=PATH --browser chrome=PATH --report run.json` then loads each page from its recording in every browser named, through a local mitmproxy that answers from the recording alone. A site counts when it let Chrome in and Chrome shows it again from the recording. Servo counts on it when it loads the page with at least half of Chrome's text. `--save STAGE run.json` keeps the run. Recording needs the `playwright` package and replaying needs `mitmdump`. The recordings are copies of other people's pages, so keep them out of the repository. The [Servo sites workflow](../.github/workflows/servo-sites.yml) does all of this on a GitHub runner for the newest stage, an upstream Servo nightly, Chrome and Firefox when a pull request gets the `servo-sites` label, and keeps the reports for a week. Each run records afresh, so its browsers compare with each other and not with an earlier run.
+
 The dashboard also compares media pages on the dummy and GStreamer backends, from `results/media.json.gz`. No score or estimate uses them. To replace them, build the last stage once with each `--media-stack`, run the same media URLs on both, and pass the two reports to `python3 scripts/servo_media.py --save STAGE DUMMY GSTREAMER`.
 
 ### First 22 patches
@@ -2081,4 +2083,6 @@ All 164 new errors repeated in both pairs, and none of those pages passed before
 
 ## Pending patches together
 
-A [Linux run of 115 patches](notes/pending-together.md) compared the series through `serviceworkers` with the same series plus every patch then pending. It passed 103,411 of 128,648 URLs, up from 102,894. Two repeats reproduced 581 gains and 67 losses. Of those losses, 31 came from SVG text that had matched a blank page. The totals are not comparable with the macOS runs above. The dashboard applies the repeated changes to its estimate with pending patches.
+A [macOS run of 63 patches](notes/pending-together-stage-1210.md) compared stage 1210 with the same stage plus every patch then pending. It passed 105,053 of 128,648 URLs, up from 104,767, and 88,956 of the 95,184 that Chrome and Safari both pass, up from 88,783. Two repeats reproduced 295 gains and five losses, none of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
+
+An earlier [Linux run of 115 patches](notes/pending-together.md) did the same for the series through `serviceworkers`. It passed 103,411 URLs, up from 102,894. Its totals are not comparable with the macOS runs.
