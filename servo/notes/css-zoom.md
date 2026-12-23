@@ -17,7 +17,7 @@ Sixteen [pending entries](../pending), from `zoomattribute` to `zoomtypedom`, fi
 - **Iframes.** The zoom changed the size of the viewport inside. The document now gets the unzoomed size and a larger device pixel ratio, and painting scales it into the box.
 - **SVG.** The viewport, `getBBox()` and path lengths included the zoom. This was the `path-zoom.html` mismatch.
 
-The [matched pair](../pending/zoomtypedom/focused.json.gz) covers 2,862 URLs, including all of `css-viewport`, `cssom-view`, `resize-observer` and `intersection-observer`. It gained 73 pages and 241 assertions and lost one page. Of the gains, 44 pass in both Chrome and Safari. Two runs of each build on these URLs, in alternating order, gave the same changes, apart from `shape-outside-ellipse-030.html`. That page fails now and then on the same build. Changing the zoom from script matched a fresh load in 144 cases, including zooms of 0, 0.001 and 50.
+The [matched pair](../results/focused/zoomtypedom.json.gz) covers 2,862 URLs, including all of `css-viewport`, `cssom-view`, `resize-observer` and `intersection-observer`. It gained 73 pages and 241 assertions and lost one page. Of the gains, 44 pass in both Chrome and Safari. Two runs of each build on these URLs, in alternating order, gave the same changes, apart from `shape-outside-ellipse-030.html`. That page fails now and then on the same build. Changing the zoom from script matched a fresh load in 144 cases, including zooms of 0, 0.001 and 50.
 
 `scrollTo-zoom.html` still fails. A box that starts at a fraction of a pixel can show one row of its background when scrolled to a fractional offset. The series does the same without any zoom.
 

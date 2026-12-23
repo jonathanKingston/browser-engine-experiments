@@ -1,0 +1,317 @@
+Subject: [PATCH] servo: Decide on fullscreen when a frame's document is created
+
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index bbd318f4b97098294907bc0bb1d56d266b6ec8f6..ba3e8fd4d1a3477cdd1974be5cc3e90208f326a9 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -878,6 +878,9 @@ pub(crate) struct Document {
+     /// See
+     /// <https://html.spec.whatwg.org/multipage/#determining-the-creation-sandboxing-flags>.
+     creation_sandboxing_flag_set: Cell<SandboxingFlagSet>,
++    /// Whether the container of the browsing context enabled fullscreen for the origin of this
++    /// [`Document`] when it was created. Later changes to the container don't matter.
++    fullscreen_enabled_by_container: Cell<bool>,
+     /// The cached favicon for that document.
+     #[no_trace]
+     favicon: RefCell<Option<Image>>,
+@@ -5726,6 +5729,7 @@ impl Document {
+             custom_element_reaction_stack,
+             active_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
+             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
++            fullscreen_enabled_by_container: Cell::new(true),
+             favicon: RefCell::new(None),
+             ever_had_favicon_link: Cell::new(false),
+             websockets: DOMTracker::new(),
+@@ -7021,6 +7025,14 @@ impl Document {
+         self.active_sandboxing_flag_set.set(flags)
+     }
+ 
++    pub(crate) fn fullscreen_enabled_by_container(&self) -> bool {
++        self.fullscreen_enabled_by_container.get()
++    }
++
++    pub(crate) fn set_fullscreen_enabled_by_container(&self, enabled: bool) {
++        self.fullscreen_enabled_by_container.set(enabled);
++    }
++
+     pub(crate) fn creation_sandboxing_flag_set(&self) -> SandboxingFlagSet {
+         self.creation_sandboxing_flag_set.get()
+     }
+diff --git a/components/script/dom/document/document_overlay_handler.rs b/components/script/dom/document/document_overlay_handler.rs
+index 7cd3675c15f40a2b45979b26ebb4c56cec4ce483..9eeff4011a5197817a8670ea8d8993949b9f6361 100644
+--- a/components/script/dom/document/document_overlay_handler.rs
++++ b/components/script/dom/document/document_overlay_handler.rs
+@@ -17,7 +17,6 @@ use style::dom::OpaqueNode;
+ use stylo_dom::ElementState;
+ 
+ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+ use crate::dom::bindings::error::Error;
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+@@ -468,19 +467,10 @@ impl DocumentOverlayHandler {
+ 
+         // 3. If the result of running is feature enabled in document for origin on feature,
+         // document, and document's origin is "Enabled", then return true.
++        // Step 4. Return false.
+         //
+-        // FIXME: Properly check if feature is enabled, for now we do a makeshift attribute check
+-        // for iFrames and otherwise assume it always is.
+-        if self.document.window().is_top_level() {
+-            true
+-        } else {
+-            self.document
+-                .window()
+-                .GetFrameElement()
+-                .is_some_and(|el| el.has_attribute(&local_name!("allowfullscreen")))
+-        }
+-
+-        // FIXME: Return false.
++        // TODO: Check the policy that the document declared itself.
++        self.document.fullscreen_enabled_by_container()
+     }
+ 
+     pub(crate) fn open_dialogs_list_contains(&self, dialog: &HTMLDialogElement) -> bool {
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+index c7b0d4e6344fb43b3b77268d9dda2927a473804c..66554d52395ede9a0febaa26a484cc2bc1010734 100644
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -8,6 +8,7 @@ use std::rc::Rc;
+ use content_security_policy::sandboxing_directive::{
+     SandboxingFlagSet, parse_a_sandboxing_directive,
+ };
++use cssparser::match_ignore_ascii_case;
+ use dom_struct::dom_struct;
+ use embedder_traits::ViewportDetails;
+ use html5ever::{LocalName, Prefix, local_name, ns};
+@@ -24,7 +25,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+ use servo_constellation_traits::{
+     IFrameLoadInfo, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
+-    ScriptToConstellationMessage, TargetSnapshotParams,
++    PolicyAllowlist, ScriptToConstellationMessage, TargetSnapshotParams,
+ };
+ use servo_url::ServoUrl;
+ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+@@ -334,6 +335,113 @@ impl HTMLElement {
+         }
+     }
+ 
++    /// The origins for which this container enables fullscreen in its child navigable, when that
++    /// loads `loaded_url`.
++    /// <https://w3c.github.io/webappsec-permissions-policy/#algo-process-policy-attributes>
++    fn fullscreen_allowlist(&self, loaded_url: &ServoUrl) -> PolicyAllowlist {
++        let document = self.owner_document();
++        if !document.fullscreen_enabled_by_container() {
++            return PolicyAllowlist::Origins {
++                origins: vec![],
++                opaque_src: false,
++            };
++        }
++
++        let mut origins = vec![];
++        let mut opaque_src = false;
++        let iframe = self.downcast::<HTMLIFrameElement>();
++        let allow = iframe.map(|iframe| {
++            String::from(
++                iframe
++                    .upcast::<Element>()
++                    .get_string_attribute(&local_name!("allow")),
++            )
++        });
++        let directive = allow.as_deref().and_then(|allow| {
++            allow
++                .split(';')
++                .map(str::split_ascii_whitespace)
++                .find_map(|mut directive| {
++                    directive
++                        .next()
++                        .is_some_and(|feature| feature.eq_ignore_ascii_case("fullscreen"))
++                        .then_some(directive)
++                })
++        });
++        let Some(directive) = directive else {
++            if iframe.is_some_and(|iframe| iframe.AllowFullscreen()) {
++                return PolicyAllowlist::All;
++            }
++            // Without a declaration the feature is only enabled for the origin of the container.
++            origins.push(document.origin().immutable().clone());
++            return PolicyAllowlist::Origins {
++                origins,
++                opaque_src,
++            };
++        };
++
++        let mut directive = directive.peekable();
++        let mut add_src = || {
++            let Some(iframe) = iframe else {
++                return;
++            };
++            // <https://w3c.github.io/webappsec-permissions-policy/#declared-origin>
++            let element = iframe.upcast::<Element>();
++            let is_sandboxed = iframe
++                .sandboxing_flag_set()
++                .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
++            let url = element
++                .get_attribute_string_value(&local_name!("src"))
++                .and_then(|src| document.encoding_parse_a_url(&src).ok());
++            // Every opaque origin differs, so only the document that the container asked for has
++            // the declared one. Another document in the same frame doesn't.
++            let is_srcdoc = element.has_attribute(&local_name!("srcdoc"));
++            let is_declared_url = if is_srcdoc {
++                loaded_url.matches_about_srcdoc()
++            } else {
++                url.as_ref().map_or_else(
++                    || loaded_url.matches_about_blank(),
++                    |url| url.is_equal_excluding_fragments(loaded_url),
++                )
++            };
++            if is_sandboxed {
++                opaque_src = is_declared_url;
++            } else if is_srcdoc || url.as_ref().is_none_or(ServoUrl::matches_about_blank) {
++                origins.push(document.origin().immutable().clone());
++            } else if let Some(url) = url {
++                match url.origin() {
++                    origin if origin.is_tuple() => origins.push(origin),
++                    _ => opaque_src = is_declared_url,
++                }
++            }
++        };
++        if directive.peek().is_none() {
++            add_src();
++        }
++        let mut listed_origins = vec![];
++        for value in directive {
++            match_ignore_ascii_case! { value,
++                "*" => return PolicyAllowlist::All,
++                "'self'" => {
++                    listed_origins.push(document.origin().immutable().clone())
++                },
++                "'src'" => add_src(),
++                _ => {
++                    if let Ok(url) = ServoUrl::parse(value) &&
++                        url.origin().is_tuple()
++                    {
++                        listed_origins.push(url.origin());
++                    }
++                },
++            }
++        }
++        origins.append(&mut listed_origins);
++        PolicyAllowlist::Origins {
++            origins,
++            opaque_src,
++        }
++    }
++
+     fn container_sandbox_flags(&self) -> SandboxingFlagSet {
+         self.downcast::<HTMLIFrameElement>().map_or_else(
+             SandboxingFlagSet::empty,
+@@ -503,6 +611,7 @@ impl HTMLElement {
+         };
+ 
+         load_data.is_object_container = self.is_object_or_embed();
++        load_data.fullscreen_allowlist = self.fullscreen_allowlist(&load_data.url);
+         let window = self.owner_window();
+         let old_pipeline_id = self.pipeline_id();
+         let new_pipeline_id = PipelineId::new();
+@@ -939,6 +1048,7 @@ impl HTMLElement {
+         );
+         load_data.is_initial_about_blank = true;
+         load_data.is_object_container = self.is_object_or_embed();
++        load_data.fullscreen_allowlist = self.fullscreen_allowlist(&load_data.url);
+         load_data.destination = self.container_destination();
+         load_data.policy_container = Some(window.as_global_scope().policy_container());
+ 
+@@ -990,12 +1100,16 @@ impl HTMLElement {
+             inherited_insecure_requests_policy: Some(creator_document.insecure_requests_policy()),
+             sandboxing_flag_set: None,
+         };
+-        let _document = create_a_new_browsing_context_and_document(
++        let document = create_a_new_browsing_context_and_document(
+             cx,
+             Some(&creator_document),
+             Some(self.upcast()),
+             details,
+         );
++        document.set_fullscreen_enabled_by_container(
++            self.fullscreen_allowlist(&document.url())
++                .matches(document.origin().immutable()),
++        );
+ 
+         // Step 7. Let navigable be a new navigable.
+         // Step 8. Initialize the navigable navigable given documentState and parentNavigable.
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 6edc8fa9ffb0bf7d5272bdbfd953da683d3c91f2..ff0198f77186c5a8a24ed74264525a4c799a69e1 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -4111,6 +4111,12 @@ impl ScriptThread {
+         if incomplete.load_data.is_object_container {
+             document.mark_object_container();
+         }
++        document.set_fullscreen_enabled_by_container(
++            incomplete
++                .load_data
++                .fullscreen_allowlist
++                .matches(document.origin().immutable()),
++        );
+         *document.navigation_activation().borrow_mut() = activation;
+ 
+         let referrer_policy = metadata
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 07351b50319e6184827df71023265baf0f8ebc4a..8b2478d2c8855c4919bbb3006cd9721794c6b3f3 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -116,6 +116,35 @@ pub enum ServiceWorkerState {
+     Redundant,
+ }
+ 
++/// The origins for which a container enables a feature in its child navigable.
++/// <https://w3c.github.io/webappsec-permissions-policy/#allowlists>
++#[derive(Clone, Debug, Deserialize, Serialize)]
++pub enum PolicyAllowlist {
++    /// Every origin.
++    All,
++    /// Only these origins.
++    Origins {
++        /// The tuple origins, and the origin of the container.
++        origins: Vec<ImmutableOrigin>,
++        /// Whether the `src` of the container has an opaque origin, which is allowed too. The
++        /// document gets another opaque origin, so the two can't be compared.
++        opaque_src: bool,
++    },
++}
++
++impl PolicyAllowlist {
++    /// Whether a document with `origin` can use the feature.
++    pub fn matches(&self, origin: &ImmutableOrigin) -> bool {
++        match self {
++            Self::All => true,
++            Self::Origins {
++                origins,
++                opaque_src,
++            } => origins.contains(origin) || (*opaque_src && !origin.is_tuple()),
++        }
++    }
++}
++
+ /// can be passed to `LoadUrl` to load a page with GET/POST
+ /// parameters or headers
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+@@ -193,6 +222,8 @@ pub struct LoadData {
+     /// used a text directive yet.
+     /// <https://wicg.github.io/scroll-to-text-fragment/#document-text-directive-user-activation>
+     pub text_directive_user_activation: bool,
++    /// The origins that can use fullscreen in the document, as set by the container.
++    pub fullscreen_allowlist: PolicyAllowlist,
+ }
+ 
+ impl LoadData {
+@@ -240,6 +271,7 @@ impl LoadData {
+             is_initial_about_blank: false,
+             has_transient_activation: false,
+             text_directive_user_activation: false,
++            fullscreen_allowlist: PolicyAllowlist::All,
+         }
+     }
+ 
