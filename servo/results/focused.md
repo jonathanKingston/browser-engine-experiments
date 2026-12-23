@@ -569,7 +569,7 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [trackselection – indexedsetter](focused/indexedsetter.json.gz) on `rtcdatachannels` (recorded trees) | 687 / 1,387 (49.53%) | 692 / 1,387 (49.89%) | 7 | 2 | 7 | 1 | 8 | 3 | 0 | 0 |
 | [cueclass – mediaduration](focused/mediaduration.json.gz) on `indexedsetter` (recorded trees) | 692 / 1,387 (49.89%) | 703 / 1,387 (50.68%) | 11 | 0 | 1 | 0 | 136 | 1 | 0 | 0 |
 | [canvasemoji – canvasjoinedemoji](focused/canvasjoinedemoji.json.gz) on `canvasglyphalpha` (recorded trees) | 3,550 / 4,856 (73.11%) | 3,551 / 4,856 (73.13%) | 1 | 0 | 1 | 0 | 8 | 43 | 0 | 0 |
-| [webkitautofill – javascriptbaseurl](focused/javascriptbaseurl.json.gz) on `weblocksnames` (recorded trees) | 3,656 / 5,057 (72.30%) | 3,827 / 5,057 (75.68%) | 174 | 3 | 148 | 2 | 1,263 | 16 | 0 | 0 |
+| [webkitautofill – javascriptbaseurl](focused/javascriptbaseurl.json.gz) on `capturedeviceids` (recorded trees) | 3,688 / 5,256 (70.17%) | 3,868 / 5,256 (73.59%) | 181 | 1 | 153 | 0 | 1,273 | 15 | 0 | 0 |
 | [inlinestylecopy](focused/inlinestylecopy.json.gz) on `svgimagesize` (recorded trees) | 1,882 / 2,280 (82.54%) | 1,882 / 2,280 (82.54%) | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
 | [canvasfontpalette](focused/canvasfontpalette.json.gz) on `fonttech` (recorded trees) | 3,585 / 4,874 (73.55%) | 3,585 / 4,874 (73.55%) | 0 | 0 | 0 | 0 | 24 | 31 | 0 | 0 |
 | [cellbaseline](focused/cellbaseline.json.gz) on `rtcdatachannels` (recorded trees) | 1,436 / 1,678 (85.58%) | 1,437 / 1,678 (85.64%) | 1 | 0 | 0 | 0 | 16 | 0 | 0 | 0 |
