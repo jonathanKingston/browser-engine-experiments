@@ -59,7 +59,7 @@ These are `colorSpaceConversion`, `drawImage`, `flipY`, `premultiplyAlpha`, `res
 * **Combining marks.** The ink box leaves out the offset that shaping gives a mark. `2d.text.measure.actualBoundingBox.combining-mark-offset.html` now measures 20 instead of 90 for a raised mark.
 * **Em square.** `emHeightAscent` and `emHeightDescent` return the font’s ascent and descent. The `top`, `middle` and `bottom` baselines use them too, when drawing as well as measuring. HTML and Chromium use the em square, which moves 40-pixel Inter by about 7 pixels at `top`.
 * **Patterns that repeat on one axis.** `draw_shape` clips them to the size of the shape but starts at the origin of the canvas. A 50-pixel square at x = 100 with a `repeat-x` pattern paints nothing, and so does text there. This affects rectangles and paths too, so `textrunbounds` helps only text near the origin.
-* **Inherited direction.** `direction = "inherit"` still counts as `ltr`. The pending `canvaslang` resolves it.
+* **Inherited direction.** `direction = "inherit"` counted as `ltr`. `canvaslang` resolves it.
 
 ## Overlap
 

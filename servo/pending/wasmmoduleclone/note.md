@@ -1,1 +1,0 @@
-**Clone `WebAssembly.Module` objects.** `postMessage()` and `structuredClone()` threw. A receiver outside the agent cluster gets `messageerror`, and storing a module still throws. [Causes and measurements](notes/headers-modules-and-canvases.md).
