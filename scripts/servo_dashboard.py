@@ -18,6 +18,7 @@ from parity import area, changes
 import servo_combined
 import servo_latest
 import servo_media
+import servo_pageload
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
@@ -456,6 +457,8 @@ def build():
         "media": {key: sum(row[source] for row in media["areas"])
                   for key, source in (("passed", "gstreamer"), ("urls", "urls"))},
         "patches": {"count": len(PINS["patches"])},
+        # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
+        "pageload": servo_pageload.load(),
     }
 
     # Split the URLs at least two browsers pass by exactly which ones pass.
