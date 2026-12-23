@@ -2083,4 +2083,6 @@ All 164 new errors repeated in both pairs, and none of those pages passed before
 
 ## Pending patches together
 
-A [Linux run of 115 patches](notes/pending-together.md) compared the series through `serviceworkers` with the same series plus every patch then pending. It passed 103,411 of 128,648 URLs, up from 102,894. Two repeats reproduced 581 gains and 67 losses. Of those losses, 31 came from SVG text that had matched a blank page. The totals are not comparable with the macOS runs above. The dashboard applies the repeated changes to its estimate with pending patches.
+A [macOS run of 63 patches](notes/pending-together-stage-1210.md) compared stage 1210 with the same stage plus every patch then pending. It passed 105,053 of 128,648 URLs, up from 104,767, and 88,956 of the 95,184 that Chrome and Safari both pass, up from 88,783. Two repeats reproduced 295 gains and five losses, none of the losses in that group. The dashboard applies the repeated changes to its estimate with pending patches.
+
+An earlier [Linux run of 115 patches](notes/pending-together.md) did the same for the series through `serviceworkers`. It passed 103,411 URLs, up from 102,894. Its totals are not comparable with the macOS runs.
