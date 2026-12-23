@@ -1,13 +1,13 @@
 # Sandbox and site isolation
 
-Servo gives most sites their own process in multiprocess mode, but nothing restricts those processes. The sandbox option doesn't work on Linux x86_64: the kernel ends every content process and no page loads. These are results for upstream Servo. The series doesn't change the sandbox code, and its own run is pending.
+Servo gives most sites their own process in multiprocess mode, but nothing restricts those processes. The sandbox option doesn't work on Linux x86_64: the kernel ends every content process and no page loads. The series gives the same results as an upstream nightly, and doesn't change the sandbox code.
 
 [servo_isolation.py](../../scripts/servo_isolation.py) checks both from outside the browser. On Linux x86_64, 23 December 2026:
 
 | Build | Mode | Sites kept apart | Process protections |
 | --- | --- | --- | --- |
-| Series at `svgcsstransform` | `--multiprocess` | build pending | build pending |
-| Series at `svgcsstransform` | `--multiprocess --sandbox` | build pending | build pending |
+| Series at `svgcsstransform` | `--multiprocess` | 5 of 6 | 0 of 5 |
+| Series at `svgcsstransform` | `--multiprocess --sandbox` | no page loads | no page loads |
 | Nightly of 22 December (`3ed1c03e9`) | `--multiprocess` | 5 of 6 | 0 of 5 |
 | Nightly of 22 December | `--multiprocess --sandbox` | no page loads | no page loads |
 | Chromium 159.0.8154.112 | default | 6 of 6 | 5 of 5 |
@@ -22,12 +22,12 @@ Each check loads local pages on new sites and counts the content processes that 
 
 | Second page | Series | Nightly | Chromium |
 | --- | --- | --- | --- |
-| Another site in another tab | pending | yes | yes |
-| Another site in a frame | pending | yes | yes |
-| Two more sites in two frames | pending | yes | yes |
-| Same site in a sandboxed frame | pending | yes | yes |
-| `https` frame in an `http` page of the same host | pending | no | yes |
-| Another site in the same tab | pending | yes | yes |
+| Another site in another tab | yes | yes | yes |
+| Another site in a frame | yes | yes | yes |
+| Two more sites in two frames | yes | yes | yes |
+| Same site in a sandboxed frame | yes | yes | yes |
+| `https` frame in an `http` page of the same host | no | no | yes |
+| Another site in the same tab | yes | yes | yes |
 
 A frame of the same site shares its parent's process in all three. Servo names a process by its registered domain without the scheme, so an attacker on the network who controls the `http` page shares a process with the `https` one.
 
@@ -37,11 +37,11 @@ The script reads `/proc` for each content process while a page is open.
 
 | Every content process has | Series | Nightly | Chromium |
 | --- | --- | --- | --- |
-| A system call filter | pending | no | yes |
-| `no_new_privs` | pending | no | yes |
-| Its own network namespace | pending | no | yes |
-| Its own process namespace | pending | no | yes |
-| Its own file system root | pending | no | yes |
+| A system call filter | no | no | yes |
+| `no_new_privs` | no | no | yes |
+| Its own network namespace | no | no | yes |
+| Its own process namespace | no | no | yes |
+| Its own file system root | no | no | yes |
 
 So a Servo content process has all the rights of the user who started the browser. It can open that user's files, which include Servo's saved cookies and storage, connect to the network and signal other processes. That follows from what the kernel reports. It was not tried from inside a process.
 
@@ -49,7 +49,7 @@ So a Servo content process has all the rights of the user who started the browse
 
 `--sandbox` uses [gaol 0.2.1](https://crates.io/crates/gaol). It does start in this container, as root and as an ordinary user: the namespaces and the empty file system root are set up. Then its filter ends the process with `SIGSYS`.
 
-* The kernel log names system call 302, `prlimit64`, each time.
+* The kernel log names system call 302, `prlimit64`, each time, on both Servo builds.
 * The filter allows about 30 calls, chosen in 2015. A content process without the sandbox made 24 others from its start to loading a small page, a few of them before the sandbox would begin. They include `openat`, `clone3`, `sendmsg`, `epoll_wait` and `statx`. Current C libraries use the first two to open files and start threads, so allowing `prlimit64` alone won't be enough.
 * The constellation never learns that the process ended. The browser stays open and the page never loads.
 * Servo doesn't collect sandboxed processes, so each stays as a zombie. The code has a TODO for it. Each also leaves an empty `/tmp/gaol.*` directory.
