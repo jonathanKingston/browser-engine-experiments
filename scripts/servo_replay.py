@@ -6,6 +6,9 @@ Nothing reaches the network. A request the recording doesn't hold gets the answe
 for the same path with another query, since many pages add the time or a random number.
 Anything else gets a 404. scripts/servo_sites.py starts this for each site it replays.
 
+A page can get two answers from one address, such as a redirect that sets a cookie and
+then the page. The proxy keeps no cookies, so it gives the last answer that succeeded.
+
 The tally is written once the recording is read, and again when the proxy stops. A caller
 can wait for the file before it sends a browser here.
 """
@@ -31,15 +34,22 @@ class Replay:
             # A request that got no answer is recorded without a status.
             if entry["response"]["status"] < 100:
                 continue
+            for message in (entry["request"], entry["response"]):
+                # A recording joins the values of a repeated header with a line break, and may hold :status.
+                message["headers"] = [{"name": header["name"], "value": value} for header in message["headers"]
+                                      if not header["name"].startswith(":") for value in header["value"].split("\n")]
             try:
                 flow = har.request_to_flow(entry)
             except Exception:
                 # mitmproxy can't read every entry, such as a blob: address, which no browser asks a proxy for.
                 continue
-            request = flow.request
-            # The first answer wins, as the page saw it first.
-            self.exact.setdefault((request.method, request.pretty_url), flow.response)
-            self.near.setdefault((request.method, request.pretty_url.split("?")[0]), flow.response)
+            request, response = flow.request, flow.response
+            # The recorded length counts the bytes sent. The recording holds the decoded body, or none for a redirect.
+            if "content-length" in response.headers:
+                response.headers["content-length"] = str(len(response.raw_content))
+            for answers, address in ((self.exact, request.pretty_url), (self.near, request.pretty_url.split("?")[0])):
+                if (request.method, address) not in answers or 200 <= response.status_code < 300:
+                    answers[request.method, address] = response
         self.done()
 
     def request(self, flow):

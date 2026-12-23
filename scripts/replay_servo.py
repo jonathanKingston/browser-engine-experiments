@@ -1,5 +1,6 @@
 """Apply a prefix of the pinned Servo experiment to dedicated clean checkouts."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -51,6 +52,11 @@ CRATES = {
     "usvg": Crate("https://github.com/linebender/resvg.git", "usvg", "0.50.0",
                   "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802",
                   "crates/usvg"),
+    "urlpattern": Crate("https://github.com/denoland/rust-urlpattern.git", "urlpattern", "0.6.0",
+                        "df16f50ef4cc145211879a3867ba757076b25dfee812040dcb0658bd9ae7904b"),
+    "resvg": Crate("https://github.com/linebender/resvg.git", "resvg", "0.50.0",
+                   "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c",
+                   "crates/resvg"),
     "rtc-sctp": Crate("https://github.com/webrtc-rs/rtc.git", "rtc-sctp", "0.21.5",
                       "5819c9bcf16e079d29c449cff1d26819f48986dcc0ca747215a70c3f9a776ac7",
                       "rtc-sctp"),
@@ -177,25 +183,37 @@ def local_lock(lock, crates=(), pins=PINS):
     return lock.replace(source, b"")
 
 
-def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
-    engine = out / "servo"
+@contextmanager
+def local_sources(out, crates, pins=PINS):
+    """Write a Cargo config for the patched sources, and leave their lock entries out for a while."""
     config = out / "stylo.toml"
     lines = ['[patch."https://github.com/servo/stylo"]']
     for crate, directory in STYLO.items():
         path = json.dumps(str(out / "stylo" / directory))
         lines.append(f"{crate} = {{ path = {path} }}")
-    active = source_pins(pins)[name]
-    crates = [key for key in CRATES if key in active]
     if crates:
         lines.append("[patch.crates-io]")
         for key in crates:
             path = json.dumps(str(out / key / CRATES[key].directory))
             lines.append(f"{CRATES[key].package} = {{ path = {path} }}")
     config.write_text("\n".join(lines) + "\n")
-    lock = engine / "Cargo.lock"
+    lock = out / "servo/Cargo.lock"
     original = lock.read_bytes()
-    env = dict(os.environ, CARGO_PROFILE_RELEASE_OPT_LEVEL="1",
-               CARGO_PROFILE_RELEASE_CODEGEN_UNITS="64", CARGO_PROFILE_RELEASE_INCREMENTAL="true")
+    try:
+        lock.write_bytes(local_lock(original, crates, pins))
+        yield config
+    finally:
+        lock.write_bytes(original)
+
+
+def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False, optimized=False):
+    engine = out / "servo"
+    active = source_pins(pins)[name]
+    crates = [key for key in CRATES if key in active]
+    # A quick build is enough to run tests. Timings need Servo's own release settings.
+    quick = {} if optimized else {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "1", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "64",
+                                  "CARGO_PROFILE_RELEASE_INCREMENTAL": "true"}
+    env = dict(os.environ, **quick)
     if lint:
         # The series patches crown, so use the version from this stage.
         crown = out / "crown"
@@ -203,19 +221,17 @@ def build(out, name, jobs, pins=PINS, media_stack="dummy", lint=False):
                         "--root", crown, "--target-dir", crown / "target"], check=True, cwd=engine)
         env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs), CARGO_INCREMENTAL="0",
                    PATH=f"{crown / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    try:
-        lock.write_bytes(local_lock(original, crates, pins))
+    with local_sources(out, crates, pins) as config:
         if lint:
             subprocess.run(["./mach", "check", "--use-crown", "--media-stack", media_stack,
                             "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
             return
         subprocess.run(["./mach", "build", "-r", "--media-stack", media_stack, "-j", str(jobs),
                         "--", "--locked", "--config", config], check=True, cwd=engine, env=env)
-    finally:
-        lock.write_bytes(original)
     target = engine / "target/release"
-    shutil.copy2(target / "servoshell", target / name)
-    print(target / name)
+    binary = target / (name + "-optimized" if optimized else name)
+    shutil.copy2(target / "servoshell", binary)
+    print(binary)
 
 
 def main():
@@ -232,6 +248,8 @@ def main():
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--lint", action="store_true",
                         help="check the stage with crown, Servo's rooting lint")
+    parser.add_argument("--optimized", action="store_true",
+                        help="build with Servo's release settings, for timings, and save STAGE-optimized")
     parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--media-stack", choices=["dummy", "gstreamer"], default="dummy",
                         help="media backend to build")
@@ -246,7 +264,7 @@ def main():
     if args.lint:
         build(out, stage, args.jobs, pins, args.media_stack, lint=True)
     if args.build:
-        build(out, stage, args.jobs, pins, args.media_stack)
+        build(out, stage, args.jobs, pins, args.media_stack, optimized=args.optimized)
 
 
 if __name__ == "__main__":

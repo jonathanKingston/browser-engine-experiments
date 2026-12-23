@@ -20,6 +20,7 @@ import servo_combined
 import servo_latest
 import servo_media
 import servo_modes
+import servo_pageload
 import servo_sites
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
@@ -532,6 +533,8 @@ def build():
         **site_measures(sampled := servo_sites.load()),
         "multiprocess": multiprocess_measure(servo_modes.load()),
         "speedometer": {"value": f"{timed['total']['ratio']:.2f}× the unpatched time"},
+        # Seconds to load recorded sites, beside Chrome and Firefox on the same machine.
+        "pageload": servo_pageload.load(),
     }
 
     # Split the URLs at least two browsers pass by exactly which ones pass.
@@ -563,6 +566,7 @@ def build():
                                           "broader": len(urls & broader)}
                                 for product, urls in browsers.items()}},
         "nightly": nightly, "runs": runs, "public": public, "nightlies": nightly_runs,
+        "history": servo_latest.history(latest),
         "combinations": combinations, "alone": sorted(latest - groups["any"]),
         "pending": {"pairs": len(pending), "first": last_full["stage"] + 1,
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],

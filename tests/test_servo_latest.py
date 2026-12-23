@@ -1,10 +1,12 @@
 import contextlib
+from datetime import datetime, timezone
 import io
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import servo_latest
@@ -60,6 +62,34 @@ class LatestTests(unittest.TestCase):
                              ([{"product": "chrome"}, {"product": "safari"}], {"both", "new"}))
             with patch.dict(servo_latest.PINS, reference_sha256="other"), self.assertRaises(ValueError):
                 servo_latest.nightlies({"both", "lost"}, path)
+
+    def test_saved_history_counts_each_run_on_the_urls_that_every_run_has(self):
+        inventory = dict.fromkeys(("always", "learned", "new", "gone"), "FAIL")
+
+        def fetch(url):
+            if url.startswith(servo_latest.API):
+                query = {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+                self.assertEqual(query["labels"], f"{servo_latest.YEAR[query['product']]},master")
+                return [{"id": 7, "browser_version": "1", "time_start": query["to"],
+                         "results_url": f"{query['product']} {query['to']}"}]
+            product, time = url.split()
+            newest = time.startswith("2026-12-23")
+            passes = {"always": True, "learned": product == "chrome" or newest, "outside": True, **({"new": True} if newest else {})}
+            return {"/" + test: {"s": "P" if passed else "F", "c": [0, 0]} for test, passed in passes.items()}
+
+        with (tempfile.TemporaryDirectory() as directory, patch.object(servo_latest, "fetch", fetch),
+              patch.object(servo_latest, "reference", lambda: (inventory, {}))):
+            path = Path(directory) / "history.json.xz"
+            servo_latest.save_history(datetime(2026, 12, 23, 12, tzinfo=timezone.utc), path)
+            history = servo_latest.history({"always", "new"}, path)
+            with patch.dict(servo_latest.PINS, reference_sha256="other"), self.assertRaises(ValueError):
+                servo_latest.history(set(), path)
+        # The URL that joined during the year is left out, though our own run and the newest ones pass it.
+        self.assertEqual((history["urls"], history["local"]), (2, 1))
+        runs = {product: [run for run in history["runs"] if run["product"] == product] for product in servo_latest.YEAR}
+        self.assertEqual([run["date"] for run in runs["servo"]][::6], ["2025-12-28", "2026-06-26", "2026-12-23"])
+        self.assertEqual([run["passed"] for run in runs["chrome"]], [2] * 13)
+        self.assertEqual([run["passed"] for run in runs["servo"]], [1] * 12 + [2])
 
     def test_covers_every_browser_on_the_page(self):
         self.assertEqual(set(servo_latest.CHANNELS), {*PRODUCTS, "servo"})
