@@ -20,11 +20,24 @@ What a page can notice:
 * A handler that calls `document.write()` on a parent that has finished parsing replaces the parent.
 * `message` events sent by a frame in another event loop have a null `source`.
 
+## Turning the events off
+
+Both preferences are on by default:
+
+* `compat_removed_frame_unload_enabled` controls the events for removed frames.
+* `compat_blank_document_pagehide_enabled` controls `pagehide` and `visibilitychange` in an initial `about:blank` document. The specification never marks that document as showing.
+
+The specification could not be opened from the test machine. What it says here comes from comments in WPT and from the steps copied into Servo's source.
+
+With both off, a local page that removes frames in several ways, moves one and closes a popup gave the same output as the build before the patches, also with `--multiprocess`. So did ten WPT pages, six times each. With only the first off, `close-method.window.html` and `self-et-al.window.html` still pass, and the lost crash test below passes again.
+
+The other entries have no switch. `closedframemessage` and `closingtarget` were not written to depart from the specification, but its text could not be opened to check them. `visibilityhandler` adds an attribute that the specification defines.
+
 ## Results
 
-The saved pair compares `opaqueorigins` with all five patches on Linux x86_64. It covers 2,272 entries: every page that mentions the unload events, every crash test that uses a frame, popup or object, and 1,500 other pages that do. It ran without WPT's HTTP/3 server, which needs IPv6.
+The saved pair compares `compatprefs` with all five patches on Linux x86_64. It covers 2,272 entries: every page that mentions the unload events, every crash test that uses a frame, popup or object, and 1,500 other pages that do. It ran without WPT's HTTP/3 server, which needs IPv6.
 
-These gains held in repeated runs:
+Eight entries gained, and all eight passed in six further runs:
 
 * `/page-visibility/iframe-unload.html` and `/page-visibility/onvisibilitychange.html`
 * `/html/browsers/the-window-object/self-et-al.window.html` and `/html/browsers/the-window-object/close-method.window.html`
@@ -36,7 +49,7 @@ One loss is real. `/html/syntax/parsing/crashtests/adoption-agency-pagehide-reen
 
 `no_window_open_when_term_nesting_level_nonzero.window.html` and `minimize.html` went from `OK` to `ERROR`. Both use `iframe.contentWindow` in a handler after removing the frame. Neither passed before.
 
-The other changes come and go on both builds. `iframe_005.html` passed 32 of 48 further runs before and 34 of 48 after.
+The other three losses in the saved pair come and go on both builds. `print-during-unload.html` passed 37 of 80 further runs before and 30 of 80 after. `multiple-pickers-crash.html` passed all 8 on both, and `resource-selection-source-media-env-change.html` failed all 8 on both.
 
 ## Still timing out
 
