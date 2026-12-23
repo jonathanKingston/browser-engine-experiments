@@ -37,10 +37,13 @@ The [saved comparison](../pending/focusedancestors/focused.json.gz) covers all s
 
 * Six pages are gained: `about-blank-replacement`, `client-navigate`, `controlled-iframe-postMessage`, `local-url-inherit-controller`, `sandboxed-iframe-navigator-serviceworker` and `srcdoc-iframe`. Each gain repeats in three more runs per build with a new browser every time.
 * The service worker pages ran in full three times per build, and the third run is the saved one. In the first, `clients-get`, `static-router-fetch-event` and `static-router-multiple-caches` were lost.
-  * `clients-get` starts to listen for a message from its frame only after `load`. It also timed out in one of eight repeats on the older build, and in none of eight on the newer.
+  * `clients-get` starts to listen for a message from its frame only after `load`. It also timed out in one of eight repeats on the older build, and in none of eight on the newer. With its frame and worker on a small page, the message came before `load` for 13 of 900 frames on the older build and 4 of 900 on the newer. None was lost otherwise.
   * The `static-router` pages depend on the order of the pages. `fetch-cors-exposed-header-names` never removes its worker for `resources/simple.html`. Run after it in the same browser, both builds fail exactly the assertions that were lost. Without it, both pass them.
-* `history/the-history-interface/001.html` is lost, and `srcdoc-lifecycle-crash-crbug-1472607` loses an assertion. Both also fail at times on the older build, but maybe less often. This is still being measured.
+* `history/the-history-interface/001.html` is lost, and `srcdoc-lifecycle-crash-crbug-1472607` loses an assertion. Neither is a regression. In 36 repeats per build, `001.html` fails 17 times on the older build and 13 on the newer, always including the same assertion. `srcdoc-lifecycle-crash-crbug-1472607` times out 36 and 29 times.
 * `history.sub` and `same-document-traversal-cross-document-traversal` lose an assertion. Both also time out on the older build when repeated alone.
+
+* With both new preferences off, the service worker pages lose five assertions: two in `client-navigate`, one in `sandboxed-iframe-navigator-serviceworker` and two in `windowclient-navigate`. The first two pages then fail.
+* The two entries that add a preference were changed after these runs, so that they apply on newer stages. Only the order of the lines differs.
 
 ## Still failing
 
