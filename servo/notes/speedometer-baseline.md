@@ -25,26 +25,28 @@ Each has one profile on the unpatched build and one on the series, sampled every
 
 | Suite | Time | What takes longer |
 |---|---:|---|
-| `TodoMVC-Backbone-Complex-DOM` | 1.71 | Restyling, 144 to 574 ms. About 185 ms of it compares custom properties in `compute_style_difference`. Inline SVG, 0 to 40 ms. Adding items is the slow step |
-| `Charts-observable-plot` | 1.27 | Serialising inline SVG, 0 to 70 ms, and restyling, 8 to 42 ms |
-| `TodoMVC-jQuery-Complex-DOM` | 1.19 | Restyling, 160 to 524 ms. Form validity, 0 to 230 ms. Removing nodes, 1,214 to 1,464 ms. Inline SVG, 0 to 46 ms |
-| `TodoMVC-Preact-Complex-DOM` | 1.13 | Resolving styles, 66 to 114 ms. Inline SVG, 0 to 48 ms |
-| `TodoMVC-WebComponents-Complex-DOM` | 1.13 | Inline SVG, 0 to 48 ms |
+| `TodoMVC-Backbone-Complex-DOM` | 1.71 | Restyling, 144 to 574 ms. About 185 ms of it compares custom properties in `compute_style_difference`. Inline SVG, 26 to 40 ms. Adding items is the slow step |
+| `Charts-observable-plot` | 1.27 | Serialising inline SVG, 34 to 70 ms, and restyling, 8 to 42 ms |
+| `TodoMVC-jQuery-Complex-DOM` | 1.19 | Restyling, 160 to 524 ms. Form validity, 536 to 778 ms. Removing nodes, without the validity work it causes, 1,104 to 1,264 ms. Inline SVG, 34 to 46 ms |
+| `TodoMVC-Preact-Complex-DOM` | 1.13 | Resolving styles, 66 to 114 ms. Inline SVG, 6 to 48 ms |
+| `TodoMVC-WebComponents-Complex-DOM` | 1.13 | Inline SVG, 22 to 48 ms |
 | `TodoMVC-Preact` | 1.12 | Too short to tell |
-| `TodoMVC-Lit-Complex-DOM` | 1.12 | Inline SVG, 0 to 36 ms |
+| `TodoMVC-Lit-Complex-DOM` | 1.12 | Inline SVG, 30 to 36 ms |
 | `NewsSite-Nuxt` | 1.12 | Starting transitions, 28 to 66 ms. Stacking contexts, 210 to 254 ms |
-| `TodoMVC-Svelte-Complex-DOM` | 1.11 | Inline SVG, 0 to 58 ms. Computing styles, 122 to 176 ms |
-| `TodoMVC-Angular-Complex-DOM` | 1.11 | Inline SVG, 0 to 42 ms. Computing styles, 92 to 116 ms |
+| `TodoMVC-Svelte-Complex-DOM` | 1.11 | Inline SVG, 24 to 58 ms. Computing styles, 122 to 176 ms |
+| `TodoMVC-Angular-Complex-DOM` | 1.11 | Inline SVG, 24 to 42 ms. Computing styles, 92 to 116 ms |
 
 Where to look first:
 
-* **Restyling.** It explains most of the two slowest TodoMVC suites. Unpatched Servo compares custom properties too, so the question is why more elements get that far.
-* **Inline SVG.** `serialize_and_cache_subtree` takes 36 ms or more in eight of the ten. Unpatched Servo has the function. Stages 352 `svgcsssize`, 597 `svgtimeline`, 603 `svganimatedpaint` and 604 `svgframeclockrunner` change it or code around it.
+* **Restyling.** It explains most of the Backbone suite and about a third of the extra time in the jQuery one. Unpatched Servo compares custom properties too, so the question is why more elements get that far.
+* **Inline SVG.** Serialising it takes 6 to 42 ms longer in eight of the ten, so it is not a main cause. Stages 352 `svgcsssize`, 597 `svgtimeline`, 603 `svganimatedpaint` and 604 `svgframeclockrunner` change that code or code around it.
 * **Form validity.** `update_validity_of_form_owner_and_fieldsets` comes from stage 899, `formvalidity`.
 
-## A suite that no longer finishes
+An earlier version of this note gave the unpatched times for inline SVG and form validity as 0 ms, because it looked for single function names. Unpatched Servo does both kinds of work. In the SVG case the compiler had merged the function into its caller. The figures now count all such work in both builds.
 
-`React-Stockcharts-SVG` finishes in unpatched Servo and in Chromium, and times out with the series. Stage 419, `svgfactory`, adds `createSVGPoint`. The charting library takes that as a sign that `getScreenCTM` exists too. The pending entry [`svgctm`](../pending/svgctm) adds it. The suite is left out of the figures above.
+## A suite that did not finish
+
+`React-Stockcharts-SVG` finishes in unpatched Servo and in Chromium, and timed out from stage 419 to stage 1300. Stage 419, `svgfactory`, adds `createSVGPoint`. The charting library takes that as a sign that `getScreenCTM` exists too. [`svgctm`](../patches/svgctm.patch), stage 1301, adds it. With it, the suite finished in three out of three runs, in about three seconds each. Stage 1299 timed out after 300 seconds. The suite is left out of the figures above.
 
 ## How it was measured
 

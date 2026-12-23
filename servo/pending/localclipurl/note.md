@@ -1,0 +1,1 @@
+**Resolve fragment-only `clip-path` URLs in the document.** `url(#clip)` always means the current document, but a `<base>` element or an external stylesheet changed what it matched. Stylo now reports such URLs instead of logging an error. Drop when upstream Servo resolves local URLs.

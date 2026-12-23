@@ -1,0 +1,274 @@
+Subject: [PATCH] servo: Send hyperlink pings
+
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 9153445204da9f8bfc842c2eb3bc5b721bfb9e0c..72ebbce35a18d008bf6969d512d9f1a4ad1e967a 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -375,6 +375,8 @@ pub struct Preferences {
+     /// The speed, in meters per second, reported when `dom_geolocation_test_position_enabled`
+     /// is set.
+     pub dom_geolocation_test_speed: f64,
++    /// Whether following a link notifies the URLs in its `ping` attribute.
++    pub dom_hyperlink_auditing_enabled: bool,
+     // feature: Screen Wake Lock API | #43615 | Web/API/Screen_Wake_Lock_API
+     pub dom_wakelock_enabled: bool,
+     // feature: IndexedDB | #6963 | Web/API/IndexedDB_API
+@@ -720,6 +722,7 @@ impl Preferences {
+             dom_geolocation_test_latitude: -37.0675,
+             dom_geolocation_test_longitude: -12.3111,
+             dom_geolocation_test_speed: 0.0,
++            dom_hyperlink_auditing_enabled: false,
+             dom_wakelock_enabled: false,
+             dom_indexeddb_enabled: false,
+             dom_intersection_observer_enabled: false,
+diff --git a/components/script/dom/html/links/auditing.rs b/components/script/dom/html/links/auditing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e916fea67c56224cebc64c5ac979fa1b301091c2
+--- /dev/null
++++ b/components/script/dom/html/links/auditing.rs
+@@ -0,0 +1,149 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! <https://html.spec.whatwg.org/multipage/#hyperlink-auditing>
++
++use bytes::Bytes;
++use headers::HeaderMap;
++use html5ever::local_name;
++use http::Method;
++use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
++use js::context::JSContext;
++use net_traits::blob_url_store::UrlWithBlobClaim;
++use net_traits::request::{
++    CredentialsMode, Destination, Referrer, RequestBuilder, RequestId, RequestMode,
++};
++use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
++use servo_config::pref;
++use servo_url::ServoUrl;
++
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::csp::{GlobalCspReporting, Violation};
++use crate::dom::element::Element;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::node::NodeTraits;
++use crate::dom::performance::performanceresourcetiming::InitiatorType;
++use crate::fetch::body::Extractable;
++use crate::fetch::fetch::RequestWithGlobalScope;
++use crate::fetch::network_listener::{
++    FetchResponseListener, ResourceTimingListener, submit_timing,
++};
++
++/// Notify the URLs in the `ping` attribute that the user follows a hyperlink to `target_url`.
++///
++/// <https://html.spec.whatwg.org/multipage/#hyperlink-auditing>
++pub(crate) fn audit_hyperlink(cx: &mut JSContext, subject: &Element, target_url: &ServoUrl) {
++    if !pref!(dom_hyperlink_auditing_enabled) {
++        return;
++    }
++
++    // Step 1. If subject does not have a ping attribute, then return.
++    let Some(ping) = subject.get_attribute_string_value(&local_name!("ping")) else {
++        return;
++    };
++
++    let document = subject.owner_document();
++    let document_url = document.url();
++    let global = document.global();
++
++    // Step 2. Let pingURLs be the result of splitting the ping attribute's value on ASCII
++    // whitespace and encoding-parsing each token. Ignore tokens that do not parse and URLs
++    // whose scheme is not an HTTP(S) scheme.
++    for token in ping.split_ascii_whitespace() {
++        let Ok(url) = document.encoding_parse_a_url(token) else {
++            continue;
++        };
++        if !matches!(url.scheme(), "http" | "https") {
++            continue;
++        }
++
++        let mut headers = HeaderMap::with_capacity(3);
++        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/ping"));
++        // Omit `Ping-From` when it would reveal the address of a secure page to another origin.
++        if (url.origin() == document_url.origin() || document_url.scheme() != "https") &&
++            let Ok(value) = HeaderValue::from_str(document_url.as_str())
++        {
++            headers.insert(HeaderName::from_static("ping-from"), value);
++        }
++        if let Ok(value) = HeaderValue::from_str(target_url.as_str()) {
++            headers.insert(HeaderName::from_static("ping-to"), value);
++        }
++
++        let Ok(body) = b"PING".to_vec().extract(cx, &global, true) else {
++            continue;
++        };
++        let request = RequestBuilder::new(
++            None,
++            UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone()),
++            Referrer::NoReferrer,
++        )
++        .mode(RequestMode::NoCors)
++        .destination(Destination::None)
++        .with_global_scope(&global)
++        .method(Method::POST)
++        .body(Some(body.into_net_request_body(cx).0))
++        .keep_alive(true)
++        .credentials_mode(CredentialsMode::Include)
++        .headers(headers);
++        global.fetch(
++            request,
++            PingFetchListener { url },
++            global.task_manager().networking_task_source().into(),
++        );
++    }
++}
++
++/// The response to a ping is ignored.
++struct PingFetchListener {
++    url: ServoUrl,
++}
++
++impl FetchResponseListener for PingFetchListener {
++    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
++
++    fn process_response(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        _: Result<FetchMetadata, NetworkError>,
++    ) {
++    }
++
++    fn process_response_chunk(
++        &mut self,
++        _: &mut JSContext,
++        _: &GlobalScope,
++        _: RequestId,
++        _: Bytes,
++    ) {
++    }
++
++    fn process_response_eof(
++        self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        response: Result<(), NetworkError>,
++        timing: ResourceFetchTiming,
++    ) {
++        submit_timing(cx, global, &self, &response, &timing);
++    }
++
++    fn process_csp_violations(
++        &mut self,
++        cx: &mut JSContext,
++        global: &GlobalScope,
++        _: RequestId,
++        violations: Vec<Violation>,
++    ) {
++        global.report_csp_violations(cx, violations, None, None);
++    }
++}
++
++impl ResourceTimingListener for PingFetchListener {
++    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
++        (InitiatorType::Ping, self.url.clone())
++    }
++}
+diff --git a/components/script/dom/html/links/mod.rs b/components/script/dom/html/links/mod.rs
+index b47edd3e923225395acdf02291a795059496c65c..358dbfad50397386d84f00d643056133799bd0bd 100644
+--- a/components/script/dom/html/links/mod.rs
++++ b/components/script/dom/html/links/mod.rs
+@@ -2,5 +2,6 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod auditing;
+ pub(crate) mod htmlhyperlinkelementutils;
+ pub(crate) mod relations;
+diff --git a/components/script/dom/html/links/relations.rs b/components/script/dom/html/links/relations.rs
+index 0f5efded0b7b4e80e150d66af38718402485d6a9..8f79bf26c42a623bdcd3c5bca68c0c22acfc398e 100644
+--- a/components/script/dom/html/links/relations.rs
++++ b/components/script/dom/html/links/relations.rs
+@@ -19,6 +19,7 @@ use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
+ use crate::dom::html::htmlareaelement::HTMLAreaElement;
+ use crate::dom::html::htmlformelement::HTMLFormElement;
+ use crate::dom::html::htmllinkelement::HTMLLinkElement;
++use crate::dom::html::links::auditing::audit_hyperlink;
+ use crate::dom::node::NodeTraits;
+ use crate::dom::types::Element;
+ use crate::dom::window::windowproxy::WindowOpenType;
+@@ -473,6 +474,8 @@ pub(crate) fn follow_hyperlink(
+             return;
+         };
+ 
++        audit_hyperlink(cx, subject, &url);
++
+         // Step 11: Navigate targetNavigable to urlString using subject's node document,
+         //          with referrerPolicy set to subject's hyperlink referrer policy,
+         //          userInvolvement set to userInvolvement, and sourceElement set to
+diff --git a/components/script/dom/performance/performanceresourcetiming.rs b/components/script/dom/performance/performanceresourcetiming.rs
+index 4f9c89be07585b3ca6cbe013d154e0243ff83e5d..ebfed44f5089b5b2767d13ebba7256b89501d13b 100644
+--- a/components/script/dom/performance/performanceresourcetiming.rs
++++ b/components/script/dom/performance/performanceresourcetiming.rs
+@@ -36,6 +36,7 @@ pub(crate) enum InitiatorType {
+     Css,
+     LocalName(#[no_trace] LocalName),
+     Navigation,
++    Ping,
+     XMLHttpRequest,
+     EventSource,
+     Fetch,
+@@ -165,6 +166,7 @@ impl PerformanceResourceTimingMethods<crate::DomTypeHolder> for PerformanceResou
+     fn InitiatorType(&self) -> DOMString {
+         match self.initiator_type {
+             InitiatorType::Beacon => DOMString::from_static("beacon"),
++            InitiatorType::Ping => DOMString::from_static("ping"),
+             InitiatorType::Css => DOMString::from_static("css"),
+             InitiatorType::LocalName(ref n) => TracedDOMString::from(n.clone()).root(),
+             InitiatorType::Navigation => DOMString::from_static("navigation"),
+diff --git a/components/script/dom/svg/svgaelement.rs b/components/script/dom/svg/svgaelement.rs
+index 2bb01e3914a9e8e23e981a64472f4c69e305ab85..18e61ba8ba2d10f75d5e546f2f4fcb073980c334 100644
+--- a/components/script/dom/svg/svgaelement.rs
++++ b/components/script/dom/svg/svgaelement.rs
+@@ -79,6 +79,14 @@ impl SVGAElementMethods<crate::DomTypeHolder> for SVGAElement {
+     animated_string_getter!(Href, href, "href");
+     animated_string_getter!(Target, target, "target");
+ 
++    /// <https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__ping>
++    fn Ping(&self) -> USVString {
++        self.get_ping()
++    }
++
++    // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__ping
++    make_url_setter!(SetPing, "ping");
++
+     // https://svgwg.org/svg2-draft/linking.html#__svg__SVGAElement__rel
+     make_getter!(Rel, "rel");
+ 
+diff --git a/components/script_bindings/webidls/SVGAElement.webidl b/components/script_bindings/webidls/SVGAElement.webidl
+index c2cee9e6fbe4737c6599cc1637d59011afd366cc..5a319e0b4ee7df49d4d84b098b0299f6065c0400 100644
+--- a/components/script_bindings/webidls/SVGAElement.webidl
++++ b/components/script_bindings/webidls/SVGAElement.webidl
+@@ -7,7 +7,7 @@
+ interface SVGAElement : SVGGraphicsElement {
+   [SameObject] readonly attribute SVGAnimatedString target;
+   //attribute DOMString download;
+-  //attribute USVString ping;
++  attribute USVString ping;
+   attribute DOMString rel;
+   [SameObject, PutForwards=value] readonly attribute DOMTokenList relList;
+ 
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 026a5fece2f9a947f0fd140c3d01dc5092d81825..59403f0e3c319cf70d7b2b824c1afb1e655e3c5f 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -39,6 +39,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "dom_entries_api_enabled",
+     "dom_exec_command_enabled",
+     "dom_fontface_enabled",
++    "dom_hyperlink_auditing_enabled",
+     "dom_indexeddb_enabled",
+     "dom_intersection_observer_enabled",
+     "dom_media_devices_enabled",

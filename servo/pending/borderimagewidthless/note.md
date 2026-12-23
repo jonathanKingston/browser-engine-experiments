@@ -1,0 +1,1 @@
+**Paint border images on borders without width.** `border-image-width` or `border-image-outset` can give the image an area even when every border is zero. Drop when upstream Servo checks the image area.

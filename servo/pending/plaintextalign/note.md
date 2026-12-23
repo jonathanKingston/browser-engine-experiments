@@ -1,0 +1,1 @@
+**Use the direction of each `plaintext` paragraph.** `text-align: start` and `end` follow the paragraph and not the block, and so does the order of its line. Drop when upstream Servo resolves the direction for each paragraph.

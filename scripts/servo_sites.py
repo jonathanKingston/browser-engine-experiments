@@ -4,7 +4,7 @@ Live sites change between visits and turn away browsers they don't know, above a
 a data centre. So Chrome first loads each home page once and records every answer. Each
 browser then loads the page from that recording, at the same time, in a new process
 driven through WebDriver. Chrome is the reference: a site counts only when Chrome was
-let in and shows the page again from the recording.
+let in and shows text again from the recording.
 
   servo_sites.py --record DIR --browser chrome=/usr/bin/google-chrome
   servo_sites.py --replay DIR --browser servo=CHECKOUT/target/release/STAGE \\
@@ -49,11 +49,13 @@ STATUSES = ("load", "timeout", "crash", "error")
 GRACE = 10  # Seconds past the limit before a browser that hasn't answered counts as hung.
 DRIVERS = {"chrome": "chromedriver", "firefox": "geckodriver"}
 # What the page holds once loading stops. The text is what a reader could select.
-# Servo answers a failed load with a page of its own, where Chrome and Firefox answer with an error.
-STATS = """const text = document.body ? document.body.innerText : "";
+# Servo answers a failed load with a page of its own, and so does Chrome for some failures.
+# Firefox answers those with an error.
+STATS = r"""const text = document.body ? document.body.innerText : "";
 const root = document.documentElement;
 const failed = "Could not load the requested page: ";
-const failure = document.title == "Error loading page" && text.startsWith(failed) ? text.slice(failed.length)
+const failure = location.protocol == "chrome-error:" ? "net::" + (/ERR_\w+/.exec(text) || ["ERR_FAILED"])[0]
+    : document.title == "Error loading page" && text.startsWith(failed) ? text.slice(failed.length)
     : document.title == "Certificate error" && document.getElementById("allow") ? "certificate" : null;
 return {elements: document.getElementsByTagName("*").length, text: text.length,
         height: root ? root.scrollHeight : 0, host: location.host, failure};"""
@@ -304,22 +306,25 @@ def shows(found, chrome):
 
 
 def reached(site):
-    """Whether Chrome loads the site, and the site let Chrome in when it was recorded."""
+    """Whether the site let Chrome in when it was recorded, and Chrome loads it with text to compare."""
     status = site.get("recorded", {"status": 200})["status"]
-    return site["visits"]["chrome"]["status"] == "load" and status is not None and status < 400
+    chrome = site["visits"]["chrome"]
+    return chrome["status"] == "load" and chrome.get("text", 0) > 0 and status is not None and status < 400
 
 
 def counts(data):
-    """Count each browser's outcomes, and the sites where it shows what Chrome shows.
+    """Count each browser's outcomes, and the sites where it shows what Chrome shows or gets stuck.
 
     Chrome is the reference. A site it can't load from this machine says nothing about the others.
+    A recording of a site that kept Chrome out can redirect to itself, so a hang on it isn't the site's.
     """
     reference = [site["visits"] for site in data["sites"] if reached(site)]
     rows = {}
     for name in data["browsers"]:
         statuses = Counter(site["visits"][name]["status"] for site in data["sites"])
         rows[name] = {**{status: statuses[status] for status in STATUSES},
-                      "shown": sum(shows(visits[name], visits["chrome"]) for visits in reference)}
+                      "shown": sum(shows(visits[name], visits["chrome"]) for visits in reference),
+                      "stuck": sum(visits[name]["status"] in ("crash", "timeout") for visits in reference)}
     return {"sites": len(data["sites"]), "reference": len(reference), "browsers": rows}
 
 
@@ -360,7 +365,7 @@ def summary(data):
     lines = [f"### Sites on {data['date']}", "",
              f"{found['sites']} sites, one visit each on {data['platform']}, with {data['limit']} seconds to load. "
              + ("Each browser loaded the answers Chrome recorded. " if "recorded" in data["sites"][0] else "")
-             + f"Chrome loaded {found['reference']} that let it in.", "",
+             + f"Chrome shows text on {found['reference']} that let it in.", "",
              "| Browser | Version | Loaded | Timed out | Crashed | Failed | Shows half of Chrome's text |",
              "|---|---|---:|---:|---:|---:|---:|"]
     for name, row in found["browsers"].items():
