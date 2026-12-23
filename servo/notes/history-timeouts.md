@@ -40,11 +40,21 @@ Three finish and fail:
 
 ## Checks
 
-The eight patches share one pair, `svgcsstransform` (stage 1504) against `remotenavigation`. It ran on Linux with four processes over 1,793 URLs: the 27 pages, plus history, navigation, iframe, link, form, text fragment, sandbox, `document.open()` and service worker pages as controls. 46 assertions newly pass and three newly fail, all three in `clients-get.https.html`. The WebTransport server was off for both runs because the machine has no IPv6.
+The nine patches share one pair, `svgcsstransform` (stage 1504) against `remotenavigation`. It ran on Linux with four processes over 2,306 URLs: the 27 pages, plus history, navigation, iframe, link, form, text fragment, sandbox, `document.open()`, service worker, form control and form-associated custom element pages as controls. 45 assertions newly pass and three newly fail. The WebTransport server was off for both runs because the machine has no IPv6.
 
-`clients-get` timed out in four of 39 more runs with the patches and none of 39 without. It never uses history. It listens for a message from a frame only after the frame's `load`, and hangs if the message comes first. A local copy of that race gave the same delays on both builds, and the message came first once in 600 frames without the patches and never in 600 with them. `the-history-interface/001.html` and `focus-reset/autofocus.html?delayed-checkpoint` also fail at times on both builds.
+The changed pages ran three more times on each build. 43 of the 45 gains passed in every run with the patches and in none without. The other two are in `same-document-traversal-cross-document-traversal`, which passes at times without them.
 
-The changed pages ran three more times on each build. 39 of the 46 gains passed in every run with the patches and in none without. The other seven vary from run to run. They are in `iframe-src-204`, `window-open-popup`, `same-document-traversal-cross-document-traversal`, `unload/004`, `iframe-loading-lazy-nav-location-replace-set-src` and `embedded-svg-document-fragment-does-not-scroll-parent`.
+The three losses are failures that come and go:
+
+| Page | More runs |
+|---|---|
+| `iframe-src-204-pushState-replaceState` | Passed 18 of 18 on both builds |
+| `the-history-interface/001.html` | Alone, failed 7 of 15 with the patches and 8 of 15 without |
+| `embedded-svg-document-fragment-does-not-scroll-parent` | Alone, failed 7 of 12 with the patches and 10 of 12 without |
+
+`clients-get` timed out in two of 19 runs with the patches and one of 19 without. It listens for a message from a frame only after the frame's `load`, and hangs if the message comes first.
+
+Three of the four WPT pages about restoring form controls pass with the patches: `range-restore-oninput-onchange-event`, `select-restore-invalid-option` and `selectedcontent-restore`. `selectedcontent-multiple-restore` fails before it navigates, on both builds, because `<selectedcontent>` stays empty for a multiple select.
 
 `fetch-event.https.html` gains its seven assertions about history navigation with these patches. The assertions that `client-navigate` and `windowclient-navigate` pass are the same with and without the patches.
 
@@ -53,17 +63,38 @@ Earlier drafts did lose passes, and each loss led to a fix in the patches:
 - Popups opened with `noopener` were loaded again, which broke 18 back-forward cache pages. The constellation recorded an opener for them.
 - A navigation in a frame could replace a traversal that was still loading.
 - An `about:blank` frame lost its `history.state` and `Navigation` state when it was loaded again after a cross-origin page. Its origin was compared with that of its URL, which has none. The constellation now also keeps the `Navigation` key, ID and state of a discarded document.
-- A frame that was loaded again lost its scroll position and form values, which stayed before because the document did. The test suite barely covers this, so local pages compared both builds with Chromium 159. `restoredscroll` and `restoredcontrols` restore them.
+- A frame that was loaded again lost its scroll position and form values, which stayed before because the document did. The test suite barely covers this, so local pages compared both builds with Chromium 159. `restoredscroll`, `restoredcontrols` and `restoredelements` restore them.
 - A sandboxed frame that is not allowed to navigate another window has to get a `SecurityError`, not a silent refusal.
 
 ## Limits
 
-- Form controls are restored just before `DOMContentLoaded`, by name, type and order. Controls that script adds later, custom elements, hidden inputs, passwords, files and controls with `autocomplete=off` start again with their defaults. Before these patches frames kept all of them. Chromium does not keep passwords or `autocomplete=off` either.
-- The scroll position is restored just before `load`, so a slow page stays at the top until then. The scroll positions of elements inside the page are not kept.
-- Neither is restored when the entry leads to another URL than before, for example after a new redirect.
+- The scroll position is restored just before `load`, and form controls just after it, so a slow page shows its defaults until then. Chromium restores controls while it parses the page. The scroll positions of elements inside the page are not kept.
+- Neither is restored when the entry leads to another URL or origin than before, for example after a new redirect or with a new sandbox.
 - Platform objects in `history.state`, such as a `Blob`, are lost when the document is loaded again.
 - After going back from a cross-origin document, `navigation.entries()` lists only the current entry of a document that is loaded again. That entry keeps its key, ID and state.
 - After a response without a document (204, 205 or a download), `document.open()` still aborts fetches, as it did before.
+
+## What is restored
+
+`tests/wpt/mozilla/tests/mozilla/history-restores-user-state.html` checks scroll positions and form controls in a frame. It ran as a local page, with other local pages for the cases below, in this build and in Chromium 159.
+
+| Case | Result |
+|---|---|
+| Text, textarea, checkbox, radio, single and multiple select, range, color, number, date and time types, email, url, tel, search | Restored, with no `input` or `change` event. `indeterminate` is not, as in Chromium |
+| Form-associated custom elements | `formStateRestoreCallback(state, "restore")` gets a string or `FormData`. States with a `File` are not kept |
+| Hidden inputs, files, passwords, `autocomplete=off` on the control or form | Not kept. A password field that the page turned into a text field is not kept either. Chromium 159 kept it in the test page |
+| Controls added, removed, reordered or renamed, another type, another form | Values follow the form, name, type and ID. When controls cannot be told apart and their number changed, they keep their defaults. Chromium fills them in order, so a value can end up in the wrong field |
+| Options removed from a select | The default option |
+| Script that sets values in `DOMContentLoaded` or `load`, or adds controls there | The restored value wins, as in Chromium |
+| Afterwards: a new `value` attribute, `form.reset()`, validity | As for a value that the user typed |
+| The user edits a control before `load` | The edit stays |
+| Leaving again before `load` | The saved state is kept for the next visit. Edits from the short visit are not |
+| Redirect to another page or origin, or a new `sandbox` header | Nothing is restored |
+| `Cache-Control: no-store` | Restored, over HTTP and HTTPS in Chromium. Here it was only tested over HTTP |
+| 5,000 inputs | About 0.25 s to go back; Chromium takes 0.04 s |
+| Text area with 8 MB in one line | About 5 s to go back; Chromium takes 0.25 s. Setting the same value from script takes as long without these patches, and nearly all of it is layout |
+
+The state lives in the constellation, in memory only, and goes away with its history entry or when the embedder clears the history. With `--multiprocess` it is sent to the process that starts to load the entry's URL. If that load is then redirected to another origin in the same process, script never sees the state, but the process has received it. A process can only save state for its own documents.
 
 ## Patches that landed first
 
