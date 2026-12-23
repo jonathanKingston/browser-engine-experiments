@@ -1,0 +1,746 @@
+Subject: [PATCH] servo: Override compat preferences for the pages of a site
+
+diff --git a/components/config/compat.rs b/components/config/compat.rs
+index 1120cff66ead20d9570d9c0a71f9892fee813c90..5d123d54e283433ccac895c225c6999b643ba69f 100644
+--- a/components/config/compat.rs
++++ b/components/config/compat.rs
+@@ -71,6 +71,61 @@ impl CompatSwitches {
+     }
+ }
+ 
++/// The switches that have a value of their own in one page. All others follow [`global`], also when
++/// that changes while the page is open.
++///
++/// A top-level document looks this up when it is created, see [`CompatOverrides::for_site`]. Its
++/// frames and dedicated workers get a copy.
++#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
++pub struct CompatOverrides {
++    /// The bits of the switches that are overridden.
++    mask: u64,
++    /// The values of these switches. All other bits are zero.
++    values: u64,
++}
++
++impl CompatOverrides {
++    /// Find a site in the `site_compat_overrides` preference. The site is a registrable domain or
++    /// an IP address.
++    pub fn for_site(site: &str) -> Self {
++        Self::parse(&crate::prefs::get().site_compat_overrides, site)
++    }
++
++    /// Entries are separated by semicolons: `a.example compat_x_enabled=false compat_y_enabled=true`.
++    /// Unknown names and values are ignored.
++    fn parse(preference: &str, site: &str) -> Self {
++        let mut overrides = Self::default();
++        for entry in preference.split(';') {
++            let mut words = entry.split_whitespace();
++            if !words
++                .next()
++                .is_some_and(|name| name.eq_ignore_ascii_case(site))
++            {
++                continue;
++            }
++            for (name, value) in words.filter_map(|word| word.split_once('=')) {
++                if let (Some(switch), Ok(enabled)) = (CompatSwitch::from_name(name), value.parse())
++                {
++                    overrides.set(switch, enabled);
++                }
++            }
++        }
++        overrides
++    }
++
++    fn set(&mut self, switch: CompatSwitch, enabled: bool) {
++        self.mask |= switch.bit();
++        self.values &= !switch.bit();
++        if enabled {
++            self.values |= switch.bit();
++        }
++    }
++
++    pub fn is_enabled(self, switch: CompatSwitch) -> bool {
++        CompatSwitches((global().0 & !self.mask) | self.values).is_enabled(switch)
++    }
++}
++
+ pub(crate) fn set_global(switches: CompatSwitches) {
+     GLOBAL.store(switches.0, Ordering::Release);
+ }
+@@ -93,6 +148,29 @@ mod tests {
+     use super::*;
+     use crate::prefs::Preferences;
+ 
++    #[test]
++    fn overrides_only_apply_to_their_site() {
++        const BARS: CompatSwitch = CompatSwitch::compat_window_bars_enabled;
++        const COPY: CompatSwitch = CompatSwitch::compat_empty_copy_enabled;
++        let preference = "A.test compat_window_bars_enabled=false unknown=false nonsense;; \
++                          127.0.0.1 compat_window_bars_enabled=maybe compat_empty_copy_enabled=true";
++
++        let overrides = CompatOverrides::parse(preference, "a.test");
++        assert_eq!((overrides.mask, overrides.values), (BARS.bit(), 0));
++        assert!(!overrides.is_enabled(BARS));
++        assert!(overrides.is_enabled(COPY));
++
++        let overrides = CompatOverrides::parse(preference, "127.0.0.1");
++        assert_eq!((overrides.mask, overrides.values), (COPY.bit(), COPY.bit()));
++
++        for (preference, site) in [(preference, "b.test"), (preference, ""), ("", "a.test")] {
++            assert_eq!(
++                CompatOverrides::parse(preference, site),
++                CompatOverrides::default()
++            );
++        }
++    }
++
+     #[test]
+     fn switches_are_preferences() {
+         let name = "compat_window_bars_enabled";
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 5c983bb7230e8865b6392eacc76dfff7dab19ff9..d27b2b791ffb91884ecb45b53954353258a4ce63 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -257,6 +257,9 @@ pub struct Preferences {
+     /// The `compat_*` preferences. Each one is a file in `components/config/compat`.
+     #[servo_preferences(table)]
+     pub compat: CompatSwitches,
++    /// Values of `compat_*` preferences that only apply to the pages of some sites, such as
++    /// `a.example compat_window_bars_enabled=false; b.example compat_empty_copy_enabled=false`.
++    pub site_compat_overrides: String,
+     pub fonts_default: String,
+     pub fonts_serif: String,
+     pub fonts_sans_serif: String,
+@@ -749,6 +752,7 @@ impl Preferences {
+             accessibility_enabled: false,
+             expensive_accessibility_test_assertions_enabled: false,
+             compat: CompatSwitches::DEFAULT,
++            site_compat_overrides: String::new(),
+             fonts_default: String::new(),
+             fonts_default_monospace_size: 13,
+             fonts_default_size: 16,
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index e5826d22f1b3a36628055b6f0583fe92e29774ce..32d793b8e3d230e34a10736dc086fbab301f50be 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -1130,6 +1130,9 @@ where
+             user_content_manager_id,
+             target_snapshot_params,
+             frame_name: name,
++            inherited_compat_overrides: parent_pipeline_id
++                .and_then(|id| self.pipelines.get(&id))
++                .map(|parent| parent.compat_overrides),
+         };
+         let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
+             Ok(pipeline) => pipeline,
+@@ -1963,10 +1966,11 @@ where
+                 self.answer_pending_service_worker_client_queries(source_pipeline_id);
+             },
+             // Update pipeline url after redirections
+-            ScriptToConstellationMessage::SetFinalUrl(final_url) => {
++            ScriptToConstellationMessage::SetFinalUrl(final_url, compat_overrides) => {
+                 // The script may have finished loading after we already started shutting down.
+                 if let Some(ref mut pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                     pipeline.url = final_url;
++                    pipeline.compat_overrides = compat_overrides;
+                 } else {
+                     warn!("constellation got set final url message for dead pipeline");
+                 }
+@@ -4540,7 +4544,7 @@ where
+             .get(&webview_id)
+             .is_none_or(|webview| webview.hidden());
+         let is_private = is_private || is_parent_private;
+-        let pipeline = Pipeline::new_already_spawned(
++        let mut pipeline = Pipeline::new_already_spawned(
+             new_pipeline_id,
+             browsing_context_id,
+             webview_id,
+@@ -4550,6 +4554,11 @@ where
+             webview_hidden,
+             load_info.load_data,
+         );
++        pipeline.compat_overrides = self
++            .pipelines
++            .get(&parent_pipeline_id)
++            .map(|parent| parent.compat_overrides)
++            .unwrap_or_default();
+ 
+         assert!(!self.pipelines.contains_key(&new_pipeline_id));
+         self.pipelines.insert(new_pipeline_id, pipeline);
+@@ -4639,7 +4648,7 @@ where
+                 },
+             };
+         let new_pipeline_id = PipelineId::new();
+-        let pipeline = Pipeline::new_already_spawned(
++        let mut pipeline = Pipeline::new_already_spawned(
+             new_pipeline_id,
+             new_browsing_context_id,
+             new_webview_id,
+@@ -4652,6 +4661,9 @@ where
+             false, /* hidden */
+             load_data,
+         );
++        if !noopener && let Some(opener) = self.pipelines.get(&opener_pipeline_id) {
++            pipeline.compat_overrides = opener.compat_overrides;
++        }
+         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
+             new_webview_id,
+             new_pipeline_id,
+diff --git a/components/constellation/pipeline.rs b/components/constellation/pipeline.rs
+index 3e36b7c98fad42fae95d83aa341f96b66f128bd5..18a4c648069efc7b048799108486d28b20ddd47a 100644
+--- a/components/constellation/pipeline.rs
++++ b/components/constellation/pipeline.rs
+@@ -16,6 +16,7 @@ use script_traits::{
+ };
+ use servo_base::generic_channel::SendError;
+ use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
++use servo_config::compat::CompatOverrides;
+ use servo_constellation_traits::{LoadData, ServiceWorkerClient, ServiceWorkerManagerFactory};
+ use servo_url::ServoUrl;
+ 
+@@ -87,6 +88,9 @@ pub struct Pipeline {
+     /// The title of this pipeline's document.
+     pub title: String,
+ 
++    /// The `compat_*` preferences that have a value of their own in this pipeline's document.
++    pub compat_overrides: CompatOverrides,
++
+     /// The [`FocusSequenceNumber`] of this [`Pipeline`].
+     pub focus_sequence: FocusSequenceNumber,
+ 
+@@ -159,6 +163,7 @@ impl Pipeline {
+             completely_loaded: false,
+             load_finished: false,
+             title: String::new(),
++            compat_overrides: CompatOverrides::default(),
+             focus_sequence: FocusSequenceNumber::default(),
+             // Assume that every new Pipeline has an active document until told otherwise.
+             has_active_document: true,
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 902647922a7d77c026e301b2ac66b022efe691f5..e257207e2f7e989034e25be20f6ab1050cd1360e 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::CallbackSetter;
+ use servo_base::id::PipelineId;
+ use servo_config::compat;
++use servo_config::compat::CompatSwitch;
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use tokio::sync::futures::OwnedNotified;
+ use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+@@ -384,7 +385,9 @@ pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::R
+             Initiator::Download => csp::Initiator::Download,
+             Initiator::ImageSet => csp::Initiator::ImageSet,
+             Initiator::Manifest => csp::Initiator::Manifest,
+-            Initiator::Prefetch if compat!(compat_prefetch_default_src_enabled) => {
++            Initiator::Prefetch
++                if request.compat(CompatSwitch::compat_prefetch_default_src_enabled) =>
++            {
+                 csp::Initiator::PrefetchWithDefaultSrc
+             },
+             Initiator::Prefetch => csp::Initiator::Prefetch,
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 13a0b504c91b3bcf9067921236e27d9fe6b97344..60bec73d83eb098079684c26c5ceae0348a4b749 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -144,6 +144,7 @@ fn controlled_client(
+         network_partition_key: None,
+         service_worker_client_id: None,
+         service_worker_registration_id: Some(registration_id),
++        compat_overrides: Default::default(),
+     }
+ }
+ 
+diff --git a/components/script/browsing_context.rs b/components/script/browsing_context.rs
+index 31d21c6b2e0adf6cacde1f09cb0cae201bda84a8..e32e6c801bba982456d413ab96e0011bd132165c 100644
+--- a/components/script/browsing_context.rs
++++ b/components/script/browsing_context.rs
+@@ -152,6 +152,12 @@ pub(crate) fn create_a_new_browsing_context_and_document(
+             details.frame_element,
+         );
+ 
++        if let Some(creator) = creator {
++            window
++                .as_global_scope()
++                .set_compat_overrides(creator.global().compat_overrides());
++        }
++
+         script_thread.post_create_realm(cx, details.new_pipeline_id, &window);
+ 
+         Some((window, image_cache))
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+index ffff1a4d08d9e52ff3a4f7cccd22f01ee54de34c..6796b817c7f024deba38d0e5afda7d10a19345da 100644
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -66,6 +66,7 @@ use servo_base::id::{
+ };
+ #[cfg(feature = "webgl")]
+ use servo_canvas_traits::webgl::WebGLChan;
++use servo_config::compat::{CompatOverrides, CompatSwitch};
+ use servo_config::pref;
+ use servo_constellation_traits::{
+     BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
+@@ -399,6 +400,11 @@ pub(crate) struct GlobalScope {
+     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+     #[no_trace]
+     inherited_upgrade_insecure_navigations_set: DomRefCell<HashSet<UpgradeInsecureNavigations>>,
++
++    /// The `compat_*` preferences that have a value of their own in this global.
++    #[no_trace]
++    #[ignore_malloc_size_of = "No heap data"]
++    compat_overrides: Cell<CompatOverrides>,
+ }
+ 
+ impl GlobalScope {
+@@ -550,6 +556,7 @@ impl GlobalScope {
+             inherited_upgrade_insecure_navigations_set: DomRefCell::new(
+                 inherited_upgrade_insecure_navigations_set,
+             ),
++            compat_overrides: Default::default(),
+         }
+     }
+ 
+@@ -2582,9 +2589,24 @@ impl GlobalScope {
+                 .downcast::<WorkerGlobalScope>()
+                 .and_then(|worker| worker.service_worker_client_id()),
+             service_worker_registration_id: self.service_worker_registration_id(),
++            compat_overrides: self.compat_overrides(),
+         }
+     }
+ 
++    /// The `compat_*` preferences that have a value of their own in this global.
++    pub(crate) fn compat_overrides(&self) -> CompatOverrides {
++        self.compat_overrides.get()
++    }
++
++    pub(crate) fn set_compat_overrides(&self, overrides: CompatOverrides) {
++        self.compat_overrides.set(overrides);
++    }
++
++    /// Whether a `compat_*` preference is on in this global.
++    pub(crate) fn compat(&self, switch: CompatSwitch) -> bool {
++        self.compat_overrides().is_enabled(switch)
++    }
++
+     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
+     pub(crate) fn policy_container(&self) -> Arc<PolicyContainer> {
+         if let Some(window) = self.downcast::<Window>() {
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index c0725fb81937ed327bafc796eff2a4ec9dec7191..3a74ba5c2465d46f2845dee6fb266e4eb600d528 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -24,6 +24,7 @@ use js::realm::CurrentRealm;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::headers::get_value_from_header_list;
+ use net_traits::image_cache::ImageCache;
++use net_traits::pub_domains::compat_overrides_for_origin;
+ use net_traits::request::{
+     CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, RedirectMode, Referrer,
+     RequestBuilder, ServiceWorkersMode,
+@@ -361,7 +362,7 @@ impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
+ impl ServiceWorkerGlobalScope {
+     #[allow(clippy::too_many_arguments)]
+     fn new_inherited(
+-        init: WorkerGlobalScopeInit,
++        mut init: WorkerGlobalScopeInit,
+         browsing_context_id: BrowsingContextId,
+         webview_id: WebViewId,
+         worker_type: WorkerType,
+@@ -380,6 +381,8 @@ impl ServiceWorkerGlobalScope {
+         worker_id: ServiceWorkerId,
+         scripts: ServiceWorkerScripts,
+     ) -> ServiceWorkerGlobalScope {
++        // This worker can serve pages in frames of several sites, so it follows its own.
++        init.compat_overrides = compat_overrides_for_origin(&scope_url.origin());
+         ServiceWorkerGlobalScope {
+             workerglobalscope: WorkerGlobalScope::new_inherited(
+                 init,
+diff --git a/components/script/dom/window/barprop.rs b/components/script/dom/window/barprop.rs
+index a120d03705bdba1a4536e08f88f7564e2b937061..19ea0c160e343cc53b0657e1ace7295baf5a2d95 100644
+--- a/components/script/dom/window/barprop.rs
++++ b/components/script/dom/window/barprop.rs
+@@ -5,7 +5,7 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use script_bindings::reflector::{Reflector, reflect_dom_object};
+-use servo_config::compat;
++use servo_config::compat::CompatSwitch;
+ 
+ use crate::dom::bindings::codegen::Bindings::BarPropBinding::BarPropMethods;
+ use crate::dom::bindings::root::{Dom, DomRoot};
+@@ -38,7 +38,10 @@ impl BarPropMethods<crate::DomTypeHolder> for BarProp {
+         // Step 2. If browsingContext is null, then return true.
+         // Note: WPT expects false instead.
+         if self.window.undiscarded_window_proxy().is_none() {
+-            return !compat!(compat_window_bars_enabled);
++            return !self
++                .window
++                .as_global_scope()
++                .compat(CompatSwitch::compat_window_bars_enabled);
+         }
+         // Step 3. Return the negation of browsingContext's top-level browsing context's is popup.
+         !self.window.webview_state().is_popup.get()
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 193691582f4b7f8b8774f208225f7f2b019b164a..6753e44476bedee0f67151ba60d0eef7a4f3a5ff 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -1201,6 +1201,7 @@ impl Window {
+                 .get()
+                 .and_then(|navigator| navigator.service_worker_client_id()),
+             service_worker_registration_id: self.as_global_scope().service_worker_registration_id(),
++            compat_overrides: self.as_global_scope().compat_overrides(),
+         }
+     }
+ 
+diff --git a/components/script/dom/window/windowproxy.rs b/components/script/dom/window/windowproxy.rs
+index f3670735ff0def1edbba1a7afd67f53dd75ce40c..dd694cde9dfad76ec2433640180cfbbe8d650547 100644
+--- a/components/script/dom/window/windowproxy.rs
++++ b/components/script/dom/window/windowproxy.rs
+@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel;
+ use servo_base::generic_channel::GenericSend;
+ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+-use servo_config::compat;
++use servo_config::compat::CompatSwitch;
+ use servo_constellation_traits::{
+     AuxiliaryWebViewCreationRequest, LoadData, LoadOrigin, NavigationHistoryBehavior,
+     ScriptToConstellationMessage,
+@@ -637,7 +637,9 @@ impl WindowProxy {
+             // the result of checking if a popup window is requested, given tokenizedFeatures.
+             // Note: WPT expects that a window without an opener is never a popup.
+             let can_be_popup = window_type == WindowOpenType::NewAndUnrestricted ||
+-                !compat!(compat_window_bars_enabled);
++                !source_document
++                    .global()
++                    .compat(CompatSwitch::compat_window_bars_enabled);
+             if can_be_popup && is_popup_window_requested(&tokenized_features) {
+                 target_window.set_is_popup();
+             }
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index 5ce795d0093aad95fe5d097a2fb525c755903749..a084c2daefb9b99ee9689190c22a6ed1754f8e1f 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -497,6 +497,7 @@ impl DedicatedWorkerGlobalScope {
+                     network_partition_key: None,
+                     service_worker_client_id: None,
+                     service_worker_registration_id: None,
++                    compat_overrides: init.compat_overrides,
+                 };
+ 
+                 let event_loop_sender = ScriptEventLoopSender::DedicatedWorker {
+diff --git a/components/script/dom/workers/sharedworkerglobalscope.rs b/components/script/dom/workers/sharedworkerglobalscope.rs
+index 0f339f93b2167b45cf0459fc94b57ea96cf4e3d9..a0afe181b422dc85866e162ceea6502373a4b213 100644
+--- a/components/script/dom/workers/sharedworkerglobalscope.rs
++++ b/components/script/dom/workers/sharedworkerglobalscope.rs
+@@ -291,6 +291,7 @@ impl SharedWorkerGlobalScope {
+             network_partition_key: creation.top_level_site,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
++            compat_overrides: init.compat_overrides,
+         };
+         // <https://html.spec.whatwg.org/multipage/#set-up-a-worker-environment-settings-object>
+         // Step 3. Let origin be a unique opaque origin if worker global scope's url's scheme is "data"; otherwise outside settings's origin.
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index 04546d2c30b3d31d4147ec452fe9169e7c6f914b..26ba905636ff247c91d1f227a347eed92dc2ef53 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -175,6 +175,7 @@ pub(crate) fn prepare_workerscope_init(
+             .upgrade_insecure_navigations_set()
+             .clone(),
+         inherited_service_worker_controller: global.service_worker_controller(),
++        compat_overrides: global.compat_overrides(),
+         unminify_js: global.unminify_javascript(),
+         #[cfg(feature = "webgl")]
+         webgl_chan,
+@@ -493,7 +494,7 @@ impl WorkerGlobalScope {
+         #[cfg(feature = "devtools")]
+         let devtools_receiver = init.from_devtools_sender.as_ref().and(devtools_receiver);
+ 
+-        Self {
++        let scope = Self {
+             globalscope: GlobalScope::new_inherited(
+                 #[cfg(feature = "devtools")]
+                 init.to_devtools_sender,
+@@ -554,7 +555,11 @@ impl WorkerGlobalScope {
+             module_map: Default::default(),
+             online: init.online.into(),
+             image_codec,
+-        }
++        };
++        scope
++            .globalscope
++            .set_compat_overrides(init.compat_overrides);
++        scope
+     }
+ 
+     /// The id of the environment that is reserved for this global while its script is fetched.
+diff --git a/components/script/dom/worklet/worklet.rs b/components/script/dom/worklet/worklet.rs
+index b919a6e366d9e7d3ff834cc96d398a378333a2da..c05bac0345623a475ab01b93552b9f9b9dbbe236 100644
+--- a/components/script/dom/worklet/worklet.rs
++++ b/components/script/dom/worklet/worklet.rs
+@@ -781,6 +781,7 @@ impl WorkletThread {
+             network_partition_key: None,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
++            compat_overrides: global.compat_overrides(),
+         };
+ 
+         // Step 2. If moduleResponsesMap[requestURL] is "fetching", wait in parallel until that entry's value changes, then queue a task on the networking task source to proceed with running the following steps.
+diff --git a/components/script/dom/worklet/workletglobalscope.rs b/components/script/dom/worklet/workletglobalscope.rs
+index cc727dc9beb5c785f1574d25a94b2280bda72d48..a2720e6d8ce38dad80b90c97e44cf6d729b147a7 100644
+--- a/components/script/dom/worklet/workletglobalscope.rs
++++ b/components/script/dom/worklet/workletglobalscope.rs
+@@ -24,6 +24,7 @@ use script_traits::Painter;
+ #[cfg(feature = "devtools")]
+ use servo_base::generic_channel::GenericCallback;
+ use servo_base::id::PipelineId;
++use servo_config::compat::CompatOverrides;
+ use servo_constellation_traits::ScriptToConstellationSender;
+ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+ use storage_traits::StorageThreads;
+@@ -134,7 +135,7 @@ impl WorkletGlobalScope {
+     ) -> Self {
+         let script_event_loop_sender = executor.event_loop_sender();
+ 
+-        Self {
++        let scope = Self {
+             globalscope: GlobalScope::new_inherited(
+                 #[cfg(feature = "devtools")]
+                 init.devtools_chan.clone(),
+@@ -166,7 +167,11 @@ impl WorkletGlobalScope {
+             origin: MutableOrigin::new(ImmutableOrigin::new_opaque()),
+             closing,
+             module_map: Default::default(),
+-        }
++        };
++        scope
++            .globalscope
++            .set_compat_overrides(init.compat_overrides);
++        scope
+     }
+ 
+     pub(crate) fn module_map(
+@@ -242,6 +247,7 @@ impl From<&Window> for WorkletGlobalScopeInit {
+                 .as_global_scope()
+                 .upgrade_insecure_navigations_set()
+                 .clone(),
++            compat_overrides: global_scope.compat_overrides(),
+         }
+     }
+ }
+@@ -272,6 +278,8 @@ pub(crate) struct WorkletGlobalScopeInit {
+     pub(crate) script_to_constellation_sender: ScriptToConstellationSender,
+     /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+     pub(crate) inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
++    /// The `compat_*` preferences that have a value of their own in the document.
++    pub(crate) compat_overrides: CompatOverrides,
+ }
+ 
+ /// <https://drafts.css-houdini.org/worklets/#worklet-global-scope-type>
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 873d0a5f5136872fe8478d444e04debc2b5852e8..0d774f679cf045b5d9bffd4f52f173bc6f54f5e0 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3838,8 +3838,16 @@ impl ScriptThread {
+         if let Some(directive) = &fragment_directive {
+             history_url.append_fragment_directive(directive);
+         }
++        // A sandboxed document has an opaque origin, and `about:blank` has no site of its own.
++        let url_origin = final_url.origin();
++        let compat_overrides = incomplete.compat_overrides(if url_origin.is_tuple() {
++            &url_origin
++        } else {
++            origin.immutable()
++        });
+         let _ = script_to_constellation_chan.send(ScriptToConstellationMessage::SetFinalUrl(
+             history_url.clone(),
++            compat_overrides,
+         ));
+ 
+         debug!(
+@@ -3931,6 +3939,11 @@ impl ScriptThread {
+             },
+         };
+ 
++        // The window may come from the initial `about:blank` document.
++        window
++            .as_global_scope()
++            .set_compat_overrides(compat_overrides);
++
+         self.post_create_realm(cx, incomplete.pipeline_id, &window);
+ 
+         let mut realm = enter_auto_realm(cx, &*window);
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 7c3565fed829f72f26656b9e8bfa40998de329e3..375300a274d25fb3ee544028e3cbfa853bf53336 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -16,6 +16,7 @@ use http::header;
+ use js::context::JSContext;
+ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::fetch_controller::FetchController;
++use net_traits::pub_domains::compat_overrides_for_origin;
+ use net_traits::request::{
+     CredentialsMode, Destination, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+     RequestBuilder, RequestClient, RequestMode, ServiceWorkersMode,
+@@ -29,6 +30,7 @@ use script_bindings::inheritance::Castable;
+ use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::id::{BrowsingContextId, PipelineId, ServiceWorkerClientId, WebViewId};
++use servo_config::compat::CompatOverrides;
+ use servo_constellation_traits::{
+     LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
+     TargetSnapshotParams,
+@@ -232,6 +234,9 @@ pub(crate) struct InProgressLoad {
+     pub(crate) target_snapshot_params: TargetSnapshotParams,
+     /// Name of this iframe, if any
+     pub(crate) frame_name: Option<String>,
++    /// The `compat_*` preferences that have a value of their own in the parent document.
++    #[no_trace]
++    pub(crate) inherited_compat_overrides: Option<CompatOverrides>,
+     /// The fragment directive of the document's session history entry. It is not part of the URL
+     /// in the [`LoadData`], so requests and service workers do not see it.
+     pub(crate) fragment_directive: Option<String>,
+@@ -263,10 +268,18 @@ impl InProgressLoad {
+             user_content_manager_id: new_pipeline_info.user_content_manager_id,
+             target_snapshot_params: new_pipeline_info.target_snapshot_params,
+             frame_name: new_pipeline_info.frame_name,
++            inherited_compat_overrides: new_pipeline_info.inherited_compat_overrides,
+             fragment_directive,
+         }
+     }
+ 
++    /// The `compat_*` preferences that have a value of their own in the document of this load, if
++    /// it is a frame or a top-level document with the given origin.
++    pub(crate) fn compat_overrides(&self, origin: &ImmutableOrigin) -> CompatOverrides {
++        self.inherited_compat_overrides
++            .unwrap_or_else(|| compat_overrides_for_origin(origin))
++    }
++
+     pub(crate) fn webview_id(&self) -> WebViewId {
+         self.webview_state.id
+     }
+@@ -307,6 +320,7 @@ impl InProgressLoad {
+             network_partition_key: None,
+             service_worker_client_id: None,
+             service_worker_registration_id: None,
++            compat_overrides: self.compat_overrides(&self.load_data.url.origin()),
+         };
+ 
+         let mut request_builder = RequestBuilder::new(
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index e86007b73682d44680ec253288bac2c5054b0e9c..ab345f94bc2484375bc459d60672d3e2bbd5524b 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -49,6 +49,7 @@ use servo_base::id::{
+ use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
+ #[cfg(feature = "webgl")]
+ use servo_canvas_traits::webgl::WebGLChan;
++use servo_config::compat::CompatOverrides;
+ use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+ use storage_traits::StorageThreads;
+ use storage_traits::client_storage::connection::ToClient;
+@@ -915,6 +916,9 @@ pub struct WorkerGlobalScopeInit {
+     pub inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
+     /// The service worker that controls the creator. A worker with a `blob:` URL inherits it.
+     pub inherited_service_worker_controller: Option<ServiceWorkerController>,
++    /// The `compat_*` preferences that have a value of their own in the creator of the worker.
++    #[ignore_malloc_size_of = "No heap data"]
++    pub compat_overrides: CompatOverrides,
+     /// Unminify Javascript.
+     pub unminify_js: bool,
+     /// Handle for communicating messages to the WebGL thread, if available.
+@@ -1189,7 +1193,7 @@ pub enum ScriptToConstellationMessage {
+     /// There is none if the document cannot use service workers.
+     ActivateDocument(Option<ServiceWorkerClient>),
+     /// Update the pipeline Url, which can change after redirections.
+-    SetFinalUrl(ServoUrl),
++    SetFinalUrl(ServoUrl, CompatOverrides),
+     /// The `WebView` that this message comes from was opened as a popup.
+     SetIsPopup,
+     /// A log entry, with the top-level browsing context id and thread name
+diff --git a/components/shared/net/pub_domains.rs b/components/shared/net/pub_domains.rs
+index 498bd9d006888b010d13f43c5750ac72daeaf554..d6d451d0360cc3130ffc490a0bc28dbb11a43ab6 100644
+--- a/components/shared/net/pub_domains.rs
++++ b/components/shared/net/pub_domains.rs
+@@ -22,6 +22,7 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+ use malloc_size_of_derive::MallocSizeOf;
+ use rustc_hash::FxHashSet;
+ use serde::{Deserialize, Serialize};
++use servo_config::compat::CompatOverrides;
+ use servo_url::origin::Scheme;
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ 
+@@ -209,6 +210,14 @@ pub fn registered_domain_name(url: &ServoUrl) -> Option<Host> {
+     }
+ }
+ 
++/// The `compat_*` preferences that have a value of their own on the site of this origin.
++pub fn compat_overrides_for_origin(origin: &ImmutableOrigin) -> CompatOverrides {
++    match Site::from_origin(origin) {
++        Site::Opaque(..) => CompatOverrides::default(),
++        Site::Tuple { host, .. } => CompatOverrides::for_site(&host.to_string()),
++    }
++}
++
+ /// A [site](https://html.spec.whatwg.org/multipage/#site).
+ #[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+ pub enum Site {
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index daa762d361ac5a90fa19dd85656e01402ef89e20..1e7f27360e783369f5c3ed348d63ef4a9c785272 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -17,6 +17,7 @@ use rustc_hash::FxHashMap;
+ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::GenericSharedMemory;
+ use servo_base::id::{PipelineId, ServiceWorkerClientId, ServiceWorkerRegistrationId, WebViewId};
++use servo_config::compat::{CompatOverrides, CompatSwitch};
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::oneshot::Sender as TokioSender;
+ use url::Position;
+@@ -289,6 +290,9 @@ pub struct RequestClient {
+     /// Net looks it up among those that the service worker manager of [`Self::origin`] has
+     /// published, so this cannot name a service worker of another origin.
+     pub service_worker_registration_id: Option<ServiceWorkerRegistrationId>,
++    /// The `compat_*` preferences that have a value of their own in this client.
++    #[ignore_malloc_size_of = "No heap data"]
++    pub compat_overrides: CompatOverrides,
+ }
+ 
+ impl RequestClient {
+@@ -1006,6 +1010,15 @@ pub struct Request {
+ }
+ 
+ impl Request {
++    /// Whether a `compat_*` preference is on in the page that makes this request.
++    pub fn compat(&self, switch: CompatSwitch) -> bool {
++        self.client
++            .as_ref()
++            .map(|client| client.compat_overrides)
++            .unwrap_or_default()
++            .is_enabled(switch)
++    }
++
+     pub fn new(
+         id: RequestId,
+         url: UrlWithBlobClaim,
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+index 92daef3ace744e6353eb6681818c2eaa310d53ea..aad24fbc5a811f441da77650315079e4167c57f1 100644
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -47,6 +47,7 @@ use servo_base::id::{
+ use servo_bluetooth_traits::BluetoothRequest;
+ #[cfg(feature = "webgl")]
+ use servo_canvas_traits::webgl::WebGLPipeline;
++use servo_config::compat::CompatOverrides;
+ use servo_config::prefs::PrefValue;
+ use servo_constellation_traits::{
+     KeyboardScroll, LoadData, NavigationHistoryBehavior, NavigationTraversalError,
+@@ -105,6 +106,9 @@ pub struct NewPipelineInfo {
+     pub target_snapshot_params: TargetSnapshotParams,
+     /// Name of this iframe, if any
+     pub frame_name: Option<String>,
++    /// The `compat_*` preferences that have a value of their own in the parent document. A
++    /// top-level document looks up those of its site instead.
++    pub inherited_compat_overrides: Option<CompatOverrides>,
+ }
+ 
+ /// When a pipeline is closed, should its browsing context be discarded too?
