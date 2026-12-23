@@ -1,0 +1,1 @@
+**Add preferences for behavior that differs from specifications.** Turn off `compat_beacon_mixed_content_enabled` or `compat_drag_target_enabled` to follow the specification instead. [The list of differences](../../notes/specification-differences.md) names the rest.
