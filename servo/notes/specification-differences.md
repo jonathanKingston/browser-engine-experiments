@@ -18,7 +18,17 @@ The preferences are named `compat_*_enabled` and are on by default. Turn one off
 
 `compatprefs` adds both preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
-`compatserviceworkers`, `compatwebtransport` and `compatflexbox` add the others. With each one off, only its own lines change on [a local page](../bench/compat-preferences.html). Chromium 159 gives the same results as the defaults there. The WPT comparison is still to come.
+`compatserviceworkers`, `compatwebtransport` and `compatflexbox` add the others. On [a local page](../bench/compat-preferences.html), turning one off changes only its own result, and Chromium 159 agrees with the defaults.
+
+The [saved pair](../pending/compatflexbox/focused.json.gz) covers all 2,834 pages of `css-flexbox`, `css-sizing`, `service-workers` and `webtransport`. With the defaults, 2,321 pages pass before and 2,323 after. Each preference was then turned off once, and changed these pages:
+
+| Preference | Pages run | Pages that change |
+|---|---:|---|
+| [`compat_flex_min_content_enabled`](../results/controls/compatflexbox-flexmincontent-off.json.gz) | 2,339 | Reverses the 19 changes that stage 988 recorded in `css-flexbox`: 3 pages stop passing and `row-008.html` passes |
+| [`compat_navigation_preload_header_enabled`](../results/controls/compatflexbox-navigationpreloadheader-off.json.gz) | 340 | `navigation-preload/get-state` fails |
+| [`compat_service_worker_removed_frame_enabled`](../results/controls/compatflexbox-serviceworkerremovedframe-off.json.gz) | 340 | `detached-context` fails |
+| [`compat_service_worker_message_source_enabled`](../results/controls/compatflexbox-serviceworkermessagesource-off.json.gz) | 340 | `extendable-message-event` and `navigate-window` time out, because they listen for replies in the frame that owns the worker object |
+| [`compat_webtransport_absolute_url_enabled`](../results/controls/compatflexbox-webtransportabsoluteurl-off.json.gz) | 155 | The four `constructor` pages fail for `null`, `''` and `'no-scheme'` |
 
 ## Without a preference yet
 
