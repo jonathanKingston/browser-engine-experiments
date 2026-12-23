@@ -1,0 +1,1 @@
+**Restore form controls in a document that is loaded again.** Keep changed text, checkboxes, radio buttons and selections, as Chromium does. Passwords, files and controls with `autocomplete=off` are not kept.
