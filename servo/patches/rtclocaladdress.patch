@@ -1,0 +1,561 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4877e270cb21421670de2517f26cf4fb8e49683d..0480151012f8dbaa6a311208477cd4c87f036988 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -10556,6 +10556,7 @@ dependencies = [
+  "rtc",
+  "servo-media-streams",
+  "servo-media-webrtc",
++ "socket2",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index cb66de902dd39725471a4be501a86d2e3615155e..0aebbdd0117cbdfc42eee1e4aeb854c2b31e642b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -242,6 +242,7 @@ sha3 = "0.12"
+ signal-hook-registry = "1.4.8"
+ skrifa = "0.49.0"
+ smallvec = { version = "1.15", features = ["serde", "union"] }
++socket2 = "0.6"
+ speexdsp-resampler = "0.1.0"
+ sponge-cursor = "0.1"
+ string_cache = "0.11"
+diff --git a/components/webrtc/Cargo.toml b/components/webrtc/Cargo.toml
+index 0044d2dfcf7df328230ea245708746ddd8b526d0..df303b47c960476fefdcaee514a47dd2b1f8d618 100644
+--- a/components/webrtc/Cargo.toml
++++ b/components/webrtc/Cargo.toml
+@@ -19,6 +19,7 @@ log = { workspace = true }
+ rtc = { workspace = true }
+ servo-media-streams = { workspace = true }
+ servo-media-webrtc = { workspace = true }
++socket2 = { workspace = true }
+ 
+ [lints]
+ workspace = true
+diff --git a/components/webrtc/driver.rs b/components/webrtc/driver.rs
+index d43af9858707d1f07e740b85c2f8eb2aac846a73..fc9b2e06345fe10a91e5f7374a294998eca93220 100644
+--- a/components/webrtc/driver.rs
++++ b/components/webrtc/driver.rs
+@@ -4,7 +4,7 @@
+ 
+ use std::collections::{BTreeMap, HashMap};
+ use std::mem;
+-use std::net::SocketAddr;
++use std::net::{Ipv4Addr, SocketAddr};
+ use std::sync::Arc;
+ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+ use std::time::{Duration, Instant};
+@@ -14,6 +14,9 @@ use log::{debug, warn};
+ use rtc::data_channel::{
+     RTCDataChannelId, RTCDataChannelInit, RTCDataChannelMessage, RTCDataChannelState,
+ };
++use rtc::ice::mdns::MulticastDnsMode;
++use rtc::mdns::{MDNS_DEST_ADDR, MDNS_PORT};
++use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+ use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
+ use rtc::peer_connection::message::RTCMessage;
+ use rtc::peer_connection::sdp::{RTCSdpType, RTCSessionDescription};
+@@ -36,8 +39,9 @@ use servo_media_webrtc::{
+ 
+ use crate::Command;
+ use crate::channel_ids::ChannelIds;
++use crate::mdns::Subscription;
+ use crate::signaling::{check_creation, check_transition, invalid_state};
+-use crate::transport::Transport;
++use crate::transport::{Transport, local_address};
+ 
+ /// The shortest time to wait for an event. `rtc` can ask again for a deadline that has passed,
+ /// and the driver must not spin on it.
+@@ -56,6 +60,7 @@ pub(crate) fn event_channel() -> (EventSender, Receiver<Event>) {
+ pub(crate) enum Event {
+     Command(Command),
+     Datagram(SocketAddr, BytesMut),
++    MulticastDns(SocketAddr, BytesMut),
+ }
+ 
+ struct Channel {
+@@ -76,6 +81,9 @@ pub(crate) struct Driver {
+     peer: RTCPeerConnection,
+     /// Dropped before the signaller, which therefore outlives every thread.
+     transport: Option<Transport>,
++    /// What the socket binds to. `rtc` replaces it in everything that a page can see.
++    local_address: Ipv4Addr,
++    mdns: Option<Subscription>,
+     sender: SyncSender<Event>,
+     signaller: Box<dyn WebRtcSignaller>,
+     controller: WebRtcController,
+@@ -112,9 +120,12 @@ impl Driver {
+         sender: SyncSender<Event>,
+         channel_ids: Arc<ChannelIds>,
+     ) -> Result<Self, WebRtcError> {
++        let local_address = local_address();
+         Ok(Self {
+-            peer: new_peer_connection()?,
++            peer: new_peer_connection(local_address)?,
+             transport: None,
++            local_address,
++            mdns: None,
+             sender,
+             signaller,
+             controller,
+@@ -148,7 +159,15 @@ impl Driver {
+             match event {
+                 Ok(Event::Command(Command::Quit)) | Err(RecvTimeoutError::Disconnected) => break,
+                 Ok(Event::Command(command)) => self.handle_command(command),
+-                Ok(Event::Datagram(peer_address, data)) => self.handle_datagram(peer_address, data),
++                Ok(Event::Datagram(peer_address, data)) => {
++                    if let Some(transport) = &self.transport {
++                        self.handle_datagram(transport.local_address, peer_address, data)
++                    }
++                },
++                Ok(Event::MulticastDns(peer_address, data)) => {
++                    let local_address = (Ipv4Addr::UNSPECIFIED, MDNS_PORT).into();
++                    self.handle_datagram(local_address, peer_address, data)
++                },
+                 Err(RecvTimeoutError::Timeout) => {},
+             }
+ 
+@@ -202,14 +221,16 @@ impl Driver {
+         }
+     }
+ 
+-    fn handle_datagram(&mut self, peer_address: SocketAddr, message: BytesMut) {
+-        let Some(transport) = &self.transport else {
+-            return;
+-        };
++    fn handle_datagram(
++        &mut self,
++        local_address: SocketAddr,
++        peer_address: SocketAddr,
++        message: BytesMut,
++    ) {
+         let datagram = TaggedBytesMut {
+             now: Instant::now(),
+             transport: TransportContext {
+-                local_addr: transport.local_address,
++                local_addr: local_address,
+                 peer_addr: peer_address,
+                 transport_protocol: TransportProtocol::UDP,
+                 ecn: None,
+@@ -251,7 +272,9 @@ impl Driver {
+     fn write_datagrams(&mut self) -> bool {
+         let mut has_written = false;
+         while let Some(datagram) = self.peer.poll_write() {
+-            if let Some(transport) = &self.transport {
++            if datagram.transport.peer_addr == MDNS_DEST_ADDR {
++                self.mdns().send(&datagram.message);
++            } else if let Some(transport) = &self.transport {
+                 transport.send(&datagram.message, datagram.transport.peer_addr);
+             }
+             has_written = true;
+@@ -259,6 +282,12 @@ impl Driver {
+         has_written
+     }
+ 
++    /// Joins multicast DNS when there is a name to publish or to look up.
++    fn mdns(&mut self) -> &Subscription {
++        self.mdns
++            .get_or_insert_with(|| Subscription::new(self.local_address, self.sender.clone()))
++    }
++
+     fn handle_event(&mut self, event: RTCPeerConnectionEvent) {
+         match event {
+             RTCPeerConnectionEvent::OnNegotiationNeededEvent => {
+@@ -565,7 +594,7 @@ impl Driver {
+         }
+         // The checks are the same for offers and answers, and offers are always acceptable to a
+         // new peer connection.
+-        new_peer_connection()?
++        new_peer_connection(self.local_address)?
+             .set_remote_description(
+                 Instant::now(),
+                 RTCSessionDescription::offer(description.sdp.clone())?,
+@@ -631,7 +660,7 @@ impl Driver {
+     /// Starts over with a new peer connection that has the same data channels. None of them can
+     /// have been open.
+     fn replace_peer_connection(&mut self) -> WebRtcResult {
+-        self.peer = new_peer_connection()?;
++        self.peer = new_peer_connection(self.local_address)?;
+         self.gathered_username_fragment = None;
+         self.handles.clear();
+         for (id, channel) in &mut self.channels {
+@@ -732,14 +761,13 @@ impl Driver {
+         }
+     }
+ 
+-    /// Opens the socket if needed, and returns its candidate.
+-    ///
+-    /// This shows the page a local address of this machine. Other browsers hide it behind an mDNS
+-    /// name, which is needed here before WebRTC can be enabled by default.
++    /// Opens the socket if needed, and returns its candidate, which has a multicast DNS name in
++    /// place of the address.
+     fn add_host_candidate(&mut self) -> Result<String, WebRtcError> {
+         if self.transport.is_none() {
+-            self.transport = Some(Transport::open(self.sender.clone())?);
++            self.transport = Some(Transport::open(self.local_address, self.sender.clone())?);
+         }
++        self.mdns();
+         let address = match &self.transport {
+             Some(transport) => transport.local_address,
+             None => return Err("There is no socket".into()),
+@@ -750,14 +778,25 @@ impl Driver {
+                 address: address.ip().to_string(),
+                 port: address.port(),
+                 component: 1,
++                // `rtc` would use a checksum of the address, which is easy to reverse.
++                foundation: "1".into(),
+                 ..Default::default()
+             },
+             ..Default::default()
+         }
+         .new_candidate_host()?;
+         let candidate = RTCIceCandidate::from(&candidate).to_json()?;
+-        self.peer.add_local_candidate(candidate.clone())?;
+-        Ok(candidate.candidate)
++        self.peer.add_local_candidate(candidate)?;
++        // Read it back, because `candidate` still has the address.
++        self.peer
++            .local_description()
++            .and_then(|description| description.unmarshal().ok())
++            .and_then(|description| {
++                let media = description.media_descriptions.first()?;
++                let candidate = media.attribute("candidate").flatten()?;
++                Some(format!("candidate:{candidate}"))
++            })
++            .ok_or_else(|| "The candidate is not in the local description".into())
+     }
+ 
+     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-addicecandidate>
+@@ -920,10 +959,16 @@ impl Driver {
+     }
+ }
+ 
+-fn new_peer_connection() -> Result<RTCPeerConnection, WebRtcError> {
++fn new_peer_connection(local_address: Ipv4Addr) -> Result<RTCPeerConnection, WebRtcError> {
++    let settings = SettingEngineBuilder::new()
++        .with_multicast_dns_mode(MulticastDnsMode::QueryAndGather)
++        .with_multicast_dns_local_ip(Some(local_address.into()))
++        .build();
+     // No codecs are registered, so that answers reject audio and video instead of promising media
+     // that would go nowhere.
+-    Ok(RTCPeerConnectionBuilder::new().build(Instant::now())?)
++    Ok(RTCPeerConnectionBuilder::new()
++        .with_setting_engine(settings)
++        .build(Instant::now())?)
+ }
+ 
+ fn create_rtc_data_channel(
+diff --git a/components/webrtc/lib.rs b/components/webrtc/lib.rs
+index 6ce6e1770bc060aad5e69abd1899524e34c48785..824cca0830a1c5a3330a7690c3990481db54c561 100644
+--- a/components/webrtc/lib.rs
++++ b/components/webrtc/lib.rs
+@@ -5,10 +5,12 @@
+ //! A WebRTC backend on the sans-I/O [`rtc`] crate.
+ //!
+ //! [`GenericWebRtcController`] only forwards commands. A driver thread owns the peer connection,
+-//! its timers and its UDP socket, and calls the [`WebRtcSignaller`].
++//! its timers and its UDP socket, and calls the [`WebRtcSignaller`]. Pages see a multicast DNS name
++//! instead of the address of the socket.
+ 
+ mod channel_ids;
+ mod driver;
++mod mdns;
+ mod signaling;
+ mod transport;
+ 
+diff --git a/components/webrtc/mdns.rs b/components/webrtc/mdns.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cf9449483d617e665c0464d416167190747ed21
+--- /dev/null
++++ b/components/webrtc/mdns.rs
+@@ -0,0 +1,111 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The multicast DNS socket that all peer connections of this process share.
++//!
++//! `rtc` writes and reads the messages. They let a page exchange a random name for each candidate
++//! instead of an address of this machine.
++//!
++//! <https://datatracker.ietf.org/doc/html/draft-ietf-mmusic-mdns-ice-candidates>
++
++use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
++use std::sync::{Arc, Mutex, Weak};
++use std::{io, thread};
++
++use log::{debug, warn};
++use rtc::mdns::{MDNS_DEST_ADDR, MDNS_PORT, MulticastSocket};
++use socket2::SockRef;
++
++use crate::driver::{Event, EventSender};
++use crate::transport::receive;
++
++static SHARED: Mutex<Shared> = Mutex::new(Shared {
++    socket: None,
++    subscribers: vec![],
++});
++
++struct Shared {
++    /// Stays open from the first subscription on, so that no thread has to be woken up to end.
++    socket: Option<Arc<UdpSocket>>,
++    subscribers: Vec<Weak<EventSender>>,
++}
++
++/// Passes on messages for as long as it exists.
++pub(crate) struct Subscription {
++    address: Ipv4Addr,
++    /// Never read, but [`SHARED`] refers to it.
++    _sender: Arc<EventSender>,
++}
++
++impl Subscription {
++    /// Uses the network that `address` belongs to.
++    pub(crate) fn new(address: Ipv4Addr, sender: EventSender) -> Self {
++        let sender = Arc::new(sender);
++        let mut shared = SHARED.lock().unwrap();
++        shared.subscribers.push(Arc::downgrade(&sender));
++        if let Err(error) = shared.use_interface(address) {
++            warn!("Could not open the multicast DNS socket: {error}");
++        }
++        Self {
++            address,
++            _sender: sender,
++        }
++    }
++
++    pub(crate) fn send(&self, message: &[u8]) {
++        let mut shared = SHARED.lock().unwrap();
++        // This also reaches the other subscribers, because multicast loops back.
++        let result = match &shared.socket {
++            Some(socket) => socket.send_to(message, MDNS_DEST_ADDR),
++            None => Err(io::ErrorKind::NotConnected.into()),
++        };
++        if let Err(error) = result {
++            debug!("Could not send a multicast DNS message: {error}");
++            // Peers in this process can do without the network.
++            shared.deliver((self.address, MDNS_PORT).into(), message);
++        }
++    }
++}
++
++impl Shared {
++    fn use_interface(&mut self, address: Ipv4Addr) -> io::Result<()> {
++        let socket = match &self.socket {
++            Some(socket) => {
++                if let IpAddr::V4(group) = MDNS_DEST_ADDR.ip() {
++                    // This fails if the socket has joined on the same interface before.
++                    let _ = socket.join_multicast_v4(&group, &address);
++                }
++                socket
++            },
++            None => {
++                let socket = Arc::new(MulticastSocket::new().with_interface(address).into_std()?);
++                socket.set_nonblocking(false)?;
++                thread::Builder::new().name("WebRtcMdns".into()).spawn({
++                    let socket = socket.clone();
++                    move || {
++                        receive(&socket, |peer_address, message| {
++                            SHARED.lock().unwrap().deliver(peer_address, message);
++                            true
++                        });
++                        // The next subscription opens another one.
++                        SHARED.lock().unwrap().socket = None;
++                    }
++                })?;
++                self.socket.insert(socket)
++            },
++        };
++        SockRef::from(&**socket).set_multicast_if_v4(&address)
++    }
++
++    fn deliver(&mut self, peer_address: SocketAddr, message: &[u8]) {
++        self.subscribers.retain(|sender| {
++            let Some(sender) = sender.upgrade() else {
++                return false;
++            };
++            // A driver that is too busy misses the message, and `rtc` asks again.
++            let _ = sender.try_send(Event::MulticastDns(peer_address, message.into()));
++            true
++        });
++    }
++}
+diff --git a/components/webrtc/tests/peer_connection.rs b/components/webrtc/tests/peer_connection.rs
+index 0aa6782a38f7818df2c6d3802419123a4043b38d..9bf7ea0286f2ae85f657037da648d536866880c0 100644
+--- a/components/webrtc/tests/peer_connection.rs
++++ b/components/webrtc/tests/peer_connection.rs
+@@ -4,6 +4,7 @@
+ 
+ //! Connects controllers to each other over UDP on this machine.
+ 
++use std::net::{Ipv4Addr, UdpSocket};
+ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+@@ -695,6 +696,90 @@ fn nothing_is_gathered_before_the_local_description() {
+     );
+ }
+ 
++#[test]
++fn local_addresses_are_hidden() {
++    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
++    let address = match probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9)) {
++        Ok(()) => probe.local_addr().unwrap().ip().to_string(),
++        Err(_) => Ipv4Addr::LOCALHOST.to_string(),
++    };
++    let check_description = |description: &SessionDescription| {
++        assert!(!description.sdp.contains(&address), "{}", description.sdp);
++        for line in description.sdp.lines() {
++            if let Some(candidate) = line.strip_prefix("a=candidate:") {
++                check_hidden(candidate);
++            } else if line.starts_with("c=") || line.starts_with("o=") {
++                assert!(line.ends_with("IN IP4 0.0.0.0"), "{line}");
++            }
++        }
++    };
++    let check_state = |state: &DescriptionState| {
++        for description in [
++            &state.current_local,
++            &state.pending_local,
++            &state.current_remote,
++            &state.pending_remote,
++        ] {
++            description.iter().for_each(check_description);
++        }
++    };
++
++    let (local, remote) = (Peer::new(), Peer::new());
++    let id = local.create_channel(labelled("channel"));
++    let offer = local.create_offer().unwrap();
++    check_state(&local.set_local(offer).unwrap());
++    let local_candidate = local.gathered_candidate();
++    // Offers and descriptions list what has been gathered before.
++    let offer = local.create_offer().unwrap();
++    let state = local.set_local(offer.clone()).unwrap();
++    let offer = state.pending_local.clone().unwrap();
++    let candidate = local_candidate
++        .candidate
++        .strip_prefix("candidate:")
++        .unwrap();
++    assert!(candidate.starts_with("1 1 udp "));
++    assert!(offer.sdp.contains(&format!("a=candidate:{candidate}\r\n")));
++    check_hidden(candidate);
++    check_description(&local.create_offer().unwrap());
++    check_state(&state);
++
++    check_state(&remote.set_remote(offer).unwrap());
++    remote.add_candidate(local_candidate).unwrap();
++    let state = remote.set_local(implicit(SdpType::Answer)).unwrap();
++    check_state(&state);
++    let remote_candidate = remote.gathered_candidate();
++    check_hidden(
++        remote_candidate
++            .candidate
++            .strip_prefix("candidate:")
++            .unwrap(),
++    );
++    check_state(&local.set_remote(state.current_local.unwrap()).unwrap());
++    local.add_candidate(remote_candidate).unwrap();
++    local.expect_open(id);
++
++    // The peers know the addresses of each other by now.
++    for peer in [&local, &remote] {
++        let offer = peer.create_offer().unwrap();
++        check_description(&offer);
++        check_state(&peer.set_local(offer).unwrap());
++    }
++}
++
++/// Checks that a candidate only has a random name, and that nothing else was computed from the
++/// address.
++fn check_hidden(candidate: &str) {
++    let fields: Vec<_> = candidate.split(' ').collect();
++    // `rtc` also lists the candidate for RTCP in descriptions.
++    let ["1", "1" | "2", "udp", _priority, name, _port, "typ", "host"] = fields[..] else {
++        panic!("Unexpected candidate {candidate}");
++    };
++    let name = name.strip_suffix(".local").unwrap();
++    let lengths: Vec<_> = name.split('-').map(str::len).collect();
++    assert_eq!(lengths, [8, 4, 4, 4, 12]);
++    assert!(name.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
++}
++
+ #[test]
+ fn descriptions_are_in_their_slots() {
+     let (local, remote) = (Peer::new(), Peer::new());
+diff --git a/components/webrtc/transport.rs b/components/webrtc/transport.rs
+index a6e9718ef3443a5b1fafe55fd89fc091bc0c288f..b1582d8fe5f806b4f8ca8e02952563dfa714bcd4 100644
+--- a/components/webrtc/transport.rs
++++ b/components/webrtc/transport.rs
+@@ -23,13 +23,17 @@ pub(crate) struct Transport {
+ }
+ 
+ impl Transport {
+-    pub(crate) fn open(sender: SyncSender<Event>) -> io::Result<Self> {
+-        let address = default_route_address().unwrap_or(Ipv4Addr::LOCALHOST.into());
++    pub(crate) fn open(address: Ipv4Addr, sender: SyncSender<Event>) -> io::Result<Self> {
+         let socket = Arc::new(UdpSocket::bind((address, 0))?);
+         let local_address = socket.local_addr()?;
+         let reader = thread::Builder::new().name("WebRtcSocket".into()).spawn({
+             let socket = socket.clone();
+-            move || forward_datagrams(&socket, &sender)
++            move || {
++                receive(&socket, |peer_address, message| {
++                    let event = Event::Datagram(peer_address, message.into());
++                    sender.send(event).is_ok()
++                })
++            }
+         })?;
+         Ok(Self {
+             socket,
+@@ -60,13 +64,13 @@ impl Drop for Transport {
+     }
+ }
+ 
+-fn forward_datagrams(socket: &UdpSocket, sender: &SyncSender<Event>) {
++/// Reads datagrams until `handle` returns false or the socket fails.
++pub(crate) fn receive(socket: &UdpSocket, mut handle: impl FnMut(SocketAddr, &[u8]) -> bool) {
+     let mut buffer = vec![0; MAX_DATAGRAM_LENGTH];
+     loop {
+         match socket.recv_from(&mut buffer) {
+             Ok((length, peer_address)) => {
+-                let event = Event::Datagram(peer_address, buffer[..length].into());
+-                if sender.send(event).is_err() {
++                if !handle(peer_address, &buffer[..length]) {
+                     return;
+                 }
+             },
+@@ -77,7 +81,7 @@ fn forward_datagrams(socket: &UdpSocket, sender: &SyncSender<Event>) {
+                     ErrorKind::ConnectionReset | ErrorKind::Interrupted
+                 ) => {},
+             Err(error) => {
+-                warn!("Could not read from the WebRTC socket: {error}");
++                warn!("Could not read from a WebRTC socket: {error}");
+                 return;
+             },
+         }
+@@ -85,6 +89,13 @@ fn forward_datagrams(socket: &UdpSocket, sender: &SyncSender<Event>) {
+ }
+ 
+ /// The local address that packets to the internet leave from.
++pub(crate) fn local_address() -> Ipv4Addr {
++    match default_route_address() {
++        Ok(IpAddr::V4(address)) => address,
++        _ => Ipv4Addr::LOCALHOST,
++    }
++}
++
+ fn default_route_address() -> io::Result<IpAddr> {
+     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+     // Connecting a UDP socket sends nothing. The address is reserved for documentation (RFC 5737).
+@@ -101,7 +112,7 @@ mod tests {
+     #[test]
+     fn dropping_the_transport_ends_its_thread() {
+         let (sender, receiver) = sync_channel(1);
+-        let transport = Transport::open(sender).unwrap();
++        let transport = Transport::open(local_address(), sender).unwrap();
+         // The thread holds the socket, too.
+         let socket = Arc::downgrade(&transport.socket);
+         drop(receiver);

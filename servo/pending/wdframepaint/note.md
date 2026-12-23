@@ -1,1 +1,0 @@
-**Wait for the parent to render a new frame before sending input.** WebRender records an epoch for a frame before any parent shows it, so a click in a new or newly shown frame could still reach the parent. Also wait for the parent's first display list that holds the frame.
