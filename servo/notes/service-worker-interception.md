@@ -1,15 +1,17 @@
 # What service workers intercept
 
-These entries follow `workerfetchbody`. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/cspevaldirective/focused.json.gz) compare `workerfetchbody` with `cspevaldirective` as one batch.
+These entries follow `brokenbody`, stage 1125. They cover which clients a service worker controls, and what the responses it hands on may be used for. [Results](../pending/authcache/focused.json.gz) compare `brokenbody` with `authcache` as one batch. `opaqueorigins`, which landed first, made `redirectedorigin` redundant, so the batch no longer has it.
 
 ## Where the patches differ from the specifications
+
+`compatworkers` adds a preference that turns off each of the first three. [All such preferences](specification-differences.md) are in one list.
 
 The Fetch, HTML and Service Worker specifications could not be reached while writing these. Steps are quoted from comments already in Servo or written from memory, so check them before sending anything upstream.
 
 * `workercsperror` rejects `register()` with a `SecurityError`. The specification treats a script blocked by Content Security Policy as a network error, which gives a `TypeError`.
 * `sandboxedblob` lets a `blob:` URL with an opaque origin past the mixed content check. The specification only allows URLs that are potentially trustworthy, and an opaque origin is not.
 * `authentry` skips credentials that the server answers with a 401. Entries are kept per origin, because Servo does not store a realm.
-* `redirectedorigin` compares a message’s origin with the final URL of the document. The script process reports that URL. The old check used the URL from before redirects, which script could not choose, so it was stricter against a compromised script process. The patch stands alone and can be dropped.
+* `opaqueorigins` compares a message’s origin with the final URL of the document, as `redirectedorigin` did in this batch. The script process reports that URL. The old check used the URL from before redirects, which script could not choose, so it was stricter against a compromised script process.
 
 ## What the embedder policy covers
 
@@ -21,11 +23,11 @@ The Fetch, HTML and Service Worker specifications could not be reached while wri
 
 Servo does not have `crossOriginIsolated`, so an incomplete policy does not unlock anything.
 
-`require-corp.https.html` loses “navigation CORP is checked for each redirect”. That frame always loaded. It reports over a `BroadcastChannel`, which the constellation refused to a document reached by a redirect until `redirectedorigin`. With `postMessage` instead, the assertion fails on both builds.
+`require-corp.https.html` loses “navigation CORP is checked for each redirect”. That frame always loaded. It reports over a `BroadcastChannel`, which the constellation refused to a document reached by a redirect until `opaqueorigins`. With `postMessage` instead, the assertion fails on both builds.
 
 ## Which patch gains which pages
 
-Each gained page ran on the build after every patch. The builds were made before `workerfetchbody` was added below them.
+Each gained page ran on the build after every patch. The builds were made before `workerfetchbody` was added below them, when the batch still had `redirectedorigin`.
 
 | Entry | Pages gained |
 | --- | ---: |
@@ -34,26 +36,37 @@ Each gained page ran on the build after every patch. The builds were made before
 | `embedderpolicy` | 9 |
 | `cachecorp` | 1 |
 | `authentry` | 7 |
-| `redirectedorigin` | 1 |
+| `redirectedorigin`, now part of `opaqueorigins` | 1 |
 | `credentialless` | 13 |
 | `workercspreport` | 2 |
 | `cspevaldirective` | 6 |
 
-`insecureancestor`, `sandboxedblob` and `sandboxedparent` gain no page yet. Their tests also need `clients.claim()` or `clients.matchAll()`, which [stages 1104–1114](service-worker-clients.md) add. This comparison is older. Copies of `secure-context`, `sandboxed-iframe-fetch-event` and `worker-in-sandboxed-iframe-by-csp-fetch-event` that ask the worker with a fetch instead fail before these patches and pass after them. `workercsperror` is needed by the pages that `workercspreport` gains.
+The batch now gains nine more pages, which timed out until [stages 1104–1114](service-worker-clients.md) added `clients.claim()` and `clients.matchAll()`. They are not in the table. Three of them, `secure-context`, `sandboxed-iframe-fetch-event` and `worker-in-sandboxed-iframe-by-csp-fetch-event`, test `insecureancestor`, `sandboxedblob` and `sandboxedparent`. `workercsperror` gains no page either. The pages that `workercspreport` gains ask for its `SecurityError`, but they finish at the violation event, before that check. They also pass with a `TypeError`.
 
-## Losses in the comparison
+## Results of the comparison
 
-The comparison covers 3,593 pages and gains 46. It also records five lost pages. Both builds then ran each of them six more times, one page at a time.
+The comparison covers 3,593 pages. Pages that changed ran twice more on both builds. 54 pages gained in all three runs and none lost.
 
-| Page | Passes before | Passes after |
-| --- | ---: | ---: |
-| `request-keepalive-quota.html?include=slow-3` | 6 of 6 | 6 of 6 |
-| `report-only-require-corp.https.html` | 6 of 6 | 6 of 6 |
-| `redirect-keepalive.https.any.html` | 3 of 6 | 5 of 6 |
-| `multiple-content-disposition.tentative.any.html` | 5 of 6 | 6 of 6 |
-| `stale-script.html` | 2 of 6 | 3 of 6 |
+The saved pair also lists `credentials.tentative.any.html` as gained and `stale-css.html` as lost. `credentials.tentative.any.html` failed one of its three runs after the patches. `stale-css.html` passes one run in three on both builds.
 
-`fetch-event.https.h2.html` once received the chunks of a streaming upload out of order. It did not happen again in six runs of either build. These patches do not touch request bodies.
+Without `authcache`, the last entry, the other 12 gain the same 54 pages but lose eight. `registration-updateviacache.https.html` failed in four of five runs. Seven more failed at least once: `304-update.any.sharedworker`, `heuristic.any`, `heuristic.any.sharedworker`, `request-cache-default.any.sharedworker`, `request-cache-force-cache.any`, `request-cache-force-cache.any.sharedworker` and `update-no-cache-request-headers.https`. All eight pass in every run with it.
+
+They have one cause. `authentry` remembers a login and sends it with every later request to that origin, and `HttpCache` never stored a response to a request with an `Authorization` header. The pages pass on their own. They fail after a page that logs in to the same origin, such as `authentication-redirection-stored-credentials.window.html` or `fetch-cors-xhr.https.html`. The same order passes without the batch.
+
+`getregistration.https.html` also failed once without `authcache`. It passes after a login, and it failed without the batch in an earlier comparison, so it is unstable.
+
+`blob-url-in-main-window-self-navigate-inherits.sub.html` crashed after the patches and timed out before them. It crashes on both builds in the reruns.
+
+The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
+
+## Caching responses to requests with credentials
+
+`authcache` fixes those losses. The old rule is for shared caches, and a browser cache is private. The cache now stores these responses, with some limits:
+
+* A response is only reused for a request with the same `Authorization` header. One without the header is only reused for a request without it. RFC 9111 allows more reuse, but servers often leave the header out of `Vary`.
+* The same check applies to ranges and to the response that a 304 refreshes.
+* A URL keeps at most one complete response with credentials for each set of `Vary` fields. A new login replaces the response for the old one.
+* These responses are not written to the disk cache. It saves the request headers, and `Basic` credentials are a readable password.
 
 ## Clients
 
