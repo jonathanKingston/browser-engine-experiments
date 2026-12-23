@@ -57,6 +57,8 @@ CRATES = {
     "resvg": Crate("https://github.com/linebender/resvg.git", "resvg", "0.50.0",
                    "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c",
                    "crates/resvg"),
+    "simplecss": Crate("https://github.com/linebender/simplecss.git", "simplecss", "0.2.2",
+                       "7a9c6883ca9c3c7c90e888de77b7a5c849c779d25d74a1269b0218b14e8b136c"),
     "rtc-sctp": Crate("https://github.com/webrtc-rs/rtc.git", "rtc-sctp", "0.21.5",
                       "5819c9bcf16e079d29c449cff1d26819f48986dcc0ca747215a70c3f9a776ac7",
                       "rtc-sctp"),
