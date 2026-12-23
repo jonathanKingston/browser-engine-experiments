@@ -41,6 +41,8 @@ AGES = (("to 2012", "2012"), ("2013–14", "2014"), ("2015–16", "2016"), ("201
 OLDEST = 100
 # The burndown follows pages whose tests joined WPT by the end of this year.
 OLD = "2016"
+# The yearly Interop project's focus areas and their tests. scripts/servo_interop.py --save writes it.
+INTEROP = RESULTS / "interop.json.xz"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -123,6 +125,44 @@ def burndown(dates, priority, points):
     return {"until": OLD, "css": len(css), "other": len(old - css), "points": [
         {"name": name, "stage": stage, "css": len(css - passed), "other": len(old - css - passed)}
         for name, stage, passed in points]}
+
+
+def interop():
+    return json.loads(lzma.decompress(INTEROP.read_bytes()))
+
+
+def focus_areas():
+    """Merge the years. An area whose tests are all part of a later, wider one has no row of its own."""
+    data = interop()
+    found = {}
+    for year, areas in data["years"].items():
+        for name, labels, scored in areas.values():
+            key = frozenset(labels)
+            years = found.get(key, (None, []))[1]
+            found[key] = name, years + [int(year)] * scored
+    return [(name, years, set().union(*(data["labels"][label] for label in key)))
+            for key, (name, years) in found.items() if not any(key < other for other in found)]
+
+
+def by_focus_area(areas, inventory, priority, ahead, browsers):
+    """Count the Interop tests at the pin by area and year, and list the ones left with their areas."""
+    areas = sorted(((name, years, tests & inventory) for name, years, tests in areas),
+                   key=lambda area: (-area[1][-1], -len(area[2] - ahead), area[0]))
+
+    def row(name, years, tests):
+        left = tests - ahead
+        return {"name": name, "years": years, "urls": len(tests), "expected": len(tests & ahead),
+                "left": len(left), "priority_left": len(left & priority)}
+
+    years = sorted({year for _, scored, _ in areas for year in scored}, reverse=True)
+    every = set().union(*(tests for _, _, tests in areas))
+    # Areas overlap, so each total counts a test once.
+    totals = [row("Every year", years, every)]
+    totals += [row(str(year), [year], set().union(*(tests for _, scored, tests in areas if year in scored)))
+               for year in years]
+    return {"areas": [row(*area) for area in areas], "totals": totals, "pages": [
+        [test, [number for number, (_, _, tests) in enumerate(areas) if test in tests],
+         [product for product in MAJOR if test in browsers[product]]] for test in sorted(every - ahead)]}
 
 
 def counted(name, counts):
@@ -386,6 +426,8 @@ def build():
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
         "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
         "burndown": old,
+        "focus": {**{key: interop()[key] for key in ("date", "wpt")},
+                  **by_focus_area(focus_areas(), tests, priority, ahead, browsers)},
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
