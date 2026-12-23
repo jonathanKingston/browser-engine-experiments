@@ -4,17 +4,19 @@ The dates come from the names and statuses in WPT's history up to the pin. Fetch
 
     git init .runs/wpt && cd .runs/wpt
     git fetch --filter=blob:none https://github.com/web-platform-tests/wpt.git PIN
+
+With --save, write the date of every shared page for the dashboard instead. Do that when the WPT pin moves.
 """
 import argparse
 from collections import Counter, defaultdict
-from itertools import groupby
+import lzma
 from pathlib import Path
 import re
 import subprocess
 import time
 
 import servo_dashboard
-from servo_score import PINS, reference
+from servo_score import PINS, reference, targets
 
 GENERIC = {"basic", "constructor", "historical", "index"}
 SCRIPT = re.compile(r"(\.(?:any|window|worker|extension))\..*")
@@ -39,7 +41,7 @@ def expected_failures():
 def source(test, files):
     """Name the file that a page is served or generated from."""
     path = re.split(r"[?#]", test)[0]
-    generated = [SCRIPT.sub(r"\1.js", path), path.removesuffix(".test262.html") + ".js",
+    generated = [SCRIPT.sub(r"\1.js", path), re.sub(r"\.test262(-module|\.strict)?\.html$", ".js", path),
                  re.sub(r"(\.https?)?\.html$", ".js", path)]
     return next((name for name in (path, *generated) if name in files), None)
 
@@ -103,12 +105,22 @@ def first_added(paths, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--wpt", type=Path, required=True, help="WPT clone with the history of the pin")
+    parser.add_argument("--save", action="store_true", help="save every shared page's date for the dashboard")
     args = parser.parse_args()
     listing = subprocess.run(["git", "ls-tree", "-r", "--name-only", PINS["wpt"]], cwd=args.wpt,
                              capture_output=True, text=True, check=True)
     files = set(listing.stdout.splitlines())
-    tests = {test: source(test, files) for test in expected_failures()}
+    pages = targets(reference()[1])[0] if args.save else expected_failures()
+    tests = {test: source(test, files) for test in pages}
     dates, how = first_added({path for path in tests.values() if path}, history(args.wpt, PINS["wpt"]))
+
+    def day(path):
+        return time.strftime("%Y-%m-%d", time.gmtime(dates[path]))
+
+    if args.save:
+        lines = [f"{test}\t{day(path) if path in dates else 'unknown'}\n" for test, path in sorted(tests.items())]
+        servo_dashboard.FIRST_ADDED.write_bytes(lzma.compress("".join(lines).encode(), preset=9))
+        return
     firefox = reference()[1]["firefox"]
     imports = Counter(dates.values())
 
@@ -121,7 +133,7 @@ def main():
             notes.append("import date")
         elif imports[dates[path]] >= 25:
             notes.append("bulk commit")
-        return time.strftime("%Y-%m-%d", time.gmtime(dates[path])), test not in firefox, test, ", ".join(notes)
+        return day(path), test not in firefox, test, ", ".join(notes)
 
     print("first added\tfirefox\tpage\tdate notes")
     # Pages that Firefox passes come first within a year.

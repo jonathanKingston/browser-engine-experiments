@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timezone
 import json
+import lzma
 from pathlib import Path
 import re
 import subprocess
@@ -33,6 +34,11 @@ COUNTS = ("urls", "nightly", "base", "latest", *PRODUCTS, "priority", "priority_
 MAJOR = ("chrome", "firefox", "safari")
 REPOSITORY = "https://github.com/jonathanKingston/browser-engine-experiments/blob/main/"
 MODULES = 10
+# When each page that Chrome and Safari both pass joined WPT. scripts/servo_age.py --save writes it.
+FIRST_ADDED = RESULTS / "first-added.tsv.xz"
+AGES = (("to 2012", "2012"), ("2013–14", "2014"), ("2015–16", "2016"), ("2017–18", "2018"),
+        ("2019–21", "2021"), ("2022–24", "2024"), ("2025 on", "9999"))
+OLDEST = 100
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -82,6 +88,30 @@ def agreement(browsers):
 def priority_changes(priority, latest, ahead):
     """Separate estimated fixes from new losses even when the pass count is unchanged."""
     return (priority & ahead) - latest, (priority & latest) - ahead
+
+
+def first_added():
+    return dict(line.split("\t") for line in lzma.decompress(FIRST_ADDED.read_bytes()).decode().splitlines())
+
+
+def by_age(dates, priority, latest, ahead, firefox):
+    """Group the priority pages Servo misses by the year their tests joined WPT, with CSS apart."""
+    rows = []
+    known = {test: dates.get(test, "unknown") for test in priority}
+    groups = defaultdict(set)
+    for test, date in known.items():
+        groups[next((name for name, last in AGES if date[:4] <= last), "unknown")].add(test)
+    for name in [name for name, _ in AGES] + ["unknown"]:
+        row = {"name": name}
+        for side in ("css", "other"):
+            tests = {test for test in groups[name] if test.startswith("css/") == (side == "css")}
+            row[side] = {"urls": len(tests), "misses": len(tests - latest), "left": len(tests - ahead),
+                         "firefox": len((tests - ahead) & firefox)}
+        rows.append(row)
+    left = sorted((known[test], test) for test in priority - ahead)
+    return {"rows": rows, "oldest": {
+        "css": [row for row in left if row[1].startswith("css/")][:OLDEST],
+        "other": [row for row in left if not row[1].startswith("css/")][:OLDEST]}}
 
 
 def counted(name, counts):
@@ -339,6 +369,7 @@ def build():
             {"name": name, "patches": batches[name], "gains": len(plus), "losses": len(minus), "measured": paired,
              "areas": sorted(Counter(map(area, plus)).items(), key=lambda item: (-item[1], item[0]))[:3]}
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
+        "ages": by_age(first_added(), priority, latest, ahead, browsers["firefox"]),
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
