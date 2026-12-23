@@ -29,13 +29,14 @@ sys.exit(servo_wpt.main())
 """
 WPTRUNNER = """
 import json
+import sys
 from webtransport.h3 import webtransport_h3_server
 from . import wpttest
 
 
 def main():
     print(json.dumps([wpttest.get_run_info("metadata", product="servo"),
-                      webtransport_h3_server._connect_to_server.__name__]))
+                      webtransport_h3_server._connect_to_server.__name__, sys.argv[1:]]))
 """
 
 
@@ -106,6 +107,11 @@ class RunInfoTest(unittest.TestCase):
     def test_the_http3_check_only_changes_without_ipv6(self):
         self.assertEqual(self.start()[1], "_connect_to_server")
         self.assertEqual(self.start(ipv6=False)[1], "connect_over_ipv4")
+
+    def test_the_raw_log_is_kept_only_on_request(self):
+        self.assertNotIn("--log-raw", self.start()[2])
+        options = self.start("--raw-log", "raw.log")[2]
+        self.assertEqual(options[options.index("--log-raw") + 1], str(Path("raw.log").resolve()))
 
     def test_a_kernel_without_ipv6_is_not_dual_stack(self):
         with patch("socket.socket", side_effect=OSError(97, "Address family not supported")):

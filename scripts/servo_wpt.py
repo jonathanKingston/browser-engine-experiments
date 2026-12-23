@@ -82,6 +82,9 @@ def main():
     parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])],
                         required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--raw-log", type=Path,
+                        help="also keep wptrunner's raw log, which holds the screenshots of "
+                             "each reftest with an unexpected result")
     parser.add_argument("--processes", type=int)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--urls", type=Path)
@@ -100,6 +103,8 @@ def main():
         parser.error(f"Build {args.stage} first")
     if args.report.exists():
         parser.error(f"Report already exists at {args.report}")
+    if args.raw_log and args.raw_log.exists():
+        parser.error(f"Raw log already exists at {args.raw_log}")
     prefs = stage_prefs(out, args.stage, source_pins()[args.stage]["servo"])
     meta = out / "meta"
     meta.mkdir(exist_ok=True)
@@ -118,6 +123,8 @@ def main():
         "--enable-webtransport-h3",
         "--processes", str(args.processes or (12 if args.shard else 6)),
     ]
+    if args.raw_log:
+        options += ["--log-raw", str(args.raw_log.resolve())]
     if args.urls:
         if not args.urls.read_text().strip():
             parser.error("Empty URL list")
