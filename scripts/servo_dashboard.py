@@ -50,6 +50,7 @@ INTEROP = RESULTS / "interop.json.xz"
 REMOVALS = DATA / "removals.json"
 # What a stable browser tracks, kept by hand, with how other browsers follow each check.
 READINESS = DATA / "readiness.json"
+ACID_PICTURES = {"acid/acid2/reftest.html", "acid/acid3/test.html"}
 # The newest saved Speedometer comparison. The table of suites has the same name, as CSV.
 SPEED = DATA / "bench" / "compare" / "speedometer-baseline.json"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
@@ -465,10 +466,16 @@ def build():
 
     timed = speed(index)
     focus = by_focus_area(focus_areas(), tests, priority, ahead, browsers)
+    numbered = full[-1][2]["acid/acid3/numbered-tests.html"][1]
     measures = {
         # Chrome and Safari pass all of these by definition, so Firefox is the one to compare with.
         "priority": {"passed": last_full["priority"], "urls": len(priority), "best": "firefox",
                      "browsers": {product: len(browsers[product] & priority) for product in MAJOR}},
+        # Acid3 counts its hundred numbered tests. Its picture and Acid2's are judged apart, as whole pages.
+        "acid3": {"value": "{} of {}".format(sum(status == "PASS" for _, status in numbered), len(numbered))},
+        "acid_rendering": {"passed": len(ACID_PICTURES & latest), "urls": len(ACID_PICTURES),
+                           "best": max(MAJOR, key=lambda product: len(ACID_PICTURES & browsers[product])),
+                           "browsers": {product: len(ACID_PICTURES & browsers[product]) for product in MAJOR}},
         # Whole pages after the estimate, as in the table of focus areas.
         "interop": {"passed": focus["totals"][0]["expected"], "urls": focus["totals"][0]["urls"], "estimated": True},
         "crashes": {"count": last_full["crashes"], "unpatched": nightly["crashes"]},
