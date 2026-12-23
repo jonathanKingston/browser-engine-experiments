@@ -41,7 +41,7 @@ Three finish and fail:
 
 ## Checks
 
-The six patches share one pair, `zoomtypedom` against `remotenavigation`. It ran on Linux with four processes over 1,343 URLs: the 27 pages, plus nearby history, navigation, iframe and `document.open()` pages as controls. 49 assertions newly pass and none newly fail. The changed pages ran three more times with the patches and once more without. 46 of the 49 gains held in every run. The other three also depend on timing: `navigation-unload-same-origin-fragment` failed in two of four runs with the patches, and `same-document-traversal-cross-document-traversal` and one assertion in `004` passed in one of two runs without them. The WebTransport server was off for both runs because the machine has no IPv6.
+The six patches share one pair, `querytransition` against `remotenavigation`. It ran on Linux with four processes over 1,386 URLs: the 27 pages, plus nearby history, navigation, iframe, `document.open()` and service worker client pages as controls. 50 assertions newly pass and none newly fail. The changed pages ran three more times with the patches and once more without. 46 of the 50 gains held in every run. The other four are in `the-history-interface/001.html`, which also passes at times without the patches. The WebTransport server was off for both runs because the machine has no IPv6.
 
 Earlier drafts did lose passes, and each loss led to a fix in the patches:
 
