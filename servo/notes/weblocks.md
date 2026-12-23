@@ -15,19 +15,22 @@ Upstream tracks the API in [servo/servo#44777](https://github.com/servo/servo/is
 
 ## Measurement
 
-The pages were compared on Linux x86_64 with and without these stages, three times, on 1,302 pages: all of `web-locks` and `scheduler`, the IDL harness pages, the service worker client pages, and controls that include `workers`, `dom/abort` and `html/webappapis`. The base was `brokenbody`. The stages have since been rebased onto `compatworkers`, the last stage of the service worker batch. Each compiles there and passes crown, but the pages have not been run, so the entries carry no saved comparison. `weblocksnames` lists the pages gained in all three rounds.
+The pages were compared on Linux x86_64 with and without these stages, three times, on 1,302 pages: all of `web-locks` and `scheduler`, the IDL harness pages, the service worker client pages, and controls that include `workers`, `dom/abort` and `html/webappapis`. The base was stage 1210 with the service worker batch through `compatworkers` on top. An earlier comparison on `brokenbody` had the same gains. `weblocksnames` lists the pages gained in all three rounds. The entries carry no saved comparison.
 
-In every round `web-locks` went from 6 to 80 passing pages of 91, gaining 34 window, 14 dedicated worker, 13 shared worker and 13 service worker pages. It gained 430 assertions, and `workers` gained two. No page was lost in all three.
+In every round `web-locks` went from 6 to 80 passing pages of 91, gaining 34 window, 14 dedicated worker, 13 shared worker and 13 service worker pages. It gained 430 assertions, and `workers` gained two. No page or assertion was lost in any round. Three more rounds of all 91 pages and the pages below, with a new browser for each page, gained the same 74 pages. Only `print-during-unload.html` failed there, once.
 
 Chrome and Firefox passed 77 `web-locks` pages that Servo did not. 73 of them now pass, and one more gain is outside that set. The four left are the `context=shared-worker` and `partitioned-web-locks` pages below.
 
 These results are not counted:
 
-* `/html/webappapis/user-prompts/print-during-unload.html` failed in the third round, and in the second without these stages. Servo has no `window.print()`, so the page passes only when a navigation beats the error message. In 76 more runs of each build it passed 37 times without these stages and 29 with them.
-* `/html/webappapis/dynamic-markup-insertion/document-write/iframe_005.html` failed in every round, and in the first two without these stages. In 39 more runs of each build it passed 21 times without these stages and 16 with them.
-* `/service-workers/service-worker/clients-get.https.html` timed out in the first two rounds. It listens for a message from its frame only after the frame has loaded, and waits forever if the message comes first. It then passed all 10 repeats on each build. In a copy of that step the message came first in 44 of 1,200 frames without these stages and 45 of 1,200 with them.
-* `/html/webappapis/dynamic-markup-insertion/document-write/module-tla-import.html` failed in the second round. It then passed all 15 repeats on each build. The cause of the one failure was not found.
+* `/html/webappapis/user-prompts/print-during-unload.html` failed in the second round without these stages, and in one of the repeats with them. Servo has no `window.print()`, so the page passes only when a navigation beats the error message. In 76 runs of each earlier build it passed 37 times without these stages and 29 with them.
+* `/html/webappapis/dynamic-markup-insertion/document-write/iframe_005.html` passed only in the second round with these stages. In 39 runs of each earlier build it passed 21 times without these stages and 16 with them.
 * `/workers/dedicated-worker-in-shared-worker-inflight.https.window.html` and `dedicated-worker-in-shared-worker-tree-teardown.https.window.html` now time out, in every repeat, instead of failing at once. They use locks to see when a worker ends. Servo drops the last message a shared worker posts before `self.close()`, with and without these stages, and the pages wait for it. The first gains two assertions.
+
+Two pages failed with these stages in the comparison on `brokenbody` and in no run since:
+
+* `/service-workers/service-worker/clients-get.https.html` timed out twice. It listens for a message from its frame only after the frame has loaded, and waits forever if the message comes first. In a copy of that step the message came first in 44 of 1,200 frames without these stages and 45 of 1,200 with them.
+* `/html/webappapis/dynamic-markup-insertion/document-write/module-tla-import.html` failed once. It then passed all 15 repeats on each build. The cause of the one failure was not found.
 
 ## Still failing
 

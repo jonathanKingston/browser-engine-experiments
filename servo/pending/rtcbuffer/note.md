@@ -1,0 +1,1 @@
+**Release sent data from `bufferedAmount`.** `rtc` counted data until the peer acknowledged it. Patch `rtc-sctp` to release it when it is first sent, and report the amount before sending. Drop the patch when `rtc` does this.

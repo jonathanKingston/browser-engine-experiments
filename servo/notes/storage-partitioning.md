@@ -2,9 +2,11 @@
 
 `storagekeymove` to `partitionedcaches` give a cross-site frame its own service workers, shared workers and caches for each top-level site. They are pending, and apply after `weblocksnames`.
 
-These five pages fail on `weblocksnames` and pass with all six entries, in one run each with a new browser per page: `cache-storage/cross-partition.https.tentative.html`, and `partitioned`, `partitioned-claim`, `partitioned-getRegistrations` and `partitioned-matchAll` under `service-workers/service-worker/`. A local page with 14 checks of redirects, inherited and sandboxed documents and workers goes from 5 passes to 14.
+On 3,240 pages, these five start to pass, and did so in all four runs: `cache-storage/cross-partition.https.tentative.html`, and `partitioned`, `partitioned-claim`, `partitioned-getRegistrations` and `partitioned-matchAll` under `service-workers/service-worker/`. A local page with 14 checks of redirects, inherited and sandboxed documents and workers goes from 5 passes to 14.
 
-A wider comparison for regressions, repeated runs, the unit tests, the lint and a build without the cache entries are still to come.
+One page stops passing, every time: `frame-ancestors-from-serviceworker-cross-site.https.sub.html`. Its last check expects a page of `a.com` inside `b.com` inside `a.com` to use the service worker of `a.com`. `partitioned.tentative.https.html` expects the opposite, and Chrome and Firefox behave that way and fail this page too. Safari passes it, but not `partitioned.tentative`.
+
+Those runs used the patches before one line in `preferences.html` moved. The final patches are being measured again, each entry built by itself, and the lint and unit tests are still to come.
 
 ## The storage key
 
