@@ -1,0 +1,1 @@
+**Connect WebRTC peers without delay.** Update `rtc` to 0.21.5, use the address that a remote check came from at once, limit the DTLS handshake again and accept messages of up to 256 KiB. See [the notes](notes/webrtc-data-channels.md).
