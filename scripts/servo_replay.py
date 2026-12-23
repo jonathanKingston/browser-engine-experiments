@@ -36,10 +36,13 @@ class Replay:
             except Exception:
                 # mitmproxy can't read every entry, such as a blob: address, which no browser asks a proxy for.
                 continue
-            request = flow.request
+            request, response = flow.request, flow.response
+            # The recorded length counts the bytes sent. The recording holds the decoded body, or none for a redirect.
+            if "content-length" in response.headers:
+                response.headers["content-length"] = str(len(response.raw_content))
             # The first answer wins, as the page saw it first.
-            self.exact.setdefault((request.method, request.pretty_url), flow.response)
-            self.near.setdefault((request.method, request.pretty_url.split("?")[0]), flow.response)
+            self.exact.setdefault((request.method, request.pretty_url), response)
+            self.near.setdefault((request.method, request.pretty_url.split("?")[0]), response)
         self.done()
 
     def request(self, flow):
