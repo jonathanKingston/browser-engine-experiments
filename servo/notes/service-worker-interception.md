@@ -71,3 +71,11 @@ The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 ## Clients
 
 A worker that a service worker controls tells the manager so, and tells it again when it ends. The manager does not hear when a shared worker ends, so shared workers do not. A registration can replace a worker that still controls one.
+
+## Images and other subresources
+
+`cssimagecredentials` to `svgtarget` follow `weblocksnames`. They have not been measured yet.
+
+### Left out on purpose
+
+`xsl-base-url.https.html` needs XSLT, which browsers are removing. [Interoperability focus areas](interop-focus-areas.md) and [the oldest parts of the platform](oldest-platform.md) leave XSLT out for the same reason.
