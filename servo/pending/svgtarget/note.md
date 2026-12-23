@@ -1,0 +1,1 @@
+**Match `:target` and `:not()` in SVG images.** `simplecss` skipped both selectors, so an image that uses its URL fragment to choose what to show drew everything. `:not()` takes one compound selector.

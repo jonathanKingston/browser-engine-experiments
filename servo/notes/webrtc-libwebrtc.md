@@ -129,7 +129,7 @@ This is in libwebrtc’s ICE. The cause has not been confirmed in a Servo build.
 
 A browser with GStreamer uses the same crate, so it changes backend too. [It works](webrtc-gstreamer.md#gstreamer-and-libwebrtc): the same pages change as with the dummy backend, and nothing crashed.
 
-**Known bug:** on either backend, `connectionState` often [skips `connecting`](webrtc-gstreamer.md#a-missing-connecting-state). The cause is known, but the fix is not in the series yet.
+Those runs found that `connectionState` often [skipped `connecting`](webrtc-gstreamer.md#a-missing-connecting-state). That is fixed.
 
 ## Not checked
 
