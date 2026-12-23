@@ -16,6 +16,7 @@ import subprocess
 from blitz_overlap import STAGE
 from parity import area, changes
 import servo_combined
+import servo_latest
 import servo_media
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
@@ -176,7 +177,8 @@ def run_summary(name, results, browsers, groups, previous=None):
     priority = groups["priority"]
     summary = {
         "name": name, "passed": len(passed), "priority": len(passed & priority),
-        "broader": len(passed & groups["broader"]), "timeouts": status["TIMEOUT"],
+        "broader": len(passed & groups["broader"]), "nightlies": len(passed & groups["nightlies"]),
+        "timeouts": status["TIMEOUT"],
         "crashes": status["CRASH"], "skips": status["SKIP"],
         # What each browser passes that Servo fails, then the reverse.
         "against": {product: [len(browsers[product] - passed), len(passed - browsers[product])]
@@ -255,7 +257,8 @@ def build():
     priority, broader = targets(browsers)
     two, three = agreement(browsers)
     both, _ = firefox_safari(browsers)
-    groups = {"priority": priority, "broader": broader, "firefox_safari": both,
+    nightly_runs, nightlies = servo_latest.nightlies(priority)
+    groups = {"priority": priority, "broader": broader, "nightlies": nightlies, "firefox_safari": both,
               "two": two, "three": three,
               "any": set().union(*browsers.values()), "every": set.intersection(*browsers.values())}
     tests = set(servo)
@@ -411,12 +414,13 @@ def build():
         "patches": len(PINS["patches"]),
         "platform": platform,
         "totals": {"urls": len(tests), "priority": len(priority), "broader": len(broader),
+                   "nightlies": len(nightlies),
                    "firefox_safari": len(both), "two": len(two), "three": len(three),
                    "every": len(groups["every"]),
                    "browsers": {product: {"passed": len(urls), "priority": len(urls & priority),
                                           "broader": len(urls & broader)}
                                 for product, urls in browsers.items()}},
-        "nightly": nightly, "runs": runs, "public": public,
+        "nightly": nightly, "runs": runs, "public": public, "nightlies": nightly_runs,
         "combinations": combinations, "alone": sorted(latest - groups["any"]),
         "pending": {"pairs": len(pending), "first": last_full["stage"] + 1,
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
