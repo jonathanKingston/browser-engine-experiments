@@ -1,0 +1,1 @@
+**Return from input commands when an event handler opens a dialog.** Actions, Element Click, Element Clear and Element Send Keys waited for the page, but `alert()`, `confirm()` and `prompt()` block it until a later command closes the dialog, so the session hung forever. Stop waiting and leave the dialog to the next command.

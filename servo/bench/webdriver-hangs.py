@@ -4,6 +4,7 @@ Run from the repository root: webdriver-hangs.py SERVO_CHECKOUT/target/release/S
 
 no-content: a page navigates to a 204 response before its own load event.
 close-race: popups close themselves while the client switches to them.
+dialog: an event handler opens a dialog while a command sends input.
 """
 import argparse
 import http.client
@@ -23,6 +24,15 @@ PAGE = b"""<!doctype html><script async src=/slow.js></script>
 POPUPS = """const [origin, delay] = arguments;
 const popups = [0, 1, 2, 3].map(i => open(origin + "/popup" + i));
 setTimeout(() => popups.forEach(popup => popup.close()), delay);"""
+ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
+DIALOGS = {"click": ("button", {}), "clear": ("input", {}), "value": ("input", {"text": "a"}),
+           "actions": ("body", {"actions": [
+               {"type": "key", "id": "key", "actions": [{"type": "keyDown", "value": "a"}]}]})}
+CONTROLS = """document.body.innerHTML = "<button>Open</button><input value=1>";
+const show = () => alert("dialog");
+document.querySelector("button").onclick = show;
+document.querySelector("input").onchange = show;
+document.onkeydown = show;"""
 
 
 class Pages(http.server.BaseHTTPRequestHandler):
@@ -51,7 +61,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("case", choices=["no-content", "close-race"])
+    parser.add_argument("case", choices=["no-content", "close-race", "dialog"])
     parser.add_argument("--rounds", type=int, default=250, help="popup rounds for close-race")
     args = parser.parse_args()
 
@@ -89,6 +99,21 @@ def main():
                 print("PASS")
                 return 0
             command("POST", session + "/url", {"url": origin + "/"})
+            if args.case == "dialog":
+                for name, (selector, body) in DIALOGS.items():
+                    step = name
+                    command("POST", session + "/execute/sync", {"script": CONTROLS, "args": []})
+                    element = command("POST", session + "/element",
+                                      {"using": "css selector", "value": selector})[1][ELEMENT]
+                    path = "/actions" if name == "actions" else f"/element/{element}/{name}"
+                    command("POST", session + path, body)
+                    step = f"close the dialog from {name}"
+                    status, value = command("POST", session + "/alert/accept", {})
+                    if status != 200:
+                        print(f"FAIL {step}: {value['error']}")
+                        return 1
+                print("PASS")
+                return 0
             main_window = command("GET", session + "/window")[1]
             for index in range(args.rounds):
                 step = f"round {index}: open popups"
