@@ -1,6 +1,17 @@
 # Storage access and permission changes
 
-`permissionchange` and `storageaccess` came from a list of WPT pages that time out. Neither entry is measured yet.
+`permissionchange` and `storageaccess` came from a list of WPT pages that time out. Both were compared on the same 873 pages on Linux: storage access, permissions, local network access, geolocation, notifications, cookies, storage, clipboard, wake lock, fullscreen, sandboxing, iframes, permissions policy and dedicated workers. The runner's HTTP/3 server was off because the container had no IPv6, so the `webtransport` result means nothing.
+
+| Entry | Passed before | Passed after | Pages lost | Assertions lost |
+|---|---:|---:|---:|---:|
+| `permissionchange` | 442 | 447 | 0 | 0 |
+| `storageaccess` | 447 | 454 | 0 | 0 |
+
+## Permission changes
+
+Servo stored a new permission state but never told the `PermissionStatus` objects. Six pages under `/permissions/` timed out waiting for `change`. Five now pass. The sixth, `non-fully-active.https.html`, finishes with one of its two assertions passing.
+
+A state set through WebDriver reaches same-origin documents in the same script thread and their dedicated workers. It does not reach shared workers, service workers or other script threads. A new document still starts from the default state, because Servo has no permission store.
 
 ## What Servo does with third-party cookies
 
@@ -10,10 +21,14 @@ The [Storage Access specification](https://privacycg.github.io/storage-access/) 
 
 ## Permission names in WebDriver
 
-The driver accepts the names in Servo's `PermissionName` enum and answers any other with `invalid argument`. `storage-access`, `local-network`, `loopback-network` and `background-fetch` are not in it. Accepting `storage-access` now would store a state that nothing reads, so it stays rejected. Most pages under `/storage-access-api/` set that permission from a frame that never reports the error, so they still time out.
+The driver accepts the names in Servo's `PermissionName` enum and answers any other with `invalid argument`. `storage-access`, `local-network`, `loopback-network` and `background-fetch` are not in it. Accepting `storage-access` now would store a state that nothing reads, so it stays rejected. All 23 pages under `/storage-access-api/` that still time out set that permission, most of them from a frame that never reports the error. The driver itself answers at once.
 
 Making the permission mean something requires blocking or partitioning third-party cookies. That is a decision about Servo's defaults and is left open.
 
+## A promise that never settles
+
+`srcdoc-lifecycle-crash-crbug-1472607.https.html` changed from a failure to a timeout. It used to stop because the method was missing. Now it waits for a promise requested on the initial `about:blank` document, and the `srcdoc` navigation drops the queued task. The build without these entries does the same to `navigator.storage.persisted()` in a new `srcdoc` frame, so the cause is older than this API.
+
 ## Local Network Access
 
-The pages under `/fetch/local-network-access/` need a separate feature: classifying the address of each connection, comparing it with the address space of the requesting document, and asking for permission before the request goes out. Servo has none of it. These entries do not change those pages.
+The pages under `/fetch/local-network-access/` need a separate feature: classifying the address of each connection, comparing it with the address space of the requesting document, and asking for permission before the request goes out. Servo has none of it. These entries do not change those pages. Eight of them still time out, and all of those need permission names that Servo does not have.
