@@ -83,7 +83,7 @@ Once Servo exposes the URL, this suite should replace our ten pages. It is share
 
 * **Chrome** loads HTML files and compares a [dump of the tree](https://chromium.googlesource.com/chromium/src/+/main/content/test/data/accessibility/readme.md) with a saved text file, once for its internal tree and once per platform interface, `auralinux` for Linux. Other tests dump events.
 * **Firefox** has browser tests per platform. On Linux, [those under `browser/atk`](https://github.com/mozilla-firefox/firefox/tree/main/accessible/tests/browser/atk) run Python code against pyatspi, in a real window.
-* Both also run WPT, which includes the `aamtest` type.
+* WPT's runner has `aamtest` support for Chrome, Firefox, Edge, Safari, Ladybird and Servo.
 
 ## What a repeatable measurement needs
 
