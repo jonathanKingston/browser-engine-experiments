@@ -6,7 +6,7 @@ Every other WebRTC result comes from the dummy media backend. Real builds use GS
 * **Every lost pass is in media capture.** The machine has no camera or microphone, and the dummy backend pretends to have them.
 * **Two crashes were found and fixed**, in the entries `capturerange` and `streamencoder`. Both bugs are in upstream Servo.
 * **The `webrtcbin` controller can go.** Nothing uses it.
-* **GStreamer and `libwebrtc` work in one browser.** It passes two pages more than with `rtc`, and nothing crashed. The runs found [a bug in the `libwebrtc` driver](#a-missing-connecting-state), which is not fixed yet and also happens without GStreamer.
+* **GStreamer and `libwebrtc` work in one browser.** It passes two pages more than with `rtc`, and nothing crashed. The runs found [a bug in the `libwebrtc` driver](#a-missing-connecting-state), which also happened without GStreamer and is now fixed.
 
 ## Results
 
@@ -85,11 +85,11 @@ Those eight pages ran eight more times with GStreamer, without a crash. Only two
 
 ### A missing `connecting` state
 
-With `libwebrtc`, `connectionState` often goes from `new` straight to `connected`. This happened in 28 of 40 connections with the dummy backend and 31 of 40 with GStreamer, and never with `rtc`. It fails an assertion of `RTCPeerConnection-connectionState.https.html` in 9 of 12 runs.
+With `libwebrtc`, `connectionState` often went from `new` straight to `connected`. This happened in 28 of 40 connections with the dummy backend and 31 of 40 with GStreamer, and never with `rtc`. It failed an assertion of `RTCPeerConnection-connectionState.https.html` in 9 of 12 runs. The results above are from builds with the bug.
 
-**The cause is in `report_states()` of the driver.** While ICE restarts, it hides `connecting` and keeps the state that the page last saw. It does so whenever ICE and DTLS are connected. On a first connection, those two can be reported before `connecting` arrives, and then the state it keeps is `new`.
+**The cause was in `report_states()` of the driver.** While ICE restarts, it hides `connecting` and keeps the state that the page last saw. It did so whenever ICE and DTLS were connected. On a first connection, those two can be reported before `connecting` arrives, and then the state it kept was `new`.
 
-In a trial, the driver did not hide `connecting` while the state was `new`. All 40 connections then reported it, and the page passed that assertion in 12 of 12 runs. The fix is not in the series yet. It belongs in `rtclibtransports`, or in an entry after it. The earlier comparisons on `libwebrtc` did not show the bug, probably because it depends on timing.
+`rtclibtransports` now hides `connecting` only for a connection that is already `connected`. With the dummy backend, 42 of 80 connections skipped the state without the fix and none with it, and the page passed that assertion in 6 of 6 runs instead of 2. With GStreamer only a trial of a similar fix was run. All 40 connections then reported the state, and the page passed the assertion in 12 of 12 runs. The earlier comparisons on `libwebrtc` did not show the bug, probably because it depends on timing.
 
 ### Symbols and libraries
 

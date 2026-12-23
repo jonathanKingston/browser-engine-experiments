@@ -1,1 +1,0 @@
-**Draw percentages in the transform of an element inside an SVG.** A percentage needs the reference box, so `translate(50%)` or `translate: 20% 30%` was not drawn. The matrix now uses the same box as `getBBox`. A `clipPath`, gradient or pattern still drops a percentage of its own.

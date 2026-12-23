@@ -1,0 +1,269 @@
+Subject: [PATCH] servo: Check the resource policy of frame navigations
+
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index e632ec7c38fa845ac38f625aa5b6222a7aaf3c43..e524dcd64d19e72c36ca9865952cb14cf3b18a08 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -18,6 +18,9 @@ use ipc_channel::ipc;
+ use log::{debug, trace, warn};
+ use malloc_size_of_derive::MallocSizeOf;
+ use mime::{self, Mime};
++use net_traits::cross_origin_resource_policy::{
++    CrossOriginResourcePolicy, ForNavigation, cross_origin_resource_policy_check,
++};
+ use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
+ use net_traits::filemanager_thread::{FileTokenCheck, RelativePos};
+ use net_traits::http_status::HttpStatus;
+@@ -871,6 +874,9 @@ pub async fn main_fetch(
+         } else if should_replace_with_csp_error {
+             blocked_error_response = Response::network_error(NetworkError::ContentSecurityPolicy);
+             &blocked_error_response
++        } else if should_navigation_response_be_blocked_by_container(request, internal_response) {
++            blocked_error_response = Response::network_error(NetworkError::CrossOriginResponse);
++            &blocked_error_response
+         } else {
+             internal_response
+         };
+@@ -1408,6 +1414,31 @@ fn is_blob_url_with_opaque_origin(url: &ServoUrl) -> bool {
+     pref!(compat_opaque_blob_enabled) && url.scheme() == "blob" && !url.origin().is_tuple()
+ }
+ 
++/// The cross-origin resource policy check of
++/// <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
++///
++/// Each redirect of a navigation is a separate response here, so none is followed unchecked.
++fn should_navigation_response_be_blocked_by_container(
++    request: &Request,
++    response: &Response,
++) -> bool {
++    let Some(container) = request.container_client.as_ref() else {
++        return false;
++    };
++    // Note: `data:` and `blob:` documents can load whatever the policy of the container is.
++    let url = request.current_url();
++    if response.is_network_error() || !matches!(url.scheme(), "http" | "https") {
++        return false;
++    }
++    // A response that script made in a service worker has the URL of the request.
++    let mut response = response.clone();
++    if response.url().is_none() {
++        response.set_url(url);
++    }
++    cross_origin_resource_policy_check(&container.origin, container, &response, ForNavigation::Yes) ==
++        CrossOriginResourcePolicy::Blocked
++}
++
+ /// <https://w3c.github.io/webappsec-mixed-content/#should-block-response>
+ pub fn should_response_be_blocked_as_mixed_content(
+     request: &Request,
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+index ac64cd3df808e1dc6eaeb7f7fc95c2427660caa4..0c85c5fa651c0fcda2c721d86ff3252d01df5c23 100644
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -38,9 +38,10 @@ use net::request_interceptor::RequestInterceptor;
+ use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
+ use net_traits::filemanager_thread::FileTokenCheck;
+ use net_traits::http_status::HttpStatus;
+-use net_traits::policy_container::PolicyContainer;
++use net_traits::policy_container::{EmbedderPolicy, EmbedderPolicyValue, PolicyContainer};
+ use net_traits::request::{
+-    Destination, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
++    Destination, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, Request, RequestBuilder,
++    RequestClient, RequestMode,
+ };
+ use net_traits::response::{CacheState, Response, ResponseBody, ResponseType};
+ use net_traits::{
+@@ -1277,6 +1278,85 @@ fn test_fetch_redirect_count_failure() {
+     };
+ }
+ 
++/// Whether a frame may navigate to a response, given the embedder policy of its container.
++fn frame_navigation_is_allowed(
++    container_policy: EmbedderPolicyValue,
++    same_origin_container: bool,
++    status: StatusCode,
++    resource_policy: Option<&'static str>,
++) -> bool {
++    let handler =
++        move |_: HyperRequest<Incoming>,
++              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
++            *response.status_mut() = status;
++            let headers = response.headers_mut();
++            headers.insert(header::LOCATION, HeaderValue::from_static("/elsewhere"));
++            if let Some(resource_policy) = resource_policy {
++                headers.insert(
++                    HeaderName::from_static("cross-origin-resource-policy"),
++                    HeaderValue::from_static(resource_policy),
++                );
++            }
++        };
++    let (server, url) = make_server(handler);
++    let mut policy_container = PolicyContainer::default();
++    policy_container.set_embedder_policy(EmbedderPolicy {
++        value: container_policy,
++    });
++    let container_origin = if same_origin_container {
++        url.origin()
++    } else {
++        mock_origin()
++    };
++    let mut builder = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
++        .origin(url.origin())
++        .policy_container(Default::default())
++        .destination(Destination::IFrame)
++        .mode(RequestMode::Navigate)
++        .redirect_mode(RedirectMode::Manual);
++    builder.container_client = Some(RequestClient {
++        preloaded_resources: Default::default(),
++        policy_container: policy_container.into(),
++        origin: Origin::Origin(container_origin),
++        is_nested_browsing_context: false,
++        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++        upgrade_insecure_navigations_set: Default::default(),
++        has_trustworthy_ancestor_origin: true,
++        network_partition_key: None,
++        service_worker_client_id: None,
++        service_worker_registration_id: None,
++    });
++    let response = fetch(builder.build(), None);
++    let _ = server.close();
++    !response.is_network_error()
++}
++
++#[test]
++fn test_frame_navigation_follows_container_embedder_policy() {
++    for status in [StatusCode::OK, StatusCode::FOUND] {
++        for policy in [
++            EmbedderPolicyValue::RequireCorp,
++            EmbedderPolicyValue::Credentialless,
++        ] {
++            assert!(!frame_navigation_is_allowed(policy, false, status, None));
++            assert!(frame_navigation_is_allowed(policy, true, status, None));
++            assert!(frame_navigation_is_allowed(
++                policy,
++                false,
++                status,
++                Some("cross-origin")
++            ));
++        }
++        // Without an embedder policy the header does not apply to navigations.
++        assert!(frame_navigation_is_allowed(
++            EmbedderPolicyValue::UnsafeNone,
++            false,
++            status,
++            Some("same-origin")
++        ));
++    }
++}
++
+ fn test_fetch_redirect_updates_method_runner(
+     tx: Sender<bool>,
+     status_code: StatusCode,
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+index 4daac2c5620ce6740a2410c2ec6b17b28ca0af63..7ff8f73bb5607e743c486cf25091cfd822b9779e 100644
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -15,7 +15,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
+ use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
+ use layout_api::SVGIntrinsicSize;
+-use net_traits::request::Destination;
++use net_traits::request::{Destination, RequestClient};
+ use net_traits::{ReferrerPolicy, ResourceFetchTiming, ResourceTimingType};
+ use profile_traits::generic_channel::channel;
+ use script_bindings::cell::DomRefCell;
+@@ -611,6 +611,12 @@ impl HTMLElement {
+         load_data.is_object_container = self.is_object_or_embed();
+         load_data.fullscreen_allowlist = self.fullscreen_allowlist(&load_data.url);
+         let window = self.owner_window();
++        // The initiator can be a different document, even one of another process,
++        // but every navigation of a child navigable reaches its container here.
++        load_data.container_client = Some(RequestClient {
++            preloaded_resources: Default::default(),
++            ..window.request_client(Some(cx.no_gc()))
++        });
+         let old_pipeline_id = self.pipeline_id();
+         let new_pipeline_id = PipelineId::new();
+         self.child_navigable()
+diff --git a/components/script/navigation.rs b/components/script/navigation.rs
+index 943c4820f76ad0c2aeed114ba5cb2f31e7ffb0d1..93d8dd51726ca6622d951636e6fc24e45dcc7413 100644
+--- a/components/script/navigation.rs
++++ b/components/script/navigation.rs
+@@ -333,6 +333,7 @@ impl InProgressLoad {
+         request_builder.reload_navigation = self.load_data.reload_navigation;
+         request_builder.history_navigation = self.load_data.history_navigation;
+         request_builder.reserved_client_id = Some(self.reserved_client_id);
++        request_builder.container_client = self.load_data.container_client.clone();
+ 
+         // The storage key of a document with an opaque origin does not match any registration.
+         // Note: the flags of the target include those that a frame gets from its parent.
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index 8b2478d2c8855c4919bbb3006cd9721794c6b3f3..0afa2368145c72a953c6a5aad0550e9ad0179a0d 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -208,6 +208,9 @@ pub struct LoadData {
+     /// Whether the child navigable is hosted by an HTML object. This stays true
+     /// for navigations initiated by the child, even when the fetch destination is document.
+     pub is_object_container: bool,
++    /// The settings of the document that contains the child navigable, for the
++    /// cross-origin resource policy check of each response. None for a top-level navigable.
++    pub container_client: Option<RequestClient>,
+     /// The "creation sandboxing flag set" that this Pipeline should use when it is created.
+     /// See <https://html.spec.whatwg.org/multipage/#determining-the-creation-sandboxing-flags>.
+     pub creation_sandboxing_flag_set: SandboxingFlagSet,
+@@ -266,6 +269,7 @@ impl LoadData {
+             has_trustworthy_ancestor_origin,
+             destination: Destination::Document,
+             is_object_container: false,
++            container_client: None,
+             creation_sandboxing_flag_set,
+             container_document_encoding: None,
+             is_initial_about_blank: false,
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+index daa762d361ac5a90fa19dd85656e01402ef89e20..99c6c3f37f6d13f841b5b3cc1e20431a9f4502c5 100644
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -575,6 +575,9 @@ pub struct RequestBuilder {
+     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
+     pub service_workers_mode: ServiceWorkersMode,
+     pub client: Option<RequestClient>,
++    /// Servo internal: the settings of the document that contains the navigable, if this request
++    /// navigates a child navigable. Its embedder policy applies to every response.
++    pub container_client: Option<RequestClient>,
+     /// The id of <https://fetch.spec.whatwg.org/#concept-request-reserved-client>
+     pub reserved_client_id: Option<ServiceWorkerClientId>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-destination>
+@@ -669,6 +672,7 @@ impl RequestBuilder {
+             user_activation: false,
+             origin: Origin::Client,
+             client: None,
++            container_client: None,
+             reserved_client_id: None,
+             policy_container: RequestPolicyContainer::default(),
+             referrer,
+@@ -903,6 +907,7 @@ impl RequestBuilder {
+         request.response_tainting = self.response_tainting;
+         request.crash = self.crash;
+         request.client = self.client;
++        request.container_client = self.container_client;
+         request.reserved_client_id = self.reserved_client_id;
+         request.user_activation = self.user_activation;
+         request.policy_container = self.policy_container;
+@@ -945,6 +950,9 @@ pub struct Request {
+     pub history_navigation: bool,
+     /// <https://fetch.spec.whatwg.org/#concept-request-client>
+     pub client: Option<RequestClient>,
++    /// Servo internal: the settings of the document that contains the navigable, if this request
++    /// navigates a child navigable. Its embedder policy applies to every response.
++    pub container_client: Option<RequestClient>,
+     /// The id of <https://fetch.spec.whatwg.org/#concept-request-reserved-client>
+     pub reserved_client_id: Option<ServiceWorkerClientId>,
+     /// <https://fetch.spec.whatwg.org/#concept-request-window>
+@@ -1025,6 +1033,7 @@ impl Request {
+             reload_navigation: false,
+             history_navigation: false,
+             client: None,
++            container_client: None,
+             reserved_client_id: None,
+             traversable_for_user_prompts: TraversableForUserPrompts::Client,
+             keep_alive: false,
