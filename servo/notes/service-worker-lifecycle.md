@@ -35,7 +35,7 @@ Only stages 919 and 936 were built. The stages between them were not compiled on
 
 ## Updates, routes and clearing data
 
-The entries `workerexposure`, `workerimportfailed`, `urlpatterncase`, `clearsitedata` and `xhruploadworker` fix gaps that were left in this area. Chrome and Firefox do not both pass any of these pages, so the patches follow the specifications where they can.
+The entries `workerexposure`, `workerimportfailed`, `urlpatterncase`, `clearsitedata` and `xhruploadworker` fix gaps that were left in this area. On wpt.fyi, Chrome and Firefox both pass only one page listed here, `update-recovery`, so the patches follow the specifications where they can.
 
 Two release builds ran 1,375 pages on Linux x86_64 with four processes: service workers, workers, XHR, the File API, `Clear-Site-Data`, URLs and URL patterns. The unpatched build passes 1,169 pages and 23,642 assertions, the patched one 1,177 and 23,663. No page or assertion is lost, and neither build crashes. The [saved pair](../pending/xhruploadworker/focused.json.gz) lists eight gained pages. Every changed page ran three more times on each build, with a new browser every time, and six of the eight repeat every time:
 
@@ -60,8 +60,25 @@ Both specifications unregister as `unregister()` does, so a worker stays while a
   * Seven expect a frame to load again when going back. Servo keeps the old document, so there is no request to mark. `reloadedframes` in [#360](https://github.com/jonathanKingston/browser-engine-experiments/pull/360) loads it again. That was not tested with these entries. `cache-keys-attributes-for-service-worker.https.html` fails for the same reason.
   * One expects a reload to have the cache mode `no-cache`. The HTML specification does not set one.
   * One expects the reload of a `POST` page to send the form again. The specification asks for that too. Servo’s reload button would then also send it again, without asking, so this is left for a patch that adds a prompt.
-  * The page was reported to fail at random, with a worker that intercepts nothing. In 46 runs of the unpatched build with a new browser each time, 12 of them next to a compiler, it gave the same result every time. The cause of those failures is unknown.
-* **`static-router-mutiple-conditions.https.html`** loads a `text/plain` response as a style sheet. That only works in quirks mode. The frame's own response is empty and has no type, which makes it a plain text document, and the specification gives those no quirks mode. The style sheet fails, and the test only waits for `load`.
-* **`update-recovery.https.html`** expects a frame that fails to load to fire no `load` event. The HTML specification fires one, so that a page cannot tell that the load failed.
-* **`crashtests/cache-response-clone.https.html`** reads a stream after `clone()` has locked it. `getReader()` throws, as Fetch and Streams require, and the test never ends.
+  * The page was reported to fail at random, with a worker that intercepts nothing. It gives the same result every time in a new browser. It fails when it runs [after a page that leaves a worker behind](#pages-that-depend-on-the-order).
+* **`static-router-mutiple-conditions.https.html`** loads a `text/plain` response as a style sheet and waits for `load`. The HTML specification refuses the sheet and fires `error`, as Servo does. Chromium 159 refuses it too, but fires `load`.
+* **`update-recovery.https.html`** expects a frame that fails to load to fire no `load` event. The HTML specification fires one, so that a page cannot tell that the load failed. Chromium 159 does too, for a worker that rejects, a connection error or a blocked frame, and fails this version of the test. WPT has since rewritten the test to wait for `load`. Both Servo builds pass that version, three times out of three, so there is nothing to fix here.
+* **`crashtests/cache-response-clone.https.html`** reads a stream after `clone()` has locked it. `getReader()` throws, as Fetch and Streams require, and the test never ends. Only Firefox passes it.
 * **`ServiceWorkerGlobalScope/error-message-event.https.html`** needs `MediaStreamTrack` to be transferable. `captureStream()` works.
+
+### Pages that depend on the order
+
+`fetch-cors-exposed-header-names.https.html` never unregisters its worker, whose scope is `resources/simple.html`. Other pages register theirs for `resources/` and load the same frame. The longer scope wins, so the old worker controls the frame and theirs intercepts nothing. Chromium 159 fails `static-router-fetch-event.https.html` in that order too, so this is a fault in the test.
+
+One browser ran these pages after it, at least twice on each build, with the same result every time:
+
+| Page | New browser, unpatched | After that page, unpatched | New browser, patched | After that page, patched |
+|---|---|---|---|---|
+| `fetch-event` | 33 of 43 | 11 | 34 of 43 | 11 |
+| `fetch-event-within-sw` | 2 of 2 | 0 | 2 of 2 | 0 |
+| `static-router-fetch-event` | 2 of 2 | 0 | 2 of 2 | 0 |
+| `static-router-main-resource` | 8 of 9 | 7 | 9 of 9 | 8 |
+| `static-router-subresource` | 17 of 18 | 14 | 18 of 18 | 15 |
+| `static-router-multiple-caches` | 5 of 5 | 2 | 5 of 5 | 2 |
+
+With four processes and reused browsers, chance decides which pages follow it. In five runs of the service worker folder on each build, `fetch-event` never changed, and `fetch-event-within-sw` failed once, on the unpatched build. Use a new browser for each page to compare these.
