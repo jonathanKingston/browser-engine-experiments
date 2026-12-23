@@ -31,6 +31,9 @@ def read(paths, stage):
                 "servo", stage, PINS["wpt"]):
             raise ValueError(f"Wrong Servo stage or WPT revision in {path}")
         host = {key: info[key] for key in ("os", "processor", "os_version", "debug")}
+        # A patched WPT checkout can change results without any engine change.
+        if "harness" in info:
+            host["harness"] = info["harness"]
         if platform and host != platform:
             raise ValueError("Different platforms in the same run")
         platform = host

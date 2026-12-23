@@ -1,0 +1,1 @@
+**Turn off three differences from specifications.** Each preference covers one: the `SecurityError` for a blocked service worker script, `blob:` URLs with an opaque origin, and forgetting refused credentials.

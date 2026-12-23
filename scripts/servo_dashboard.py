@@ -16,6 +16,8 @@ import subprocess
 from blitz_overlap import STAGE
 from parity import area, changes
 import servo_combined
+import servo_latest
+import servo_media
 from servo_peers import firefox_safari
 from servo_pending import combine, entries, measured_with
 from servo_results import comparisons, load_pair, transitions
@@ -175,7 +177,8 @@ def run_summary(name, results, browsers, groups, previous=None):
     priority = groups["priority"]
     summary = {
         "name": name, "passed": len(passed), "priority": len(passed & priority),
-        "broader": len(passed & groups["broader"]), "timeouts": status["TIMEOUT"],
+        "broader": len(passed & groups["broader"]), "nightlies": len(passed & groups["nightlies"]),
+        "timeouts": status["TIMEOUT"],
         "crashes": status["CRASH"], "skips": status["SKIP"],
         # What each browser passes that Servo fails, then the reverse.
         "against": {product: [len(browsers[product] - passed), len(passed - browsers[product])]
@@ -254,7 +257,8 @@ def build():
     priority, broader = targets(browsers)
     two, three = agreement(browsers)
     both, _ = firefox_safari(browsers)
-    groups = {"priority": priority, "broader": broader, "firefox_safari": both,
+    nightly_runs, nightlies = servo_latest.nightlies(priority)
+    groups = {"priority": priority, "broader": broader, "nightlies": nightlies, "firefox_safari": both,
               "two": two, "three": three,
               "any": set().union(*browsers.values()), "every": set.intersection(*browsers.values())}
     tests = set(servo)
@@ -385,6 +389,9 @@ def build():
              "focused": [STAGE, index[STAGE],
                          sum(row[STAGE] == "PASS" for row in overlap.values())]}
 
+    # The media backends are shown side by side and never added to a score.
+    media = servo_media.load(servo, browsers)
+
     # Split the URLs at least two browsers pass by exactly which ones pass.
     combinations = defaultdict(Counter)
     for test in two:
@@ -407,12 +414,13 @@ def build():
         "patches": len(PINS["patches"]),
         "platform": platform,
         "totals": {"urls": len(tests), "priority": len(priority), "broader": len(broader),
+                   "nightlies": len(nightlies),
                    "firefox_safari": len(both), "two": len(two), "three": len(three),
                    "every": len(groups["every"]),
                    "browsers": {product: {"passed": len(urls), "priority": len(urls & priority),
                                           "broader": len(urls & broader)}
                                 for product, urls in browsers.items()}},
-        "nightly": nightly, "runs": runs, "public": public,
+        "nightly": nightly, "runs": runs, "public": public, "nightlies": nightly_runs,
         "combinations": combinations, "alone": sorted(latest - groups["any"]),
         "pending": {"pairs": len(pending), "first": last_full["stage"] + 1,
                     "last": len(PINS["patches"]), "last_name": PINS["patches"][-1]["name"],
@@ -433,6 +441,7 @@ def build():
         "tops": [counted(name, counts) for name, counts in by_size],
         "focused": measured, "patch_list": patch_rows,
         "crashes": crashes, "recurring": recurring, "blitz": blitz,
+        "media": {**media, "number": index[media["stage"]]},
     }
 
 
