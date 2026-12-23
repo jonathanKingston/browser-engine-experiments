@@ -435,19 +435,23 @@ for (const [page, x, y] of frames) {
   if (!selection.isCollapsed) {
     const range = selection.getRangeAt(0);
     sourceNode = selection.anchorNode;
+    const svgText = page.querySelector("svg text");
     const inText = range.startContainer.nodeType === 3;
-    rect = inText || page.querySelector("svg text") ? null : range.getClientRects()[0];
-    if (inText && !source) {
-      const [left, top] = at(range.startContainer, range.startOffset, 12);
+    const text = inText ? range.startContainer : page.createTreeWalker(
+      range.startContainer, NodeFilter.SHOW_TEXT).nextNode();
+    if (svgText) {
+      rect = svgText.getBoundingClientRect();
+    } else if (!source) {
+      const { direction } = getComputedStyle(text.parentNode);
+      const [left, top] = at(text, inText ? range.startOffset : 0, direction === "rtl" ? -12 : 12);
       source = [x + left, y + top];
     }
-    if (!rect && !source) rect = page.querySelector("svg text")?.getBoundingClientRect();
   } else if (control) {
     if (control.selectionStart === control.selectionEnd) control.select();
     rect = control.getBoundingClientRect();
     sourceNode = control;
   }
-  if (rect && !source)
+  if (rect?.width && !source)
     source = [x + rect.left + 12, y + rect.top + Math.min(rect.height / 2, 14)];
 }
 for (const [page, x, y] of frames) {
