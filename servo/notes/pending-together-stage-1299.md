@@ -88,7 +88,7 @@ Three pairs apply cleanly and then fail to compile, so `land_servo.py --check` d
 
 ## Since the run
 
-`main` moved to stage 1504 during the run. Of the 184 patches, 65 have landed and 119 are pending. Of those, 103 are as measured and 16 have changed. Another 74 entries were parked after `002853d321` and were not measured. The dashboard uses the changes that every repeat reproduced and keeps the separate results of the patches this run did not cover.
+`main` had moved to stage 1504 when this note was written. Of the 184 patches, 65 have landed and 119 are pending. Of those, 103 are as measured and 16 have changed. Another 78 entries were parked after `002853d321` and were not measured. The dashboard uses the changes that every repeat reproduced and keeps the separate results of the patches this run did not cover.
 
 ## Replacing this run
 
