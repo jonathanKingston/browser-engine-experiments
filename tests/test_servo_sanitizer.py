@@ -17,7 +17,7 @@ ASAN = """Loading page
 ==71==ERROR: AddressSanitizer: heap-use-after-free on address 0x502000000010 at pc 0x55 bp 0x7f sp 0x7e
 READ of size 8 at 0x502000000010 thread T12 (Script#1)
     #0 0x5581 in __asan_memcpy /rustc/llvm/asan_interceptors_memintrinsics.cpp:63:3
-    #1 0x5582 in core::ptr::read::h0123456789abcdef /rustc/library/core/src/ptr/mod.rs:1
+    #1 0x5582 in read<u64> /x/lib/rustlib/src/rust/library/core/src/ptr/mod.rs:1:1
     #2 0x5583 in script::dom::node::Node::remove::h0123456789abcdef /x/servo/components/script/dom/node.rs:10:5
     #3 0x5584 in script::dom::element::Element::clear /x/servo/components/script/dom/element.rs:20:5
 
@@ -32,11 +32,11 @@ LEAK = """==9==ERROR: LeakSanitizer: detected memory leaks
 
 Direct leak of 24 byte(s) in 1 object(s) allocated from:
     #0 0x1 in malloc /rustc/llvm/asan_malloc_linux.cpp:69:3
-    #1 0x2 in hb_blob_create /x/harfbuzz/hb-blob.cc:5
+    #1 0x2 in hb_blob_create /x/registry/src/index-1/hb-blob.cc:5
 
 Indirect leak of 8 byte(s) in 1 object(s) allocated from:
     #0 0x1 in malloc /rustc/llvm/asan_malloc_linux.cpp:69:3
-    #1 0x3 in hb_face_create /x/harfbuzz/hb-face.cc:5
+    #1 0x3 in hb_face_create /x/registry/src/index-1/hb-face.cc:5
 
 SUMMARY: AddressSanitizer: 32 byte(s) leaked in 2 allocation(s).
 """
@@ -51,14 +51,15 @@ class SanitizerTest(unittest.TestCase):
         [report] = sanitizer.reports(ASAN)
         self.assertEqual(report["kind"], "use after free")
         self.assertEqual(len(report["frames"]), 4)  # Without the stack that freed the memory.
-        self.assertEqual(sanitizer.name(report), "heap-use-after-free: script::dom::node::Node::remove"
-                                                 " < script::dom::element::Element::clear")
+        self.assertEqual(sanitizer.name(report), 
+                         "heap-use-after-free: script::dom::node::Node::remove (components/script/dom/node.rs)"
+                         " < script::dom::element::Element::clear (components/script/dom/element.rs)")
 
     def test_each_kind_of_report_is_recognized(self):
         self.assertEqual([(r["kind"], sanitizer.name(r)) for r in sanitizer.reports(LEAK)],
-                         [("leak", "Direct leak: hb_blob_create"), ("leak", "Indirect leak: hb_face_create")])
+                         [("leak", "Direct leak: hb_blob_create (hb-blob.cc)"), ("leak", "Indirect leak: hb_face_create (hb-face.cc)")])
         [race] = sanitizer.reports(RACE)
-        self.assertEqual((race["kind"], sanitizer.name(race)), ("data race", "data race: layout::flow::run"))
+        self.assertEqual((race["kind"], sanitizer.name(race)), ("data race", "data race: layout::flow::run (components/layout/flow.rs)"))
         self.assertEqual(sanitizer.reports("index out of bounds (thread Script#1, at a.rs:5)\n"), [])
 
     def test_the_fuzzer_buckets_on_the_report(self):

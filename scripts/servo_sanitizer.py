@@ -36,9 +36,11 @@ KINDS = {
 }
 START = re.compile(r"(?:ERROR: AddressSanitizer: |WARNING: ThreadSanitizer: |^(?=(?:Direct|Indirect) leak of ))(.*)", re.M)
 FRAME = re.compile(r"^\s*#\d+ (?:0x[0-9a-f]+ in )?(.+)$")
-# The runtime's own frames and the standard library say how memory was touched, not by whom.
-SKIP = re.compile(r"_*(?:interceptor_|asan_|sanitizer_|tsan_|rust_|rg_|rdl_|libc_|cxa_)|"
-                  r"<?(?:alloc|core|std|hashbrown)::|(?:operator|mem\w+|str\w+|malloc|calloc|realloc|free)\b(?!::)")
+PLACE = re.compile(r"^(.*?) (\S+\.\w+)(?::\d+)*(?: \(\S+\))?$")
+# These say how memory was touched, not by whom: Rust's library, the sanitizer and the C library.
+SKIP = re.compile(r"/rustlib/src/|^/?rustc/|(?:^|/)(?:asan|sanitizer|tsan|lsan)_\w+\.|(?:^|/)(?:nptl|sysdeps)/")
+# Where the sources of a build start, whichever directory holds them.
+ROOT = re.compile(r"^.*/(?=(?:components|ports)/|(?:style|selectors|servo_arc)/)|^.*/registry/src/[^/]+/|^/")
 
 
 def environment(environ):
@@ -50,11 +52,16 @@ def environment(environ):
     return found
 
 
-def function(frame):
-    """Drop the place, the hash and the generic arguments from a frame."""
-    name = re.sub(r" (?:/|\(|[\w.+-]+/|[\w.+-]+:\d).*$", "", frame)
-    name = re.sub(r"::h[0-9a-f]{16}$", "", name)
-    return re.sub(r"\{closure#\d+\}|\{\{closure\}\}", "{closure}", name)
+def place(frame):
+    """Return a frame's function and source file, or nothing if it isn't in the browser's own code."""
+    found = PLACE.match(frame)
+    if not found or SKIP.search(found[2]):
+        return None
+    function = re.sub(r"::h[0-9a-f]{16}$", "", found[1])
+    function = re.sub(r"\{closure#\d+\}|\{\{closure\}\}|\{closure_env#\d+\}", "{closure}", function)
+    if len(function) > 80:
+        function = re.sub(r"^([\w:]+)<.*", r"\1<…>", function)[:80]
+    return f"{function} ({ROOT.sub('', found[2])})"
 
 
 def reports(text):
@@ -78,7 +85,7 @@ def reports(text):
 
 def name(report):
     """Name a report by its kind and its first two frames in browser code."""
-    own = [f for f in map(function, report["frames"]) if not SKIP.match(f)] or ["unknown"]
+    own = [found for found in map(place, report["frames"]) if found] or ["unknown"]
     return " < ".join([f"{report['title']}: {own[0]}", *own[1:2]])
 
 
