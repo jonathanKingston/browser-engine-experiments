@@ -1710,7 +1710,7 @@ For stages 266–390 the [original measured trees](https://github.com/jonathanKi
 
 [Linux runs](results/linux/README.md) use a separate branch off gridaxes. The [main focused reports](results/focused.md) apply the same changes after gridpasses on macOS. Each paired run uses exactly the URL selection from its Linux counterpart. Overlapping selections count once per URL in the full table.
 
-[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately.
+[Repeat Acid3 on one build](acid3.md) to check all 100 numbered tests twice and track the visual comparison separately. Both Acid pictures fail for [causes outside the series](notes/acid-reference-pictures.md).
 
 ## Replay a patch
 
@@ -1732,6 +1732,8 @@ python3 scripts/servo_results.py --compare selectors "$out/base.json" "$out/sele
 python3 scripts/servo_results.py --changes selectors
 python3 scripts/servo_results.py --check
 ```
+
+Add `--raw-log FILE` to keep the screenshots of each reftest that fails. `python3 scripts/servo_pictures.py FILE --out DIR` then writes each test picture, its reference and their difference, and prints how many pixels differ, by how much and where.
 
 The runner starts WPT's HTTP/3 server for the pages under `webtransport`. It needs `aioquic`, which Servo's bootstrap installs in the environment used above. On a machine without IPv6, the runner checks that server over IPv4. Reports recorded before this option cannot show gains on those pages.
 
