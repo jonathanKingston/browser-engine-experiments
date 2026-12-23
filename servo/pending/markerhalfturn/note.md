@@ -1,0 +1,1 @@
+**Turn markers to a fixed side when a path goes straight back.** Both perpendicular directions are halfway between opposite segments, and rounding used to pick one. Use the one to the left like Firefox and `markers-orient-002.svg`. Drop when resvg makes the choice independent of the heading.

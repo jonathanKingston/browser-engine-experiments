@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_dashboard import build, estimate, priority_changes, run_summary, write
+from servo_dashboard import build, burndown, by_age, estimate, first_added, priority_changes, run_summary, write
 from servo_score import DATA, PINS, PRODUCTS, RESULTS
 
 
@@ -47,6 +47,24 @@ class DashboardTests(unittest.TestCase):
         latest = {"lost", "stable", "outside"}
         ahead = {"fixed", "stable", "extra"}
         self.assertEqual(priority_changes(priority, latest, ahead), ({"fixed"}, {"lost"}))
+
+    def test_ages_split_css_and_keep_pages_without_a_date(self):
+        dates = {"css/old": "2012-12-31", "css/new": "2013-01-01", "dom/old": "2010-05-01", "dom/fixed": "2010-01-01"}
+        ages = by_age(dates, {*dates, "dom/undated"}, {"css/old"}, {"dom/fixed"}, {"dom/old"})
+        rows = {row["name"]: row for row in ages["rows"]}
+        self.assertEqual(rows["to 2012"], {"name": "to 2012",
+                                           "css": {"urls": 1, "misses": 0, "left": 1, "firefox": 0},
+                                           "other": {"urls": 2, "misses": 2, "left": 1, "firefox": 1}})
+        self.assertEqual(rows["2013–14"]["css"]["left"], 1)
+        self.assertEqual(rows["unknown"]["other"]["left"], 1)
+        self.assertEqual(ages["oldest"]["other"], [("2010-05-01", "dom/old"), ("unknown", "dom/undated")])
+
+    def test_burndown_follows_only_old_pages(self):
+        dates = {"css/old": "2016-12-31", "css/new": "2017-01-01", "dom/old": "2010-05-01"}
+        old = burndown(dates, {*dates, "dom/undated"}, [("base", 0, set()), ("next", 5, {"css/old", "css/new"})])
+        self.assertEqual([old["css"], old["other"]], [1, 1])
+        self.assertEqual(old["points"], [{"name": "base", "stage": 0, "css": 1, "other": 1},
+                                         {"name": "next", "stage": 5, "css": 0, "other": 1}])
 
     def test_saved_results_add_up(self):
         data = build()
@@ -107,6 +125,19 @@ class DashboardTests(unittest.TestCase):
                           for name, cells in table("focused.md", "| [").items()})
 
         waiting = data["waiting"]
+        ages = [row[side] for row in data["ages"]["rows"] for side in ("css", "other")]
+        self.assertEqual(sum(row["urls"] for row in ages), totals["priority"])
+        self.assertEqual(sum(row["misses"] for row in ages), totals["priority"] - latest["priority"])
+        self.assertEqual(sum(row["left"] for row in ages), totals["priority"] - waiting["priority"])
+        # The burndown ends on the same counts as the age groups it adds up.
+        old = data["ages"]["rows"][:3]
+        self.assertEqual([row["name"] for row in old], ["to 2012", "2013–14", "2015–16"])
+        points = {point["name"]: point for point in data["burndown"]["points"]}
+        for side in ("css", "other"):
+            self.assertEqual(points[latest["name"]][side], sum(row[side]["misses"] for row in old))
+            self.assertEqual(points["pending"][side], sum(row[side]["left"] for row in old))
+        # The dates cover exactly the pages both browsers pass at the pinned WPT revision.
+        self.assertEqual(len(first_added()), totals["priority"])
         for rows in (data["areas"], data["tops"]):
             left = {key: sum(row[key] for row in rows) for key in rows[0] if key != "name"}
             self.assertEqual(left["expected"], waiting["passed"])
