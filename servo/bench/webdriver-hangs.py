@@ -6,6 +6,7 @@ no-content: a page navigates to a 204 response before its own load event.
 close-race: popups close themselves while the client switches to them.
 dialog: an event handler opens a dialog while a command sends input.
 removed-frame: a page removes an iframe when the client presses the mouse in it.
+worker-start: a page keeps starting workers while the client opens windows.
 """
 import argparse
 import http.client
@@ -44,6 +45,13 @@ frame.onload = () => resolve(frame);
 frame.src = url;
 document.body.append(frame);"""
 
+WORKERS = """const url = URL.createObjectURL(new Blob(["postMessage(0)"]));
+function start() {
+  const worker = new Worker(url);
+  worker.onmessage = () => { worker.terminate(); start(); };
+}
+for (let i = 0; i < 4; i++) start();"""
+
 
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -71,8 +79,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("case", choices=["no-content", "close-race", "dialog", "removed-frame"])
-    parser.add_argument("--rounds", type=int, default=250, help="rounds for close-race and removed-frame")
+    parser.add_argument("case", choices=["no-content", "close-race", "dialog", "removed-frame", "worker-start"])
+    parser.add_argument("--rounds", type=int, default=250,
+                        help="rounds for close-race, removed-frame and worker-start")
     args = parser.parse_args()
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
@@ -141,6 +150,18 @@ def main():
                 print(f"PASS {args.rounds} rounds")
                 return 0
             main_window = command("GET", session + "/window")[1]
+            if args.case == "worker-start":
+                command("POST", session + "/execute/sync", {"script": WORKERS, "args": []})
+                for index in range(args.rounds):
+                    step = f"round {index}: open window"
+                    handle = command("POST", session + "/window/new", {"type": "tab"})[1]["handle"]
+                    step = f"round {index}: close window"
+                    command("POST", session + "/window", {"handle": handle})
+                    command("DELETE", session + "/window")
+                    step = f"round {index}: return to main window"
+                    command("POST", session + "/window", {"handle": main_window})
+                print(f"PASS {args.rounds} rounds")
+                return 0
             for index in range(args.rounds):
                 step = f"round {index}: open popups"
                 command("POST", session + "/execute/sync",

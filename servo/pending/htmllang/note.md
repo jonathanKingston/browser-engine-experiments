@@ -1,0 +1,1 @@
+**Read `lang` on HTML elements in script.** Servo looked for it on elements with no namespace, so the XPath `lang()` function never matched HTML. [Causes and measurements](notes/headers-modules-and-canvases.md).

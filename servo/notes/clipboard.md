@@ -53,10 +53,10 @@ The 15 pages that still time out did so before. Two of them concern this area: `
 ## What remains
 
 - `/uievents/textInput/api.html` still times out. It needs `execCommand('insertText')` in text fields, which shares almost no code with this.
-- The text of a selection has no line breaks between paragraphs, so pasting several paragraphs as plain text joins them. It came from `Selection.toString()` before these patches. The `plaintext-only/paste` and `plain-text-copy-paste-of-paragraph` pages fail for this.
+- The text of a selection has no line breaks between paragraphs, so pasting several paragraphs as plain text joins them. [Later entries](selection-text.md) fix this.
 - `clipboard-copy-selection-line-break` expects `\r` in preformatted text to survive a copy.
 - Copied HTML keeps the `style` attributes but not styles from a style sheet, and does not drop `opacity`. `copy-elements-with-css-vars`, `paste-in-list-with-inline-style` and `clipboard-copy-selection-style-opacity` need that.
 - `InputEvent.data` stays null in editable content, where the data is in `dataTransfer`.
 - The clipboard of the OpenHarmony port still holds only text.
 
-[Drag and drop](drag-and-drop.md) left out dropping into editable content because Servo could not paste there. `insert_content_at_selection` makes it possible now: `EditingContext::dropping_enabled` still returns false for editable content, and a drop has to move the selection to the pointer first.
+Dropping into editable content uses `insert_content_at_selection` and the same sanitizer. See [drag and drop](drag-and-drop.md#dropping-into-editable-content).

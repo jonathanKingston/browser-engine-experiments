@@ -1,0 +1,1 @@
+**Don't check the style of an SVG copy against the page's CSP.** Inline SVG is drawn from a copy, and script writes the used transform and animated values to its `style`. A policy without `unsafe-inline` reported that style as a violation of the page. The copy now gets an already parsed style, which skips the check.

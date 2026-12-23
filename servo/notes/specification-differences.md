@@ -9,8 +9,12 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | Stage or entry | Specification | What the patch does | Why | Preference |
 |---|---|---|---|---|
 | 933 `workerredirect`, 1122 `moduleserviceworker` and 1241 `workercsperror` | Service Workers: a script that is redirected, or blocked by Content Security Policy, is a network error, so `register()` rejects with a `TypeError` | Rejects with a `SecurityError` | WPT | `compat_service_worker_security_error_enabled` |
+| `windowclientnavigate`, pending | [Service Workers](https://w3c.github.io/ServiceWorker/#client-navigate): `navigate()` navigates to any URL except `about:blank`, and shows an error page if the load fails | Rejects with a `TypeError` for URLs that are not HTTP(S), `blob:` or `data:`, and for mixed content in a frame | WPT | `compat_window_client_navigate_error_enabled` |
+| `sandboxederror`, pending | [Service Workers](https://w3c.github.io/ServiceWorker/#navigator-serviceworker): `navigator.serviceWorker` never throws | Throws a `SecurityError` in a document with an opaque origin | WPT, and Chrome passes it | `compat_sandboxed_service_worker_error_enabled` |
 | 1162 `beaconmixed` | [Beacon](https://w3c.github.io/beacon/#sendbeacon-method): `sendBeacon()` returns true once it starts a fetch | Returns false for a beacon blocked as mixed content | Chromium, Firefox and Safari do | `compat_beacon_mixed_content_enabled` |
 | 1180 `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
+| `dropeditabletext`, pending | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): `dragend` fires at the source node | Fires it at the editing host if moving the dragged text removed that node | Listeners in the document would never see it. Chromium does this | `compat_drop_dragend_enabled` |
+| `drophtml`, pending | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): dropping in editable content inserts the `text/plain` item, and nothing without one | Inserts the `text/html` item if there is one | Chromium does. [Input Events](https://w3c.github.io/input-events/) describes the `dataTransfer` of `insertFromDrop` as rich text and plain text | `compat_drop_html_enabled` |
 | 1217 `scrolltimelines` | [Web Animations 2](https://drafts.csswg.org/web-animations-2/#play-an-animation): playing stops while the hold time is unresolved | Skips that step for scroll and view timelines | The animation would never get its start time | `layout_css_scroll_driven_animations_enabled` |
 | 1217 `scrolltimelines` | [Scroll-driven Animations](https://drafts.csswg.org/scroll-animations-1/#viewtimeline-interface): a view timeline is inactive if its container does not overflow | Keeps it active | WPT needs it, and the formula for its progress has no such condition | `layout_css_scroll_driven_animations_enabled` |
 | 1217 `scrolltimelines` | [Web Animations 2](https://drafts.csswg.org/web-animations-2/): no exception found for infinite iterations | `updateTiming({iterations: Infinity})` throws a `TypeError` with a scroll or view timeline | WPT | `layout_css_scroll_driven_animations_enabled` |
@@ -29,8 +33,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | 1266 `prefetchpolicy` | [CSP](https://www.w3.org/TR/CSP/#does-resource-hint-violate-policy): the source list of `default-src` cannot allow a prefetch | Lets it | `default-src 'self'` would otherwise block every prefetch. WPT expects otherwise | `compat_prefetch_default_src_enabled` |
 | 1283 `streamloaddelay` | [HTML](https://html.spec.whatwg.org/multipage/media.html#media-element-load-algorithm): a media element delays the load event until it has data | Fires the load event without waiting for a media stream | A stream may never have data, and then the event never fires. The patch author says that other browsers do not wait | `compat_media_stream_load_event_enabled` |
 | `mediarecorder` | [MediaStream Recording](https://w3c.github.io/mediacapture-record/#blobevent-section): `BlobEvent.timecode` is a `DOMHighResTimeStamp`, which cannot be NaN | Returns NaN when the page gives no `timecode` | WPT | `dom_media_recorder_enabled` |
-| `windowclientnavigate`, pending | [Service Workers](https://w3c.github.io/ServiceWorker/#client-navigate): `navigate()` navigates to any URL except `about:blank`, and shows an error page if the load fails | Rejects with a `TypeError` for URLs that are not HTTP(S), `blob:` or `data:`, and for mixed content in a frame | WPT | `compat_window_client_navigate_error_enabled` |
-| `sandboxederror`, pending | [Service Workers](https://w3c.github.io/ServiceWorker/#navigator-serviceworker): `navigator.serviceWorker` never throws | Throws a `SecurityError` in a document with an opaque origin | WPT, and Chrome passes it | `compat_sandboxed_service_worker_error_enabled` |
+| `linkheaderprefetch` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=prefetch` has no steps | Prefetches the resource | Chrome and Firefox do | `compat_link_header_prefetch_enabled` |
+| `linkheadermodulepreload` | [HTML](https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers): a `Link` header with `rel=modulepreload` has no steps | Preloads the module | Chrome, Firefox and Safari do | `compat_link_header_modulepreload_enabled` |
 
 `compatcsp` adds the preferences for `styleerrorevent`, `javascripturltarget` and `prefetchpolicy`. Turning them off was checked with small pages, not with WPT. `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
@@ -42,6 +46,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 
 `blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
 
+`linkheaderprefetch` and `linkheadermodulepreload` add their own preferences. See [their measurements](headers-modules-and-canvases.md).
+
 ## Without a preference yet
 
 | Stage | Specification | What the patch does | Why |
@@ -51,6 +57,7 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | 1110 `workergonepostmessage` | Service Workers: has no check for a removed frame | `ServiceWorker.postMessage()` throws an `InvalidStateError` there | Other browsers do |
 | 1113 `workermessagesource` | Service Workers: the caller’s global is the source of a message | Names the client that the `ServiceWorker` object belongs to | Other browsers do |
 | 1115 `webtransport` | WebTransport: parse the URL against the page’s base URL | Rejects a relative URL | Other browsers and WPT |
+| 1181 `dragselection` and `dropevents`, pending | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): moving text into a text field inserts it at `drop`, and deletes the original after `dragend` | Deletes the original first, and does both before `dragend` | Chromium does, and the WPT pages in `html/editing/dnd/drop` expect `deleteByDrag` first. A preference would need a second way to move text |
 | 1185 `servertiming` | Server Timing: any text up to the next separator is a name or value | Accepts only an HTTP token or a complete quoted string | Other browsers do |
 
 This list comes from the comments in the patches. A patch that differs without saying so is not in it. The reasons are the patch authors’ own and were not checked again.
