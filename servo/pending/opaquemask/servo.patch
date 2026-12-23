@@ -1,0 +1,210 @@
+Subject: [PATCH] servo: Skip image masks that are fully opaque
+
+diff --git a/components/layout/display_list/gradient.rs b/components/layout/display_list/gradient.rs
+index 7b8a9db9b1131337000b2e4863c0fecb4e8ea177..08eb81f0335ee28d168e586d0fc9d1f4fd2a4d0a 100644
+--- a/components/layout/display_list/gradient.rs
++++ b/components/layout/display_list/gradient.rs
+@@ -430,6 +430,20 @@ fn gradient_items_to_color_stops(
+         .collect()
+ }
+ 
++/// Whether every color stop is opaque. Interpolation then stays opaque too.
++pub(super) fn is_opaque(gradient: &Gradient, opaque: impl Fn(&Color) -> bool) -> bool {
++    match gradient {
++        Gradient::Linear { items, .. } | Gradient::Radial { items, .. } => {
++            items.iter().all(|item| match item {
++                GradientItem::SimpleColorStop(color) |
++                GradientItem::ComplexColorStop { color, .. } => opaque(color),
++                GradientItem::InterpolationHint(_) => true,
++            })
++        },
++        Gradient::Conic { .. } => false,
++    }
++}
++
+ /// Resolve stops for alpha thresholding with the same percentage basis
+ /// and stop fixup used when painting the gradient.
+ pub(crate) fn alpha_stops(
+diff --git a/components/layout/display_list/mask.rs b/components/layout/display_list/mask.rs
+index 0b2b078929b0daa14b9b72124da692519969a2e6..9751e87e45b7816ff97df49b24741a5622965759 100644
+--- a/components/layout/display_list/mask.rs
++++ b/components/layout/display_list/mask.rs
+@@ -18,8 +18,8 @@ use style::computed_values::overflow_x::T as ComputedOverflow;
+ use style::computed_values::position::T as ComputedPosition;
+ use style::dom::OpaqueNode;
+ use style::properties::ComputedValues;
+-use style::values::computed::Filter;
+ use style::values::computed::image::{Gradient, Image};
++use style::values::computed::{Color, Filter};
+ use style::values::specified::svg::{MaskComposite, MaskMode};
+ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+ 
+@@ -267,6 +267,15 @@ fn shadow_bounds(rect: LayoutRect, x: f32, y: f32, blur: f32) -> LayoutRect {
+         .inflate(extent, extent)
+ }
+ 
++/// What one mask layer paints.
++enum MaskLayer {
++    /// The layer can't be painted, so it is left opaque.
++    Unpaintable,
++    /// A color or gradient that is opaque all over the mask.
++    Opaque,
++    Svg(String),
++}
++
+ impl DisplayListBuilder<'_> {
+     /// Composite the mask layers into an SVG image at device resolution,
+     /// returning the image and the rect it covers. Like clip path masks, the
+@@ -316,20 +325,31 @@ impl DisplayListBuilder<'_> {
+         let mut below = None;
+         let mut top = None;
+         let mut painted = false;
++        let mut opaque = false;
+         // Composite from the bottom layer up.
+         for (index, image) in svg.mask_image.0.iter().enumerate().rev() {
++            let composite = get_cyclic(&svg.mask_composite.0, index);
++            let mode = get_cyclic(&svg.mask_mode.0, index);
+             // Leave layers that can't be painted opaque, so that they don't hide
+             // content.
+-            let content = match self.mask_layer(mask, index, image, bounds, offset, &mut defs)? {
+-                Some(content) => {
+-                    painted |= !matches!(image, Image::None);
+-                    content
++            let layer = self.mask_layer(mask, index, image, bounds, offset, &mut defs)?;
++            painted |= !matches!(image, Image::None) && !matches!(layer, MaskLayer::Unpaintable);
++            let layer_opaque = !matches!(layer, MaskLayer::Svg(_));
++            let content = match layer {
++                MaskLayer::Svg(content) => content,
++                MaskLayer::Opaque | MaskLayer::Unpaintable => {
++                    format!("<rect {full} fill='white'/>")
+                 },
+-                None => format!("<rect {full} fill='white'/>"),
++            };
++            opaque = match composite {
++                _ if below.is_none() => layer_opaque,
++                MaskComposite::Add => layer_opaque || opaque,
++                MaskComposite::Intersect => layer_opaque && opaque,
++                MaskComposite::Subtract | MaskComposite::Exclude => false,
+             };
+             // Luminance masks multiply luminance by alpha. Filter to alpha so
+             // that only the final mask quantizes the result.
+-            let content = match get_cyclic(&svg.mask_mode.0, index) {
++            let content = match mode {
+                 MaskMode::Luminance => format!(
+                     "<filter id='f{index}' color-interpolation-filters='sRGB'>\
+                      <feColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 \
+@@ -346,7 +366,7 @@ impl DisplayListBuilder<'_> {
+             let layer = format!("<rect {full} fill='white' mask='url(#l{index})'/>");
+             let composited = match below {
+                 None => layer,
+-                Some(below) => match get_cyclic(&svg.mask_composite.0, index) {
++                Some(below) => match composite {
+                     MaskComposite::Add => {
+                         format!("<rect {full} fill='white' mask='url(#a{below})'/>{layer}")
+                     },
+@@ -382,8 +402,9 @@ impl DisplayListBuilder<'_> {
+             below = Some(index);
+             top = Some(composited);
+         }
+-        // Draw the top layer's result directly, since each mask quantizes alpha.
+-        let top = top.filter(|_| painted).ok_or(false)?;
++        // An opaque mask only clips, which needs no image or surface. Otherwise,
++        // draw the top layer's result directly, since each mask quantizes alpha.
++        let top = top.filter(|_| painted && !opaque).ok_or(false)?;
+         Ok(format!(
+             "<svg xmlns='http://www.w3.org/2000/svg' {full} viewBox='0 0 {} {}' \
+              preserveAspectRatio='none'><defs>{defs}</defs>{top}</svg>",
+@@ -393,8 +414,7 @@ impl DisplayListBuilder<'_> {
+ 
+     /// The content of one mask layer, tiled over its painting area. A layer
+     /// whose image fails to load is transparent black. References to elements,
+-    /// such as SVG `<mask>` elements, and conic gradients can't be painted, which
+-    /// gives `None`.
++    /// such as SVG `<mask>` elements, and conic gradients can't be painted.
+     fn mask_layer(
+         &self,
+         mask: &MaskImage,
+@@ -403,14 +423,16 @@ impl DisplayListBuilder<'_> {
+         mask_bounds: LayoutRect,
+         offset: LayoutVector2D,
+         defs: &mut String,
+-    ) -> Result<Option<String>, bool> {
++    ) -> Result<MaskLayer, bool> {
+         let style = &*mask.style;
+         let resolved = match self.image_resolver.resolve_image(
+             Some(mask.node),
+             image,
+             style.get_inherited_box().image_orientation,
+         ) {
+-            Ok(ResolvedImage::Gradient(Gradient::Conic { .. })) => return Ok(None),
++            Ok(ResolvedImage::Gradient(Gradient::Conic { .. })) => {
++                return Ok(MaskLayer::Unpaintable);
++            },
+             Ok(resolved) => resolved,
+             Err(ResolveImageError::ImagePending) => return Err(true),
+             // A URL with a fragment that isn't an image refers to an element.
+@@ -418,10 +440,10 @@ impl DisplayListBuilder<'_> {
+                 if matches!(image, Image::Url(url)
+                     if url.url().is_some_and(|url| url.fragment().is_some())) =>
+             {
+-                return Ok(None);
++                return Ok(MaskLayer::Unpaintable);
+             },
+-            Err(ResolveImageError::NotImplementedYet) => return Ok(None),
+-            Err(_) => return Ok(Some(String::new())),
++            Err(ResolveImageError::NotImplementedYet) => return Ok(MaskLayer::Unpaintable),
++            Err(_) => return Ok(MaskLayer::Svg(String::new())),
+         };
+         let natural_sizes = match &resolved {
+             ResolvedImage::Image {
+@@ -444,17 +466,29 @@ impl DisplayListBuilder<'_> {
+             mask.positioning_area(index),
+             natural_sizes,
+         ) else {
+-            return Ok(Some(String::new()));
++            return Ok(MaskLayer::Svg(String::new()));
+         };
+         let Some(area) = bounds.intersection(&painting_area) else {
+-            return Ok(Some(String::new()));
++            return Ok(MaskLayer::Svg(String::new()));
+         };
++        let opaque = |color: &Color| style.resolve_color(color).alpha >= 1.;
++        if *get_cyclic(&svg.mask_mode.0, index) != MaskMode::Luminance &&
++            tile_spacing == LayoutSize::zero() &&
++            area.contains_box(&mask_bounds) &&
++            match &resolved {
++                ResolvedImage::Gradient(gradient) => gradient::is_opaque(gradient, opaque),
++                ResolvedImage::Color(color) => opaque(color),
++                ResolvedImage::Image { .. } => false,
++            }
++        {
++            return Ok(MaskLayer::Opaque);
++        }
+         let tile = format!("width='{}' height='{}'", tile_size.width, tile_size.height);
+         let tile_content = match resolved {
+             ResolvedImage::Gradient(gradient) => {
+                 let id = format!("g{index}");
+                 let Some(gradient) = gradient::svg_gradient(style, gradient, tile_size, &id) else {
+-                    return Ok(Some(String::new()));
++                    return Ok(MaskLayer::Svg(String::new()));
+                 };
+                 defs.push_str(&gradient);
+                 format!("<rect {tile} fill='url(#{id})'/>")
+@@ -487,7 +521,7 @@ impl DisplayListBuilder<'_> {
+                     .encode_for_mime_type(&EncodedImageType::Png, None, &mut png)
+                     .is_err()
+                 {
+-                    return Ok(Some(String::new()));
++                    return Ok(MaskLayer::Svg(String::new()));
+                 }
+                 format!(
+                     "<image {tile} preserveAspectRatio='none' href='data:image/png;base64,{}'/>",
+@@ -506,7 +540,7 @@ impl DisplayListBuilder<'_> {
+             tile_size.width + tile_spacing.width,
+             tile_size.height + tile_spacing.height,
+         );
+-        Ok(Some(format!(
++        Ok(MaskLayer::Svg(format!(
+             "<rect x='{}' y='{}' width='{}' height='{}' fill='url(#p{index})'/>",
+             area.min.x,
+             area.min.y,
