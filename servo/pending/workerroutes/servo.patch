@@ -1,0 +1,1172 @@
+Subject: [PATCH] servo: Add static routes for service workers with InstallEvent.addRoutes()
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 66682ef80c826098c9050b72dbfc04625cb40083..c1ed4fc5a28ad97a8eb0f07cc97dac4c1505faed 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9899,6 +9899,7 @@ dependencies = [
+  "tracing",
+  "tungstenite",
+  "url",
++ "urlpattern",
+  "uuid",
+  "walkdir",
+  "webpki-roots",
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+index 9b83eac6e89adfe59b2a44bbc22772899d333a2f..95a5c2abc25222007dbf5b04ad07a8b936afef2f 100644
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -94,6 +94,7 @@ tower = { workspace = true }
+ tracing = { workspace = true, optional = true }
+ tungstenite = { workspace = true }
+ url = { workspace = true }
++urlpattern = { workspace = true }
+ uuid = { workspace = true }
+ walkdir = { workspace = true }
+ webpki-roots = { workspace = true }
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index d3f4b3ee23dc015d506d9283aa50723c6f467801..4462c3a6646afeb0a2f40cc3c8061f0c8eddc3c7 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -939,7 +939,6 @@ pub(crate) async fn http_fetch(
+         // The first steps of handle fetch, which do not have to wait for the worker.
+         controller = controller_for_request(request, context);
+         if let Some(controller) = &controller &&
+-            controller.worker.handles_fetch &&
+             !loses_body
+         {
+             // Step 3.3. Let serviceWorkerStartTime be the coarsened shared current time given
+diff --git a/components/net/service_workers.rs b/components/net/service_workers.rs
+index bb128218a61e282a403b388d851f6a1c3524140c..e3692ac6150a6eda1b6261ffc9acea989540f5d7 100644
+--- a/components/net/service_workers.rs
++++ b/components/net/service_workers.rs
+@@ -17,8 +17,9 @@ use net_traits::request::{
+ };
+ use net_traits::response::{Response, ResponseBody, ResponseType};
+ use net_traits::service_workers::{
+-    PublishRegistrations, PublishedRegistration, RegistrationPublisher, ServiceWorkerBodyRequest,
+-    ServiceWorkerController, ServiceWorkerFetch, ServiceWorkerFetchResponse, ServiceWorkerResponse,
++    PublishRegistrations, PublishedRegistration, RegistrationPublisher, RouterCondition,
++    RouterSource, RouterUrlPattern, ServiceWorkerBodyRequest, ServiceWorkerController,
++    ServiceWorkerFetch, ServiceWorkerFetchResponse, ServiceWorkerResponse,
+     ServiceWorkerResponseBody,
+ };
+ use net_traits::{
+@@ -32,6 +33,7 @@ use servo_base::id::ServiceWorkerRegistrationId;
+ use servo_url::{ImmutableOrigin, ServoUrl};
+ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+ use tokio::sync::oneshot;
++use urlpattern::{UrlPattern, UrlPatternInit, UrlPatternMatchInput, UrlPatternOptions};
+ 
+ use crate::async_runtime::spawn_task;
+ use crate::fetch::methods::{
+@@ -45,6 +47,8 @@ struct ServiceWorkersForOrigin {
+     manager: GenericSender<ServiceWorkerFetch>,
+     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
+     registrations: Vec<PublishedRegistration>,
++    /// The URL patterns in the router rules of the registrations.
++    url_patterns: HashMap<RouterUrlPattern, UrlPattern>,
+ }
+ 
+ #[derive(Default)]
+@@ -63,6 +67,7 @@ impl ServiceWorkers {
+             ServiceWorkersForOrigin {
+                 manager,
+                 registrations: Vec::new(),
++                url_patterns: HashMap::new(),
+             },
+         );
+     }
+@@ -78,6 +83,19 @@ impl ServiceWorkers {
+             service_workers
+                 .registrations
+                 .retain(|registration| registration.scope_url.origin() == *origin);
++
++            let mut old_url_patterns = mem::take(&mut service_workers.url_patterns);
++            for rule in service_workers
++                .registrations
++                .iter()
++                .flat_map(|registration| &registration.router_rules)
++            {
++                compile_url_patterns(
++                    &rule.condition,
++                    &mut old_url_patterns,
++                    &mut service_workers.url_patterns,
++                );
++            }
+         }
+     }
+ 
+@@ -122,6 +140,128 @@ impl ServiceWorkers {
+             .iter()
+             .find(|registration| registration.id == id)
+     }
++
++    /// <https://w3c.github.io/ServiceWorker/#get-router-source-algorithm>
++    fn router_source(
++        &self,
++        request: &Request,
++        controller: &ServiceWorkerController,
++    ) -> Option<&RouterSource> {
++        let origin = controller.scope_url.origin();
++        let url_patterns = &self.origins.get(&origin)?.url_patterns;
++
++        // For each rule of serviceWorker’s list of router rules:
++        // If running the Match Router Condition algorithm with rule["condition"], serviceWorker
++        // and request returns true, then return rule["source"].
++        // Return null.
++        self.registration(&origin, controller.registration_id)?
++            .router_rules
++            .iter()
++            .find(|rule| matches_router_condition(&rule.condition, request, url_patterns))
++            .map(|rule| &rule.source)
++    }
++}
++
++/// Add the URL patterns of a condition to `url_patterns`, after moving those that
++/// `old_url_patterns` has already.
++fn compile_url_patterns(
++    condition: &RouterCondition,
++    old_url_patterns: &mut HashMap<RouterUrlPattern, UrlPattern>,
++    url_patterns: &mut HashMap<RouterUrlPattern, UrlPattern>,
++) {
++    let pattern = match condition {
++        RouterCondition::Or(conditions) => {
++            for condition in conditions {
++                compile_url_patterns(condition, old_url_patterns, url_patterns);
++            }
++            return;
++        },
++        RouterCondition::Not(condition) => {
++            return compile_url_patterns(condition, old_url_patterns, url_patterns);
++        },
++        RouterCondition::Match(router_match) => match &router_match.url_pattern {
++            Some(pattern) if !url_patterns.contains_key(pattern) => pattern,
++            _ => return,
++        },
++    };
++    if let Some((pattern, compiled_pattern)) = old_url_patterns.remove_entry(pattern) {
++        url_patterns.insert(pattern, compiled_pattern);
++        return;
++    }
++    let init = UrlPatternInit {
++        protocol: Some(pattern.protocol.clone()),
++        username: Some(pattern.username.clone()),
++        password: Some(pattern.password.clone()),
++        hostname: Some(pattern.hostname.clone()),
++        port: Some(pattern.port.clone()),
++        pathname: Some(pattern.pathname.clone()),
++        search: Some(pattern.search.clone()),
++        hash: Some(pattern.hash.clone()),
++        base_url: None,
++    };
++    let options = UrlPatternOptions {
++        ignore_case: pattern.ignore_case,
++        ..Default::default()
++    };
++    match UrlPattern::parse(init, options) {
++        Ok(compiled_pattern) => {
++            url_patterns.insert(pattern.clone(), compiled_pattern);
++        },
++        Err(error) => warn!("Invalid URL pattern in a router rule: {error}"),
++    }
++}
++
++/// <https://w3c.github.io/ServiceWorker/#match-router-condition-algorithm>
++fn matches_router_condition(
++    condition: &RouterCondition,
++    request: &Request,
++    url_patterns: &HashMap<RouterUrlPattern, UrlPattern>,
++) -> bool {
++    let router_match = match condition {
++        // If condition["or"] exists, then: For each orCondition of orConditions:
++        // If running the Match Router Condition algorithm with orCondition, serviceWorker and
++        // request returns true, then return true. Return false.
++        RouterCondition::Or(conditions) => {
++            return conditions
++                .iter()
++                .any(|condition| matches_router_condition(condition, request, url_patterns));
++        },
++        // If condition["not"] exists, then:
++        // If running the Match Router Condition algorithm with condition["not"], serviceWorker
++        // and request returns true, then return false. Return true.
++        RouterCondition::Not(condition) => {
++            return !matches_router_condition(condition, request, url_patterns);
++        },
++        RouterCondition::Match(router_match) => router_match,
++    };
++
++    // If running match with pattern and request’s URL returns null, return false.
++    let matches_url = |pattern| {
++        url_patterns.get(pattern).is_some_and(|pattern| {
++            pattern
++                .test(UrlPatternMatchInput::Url(request.current_url().into_url()))
++                .unwrap_or(false)
++        })
++    };
++    router_match.url_pattern.as_ref().is_none_or(matches_url) &&
++        // If request’s method is not method, return false.
++        router_match
++            .request_method
++            .as_ref()
++            .is_none_or(|method| request.method.as_str() == method) &&
++        // If request’s mode is not mode, return false.
++        router_match
++            .request_mode
++            .as_ref()
++            .is_none_or(|mode| request.mode == *mode) &&
++        // If request’s destination is not destination, return false.
++        router_match
++            .request_destination
++            .is_none_or(|destination| request.destination == destination) &&
++        // If runningStatus is "running", and serviceWorker is not running, return false.
++        // If runningStatus is "not-running", and serviceWorker is running, return false.
++        // Note: an active worker is always running, since nothing stops it when it is idle.
++        router_match.is_running != Some(false)
+ }
+ 
+ /// Connect the service worker manager that the constellation has started for an origin,
+@@ -242,6 +382,33 @@ pub(crate) async fn handle_fetch(
+         .as_ref()
+         .and_then(|client| client.service_worker_client_id);
+ 
++    // If activeWorker’s list of router rules is not empty:
++    // Let source be the result of running the Get Router Source algorithm with registration’s
++    // active worker and request.
++    let source = context
++        .state
++        .service_workers
++        .read()
++        .router_source(request, controller)
++        .cloned();
++    match source {
++        // If source is "network": Return timingInfo.
++        Some(RouterSource::Network) => return None,
++        // TODO: look in the cache, and race the network with the worker.
++        Some(
++            RouterSource::Cache { .. } |
++            RouterSource::RaceNetworkAndFetchHandler |
++            RouterSource::FetchEvent,
++        ) |
++        None => {},
++    }
++
++    // Note: the first steps of Create Fetch Event and Dispatch return null if activeWorker’s
++    // set of event types to handle does not contain fetch.
++    if !controller.worker.handles_fetch {
++        return None;
++    }
++
+     let navigation_preload = navigation_preload_request(request, controller, context)
+         .and_then(|request| start_navigation_preload(request, context));
+ 
+@@ -347,7 +514,7 @@ fn navigation_preload_request(
+ ) -> Option<Request> {
+     // If request is a navigation request, request’s method is `GET`, registration’s active
+     // worker’s set of event types to handle contains fetch, [...] then:
+-    // Note: the caller has checked the event types.
++    // Note: the event types have been checked.
+     if !request.is_navigation_request() || request.method != Method::GET {
+         return None;
+     }
+diff --git a/components/net/tests/service_workers.rs b/components/net/tests/service_workers.rs
+index 8d0b726691e57676f8cba6f2f93d3620b1e089c9..1c5593f7322a4fea878ecd21d56bacbee8bf4e9e 100644
+--- a/components/net/tests/service_workers.rs
++++ b/components/net/tests/service_workers.rs
+@@ -50,6 +50,7 @@ fn matching_scope(scopes: &[&str], path: &str) -> Option<String> {
+                 active_worker: None,
+                 is_unregistered: false,
+                 navigation_preload: Default::default(),
++                router_rules: Vec::new(),
+             })
+             .collect(),
+     );
+@@ -117,6 +118,7 @@ fn published_registration() -> PublishedRegistration {
+             }),
+             is_unregistered: false,
+             navigation_preload: Default::default(),
++            router_rules: Vec::new(),
+         }
+     })
+     .join()
+diff --git a/components/script/dom/fetch/request.rs b/components/script/dom/fetch/request.rs
+index 7a5291344238785fcd52e943a8f02af0610d6dbd..80d96a01155db7616d59d309939f68ef3600e2ba 100644
+--- a/components/script/dom/fetch/request.rs
++++ b/components/script/dom/fetch/request.rs
+@@ -670,7 +670,7 @@ fn net_request_from_global(global: &GlobalScope, url: ServoUrl) -> NetTraitsRequ
+ }
+ 
+ /// <https://fetch.spec.whatwg.org/#concept-method-normalize>
+-fn normalize_method(m: &str) -> Result<HttpMethod, InvalidMethod> {
++pub(crate) fn normalize_method(m: &str) -> Result<HttpMethod, InvalidMethod> {
+     match_ignore_ascii_case! { m,
+         "delete" => return Ok(HttpMethod::DELETE),
+         "get" => return Ok(HttpMethod::GET),
+diff --git a/components/script/dom/serviceworker/installevent.rs b/components/script/dom/serviceworker/installevent.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..017e517e7a2542a4c950fe8640ea94404fc1c7b3
+--- /dev/null
++++ b/components/script/dom/serviceworker/installevent.rs
+@@ -0,0 +1,390 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use dom_struct::dom_struct;
++use js::context::JSContext;
++use js::conversions::ConversionResult;
++use js::jsapi::{Heap, JSObject};
++use js::jsval::ObjectValue;
++use js::realm::CurrentRealm;
++use js::rust::HandleObject;
++use net_traits::fetch::headers::is_forbidden_method;
++use net_traits::service_workers::{
++    RouterCondition, RouterMatch, RouterRule, RouterSource, RouterUrlPattern,
++};
++use script_bindings::reflector::reflect_dom_object_with_proto;
++use stylo_atoms::Atom;
++
++use crate::conversions::Convert;
++use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
++use crate::dom::bindings::codegen::Bindings::ExtendableEventBinding::ExtendableEventInit;
++use crate::dom::bindings::codegen::Bindings::InstallEventBinding::{
++    InstallEventMethods, RouterCondition as RouterConditionInit, RouterSourceEnum, RunningStatus,
++};
++use crate::dom::bindings::codegen::Bindings::URLPatternBinding::URLPatternOptions;
++use crate::dom::bindings::codegen::UnionTypes::{
++    RouterRuleOrRouterRuleSequence, RouterSourceDictOrRouterSourceEnum, USVStringOrURLPatternInit,
++    USVStringOrURLPatternInitOrURLPattern,
++};
++use crate::dom::bindings::error::{Error, Fallible};
++use crate::dom::bindings::inheritance::Castable;
++use crate::dom::bindings::refcounted::TrustedPromise;
++use crate::dom::bindings::reflector::DomGlobal;
++use crate::dom::bindings::root::DomRoot;
++use crate::dom::bindings::str::{DOMString, USVString};
++use crate::dom::event::Event;
++use crate::dom::extendableevent::ExtendableEvent;
++use crate::dom::globalscope::GlobalScope;
++use crate::dom::promise::{Promise, RootedPromise};
++use crate::dom::request::normalize_method;
++use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
++use crate::dom::urlpattern::URLPattern;
++
++/// The initial condition count of
++/// <https://w3c.github.io/ServiceWorker/#check-router-registration-limit-algorithm>
++pub(crate) const ROUTER_CONDITION_LIMIT: usize = 1024;
++
++/// The initial depth of
++/// <https://w3c.github.io/ServiceWorker/#check-router-registration-limit-algorithm>
++const ROUTER_CONDITION_DEPTH: usize = 10;
++
++/// <https://w3c.github.io/ServiceWorker/#installevent>
++#[dom_struct]
++pub(crate) struct InstallEvent {
++    event: ExtendableEvent,
++}
++
++impl InstallEvent {
++    pub(crate) fn new(
++        cx: &mut JSContext,
++        worker: &ServiceWorkerGlobalScope,
++        type_: Atom,
++        bubbles: bool,
++        cancelable: bool,
++    ) -> DomRoot<InstallEvent> {
++        Self::new_with_proto(cx, worker, None, type_, bubbles, cancelable)
++    }
++
++    fn new_with_proto(
++        cx: &mut JSContext,
++        worker: &ServiceWorkerGlobalScope,
++        proto: Option<HandleObject>,
++        type_: Atom,
++        bubbles: bool,
++        cancelable: bool,
++    ) -> DomRoot<InstallEvent> {
++        let event = reflect_dom_object_with_proto(
++            cx,
++            Box::new(InstallEvent {
++                event: ExtendableEvent::new_inherited(),
++            }),
++            worker,
++            proto,
++        );
++        event
++            .upcast::<Event>()
++            .init_event(type_, bubbles, cancelable);
++        event
++    }
++
++    /// The steps of <https://w3c.github.io/ServiceWorker/#register-router-method>
++    /// that can fail, other than to extend the lifetime of the event.
++    ///
++    /// Returns the rules, and how many conditions can still be added after them.
++    fn convert_rules(
++        &self,
++        cx: &mut JSContext,
++        worker: &ServiceWorkerGlobalScope,
++        rules: RouterRuleOrRouterRuleSequence,
++    ) -> Fallible<(Vec<RouterRule>, usize)> {
++        // Note: this starts with what the rules that were added before have left.
++        let mut limit = worker.router_condition_limit();
++        let mut add_rule =
++            |cx: &mut JSContext,
++             condition: &mut RouterConditionInit,
++             source: &RouterSourceDictOrRouterSourceEnum| {
++                let condition = convert_condition(
++                    cx,
++                    worker.upcast(),
++                    condition,
++                    &mut limit,
++                    ROUTER_CONDITION_DEPTH,
++                )?;
++                let source = convert_source(source);
++
++                // If rule["source"] is either of "fetch-event" or "race-network-and-fetch-handler",
++                // and serviceWorker’s set of event types to handle does not contain fetch, return a
++                // promise rejected with a TypeError.
++                if matches!(
++                    source,
++                    RouterSource::FetchEvent | RouterSource::RaceNetworkAndFetchHandler
++                ) && !worker.handles_fetch()
++                {
++                    return Err(Error::Type(
++                        c"The source needs a fetch event listener".to_owned(),
++                    ));
++                }
++                Ok(RouterRule { condition, source })
++            };
++
++        // Step 1. If rules is a RouterRule dictionary, set rules to « rules ».
++        let rules = match rules {
++            RouterRuleOrRouterRuleSequence::RouterRule(mut rule) => {
++                let rule = &mut *rule;
++                vec![add_rule(cx, &mut rule.condition, &rule.source)?]
++            },
++            RouterRuleOrRouterRuleSequence::RouterRuleSequence(mut rules) => rules
++                .iter_mut()
++                .map(|rule| {
++                    let rule = &mut **rule;
++                    add_rule(cx, &mut rule.condition, &rule.source)
++                })
++                .collect::<Fallible<_>>()?,
++        };
++        Ok((rules, limit))
++    }
++}
++
++/// <https://w3c.github.io/ServiceWorker/#verify-router-rule-algorithm>, along with
++/// <https://w3c.github.io/ServiceWorker/#count-router-inner-conditions-algorithm>
++///
++/// Note: the specification counts the conditions later. That makes no difference to script,
++/// and the conditions can have a cycle here, since they are not converted yet.
++fn convert_condition(
++    cx: &mut JSContext,
++    global: &GlobalScope,
++    condition: &mut RouterConditionInit,
++    limit: &mut usize,
++    depth: usize,
++) -> Fallible<RouterCondition> {
++    // Decrement result’s condition count by one.
++    // If result’s condition count is zero, or depth is zero, then:
++    // Set result’s quota exceeded to be true.
++    *limit = limit.saturating_sub(1);
++    if *limit == 0 || depth == 0 {
++        return Err(Error::Type(c"Too many router conditions".to_owned()));
++    }
++
++    let mut router_match = RouterMatch::default();
++
++    // If condition["urlPattern"] exists, then:
++    // Let pattern be the result of running the Parse URL Pattern algorithm passing rawPattern
++    // and serviceWorker. If this throws an exception, catch it and return false.
++    // If pattern has regexp groups, then return false.
++    if let Some(pattern) = condition.urlPattern.take() {
++        router_match.url_pattern = Some(convert_url_pattern(cx, global, pattern)?);
++    }
++
++    // If condition["requestMethod"] exists:
++    // If method is not a method, then return false.
++    // If method is a forbidden method, then return false.
++    if let Some(method) = &condition.requestMethod {
++        let normalized_method = method
++            .as_str()
++            .filter(|_| !is_forbidden_method(method))
++            .and_then(|method| normalize_method(method).ok())
++            .ok_or_else(|| Error::Type(c"Invalid request method".to_owned()))?;
++        router_match.request_method = Some(normalized_method.to_string());
++    }
++
++    // If condition["requestMode"] exists, set hasCondition to true.
++    router_match.request_mode = condition.requestMode.map(Convert::convert);
++
++    // If condition["requestDestination"] exists, set hasCondition to true.
++    router_match.request_destination = condition.requestDestination.map(Convert::convert);
++
++    // If condition["runningStatus"] exists, set hasCondition to true.
++    router_match.is_running = condition
++        .runningStatus
++        .map(|status| status == RunningStatus::Running);
++
++    let has_condition = router_match != RouterMatch::default();
++
++    // If condition["or"] exists, then:
++    if let Some(conditions) = &condition.or {
++        // If hasCondition is true, return false.
++        if has_condition || condition.not.is_some() {
++            return Err(Error::Type(
++                c"The \"or\" condition excludes all others".to_owned(),
++            ));
++        }
++        return Ok(RouterCondition::Or(
++            conditions
++                .iter()
++                .map(|condition| convert_inner_condition(cx, global, condition, limit, depth - 1))
++                .collect::<Fallible<_>>()?,
++        ));
++    }
++
++    // If condition["not"] exists, then:
++    if let Some(condition) = &condition.not {
++        // If hasCondition is true, return false.
++        if has_condition {
++            return Err(Error::Type(
++                c"The \"not\" condition excludes all others".to_owned(),
++            ));
++        }
++        return Ok(RouterCondition::Not(Box::new(convert_inner_condition(
++            cx,
++            global,
++            condition,
++            limit,
++            depth - 1,
++        )?)));
++    }
++
++    // Return hasCondition.
++    if !has_condition {
++        return Err(Error::Type(c"Empty router condition".to_owned()));
++    }
++    Ok(RouterCondition::Match(Box::new(router_match)))
++}
++
++/// Convert a condition that is inside of an "or" or a "not" condition.
++fn convert_inner_condition(
++    cx: &mut JSContext,
++    global: &GlobalScope,
++    condition: &Heap<*mut JSObject>,
++    limit: &mut usize,
++    depth: usize,
++) -> Fallible<RouterCondition> {
++    rooted!(&in(cx) let condition = ObjectValue(condition.get()));
++    match RouterConditionInit::new(cx, condition.handle()) {
++        Ok(ConversionResult::Success(mut condition)) => {
++            convert_condition(cx, global, &mut condition, limit, depth)
++        },
++        Ok(ConversionResult::Failure(error)) => Err(Error::Type(error.into_owned())),
++        Err(()) => Err(Error::JSFailed),
++    }
++}
++
++/// <https://w3c.github.io/ServiceWorker/#parse-urlpattern-algorithm>
++fn convert_url_pattern(
++    cx: &mut JSContext,
++    global: &GlobalScope,
++    pattern: USVStringOrURLPatternInitOrURLPattern,
++) -> Fallible<RouterUrlPattern> {
++    // Let baseURL be serviceWorker’s script url.
++    let base_url = USVString(global.get_url().into_string());
++
++    // Return the result of building a URL pattern from a Web IDL value rawPattern given baseURL.
++    // <https://urlpattern.spec.whatwg.org/#build-a-url-pattern-from-a-web-idl-value>
++    let (input, base_url) = match pattern {
++        USVStringOrURLPatternInitOrURLPattern::URLPattern(pattern) => {
++            return pattern.router_url_pattern();
++        },
++        USVStringOrURLPatternInitOrURLPattern::USVString(pattern) => (
++            USVStringOrURLPatternInit::USVString(pattern),
++            Some(base_url),
++        ),
++        USVStringOrURLPatternInitOrURLPattern::URLPatternInit(mut init) => {
++            init.baseURL.get_or_insert(base_url);
++            (USVStringOrURLPatternInit::URLPatternInit(init), None)
++        },
++    };
++    URLPattern::initialize(
++        cx,
++        global,
++        None,
++        input,
++        base_url,
++        &URLPatternOptions::default(),
++    )?
++    .router_url_pattern()
++}
++
++fn convert_source(source: &RouterSourceDictOrRouterSourceEnum) -> RouterSource {
++    match source {
++        RouterSourceDictOrRouterSourceEnum::RouterSourceDict(source) => RouterSource::Cache {
++            cache_name: source.cacheName.as_ref().map(|name| name.to_string()),
++        },
++        RouterSourceDictOrRouterSourceEnum::RouterSourceEnum(source) => match source {
++            RouterSourceEnum::Cache => RouterSource::Cache { cache_name: None },
++            RouterSourceEnum::Fetch_event => RouterSource::FetchEvent,
++            RouterSourceEnum::Network => RouterSource::Network,
++            RouterSourceEnum::Race_network_and_fetch_handler => {
++                RouterSource::RaceNetworkAndFetchHandler
++            },
++        },
++    }
++}
++
++impl InstallEventMethods<crate::DomTypeHolder> for InstallEvent {
++    /// <https://w3c.github.io/ServiceWorker/#installevent-interface>
++    fn Constructor(
++        cx: &mut JSContext,
++        worker: &ServiceWorkerGlobalScope,
++        proto: Option<HandleObject>,
++        type_: DOMString,
++        init: &ExtendableEventInit,
++    ) -> Fallible<DomRoot<InstallEvent>> {
++        Ok(InstallEvent::new_with_proto(
++            cx,
++            worker,
++            proto,
++            Atom::from(type_),
++            init.parent.bubbles,
++            init.parent.cancelable,
++        ))
++    }
++
++    /// <https://w3c.github.io/ServiceWorker/#register-router-method>
++    fn AddRoutes(
++        &self,
++        cx: &mut CurrentRealm,
++        rules: RouterRuleOrRouterRuleSequence,
++    ) -> RootedPromise {
++        // Step 6. Let promise be a new promise.
++        let promise = Promise::new_in_realm(cx);
++
++        // Step 2. Let serviceWorker be the current global object’s associated service worker.
++        let global = self.global();
++        let worker = global
++            .downcast::<ServiceWorkerGlobalScope>()
++            .expect("Install events are only exposed to service workers");
++
++        // Step 1. If rules is a RouterRule dictionary, set rules to « rules ».
++        // Step 3. For each rule of rules:
++        let (rules, limit) = match self.convert_rules(cx, worker, rules) {
++            Ok(rules) => rules,
++            Err(error) => {
++                promise.reject_error(cx, error);
++                return promise;
++            },
++        };
++
++        // Step 4. Let lifetimePromise be a new promise.
++        // Step 5. Add lifetime promise lifetimePromise to this.
++        let lifetime_promise = Promise::new_in_realm(cx);
++        if let Err(error) = self
++            .upcast::<ExtendableEvent>()
++            .add_lifetime_promise(cx, &lifetime_promise)
++        {
++            promise.reject_error(cx, error);
++            return promise;
++        }
++
++        // Step 8. Let serviceWorkerEventLoop be the current global object’s event loop.
++        // Step 9. Enqueue the following steps to [[service worker queue]]:
++        // Step 9.4. Set serviceWorker’s list of router rules to allRules.
++        // Note: the rules get to the service worker manager before the end of this event.
++        worker.add_router_rules(rules, limit);
++
++        // Step 9.5. Queue a task to run the following steps on serviceWorkerEventLoop using the
++        // DOM manipulation task source: Resolve promise with undefined.
++        // Step 7. Upon fulfillment or rejection of promise, resolve lifetimePromise with undefined.
++        let task_manager = global.task_manager();
++        let task_source = task_manager.dom_manipulation_task_source();
++        task_source.queue(TrustedPromise::new(&promise).resolve_task(()));
++        task_source.queue(TrustedPromise::new(&lifetime_promise).resolve_task(()));
++
++        // Step 10. Return promise.
++        promise
++    }
++
++    /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
++    fn IsTrusted(&self) -> bool {
++        self.upcast::<Event>().IsTrusted()
++    }
++}
+diff --git a/components/script/dom/serviceworker/mod.rs b/components/script/dom/serviceworker/mod.rs
+index 28e3d5752509cf84b9e98dfcf88d7ae96c6a3dcd..2c110634e8716597b1740c49be056c930d139bef 100644
+--- a/components/script/dom/serviceworker/mod.rs
++++ b/components/script/dom/serviceworker/mod.rs
+@@ -10,6 +10,7 @@ pub(crate) mod extendablecookiechangeevent;
+ pub(crate) mod extendableevent;
+ pub(crate) mod extendablemessageevent;
+ pub(crate) mod fetchevent;
++pub(crate) mod installevent;
+ pub(crate) mod navigationpreloadmanager;
+ pub(crate) mod notification;
+ #[allow(
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index f34750fa8068916bd544600fb8066ef3b4db2a3b..ca379c2ea5e9fa76f97695591f126ac3d52e6d52 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -17,7 +17,8 @@ use fonts::{FontContext, SystemFontServiceProxy};
+ use net_traits::image_cache::{ImageCache, ImageCacheFactory};
+ use net_traits::service_workers::{
+     ActiveServiceWorker, NavigationPreloadState, PublishRegistrations, PublishedRegistration,
+-    RegistrationPublisher, ServiceWorkerController, ServiceWorkerFetch, ServiceWorkerFetchResponse,
++    RegistrationPublisher, RouterRule, ServiceWorkerController, ServiceWorkerFetch,
++    ServiceWorkerFetchResponse,
+ };
+ use paint_api::CrossProcessPaintApi;
+ use servo_base::generic_channel::{
+@@ -72,6 +73,8 @@ pub(crate) struct ServiceWorker {
+     /// Whether <https://w3c.github.io/ServiceWorker/#dfn-set-of-event-types-to-handle>
+     /// contains `fetch`.
+     handles_fetch: bool,
++    /// <https://w3c.github.io/ServiceWorker/#service-worker-list-of-router-rules>
++    router_rules: Vec<RouterRule>,
+     /// Fetches that have to wait until this worker is activated.
+     waiting_fetches: Vec<ServiceWorkerFetch>,
+     /// Fetches that were sent to this worker. They go away when they are answered.
+@@ -350,6 +353,11 @@ impl ServiceWorkerManager {
+                 active_worker: self.active_worker(registration),
+                 is_unregistered,
+                 navigation_preload: registration.navigation_preload.clone(),
++                router_rules: registration
++                    .active_worker
++                    .and_then(|worker_id| self.workers.get(&worker_id))
++                    .map(|worker| worker.router_rules.clone())
++                    .unwrap_or_default(),
+             };
+         let registrations = self
+             .registrations
+@@ -461,6 +469,12 @@ impl ServiceWorkerManager {
+             ServiceWorkerMsg::SkipWaiting(worker_id) => {
+                 self.handle_skip_waiting(worker_id);
+             },
++            ServiceWorkerMsg::AddRouterRules(worker_id, rules) => {
++                // Note: net gets the rules when the worker becomes active.
++                if let Some(worker) = self.workers.get_mut(&worker_id) {
++                    worker.router_rules.extend(rules);
++                }
++            },
+             ServiceWorkerMsg::WorkerExited(worker_id) => {
+                 self.handle_worker_exited(worker_id);
+             },
+@@ -1619,6 +1633,7 @@ fn update_serviceworker(
+         pending_events: 0,
+         skip_waiting: false,
+         handles_fetch: false,
++        router_rules: Vec::new(),
+         waiting_fetches: Vec::new(),
+         sent_fetches: Vec::new(),
+         has_exited: false,
+diff --git a/components/script/dom/serviceworker/serviceworkerglobalscope.rs b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+index d1b804865472a8325c6584ffe350fecac5529a2c..56ca6c310ab797901e8146976cd0b6632813f550 100644
+--- a/components/script/dom/serviceworker/serviceworkerglobalscope.rs
++++ b/components/script/dom/serviceworker/serviceworkerglobalscope.rs
+@@ -4,6 +4,7 @@
+ 
+ #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+ 
++use std::cell::Cell;
+ use std::collections::VecDeque;
+ use std::rc::Rc;
+ use std::sync::atomic::AtomicBool;
+@@ -24,6 +25,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
+ use net_traits::fetch::headers::get_value_from_header_list;
+ use net_traits::image_cache::ImageCache;
+ use net_traits::request::{Destination, InsecureRequestsPolicy, Referrer};
++use net_traits::service_workers::RouterRule;
+ use rand::random;
+ use rustc_hash::FxHashMap;
+ use script_bindings::cell::DomRefCell;
+@@ -64,6 +66,7 @@ use crate::dom::extendableevent::ExtendableEvent;
+ use crate::dom::extendablemessageevent::ExtendableMessageEvent;
+ use crate::dom::fetchevent::{FetchEvent, FetchForWorker};
+ use crate::dom::globalscope::GlobalScope;
++use crate::dom::installevent::{InstallEvent, ROUTER_CONDITION_LIMIT};
+ use crate::dom::promise::Promise;
+ use crate::dom::serviceworker::ServiceWorker;
+ use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
+@@ -259,6 +262,11 @@ pub(crate) struct ServiceWorkerGlobalScope {
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-serviceworker>
+     service_worker: MutNullableDom<ServiceWorker>,
+ 
++    /// Whether the <https://w3c.github.io/ServiceWorker/#dfn-set-of-event-types-to-handle>
++    /// contains `fetch`.
++    handles_fetch: Cell<bool>,
++    /// How many conditions the router rules of this worker can still have.
++    router_condition_limit: Cell<usize>,
+     /// Promises returned by `skipWaiting()`, in the order in which they will be resolved.
+     pending_skip_waiting_promises: DomRefCell<VecDeque<TracedPromise>>,
+ 
+@@ -359,6 +367,8 @@ impl ServiceWorkerGlobalScope {
+             scripts,
+             script_resource_map: Default::default(),
+             service_worker: Default::default(),
++            handles_fetch: Cell::new(false),
++            router_condition_limit: Cell::new(ROUTER_CONDITION_LIMIT),
+             pending_skip_waiting_promises: Default::default(),
+             image_cache,
+             cookie_store: Default::default(),
+@@ -681,7 +691,12 @@ impl ServiceWorkerGlobalScope {
+                         unreachable!("Only used for the lifecycle events")
+                     },
+                 };
+-                ExtendableEvent::new(cx, self, type_, false, false).fire_at_worker(cx, self, kind);
++                let event = if kind == ExtendableEventKind::Install {
++                    DomRoot::upcast(InstallEvent::new(cx, self, type_, false, false))
++                } else {
++                    ExtendableEvent::new(cx, self, type_, false, false)
++                };
++                event.fire_at_worker(cx, self, kind);
+             },
+             SkipWaitingDone => {
+                 let promise = self
+@@ -721,6 +736,9 @@ impl ServiceWorkerGlobalScope {
+     /// Tell the service worker manager about the result of running this worker’s script.
+     /// <https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm>
+     pub(crate) fn script_evaluated(&self, result: ServiceWorkerScriptResult) {
++        if let ServiceWorkerScriptResult::Evaluated { handles_fetch } = result {
++            self.handles_fetch.set(handles_fetch);
++        }
+         self.send_to_manager(ServiceWorkerMsg::ScriptEvaluated(self.worker_id, result));
+     }
+ 
+@@ -812,6 +830,24 @@ impl ServiceWorkerGlobalScope {
+         });
+     }
+ 
++    /// Whether the <https://w3c.github.io/ServiceWorker/#dfn-set-of-event-types-to-handle>
++    /// contains `fetch`.
++    pub(crate) fn handles_fetch(&self) -> bool {
++        self.handles_fetch.get()
++    }
++
++    /// How many conditions the router rules of this worker can still have.
++    pub(crate) fn router_condition_limit(&self) -> usize {
++        self.router_condition_limit.get()
++    }
++
++    /// Add to the <https://w3c.github.io/ServiceWorker/#service-worker-list-of-router-rules>,
++    /// which leaves room for `limit` more conditions.
++    pub(crate) fn add_router_rules(&self, rules: Vec<RouterRule>, limit: usize) {
++        self.router_condition_limit.set(limit);
++        self.send_to_manager(ServiceWorkerMsg::AddRouterRules(self.worker_id, rules));
++    }
++
+     /// Whether the service worker is installing, which rules out an update.
+     pub(crate) fn is_installing(&self) -> bool {
+         self.ServiceWorker().is_installing()
+diff --git a/components/script/dom/url/urlpattern.rs b/components/script/dom/url/urlpattern.rs
+index b06e129a8dfad6e20d502ce6903ed61ba2b30c3f..9c018bd433ef2a19c794177c042d6a801ebbb186 100644
+--- a/components/script/dom/url/urlpattern.rs
++++ b/components/script/dom/url/urlpattern.rs
+@@ -5,6 +5,7 @@
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+ use js::rust::HandleObject;
++use net_traits::service_workers::RouterUrlPattern;
+ use script_bindings::cformat;
+ use script_bindings::codegen::GenericBindings::URLPatternBinding::URLPatternResult;
+ use script_bindings::codegen::GenericUnionTypes::USVStringOrURLPatternInit;
+@@ -25,13 +26,19 @@ pub(crate) struct URLPattern {
+     /// <https://urlpattern.spec.whatwg.org/#urlpattern-associated-url-pattern>
+     #[no_trace]
+     associated_url_pattern: urlpattern::UrlPattern,
++
++    ignore_case: bool,
+ }
+ 
+ impl URLPattern {
+-    fn new_inherited(associated_url_pattern: urlpattern::UrlPattern) -> URLPattern {
++    fn new_inherited(
++        associated_url_pattern: urlpattern::UrlPattern,
++        ignore_case: bool,
++    ) -> URLPattern {
+         URLPattern {
+             reflector: Reflector::new(),
+             associated_url_pattern,
++            ignore_case,
+         }
+     }
+ 
+@@ -47,8 +54,9 @@ impl URLPattern {
+         // The section below converts from servos types to the types used in the urlpattern crate
+         let base_url = base_url.map(|usv_string| usv_string.0);
+         let input = bindings_to_third_party::map_urlpattern_input(input);
++        let ignore_case = options.ignoreCase;
+         let options = urlpattern::UrlPatternOptions {
+-            ignore_case: options.ignoreCase,
++            ignore_case,
+             regex_syntax: urlpattern::parser::RegexSyntax::EcmaScript,
+         };
+ 
+@@ -62,12 +70,34 @@ impl URLPattern {
+ 
+         let url_pattern = reflect_dom_object_with_proto(
+             cx,
+-            Box::new(URLPattern::new_inherited(pattern)),
++            Box::new(URLPattern::new_inherited(pattern, ignore_case)),
+             global,
+             proto,
+         );
+         Ok(url_pattern)
+     }
++
++    /// The pattern for a condition of a static route, which cannot have regexp groups.
++    /// <https://w3c.github.io/ServiceWorker/#verify-router-rule-algorithm>
++    pub(crate) fn router_url_pattern(&self) -> Fallible<RouterUrlPattern> {
++        let pattern = &self.associated_url_pattern;
++        if pattern.has_regexp_groups() {
++            return Err(Error::Type(
++                c"Router conditions cannot have regular expressions".to_owned(),
++            ));
++        }
++        Ok(RouterUrlPattern {
++            protocol: pattern.protocol().to_owned(),
++            username: pattern.username().to_owned(),
++            password: pattern.password().to_owned(),
++            hostname: pattern.hostname().to_owned(),
++            port: pattern.port().to_owned(),
++            pathname: pattern.pathname().to_owned(),
++            search: pattern.search().to_owned(),
++            hash: pattern.hash().to_owned(),
++            ignore_case: self.ignore_case,
++        })
++    }
+ }
+ 
+ impl URLPatternMethods<crate::DomTypeHolder> for URLPattern {
+diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
+index 9c688239d949b8f4702bdf011861b5eee7c960e8..a3468941cc12e7a1fbde88547f4dbb36d341fe28 100644
+--- a/components/script_bindings/codegen/Bindings.conf
++++ b/components/script_bindings/codegen/Bindings.conf
+@@ -1263,6 +1263,10 @@ DOMInterfaces = {
+     'cx': ['Abort', 'ObjectStore', 'ObjectStoreNames'],
+ },
+ 
++'InstallEvent': {
++    'realm': ['AddRoutes'],
++},
++
+ 'IntersectionObserver': {
+     'cx': ['Thresholds'],
+     'no_gc': ['Disconnect', 'Observe', 'Unobserve'],
+diff --git a/components/script_bindings/codegen/codegen.py b/components/script_bindings/codegen/codegen.py
+index 0af9eabc51496d765519d2e22fcc2af56e3bca80..224044d46239f37d0d40f11cfc338804eb9a7383 100644
+--- a/components/script_bindings/codegen/codegen.py
++++ b/components/script_bindings/codegen/codegen.py
+@@ -6139,6 +6139,14 @@ class CGConstant(CGThing):
+         return f"pub const {name}: {const_type} = {value};\n"
+ 
+ 
++def is_sequence_of_rooted_dictionaries(type: IDLType) -> bool:
++    """
++    Dictionaries that need tracing are rooted when they are converted, so that a sequence of them
++    does not need to be.
++    """
++    return type.isSequence() and innerContainerType(type).isDictionary() and type_needs_tracing(type)
++
++
+ def getUnionTypeTemplateVars(type: IDLType, descriptorProvider: DescriptorProvider) -> dict[str, Any]:
+     if type.isGeckoInterface():
+         # pyrefly: ignore  # missing-attribute
+@@ -6158,6 +6166,8 @@ def getUnionTypeTemplateVars(type: IDLType, descriptorProvider: DescriptorProvid
+         innerType = innerContainerType(type)
+         inner = getUnionTypeTemplateVars(innerType, descriptorProvider)
+         innerName = inner["typeName"]
++        if is_sequence_of_rooted_dictionaries(type):
++            innerName = f"RootedTraceableBox<{innerName}>"
+         if innerType.nullable():
+             innerName = f"Option<{innerName}>"
+         typeName = wrapInNativeContainerType(type, CGGeneric(innerName)).define()
+@@ -6267,7 +6277,7 @@ impl{self.generic} Clone for {self.type}{self.genericSuffix} {{
+ 
+     def define(self) -> str:
+         def getTypeWrapper(t: IDLType) -> str:
+-            if type_needs_tracing(t):
++            if type_needs_tracing(t) and not is_sequence_of_rooted_dictionaries(t):
+                 return "RootedTraceableBox"
+             if t.isCallback():
+                 return "RootedCallback"
+@@ -6497,7 +6507,7 @@ class CGUnionConversionStruct(CGThing):
+ 
+         templateVars = getUnionTypeTemplateVars(t, self.descriptorProvider)
+         actualType = templateVars["typeName"]
+-        if type_needs_tracing(t):
++        if type_needs_tracing(t) and not is_sequence_of_rooted_dictionaries(t):
+             actualType = f"RootedTraceableBox<{actualType}>"
+         if t.isCallback():
+             actualType = f"RootedCallback<{actualType}>"
+diff --git a/components/script_bindings/webidls/InstallEvent.webidl b/components/script_bindings/webidls/InstallEvent.webidl
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bbb8778d4070b18c3efa448eca31f2c8fc58a2f
+--- /dev/null
++++ b/components/script_bindings/webidls/InstallEvent.webidl
+@@ -0,0 +1,44 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++// https://w3c.github.io/ServiceWorker/#installevent-interface
++
++[Exposed=ServiceWorker,
++ Pref="dom_serviceworker_enabled"]
++interface InstallEvent : ExtendableEvent {
++  [Throws] constructor(DOMString type, optional ExtendableEventInit eventInitDict = {});
++  Promise<undefined> addRoutes((RouterRule or sequence<RouterRule>) rules);
++};
++
++dictionary RouterRule {
++  required RouterCondition condition;
++  required RouterSource source;
++};
++
++dictionary RouterCondition {
++  URLPatternCompatible urlPattern;
++  ByteString requestMethod;
++  RequestMode requestMode;
++  RequestDestination requestDestination;
++  RunningStatus runningStatus;
++
++  // Note: these are RouterCondition dictionaries, but codegen does not support a dictionary
++  // that contains itself. InstallEvent converts them.
++  sequence<object> _or;
++  object not;
++};
++
++typedef (RouterSourceDict or RouterSourceEnum) RouterSource;
++
++dictionary RouterSourceDict {
++  DOMString cacheName;
++};
++
++enum RunningStatus { "running", "not-running" };
++enum RouterSourceEnum {
++  "cache",
++  "fetch-event",
++  "network",
++  "race-network-and-fetch-handler"
++};
+diff --git a/components/script_bindings/webidls/URLPattern.webidl b/components/script_bindings/webidls/URLPattern.webidl
+index a29cb650c23ab828a3183a0e22ca126d21e07a75..bd720fe3612f7dde757e81e012ef13b4589a9230 100644
+--- a/components/script_bindings/webidls/URLPattern.webidl
++++ b/components/script_bindings/webidls/URLPattern.webidl
+@@ -5,6 +5,7 @@
+ // https://urlpattern.spec.whatwg.org/#urlpattern
+ 
+ typedef (USVString or URLPatternInit)    URLPatternInput;
++typedef (USVString or URLPatternInit or URLPattern) URLPatternCompatible;
+ 
+ [Exposed=(Window,Worker)]
+ interface URLPattern {
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+index e8458eeb0460b97b6de8f03c82b4fa46d911599b..a29a86185f157a0a78a70b0076169eb066bfa3c0 100644
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -29,7 +29,8 @@ use net_traits::request::{
+     UpgradeInsecureNavigations,
+ };
+ use net_traits::service_workers::{
+-    NavigationPreloadState, RegistrationPublisher, ServiceWorkerController, ServiceWorkerFetch,
++    NavigationPreloadState, RegistrationPublisher, RouterRule, ServiceWorkerController,
++    ServiceWorkerFetch,
+ };
+ use net_traits::{ReferrerPolicy, ResourceThreads};
+ use paint_api::CrossProcessPaintApi;
+@@ -361,6 +362,9 @@ pub enum ServiceWorkerMsg {
+     },
+     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting>
+     SkipWaiting(ServiceWorkerId),
++    /// Add to the list of router rules of a service worker.
++    /// <https://w3c.github.io/ServiceWorker/#register-router-method>
++    AddRouterRules(ServiceWorkerId, Vec<RouterRule>),
+     /// The thread of a service worker has ended, even if nobody asked it to.
+     WorkerExited(ServiceWorkerId),
+     /// The pipeline is gone, and with it the service worker clients that belong to it.
+diff --git a/components/shared/net/service_workers.rs b/components/shared/net/service_workers.rs
+index 6970e7c8cff0e84fad860a7ab2d5e126594504ac..ff294957f33ddc559f23ec8e4b9f8fdd9f41c9e9 100644
+--- a/components/shared/net/service_workers.rs
++++ b/components/shared/net/service_workers.rs
+@@ -14,7 +14,7 @@ use servo_url::ServoUrl;
+ 
+ use crate::FetchResponseMsg;
+ use crate::http_status::HttpStatus;
+-use crate::request::RequestBuilder;
++use crate::request::{Destination, RequestBuilder, RequestMode};
+ use crate::response::{Response, ResponseType};
+ 
+ /// The parts of a <https://w3c.github.io/ServiceWorker/#dfn-service-worker-registration>
+@@ -33,6 +33,65 @@ pub struct PublishedRegistration {
+     /// It does not match any client then, but those that are using it stay controlled.
+     pub is_unregistered: bool,
+     pub navigation_preload: NavigationPreloadState,
++    /// <https://w3c.github.io/ServiceWorker/#service-worker-list-of-router-rules>
++    /// of the active worker.
++    pub router_rules: Vec<RouterRule>,
++}
++
++/// <https://w3c.github.io/ServiceWorker/#dictdef-routerrule>
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub struct RouterRule {
++    pub condition: RouterCondition,
++    pub source: RouterSource,
++}
++
++/// <https://w3c.github.io/ServiceWorker/#dictdef-routercondition>
++///
++/// `or` and `not` cannot be combined with any other condition.
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub enum RouterCondition {
++    Or(Vec<RouterCondition>),
++    Not(Box<RouterCondition>),
++    Match(Box<RouterMatch>),
++}
++
++/// The members of <https://w3c.github.io/ServiceWorker/#dictdef-routercondition> that look at
++/// the request or the worker. All of those that exist have to match.
++#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub struct RouterMatch {
++    pub url_pattern: Option<RouterUrlPattern>,
++    /// This is normalized.
++    pub request_method: Option<String>,
++    pub request_mode: Option<RequestMode>,
++    pub request_destination: Option<Destination>,
++    /// The `runningStatus` member.
++    pub is_running: Option<bool>,
++}
++
++/// The pattern strings of a <https://urlpattern.spec.whatwg.org/#url-pattern>
++#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
++pub struct RouterUrlPattern {
++    pub protocol: String,
++    pub username: String,
++    pub password: String,
++    pub hostname: String,
++    pub port: String,
++    pub pathname: String,
++    pub search: String,
++    pub hash: String,
++    pub ignore_case: bool,
++}
++
++/// <https://w3c.github.io/ServiceWorker/#typedefdef-routersource>
++#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
++pub enum RouterSource {
++    /// The one cache to look in, or `None` for all of them.
++    Cache {
++        cache_name: Option<String>,
++    },
++    FetchEvent,
++    Network,
++    RaceNetworkAndFetchHandler,
+ }
+ 
+ /// The parts of a registration that configure navigation preload.
