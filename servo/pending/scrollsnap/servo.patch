@@ -1,0 +1,1407 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index df27d7b15cf6b9435e790d600f95d58941ab6a25..3222b726e977d45d51dd065ba0f340f485aadd29 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -136,6 +136,10 @@ pub fn set(preferences: Preferences) {
+         "layout.css.basic-shape-shape.enabled",
+         preferences.layout_css_shapes_enabled
+     );
++    stylo_static_prefs::set_pref!(
++        "layout.css.scroll-snap.enabled",
++        preferences.layout_css_scroll_snap_enabled
++    );
+     stylo_static_prefs::set_pref!(
+         "layout.css.shapes.enabled",
+         preferences.layout_css_shapes_enabled
+@@ -483,6 +487,8 @@ pub struct Preferences {
+     pub layout_css_masking_enabled: bool,
+     pub layout_css_motion_path_enabled: bool,
+     pub layout_css_nth_child_of_enabled: bool,
++    // feature: CSS Scroll Snap | #7673 | Web/CSS/Guides/Scroll_snap
++    pub layout_css_scroll_snap_enabled: bool,
+     pub layout_css_shapes_enabled: bool,
+     pub layout_css_starting_style_at_rules_enabled: bool,
+     pub layout_css_text_autospace_enabled: bool,
+@@ -772,6 +778,7 @@ impl Preferences {
+             layout_css_masking_enabled: false,
+             layout_css_motion_path_enabled: false,
+             layout_css_nth_child_of_enabled: false,
++            layout_css_scroll_snap_enabled: false,
+             layout_css_shapes_enabled: false,
+             layout_css_starting_style_at_rules_enabled: false,
+             layout_css_text_autospace_enabled: false,
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+index e8dcb39e0379e3a7d79d81203dad9a19424acadd..f46059d8cc07f165bf032f6a7b66a205e9fa41b2 100644
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -88,6 +88,7 @@ mod mask;
+ mod paint_timing_handler;
+ mod paint_traversal;
+ mod painted_region;
++mod scroll_snap;
+ mod stacking_context;
+ 
+ pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+diff --git a/components/layout/display_list/scroll_snap.rs b/components/layout/display_list/scroll_snap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cabac189167da093fcce287cc98e9203ff71e01
+--- /dev/null
++++ b/components/layout/display_list/scroll_snap.rs
+@@ -0,0 +1,644 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Snap positions for scroll containers.
++//! <https://drafts.csswg.org/css-scroll-snap-1/>
++
++use layout_api::{ScrollIntent, WritingModeExt};
++use malloc_size_of_derive::MallocSizeOf;
++use paint_api::display_list::{ScrollTree, SpatialTreeNodeInfo};
++use rustc_hash::FxHashMap;
++use servo_base::id::ScrollTreeNodeId;
++use style::logical_geometry::WritingMode;
++use style::properties::ComputedValues;
++use style::values::computed::{
++    Length, NonNegativeLengthPercentageOrAuto, ScrollSnapAxis, ScrollSnapStop, ScrollSnapStrictness,
++};
++use style::values::generics::length::LengthPercentageOrAuto;
++use style::values::specified::box_::ScrollSnapAlignKeyword;
++use webrender_api::ExternalScrollId;
++use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutVector2D};
++
++use crate::fragment_tree::Tag;
++
++/// The fraction of the snapport within which a `proximity` container snaps.
++/// The specification leaves this to the user agent.
++const PROXIMITY_RATIO: f32 = 1. / 3.;
++
++/// Physical axes, used to index per-axis data.
++const X: usize = 0;
++const Y: usize = 1;
++
++fn other_axis(axis: usize) -> usize {
++    1 - axis
++}
++
++fn min_edges(rect: &LayoutRect) -> [f32; 2] {
++    rect.min.to_array()
++}
++
++fn max_edges(rect: &LayoutRect) -> [f32; 2] {
++    rect.max.to_array()
++}
++
++/// Whether positions grow against the start-to-end direction, per physical axis.
++fn flipped_axes(writing_mode: WritingMode) -> [bool; 2] {
++    let inline_flipped = writing_mode.is_inline_flipped();
++    let block_flipped = writing_mode.is_block_flipped();
++    if writing_mode.is_horizontal() {
++        [inline_flipped, block_flipped]
++    } else {
++        [block_flipped, inline_flipped]
++    }
++}
++
++/// The difference below which two offsets are the same one. Offsets are `f32`, so this
++/// has to grow with them.
++fn tolerance(offset: f32) -> f32 {
++    (offset.abs() * f32::EPSILON * 4.).max(1. / 64.)
++}
++
++/// A snap area as collected from its fragments, before finding its snap container.
++#[derive(MallocSizeOf)]
++struct CollectedSnapArea {
++    tag: Tag,
++    spatial_node_id: ScrollTreeNodeId,
++    border_box: LayoutRect,
++    #[ignore_malloc_size_of = "Contains no heap allocations"]
++    style: SnapAreaStyle,
++}
++
++#[derive(Clone, Copy)]
++struct SnapAreaStyle {
++    block: ScrollSnapAlignKeyword,
++    inline: ScrollSnapAlignKeyword,
++    stop: ScrollSnapStop,
++    margin: LayoutSideOffsets,
++    writing_mode: WritingMode,
++}
++
++/// A box that can be snapped to within its [`SnapContainer`].
++#[derive(MallocSizeOf)]
++struct SnapArea {
++    /// The border box and scroll margin, in the coordinates of the unscrolled contents
++    /// of the container.
++    rect: LayoutRect,
++    /// The scroll offset that aligns this area with the snapport, for each physical axis.
++    positions: [Option<f32>; 2],
++    always_stop: bool,
++}
++
++/// A scroll container with a `scroll-snap-type`.
++#[derive(MallocSizeOf)]
++struct SnapContainer {
++    external_scroll_id: ExternalScrollId,
++    #[ignore_malloc_size_of = "Contains no heap allocations"]
++    strictness: [ScrollSnapStrictness; 2],
++    /// The scrollport inset by `scroll-padding`, in the same coordinates as the areas.
++    snapport: LayoutRect,
++    min_offset: LayoutVector2D,
++    max_offset: LayoutVector2D,
++    #[ignore_malloc_size_of = "Contains no heap allocations"]
++    writing_mode: WritingMode,
++    /// Areas in the order of the fragment tree.
++    areas: Vec<SnapArea>,
++}
++
++/// The snap position chosen for one axis, and the area it belongs to.
++#[derive(Clone, Copy, PartialEq)]
++struct SnapSelection {
++    position: f32,
++    area: usize,
++}
++
++/// The snap containers of a [`super::StackingContextTree`].
++#[derive(Default, MallocSizeOf)]
++pub(crate) struct ScrollSnapData {
++    collected_areas: Vec<CollectedSnapArea>,
++    /// The containers by the index of their node in the scroll tree.
++    containers: FxHashMap<usize, SnapContainer>,
++}
++
++impl ScrollSnapData {
++    /// Add a box to the snap areas if its style makes it one.
++    pub(super) fn add_area(
++        &mut self,
++        tag: Option<Tag>,
++        spatial_node_id: ScrollTreeNodeId,
++        style: &ComputedValues,
++        border_box: impl FnOnce() -> LayoutRect,
++    ) {
++        let box_style = style.get_box();
++        let align = box_style.scroll_snap_align;
++        if align.block == ScrollSnapAlignKeyword::None &&
++            align.inline == ScrollSnapAlignKeyword::None
++        {
++            return;
++        }
++        let Some(tag) = tag else {
++            return;
++        };
++        let margin = style.get_margin();
++        self.collected_areas.push(CollectedSnapArea {
++            tag,
++            spatial_node_id,
++            border_box: border_box(),
++            style: SnapAreaStyle {
++                block: align.block,
++                inline: align.inline,
++                stop: box_style.scroll_snap_stop,
++                margin: LayoutSideOffsets::new(
++                    margin.scroll_margin_top.px(),
++                    margin.scroll_margin_right.px(),
++                    margin.scroll_margin_bottom.px(),
++                    margin.scroll_margin_left.px(),
++                ),
++                writing_mode: style.writing_mode,
++            },
++        });
++    }
++
++    /// Record the scroll node as a snap container if its style makes it one.
++    pub(super) fn add_container(
++        &mut self,
++        scroll_tree: &ScrollTree,
++        scroll_node_id: ScrollTreeNodeId,
++        style: &ComputedValues,
++        writing_mode: WritingMode,
++    ) {
++        let snap_type = style.get_box().scroll_snap_type;
++        if snap_type.strictness == ScrollSnapStrictness::None {
++            return;
++        }
++        let SpatialTreeNodeInfo::Scroll(info) = &scroll_tree.get_node(scroll_node_id).info else {
++            return;
++        };
++
++        let horizontal = writing_mode.is_horizontal();
++        let (snaps_x, snaps_y) = match snap_type.axis {
++            ScrollSnapAxis::X => (true, false),
++            ScrollSnapAxis::Y => (false, true),
++            ScrollSnapAxis::Block => (!horizontal, horizontal),
++            ScrollSnapAxis::Inline => (horizontal, !horizontal),
++            ScrollSnapAxis::Both => (true, true),
++        };
++        let strictness = [snaps_x, snaps_y].map(|snaps| match snaps {
++            true => snap_type.strictness,
++            false => ScrollSnapStrictness::None,
++        });
++
++        let scrollport = info.clip_rect;
++        let resolve = |value: &NonNegativeLengthPercentageOrAuto, basis: f32| match value {
++            LengthPercentageOrAuto::Auto => 0.,
++            LengthPercentageOrAuto::LengthPercentage(value) => {
++                value.0.resolve(Length::new(basis)).px().min(basis)
++            },
++        };
++        let padding = style.get_padding();
++        let min = LayoutPoint::new(
++            scrollport.min.x + resolve(&padding.scroll_padding_left, scrollport.width()),
++            scrollport.min.y + resolve(&padding.scroll_padding_top, scrollport.height()),
++        );
++        let max = LayoutPoint::new(
++            scrollport.max.x - resolve(&padding.scroll_padding_right, scrollport.width()),
++            scrollport.max.y - resolve(&padding.scroll_padding_bottom, scrollport.height()),
++        );
++
++        let (min_offset, max_offset) = info.scroll_range();
++        self.containers.insert(
++            scroll_node_id.index,
++            SnapContainer {
++                external_scroll_id: info.external_id,
++                strictness,
++                snapport: LayoutRect::new(min, max.max(min)),
++                min_offset,
++                max_offset,
++                writing_mode,
++                areas: Vec::new(),
++            },
++        );
++    }
++
++    /// Assign every collected area to its container, now that the scroll tree is complete.
++    pub(super) fn finish(&mut self, scroll_tree: &ScrollTree) {
++        let collected_areas = std::mem::take(&mut self.collected_areas);
++        if self.containers.is_empty() {
++            return;
++        }
++
++        // A box can have several fragments. They form a single area.
++        let mut area_indices = FxHashMap::default();
++        let mut merged_areas: Vec<(usize, LayoutRect, SnapAreaStyle)> = Vec::new();
++        for area in collected_areas {
++            let Some((scroll_node_id, rect)) =
++                rect_in_nearest_scroll_node(scroll_tree, area.spatial_node_id, area.border_box)
++            else {
++                continue;
++            };
++            if !self.containers.contains_key(&scroll_node_id.index) {
++                continue;
++            }
++            let index = *area_indices
++                .entry((scroll_node_id.index, area.tag))
++                .or_insert(merged_areas.len());
++            match merged_areas.get_mut(index) {
++                Some((_, merged_rect, _)) => {
++                    *merged_rect = LayoutRect::new(
++                        merged_rect.min.min(rect.min),
++                        merged_rect.max.max(rect.max),
++                    );
++                },
++                None => merged_areas.push((scroll_node_id.index, rect, area.style)),
++            }
++        }
++
++        for (container_index, border_box, style) in merged_areas {
++            if let Some(container) = self.containers.get_mut(&container_index) {
++                container.add_area(border_box, style);
++            }
++        }
++    }
++
++    /// Find where a scroll that asks for `destination` should end up. Both offsets have to be
++    /// within the scroll range of the container.
++    pub(crate) fn snap_scroll_offset(
++        &self,
++        external_scroll_id: ExternalScrollId,
++        start: LayoutVector2D,
++        destination: LayoutVector2D,
++        intent: ScrollIntent,
++    ) -> LayoutVector2D {
++        self.containers
++            .values()
++            .find(|container| container.external_scroll_id == external_scroll_id)
++            .map_or(destination, |container| {
++                container.snap(start, destination, intent)
++            })
++    }
++}
++
++/// Map a rectangle from the coordinates of a spatial tree node to the unscrolled contents of
++/// its nearest inclusive scroll node. Snap positions disregard sticky offsets, because those
++/// depend on the scroll offset.
++fn rect_in_nearest_scroll_node(
++    scroll_tree: &ScrollTree,
++    mut node_id: ScrollTreeNodeId,
++    mut rect: LayoutRect,
++) -> Option<(ScrollTreeNodeId, LayoutRect)> {
++    loop {
++        let node = scroll_tree.get_node(node_id);
++        match &node.info {
++            SpatialTreeNodeInfo::Scroll(..) => return Some((node_id, rect)),
++            SpatialTreeNodeInfo::Sticky(..) => {},
++            SpatialTreeNodeInfo::ReferenceFrame(info) => {
++                rect = info
++                    .transform
++                    .to_transform()
++                    .outer_transformed_box2d(&rect)?
++                    .translate(info.origin.to_vector());
++            },
++        }
++        node_id = node.parent?;
++    }
++}
++
++impl SnapContainer {
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align>
++    fn add_area(&mut self, border_box: LayoutRect, style: SnapAreaStyle) {
++        let min = LayoutPoint::new(
++            border_box.min.x - style.margin.left,
++            border_box.min.y - style.margin.top,
++        );
++        let max = LayoutPoint::new(
++            border_box.max.x + style.margin.right,
++            border_box.max.y + style.margin.bottom,
++        );
++        let rect = LayoutRect::new(min, max.max(min));
++
++        let alignments = if self.writing_mode.is_horizontal() {
++            [style.inline, style.block]
++        } else {
++            [style.block, style.inline]
++        };
++        // Overflow can extend past the start of the scrollable area. Nothing can snap to that.
++        let is_reachable = [X, Y].iter().all(|axis| {
++            let is_visible_at =
++                |offset: f32| self.is_rect_visible(&rect, *axis, self.clamp(*axis, offset));
++            is_visible_at(min_edges(&rect)[*axis] - min_edges(&self.snapport)[*axis]) ||
++                is_visible_at(max_edges(&rect)[*axis] - max_edges(&self.snapport)[*axis])
++        });
++        if !is_reachable {
++            return;
++        }
++
++        let container_flipped = flipped_axes(self.writing_mode);
++        let area_flipped = flipped_axes(style.writing_mode);
++        let positions = [X, Y].map(|axis| {
++            if self.strictness[axis] == ScrollSnapStrictness::None {
++                return None;
++            }
++            // > Start and end alignments are resolved with respect to the writing mode of the
++            // > snap container unless the scroll snap area is larger than the snapport, in
++            // > which case they are resolved with respect to the writing mode of the box itself.
++            let flipped = match area_size(&rect, axis) > area_size(&self.snapport, axis) {
++                true => area_flipped[axis],
++                false => container_flipped[axis],
++            };
++            let align_min = min_edges(&rect)[axis] - min_edges(&self.snapport)[axis];
++            let align_max = max_edges(&rect)[axis] - max_edges(&self.snapport)[axis];
++            let position = match alignments[axis] {
++                ScrollSnapAlignKeyword::None => return None,
++                ScrollSnapAlignKeyword::Center => (align_min + align_max) / 2.,
++                ScrollSnapAlignKeyword::Start if !flipped => align_min,
++                ScrollSnapAlignKeyword::End if flipped => align_min,
++                ScrollSnapAlignKeyword::Start | ScrollSnapAlignKeyword::End => align_max,
++            };
++            Some(self.clamp(axis, position))
++        });
++
++        self.areas.push(SnapArea {
++            rect,
++            positions,
++            always_stop: style.stop == ScrollSnapStop::Always,
++        });
++    }
++
++    fn clamp(&self, axis: usize, position: f32) -> f32 {
++        position
++            .min(self.max_offset.to_array()[axis])
++            .max(self.min_offset.to_array()[axis])
++    }
++
++    /// Whether the area can be seen in the snapport at the given scroll offset, considering
++    /// only a single axis.
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#snap-scope>
++    fn is_visible(&self, area: &SnapArea, axis: usize, offset: f32) -> bool {
++        self.is_rect_visible(&area.rect, axis, offset)
++    }
++
++    fn is_rect_visible(&self, rect: &LayoutRect, axis: usize, offset: f32) -> bool {
++        let area_min = min_edges(rect)[axis] - offset;
++        let area_max = max_edges(rect)[axis] - offset;
++        let overlap = area_max.min(max_edges(&self.snapport)[axis]) -
++            area_min.max(min_edges(&self.snapport)[axis]);
++        // Edges that touch are enough, which is what other browsers do.
++        overlap >= -tolerance(offset)
++    }
++
++    /// The snap positions on one axis from which the area can be seen, given the offset of the
++    /// other axis.
++    fn candidates(
++        &self,
++        axis: usize,
++        cross_offset: f32,
++    ) -> impl Iterator<Item = SnapSelection> + '_ {
++        self.areas
++            .iter()
++            .enumerate()
++            .filter_map(move |(index, area)| {
++                let position = area.positions[axis]?;
++                (self.is_visible(area, other_axis(axis), cross_offset) &&
++                    self.is_visible(area, axis, position))
++                .then_some(SnapSelection {
++                    position,
++                    area: index,
++                })
++            })
++    }
++
++    /// The offsets of [`Self::candidates`] in ascending order.
++    fn sorted_positions(&self, axis: usize, cross_offset: f32) -> Vec<f32> {
++        let mut positions: Vec<_> = self
++            .candidates(axis, cross_offset)
++            .map(|candidate| candidate.position)
++            .collect();
++        positions.sort_unstable_by(f32::total_cmp);
++        positions
++    }
++
++    /// The valid snap position closest to `destination` at which the area covers the whole
++    /// snapport, if there is one. This needs the [`Self::sorted_positions`] of the axis.
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#snap-overflow>
++    fn covering_position(
++        &self,
++        area: &SnapArea,
++        axis: usize,
++        destination: f32,
++        cross_offset: f32,
++        sorted_positions: &[f32],
++    ) -> Option<f32> {
++        area.positions[axis]?;
++        let first = min_edges(&area.rect)[axis] - min_edges(&self.snapport)[axis];
++        let last = max_edges(&area.rect)[axis] - max_edges(&self.snapport)[axis];
++        if first >= last || !self.is_visible(area, other_axis(axis), cross_offset) {
++            return None;
++        }
++        let position = destination
++            .max(self.clamp(axis, first))
++            .min(self.clamp(axis, last));
++
++        // > If the snap area is larger than the snapport in a particular axis, then any scroll
++        // > position in which the snap area covers the snapport, and the distance between the
++        // > geometrically previous and subsequent snap positions in that axis is larger than
++        // > size of the snapport in that axis, is a valid snap position in that axis.
++        let next = sorted_positions.partition_point(|candidate| *candidate < position);
++        let previous = sorted_positions.partition_point(|candidate| *candidate <= position);
++        let next = sorted_positions.get(next);
++        let previous = previous
++            .checked_sub(1)
++            .and_then(|index| sorted_positions.get(index));
++        previous
++            .zip(next)
++            .is_none_or(|(previous, next)| next - previous > area_size(&self.snapport, axis))
++            .then_some(position)
++    }
++
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#choosing>
++    fn snap(
++        &self,
++        start: LayoutVector2D,
++        destination: LayoutVector2D,
++        intent: ScrollIntent,
++    ) -> LayoutVector2D {
++        let start = start.to_array();
++        let destination = destination.to_array();
++        let search = |axis: usize, cross_offset: f32, visible_area: Option<usize>| {
++            self.select(
++                axis,
++                start[axis],
++                destination[axis],
++                cross_offset,
++                visible_area,
++                intent,
++            )
++        };
++        let offset = |axis: usize, selection: Option<SnapSelection>| {
++            selection.map_or(destination[axis], |selection| selection.position)
++        };
++
++        let mut selections = [
++            search(X, destination[Y], None),
++            search(Y, destination[X], None),
++        ];
++        // Snapping one axis can bring something into view for the other one.
++        for axis in [X, Y] {
++            let other = other_axis(axis);
++            if let (Some(selection), None) = (selections[axis], selections[other]) {
++                selections[other] = search(other, selection.position, Some(selection.area));
++                break;
++            }
++        }
++        if selections == [None, None] {
++            selections = self.closest_on_both_axes(destination);
++        }
++        if let [Some(x), Some(y)] = selections {
++            // Snapping one axis can move the area chosen for the other one out of view. The
++            // closer position is the better match, so look for something visible from there. If
++            // only one axis is being scrolled in a direction, then that is the one to keep.
++            if !self.is_visible(&self.areas[x.area], Y, y.position) ||
++                !self.is_visible(&self.areas[y.area], X, x.position)
++            {
++                let distance = |axis: usize, selection: SnapSelection| {
++                    (selection.position - destination[axis]).abs()
++                };
++                let moves = [X, Y].map(|axis| {
++                    intent == ScrollIntent::Direction &&
++                        (destination[axis] - start[axis]).abs() > tolerance(start[axis])
++                });
++                let kept_axis = match moves {
++                    [true, false] => X,
++                    [false, true] => Y,
++                    _ if distance(X, x) <= distance(Y, y) => X,
++                    _ => Y,
++                };
++                let kept = if kept_axis == X { x } else { y };
++                let other = other_axis(kept_axis);
++                selections[other] = search(other, kept.position, Some(kept.area));
++            }
++        }
++        LayoutVector2D::new(offset(X, selections[X]), offset(Y, selections[Y]))
++    }
++
++    /// A container that is mandatory on both axes has to snap even if there is nothing to see
++    /// at the destination. Find the closest area that comes into view by snapping to it.
++    fn closest_on_both_axes(&self, destination: [f32; 2]) -> [Option<SnapSelection>; 2] {
++        if self.strictness != [ScrollSnapStrictness::Mandatory; 2] {
++            return [None, None];
++        }
++        let distance = |[x, y]: [SnapSelection; 2]| {
++            (x.position - destination[X]).hypot(y.position - destination[Y])
++        };
++        self.areas
++            .iter()
++            .enumerate()
++            .filter_map(|(index, area)| {
++                let selection = |axis: usize| {
++                    area.positions[axis]
++                        .filter(|position| self.is_visible(area, axis, *position))
++                        .map(|position| SnapSelection {
++                            position,
++                            area: index,
++                        })
++                };
++                Some([selection(X)?, selection(Y)?])
++            })
++            .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
++            .map_or([None, None], |selections| selections.map(Some))
++    }
++
++    /// Choose a snap position on one axis. The other axis ends up at `cross_offset`, and
++    /// `visible_area` has to remain visible if it is given.
++    fn select(
++        &self,
++        axis: usize,
++        start: f32,
++        destination: f32,
++        cross_offset: f32,
++        visible_area: Option<usize>,
++        intent: ScrollIntent,
++    ) -> Option<SnapSelection> {
++        let strictness = self.strictness[axis];
++        if strictness == ScrollSnapStrictness::None {
++            return None;
++        }
++
++        // An axis that a directional scroll doesn't move only has to stay snapped.
++        let direction = destination - start;
++        let is_directional =
++            intent == ScrollIntent::Direction && direction.abs() > tolerance(start);
++        let is_past_start =
++            |position: f32| (position - start) * direction.signum() > tolerance(start);
++
++        let is_allowed = |candidate: &SnapSelection| {
++            visible_area
++                .is_none_or(|area| self.is_visible(&self.areas[area], axis, candidate.position)) &&
++                (!is_directional || is_past_start(candidate.position))
++        };
++        let sorted_positions = self.sorted_positions(axis, cross_offset);
++        let covering_candidates = self.areas.iter().enumerate().filter_map(|(index, area)| {
++            self.covering_position(area, axis, destination, cross_offset, &sorted_positions)
++                .map(|position| SnapSelection {
++                    position,
++                    area: index,
++                })
++        });
++
++        let mut closest: Option<SnapSelection> = None;
++        for candidate in self
++            .candidates(axis, cross_offset)
++            .chain(covering_candidates)
++            .filter(is_allowed)
++        {
++            // Prefer the earlier one of two positions that are equally close.
++            let distance = (candidate.position - destination).abs();
++            if closest.is_none_or(|closest| {
++                let closest_distance = (closest.position - destination).abs();
++                distance < closest_distance ||
++                    (distance == closest_distance && candidate.position < closest.position)
++            }) {
++                closest = Some(candidate);
++            }
++        }
++
++        if strictness == ScrollSnapStrictness::Proximity {
++            let range = area_size(&self.snapport, axis) * PROXIMITY_RATIO;
++            closest = closest.filter(|closest| (closest.position - destination).abs() <= range);
++        }
++
++        if is_directional {
++            // <https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-stop>
++            // Don't pass over the first area that wants to stop the scroll.
++            let end = closest.map_or(destination, |closest| closest.position);
++            let stop = self
++                .candidates(axis, cross_offset)
++                .filter(is_allowed)
++                .filter(|candidate| {
++                    self.areas[candidate.area].always_stop &&
++                        (end - candidate.position) * direction.signum() > tolerance(end)
++                })
++                .min_by(|a, b| {
++                    let distance = |candidate: &SnapSelection| (candidate.position - start).abs();
++                    distance(a).total_cmp(&distance(b))
++                });
++            closest = stop.or(closest);
++
++            // There is nothing further along. A mandatory container has to stay snapped.
++            if closest.is_none() && strictness == ScrollSnapStrictness::Mandatory {
++                return self.select(
++                    axis,
++                    start,
++                    start,
++                    cross_offset,
++                    visible_area,
++                    ScrollIntent::EndPosition,
++                );
++            }
++        }
++        closest
++    }
++}
++
++fn area_size(rect: &LayoutRect, axis: usize) -> f32 {
++    max_edges(rect)[axis] - min_edges(rect)[axis]
++}
+diff --git a/components/layout/display_list/stacking_context.rs b/components/layout/display_list/stacking_context.rs
+index f1e0ba5facd3ea2dcaee3368fe563ca0945871d0..a8c7c81fb2032a11d7d2931e93ffff8e96fe882a 100644
+--- a/components/layout/display_list/stacking_context.rs
++++ b/components/layout/display_list/stacking_context.rs
+@@ -45,6 +45,7 @@ use wr::units::{LayoutPixel, LayoutSize};
+ use super::ClipId;
+ use super::clip::StackingContextTreeClipStore;
+ use super::mask::ContainingRects;
++use super::scroll_snap::ScrollSnapData;
+ use crate::display_list::conversions::ToWebRender;
+ use crate::display_list::{
+     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
+@@ -257,6 +258,9 @@ pub(crate) struct StackingContextTree {
+     /// Column layout splits cached boxes into pieces. Record the pieces in content
+     /// order as we assign their spatial nodes. The original cached box has none.
+     pub column_fragments: FxHashMap<Tag, ColumnFragments>,
++
++    /// The snap positions of all scroll containers.
++    pub scroll_snap_data: ScrollSnapData,
+ }
+ 
+ #[derive(MallocSizeOf)]
+@@ -331,10 +335,19 @@ impl StackingContextTree {
+             clip_store: Default::default(),
+             svg_path_clips,
+             column_fragments: Default::default(),
++            scroll_snap_data: Default::default(),
+         };
+ 
+         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
+         if let Some(root_box_fragment) = fragment_tree.root_box_fragment() {
++            // The viewport takes its snapping properties from the root element, but the root
++            // element itself never becomes a scroll container.
++            stacking_context_tree.scroll_snap_data.add_container(
++                &stacking_context_tree.paint_info.scroll_tree,
++                root_scroll_node_id,
++                &root_box_fragment.style(),
++                fragment_tree.viewport_writing_mode,
++            );
+             root_box_fragment.build_stacking_context_tree(
+                 &mut stacking_context_tree,
+                 &containing_block_info,
+@@ -350,6 +363,10 @@ impl StackingContextTree {
+             &mut root_stacking_context,
+         );
+ 
++        stacking_context_tree
++            .scroll_snap_data
++            .finish(&stacking_context_tree.paint_info.scroll_tree);
++
+         root_stacking_context.sort();
+         stacking_context_tree.root_stacking_context = root_stacking_context;
+ 
+@@ -1155,6 +1172,17 @@ impl BoxFragmentWithStyle<'_> {
+         let mut new_scroll_node_id = original_scroll_node_id;
+         self.spatial_tree_node.set(Some(new_scroll_node_id));
+ 
++        stacking_context_tree.scroll_snap_data.add_area(
++            self.base.tag,
++            original_scroll_node_id,
++            style,
++            || {
++                self.border_rect()
++                    .translate(containing_block.rect.origin.to_vector())
++                    .to_webrender()
++            },
++        );
++
+         // We want to build the scroll frame after the background and border, because
+         // they shouldn't scroll with the rest of the box content.
+         let mut new_scroll_frame_size = containing_block_info
+@@ -1441,6 +1469,12 @@ impl BoxFragmentWithStyle<'_> {
+             sensitivity,
+             touch_action,
+         );
++        stacking_context_tree.scroll_snap_data.add_container(
++            &stacking_context_tree.paint_info.scroll_tree,
++            scroll_tree_node_id,
++            style,
++            style.writing_mode,
++        );
+ 
+         Some(OverflowFrameData {
+             clip_id,
+diff --git a/components/layout/flow/root.rs b/components/layout/flow/root.rs
+index 441c2391e103453f66a5ad5569037af34d478068..f885736cbc3c66830d39123840884c17408ee94e 100644
+--- a/components/layout/flow/root.rs
++++ b/components/layout/flow/root.rs
+@@ -343,6 +343,7 @@ impl BoxTree {
+             root_fragments,
+             physical_containing_block,
+             viewport_scroll_sensitivity,
++            self.writing_mode(),
+         )
+     }
+ }
+diff --git a/components/layout/fragment_tree/fragment_tree.rs b/components/layout/fragment_tree/fragment_tree.rs
+index fc88a3d508308cb3cbc91791689285f47265aa9b..0cad2af5d90c3670518131cb72f9b4b365c3d2d1 100644
+--- a/components/layout/fragment_tree/fragment_tree.rs
++++ b/components/layout/fragment_tree/fragment_tree.rs
+@@ -10,6 +10,7 @@ use malloc_size_of_derive::MallocSizeOf;
+ use paint_api::display_list::AxesScrollSensitivity;
+ use servo_base::print_tree::PrintTree;
+ use style::computed_values::position::T as Position;
++use style::logical_geometry::WritingMode;
+ 
+ use super::{BoxFragment, Fragment};
+ use crate::fragment_tree::FragmentFlags;
+@@ -36,6 +37,11 @@ pub struct FragmentTree {
+ 
+     /// Whether or not the viewport is sensitive to scroll input events.
+     pub viewport_scroll_sensitivity: AxesScrollSensitivity,
++
++    /// The principal writing mode, which the viewport uses.
++    /// <https://drafts.csswg.org/css-writing-modes/#principal-flow>
++    #[ignore_malloc_size_of = "Contains no heap allocations"]
++    pub(crate) viewport_writing_mode: WritingMode,
+ }
+ 
+ impl FragmentTree {
+@@ -43,12 +49,14 @@ impl FragmentTree {
+         root_fragments: Vec<Fragment>,
+         initial_containing_block: PhysicalRect<Au>,
+         viewport_scroll_sensitivity: AxesScrollSensitivity,
++        viewport_writing_mode: WritingMode,
+     ) -> Self {
+         Self {
+             root_fragments,
+             scrollable_overflow: Cell::default(),
+             initial_containing_block,
+             viewport_scroll_sensitivity,
++            viewport_writing_mode,
+         }
+     }
+ 
+diff --git a/components/layout/layout_impl.rs b/components/layout/layout_impl.rs
+index 2987a3a59650d64d9d87febf48aa2b09947b6e44..5c1e630299d828c24bb92f2843c5e0bdeabe0075 100644
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -27,8 +27,8 @@ use layout_api::{
+     LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
+     OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, TextSegmentQuery, TrustedNodeAddress,
+-    with_layout_state,
++    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent, TextSegmentQuery,
++    TrustedNodeAddress, with_layout_state,
+ };
+ use log::{debug, warn};
+ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
+@@ -996,6 +996,24 @@ impl Layout for LayoutThread {
+             .script_scroll_offsets(id, requested)
+     }
+ 
++    fn snap_script_scroll_offset(
++        &self,
++        id: ExternalScrollId,
++        requested: LayoutVector2D,
++        intent: ScrollIntent,
++    ) -> Option<LayoutVector2D> {
++        let stacking_context_tree = self.stacking_context_tree.borrow();
++        let stacking_context_tree = stacking_context_tree.as_ref()?;
++        let scroll_tree = &stacking_context_tree.paint_info.scroll_tree;
++        let (start, destination) = scroll_tree.script_scroll_offsets(id, requested)?;
++        Some(stacking_context_tree.scroll_snap_data.snap_scroll_offset(
++            id,
++            start,
++            destination,
++            intent,
++        ))
++    }
++
+     fn needs_new_display_list(&self) -> bool {
+         self.need_new_display_list.get()
+     }
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index 4792906679069adc8910142090b9e197905e8ca3..519394f6b6f974a956fe2703f10cade0451534f6 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -26,7 +26,8 @@ use keyboard_types::{
+     Code, Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey,
+ };
+ use layout_api::{
+-    HitTestFlags, ScrollContainerQueryFlags, image_cache_request_for_url, node_id_from_scroll_id,
++    HitTestFlags, ScrollContainerQueryFlags, ScrollIntent, image_cache_request_for_url,
++    node_id_from_scroll_id,
+ };
+ use log::warn;
+ use net_traits::image_cache::{
+@@ -3050,7 +3051,16 @@ impl DocumentEventHandler {
+ 
+         let (current_scroll_offset, delta) = calculate_current_scroll_offset_and_delta(cx);
+         // CSS scroll-behavior does not apply to user scrolling.
+-        scrolling_box.scroll_to(cx, delta + current_scroll_offset, ScrollBehavior::Instant);
++        let intent = match scroll {
++            KeyboardScroll::Home | KeyboardScroll::End => ScrollIntent::EndPosition,
++            _ => ScrollIntent::Direction,
++        };
++        scrolling_box.scroll_to(
++            cx,
++            delta + current_scroll_offset,
++            ScrollBehavior::Instant,
++            intent,
++        );
+     }
+ 
+     /// Get or create a pointer ID for the given touch identifier.
+@@ -3219,6 +3229,7 @@ impl DocumentEventHandler {
+         let scroll_axis = ScrollAxisState {
+             position: ScrollLogicalPosition::Center,
+             requirement: ScrollRequirement::IfNotVisible,
++            is_explicit: false,
+         };
+         element.scroll_into_view_with_options(
+             cx,
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+index 1b69c5723a4d5a17df94ce7d627dc3bc0b63b3d5..abedcc92f78cc430de200f4adc084125c930e262 100644
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -31,7 +31,7 @@ use js::realm::CurrentRealm;
+ use js::rust::HandleObject;
+ use layout_api::{
+     ACCESSKIT_ROLE_TO_ARIA_ROLE, AccessibilityDamage, LayoutDamage, QueryMsg,
+-    ScrollContainerQueryFlags, StyleData, with_layout_state,
++    ScrollContainerQueryFlags, ScrollIntent, StyleData, with_layout_state,
+ };
+ use net_traits::ReferrerPolicy;
+ use net_traits::request::{CorsSettings, CredentialsMode};
+@@ -1013,6 +1013,16 @@ impl Element {
+             Some(..) => SideOffsets2D::zero(),
+         };
+ 
++        // The snap alignment of an element takes precedence in the scrolling box that it would
++        // snap in.
++        // <https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align>
++        let mut snap_align = match inner_target_rect {
++            None => self
++                .style(cx)
++                .map(|style| style.get_box().scroll_snap_align),
++            Some(..) => None,
++        };
++
+         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
+         // box`, in order of innermost to outermost scrolling box, run these substeps:
+         let mut pending_translation = Vector2D::zero();
+@@ -1030,6 +1040,10 @@ impl Element {
+             // determine the scroll-into-view position of `target` with `behavior` as the scroll
+             // behavior, `block` as the block flow position, `inline` as the inline base direction
+             // position and `scrolling box` as the scrolling box.
++            let snap_align = snap_align.take();
++            let block = snap_align.map_or(block, |align| block.with_snap_alignment(align.block));
++            let inline =
++                snap_align.map_or(inline, |align| inline.with_snap_alignment(align.inline));
+             let target_rect = get_target_rect(cx).translate(pending_translation);
+             let position = scrolling_box.determine_scroll_into_view_position(
+                 cx,
+@@ -1058,7 +1072,7 @@ impl Element {
+                 //    null otherwise.
+                 //    Step 3: Perform a scroll of the viewport to `position`, with `root element`
+                 //    as the associated element and `behavior` as the scroll behavior.
+-                scrolling_box.scroll_to(cx, position, behavior);
++                scrolling_box.scroll_to(cx, position, behavior, ScrollIntent::EndPosition);
+ 
+                 // An instant scroll is already reflected in the next geometry query.
+                 // For a smooth scroll, project the target to the clamped destination
+@@ -3221,7 +3235,14 @@ impl Element {
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
+-    pub(crate) fn scroll(&self, cx: &mut JSContext, x: f64, y: f64, behavior: ScrollBehavior) {
++    pub(crate) fn scroll(
++        &self,
++        cx: &mut JSContext,
++        x: f64,
++        y: f64,
++        behavior: ScrollBehavior,
++        intent: ScrollIntent,
++    ) {
+         // Step 1.2. Normalize non-finite values for left and top dictionary members of
+         // options, if present.
+         // Step 1.3. Normalize non-finite values for x and y.
+@@ -3262,7 +3283,7 @@ impl Element {
+             // scroll() on window after the method is invoked with scrollX on window as
+             // first argument and y as second argument, and abort the remaining steps.
+             // TODO: Implement the promise and smooth scroll behavior.
+-            window.scroll(cx, x, y, behavior);
++            window.scroll_with_intent(cx, x, y, behavior, intent);
+             return;
+         }
+ 
+@@ -3275,7 +3296,7 @@ impl Element {
+             document.quirks_mode() == QuirksMode::Quirks &&
+             !self.is_potentially_scrollable_body(cx)
+         {
+-            window.scroll(cx, x, y, behavior);
++            window.scroll_with_intent(cx, x, y, behavior, intent);
+             return;
+         }
+ 
+@@ -3294,7 +3315,7 @@ impl Element {
+         // the behavior dictionary member of options. Let scrollPromise be the Promise
+         // returned from this step.
+         // TODO: Implement the promise and smooth scroll behavior.
+-        window.scroll_an_element(cx, self, x, y, behavior);
++        window.scroll_an_element(cx, self, x, y, behavior, intent);
+ 
+         // Step 12. Return scrollPromise.
+         // TODO: Implement the promise and smooth scroll behavior.
+@@ -4093,12 +4114,18 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         // Step 1
+         let left = options.left.unwrap_or(self.ScrollLeft(cx));
+         let top = options.top.unwrap_or(self.ScrollTop(cx));
+-        self.scroll(cx, left, top, options.parent.behavior);
++        self.scroll(
++            cx,
++            left,
++            top,
++            options.parent.behavior,
++            ScrollIntent::EndPosition,
++        );
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
+     fn Scroll_(&self, cx: &mut JSContext, x: f64, y: f64) {
+-        self.scroll(cx, x, y, ScrollBehavior::Auto);
++        self.scroll(cx, x, y, ScrollBehavior::Auto, ScrollIntent::EndPosition);
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollto>
+@@ -4123,6 +4150,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+             left + delta_left,
+             top + delta_top,
+             options.parent.behavior,
++            ScrollIntent::Direction,
+         );
+     }
+ 
+@@ -4130,7 +4158,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+     fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
+         let left = self.ScrollLeft(cx);
+         let top = self.ScrollTop(cx);
+-        self.scroll(cx, left + x, top + y, ScrollBehavior::Auto);
++        self.scroll(
++            cx,
++            left + x,
++            top + y,
++            ScrollBehavior::Auto,
++            ScrollIntent::Direction,
++        );
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrolltop>
+@@ -4248,7 +4282,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         // Step 11. Scroll the element to scrollLeft,y, with the scroll behavior being
+         // "auto".
+         let element_scroll_left = self.ScrollLeft(cx) as f32;
+-        window.scroll_an_element(cx, self, element_scroll_left, y, behavior);
++        window.scroll_an_element(
++            cx,
++            self,
++            element_scroll_left,
++            y,
++            behavior,
++            ScrollIntent::EndPosition,
++        );
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
+@@ -4364,7 +4405,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         // Step 11. Scroll the element to x,scrollTop, with the scroll behavior being
+         // "auto".
+         let element_scroll_top = self.ScrollTop(cx) as f32;
+-        window.scroll_an_element(cx, self, x, element_scroll_top, behavior);
++        window.scroll_an_element(
++            cx,
++            self,
++            x,
++            element_scroll_top,
++            behavior,
++            ScrollIntent::EndPosition,
++        );
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>
+@@ -4372,10 +4420,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         let (behavior, block, inline, container) = match arg {
+             // If arg is true:
+             BooleanOrScrollIntoViewOptions::Boolean(true) => (
+-                ScrollBehavior::Auto,           // Step 1: Let behavior be "auto".
+-                ScrollLogicalPosition::Start,   // Step 2: Let block be "start".
+-                ScrollLogicalPosition::Nearest, // Step 3: Let inline be "nearest".
+-                None,                           // Step 4: Let container be null.
++                ScrollBehavior::Auto,               // Step 1: Let behavior be "auto".
++                Some(ScrollLogicalPosition::Start), // Step 2: Let block be "start".
++                None,                               // Step 3: Let inline be "nearest".
++                None,                               // Step 4: Let container be null.
+             ),
+             // Step 5: If arg is a ScrollIntoViewOptions dictionary, set its properties
+             // to the corresponding values in the dictionary.
+@@ -4394,11 +4442,18 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+             // Step 6: Otherwise, if arg is false, then set block to "end".
+             BooleanOrScrollIntoViewOptions::Boolean(false) => (
+                 ScrollBehavior::Auto,
+-                ScrollLogicalPosition::End,
+-                ScrollLogicalPosition::Nearest,
++                Some(ScrollLogicalPosition::End),
++                None,
+                 None,
+             ),
+         };
++        let axis_state = |position: Option<ScrollLogicalPosition>,
++                          default: ScrollLogicalPosition| {
++            ScrollAxisState {
++                is_explicit: position.is_some(),
++                ..ScrollAxisState::new_always_scroll_position(position.unwrap_or(default))
++            }
++        };
+ 
+         // Step 7: If the element does not have any associated box, or is not
+         //         available to user-agent features, then return.
+@@ -4410,8 +4465,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
+         self.scroll_into_view_with_options(
+             cx,
+             behavior,
+-            ScrollAxisState::new_always_scroll_position(block),
+-            ScrollAxisState::new_always_scroll_position(inline),
++            axis_state(block, ScrollLogicalPosition::Start),
++            axis_state(inline, ScrollLogicalPosition::Nearest),
+             container,
+             None,
+         );
+diff --git a/components/script/dom/element/focus.rs b/components/script/dom/element/focus.rs
+index 51d834e3f8fd9b2aa9380cc23319bbf2e6d0df65..6415978453d78fbffd058b82240fc5c4030ea8f2 100644
+--- a/components/script/dom/element/focus.rs
++++ b/components/script/dom/element/focus.rs
+@@ -276,6 +276,7 @@ impl Element {
+             let scroll_axis = ScrollAxisState {
+                 position: ScrollLogicalPosition::Center,
+                 requirement: ScrollRequirement::IfNotVisible,
++                is_explicit: false,
+             };
+             self.scroll_into_view_with_options(
+                 cx,
+diff --git a/components/script/dom/window/scrolling_box.rs b/components/script/dom/window/scrolling_box.rs
+index 7a1209b69d2c9d9eb56ca65d2efc00aa57db145b..988a8b3526c49df747fa1a33c5defbd6974ecbe1 100644
+--- a/components/script/dom/window/scrolling_box.rs
++++ b/components/script/dom/window/scrolling_box.rs
+@@ -7,7 +7,7 @@ use std::cell::Cell;
+ use app_units::Au;
+ use euclid::{Rect, SideOffsets2D, Vector2D};
+ use js::context::JSContext;
+-use layout_api::{AxesOverflow, ScrollContainerQueryFlags, WritingModeExt};
++use layout_api::{AxesOverflow, ScrollContainerQueryFlags, ScrollIntent, WritingModeExt};
+ use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+ use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
+ use script_bindings::inheritance::Castable;
+@@ -15,6 +15,7 @@ use script_bindings::root::DomRoot;
+ use style::logical_geometry::WritingMode;
+ use style::values::computed::{Length, NonNegativeLengthPercentageOrAuto, Overflow};
+ use style::values::generics::length::LengthPercentageOrAuto;
++use style::values::specified::box_::ScrollSnapAlignKeyword;
+ use style_traits::CSSPixel;
+ use webrender_api::units::{LayoutSize, LayoutVector2D};
+ 
+@@ -72,6 +73,8 @@ impl ScrollRequirement {
+ pub(crate) struct ScrollAxisState {
+     pub(crate) position: ScrollLogicalPosition,
+     pub(crate) requirement: ScrollRequirement,
++    /// Whether the author asked for this position, so that `scroll-snap-align` doesn't matter.
++    pub(crate) is_explicit: bool,
+ }
+ 
+ impl ScrollAxisState {
+@@ -79,8 +82,24 @@ impl ScrollAxisState {
+         ScrollAxisState {
+             position,
+             requirement: ScrollRequirement::Always,
++            is_explicit: false,
+         }
+     }
++
++    /// Replace the position with the one from `scroll-snap-align`, unless that is `none` or the
++    /// author asked for something else.
++    pub(crate) fn with_snap_alignment(self, alignment: ScrollSnapAlignKeyword) -> Self {
++        if self.is_explicit {
++            return self;
++        }
++        let position = match alignment {
++            ScrollSnapAlignKeyword::None => self.position,
++            ScrollSnapAlignKeyword::Start => ScrollLogicalPosition::Start,
++            ScrollSnapAlignKeyword::End => ScrollLogicalPosition::End,
++            ScrollSnapAlignKeyword::Center => ScrollLogicalPosition::Center,
++        };
++        ScrollAxisState { position, ..self }
++    }
+ }
+ 
+ impl ScrollingBox {
+@@ -219,17 +238,18 @@ impl ScrollingBox {
+         cx: &mut JSContext,
+         position: LayoutVector2D,
+         behavior: ScrollBehavior,
++        intent: ScrollIntent,
+     ) {
+         match &self.target {
+             ScrollingBoxSource::Element(element) => {
+                 element
+                     .owner_window()
+-                    .scroll_an_element(cx, element, position.x, position.y, behavior);
++                    .scroll_an_element(cx, element, position.x, position.y, behavior, intent);
+             },
+             ScrollingBoxSource::Viewport(document) => {
+                 document
+                     .window()
+-                    .scroll(cx, position.x, position.y, behavior);
++                    .scroll_with_intent(cx, position.x, position.y, behavior, intent);
+             },
+         }
+     }
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 249428f641bfb38072d10f51d15c20b7b0ae5587..52bb607c32a873339d0d5ca9ae570a0d3602f029 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -50,8 +50,8 @@ use layout_api::{
+     LayoutImageDestination, PendingImage, PendingImageState, PendingRasterizationImage,
+     PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+     ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
+-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TextSegmentQuery,
+-    TrustedNodeAddress, combine_id_with_fragment_type,
++    ScrollContainerQueryFlags, ScrollContainerResponse, ScrollIntent, SegmentGranularity,
++    TextSegmentQuery, TrustedNodeAddress, combine_id_with_fragment_type,
+ };
+ use malloc_size_of::MallocSizeOf;
+ use media::WindowGLContext;
+@@ -2292,7 +2292,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+         options.top.replace(y + self.ScrollY(cx) as f64);
+ 
+         // Step 5: Act as if the scroll() method was invoked with options as the only argument.
+-        self.Scroll(cx, &options)
++        self.scroll_with_intent(
++            cx,
++            options.left.unwrap_or(0.0) as f32,
++            options.top.unwrap_or(0.0) as f32,
++            options.parent.behavior,
++            ScrollIntent::Direction,
++        );
+     }
+ 
+     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
+@@ -2687,8 +2693,37 @@ impl Window {
+         self.pending_image_callbacks.borrow_mut().clear();
+     }
+ 
+-    /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
++    /// Scroll the viewport to a position that doesn't depend on the current one.
+     pub(crate) fn scroll(&self, cx: &mut JSContext, x: f32, y: f32, behavior: ScrollBehavior) {
++        self.scroll_with_intent(cx, x, y, behavior, ScrollIntent::EndPosition);
++    }
++
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#choosing>
++    ///
++    /// The caller must have updated the stacking context tree.
++    fn snap_scroll_position(
++        &self,
++        scroll_id: ExternalScrollId,
++        position: LayoutVector2D,
++        intent: ScrollIntent,
++    ) -> LayoutVector2D {
++        if !pref!(layout_css_scroll_snap_enabled) {
++            return position;
++        }
++        self.layout()
++            .snap_script_scroll_offset(scroll_id, position, intent)
++            .unwrap_or(position)
++    }
++
++    /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
++    pub(crate) fn scroll_with_intent(
++        &self,
++        cx: &mut JSContext,
++        x: f32,
++        y: f32,
++        behavior: ScrollBehavior,
++        intent: ScrollIntent,
++    ) {
+         // Step 3: Normalize non-finite values for x and y.
+         let xfinite = if x.is_finite() { x } else { 0.0 };
+         let yfinite = if y.is_finite() { y } else { 0.0 };
+@@ -2729,6 +2764,11 @@ impl Window {
+         );
+         let x = xfinite.clamp(scroll_range.0.x, scroll_range.1.x);
+         let y = yfinite.clamp(scroll_range.0.y, scroll_range.1.y);
++        let LayoutVector2D { x, y, .. } = self.snap_scroll_position(
++            self.pipeline_id().root_scroll_id(),
++            LayoutVector2D::new(x, y),
++            intent,
++        );
+ 
+         // Step 10: If position is the same as the viewport’s current scroll position, and
+         // the viewport does not have an ongoing smooth scroll, abort these steps.
+@@ -3399,6 +3439,7 @@ impl Window {
+         x: f32,
+         y: f32,
+         behavior: ScrollBehavior,
++        intent: ScrollIntent,
+     ) {
+         let scroll_id = ExternalScrollId(
+             combine_id_with_fragment_type(
+@@ -3407,6 +3448,8 @@ impl Window {
+             ),
+             self.pipeline_id().into(),
+         );
++        let LayoutVector2D { x, y, .. } =
++            self.snap_scroll_position(scroll_id, LayoutVector2D::new(x, y), intent);
+ 
+         // Step 6.
+         // > Perform a scroll of box to position, element as the associated element and behavior as
+diff --git a/components/script/event_loop/webdriver_handlers.rs b/components/script/event_loop/webdriver_handlers.rs
+index 4e4f48735c03634efc12c8692fcad78efd24b76f..6b0642f50cf831ac680cc164da686549ee7a64fe 100644
+--- a/components/script/event_loop/webdriver_handlers.rs
++++ b/components/script/event_loop/webdriver_handlers.rs
+@@ -2226,8 +2226,8 @@ fn scroll_into_view(cx: &mut JSContext, element: &Element) {
+         parent: ScrollOptions {
+             behavior: ScrollBehavior::Instant,
+         },
+-        block: ScrollLogicalPosition::End,
+-        inline: ScrollLogicalPosition::Nearest,
++        block: Some(ScrollLogicalPosition::End),
++        inline: Some(ScrollLogicalPosition::Nearest),
+         container: Default::default(),
+     });
+     // Step 2. Run scrollIntoView
+diff --git a/components/script_bindings/webidls/Element.webidl b/components/script_bindings/webidls/Element.webidl
+index 693b9021db2b1d1e0e912ef1b96c80e213fc216d..7287ef8a4582a199cb0da448e6e98ab10b6ee4df 100644
+--- a/components/script_bindings/webidls/Element.webidl
++++ b/components/script_bindings/webidls/Element.webidl
+@@ -142,8 +142,9 @@ dictionary GetHTMLOptions {
+ 
+ // https://drafts.csswg.org/cssom-view/#dictdef-scrollintoviewoptions
+ dictionary ScrollIntoViewOptions : ScrollOptions {
+-  ScrollLogicalPosition block = "start";
+-  ScrollLogicalPosition inline = "nearest";
++  // These default to "start" and "nearest", but `scroll-snap-align` only applies without a value.
++  ScrollLogicalPosition block;
++  ScrollLogicalPosition inline;
+   ScrollIntoViewContainer container = "all";
+ };
+ 
+diff --git a/components/shared/layout/lib.rs b/components/shared/layout/lib.rs
+index 46fa71d01cc3d3219ff8e707053bd5ab5af98cd0..7db3a087db2296231ca825715a7f6074bd1466bc 100644
+--- a/components/shared/layout/lib.rs
++++ b/components/shared/layout/lib.rs
+@@ -467,6 +467,16 @@ pub trait Layout {
+         requested: LayoutVector2D,
+     ) -> Option<(LayoutVector2D, LayoutVector2D)>;
+ 
++    /// Find where a script scroll that asks for the given offset has to end up, according to
++    /// the scroll range and the snap positions of the scroll container. Returns `None` if the
++    /// node does not exist in the scroll tree.
++    fn snap_script_scroll_offset(
++        &self,
++        id: ExternalScrollId,
++        requested: LayoutVector2D,
++        intent: ScrollIntent,
++    ) -> Option<LayoutVector2D>;
++
+     /// Returns true if this layout needs to produce a new display list for rendering updates.
+     fn needs_new_display_list(&self) -> bool;
+ 
+@@ -757,6 +767,18 @@ pub enum QueryMsg {
+     AccessKitNodeQuery,
+ }
+ 
++/// How a scroll arrived at its destination, which decides the snap positions that it can
++/// end at.
++/// <https://drafts.csswg.org/css-scroll-snap-1/#scroll-types>
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum ScrollIntent {
++    /// The destination is a position, such as with `scrollTo()`.
++    EndPosition,
++    /// The destination is relative to the current position, such as with `scrollBy()` or the
++    /// arrow keys. The scroll must not end up where it started.
++    Direction,
++}
++
+ /// The goal of a reflow request.
+ ///
+ /// Please do not add any other types of reflows. In general, all reflow should
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+index eda045be6ef86a0d6d9518a801669c1815623135..ff3e03f055be910d5ddb87a3fcca64f72361b90f 100644
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -230,7 +230,7 @@ pub struct ScrollableNodeInfo {
+ }
+ 
+ impl ScrollableNodeInfo {
+-    fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
++    pub fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+         scroll_range_for_scrolling_area_and_scrollport(&self.content_rect, &self.clip_rect)
+     }
+ 
+diff --git a/ports/servoshell/prefs.rs b/ports/servoshell/prefs.rs
+index 33ad6a1d5418be6b66cc05a266fc99dbf4107a77..cf5c2ee2d730aa6eb28197a46d3652fb8b651069 100644
+--- a/ports/servoshell/prefs.rs
++++ b/ports/servoshell/prefs.rs
+@@ -70,6 +70,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
+     "layout_css_masking_enabled",
+     "layout_css_motion_path_enabled",
+     "layout_css_nth_child_of_enabled",
++    "layout_css_scroll_snap_enabled",
+     "layout_css_shapes_enabled",
+     "layout_css_starting_style_at_rules_enabled",
+     "layout_css_text_autospace_enabled",

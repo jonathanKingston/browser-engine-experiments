@@ -1,0 +1,371 @@
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+index 44dc57eec88aca52041bb99a9a4e0ebf00fdef03..6b319be54298df849dd156d729eb057ffaa91ffc 100644
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -450,6 +450,26 @@ impl SmoothScroll {
+     }
+ }
+ 
++/// A snap container that the user is scrolling, or was until just now.
++#[derive(JSTraceable, MallocSizeOf)]
++#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
++struct UserScroll {
++    target: Dom<EventTarget>,
++    #[no_trace]
++    id: ExternalScrollId,
++    #[no_trace]
++    last_scrolled: CrossProcessInstant,
++}
++
++impl UserScroll {
++    /// Wheel events don't say when the user is done. Wait this long for another one.
++    const IDLE_SECONDS: f32 = 0.1;
++
++    fn is_idle(&self, now: CrossProcessInstant) -> bool {
++        (now - self.last_scrolled).as_seconds_f32() >= Self::IDLE_SECONDS
++    }
++}
++
+ /// Reasons why a [`Document`] might need a rendering update that is otherwise
+ /// untracked via other [`Document`] properties.
+ #[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf)]
+@@ -784,6 +804,7 @@ pub(crate) struct Document {
+     pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
+     /// Only boxes with an outstanding animation have a record.
+     smooth_scrolls: DomRefCell<Vec<SmoothScroll>>,
++    user_scrolls: DomRefCell<Vec<UserScroll>>,
+     /// A pending traversal must not undo a later viewport scroll. Count
+     /// actual changes before scroll events are coalesced for dispatch.
+     viewport_scroll_generation: Cell<u64>,
+@@ -1998,6 +2019,9 @@ impl Document {
+     }
+ 
+     pub(crate) fn cancel_smooth_scroll(&self, id: ExternalScrollId) {
++        self.user_scrolls
++            .borrow_mut()
++            .retain(|scroll| scroll.id != id);
+         let mut scrolls = self.smooth_scrolls.borrow_mut();
+         let count = scrolls.len();
+         scrolls.retain(|scroll| scroll.id != id);
+@@ -2006,6 +2030,98 @@ impl Document {
+         }
+     }
+ 
++    fn is_user_scrolling(&self, target: &EventTarget) -> bool {
++        self.user_scrolls
++            .borrow()
++            .iter()
++            .any(|scroll| &*scroll.target == target)
++    }
++
++    /// Remember that the user scrolled a snap container, so that it can snap once they stop.
++    pub(crate) fn handle_user_scroll_of_snap_container(&self, id: ExternalScrollId) {
++        let element = if id.is_root() {
++            None
++        } else {
++            let Some(element) = self.event_handler().element_for_scroll_id(id) else {
++                return;
++            };
++            Some(element)
++        };
++        // Snapping back while the user is still scrolling would fight them.
++        self.window.layout().set_scroll_snap_suspended(id, true);
++        self.request_frame_if_idle();
++        let last_scrolled = CrossProcessInstant::now();
++        let mut scrolls = self.user_scrolls.borrow_mut();
++        if let Some(scroll) = scrolls.iter_mut().find(|scroll| scroll.id == id) {
++            scroll.last_scrolled = last_scrolled;
++            return;
++        }
++        let target = element
++            .as_ref()
++            .map_or_else(|| self.upcast::<EventTarget>(), |element| element.upcast());
++        scrolls.push(UserScroll {
++            target: Dom::from_ref(target),
++            id,
++            last_scrolled,
++        });
++    }
++
++    /// Snap the containers that the user stopped scrolling.
++    /// <https://drafts.csswg.org/css-scroll-snap-1/#snap-concepts>
++    pub(crate) fn finish_user_scrolls(
++        &self,
++        cx: &mut JSContext,
++        frame_timestamp: CrossProcessInstant,
++    ) {
++        if self.user_scrolls.borrow().is_empty() ||
++            self.window.throttled() ||
++            self.event_handler().has_active_touches()
++        {
++            return;
++        }
++
++        loop {
++            let mut scrolls = self.user_scrolls.borrow_mut();
++            let Some(index) = scrolls
++                .iter()
++                .position(|scroll| scroll.is_idle(frame_timestamp))
++            else {
++                break;
++            };
++            let target = scrolls[index].target.as_rooted();
++            let id = scrolls[index].id;
++            scrolls.remove(index);
++            drop(scrolls);
++
++            self.window.layout().set_scroll_snap_suspended(id, false);
++            let element = target.downcast::<Element>();
++            if element
++                .is_some_and(|e| !e.upcast::<Node>().is_connected() || &*e.owner_document() != self)
++            {
++                continue;
++            }
++
++            let position = self
++                .window
++                .scroll_offset_query_with_external_scroll_id_no_reflow(id);
++            let destination =
++                self.window
++                    .snap_scroll_position(id, position, ScrollIntent::EndPosition);
++            if destination == position {
++                self.queue_scrollend(&target);
++            } else {
++                self.window.perform_a_scroll(
++                    cx,
++                    destination.x,
++                    destination.y,
++                    id,
++                    ScrollBehavior::Smooth,
++                    element,
++                );
++            }
++        }
++    }
++
+     pub(crate) fn start_smooth_scroll(
+         &self,
+         id: ExternalScrollId,
+@@ -2017,6 +2133,9 @@ impl Document {
+             self.cancel_smooth_scroll(id);
+             return;
+         }
++        self.user_scrolls
++            .borrow_mut()
++            .retain(|scroll| scroll.id != id);
+         self.window.layout().set_scroll_snap_suspended(id, true);
+         self.request_frame_if_idle();
+         let mut scrolls = self.smooth_scrolls.borrow_mut();
+@@ -2144,6 +2263,11 @@ impl Document {
+                 continue;
+             }
+ 
++            // The scroll ends after snapping.
++            if self.is_user_scrolling(&target) {
++                continue;
++            }
++
+             // Step 1.1: If box belongs to a viewport, let doc be the viewport’s associated
+             // Document and target be the viewport. If box belongs to a VisualViewport,
+             // let doc be the VisualViewport’s associated document and target be the
+@@ -2426,7 +2550,9 @@ impl Document {
+     }
+ 
+     pub(crate) fn needs_animation_frame(&self) -> bool {
+-        !self.animation_frame_list.borrow().is_empty() || !self.smooth_scrolls.borrow().is_empty()
++        !self.animation_frame_list.borrow().is_empty() ||
++            !self.smooth_scrolls.borrow().is_empty() ||
++            !self.user_scrolls.borrow().is_empty()
+     }
+ 
+     /// Smooth scrolls and requestAnimationFrame share a single frame request.
+@@ -5172,6 +5298,7 @@ impl Document {
+             adopted_stylesheets: Default::default(),
+             pending_scroll_events: Default::default(),
+             smooth_scrolls: Default::default(),
++            user_scrolls: Default::default(),
+             viewport_scroll_generation: Cell::new(0),
+             rendering_update_reasons: Default::default(),
+             waiting_on_canvas_image_updates: Cell::new(false),
+diff --git a/components/script/dom/document/document_event_handler.rs b/components/script/dom/document/document_event_handler.rs
+index 519394f6b6f974a956fe2703f10cade0451534f6..ab83538680658f37d33c8d94fd9665aea09af5be 100644
+--- a/components/script/dom/document/document_event_handler.rs
++++ b/components/script/dom/document/document_event_handler.rs
+@@ -45,6 +45,7 @@ use script_bindings::codegen::GenericBindings::GamepadBinding::GamepadMappingTyp
+ use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
+ use script_bindings::codegen::GenericBindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
+ use script_bindings::codegen::GenericBindings::TouchBinding::TouchMethods;
++use script_bindings::codegen::GenericBindings::VisualViewportBinding::VisualViewportMethods;
+ use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, WindowMethods};
+ use script_bindings::inheritance::Castable;
+ use script_bindings::num::Finite;
+@@ -2826,25 +2827,36 @@ impl DocumentEventHandler {
+         }
+     }
+ 
+-    /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
++    /// Find the element that a scroll node other than the viewport belongs to.
++    ///
++    /// For a `::before` or `::after` pseudo element we follow Gecko or Chromium's behavior to
++    /// ensure that the event reaches the originating node.
+     #[expect(unsafe_code)]
++    pub(crate) fn element_for_scroll_id(
++        &self,
++        scroll_id: ExternalScrollId,
++    ) -> Option<DomRoot<Element>> {
++        let node_id = node_id_from_scroll_id(scroll_id.0 as usize);
++        let node =
++            unsafe { node::from_untrusted_node_address(UntrustedNodeAddress::from_id(node_id)) };
++        node.inclusive_ancestors(ShadowIncluding::Yes)
++            .find_map(DomRoot::downcast::<Element>)
++    }
++
++    /// Whether at least one finger is touching the page.
++    pub(crate) fn has_active_touches(&self) -> bool {
++        !self.active_pointer_ids.borrow().is_empty()
++    }
++
++    /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
+     pub(crate) fn handle_embedder_scroll_event(&self, scrolled_node: ExternalScrollId) {
+         // If it is a viewport scroll.
+         let document = self.window.Document();
+         if scrolled_node.is_root() {
+             document.handle_viewport_scroll_event();
+         } else {
+-            // Otherwise, check whether it is for a relevant element within the document. For a `::before` or `::after`
+-            // pseudo element we follow Gecko or Chromium's behavior to ensure that the event reaches the originating
+-            // node.
+-            let node_id = node_id_from_scroll_id(scrolled_node.0 as usize);
+-            let node = unsafe {
+-                node::from_untrusted_node_address(UntrustedNodeAddress::from_id(node_id))
+-            };
+-            let Some(element) = node
+-                .inclusive_ancestors(ShadowIncluding::Yes)
+-                .find_map(DomRoot::downcast::<Element>)
+-            else {
++            // Otherwise, check whether it is for a relevant element within the document.
++            let Some(element) = self.element_for_scroll_id(scrolled_node) else {
+                 return;
+             };
+ 
+@@ -3015,7 +3027,11 @@ impl DocumentEventHandler {
+         // of the `WebView`, then send the srolling operation to the renderer, so that it
+         // can properly pan any pinch zoom viewport.
+         let parent_pipeline = self.window.parent_info();
+-        if scrolling_box.is_viewport() && parent_pipeline.is_none() {
++        // A viewport that snaps has to go to a snap position instead, which script does below.
++        let snaps = scrolling_box.is_snap_container();
++        let is_pinch_zoomed =
++            self.window.get_or_init_visual_viewport(cx).Scale() != Finite::wrap(1.);
++        if scrolling_box.is_viewport() && parent_pipeline.is_none() && (!snaps || is_pinch_zoomed) {
+             let (_, delta) = calculate_current_scroll_offset_and_delta(cx);
+             self.window
+                 .paint_api()
+@@ -3050,17 +3066,18 @@ impl DocumentEventHandler {
+         }
+ 
+         let (current_scroll_offset, delta) = calculate_current_scroll_offset_and_delta(cx);
+-        // CSS scroll-behavior does not apply to user scrolling.
++        // CSS scroll-behavior does not apply to user scrolling. Show the way to a snap position,
++        // because that can be much further than usual.
++        let behavior = if snaps {
++            ScrollBehavior::Smooth
++        } else {
++            ScrollBehavior::Instant
++        };
+         let intent = match scroll {
+             KeyboardScroll::Home | KeyboardScroll::End => ScrollIntent::EndPosition,
+             _ => ScrollIntent::Direction,
+         };
+-        scrolling_box.scroll_to(
+-            cx,
+-            delta + current_scroll_offset,
+-            ScrollBehavior::Instant,
+-            intent,
+-        );
++        scrolling_box.scroll_to(cx, delta + current_scroll_offset, behavior, intent);
+     }
+ 
+     /// Get or create a pointer ID for the given touch identifier.
+diff --git a/components/script/dom/window/scrolling_box.rs b/components/script/dom/window/scrolling_box.rs
+index 67ff7e98ebb134cb0051cfbb08a5e3d84dc5aab1..0de2c02bba67cd82506d9d058062b05ddc48d7b4 100644
+--- a/components/script/dom/window/scrolling_box.rs
++++ b/components/script/dom/window/scrolling_box.rs
+@@ -17,6 +17,7 @@ use style::values::computed::{Length, NonNegativeLengthPercentageOrAuto, Overflo
+ use style::values::generics::length::LengthPercentageOrAuto;
+ use style::values::specified::box_::ScrollSnapAlignKeyword;
+ use style_traits::CSSPixel;
++use webrender_api::ExternalScrollId;
+ use webrender_api::units::{LayoutSize, LayoutVector2D};
+ 
+ use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
+@@ -257,12 +258,25 @@ impl ScrollingBox {
+     /// Follow whatever is the most important of the areas that the box is snapped to now, as
+     /// it would after scrolling to its current position.
+     pub(crate) fn reselect_snap_targets(&self) {
++        self.node()
++            .owner_window()
++            .layout()
++            .clear_scroll_snap_targets(self.scroll_id());
++    }
++
++    pub(crate) fn is_snap_container(&self) -> bool {
++        self.node()
++            .owner_window()
++            .layout()
++            .is_scroll_snap_container(self.scroll_id())
++    }
++
++    fn scroll_id(&self) -> ExternalScrollId {
+         let window = self.node().owner_window();
+-        let scroll_id = match &self.target {
++        match &self.target {
+             ScrollingBoxSource::Element(element) => window.scroll_id_for_element(element),
+             ScrollingBoxSource::Viewport(..) => window.pipeline_id().root_scroll_id(),
+-        };
+-        window.layout().clear_scroll_snap_targets(scroll_id);
++        }
+     }
+ 
+     pub(crate) fn can_keyboard_scroll_in_axis(
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index 9609c46a9c7d9e8bc11c1c5f179dcec8cb73d4c0..e3858f10a102b2a90e85f2a256d79c31b5f7ab4d 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -3446,7 +3446,7 @@ impl Window {
+         self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
+     }
+ 
+-    fn scroll_offset_query_with_external_scroll_id_no_reflow(
++    pub(crate) fn scroll_offset_query_with_external_scroll_id_no_reflow(
+         &self,
+         external_scroll_id: ExternalScrollId,
+     ) -> Vector2D<f32, LayoutPixel> {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 38a1bfdf22b5e20d341c1753e00324b685823fb5..12de2f904129a479ca072496db407396547680ec 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -1229,6 +1229,7 @@ impl ScriptThread {
+             let resized = document.window().run_the_resize_steps(cx);
+ 
+             // > 9. For each doc of docs, run the scroll steps for doc.
++            document.finish_user_scrolls(cx, frame_timestamp);
+             if document.advance_smooth_scrolls(cx, frame_timestamp) {
+                 painters_generating_frames.insert(document.webview_id().into());
+             }
+@@ -2107,14 +2108,11 @@ impl ScriptThread {
+ 
+         let document = window.Document();
+         document.cancel_smooth_scroll(scroll_states.scrolled_node);
+-        // Snapping back while the user is still scrolling would fight them.
+         let is_snap_container = window
+             .layout()
+             .is_scroll_snap_container(scroll_states.scrolled_node);
+         if is_snap_container {
+-            window
+-                .layout()
+-                .set_scroll_snap_suspended(scroll_states.scrolled_node, true);
++            document.handle_user_scroll_of_snap_container(scroll_states.scrolled_node);
+         }
+         document
+             .event_handler()
