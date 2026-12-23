@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from servo_dashboard import (
     READINESS, REMOVALS, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
-    multiprocess_measure, run_summary, site_measures, write,
+    multiprocess_measure, release_measure, run_summary, site_measures, site_report_measure, write,
 )
 from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
 from setup import ROOT
@@ -122,6 +122,13 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(found, {"sites": {"passed": 60, "urls": 80, "browsers": {"chrome": 80}},
                                  "site_failures": {"count": 4}})
 
+    def test_release_and_site_report_checks_read_the_saved_counts(self):
+        self.assertEqual(release_measure({"nightlies": {"built": {"30": 30, "90": 88}}}), {"value": "88 of 90 days"})
+        reports = {str(number): {"open": number % 2 == 0, "created": "2026-10-0{}T00:00:00Z".format(number)}
+                   for number in range(1, 4)}
+        saved = {"first": "2026-10-01", "last": "2026-10-14", "reports": reports}
+        self.assertEqual(site_report_measure(saved), {"value": "1.5 new a week"})
+
     def test_a_landing_check_does_not_replace_the_wide_comparison(self):
         self.assertEqual(multiprocess_measure({}), {})
         wide = {"stage": "a", "number": 1289, "pages": 4047, "results": 87201, "differs": [None] * 17,
@@ -188,7 +195,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [0, 2])
         for check in checks:
             self.assertTrue(check["others"])
-            self.assertIn(check.get("state"), (None, "running"))
+            self.assertIn(check.get("state"), (None, "running", "absent"))
             if "urls" in check:
                 self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
         for group in json.loads(READINESS.read_text()):
