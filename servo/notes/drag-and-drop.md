@@ -37,6 +37,10 @@ The rooting lint reports no errors, and no warnings in the files changed here.
 
 38 short drags through WebDriver also ran on the last build, with no panics. They cover read-only, disabled and password fields, `maxlength`, a 2 MB string, empty data, sources of 1 px and 1e9 px, Escape, and scripts that remove the source, the target or the whole page during the drag.
 
+## With later stages underneath
+
+A build of all six patches on `webtransportstats`, after the CSS zoom stages landed, passes the same 483 pages. The touch capture page above loses its unstable assertion. The 38 drags give the same results.
+
 ## Still failing
 
 These pages still time out:
