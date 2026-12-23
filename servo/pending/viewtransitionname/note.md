@@ -1,0 +1,1 @@
+**Form backdrop roots for view transition names.** Expose `view-transition-name` experimentally. Any name other than `none` forms a stacking context and a backdrop root, and flattens 3D transforms. `will-change: view-transition-name` forms the stacking context too. View transitions still cannot start.
