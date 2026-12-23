@@ -11,6 +11,7 @@ This is step 0 of [the plan for tracks](webrtc-gap-tracks.md#plan): the peer con
 * `rtcsendlimit` makes `send()` throw an `OperationError` when more than 16 MiB would wait to be sent. The specification asks for this error when there is no buffer space. libwebrtc closes a channel that goes over this limit, and Chromium throws at the same one. This changes the default build too.
 * `rtclibwebrtc` adds the backend behind the feature.
 * `rtclibtransports` [brings the backend up to date](#transports-certificates-and-statistics) with what the entries in between add to `rtc`.
+* `rtctransceivers` adds [transceivers](webrtc-gap-tracks.md#step-1-transceivers), which only this backend has.
 
 ## Results
 
@@ -47,7 +48,7 @@ Four tests expected the exact output or timing of `rtc` and now accept both.
 
 * **Download.** The build script fetches [LiveKit’s prebuilt library](https://github.com/livekit/rust-sdks/releases/tag/webrtc-a6e4448), 156 MB, and checks its SHA-256. It needs `curl` and `unzip`. Set `LIBWEBRTC_DIR` to use an unpacked copy, for example without network access.
 * **Compiler.** The library has its own libc++, which needs clang 21.1 or later. Ubuntu 24.04 has 18, and up to 20 in its archive. Set `LIBWEBRTC_CXX` to a newer one. Only the shim is compiled with it.
-* **Size.** The binary grows from 237.5 MB to 243.8 MB, or from 259.8 MB to 266.1 MB after stage 1210, with no new shared libraries. The [25 MB measured earlier](webrtc-data-channels.md#libwebrtc) was for a separate program. This will grow when codecs are added.
+* **Size.** The binary grows from 237.5 MB to 243.8 MB, or from 259.8 MB to 266.1 MB after stage 1210, with no new shared libraries. The [25 MB measured earlier](webrtc-data-channels.md#libwebrtc) was for a separate program. The codecs that `rtctransceivers` needs add 10 MB to it.
 * **Targets.** Only Linux x86_64 has a checksum, so the build stops on others. LiveKit publishes more, which are untested here.
 
 ## How it works
@@ -56,7 +57,7 @@ A C++ shim of about 790 lines has a plain C interface, and a driver of about 890
 
 * Calls are posted to libwebrtc’s thread, and its callbacks only queue events. Neither side waits for the other, except when a connection ends.
 * `bufferedAmount` and the ids of channels are reported from libwebrtc’s thread. Through the driver, another connection of the page could see the message or the channel first.
-* Media sections are rejected, by an engine without codecs. Without any engine, libwebrtc crashes on an offer that has media.
+* Media sections are rejected, by an engine without codecs, unless `dom_webrtc_transceiver_enabled` is on. Without any engine, libwebrtc crashes on an offer that has media.
 * Changing the fingerprint without an ICE restart is refused, which libwebrtc does not check. Invalid ICE credentials are refused before the description is applied, because libwebrtc reports some of them as an internal error.
 * libwebrtc’s log is off, because it includes ICE passwords.
 
