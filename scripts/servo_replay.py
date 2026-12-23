@@ -31,6 +31,10 @@ class Replay:
             # A request that got no answer is recorded without a status.
             if entry["response"]["status"] < 100:
                 continue
+            for message in (entry["request"], entry["response"]):
+                # A recording joins the values of a repeated header with a line break, and may hold :status.
+                message["headers"] = [{"name": header["name"], "value": value} for header in message["headers"]
+                                      if not header["name"].startswith(":") for value in header["value"].split("\n")]
             try:
                 flow = har.request_to_flow(entry)
             except Exception:
