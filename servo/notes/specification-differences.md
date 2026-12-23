@@ -9,6 +9,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | Stage or entry | Specification | What the patch does | Why | Preference |
 |---|---|---|---|---|
 | 933 `workerredirect`, 1122 `moduleserviceworker` and 1241 `workercsperror` | Service Workers: a script that is redirected, or blocked by Content Security Policy, is a network error, so `register()` rejects with a `TypeError` | Rejects with a `SecurityError` | WPT | `compat_service_worker_security_error_enabled` |
+| `windowclientnavigate`, pending | [Service Workers](https://w3c.github.io/ServiceWorker/#client-navigate): `navigate()` navigates to any URL except `about:blank`, and shows an error page if the load fails | Rejects with a `TypeError` for URLs that are not HTTP(S), `blob:` or `data:`, and for mixed content in a frame | WPT | `compat_window_client_navigate_error_enabled` |
+| `sandboxederror`, pending | [Service Workers](https://w3c.github.io/ServiceWorker/#navigator-serviceworker): `navigator.serviceWorker` never throws | Throws a `SecurityError` in a document with an opaque origin | WPT, and Chrome passes it | `compat_sandboxed_service_worker_error_enabled` |
 | 1162 `beaconmixed` | [Beacon](https://w3c.github.io/beacon/#sendbeacon-method): `sendBeacon()` returns true once it starts a fetch | Returns false for a beacon blocked as mixed content | Chromium, Firefox and Safari do | `compat_beacon_mixed_content_enabled` |
 | 1180 `dragsession` | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): the body replaces a target that does not cancel `dragenter` | Keeps the element under the pointer as the target | The WPT pages cancel only `dragover` | `compat_drag_target_enabled` |
 | `dropeditabletext`, pending | [HTML](https://html.spec.whatwg.org/multipage/dnd.html#drag-and-drop-processing-model): `dragend` fires at the source node | Fires it at the editing host if moving the dragged text removed that node | Listeners in the document would never see it. Chromium does this | `compat_drop_dragend_enabled` |
@@ -41,6 +43,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 `textfragments` adds three. On its 46 pages, 21 assertions stop passing with all three off.
 
 `compatworkers` adds the service worker, `blob:` and credential ones. On 991 service worker, login and policy pages at stage 1210, the defaults only change pages that differ between runs of the same build ([results](../results/focused/compatworkers.json.gz)). With all three off, three pages stop passing: `registration-security-error.https.html`, which needs the `SecurityError`, and `sandboxed-iframe-fetch-event.https.html` and `worker-in-sandboxed-iframe-by-csp-fetch-event.https.html`, which need the `blob:` URLs. The Content Security Policy pages ask for a `SecurityError` too, but finish before they check it. No page there depends on forgetting refused credentials, which has unit tests.
+
+`windowclientnavigate` and `sandboxederror` add one each. With both off, the 340 service worker pages lose [five assertions](service-worker-clients.md#measurements), all about these two behaviours.
 
 `blankpagehide` and `frameunload` add their own, tested both ways in [removed frames](removed-frame-unload.md#turning-the-events-off).
 

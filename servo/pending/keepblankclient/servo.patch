@@ -1,0 +1,522 @@
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 167b60989..48213baf8 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -3148,16 +3148,23 @@ where
+         // Step 2.1.2 of <https://w3c.github.io/ServiceWorker/#clients-get>:
+         // Wait for either client’s execution ready flag to be set or for client’s discarded
+         // flag to be set.
++        // Note: that of an initial `about:blank` document which will be replaced is already set.
+         if let ServiceWorkerClientQuery::Get {
+             reserved_for: Some(pipeline_id),
++            client_id,
+             ..
+-        } = query &&
++        } = &query &&
++            !self
++                .service_worker_clients(&origin)
++                .iter()
++                .any(|info| info.client.id.to_string() == *client_id) &&
+             self.webviews
+                 .values()
+-                .any(|webview| webview.pipeline_is_pending(pipeline_id)) &&
+-            self.check_origin_against_pipeline(&pipeline_id, &origin)
++                .any(|webview| webview.pipeline_is_pending(*pipeline_id)) &&
++            self.check_origin_against_pipeline(pipeline_id, &origin)
+                 .is_ok()
+         {
++            let pipeline_id = *pipeline_id;
+             self.pending_service_worker_client_queries
+                 .push((pipeline_id, origin, query));
+             return;
+diff --git a/components/script/browsing_context.rs b/components/script/browsing_context.rs
+index abe484c75..f32024c17 100644
+--- a/components/script/browsing_context.rs
++++ b/components/script/browsing_context.rs
+@@ -14,8 +14,9 @@ use script_bindings::root::DomRoot;
+ use script_bindings::str::DOMString;
+ use script_traits::{DocumentActivity, WebViewState};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+-use servo_base::id::{BrowsingContextId, PipelineId};
++use servo_base::id::{BrowsingContextId, PipelineId, ServiceWorkerClientId};
+ use servo_config::pref;
++use servo_constellation_traits::ScriptToConstellationMessage;
+ use servo_url::ServoUrl;
+ 
+ use crate::dom::bindings::reflector::DomGlobal;
+@@ -26,7 +27,10 @@ use crate::dom::html::htmlelement::HTMLElement;
+ use crate::dom::servoparser::populate_about_blank;
+ use crate::dom::window::PerformReflow;
+ use crate::event_loop::document_loader::DocumentLoader;
+-use crate::event_loop::script_thread::{RealmPrerequisites, ScriptThread, with_script_thread};
++use crate::event_loop::script_thread::{
++    RealmPrerequisites, ScriptThread, service_worker_controller_of_creator,
++    set_up_service_worker_client, with_script_thread,
++};
+ use crate::navigation::{
+     CreatorSandboxProvider, determine_creation_sandboxing_flags,
+     determine_iframe_element_referrer_policy, determine_the_origin,
+@@ -233,6 +237,17 @@ pub(crate) fn create_a_new_browsing_context_and_document(
+     // Step 22. Populate with html/head/body given document.
+     populate_about_blank(cx, &document);
+ 
++    // The document is a service worker client too. The one that replaces it can take it over.
++    let controller = creator.and_then(|creator| {
++        service_worker_controller_of_creator(&creator.global(), &document.origin())
++    });
++    if let Some(client) =
++        set_up_service_worker_client(cx, &document, ServiceWorkerClientId::new(), controller)
++    {
++        // The document is active already, so this only tells the constellation about the client.
++        window.send_to_constellation(ScriptToConstellationMessage::ActivateDocument(Some(client)));
++    }
++
+     // Step 23. Make active document.
+     // Note: already occurred in ScriptThread::create_realm.
+ 
+diff --git a/components/script/dom/navigator/navigator.rs b/components/script/dom/navigator/navigator.rs
+index babd159e5..ee56ab367 100644
+--- a/components/script/dom/navigator/navigator.rs
++++ b/components/script/dom/navigator/navigator.rs
+@@ -313,7 +313,7 @@ impl Navigator {
+         self.service_worker.get()?.client_id()
+     }
+ 
+-    /// Forget the service worker client of a document that has been replaced.
++    /// Forget the active service worker of a document that is being replaced.
+     pub(crate) fn reset_service_worker_client(&self) {
+         if let Some(container) = self.service_worker.get() {
+             container.reset_client();
+@@ -323,6 +323,16 @@ impl Navigator {
+     /// Enable the client message queue of the ServiceWorkerContainer, if there is one.
+     /// One that is created later starts with an enabled queue.
+     pub(crate) fn enable_client_message_queue(&self) {
++        // An initial `about:blank` document is not parsed, so its queue is left for the document
++        // that replaces it.
++        if self
++            .global()
++            .as_window()
++            .Document()
++            .is_initial_about_blank()
++        {
++            return;
++        }
+         if let Some(container) = self.service_worker.get() {
+             container.enable_client_message_queue();
+         }
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+index 2d8bea885..1c734ebf1 100644
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -881,9 +881,11 @@ impl ServiceWorkerManager {
+ 
+     /// Remember a client, so that it hears about changes to its registrations and workers.
+     fn add_client(&mut self, client: &ServiceWorkerClient) {
+-        self.clients
+-            .entry(client.id)
+-            .or_insert_with(|| client.clone());
++        let previous = self.clients.insert(client.id, client.clone());
++        // An initial `about:blank` document that has been replaced is not in the session history.
++        if previous.is_some_and(|previous| previous.owner != client.owner) {
++            self.suspended_registrations.remove(&client.id);
++        }
+     }
+ 
+     /// Forget the clients that are gone along with their owner.
+diff --git a/components/script/dom/serviceworker/serviceworkercontainer.rs b/components/script/dom/serviceworker/serviceworkercontainer.rs
+index 9f90b1d6f..efe2c201b 100644
+--- a/components/script/dom/serviceworker/serviceworkercontainer.rs
++++ b/components/script/dom/serviceworker/serviceworkercontainer.rs
+@@ -5,6 +5,7 @@
+ use std::cell::Cell;
+ use std::collections::VecDeque;
+ use std::default::Default;
++use std::sync::Arc;
+ 
+ use dom_struct::dom_struct;
+ use js::context::JSContext;
+@@ -12,6 +13,7 @@ use js::jsval::{JSVal, UndefinedValue};
+ use js::realm::CurrentRealm;
+ use js::rust::HandleValue;
+ use net_traits::service_workers::ServiceWorkerController;
++use parking_lot::Mutex;
+ use rustc_hash::FxHashMap;
+ use script_bindings::callback::RootedCallback;
+ use script_bindings::cell::DomRefCell;
+@@ -60,6 +62,7 @@ use crate::dom::types::MessageEvent;
+ use crate::dom::window::Window;
+ use crate::dom::{RootedPromise, TracedPromise};
+ use crate::realms::enter_auto_realm;
++use crate::tasks::task_source::SendableTaskSource;
+ 
+ /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer>
+ #[dom_struct]
+@@ -80,6 +83,11 @@ pub(crate) struct ServiceWorkerContainer {
+     #[no_trace]
+     client: DomRefCell<Option<ServiceWorkerClient>>,
+ 
++    /// The results for `client` that have not been handled yet.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Results are usually handled right away"]
++    client_results: DomRefCell<Option<Arc<Mutex<ClientResults>>>>,
++
+     /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-container-ready-promise>
+     ready_promise: DomRefCell<Option<TracedPromise>>,
+ 
+@@ -92,6 +100,28 @@ pub(crate) struct ServiceWorkerContainer {
+     client_message_queue_enabled: Cell<bool>,
+ }
+ 
++/// Results for a client on their way to its event loop. They are kept apart from the tasks that
++/// handle them, since a client that is reused for the replacement of an initial `about:blank`
++/// document outlives the tasks of that document.
++struct ClientResults {
++    task_source: SendableTaskSource,
++    pending: VecDeque<ServiceWorkerAlgorithmResult>,
++}
++
++impl ClientResults {
++    /// Queue a task that handles the first pending result.
++    fn queue_task(results: &Arc<Mutex<Self>>, container: Trusted<ServiceWorkerContainer>) {
++        let task_source = results.lock().task_source.clone();
++        let results = results.clone();
++        task_source.queue(task!(handle_service_worker_algorithm_result: move |cx| {
++            let result = results.lock().pending.pop_front();
++            if let Some(result) = result {
++                container.root().handle_algorithm_result(cx, result);
++            }
++        }));
++    }
++}
++
+ /// A message sent with <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+ struct MessageFromWorker {
+     message: StructuredSerializedData,
+@@ -107,6 +137,7 @@ impl ServiceWorkerContainer {
+             pending_algorithm_results: Default::default(),
+             next_promise_id: Default::default(),
+             client: Default::default(),
++            client_results: Default::default(),
+             ready_promise: Default::default(),
+             client_message_queue: Default::default(),
+             client_message_queue_enabled: Cell::new(client_message_queue_enabled),
+@@ -115,13 +146,16 @@ impl ServiceWorkerContainer {
+ 
+     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<ServiceWorkerContainer> {
+         // The queue of a document is enabled once it has fired DOMContentLoaded.
++        // Note: that of an initial `about:blank` document is not, see
++        // `Navigator::enable_client_message_queue`.
+         let client_message_queue_enabled = global.downcast::<Window>().is_none_or(|window| {
+-            window
+-                .Document()
+-                .navigation_timing()
+-                .dom_content_loaded_event_end
+-                .get()
+-                .is_some()
++            let document = window.Document();
++            !document.is_initial_about_blank() &&
++                document
++                    .navigation_timing()
++                    .dom_content_loaded_event_end
++                    .get()
++                    .is_some()
+         });
+         reflect_dom_object(
+             cx,
+@@ -459,7 +493,36 @@ impl ServiceWorkerContainer {
+ 
+     /// Set up the client of a new document or worker, with the id that was reserved for it.
+     pub(crate) fn set_up_client(&self, client_id: ServiceWorkerClientId) {
+-        *self.client.borrow_mut() = Some(self.create_client(client_id));
++        if self.client_id() == Some(client_id) {
++            return self.move_client_to_document();
++        }
++        let client = self.create_client(client_id);
++        *self.client.borrow_mut() = Some(client);
++    }
++
++    /// Keep the client of an initial `about:blank` document for the document that replaces it.
++    /// A worker that has found the client before can still send messages to it.
++    fn move_client_to_document(&self) {
++        let global = self.global();
++        if let Some(client) = self.client.borrow_mut().as_mut() {
++            client.owner = ServiceWorkerClientOwner::Pipeline(global.pipeline_id());
++            client.url = global.creation_url();
++        }
++        let Some(results) = self.client_results.borrow().clone() else {
++            return;
++        };
++        let pending = {
++            let mut results = results.lock();
++            results.task_source = global
++                .task_manager()
++                .dom_manipulation_task_source()
++                .to_sendable();
++            results.pending.len()
++        };
++        // The tasks of the previous document were cancelled.
++        for _ in 0..pending {
++            ClientResults::queue_task(&results, Trusted::new(self));
++        }
+     }
+ 
+     /// Set the active service worker of a document or worker that is controlled from the start.
+@@ -528,9 +591,10 @@ impl ServiceWorkerContainer {
+         self.client.borrow().as_ref().map(|client| client.id)
+     }
+ 
+-    /// Forget the client, since the document that it belongs to has been replaced.
++    /// Forget the active service worker of the client, since the document that it belongs to is
++    /// being replaced. The new document sets up the client again, which can keep its id.
+     pub(crate) fn reset_client(&self) {
+-        *self.client.borrow_mut() = None;
++        self.update_use(false);
+         self.controller.set(None);
+         self.global().set_service_worker_controller(None);
+     }
+@@ -551,12 +615,15 @@ impl ServiceWorkerContainer {
+         let global = self.global();
+         let response_listener = Trusted::new(self);
+ 
+-        let task_source = global
+-            .task_manager()
+-            .dom_manipulation_task_source()
+-            .to_sendable();
++        let results = Arc::new(Mutex::new(ClientResults {
++            task_source: global
++                .task_manager()
++                .dom_manipulation_task_source()
++                .to_sendable(),
++            pending: VecDeque::new(),
++        }));
++        *self.client_results.borrow_mut() = Some(results.clone());
+         let callback = GenericCallback::new(move |message| {
+-            let response_listener = response_listener.clone();
+             let response = match message {
+                 Ok(inner) => inner,
+                 Err(err) => {
+@@ -566,10 +633,8 @@ impl ServiceWorkerContainer {
+                     );
+                 },
+             };
+-            task_source.queue(task!(handle_service_worker_algorithm_result: move |cx| {
+-                let container = response_listener.root();
+-                container.handle_algorithm_result(cx, response)
+-            }));
++            results.lock().pending.push_back(response);
++            ClientResults::queue_task(&results, response_listener.clone());
+         })
+         .expect("Could not create callback");
+ 
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+index c7cbdea48..1617173b2 100644
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -86,7 +86,7 @@ use selectors::parser::is_css2_pseudo_element;
+ use servo_arc::Arc as ServoArc;
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_base::generic_channel::{self, GenericCallback, GenericSender};
+-use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
++use servo_base::id::{BrowsingContextId, PipelineId, ServiceWorkerClientId, WebViewId};
+ use servo_base::text::{RangeAny, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
+ #[cfg(feature = "bluetooth")]
+ use servo_bluetooth_traits::BluetoothRequest;
+@@ -1183,10 +1183,7 @@ impl Window {
+                 .clone(),
+             has_trustworthy_ancestor_origin,
+             network_partition_key,
+-            service_worker_client_id: self
+-                .navigator
+-                .get()
+-                .and_then(|navigator| navigator.service_worker_client_id()),
++            service_worker_client_id: self.service_worker_client_id(),
+             service_worker_registration_id: self.as_global_scope().service_worker_registration_id(),
+         }
+     }
+@@ -4133,6 +4130,11 @@ impl Window {
+         self.unhandled_resize_event.borrow().is_some()
+     }
+ 
++    /// The id of the service worker client of the document, if it was needed before.
++    pub(crate) fn service_worker_client_id(&self) -> Option<ServiceWorkerClientId> {
++        self.navigator.get()?.service_worker_client_id()
++    }
++
+     /// Tell the service worker manager whether this window is using a registration.
+     /// One that is not active does not, since it would block the activation of new workers.
+     fn update_service_worker_use(&self, cx: &mut JSContext, is_active: bool) {
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index 8b7a14cd1..43950fe5f 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -34,6 +34,7 @@ use background_hang_monitor_api::{
+     HangAnnotation, MonitoredComponentId, MonitoredComponentType,
+ };
+ use bytes::Bytes;
++use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+ use crossbeam_channel::unbounded;
+ use data_url::mime::Mime;
+ #[cfg(feature = "devtools")]
+@@ -102,7 +103,7 @@ use servo_config::opts::{self, DiagnosticsLoggingOption};
+ use servo_config::{pref, prefs};
+ #[cfg(feature = "devtools")]
+ use servo_constellation_traits::{
+-    HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
++    HistoryTraversalSource, ServiceWorkerClient, SessionHistoryTraversalRequest, TraversalDirection,
+ };
+ use servo_constellation_traits::{
+     LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
+@@ -3066,11 +3067,45 @@ impl ScriptThread {
+             || {
+                 // Kick off the fetch for the new resource.
+                 let webview_state = self.shared_webview_state(&new_pipeline_info.webview_state);
+-                self.pre_page_load(cx, InProgressLoad::new(new_pipeline_info, webview_state));
++                let mut incomplete = InProgressLoad::new(new_pipeline_info, webview_state);
++                if let Some(client_id) = self.replaced_service_worker_client(&incomplete) {
++                    incomplete.reserved_client_id = client_id;
++                }
++                self.pre_page_load(cx, incomplete);
+             },
+         );
+     }
+ 
++    /// The client of the initial `about:blank` document that a navigation is expected to replace,
++    /// which is reused along with its window.
++    /// <https://w3c.github.io/ServiceWorker/#control-and-use-window-client>
++    fn replaced_service_worker_client(
++        &self,
++        incomplete: &InProgressLoad,
++    ) -> Option<ServiceWorkerClientId> {
++        let load_data = &incomplete.load_data;
++        if load_data
++            .creation_sandboxing_flag_set
++            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
++        {
++            return None;
++        }
++        let document = self
++            .window_proxies
++            .find_window_proxy(incomplete.browsing_context_id)?
++            .document()?;
++        if !document.is_initial_about_blank() {
++            return None;
++        }
++        // An `about:` document has the origin of its creator. `load` checks the final origin.
++        if load_data.url.scheme() != "about" &&
++            load_data.url.origin() != *document.origin().immutable()
++        {
++            return None;
++        }
++        document.window().service_worker_client_id()
++    }
++
+     fn collect_reports(&self, cx: &mut JSContext, reports_chan: ReportsChan) {
+         let documents = self.documents.borrow();
+         let urls = itertools::join(documents.iter().map(|(_, d)| d.url().to_string()), ", ");
+@@ -3892,7 +3927,18 @@ impl ScriptThread {
+         let inherited_controller =
+             inherited_service_worker_controller(&incomplete.load_data, &origin);
+         let activation = ActivationData::new(&origin, previous_document, &incomplete.load_data);
+-        let window = match window_for_replacement(previous_document, &origin) {
++        let replaced_window = window_for_replacement(previous_document, &origin);
++        // A client only keeps its id along with its window.
++        let reserved_client_id = incomplete.reserved_client_id;
++        let client_id = if replaced_window.is_none() &&
++            previous_document.is_some_and(|previous| {
++                previous.window().service_worker_client_id() == Some(reserved_client_id)
++            }) {
++            ServiceWorkerClientId::new()
++        } else {
++            reserved_client_id
++        };
++        let window = match replaced_window {
+             Some(window) => {
+                 window.set_up_a_window_environment_settings_object(
+                     self.layout_factory
+@@ -4117,27 +4163,12 @@ impl ScriptThread {
+             }
+         }
+ 
+-        // <https://html.spec.whatwg.org/multipage/#set-up-a-window-environment-settings-object>
+-        // Step 4. If reservedEnvironment is non-null, then set settings object's id to
+-        // reservedEnvironment's id, and settings object's active service worker to
+-        // reservedEnvironment's active service worker.
+-        // Note: a document with an opaque origin cannot have an active service worker. One that
+-        // was not fetched over HTTP gets that of its creator.
+-        let service_worker_client = if pref!(dom_serviceworker_enabled) &&
+-            window.as_global_scope().is_secure_context() &&
+-            document.origin().immutable().is_tuple()
+-        {
+-            let container = window.Navigator(cx).ServiceWorker(cx);
+-            container.set_up_client(incomplete.reserved_client_id);
+-            if let Some(controller) =
+-                inherited_controller.or_else(|| metadata.service_worker_controller.clone())
+-            {
+-                container.set_up_controller(cx, controller);
+-            }
+-            Some(container.client())
+-        } else {
+-            None
+-        };
++        let service_worker_client = set_up_service_worker_client(
++            cx,
++            &document,
++            client_id,
++            inherited_controller.or_else(|| metadata.service_worker_controller.clone()),
++        );
+ 
+         let refresh_header = metadata.headers.as_deref().and_then(|h| h.get(REFRESH));
+         // Step 17. If navigationParams's response has a `Refresh` header:
+@@ -5330,6 +5361,15 @@ fn inherited_service_worker_controller(
+         return None;
+     }
+     let creator = ScriptThread::find_window(load_data.creator_pipeline_id?)?;
++    service_worker_controller_of_creator(creator.as_global_scope(), origin)
++}
++
++/// The part of <https://w3c.github.io/ServiceWorker/#control-and-use-window-client> for a
++/// document that has a creator.
++pub(crate) fn service_worker_controller_of_creator(
++    creator: &GlobalScope,
++    origin: &MutableOrigin,
++) -> Option<ServiceWorkerController> {
+     // > Otherwise, if the created document's origin is an opaque origin or not the same as its
+     // > creator document's origin, the window client's active service worker is set to null.
+     if !origin.immutable().is_tuple() || origin.immutable() != creator.origin().immutable() {
+@@ -5337,7 +5377,35 @@ fn inherited_service_worker_controller(
+     }
+     // > Otherwise, it is set to the creator document's service worker client's active service
+     // > worker.
+-    creator.as_global_scope().service_worker_controller()
++    creator.service_worker_controller()
++}
++
++/// <https://html.spec.whatwg.org/multipage/#set-up-a-window-environment-settings-object>
++/// Step 4. If reservedEnvironment is non-null, then set settings object's id to
++/// reservedEnvironment's id, and settings object's active service worker to
++/// reservedEnvironment's active service worker.
++///
++/// Returns the client for the constellation. A document with an opaque origin has none, since
++/// it cannot have an active service worker.
++pub(crate) fn set_up_service_worker_client(
++    cx: &mut JSContext,
++    document: &Document,
++    client_id: ServiceWorkerClientId,
++    controller: Option<ServiceWorkerController>,
++) -> Option<ServiceWorkerClient> {
++    let window = document.window();
++    if !pref!(dom_serviceworker_enabled) ||
++        !window.as_global_scope().is_secure_context() ||
++        !document.origin().immutable().is_tuple()
++    {
++        return None;
++    }
++    let container = window.Navigator(cx).ServiceWorker(cx);
++    container.set_up_client(client_id);
++    if let Some(controller) = controller {
++        container.set_up_controller(cx, controller);
++    }
++    Some(container.client())
+ }
+ 
+ /// Steps 5 and 6 of <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
