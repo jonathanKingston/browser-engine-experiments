@@ -59,3 +59,20 @@ python3 scripts/replay_servo_harness.py --harness h2flow --out "$wpt"
 `--test` runs the two new tests, which need `httpx[http2]` and `hypothesis`. With `--through base`, which adds only the tests, both time out.
 
 Use it for both sides of a comparison. Reports record the harness, and `servo_results.py` and `servo_full.py` refuse to mix them. Pages gained by changing the server aren't engine gains. Drop the patch when the WPT pin includes a fix.
+
+## Input state left by crashtests
+
+`releaseactions.patch` fixes WPT's runner, not Servo. WebDriver keeps a pressed key or button, and the type of each input source, until Release Actions. The runner releases them before each testharness test. Crashtests share a window and never get a release, so one test's input reaches the next. testdriver.js numbers its sources, and a pointer in one test can have the same ID as the keyboard in the next. Since [stage 890](../patches/actionsource.patch) Servo rejects that with `invalid argument`, as the specification requires. The second test then waits until it times out.
+
+It has its own [manifest](releaseactions.json) at the same WPT pin. It changes `tools/wptrunner/wptrunner/executors/executorwebdriver.py` and adds a test to `tools/wptrunner/wptrunner/tests/test_executors.py`. No test page changes. WPT's [BSD license](LICENSE.wpt) applies.
+
+```sh
+wpt=.runs/servo-wpt-release
+"$python" scripts/replay_servo_harness.py --harness releaseactions --out "$wpt" --test
+"$python" scripts/servo_wpt.py --out .runs/servo-pair --wpt "$wpt" --harness releaseactions \
+  --stage actionsource --urls .runs/servo-pair/urls.txt --report .runs/servo-pair/actionsource.json
+```
+
+With `--through base`, which adds only the test, it fails and the other 11 pass.
+
+Reftests that send actions have the same gap. This patch leaves them alone. Use it for both sides of a comparison. Pages gained by changing the runner aren't engine gains. Drop the patch when the WPT pin includes a fix.

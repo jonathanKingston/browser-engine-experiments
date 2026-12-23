@@ -120,7 +120,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="replay_servo.py directory")
     parser.add_argument("--wpt", type=Path, required=True, help="full clean WPT checkout")
-    parser.add_argument("--harness", choices=["servoprocess", "h2flow"],
+    parser.add_argument("--harness", choices=["servoprocess", "h2flow", "releaseactions"],
                         help="opt in to a separately pinned WPT runner or server patch")
     parser.add_argument("--stage", choices=["base", *(p["name"] for p in PINS["patches"])],
                         required=True)

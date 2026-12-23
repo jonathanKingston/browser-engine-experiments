@@ -10,8 +10,10 @@ from replay_servo import verify
 from setup import ROOT, WPT, check_wpt, checkout, git
 
 DATA = ROOT / "servo/harness"
-MANIFESTS = {"servoprocess": "pins.json", "h2flow": "h2flow.json"}
-TESTS = {"servoprocess": "run_lifecycle.py", "h2flow": "run_h2flow.py"}
+MANIFESTS = {"servoprocess": "pins.json", "h2flow": "h2flow.json",
+             "releaseactions": "releaseactions.json"}
+TESTS = {"servoprocess": "run_lifecycle.py", "h2flow": "run_h2flow.py",
+         "releaseactions": "run_releaseactions.py"}
 
 
 def manifest(name="servoprocess"):
