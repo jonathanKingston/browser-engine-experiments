@@ -4,7 +4,7 @@ This started from pages in `/resource-timing/` and `/server-timing/` that time o
 
 ## Per stage
 
-Each stage was built on `workerrequestbody` and run on the 186 pages in the two directories. `responsestatus` later changed one line's formatting. No stage lost a page or an assertion.
+Each stage was built on `workerrequestbody` and run on the 186 pages in the two directories. `responsestatus` later changed one line's formatting, and its import was rebased after the WebTransport stages landed. No stage lost a page or an assertion.
 
 | Stage | Page passes gained | Assertions gained | Cause |
 |---|---:|---:|---|
