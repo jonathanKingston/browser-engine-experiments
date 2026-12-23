@@ -1,0 +1,1 @@
+**Implement scheduler.postTask().** Each scheduler keeps its own queues and puts at most one task on the event loop. That task runs the most urgent posted task, then goes to the back of the queue. Priorities therefore only order posted tasks, and input, rendering and other tasks keep their place.
