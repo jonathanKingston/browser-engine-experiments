@@ -2124,7 +2124,15 @@ Restore both working trees with `git restore .` before replaying the longer seri
 python3 scripts/servo_resolve.py --out .runs/servo-resolve --check --pull-request
 ```
 
-This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command, such as a coding agent on a local model.
+This finds the stage that stops the rebase, opens a checkout as above and writes three things beside it: `brief.md` with the task and these rules, `upstream.diff` with what upstream did to the stage's files, and the stage's own patches in `pinned`. It then runs a command in that directory with the brief on standard input. The default is Claude Code without a terminal, allowed only to edit files there, read Git and run the type check. `--agent` names any other command.
+
+`--model` and `--base-url` point Claude Code at another model, or at a local server that speaks its API. That needs no account. For a model in LM Studio, load it with a large context first, because the brief and the files it reads are long:
+
+```sh
+lms load zai-org/glm-4.7-flash --context-length 100000
+python3 scripts/servo_resolve.py --out .runs/servo-resolve \
+    --model zai-org/glm-4.7-flash --base-url http://localhost:1234
+```
 
 The command's work is judged afterwards, whatever it reports:
 

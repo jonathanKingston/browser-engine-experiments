@@ -1,5 +1,6 @@
 from argparse import Namespace
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -9,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import servo_resolve
 from servo_resolve import (
-    accept, ask, attempt, blocked, brief, conflicts, later_stages, open_stage, stage_note, stopped,
-    upstream_diff,
+    AGENT, accept, ask, attempt, blocked, brief, command, conflicts, later_stages, open_stage,
+    stage_note, stopped, upstream_diff,
 )
 from setup import git
 from test_servo_drift import LINES, Fixture, edited
@@ -157,6 +158,35 @@ class ResolveTests(Fixture):
         self.assertEqual((self.checkout / "brief.md").read_text(), "brief")
         self.assertEqual(self.run_command(edited(11, "ours"), agent="false")[1:],
                          ([], ["The command exited with status 1."]))
+
+    def test_default_command_can_use_another_model_and_a_local_server(self):
+        with mock.patch.object(servo_resolve.shutil, "which", return_value="claude"):
+            agent, env = command()
+            self.assertEqual(agent, AGENT)
+            self.assertEqual(env, dict(os.environ))
+            agent, env = command(model="zai-org/glm 4", server="http://localhost:1234")
+            self.assertEqual(agent, AGENT + " --model 'zai-org/glm 4'")
+        # A shell that does not search Claude Code's own directory still finds it.
+        installed = self.directory / "my bin/claude"
+        installed.parent.mkdir()
+        installed.touch()
+        with mock.patch.object(servo_resolve.shutil, "which", return_value=None), \
+                mock.patch.object(servo_resolve, "CLAUDE", installed):
+            self.assertTrue(command()[0].startswith(f"'{installed}' -p --permission-mode"))
+            installed.unlink()
+            self.assertEqual(command()[0], AGENT)
+        self.assertEqual(ask("no-such-command --flag", self.checkout, "brief", 1),
+                         "The command `no-such-command` was not found. Give its full path with "
+                         "--agent.")
+        self.assertEqual((env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_AUTH_TOKEN"]),
+                         ("http://localhost:1234", "local"))
+        self.assertEqual(command("other --flag")[0], "other --flag")
+        with self.assertRaisesRegex(ValueError, "only change the default command"):
+            command("other", model="glm")
+        # The command sees the environment it was given.
+        script = f"{sys.executable} -c 'import os; raise SystemExit(int(os.environ[\"CODE\"]))'"
+        self.assertEqual(ask(script, self.checkout, "brief", 1, {"CODE": "7"}),
+                         "The command exited with status 7.")
 
     def test_type_check_runs_with_local_sources_and_its_output_is_kept(self):
         entered = []

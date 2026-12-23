@@ -1,8 +1,10 @@
 """Hand the stage that stops the rebase to a command that resolves it, then check and save its work."""
 import argparse
+import fcntl
 from contextlib import ExitStack, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -20,6 +22,8 @@ from setup import ROOT, git
 # This one may edit files there, read Git and run the type check, and nothing else.
 AGENT = ('claude -p --permission-mode acceptEdits --allowedTools Read Edit Write Glob Grep '
          '"Bash(git diff:*)" "Bash(git status:*)" "Bash(git log:*)" "Bash(./check)"')
+# Claude Code installs itself here, which not every shell searches.
+CLAUDE = Path.home() / ".local/bin/claude"
 CHECK = """#!/bin/sh
 # Type-check Servo with the checked-out Stylo. Written by servo_resolve.py.
 cd "$(dirname "$0")/servo" && exec ./mach check --media-stack dummy -- --locked --config ../stylo.toml
@@ -159,13 +163,29 @@ def brief(stage, entry, position, revisions, note, later, check):
     return "\n".join(lines)
 
 
-def ask(agent, checkout, text, minutes):
+def command(agent=None, model=None, server=None):
+    """Return the command to run and its environment. A local server needs no account."""
+    if agent and (model or server):
+        raise ValueError("--model and --base-url only change the default command")
+    env = dict(os.environ)
+    if server:
+        env.update(ANTHROPIC_BASE_URL=server, ANTHROPIC_AUTH_TOKEN="local")
+    if not agent:
+        found = shutil.which("claude") or (str(CLAUDE) if CLAUDE.exists() else "claude")
+        agent = AGENT.replace("claude", shlex.quote(found), 1)
+    return agent + f" --model {shlex.quote(model)}" * bool(model), env
+
+
+def ask(agent, checkout, text, minutes, env=None):
     """Run the command on the brief. Its work is judged afterwards, whatever it reports."""
     (checkout / "brief.md").write_text(text)
+    words = shlex.split(agent)
     with (checkout / "brief.md").open() as stream:
         try:
-            code = subprocess.run(shlex.split(agent), cwd=checkout, stdin=stream,
+            code = subprocess.run(words, cwd=checkout, stdin=stream, env=env,
                                   timeout=minutes * 60).returncode
+        except FileNotFoundError:
+            return f"The command `{words[0]}` was not found. Give its full path with --agent."
         except subprocess.TimeoutExpired:
             return f"The command did not finish in {minutes:,} minutes."
     # A command that could not start or sign in has done no work to judge.
@@ -222,7 +242,8 @@ def attempt(out, checkout, stage, pins, text, before, revisions, options, accept
             active = source_pins(pins)[pins["patches"][-1]["name"]] if pins["patches"] else {}
             stack.enter_context(local_sources(checkout, [key for key in CRATES if key in active],
                                               pins))
-        stopped_early = ask(options.agent, checkout, text, options.minutes)
+        stopped_early = ask(options.agent, checkout, text, options.minutes,
+                            getattr(options, "env", None))
         compiled = (subprocess.run(["./check"], cwd=checkout, capture_output=True, text=True)
                     if options.check and not stopped_early else None)
     if stopped_early:
@@ -269,9 +290,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True,
                         help="directory for the fetched sources, the checkout and the brief")
-    parser.add_argument("--agent", default=AGENT,
+    parser.add_argument("--agent",
                         help="command that reads the brief on standard input and edits the "
-                             "checkout it starts in")
+                             "checkout it starts in, in place of Claude Code")
+    parser.add_argument("--model", help="model for Claude Code to use")
+    parser.add_argument("--base-url",
+                        help="server for Claude Code to use that speaks Claude's API, such as "
+                             "LM Studio at http://localhost:1234")
     parser.add_argument("--check", action="store_true",
                         help="type-check each attempt with ./mach check, and let the command do so")
     parser.add_argument("--attempts", type=int, default=2,
@@ -281,7 +306,18 @@ def main():
     parser.add_argument("--pull-request", action="store_true",
                         help="commit the resolved stages to a new branch and open a draft")
     args = parser.parse_args()
+    try:
+        args.agent, args.env = command(args.agent, args.model, args.base_url)
+    except ValueError as error:
+        parser.error(str(error))
     out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    # A second run would reset the checkout that the first is working in.
+    lock = (out / "lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        parser.error(f"Another run is using {out}")
     checkout, series = out / "checkout", out / "drift/series"
     if args.pull_request and git(ROOT, "status", "--porcelain"):
         parser.error("--pull-request needs a clean working tree")
