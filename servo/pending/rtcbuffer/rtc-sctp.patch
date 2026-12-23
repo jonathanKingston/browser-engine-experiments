@@ -1,0 +1,207 @@
+Subject: [PATCH] rtc-sctp: Release sent data from the buffered amount of data channels
+
+Copyright (c) 2021 WebRTC.rs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/rtc-sctp/Cargo.toml b/rtc-sctp/Cargo.toml
+index d022be2d04c4bfb543f22a989ebe69069cfaa063..b3fe219296535e5ca7698eb6756d0311f543175d 100644
+--- a/rtc-sctp/Cargo.toml
++++ b/rtc-sctp/Cargo.toml
+@@ -18,7 +18,8 @@ categories.workspace = true
+ bench = []
+ 
+ [dependencies]
+-shared = { workspace = true, default-features = false, features = [] }
++# Keep the same registry types as the other `rtc` crates in Servo.
++shared = { version = "0.21.5", package = "rtc-shared", default-features = false, features = [] }
+ 
+ bytes.workspace = true
+ rand.workspace = true
+diff --git a/rtc-sctp/src/association/association_test.rs b/rtc-sctp/src/association/association_test.rs
+index be02521c8b7990260f2f4ed51406e62c018148fd..5e984fdca8aafadeac0e9054cfd217060358bfed 100644
+--- a/rtc-sctp/src/association/association_test.rs
++++ b/rtc-sctp/src/association/association_test.rs
+@@ -1486,7 +1486,7 @@ fn buffer_accounting_tracks_gap_acks_and_abandonment() -> Result<()> {
+     use crate::chunk::chunk_selective_ack::GapAckBlock;
+     use PayloadProtocolIdentifier::{Binary, BinaryEmpty, Dcep, StringEmpty};
+ 
+-    for (data_channel, queued, remaining) in [(false, 9, 5), (true, 6, 4)] {
++    for (data_channel, queued, sent, remaining) in [(false, 9, 9, 5), (true, 6, 0, 0)] {
+         let mut sender = timed_test_association();
+         if data_channel {
+             sender.data_channel_buffer_accounting = true;
+@@ -1502,6 +1502,7 @@ fn buffer_accounting_tracks_gap_acks_and_abandonment() -> Result<()> {
+         stream.write_sctp(now, &Bytes::from_static(b"lost"), Binary)?;
+         assert_eq!(stream.buffered_amount()?, queued);
+         sender.gather_outbound(now);
++        assert_eq!(sender.stream(1)?.buffered_amount()?, sent);
+ 
+         // Acknowledge DCEP, the empty string and "ok". The next timeout
+         // abandons the empty binary message and "lost".
+@@ -1530,6 +1531,41 @@ fn buffer_accounting_tracks_gap_acks_and_abandonment() -> Result<()> {
+     Ok(())
+ }
+ 
++/// Only the part of a message that waits for the window stays buffered, and abandoning the message
++/// releases just that part.
++#[test]
++fn data_channel_accounting_releases_data_when_it_is_sent() -> Result<()> {
++    use PayloadProtocolIdentifier::Binary;
++
++    let mut sender = timed_test_association();
++    sender.data_channel_buffer_accounting = true;
++    let now = Instant::now();
++    let mut stream = sender.open_stream(1, Binary)?;
++    stream.set_reliability_params(false, ReliabilityType::Rexmit, 0)?;
++    stream.write_sctp(now, &Bytes::from(vec![0; 60_000]), Binary)?;
++
++    let sent = transmitted_data(&sender.gather_outbound(now).0);
++    let sent: usize = sent.iter().map(|c| c.user_data.len()).sum();
++    assert!(
++        sent > 0 && sent < 60_000,
++        "the window must split the message"
++    );
++    assert_eq!(sender.stream(1)?.buffered_amount()?, 60_000 - sent);
++
++    let timeout = sender.poll_timeout().expect("outstanding data arms T3");
++    sender.handle_timeout(timeout);
++    sender.gather_outbound(timeout);
++    assert_eq!(sender.stream(1)?.buffered_amount()?, 0);
++    let released: Vec<usize> = std::iter::from_fn(|| sender.poll())
++        .filter_map(|event| match event {
++            Event::Stream(StreamEvent::BufferedAmountReleased { n_bytes, .. }) => Some(n_bytes),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(released, [sent, 60_000 - sent]);
++    Ok(())
++}
++
+ #[test]
+ fn test_queued_message_keeps_its_original_reliability_policy() -> Result<()> {
+     use ReliabilityType::{Reliable, Rexmit, Timed};
+diff --git a/rtc-sctp/src/association/mod.rs b/rtc-sctp/src/association/mod.rs
+index 234c7b643fce650fee5ca1c65c2d1c88aa356905..56d6425389ca93dc77acd5c067069493dc7f5a25 100644
+--- a/rtc-sctp/src/association/mod.rs
++++ b/rtc-sctp/src/association/mod.rs
+@@ -3118,6 +3118,7 @@ impl Association {
+             self.timers
+                 .start_if_idle(Timer::T3RTX, now, self.rto_mgr.get_rto());
+ 
++            self.release_transmitted(&chunks);
+             self.bundle_data_chunks_into_packets(chunks, &mut raw_packets);
+             self.schedule_probe(now, true);
+         }
+@@ -3310,6 +3311,7 @@ impl Association {
+                 ) {
+                     Ok(chunk) => {
+                         self.rwnd -= len as u32;
++                        self.release_transmitted(std::slice::from_ref(&chunk));
+                         Some((chunk, false))
+                     }
+                     Err(err) => {
+@@ -3560,6 +3562,22 @@ impl Association {
+         Ok(())
+     }
+ 
++    /// The `bufferedAmount` of a data channel only counts data that has not been handed to the
++    /// network yet, so with data channel accounting its first transmission releases it.
++    fn release_transmitted(&mut self, chunks: &[ChunkPayloadData]) {
++        if !self.data_channel_buffer_accounting {
++            return;
++        }
++        let mut released_per_stream = FxHashMap::default();
++        for c in chunks {
++            if self.counts_for_stream(c.stream_identifier, c.stream_generation, c.payload_type) {
++                *released_per_stream.entry(c.stream_identifier).or_default() +=
++                    c.user_data.len() as i64;
++            }
++        }
++        self.release_stream_buffers(&released_per_stream);
++    }
++
+     fn release_stream_buffers(&mut self, bytes_acked_per_stream: &FxHashMap<u16, i64>) {
+         for (si, n_bytes_acked) in bytes_acked_per_stream {
+             if *n_bytes_acked > 0 {
+@@ -3642,11 +3660,13 @@ impl Association {
+     }
+ 
+     fn is_buffered_stream_data(&self, chunk: &ChunkPayloadData) -> bool {
+-        self.counts_for_stream(
+-            chunk.stream_identifier,
+-            chunk.stream_generation,
+-            chunk.payload_type,
+-        )
++        // `release_transmitted` has already released DATA that was sent.
++        !(self.data_channel_buffer_accounting && chunk.nsent > 0)
++            && self.counts_for_stream(
++                chunk.stream_identifier,
++                chunk.stream_generation,
++                chunk.payload_type,
++            )
+     }
+ 
+     fn counts_for_stream(
+@@ -3787,10 +3807,13 @@ impl Association {
+             if let Some(c) = self.inflight_queue.get_mut(tsn) {
+                 changed |= !c.abandoned();
+                 c.mark_abandoned();
+-                let (si, generation) = (c.stream_identifier, c.stream_generation);
+-                let payload_type = c.payload_type;
++                let si = c.stream_identifier;
++                let is_buffered = self
++                    .inflight_queue
++                    .get(tsn)
++                    .is_some_and(|c| self.is_buffered_stream_data(c));
+                 let released = self.inflight_queue.release_payload(tsn) as i64;
+-                if released > 0 && self.counts_for_stream(si, generation, payload_type) {
++                if released > 0 && is_buffered {
+                     *released_per_stream.entry(si).or_default() += released;
+                 }
+             }
+diff --git a/rtc-sctp/src/association/stream.rs b/rtc-sctp/src/association/stream.rs
+index fbbb1afeeabc777f7771caf208ceb52d6d6a8516..b2f9bfb09ce8430dd433a69e5291e1f3a29490c6 100644
+--- a/rtc-sctp/src/association/stream.rs
++++ b/rtc-sctp/src/association/stream.rs
+@@ -66,6 +66,8 @@ pub enum StreamEvent {
+     /// edge-triggered [`StreamEvent::BufferedAmountLow`], this fires on every
+     /// release with the byte delta, so upper layers can keep their own
+     /// send-buffer accounting (e.g. a synchronous back-pressure counter) exact.
++    /// With [data channel accounting](crate::TransportConfig::with_data_channel_buffer_accounting),
++    /// data is released when it is first sent instead of acknowledged.
+     BufferedAmountReleased {
+         /// Which stream released buffered bytes
+         id: StreamId,
+diff --git a/rtc-sctp/src/config.rs b/rtc-sctp/src/config.rs
+index dcb9bfe3b95aa5610759950837432b259a099546..5166995675470b316b9f7af3fafb495d7913d150 100644
+--- a/rtc-sctp/src/config.rs
++++ b/rtc-sctp/src/config.rs
+@@ -169,8 +169,9 @@ impl TransportConfig {
+     }
+ 
+     /// Counts only WebRTC application bytes in stream buffer amounts, thresholds and
+-    /// release events. This excludes DCEP and the padding byte of an empty message.
+-    /// By default, streams count all SCTP payload bytes.
++    /// release events, until they are first sent. This excludes DCEP and the padding byte
++    /// of an empty message.
++    /// By default, streams count all SCTP payload bytes until they are acknowledged.
+     pub fn with_data_channel_buffer_accounting(mut self, enabled: bool) -> Self {
+         self.data_channel_buffer_accounting = enabled;
+         self

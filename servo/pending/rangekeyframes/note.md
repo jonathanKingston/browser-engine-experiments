@@ -1,1 +1,0 @@
-**Position keyframes in named timeline ranges.** Accept offsets such as `entry 25%` in `@keyframes` rules and in script, and generate the missing first and last keyframes from the positions on the timeline. [Design, measurements and gaps](notes/scroll-driven-animations.md).

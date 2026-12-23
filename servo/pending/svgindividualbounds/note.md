@@ -1,0 +1,1 @@
+**Include `translate`, `rotate` and `scale` in SVG bounds and matrices.** `svgindividualtransforms` draws them, but `getBBox`, `getCTM`, `getScreenCTM` and `<animateMotion>` only used `transform`. Drawing and these queries now share one function. A `translate` with a percentage counts in the queries but is still not drawn, as for `transform`.
