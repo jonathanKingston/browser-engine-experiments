@@ -144,23 +144,33 @@ def load(name):
 
 
 def ordered(entries, landed):
-    """Follow each entry with those built on it. This also keeps a batch together."""
+    """Follow each entry with those built on it. This also keeps a batch together.
+
+    An entry measured on one stage can need another one first, which lands_after names.
+    """
     result = []
+    placed = set(landed)
+
+    def parents(entry):
+        return {entry["after"], entry.get("lands_after", entry["after"])}
 
     def add(entry):
         result.append(entry)
+        placed.add(entry["name"])
         for other in entries:
-            if other["after"] == entry["name"]:
+            if other["name"] not in placed and entry["name"] in parents(other) <= placed:
                 add(other)
 
     for entry in entries:
         if entry["name"] == "base" or entry["name"] in landed:
             raise ValueError(f"{entry['name']} is already in the series")
-        if entry["after"] in landed:
+    for entry in entries:
+        if entry["name"] not in placed and parents(entry) <= set(landed):
             add(entry)
     for entry in entries:
         if entry not in result:
-            raise ValueError(f"{entry['name']} was built on {entry['after']}, which has not landed")
+            missing = " and ".join(sorted(parents(entry) - placed))
+            raise ValueError(f"{entry['name']} was built on {missing}, which has not landed")
     return result
 
 
@@ -283,8 +293,9 @@ def check(out, names, sources=None):
             entries[name] = load(name)
             # Include pending ancestors and the endpoint of a changed batch.
             entry = entries[name]
-            if (DATA / PENDING / entry["after"]).exists():
-                names.append(entry["after"])
+            for parent in (entry["after"], entry.get("lands_after", entry["after"])):
+                if (DATA / PENDING / parent).exists():
+                    names.append(parent)
             if entry.get("batch", name) != name:
                 names.append(entry["batch"])
     entries = ordered(list(entries.values()), landed)

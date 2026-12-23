@@ -1,6 +1,6 @@
 # WebRTC transports, certificates and statistics: what is missing
 
-An investigation of the WebRTC pages about ICE, DTLS, SCTP, certificates, `getStats` and data channels that fail with WebRTC on. Nothing here is implemented. It builds on [the data channel work](webrtc-data-channels.md) and uses the results of `rtcenable`.
+An investigation of the WebRTC pages about ICE, DTLS, SCTP, certificates, `getStats` and data channels that fail with WebRTC on. It uses the results of `rtcenable`. Steps 1 to 8 of [the plan](#plan) have since been [implemented](webrtc-data-channels.md#transports-certificates-statistics-and-workers). The rest of this page is as it was before.
 
 * Of 78 failing pages, 39 can pass with data channels alone. The other 39 need tracks or transceivers first.
 * Updating `rtc` to 0.21.5, changing four settings, reordering one function and patching about 20 lines of `rtc-sctp` passes 5 of the 39. This was built and run: 57 assertions gained, none lost.

@@ -1,0 +1,313 @@
+diff --git a/components/media/backends/gstreamer/webrtc.rs b/components/media/backends/gstreamer/webrtc.rs
+index 176dbe27cdfd1db48a625daaffb72468ffa1e0bc..177a2d7196b1cf3fdbcc85a3e9c01001b500998e 100644
+--- a/components/media/backends/gstreamer/webrtc.rs
++++ b/components/media/backends/gstreamer/webrtc.rs
+@@ -844,5 +844,5 @@ fn register_data_channel(
+         .lock()
+         .unwrap()
+         .insert(id, DataChannelEventTarget::Created(channel));
+-    Ok(id)
++    Ok((id, None))
+ }
+diff --git a/components/media/webrtc/lib.rs b/components/media/webrtc/lib.rs
+index 88d11544f36437647ceac80613f8263a5da47c97..f4e25466cfcc6389f0257792679d584ab359e7d3 100644
+--- a/components/media/webrtc/lib.rs
++++ b/components/media/webrtc/lib.rs
+@@ -37,7 +37,8 @@ pub enum WebRtcError {
+ pub type WebRtcCallback<T> = Box<dyn FnOnce(Result<T, WebRtcError>) + Send + 'static>;
+ 
+ pub type WebRtcResult = Result<(), WebRtcError>;
+-pub type WebRtcDataChannelResult = Result<DataChannelId, WebRtcError>;
++/// The channel, and its SCTP stream if it has one already.
++pub type WebRtcDataChannelResult = Result<(DataChannelId, Option<u16>), WebRtcError>;
+ 
+ impl<T: Display> From<T> for WebRtcError {
+     fn from(x: T) -> Self {
+diff --git a/components/media/webrtc/thread.rs b/components/media/webrtc/thread.rs
+index 923372955515682dc2cf28967ca8765ef82fded7..be5b316203d1580b4d80f94a33197c1d7cfd152e 100644
+--- a/components/media/webrtc/thread.rs
++++ b/components/media/webrtc/thread.rs
+@@ -77,8 +77,14 @@ impl WebRtcController {
+     pub fn add_stream(&self, stream: &MediaStreamId) {
+         let _ = self.sender.send(RtcThreadEvent::AddStream(*stream));
+     }
++    /// Returns the channel, and its SCTP stream if it has one already. That is the case when the
++    /// peers are connected.
++    ///
+     /// Returns `None` if the backend rejects the channel or has already shut down.
+-    pub fn create_data_channel(&self, init: DataChannelInit) -> Option<DataChannelId> {
++    pub fn create_data_channel(
++        &self,
++        init: DataChannelInit,
++    ) -> Option<(DataChannelId, Option<u16>)> {
+         let (sender, receiver) = channel();
+         let _ = self
+             .sender
+@@ -112,7 +118,10 @@ pub enum RtcThreadEvent {
+     CreateOffer(WebRtcCallback<SessionDescription>),
+     CreateAnswer(WebRtcCallback<SessionDescription>),
+     AddStream(MediaStreamId),
+-    CreateDataChannel(DataChannelInit, Sender<Option<DataChannelId>>),
++    CreateDataChannel(
++        DataChannelInit,
++        Sender<Option<(DataChannelId, Option<u16>)>>,
++    ),
+     CloseDataChannel(DataChannelId),
+     SendDataChannelMessage(DataChannelId, DataChannelMessage),
+     InternalEvent(InternalEvent),
+@@ -158,8 +167,8 @@ pub fn handle_rtc_event(
+         RtcThreadEvent::AddStream(media) => controller.add_stream(&media),
+         RtcThreadEvent::CreateDataChannel(init, sender) => controller
+             .create_data_channel(&init)
+-            .map(|id| {
+-                let _ = sender.send(Some(id));
++            .map(|channel| {
++                let _ = sender.send(Some(channel));
+             })
+             .inspect_err(|_| {
+                 let _ = sender.send(None);
+diff --git a/components/script/dom/webrtc/rtcpeerconnection.rs b/components/script/dom/webrtc/rtcpeerconnection.rs
+index 1bf2309347fe799bac4c236ec7ca0272593295dd..226b1dfbe8b8489a78fd4ef2a67916df3dda73d4 100644
+--- a/components/script/dom/webrtc/rtcpeerconnection.rs
++++ b/components/script/dom/webrtc/rtcpeerconnection.rs
+@@ -2080,13 +2080,17 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
+ 
+         // Create channel's associated underlying data transport. If the
+         // channel.[[DataChannelId]] slot is not null and can't be used, throw an OperationError.
+-        let servo_media_id = self
++        let (servo_media_id, stream_id) = self
+             .controller
+             .borrow()
+             .as_ref()
+             .expect("RTCPeerConnection should have a WebRtcController")
+             .create_data_channel(init.clone())
+             .ok_or_else(|| Error::Operation(Some("Could not create the data channel".into())))?;
++        let init = DataChannelInit {
++            id: stream_id.or(init.id),
++            ..init
++        };
+         let channel = RTCDataChannel::new(
+             cx,
+             &self.global(),
+diff --git a/components/webrtc/channel_ids.rs b/components/webrtc/channel_ids.rs
+index 7dd899bec964dc2329068c4df5d4c72589ab2aff..7436e12223b85fc89c3d4620573102e43a8c2434 100644
+--- a/components/webrtc/channel_ids.rs
++++ b/components/webrtc/channel_ids.rs
+@@ -4,7 +4,7 @@
+ 
+ use std::collections::HashSet;
+ use std::sync::Mutex;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+ use servo_media_webrtc::DataChannelId;
+ 
+@@ -14,6 +14,7 @@ pub(crate) struct ChannelIds {
+     next: AtomicUsize,
+     /// The SCTP streams that belong to a data channel.
+     streams: Mutex<HashSet<u16>>,
++    are_assigned: AtomicBool,
+ }
+ 
+ impl ChannelIds {
+@@ -21,6 +22,15 @@ impl ChannelIds {
+         self.next.fetch_add(1, Ordering::Relaxed)
+     }
+ 
++    /// Whether a new channel gets its stream at once, because the peers are connected.
++    pub(crate) fn are_assigned(&self) -> bool {
++        self.are_assigned.load(Ordering::Relaxed)
++    }
++
++    pub(crate) fn set_are_assigned(&self, are_assigned: bool) {
++        self.are_assigned.store(are_assigned, Ordering::Relaxed);
++    }
++
+     /// Returns whether the stream was available. 65535 never is (RFC 8832 section 6).
+     pub(crate) fn reserve_stream(&self, id: u16) -> bool {
+         id != u16::MAX && self.streams.lock().unwrap().insert(id)
+diff --git a/components/webrtc/driver.rs b/components/webrtc/driver.rs
+index 47595ae6a238583c99d580cda82abe5d106aba14..fdcfe4a8c57c96ba26a4af11ec867307349c755d 100644
+--- a/components/webrtc/driver.rs
++++ b/components/webrtc/driver.rs
+@@ -5,7 +5,7 @@
+ use std::collections::{BTreeMap, HashMap};
+ use std::net::{Ipv4Addr, SocketAddr};
+ use std::sync::Arc;
+-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
++use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
+ use std::time::{Duration, Instant};
+ use std::{iter, mem};
+ 
+@@ -227,7 +227,9 @@ impl Driver {
+             },
+             Command::CreateOffer(callback) => callback(self.create_offer()),
+             Command::CreateAnswer(callback) => callback(self.create_answer(SdpType::Answer)),
+-            Command::CreateDataChannel(id, init) => self.create_data_channel(id, init),
++            Command::CreateDataChannel(id, init, sender) => {
++                self.create_data_channel(id, init, sender)
++            },
+             Command::CloseDataChannel(id) => self.close_data_channel(id),
+             Command::SendDataChannelMessage(id, message) => {
+                 self.send_data_channel_message(id, message)
+@@ -401,6 +403,8 @@ impl Driver {
+     fn check_transports(&mut self) {
+         let state = self.transport_state();
+         if state != self.transport_state {
++            self.channel_ids
++                .set_are_assigned(state.sctp == SctpTransportState::Connected);
+             self.transport_state = state;
+             self.signaller.update_transport_state(state);
+         }
+@@ -941,7 +945,12 @@ impl Driver {
+             .map_err(operation_error)
+     }
+ 
+-    fn create_data_channel(&mut self, id: DataChannelId, init: DataChannelInit) {
++    fn create_data_channel(
++        &mut self,
++        id: DataChannelId,
++        init: DataChannelInit,
++        sender: Option<Sender<Result<Option<u16>, WebRtcError>>>,
++    ) {
+         // The controller does not know the streams of channels that are still connecting, and
+         // `rtc` would silently take the stream from them.
+         let is_taken = init.negotiated &&
+@@ -955,11 +964,29 @@ impl Driver {
+             create_rtc_data_channel(&mut self.peer, &init)
+         };
+         match result {
+-            Ok(handle) => self.insert_channel(id, handle, init),
++            Ok(handle) => {
++                self.insert_channel(id, handle, init);
++                let Some(sender) = sender else {
++                    return;
++                };
++                let stream_id = self
++                    .peer
++                    .data_channel(handle)
++                    .and_then(|channel| channel.stream_id());
++                if let (Some(stream_id), Some(channel)) = (stream_id, self.channels.get_mut(&id)) {
++                    channel.stream_id = Some(stream_id);
++                    self.channel_ids.reserve_stream(stream_id);
++                }
++                let _ = sender.send(Ok(stream_id));
++            },
+             Err(error) => {
+                 if let Some(stream_id) = init.id.filter(|_| init.negotiated && !is_taken) {
+                     self.channel_ids.release_stream(stream_id);
+                 }
++                if let Some(sender) = sender {
++                    let _ = sender.send(Err(error));
++                    return;
++                }
+                 self.send_data_channel_event(id, DataChannelEvent::Error(error));
+                 self.send_data_channel_event(id, DataChannelEvent::Close);
+             },
+diff --git a/components/webrtc/lib.rs b/components/webrtc/lib.rs
+index 0018a92b8f5be13f081a746ad33404a3b477cff0..e0482cac915f7e2f81edb279611ddf189d154d84 100644
+--- a/components/webrtc/lib.rs
++++ b/components/webrtc/lib.rs
+@@ -16,6 +16,7 @@ mod signaling;
+ mod transport;
+ 
+ use std::sync::Arc;
++use std::sync::mpsc::{Sender, channel};
+ use std::thread::{self, JoinHandle};
+ 
+ use log::error;
+@@ -37,7 +38,12 @@ pub(crate) enum Command {
+     AddIceCandidate(IceCandidate, WebRtcCallback<()>),
+     CreateOffer(WebRtcCallback<SessionDescription>),
+     CreateAnswer(WebRtcCallback<SessionDescription>),
+-    CreateDataChannel(DataChannelId, DataChannelInit),
++    /// The answer has the SCTP stream of the channel. Without a sender, errors are events.
++    CreateDataChannel(
++        DataChannelId,
++        DataChannelInit,
++        Option<Sender<Result<Option<u16>, WebRtcError>>>,
++    ),
+     CloseDataChannel(DataChannelId),
+     SendDataChannelMessage(DataChannelId, DataChannelMessage),
+     Quit,
+@@ -99,7 +105,8 @@ impl WebRtcControllerBackend for GenericWebRtcController {
+     }
+ 
+     fn create_data_channel(&mut self, init: &DataChannelInit) -> WebRtcDataChannelResult {
+-        // Script waits for this, so check what can fail here instead of asking the driver.
++        // Script waits for this, so check what can fail here instead of asking the driver, unless
++        // the peers are connected.
+         // Lengths are 16 bits on the wire.
+         let max_length = usize::from(u16::MAX);
+         if init.label.len() > max_length || init.protocol.len() > max_length {
+@@ -116,8 +123,13 @@ impl WebRtcControllerBackend for GenericWebRtcController {
+             return Err(WebRtcError::Operation("The id is not available".into()));
+         }
+         let id = self.channel_ids.next();
+-        self.send(Command::CreateDataChannel(id, init.clone()))?;
+-        Ok(id)
++        if !self.channel_ids.are_assigned() {
++            self.send(Command::CreateDataChannel(id, init.clone(), None))?;
++            return Ok((id, None));
++        }
++        let (sender, receiver) = channel();
++        self.send(Command::CreateDataChannel(id, init.clone(), Some(sender)))?;
++        Ok((id, receiver.recv()??))
+     }
+ 
+     fn close_data_channel(&mut self, id: &DataChannelId) -> WebRtcResult {
+diff --git a/components/webrtc/tests/peer_connection.rs b/components/webrtc/tests/peer_connection.rs
+index c45a411bd580db502993a2d1bad6c79b3f44901d..41ea760b05a921fcb227d350c2e72cdccfa9dd85 100644
+--- a/components/webrtc/tests/peer_connection.rs
++++ b/components/webrtc/tests/peer_connection.rs
+@@ -290,7 +290,7 @@ impl Peer {
+     }
+ 
+     fn create_channel(&self, init: DataChannelInit) -> DataChannelId {
+-        self.controller.create_data_channel(init).unwrap()
++        self.controller.create_data_channel(init).unwrap().0
+     }
+ 
+     fn send_text(&self, id: DataChannelId, text: &str) {
+@@ -1349,6 +1349,41 @@ fn the_selected_pair_only_has_known_addresses() {
+     assert_eq!(selected(&local).remote, known(remote_candidate.candidate));
+ }
+ 
++#[test]
++fn channels_have_an_id_at_once_after_connecting() {
++    let (local, local_id, remote, _) = connected_pair();
++    local.wait_for_history("DTLS Connected, SCTP Connected");
++    remote.wait_for_history("DTLS Connected, SCTP Connected");
++
++    let mut stream_ids = vec![];
++    for peer in [&local, &remote] {
++        for label in ["one", "two"] {
++            let (id, stream_id) = peer
++                .controller
++                .create_data_channel(labelled(label))
++                .unwrap();
++            let stream_id = stream_id.unwrap();
++            stream_ids.push(stream_id);
++            peer.wait_for_history(&format!("{id}: Open(Some({stream_id}))"));
++        }
++    }
++    // Each side has its own parity, and the first channel of the pair has a stream already.
++    assert_eq!(stream_ids[0] % 2, stream_ids[1] % 2);
++    assert_ne!(stream_ids[0] % 2, stream_ids[2] % 2);
++    stream_ids.sort();
++    stream_ids.dedup();
++    assert_eq!(stream_ids.len(), 4);
++
++    // An id that is taken is refused at once, too.
++    let taken = DataChannelInit {
++        id: Some(stream_ids[0]),
++        negotiated: true,
++        ..Default::default()
++    };
++    assert!(local.controller.create_data_channel(taken).is_none());
++    assert_eq!(local.history(&format!("{local_id}: Close")).len(), 0);
++}
++
+ /// An offer with an audio section, followed by `extra` sections.
+ fn offer_with_media(audio_port: u16, extra: &str) -> SessionDescription {
+     // A rejected section is not part of the group.
