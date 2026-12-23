@@ -46,7 +46,7 @@ A change of 5% in memory shows. In start-up, a change under about 10% needs more
 
 ## Repeat the run
 
-It needs Linux, the build prerequisites in [the README](../README.md#replay-a-patch), and Chrome. Firefox is optional. On 4 cores each build took 9 to 14 minutes and the run about 23 minutes. Leave the machine idle, and run one browser at a time: two copies of a browser share pages, so each reads low.
+It needs Linux, the build prerequisites in [the README](../README.md#replay-a-patch), and Chrome. Firefox is optional. On 4 cores each build took 9 to 14 minutes and the run about 20 minutes. Leave the machine idle, and run one browser at a time: two copies of a browser share pages, so each reads low.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.99.1
