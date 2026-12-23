@@ -4,20 +4,19 @@ The stages are `opfsstorage`, `opfsdirectories`, `opfsiteration`, `opfsgetfile`,
 
 ## Results
 
-Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `workerimports`, plus `opaqueorigins`. Each patch was also compiled on its own. The patches have since been rebased onto stage `webtransportstats`. That version has not been built or measured yet. Each build ran the list three times. The saved pair is the first run of each.
+Pages were compared before and after on Linux x86_64, with all nine stages in one build. The build before has every stage through `webtransportstats`. Each patch was also compiled on its own. The rooting lint reports nothing with or without the stages. Each build ran the list three times. The saved pair is the first run of each. The runs left out WPT’s HTTP/3 server, because the test machine has no IPv6. None of the pages are WebTransport tests.
 
 | Pages | Count | Passed before | Passed after |
 |---|---:|---:|---:|
-| `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 928, 927, 928 | 1,004, 1,005, 1,005 |
-| Controls for messages, inherited origins and service workers | 444 | 245, 246, 246 | 245, 246, 246 |
+| `/fs/`, `/file-system-access/`, `/storage/`, `/IndexedDB/`, `/FileAPI/` | 1,116 | 928, 928, 928 | 1,005, 1,005, 1,005 |
+| Controls for messages, inherited origins and service workers | 444 | 318, 318, 318 | 318, 318, 317 |
 
 * 77 file system pages gained a pass in all three runs, including the 15 in service workers. Chrome and Firefox both pass 98 pages in `/fs/`, `/file-system-access/` and `/storage/`. Servo passed 22 of them and now passes all 98.
-* No page that passed every baseline run failed all three with the stages. `service-workers/service-worker/getregistration.https.html` failed once, because a registration was still there after `unregister()`. Two of its tests use the same scope and can run at the same time. It passed 15 repeats on each build.
-* `about-srcdoc.html` in `/html/browsers/origin/inheritance/` crashed once before and never with the stages. In earlier rounds, `about-blank-window.html` in the same directory crashed once with the stages and once on a build without them. Neither crash printed a panic message, and the cause is not known.
-* `IndexedDB/idbtransaction-oncomplete.any` is unstable on both builds. Two read-only transactions race, and the test expects the first to finish first. In ten runs of its four variants on each build, in the first round, 4 of 40 failed before and 6 of 40 after.
+* No page that passed every baseline run failed all three with the stages. In `/service-workers/service-worker/`, `fetch-event-within-sw.https.html` failed once and `fetch-event.https.html` lost most of its assertions once. Each time, the service worker intercepted nothing. In 16 more runs of 164 service worker pages on each build, the same two pages failed 7 times without the stages and 5 times with them. No other page failed.
+* `IndexedDB/idbtransaction-oncomplete.any` was unstable on both builds in earlier rounds, but not in this one. Two read-only transactions race, and the test expects the first to finish first.
 * Three `FileSystemObserver.https.tentative.any` pages went from `OK` to `ERROR`. They used to fail at `getDirectory()`. Now they go further and need `FileSystemObserver`, which is missing. They lost no passing assertion.
 
-Two earlier rounds, on stage `serviceworkers` with and without `opaqueorigins`, gained the same 77 pages.
+Three earlier rounds, on stages `serviceworkers` and `workerimports`, gained the same 77 pages. The same patches also apply unchanged and compile on stage `querytransition`, but were not measured there.
 
 35 pages in `/fs/` and `/file-system-access/` still fail. They need `move()`, `remove()`, `getUniqueId()`, `FileSystemObserver`, lock modes, storage buckets, the back/forward cache, or the file pickers and their permission methods. Chrome and Firefox do not both pass any of them.
 
@@ -33,7 +32,7 @@ The client storage thread keeps one file system for each storage key, next to it
 
 ## The origin check, and what it does not stop
 
-The batch follows `opaqueorigins`, which lets the constellation find the origin that an `about:srcdoc` or `about:blank` document inherits. Without it those documents are refused storage.
+The batch needs `opaqueorigins`, which lets the constellation find the origin that an `about:srcdoc` or `about:blank` document inherits. Without it those documents are refused storage.
 
 The check holds for pages, because script cannot change what Servo sends. It does not hold for a content process that an attacker has taken over. A build whose content process lied was run with `--multiprocess` against a second origin. In each accepted case below, it could list the names and sizes of the other origin’s files. Reading their contents failed, because the file manager also checks the origin.
 
@@ -50,7 +49,7 @@ The first two also satisfy the check in the pin, by reading it. All script threa
 
 Unit tests in `servo-storage` cover names, locks, quotas, atomic replacement, files left after a crash, ownership of open files, separation of origins and a tree 1,500 directories deep. A test in `servo-net` covers slices.
 
-A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone surrogate and a name of 100,000 characters for files and directories. It also tried empty, 30 MB and 9 GB files, and sizes over the quota. A second origin saw none of the files and got `messageerror` for a handle. A sandboxed frame got a `SecurityError`. Files were still there after a restart, including with `--multiprocess` and in a profile that the baseline build had created. `--temporary-storage` left nothing behind. These checks ran on an earlier version of the batch, which differs only in how the constellation finds inherited origins.
+A page tried `..`, `../x`, `/etc/passwd`, `CON`, `tree.sqlite`, a NUL, a lone surrogate and a name of 100,000 characters for files and directories. It also tried empty, 30 MB and 9 GB files, and sizes over the quota. A second origin saw none of the files and got `messageerror` for a handle. A sandboxed frame got a `SecurityError`. Files were still there after a restart, including with `--multiprocess` and in a profile that the baseline build had created. `--temporary-storage` left nothing behind.
 
 ## Known gaps
 
