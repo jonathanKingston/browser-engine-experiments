@@ -1,6 +1,8 @@
 # Storage access and permission changes
 
-`permissionchange` and `storageaccess` came from a list of WPT pages that time out. Both were compared on the same 873 pages on Linux: storage access, permissions, local network access, geolocation, notifications, cookies, storage, clipboard, wake lock, fullscreen, sandboxing, iframes, permissions policy and dedicated workers. The runner's HTTP/3 server was off because the container had no IPv6, so the `webtransport` result means nothing.
+`permissionchange` and `storageaccess` came from a list of WPT pages that time out. Both were compared on the same 873 pages on Linux: storage access, permissions, local network access, geolocation, notifications, cookies, storage, clipboard, wake lock, fullscreen, sandboxing, iframes, permissions policy and dedicated workers. The runner's HTTP/3 server was off because the container had no IPv6, so the `webtransport` result means nothing. The builds started from `opaqueorigins`. The entries also apply after `zoomtypedom`, but have not been built or compared there.
+
+A second run of 90 pages gave the same gains. It covered every page that changed and all of `/permissions/`, `/geolocation/` and `/notifications/`.
 
 | Entry | Passed before | Passed after | Pages lost | Assertions lost |
 |---|---:|---:|---:|---:|
