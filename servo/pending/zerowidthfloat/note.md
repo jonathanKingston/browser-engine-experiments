@@ -1,0 +1,1 @@
+**Ignore floats without any width, unless another float is there.** A float with a width of 0, or with a negative margin that cancels it, doesn’t make content avoid it. Its edge still counts for content that is also next to a float that does take space, which is what other browsers do.
