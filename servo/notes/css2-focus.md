@@ -1,6 +1,8 @@
 # CSS 2: floats, inline layout, tables and generated content
 
-Each entry below was measured against the entry before it, on all 6,376 pages in `css/CSS2`. The pairs ran on Ubuntu 24.04 x86_64 with its stock fonts. Together the first 31 entries gain 102 page passes and lose none, 6,127 to 6,229. The last one, `floatnegativemargin`, is a trade described below. No full run includes these entries yet.
+These entries follow `backdroplayout`, the last of the anchor positioning entries, and are one batch. `counterhidden` comes first and `floatnegativemargin` last.
+
+The table shows what each entry gained on all 6,376 pages in `css/CSS2` when it was measured alone, on the older series that ended at `rtcdatachannels`. Those pairs ran on Ubuntu 24.04 x86_64 with its stock fonts, and stay in the [history](https://github.com/jonathanKingston/browser-engine-experiments/tree/1a7ba98c808175bc319c86c347d3c9bc93447285/servo/pending). Since then, only the whole batch was tested again, see [below](#the-whole-stack). No full run includes these entries yet.
 
 | Entry | `css/CSS2` pages gained |
 |---|---:|
@@ -28,7 +30,6 @@ Each entry below was measured against the entry before it, on all 6,376 pages in
 | `bordercollapsejoint` | 1 |
 | `blockabspos` | 1 |
 | `inlineblockarea` | 4 |
-| `splitinlineabspos` | 1 |
 | `captionorder` | 1 |
 | `isolatelevel` | 1 |
 | `svgviewportfit` | 1 |
@@ -47,7 +48,7 @@ Each entry below was measured against the entry before it, on all 6,376 pages in
 * `removedspaceoffset` comes first because `linestartspace` alone broke moving the caret by lines: a test page went from 18 passing assertions to 8 of 24. With both, it passes all 24. On 222 pages about selections, the two lose nothing.
 * `leadingfloat` likewise prepares for `linestartspace`. Without it, `css/CSS2/floats-clear/below-float.html` would fail.
 * `quotedepth` also gained 33 page passes and lost none on 1,418 pages in `css-content`, `css-contain`, `css-counter-styles` and `css-lists`.
-* `inlineblockarea` loses `position-absolute-in-inline-001`, `position-absolute-dynamic-relayout-005` and `-006` in `css-position`. `splitinlineabspos` wins them back and gains 12 more pages there.
+* `inlineblockarea` loses `position-absolute-in-inline-001`, `position-absolute-dynamic-relayout-005` and `-006` in `css-position` without `splitinline`, which comes before it. With it, they pass. These entries once had their own patch for that, and `firstline` now hands the boxes that wait for the last line from the first line to the rest.
 * `inlineblockarea` doesn't add the area of the inline box to the scrollable overflow. Chromium 159 does, so a relatively positioned block gives a taller `scrollHeight` inside of a `span` than without it. `css-overflow/scrollable-overflow-relative-positioned-block-in-inline.html` wants the same height.
 * `floatnegativemargin` comes last and nothing depends on it. `floats-wrap-bfc-with-margin-001` and `-001a` want a box moved below a float when its negative margin is bigger than the space beside the float. The tentative `-006` and `-007` want such a box to stay beside it. Chromium 159 passes the first two and fails the others. No rule passes all four.
 * `positivedescender` only affects fonts loaded through FreeType, on Linux and Android.
@@ -70,13 +71,22 @@ These also happen without these entries. Only the first one is fixed here.
 
 ## The whole stack
 
-All entries together were also built on the series through `querytransition`, and compared with that series without them.
+All entries were built together after `backdroplayout` and compared with the same series without them, on Linux.
 
 | Pages | Before | After |
 |---|---:|---:|
-| `css/CSS2` (6,376) | 6,128 | 6,229 |
-| `css/css-position` (415) | 302 | 316 |
-| Anchor positioning, multicol and overflow (2,360) | 1,522 | 1,526 |
-| Other modules the changes touch (12,474) | 9,839 | 9,929 |
+| `css/CSS2` (6,376) | 6,128 | 6,230 |
+| `css/css-position` (415) | 315 | 317 |
+| Anchor positioning, multicol and overflow (2,360) | 1,700 | 1,702 |
+| Other modules the changes touch (12,474) | 9,888 | 9,967 |
+| More pages on highlights, lists, selections and CSSOM View (145) | 122 | 122 |
 
-The losses are those listed above, and pages that pass again when repeated. On generated pages, changed from script and compared with a fresh layout, every stale one is also stale without these entries.
+The losses are `floats-wrap-bfc-with-margin-006` and `-007`, `text-decoration-color-selection-pseudo-01` and the assertion listed above. Two flexbox pages and an assertion in `abspos-in-inline-containing-block-fragmentation.html` also failed once with the entries. In three repeats, they gave the same result on both builds. The lists of expected pages in the entries leave out ten gains that no single entry had shown before.
+
+## Where these differ from specifications
+
+`zerowidthfloat` and `bulletspacing` have a preference that turns them off, see [the list](specification-differences.md). The others were checked as well:
+
+* `floatnegativemargin` picks one of two placements that CSS 2 allows. It says that a box may go beside a float if there is enough space, and leaves open when.
+* `cellpercent` follows [CSS Tables](https://drafts.csswg.org/css-tables/#table-cell-content-relayout), with one gap. When the height of the table is a percentage that can't be resolved, its cells should still be laid out again. Chromium 159 does that. Servo doesn't, with or without this entry.
+* `linebottom` keeps the baseline where other browsers do. CSS 2 doesn't define its position in that case.

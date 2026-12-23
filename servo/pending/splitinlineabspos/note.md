@@ -1,1 +1,0 @@
-**Position absolutes against an inline box on several lines.** The containing block starts at the first line of the box and ends at the last one. It used to be only the line of the absolute. A later line of the box can still paint over the absolute, as it can over other positioned contents. This gains 15 pages in `css-position`.
