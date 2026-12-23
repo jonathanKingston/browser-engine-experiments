@@ -81,7 +81,7 @@ The page changes are the same, with 49 gained and the same three lost. Two more 
 
 ## Faster connections and `bufferedAmount`
 
-Three pending entries follow `rtcenable`. They are step 1 of [the transports plan](webrtc-gap-transports.md#plan). The same 430 WebRTC and statistics pages ran on each build:
+Three pending entries follow [`rtclibwebrtc`](webrtc-libwebrtc.md). They are step 1 of [the transports plan](webrtc-gap-transports.md#plan). The same 430 WebRTC and statistics pages ran on each build, before `rtclibwebrtc` existed:
 
 | Build | Pages | Assertions | Timeouts | Crashes |
 | --- | ---: | ---: | ---: | ---: |
@@ -91,6 +91,8 @@ Three pending entries follow `rtcenable`. They are step 1 of [the transports pla
 | `rtcbuffer` | 54 / 430 | 1,076 / 3,520 | 14 | 0 |
 
 No page or assertion was lost at any step. A second run of each build passed the same pages and assertions. `enumerateDevices-with-navigation.https.html` timed out in only one of the two runs of `rtcenable`, so its change is not from these entries.
+
+`rtcupdate` was measured again after `rtclibwebrtc` at stage 1210, both with `rtc`. It went from 58 pages and 1,127 assertions to 61 and 1,162, and lost none.
 
 * `rtcupdate` accepts offers whose media sections have different ICE credentials.
 * `rtcnomination` removes a wait of one second before each connection. `RTCDataChannel-close.html` no longer times out.
