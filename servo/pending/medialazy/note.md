@@ -1,0 +1,1 @@
+**Defer lazy audio and video until they are near the viewport.** Add `HTMLMediaElement.loading`. Pause resource selection for `loading=lazy` without delaying the load event, using the observer that images and iframes share. Posters still load at once.

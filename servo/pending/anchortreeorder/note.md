@@ -1,1 +1,0 @@
-**Prefer the last anchor in tree order.** Index the flat tree in order and compare positions when names repeat. The last box laid out is often a positioned one from earlier in the tree. Pseudo-elements keep their layout order.
