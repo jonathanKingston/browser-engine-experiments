@@ -23,6 +23,7 @@ import servo_media
 import servo_modes
 import servo_pageload
 import servo_releases
+import servo_screenreader
 import servo_site_reports
 import servo_sites
 import servo_tls
@@ -282,6 +283,12 @@ def tls_measure(saved):
 def release_measure(saved):
     """Give the days in the last 90 on which upstream published a nightly build."""
     return {"value": "{} of 90 days".format(saved["nightlies"]["built"]["90"])}
+
+
+def screenreader_measure(saved):
+    """Count the checks that reach the platform's accessibility interface with Servo's tree on, beside Chrome's."""
+    return {"passed": saved["series"]["passed"], "urls": saved["series"]["total"],
+            "browsers": {"chrome": saved["chrome"]["passed"]}, "best": "chrome"}
 
 
 def site_report_measure(saved):
@@ -582,6 +589,7 @@ def build():
         "isolation": isolation_measure([json.loads(path.read_text()) for path in sorted(ISOLATION.glob("*.json"))],
                                        [patch["name"] for patch in PINS["patches"]]),
         "releases": release_measure(json.loads(servo_releases.SAVED.read_text())),
+        "screenreader": screenreader_measure(json.loads(servo_screenreader.SAVED.read_text())),
         "site_reports": site_report_measure(json.loads(servo_site_reports.SAVED.read_text())),
         "tls": tls_measure(servo_tls.load()),
     }
