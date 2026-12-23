@@ -1705,6 +1705,8 @@ Pending entries can merge in any order, before they are measured. The Servo work
 python3 scripts/land_servo.py --check --out .runs/servo STAGE
 ```
 
+Entries measured apart can change the same lines, so their patches then fit in only one order. Put `"lands_after": "NAME"` in the later entry's `stage.json`. Leave `after` alone, because it names the stage the entry was measured on.
+
 Until an entry has a comparison, it can list the pages it should change in `urls.txt`, one signed WPT URL per line:
 
 ```
