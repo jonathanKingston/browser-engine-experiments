@@ -1,0 +1,1 @@
+**Add the `BarProp` objects such as `window.locationbar`.** `visible` is false in a popup, which `window.open()` now detects from its features. The flag follows the window to another script thread. As in WPT, `visible` is also false once a frame is removed, and a window without an opener is never a popup. The specification says otherwise for both.
