@@ -61,6 +61,12 @@ These older gaps now show on emoji too:
 
 [`canvas-emoji.html`](../bench/canvas-emoji.html) checks itself. It passes all 96 checks in Chromium and with these entries, and fails 30 without them. It needs an installed emoji font.
 
-200 canvases without emoji, in eight scripts and five sizes, have the same pixels before and after.
+200 canvases without emoji, eight strings (some Arabic, Devanagari and Japanese) in five sizes and five drawing modes, have the same pixels before and after.
 
-The WPT comparison is still running.
+The saved WPT pair runs 4,856 pages: all of `html/canvas` and `css-fonts`, and the emoji pages. It shows no change that comes from these entries, and little was expected, because WPT has almost no page for emoji in canvas text. Five pages differ. Each was run six more times on both builds:
+
+* `font-feature-settings-descriptor-01.html` is counted as one more passing page. It passed all twelve times, so its failure in the first run was chance.
+* `at-font-face-font-matching.html` passes 93 to 100 of its 107 assertions, a different number each run, on both builds.
+* Three `createImageBitmap` pages lose some or all of their assertions at random, on both builds: `colorSpaceConversion`, `premultiplyAlpha` and `resolves-in-task`. These are 39 of the 43 lost assertions.
+
+[`colr-glyph-composition.html`](https://wpt.live/html/canvas/element/manual/compositing/colr-glyph-composition.html) passes before and after. It painted nothing before, and now paints an emoji. It draws a single emoji, so it can’t tell whether each glyph or the whole text is composited.

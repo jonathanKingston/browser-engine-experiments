@@ -65,4 +65,4 @@ Each pair runs 4,306 pages: all of `html/canvas`, and pages for color fonts, emo
 
 The runs had no WebTransport server, because the machine has no IPv6.
 
-WPT has no page that catches these bugs. `colr-glyph-composition.html` passes, but only because its emoji is blank in both the page and its reference.
+WPT has no page that catches these bugs. `colr-glyph-composition.html` passes, but with these entries alone its emoji is blank in both the page and its reference. The [entries for bitmap emoji](canvas-emoji.md) make it paint one.
