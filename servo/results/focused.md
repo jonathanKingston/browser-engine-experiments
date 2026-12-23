@@ -446,3 +446,5 @@ Pairs through `svgroot` were measured on `eeea6a9254`. Later pairs through `coll
 | [rtcnegotiation](focused/rtcnegotiation.json.gz) on `webrtcbackend` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [rtcdatachannels](focused/rtcdatachannels.json.gz) on `rtcnegotiation` (recorded trees) | 6 / 430 (1.40%) | 6 / 430 (1.40%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | [maskgeometry – screenshotimages](focused/screenshotimages.json.gz) | 797 / 1,179 (67.60%) | 821 / 1,179 (69.64%) | 26 | 2 | 13 | 0 | 64 | 0 | 0 | 0 |
+| [rtclocaladdress](focused/rtclocaladdress.json.gz) on `rtcdatachannels` (recorded trees) | 371 / 1,463 (25.36%) | 371 / 1,463 (25.36%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| [rtcenable](focused/rtcenable.json.gz) on `rtclocaladdress` (recorded trees) | 371 / 1,463 (25.36%) | 417 / 1,463 (28.50%) | 49 | 3 | 39 | 2 | 900 | 3 | 0 | 0 |

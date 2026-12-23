@@ -4,7 +4,7 @@ The stages from `webtransport` to `webtransportstats` add [WebTransport](https:/
 
 ## Results
 
-These measurements are from stage 919, `serviceworkers`. The patches were later refreshed to apply after stage 1031, `rtcdatachannels`, and have not been measured again there. Only the context and one import list changed.
+These measurements are from stage 919, `serviceworkers`. The patches were later refreshed to apply after stage 1039, `rtcenable`, and have not been measured again there. Only the context and one import list changed.
 
 The pair covers 2,054 URLs on Linux x86_64 with the dummy media backend: all of `webtransport`, `websockets`, `fetch/api` and `streams`, the HTTP/3 server's own tests, and the CSP and local network access pages for WebTransport. Each build ran three times. The saved pair is the first run of each. Four pages outside this group change between runs of the same build, and all four differ in the saved pair, which records two as gained and two as lost. No page or assertion was lost in every run. Over 12 more runs, three of them behaved alike on both builds. The fourth, `websockets/back-forward-cache-with-open-websocket-connection-and-close-it-in-pagehide.window.html?default`, passed 1 of 120 repeats without these stages and 4 of 120 with them.
 
