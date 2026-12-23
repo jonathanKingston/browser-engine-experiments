@@ -1,0 +1,1 @@
+**Turn on adopted stylesheets.** Add `dom_adoptedstylesheet_enabled` to the experimental features of servoshell. It covers `adoptedStyleSheets` on documents and shadow roots. The [checks](bench/adopted-stylesheets.html) cover cascade order, sharing and errors. Drop when upstream Servo turns it on.
