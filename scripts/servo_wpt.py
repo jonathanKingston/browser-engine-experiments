@@ -97,9 +97,10 @@ class Watch(threading.Thread):
 
 
 def panics(log):
-    """Count panics in a raw log. A content process that panics doesn't take the browser down,
+    """Count panics in a raw log.
 
-    so the runner reports a timeout, or nothing, where a single process would crash.
+    With --hard-fail any panic ends a single process. With --multiprocess only those of the script
+    event loops do, because the constellation hears of them. Others would go unnoticed.
     """
     found = Counter()
     with log.open() as lines:

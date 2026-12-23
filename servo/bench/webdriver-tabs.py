@@ -209,6 +209,11 @@ class Browser:
             raise RuntimeError(value[1])
         return value[0]
 
+    def shortcut(self, key):
+        self.run("POST", "/actions", {"actions": [{"type": "key", "id": "keys", "actions": [
+            {"type": "keyDown", "value": "\ue009"}, {"type": "keyDown", "value": key},
+            {"type": "keyUp", "value": key}, {"type": "keyUp", "value": "\ue009"}]}]})
+
     def close_tab(self, handle):
         self.switch(handle)
         self.run("DELETE", "/window")
@@ -253,9 +258,10 @@ def case(expected):
     return add
 
 
+# The dummy media backend lists no devices, but its tracks have the id of one.
 DEVICES = """
-    await navigator.mediaDevices.getUserMedia({audio: true, video: true});
-    return (await navigator.mediaDevices.enumerateDevices()).map(d => d.kind + d.deviceId);"""
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true, video: true});
+    return stream.getTracks().map(track => track.getSettings().deviceId).filter(id => id);"""
 
 
 @case({"found": True, "same in another tab": True, "same after closing both": True,
@@ -451,16 +457,15 @@ def clipboard(browser):
           event.clipboardData.setData("text/plain", "bold");
           event.preventDefault();
         });
-        getSelection().selectAllChildren(document.querySelector("b"));
-        document.execCommand("copy");""")
+        document.querySelector("div").focus();
+        getSelection().selectAllChildren(document.querySelector("b"));""")
+    browser.shortcut("c")
     browser.js(second, """
         document.body.innerHTML = "<div contenteditable>x</div>";
         addEventListener("paste", ({clipboardData}) => seen.push(
           [clipboardData.getData("text/html"), clipboardData.getData("text/plain")]));
         document.querySelector("div").focus();""")
-    browser.run("POST", "/actions", {"actions": [{"type": "key", "id": "keys", "actions": [
-        {"type": "keyDown", "value": "\ue009"}, {"type": "keyDown", "value": "v"},
-        {"type": "keyUp", "value": "v"}, {"type": "keyUp", "value": "\ue009"}]}]})
+    browser.shortcut("v")
     result["pasted"] = browser.js(second, "return wait(() => seen[0])")
     browser.js(first, "await navigator.clipboard.writeText('text 2')")
     browser.close_tab(first)
