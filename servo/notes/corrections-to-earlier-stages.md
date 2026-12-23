@@ -6,6 +6,12 @@
 
 The batch was measured again on 23 December 2026, over the same 13,596 pages, against a build with `masktransform`. Each build ran twice on Linux x86-64 with dummy media. On the 13,592 pages that gave one result per build, 50 pages and 72 assertions were gained, none were lost, and three timeouts went away. The saved pair is the first run of each build. It counts 51 pages, because `focus-reset/autofocus.html?delayed-checkpoint` failed in one of the two runs without the batch. The measured build differs from the patches only in the line breaks of two statements in `motioncoordbox`.
 
+Four pages changed result between runs of one build. None is worse with the batch:
+
+* `mo-lspace-rspace-with-positive-scriptlevel.html` measures its text without waiting for the web font. In 60 repeats per build it failed 48 times before and 45 after. A copy that waits for the font passed all 20 runs on each build.
+* `intercept-cross-origin-focus-without-user-activation.html` clicks a frame and then moves the focus away. Its second assertion failed in 7 of 60 repeats before, including four timeouts, and in 1 of 60 after.
+* `focus-reset/autofocus.html?delayed-checkpoint` and `dynamic-available-size-iframe.html` each failed once in ten repeats on both builds.
+
 WPT shows no change for `masktransform` in two runs over 864 pages that use masks or motion paths. [PR 317](https://github.com/jonathanKingston/browser-engine-experiments/pull/317) describes the local pages that fail without it.
 
 ## Mac comparison after column layout
