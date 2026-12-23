@@ -63,7 +63,7 @@ These pages do not reach the limit of `rtcsendlimit`. A page that sent 400 messa
 * **Download.** The build script fetches [LiveKit’s prebuilt library](https://github.com/livekit/rust-sdks/releases/tag/webrtc-a6e4448), 156 MB, and checks its SHA-256. It needs `curl` and `unzip`. Set `LIBWEBRTC_DIR` to use an unpacked copy, for example without network access.
 * **Compiler.** The library has its own libc++, which needs clang 21.1 or later. Ubuntu 24.04 has 18, and up to 20 in its archive. Set `LIBWEBRTC_CXX` to a newer one. Only the shim is compiled with it.
 * **Size.** The binary grows from 237.5 MB to 243.8 MB, or from 259.8 MB to 266.1 MB after stage 1210, with no new shared libraries. The [25 MB measured earlier](webrtc-data-channels.md#libwebrtc) was for a separate program. The codecs that `rtctransceivers` needs add 10 MB to it.
-* **Targets.** Only Linux x86_64 has a checksum, so the build stops on others. LiveKit publishes more, which are untested here.
+* **Targets.** `rtclibplatforms` adds macOS and Linux arm64 to Linux x86_64. The build stops on others. [The page on platforms](webrtc-libwebrtc-platforms.md) says what was tested, and covers licenses, CI and the default.
 
 ## How it works
 
