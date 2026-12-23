@@ -45,26 +45,24 @@ The batch now gains nine more pages, which timed out until [stages 1104–1114](
 
 The comparison covers 3,593 pages. Pages that changed ran twice more on both builds. 54 pages gained in all three runs and one lost.
 
-`registration-updateviacache.https.html` loses 10 of its 25 assertions, because of `authentry`. The patch remembers a login and sends it with every later request to that origin, and `HttpCache` never stores a response to a request with an `Authorization` header. The test expects an imported script to come from the cache. It passes on its own and after pages without a login. It fails after pages that log in, such as `fetch-cors-xhr.https.html` and `fetch-response-taint.https.html`. The same order passes without the batch. The rule in `HttpCache` is for shared caches, and a browser cache is private, so the cache is the place to fix this.
+Seven more pages passed in all three runs before the patches and failed at least once after them. They are `304-update.any.sharedworker`, `heuristic.any`, `heuristic.any.sharedworker`, `request-cache-default.any.sharedworker`, `request-cache-force-cache.any`, `request-cache-force-cache.any.sharedworker` and `update-no-cache-request-headers.https`.
 
-The saved pair also lists eight other lost pages. All eight passed in all three runs before the patches:
+`registration-updateviacache.https.html`, the page that is always lost, and these seven have the same cause. `authentry` remembers a login and sends it with every later request to that origin, and `HttpCache` never stored a response to a request with an `Authorization` header. The pages pass on their own. They fail after a page that logs in to the same origin, such as `authentication-redirection-stored-credentials.window.html` or `fetch-cors-xhr.https.html`. The same order passes without the batch.
 
-| Page | Passes after |
-| --- | ---: |
-| `304-update.any.sharedworker.html` | 2 of 3 |
-| `getregistration.https.html` | 2 of 3 |
-| `heuristic.any.html` | 2 of 3 |
-| `heuristic.any.sharedworker.html` | 2 of 3 |
-| `request-cache-default.any.sharedworker.html` | 2 of 3 |
-| `request-cache-force-cache.any.html` | 2 of 3 |
-| `request-cache-force-cache.any.sharedworker.html` | 1 of 3 |
-| `update-no-cache-request-headers.https.html` | 2 of 3 |
-
-All but `getregistration` fail because a response that should be cached is not. That matches the login problem above, but it has not been confirmed for these pages.
+`getregistration.https.html` also failed once after the patches. It passes after a login, and it failed without the batch in an earlier comparison, so it is unstable.
 
 `blob-url-in-main-window-self-navigate-inherits.sub.html` crashed after the patches and timed out before them. It crashes on both builds in both reruns.
 
 The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
+
+## Caching responses to requests with credentials
+
+`authcache` follows the batch and fixes those losses. The old rule is for shared caches, and a browser cache is private. The cache now stores these responses, with some limits:
+
+* A response is only reused for a request with the same `Authorization` header. One without the header is only reused for a request without it. RFC 9111 allows more reuse, but servers often leave the header out of `Vary`.
+* The same check applies to ranges and to the response that a 304 refreshes.
+* A URL keeps at most one complete response with credentials for each set of `Vary` fields. A new login replaces the response for the old one.
+* These responses are not written to the disk cache. It saves the request headers, and `Basic` credentials are a readable password.
 
 ## Clients
 
