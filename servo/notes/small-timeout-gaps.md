@@ -1,6 +1,6 @@
 # Small gaps that made pages time out
 
-Stages 1161–1163 each fix one gap that left Web Platform Tests waiting until they timed out. A fourth gap, `@font-palette-values`, needs more work and is described below.
+Stages 1161–1163 each fix one gap that left Web Platform Tests waiting until they timed out. A fourth gap, `@font-palette-values`, needed two larger patches with [their own notes](color-fonts.md).
 
 Each patch was built and measured alone on `opaqueorigins`, with release builds on Linux x86_64. The pages include every test in the directories around each change.
 
@@ -44,26 +44,6 @@ This patch adds only the event. Servo still lays out and paints the contents of 
 
 The check takes about 3 ms for each frame with 1,000 such elements, and 41 ms with 10,000. An `IntersectionObserver` on as many elements takes 2.5 ms and 19 ms. Pages without `content-visibility: auto` do not pay for it.
 
-## What font palettes need
+## Font palettes
 
-These four pages still time out, because `insertRule()` and `deleteRule()` throw before the page removes `reftest-wait`:
-
-* `css/css-fonts/palette-values-rule-add.html`
-* `css/css-fonts/palette-values-rule-add-2.html`
-* `css/css-fonts/palette-values-rule-delete.html`
-* `css/css-fonts/palette-values-rule-delete-2.html`
-
-On Linux, Servo does not paint the font these tests use. Its `A` has no outline of its own, only colored layers in the `COLR` table, and WebRender's FreeType backend does not draw them. The page is blank.
-
-This also means that the current results are misleading. All 31 palette reftests that expect a match pass, because they compare one blank page with another. All 16 that expect a mismatch fail. Accepting the rule alone would end the timeouts, but the pages would show nothing.
-
-The work, in order:
-
-1. Paint `COLR` layers in WebRender's FreeType backend. WebRender is not one of the sources this series patches yet. Expect some of the 31 passes to fail until the rest is done.
-2. Enable the `font-palette` property in Stylo, where it is Gecko-only, and add `palette-mix()`, which Stylo does not parse.
-3. Enable `@font-palette-values` in Stylo. It is behind a preference that is only on for Gecko. The stylist already collects the rules.
-4. Add `CSSFontPaletteValuesRule`. Servo has `unimplemented!()` for this rule in `cssrule.rs`, so enabling the rule without it would panic.
-5. Resolve the palette and its color overrides for each font family, and make it part of the font cache keys. Rebuild text when a rule is added, changed or removed.
-6. Pass the palette to the painter. WebRender's font options have no field for it, and the macOS, Windows and canvas text code each need their own support.
-
-An alternative for the last step is to give each palette its own copy of the font with a rewritten `CPAL` table. That would need no new WebRender option, but has not been tried.
+Four `palette-values-rule-*` pages timed out because Servo had no `@font-palette-values` rule. The pending entries `colrlayers` and `fontpalette` fix them. [How they work, results and limits](color-fonts.md).
