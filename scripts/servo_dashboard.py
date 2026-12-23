@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timezone
 import json
+import lzma
 from pathlib import Path
 import re
 import subprocess
@@ -33,6 +34,15 @@ COUNTS = ("urls", "nightly", "base", "latest", *PRODUCTS, "priority", "priority_
 MAJOR = ("chrome", "firefox", "safari")
 REPOSITORY = "https://github.com/jonathanKingston/browser-engine-experiments/blob/main/"
 MODULES = 10
+# When each page that Chrome and Safari both pass joined WPT. scripts/servo_age.py --save writes it.
+FIRST_ADDED = RESULTS / "first-added.tsv.xz"
+AGES = (("to 2012", "2012"), ("2013–14", "2014"), ("2015–16", "2016"), ("2017–18", "2018"),
+        ("2019–21", "2021"), ("2022–24", "2024"), ("2025 on", "9999"))
+OLDEST = 100
+# The burndown follows pages whose tests joined WPT by the end of this year.
+OLD = "2016"
+# The yearly Interop project's focus areas and their tests. scripts/servo_interop.py --save writes it.
+INTEROP = RESULTS / "interop.json.xz"
 NOTE = re.compile(r"^(\d+)\. \*\*(.+?)\*\*(.*)$")
 LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
@@ -82,6 +92,77 @@ def agreement(browsers):
 def priority_changes(priority, latest, ahead):
     """Separate estimated fixes from new losses even when the pass count is unchanged."""
     return (priority & ahead) - latest, (priority & latest) - ahead
+
+
+def first_added():
+    return dict(line.split("\t") for line in lzma.decompress(FIRST_ADDED.read_bytes()).decode().splitlines())
+
+
+def by_age(dates, priority, latest, ahead, firefox):
+    """Group the priority pages Servo misses by the year their tests joined WPT, with CSS apart."""
+    rows = []
+    known = {test: dates.get(test, "unknown") for test in priority}
+    groups = defaultdict(set)
+    for test, date in known.items():
+        groups[next((name for name, last in AGES if date[:4] <= last), "unknown")].add(test)
+    for name in [name for name, _ in AGES] + ["unknown"]:
+        row = {"name": name}
+        for side in ("css", "other"):
+            tests = {test for test in groups[name] if test.startswith("css/") == (side == "css")}
+            row[side] = {"urls": len(tests), "misses": len(tests - latest), "left": len(tests - ahead),
+                         "firefox": len((tests - ahead) & firefox)}
+        rows.append(row)
+    left = sorted((known[test], test) for test in priority - ahead)
+    return {"rows": rows, "oldest": {
+        "css": [row for row in left if row[1].startswith("css/")][:OLDEST],
+        "other": [row for row in left if not row[1].startswith("css/")][:OLDEST]}}
+
+
+def burndown(dates, priority, points):
+    """Count the old priority pages that Servo misses at each full run, then after each estimate."""
+    old = {test for test in priority if dates.get(test, "unknown")[:4] <= OLD}
+    css = {test for test in old if test.startswith("css/")}
+    return {"until": OLD, "css": len(css), "other": len(old - css), "points": [
+        {"name": name, "stage": stage, "css": len(css - passed), "other": len(old - css - passed)}
+        for name, stage, passed in points]}
+
+
+def interop():
+    return json.loads(lzma.decompress(INTEROP.read_bytes()))
+
+
+def focus_areas():
+    """Merge the years. An area whose tests are all part of a later, wider one has no row of its own."""
+    data = interop()
+    found = {}
+    for year, areas in data["years"].items():
+        for name, labels, scored in areas.values():
+            key = frozenset(labels)
+            years = found.get(key, (None, []))[1]
+            found[key] = name, years + [int(year)] * scored
+    return [(name, years, set().union(*(data["labels"][label] for label in key)))
+            for key, (name, years) in found.items() if not any(key < other for other in found)]
+
+
+def by_focus_area(areas, inventory, priority, ahead, browsers):
+    """Count the Interop tests at the pin by area and year, and list the ones left with their areas."""
+    areas = sorted(((name, years, tests & inventory) for name, years, tests in areas),
+                   key=lambda area: (-area[1][-1], -len(area[2] - ahead), area[0]))
+
+    def row(name, years, tests):
+        left = tests - ahead
+        return {"name": name, "years": years, "urls": len(tests), "expected": len(tests & ahead),
+                "left": len(left), "priority_left": len(left & priority)}
+
+    years = sorted({year for _, scored, _ in areas for year in scored}, reverse=True)
+    every = set().union(*(tests for _, _, tests in areas))
+    # Areas overlap, so each total counts a test once.
+    totals = [row("Every year", years, every)]
+    totals += [row(str(year), [year], set().union(*(tests for _, scored, tests in areas if year in scored)))
+               for year in years]
+    return {"areas": [row(*area) for area in areas], "totals": totals, "pages": [
+        [test, [number for number, (_, _, tests) in enumerate(areas) if test in tests],
+         [product for product in MAJOR if test in browsers[product]]] for test in sorted(every - ahead)]}
 
 
 def counted(name, counts):
@@ -230,6 +311,10 @@ def build():
     landed.update({**dict.fromkeys(gained, "PASS"), **dict.fromkeys(lost, "FAIL")})
     claimed, ahead = run_summary("pending", landed, browsers, groups, landed_passed)
 
+    dates = first_added()
+    old = burndown(dates, priority, [*((name, index[name], passed) for name, passed in passes.items()),
+                                     ("landed", len(PINS["patches"]), landed_passed), ("pending", None, ahead)])
+
     fixed, dropped = priority_changes(priority, latest, ahead)
     modules = defaultdict(Counter)
     areas = defaultdict(Counter)
@@ -339,6 +424,10 @@ def build():
             {"name": name, "patches": batches[name], "gains": len(plus), "losses": len(minus), "measured": paired,
              "areas": sorted(Counter(map(area, plus)).items(), key=lambda item: (-item[1], item[0]))[:3]}
             for name, plus, minus, paired in sorted(waiting, key=lambda entry: (-len(entry[1]), entry[0]))]},
+        "ages": by_age(dates, priority, latest, ahead, browsers["firefox"]),
+        "burndown": old,
+        "focus": {**{key: interop()[key] for key in ("date", "wpt")},
+                  **by_focus_area(focus_areas(), tests, priority, ahead, browsers)},
         "modules": module_rows,
         "areas": [counted(name, counts) for name, counts in sorted(areas.items())],
         "tops": [counted(name, counts) for name, counts in by_size],
