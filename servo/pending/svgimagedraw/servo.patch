@@ -1,0 +1,350 @@
+Subject: [PATCH] servo: Draw loaded images in inline SVG
+
+diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
+index d64c0c4350f8d76b729ed7d78a062865f7803dee..ab418a3d7e752e45790188b09d4f6677f244aff9 100644
+--- a/components/net/image_cache.rs
++++ b/components/net/image_cache.rs
+@@ -113,11 +113,12 @@ fn parse_svg_document_in_memory(
+ fn decode_bytes_sync(
+     image_decoder: &dyn ImageCodec,
+     key: LoadKey,
+-    bytes: &[u8],
++    bytes: &Arc<Vec<u8>>,
+     cors: CorsStatus,
+     content_type: Option<Mime>,
+     usvg_options: Arc<usvg::Options>,
+     fragment_url: Option<ServoUrl>,
++    keep_source: bool,
+ ) -> DecoderMsg {
+     let is_svg_document = content_type.is_some_and(|content_type| {
+         (
+@@ -138,6 +139,7 @@ fn decode_bytes_sync(
+             RasterOrVectorImage::Vector(VectorImageData {
+                 svg_tree: Arc::new(svg_tree),
+                 cors_status: cors,
++                source: keep_source.then(|| bytes.clone()),
+             })
+         })
+     } else {
+@@ -273,6 +275,9 @@ struct VectorImageData {
+     #[conditional_malloc_size_of]
+     svg_tree: Arc<usvg::Tree>,
+     cors_status: CorsStatus,
++    /// Kept so that an SVG fragment in a document can embed this image.
++    #[conditional_malloc_size_of]
++    source: Option<Arc<Vec<u8>>>,
+ }
+ 
+ impl std::fmt::Debug for VectorImageData {
+@@ -1387,7 +1392,7 @@ impl ImageCache for ImageCacheImpl {
+                 debug!("Received EOF for {:?}", key);
+                 match result {
+                     Ok(_) => {
+-                        let (bytes, cors_status, content_type, fragment_url) = {
++                        let (bytes, cors_status, content_type, fragment_url, keep_source) = {
+                             let mut store = self.store.lock();
+                             if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
+                                 pending_load.result = Some(Ok(()));
+@@ -1406,6 +1411,7 @@ impl ImageCache for ImageCacheImpl {
+                                         .fragment()
+                                         .filter(|id| !id.is_empty())
+                                         .map(|_| pending_load.url.clone()),
++                                    pending_load.url.scheme() != "data",
+                                 )
+                             } else {
+                                 debug!("Pending load for id {:?} already evicted from cache", id);
+@@ -1428,6 +1434,7 @@ impl ImageCache for ImageCacheImpl {
+                                     content_type.clone(),
+                                     usvg_options.clone(),
+                                     fragment_url.clone(),
++                                    keep_source,
+                                 );
+                                 let mut store = local_store.lock();
+                                 // Text in an SVG is shaped while decoding. If a web font arrived
+@@ -1479,6 +1486,15 @@ impl ImageCache for ImageCacheImpl {
+         *self.svg_id_image_id_map.lock() = Default::default();
+     }
+ 
++    fn vector_image_source(&self, image_id: PendingImageId) -> Option<Arc<Vec<u8>>> {
++        self.store
++            .lock()
++            .vector_images
++            .get(&image_id)?
++            .source
++            .clone()
++    }
++
+     fn image_without_exif_orientation(&self, image: Arc<RasterImage>) -> Arc<RasterImage> {
+         // <https://drafts.csswg.org/css-images-3/#the-image-orientation>
+         // > For images from an unsafe origin, `none` must behave like `from-image`.
+diff --git a/components/script/dom/html/embedded_content/htmlimageelement.rs b/components/script/dom/html/embedded_content/htmlimageelement.rs
+index d1508d2d827321cb4c16dd9f289a7f30924cb9f4..45ef290658838af7cd018ef6d1db6f8f15ae42bd 100644
+--- a/components/script/dom/html/embedded_content/htmlimageelement.rs
++++ b/components/script/dom/html/embedded_content/htmlimageelement.rs
+@@ -171,6 +171,14 @@ impl HTMLImageElement {
+         self.current_request.borrow().image.clone()
+     }
+ 
++    /// The image to draw for an SVG `image` element, but not the broken image icon.
++    pub(crate) fn image_data_unless_broken(&self) -> Option<Image> {
++        if matches!(self.current_request.borrow().state, State::Broken) {
++            return None;
++        }
++        self.image_data()
++    }
++
+     /// Gets the copy of the raster image data.
+     pub(crate) fn get_raster_image_data(&self) -> Option<Snapshot> {
+         let Some(raster_image) = self.image_data()?.as_raster_image() else {
+@@ -417,6 +425,7 @@ impl HTMLImageElement {
+             current_request.final_url = Some(url);
+             current_request.image = Some(image);
+         }
++        self.notify_svg_image_host_of_new_image(cx.no_gc());
+ 
+         self.make_current_request_completely_available(cx);
+ 
+@@ -458,6 +467,12 @@ impl HTMLImageElement {
+         self.process_image_that_finished_loading();
+     }
+ 
++    fn notify_svg_image_host_of_new_image(&self, no_gc: &NoGC) {
++        if let Some(host) = self.svg_image_host.get() {
++            host.image_changed(no_gc);
++        }
++    }
++
+     /// Load the image of an SVG `image` element, which receives the events.
+     pub(crate) fn set_svg_image_host(&self, host: &SVGImageElement) {
+         self.svg_image_host.set(Some(host));
+@@ -640,6 +655,8 @@ impl HTMLImageElement {
+                 request.image = None;
+                 request.metadata = None;
+                 request.current_pixel_density = None;
++                drop(request);
++                self.notify_svg_image_host_of_new_image(cx.no_gc());
+             },
+             ImageRequestPhase::Pending => {
+                 if let Some(pending_request) = &*self.pending_request.borrow() {
+diff --git a/components/script/dom/svg/svgimageelement.rs b/components/script/dom/svg/svgimageelement.rs
+index 4d4a08f9b948821852e45252c9acca526b84141f..cdda316546d18644c1c8b931f03a897c9b5a3c94 100644
+--- a/components/script/dom/svg/svgimageelement.rs
++++ b/components/script/dom/svg/svgimageelement.rs
+@@ -4,11 +4,17 @@
+ 
+ use std::rc::Rc;
+ 
++use base64::Engine;
+ use dom_struct::dom_struct;
+ use html5ever::{LocalName, Prefix, local_name, ns};
+-use js::context::JSContext;
++use indexmap::IndexSet;
++use js::context::{JSContext, NoGC};
+ use js::rust::HandleObject;
++use net_traits::image_cache::Image;
++use pixels::EncodedImageType;
++use script_bindings::cell::DomRefCell;
+ use style::attr::AttrValue;
++use style::computed_values::image_orientation::T as ImageOrientation;
+ 
+ use crate::dom::RootedPromise;
+ use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
+@@ -16,6 +22,7 @@ use crate::dom::bindings::codegen::Bindings::SVGImageElementBinding::SVGImageEle
+ use crate::dom::bindings::inheritance::Castable;
+ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+ use crate::dom::bindings::str::{DOMString, USVString};
++use crate::dom::bindings::weakref::WeakRef;
+ use crate::dom::document::Document;
+ use crate::dom::element::attributes::storage::AttrRef;
+ use crate::dom::element::{AttributeMutation, Element, ElementCreator};
+@@ -25,6 +32,7 @@ use crate::dom::node::{Node, NodeTraits};
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svganimatedstring::{SVGAnimatedString, animated_string_getter};
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svgsvgelement::SVGSVGElement;
+ 
+ /// <https://svgwg.org/svg2-draft/embedded.html#Placement>
+ const DEFAULT_WIDTH: u32 = 300;
+@@ -35,6 +43,13 @@ pub(crate) struct SVGImageElement {
+     svggraphicselement: SVGGraphicsElement,
+     href: MutNullableDom<SVGAnimatedString>,
+     loader: MutNullableDom<HTMLImageElement>,
++    /// The loaded image as a `data:` URL, for the serialized copy of the SVG fragment,
++    /// and whether it ignores the orientation in the image.
++    embedded_image: DomRefCell<Option<(String, bool)>>,
++    /// The SVG fragments with a copy of this element, its own or one with a `use`
++    /// element that refers to it.
++    #[no_trace]
++    copied_by: DomRefCell<IndexSet<WeakRef<SVGSVGElement>>>,
+     animated_lengths: MutNullableDom<SVGAnimatedLength>,
+ }
+ 
+@@ -47,6 +62,8 @@ impl SVGImageElement {
+         SVGImageElement {
+             href: Default::default(),
+             loader: Default::default(),
++            embedded_image: Default::default(),
++            copied_by: Default::default(),
+             animated_lengths: Default::default(),
+             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
+         }
+@@ -85,7 +102,10 @@ impl SVGImageElement {
+ 
+     /// <https://svgwg.org/svg2-draft/linking.html#processingURL>
+     fn fetch_image_resource(&self, cx: &mut JSContext) {
+-        // TODO: Draw the image in the SVG document as well.
++        // An inert document never loads images. Adoption starts the load instead.
++        if !self.owner_document().has_browsing_context() {
++            return;
++        }
+         let element = self.upcast::<Element>();
+         let href = element
+             .get_attribute_with_namespace(cx, &ns!(), &local_name!("href"))
+@@ -101,6 +121,84 @@ impl SVGImageElement {
+                 .remove_attribute(cx, &ns!(), &local_name!("src"));
+         }
+     }
++
++    /// The loader has another image, or none. Draw every copy again.
++    pub(crate) fn image_changed(&self, no_gc: &NoGC) {
++        self.embedded_image.safe_borrow_mut(no_gc).take();
++        let copied_by = std::mem::take(&mut *self.copied_by.safe_borrow_mut(no_gc));
++        for root in copied_by.iter().filter_map(WeakRef::root) {
++            root.invalidate_animated_image(no_gc);
++        }
++    }
++
++    /// The decoder of a serialized fragment cannot fetch, so give its copy of
++    /// this element the loaded image.
++    pub(super) fn embed_image(&self, cx: &mut JSContext, copy: &Element, root: &SVGSVGElement) {
++        {
++            let mut copied_by = self.copied_by.safe_borrow_mut(cx.no_gc());
++            copied_by.retain(WeakRef::is_alive);
++            copied_by.insert(WeakRef::new(root));
++        }
++        let Some(href) = copy.href_attribute().map(|href| href.value().to_string()) else {
++            return;
++        };
++        // The decoder reads these itself.
++        if href
++            .trim_start()
++            .get(..5)
++            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
++        {
++            return;
++        }
++        let unoriented = self
++            .upcast::<Element>()
++            .style_without_reflow()
++            .is_some_and(|style| {
++                style.get_inherited_box().image_orientation == ImageOrientation::None
++            });
++        if self
++            .embedded_image
++            .borrow()
++            .as_ref()
++            .is_none_or(|(_, current)| *current != unoriented)
++        {
++            let url = self
++                .loader
++                .get()
++                .and_then(|loader| loader.image_data_unless_broken())
++                .and_then(|image| self.encode_image(image, unoriented));
++            *self.embedded_image.safe_borrow_mut(cx.no_gc()) = url.map(|url| (url, unoriented));
++        }
++        let Some((url, _)) = self.embedded_image.borrow().clone() else {
++            return;
++        };
++        copy.remove_attribute(cx, &ns!(xlink), &local_name!("href"));
++        copy.set_attribute(cx, &local_name!("href"), url.into());
++    }
++
++    fn encode_image(&self, image: Image, unoriented: bool) -> Option<String> {
++        let image_cache = self.owner_window().image_cache();
++        let (mime, data) = match image {
++            Image::Raster(mut image) => {
++                // Decoding already applied the orientation.
++                if unoriented {
++                    image = image_cache.image_without_exif_orientation(image);
++                }
++                let mut png = Vec::new();
++                image
++                    .as_snapshot()
++                    .encode_for_mime_type(&EncodedImageType::Png, None, &mut png)
++                    .ok()?;
++                ("image/png", png)
++            },
++            Image::Vector(image) => (
++                "image/svg+xml",
++                image_cache.vector_image_source(image.id)?.to_vec(),
++            ),
++        };
++        let data = base64::engine::general_purpose::STANDARD.encode(data);
++        Some(format!("data:{mime};base64,{data}"))
++    }
+ }
+ 
+ impl SVGImageElementMethods<crate::DomTypeHolder> for SVGImageElement {
+@@ -141,6 +239,8 @@ impl VirtualMethods for SVGImageElement {
+         self.super_type().unwrap().adopting_steps(cx, old_doc);
+         if let Some(loader) = self.loader.get() {
+             Node::adopt(cx, loader.upcast(), &self.owner_document());
++        } else {
++            self.fetch_image_resource(cx);
+         }
+     }
+ 
+diff --git a/components/script/dom/svg/svgsvgelement.rs b/components/script/dom/svg/svgsvgelement.rs
+index 3aae5df17df3092740b05d75bb4c3bd0549b15ff..b1b930f408cfaaba2a2c1bdc927c315288e38bbb 100644
+--- a/components/script/dom/svg/svgsvgelement.rs
++++ b/components/script/dom/svg/svgsvgelement.rs
+@@ -54,6 +54,7 @@ use crate::dom::svg::svgangle::SVGAngle;
+ use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, animated_length_getter};
+ use crate::dom::svg::svgelement::{SVGElement, transform_attribute};
+ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
++use crate::dom::svg::svgimageelement::SVGImageElement;
+ use crate::dom::svg::svglength::SVGLength;
+ use crate::dom::svg::svgnumber::SVGNumber;
+ 
+@@ -305,6 +306,9 @@ impl SVGSVGElement {
+                 continue;
+             };
+             let element = copy.upcast::<Element>();
++            if let Some(image) = original.downcast::<SVGImageElement>() {
++                image.embed_image(cx, element, self);
++            }
+             if animated && let Some(target) = original.downcast::<SVGElement>() {
+                 self.apply_animated_values(cx, target, copy);
+             }
+@@ -437,6 +441,16 @@ impl SVGSVGElement {
+             CloneChildrenFlag::CloneChildren,
+             None,
+         );
++        for (original, copy) in referenced_node
++            .traverse_preorder(ShadowIncluding::No)
++            .zip(cloned_node.traverse_preorder(ShadowIncluding::No))
++        {
++            if let Some(image) = original.downcast::<SVGImageElement>() &&
++                let Some(copy) = copy.downcast::<Element>()
++            {
++                image.embed_image(cx, copy, self);
++            }
++        }
+         referenced.push(referenced_element);
+         Some(cloned_node)
+     }
+diff --git a/components/shared/net/image_cache.rs b/components/shared/net/image_cache.rs
+index 24f9861e942e3b627be9511ec548e58b97c4e824..259b064754028572648078acea19370f955a0da4 100644
+--- a/components/shared/net/image_cache.rs
++++ b/components/shared/net/image_cache.rs
+@@ -323,6 +323,10 @@ pub trait ImageCache: Sync + Send {
+         svg_id: Option<Uuid>,
+     ) -> RasterizationResult;
+ 
++    /// The SVG document of a completely loaded vector image, unless it came from
++    /// a `data:` URL.
++    fn vector_image_source(&self, image_id: VectorImageId) -> Option<Arc<Vec<u8>>>;
++
+     /// The given image without its Exif orientation, for `image-orientation: none`.
+     /// Returns the image itself if it has no orientation or if ignoring it would
+     /// reveal information about a cross-origin image.
