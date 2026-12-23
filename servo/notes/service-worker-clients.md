@@ -16,6 +16,8 @@ Two release builds ran 4,264 pages on Linux x86_64 with four processes: service 
 * **`fetch/stale-while-revalidate/stale-css.html`** ran 12 more times on each. It failed 8 times before and 6 times after.
 * **`preload/prefetch-document.html`** loses one assertion in half of 30 runs, and **`xhr/send-redirect.htm`** fails in 12 of 30. The [stream and preload stages](service-worker-streams-and-preload.md) measured both on two older builds.
 
+Every gained page ran three more times on each build, with a new browser every time. 37 of the 42 gains repeat. `clients-get-cross-origin.https.html` timed out in one of its three runs. The other five also pass alone on the older build, so they are not gains of these patches: `redirect-keepalive`, `controller-on-reload`, `ready`, `skip-waiting-without-using-registration` and `abort-during-done`.
+
 ## Still failing
 
 * `claim-shared-worker-fetch`, `client-url-of-blob-url-worker`, `clients-get-client-types`, `clients-matchall-blob-url-worker`, `clients-matchall-client-types` and `clients-matchall-include-uncontrolled` need workers to be clients too. The pending [interception patches](service-worker-interception.md) let service workers control them. They must then be listed here.
