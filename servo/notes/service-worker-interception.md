@@ -57,7 +57,7 @@ The saved pair also lists five other lost pages and six more gains. They gave di
 | `ready.https.window.html` | 3 of 3 | 2 of 3 |
 | `stylesheet-cssrules-serviceworker-passthrough-redirect.https.html` | 1 of 3 | 0 of 3 |
 
-One browser ran out of memory in the first run of each build. `request-cache-no-store.any.worker.html` was open when that happened after the patches.
+One browser ran out of memory in the first run of each build. `request-cache-no-store.any.worker.html` was open when that happened after the patches. The 18 pages that started shortly before either kill ran twice more on both builds, with the same results on each.
 
 The four `webtransport` pages ran without WPT's HTTP/3 server on both builds.
 
