@@ -1,13 +1,19 @@
+from collections import Counter
 import csv
 from pathlib import Path
 import json
+import math
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from servo_dashboard import build, burndown, by_age, estimate, first_added, priority_changes, run_summary, write
-from servo_score import DATA, PINS, PRODUCTS, RESULTS
+from servo_dashboard import (
+    READINESS, REMOVALS, build, burndown, by_age, by_removal, estimate, first_added, priority_changes, readiness,
+    run_summary, write,
+)
+from servo_score import DATA, PINS, PRODUCTS, RESULTS, reference
+from setup import ROOT
 
 
 def table(name, start):
@@ -28,7 +34,7 @@ class DashboardTests(unittest.TestCase):
     def test_top_areas_break_ties_by_name(self):
         results = {f"css/{name}/test.html": "PASS" for name in "fedcba"}
         results["css/e/other.html"] = "PASS"
-        groups = dict.fromkeys(("priority", "broader", "firefox_safari", "two", "three", "any", "every"), set())
+        groups = dict.fromkeys(("priority", "broader", "nightlies", "firefox_safari", "two", "three", "any", "every"), set())
         browsers = dict.fromkeys(PRODUCTS, set())
         summary, _ = run_summary("current", results, browsers, groups, previous=set())
         self.assertEqual(summary["areas"], [["css/e", 2], ["css/a", 1], ["css/b", 1], ["css/c", 1]])
@@ -66,6 +72,39 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(old["points"], [{"name": "base", "stage": 0, "css": 1, "other": 1},
                                          {"name": "next", "stage": 5, "css": 0, "other": 1}])
 
+    def test_removals_count_a_shared_page_once_and_drop_pages_wpt_no_longer_has(self):
+        feature = {"plan": "", "links": []}
+        data = {"checked": "", "source": "", "features": [{"name": "one", "tests": ["a", "b", "gone"], **feature},
+                                                          {"name": "two", "tests": ["b", "c"], **feature}]}
+        browsers = {"chrome": {"b", "c"}, "firefox": set(), "safari": {"b"}}
+        removals = by_removal(data, {"a", "b", "c", "d"}, {"b"}, {"a", "d"}, browsers)
+        self.assertEqual([row["urls"] for row in removals["features"]], [2, 2])
+        self.assertEqual(removals["total"], {"urls": 3, "expected": 1, "priority_left": 1,
+                                             "chrome": 2, "firefox": 0, "safari": 1})
+        self.assertEqual(removals["pages"], [["b", [0, 1], ["chrome", "safari"]], ["c", [1], ["chrome"]]])
+
+    def test_every_removal_is_a_pinned_test(self):
+        features = json.loads(REMOVALS.read_text())["features"]
+        tests = set(reference()[0])
+        for feature in features:
+            self.assertTrue(feature["tests"] and tests.issuperset(feature["tests"]), feature["name"])
+
+    def test_readiness_adds_up_directories_and_leaves_gaps_empty(self):
+        modules = {"wasm": Counter(urls=4, latest=2, chrome=3, firefox=4, safari=1)}
+        areas = {"css/css-text": Counter(urls=6, latest=5, chrome=6, firefox=2, safari=1)}
+        checks = [{"name": "Sum", "directories": ["wasm", "css/css-text"], "link": "servo/acid3.md"},
+                  {"name": "Measure", "measure": "crashes"},
+                  {"name": "Gap", "state": "running", "link": "https://example.com/"}]
+        summed, measured, gap = readiness([{"name": "Group", "checks": checks}], {"crashes": {"count": 1}},
+                                          modules, areas)[0]["checks"]
+        self.assertEqual([summed[key] for key in ("passed", "urls", "best")], [7, 10, "chrome"])
+        self.assertEqual(summed["browsers"], {"chrome": 9, "firefox": 6, "safari": 2})
+        self.assertEqual(summed["link"].split("/blob/main/")[1], "servo/acid3.md")
+        self.assertEqual(measured, {"name": "Measure", "count": 1})
+        self.assertEqual(gap, checks[2])
+        with self.assertRaisesRegex(ValueError, "wasn"):
+            readiness([{"name": "Group", "checks": [{"name": "Typo", "directories": ["wasn"]}]}], {}, modules, areas)
+
     def test_saved_results_add_up(self):
         data = build()
         latest = data["runs"][-1]
@@ -92,6 +131,9 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(sum(row["urls"] for row in data["combinations"]
                              if {"chrome", "safari"} <= set(row["browsers"])), totals["priority"])
         self.assertEqual(totals["firefox_safari"], 94029)
+        self.assertEqual([run["product"] for run in data["nightlies"]], ["chrome", "safari"])
+        for run in [data["nightly"], *data["runs"], data["estimate"], data["waiting"]]:
+            self.assertLessEqual(run["nightlies"], min(run["passed"], totals["nightlies"]))
         for run in [data["nightly"], *data["runs"]]:
             self.assertGreaterEqual(run["firefox_safari_misses"], run["three_misses"])
             for product in ("firefox", "safari"):
@@ -101,6 +143,22 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn(None, [p["pair"] for p in data["patch_list"]])
         pending = [row for row in data["focused"] if row["from"] > latest["stage"]]
         self.assertEqual(data["pending"]["gains"], sum(row["gains"] for row in pending))
+        # Every readiness check says how other browsers track it. A share has pages behind it.
+        checks = [check for group in data["readiness"] for check in group["checks"]]
+        self.assertEqual(len({check["name"] for check in checks}), len(checks))
+        self.assertEqual([checks[0][key] for key in ("passed", "urls")], [latest["priority"], totals["priority"]])
+        named = {check["name"]: check for check in checks}
+        self.assertEqual(named["Acid3 score"]["value"], "100 of 100")
+        self.assertEqual([named["Acid2 and Acid3 rendering"][key] for key in ("passed", "urls")], [0, 2])
+        for check in checks:
+            self.assertTrue(check["others"])
+            self.assertIn(check.get("state"), (None, "running"))
+            if "urls" in check:
+                self.assertTrue(0 <= check["passed"] <= check["urls"] and check["urls"])
+        for group in json.loads(READINESS.read_text()):
+            for check in group["checks"]:
+                if not check.get("link", "https://").startswith("https://"):
+                    self.assertTrue((ROOT / check["link"]).exists(), check["link"])
 
         # The same figures appear in the saved tables.
         with (RESULTS / "areas.csv").open() as stream:
@@ -143,6 +201,10 @@ class DashboardTests(unittest.TestCase):
         for number, row in enumerate(focus["areas"]):
             self.assertEqual(row["left"], sum(number in areas for _, areas, _ in focus["pages"]))
             self.assertEqual(row["urls"], row["expected"] + row["left"])
+        removals = data["removals"]
+        self.assertEqual(removals["total"]["urls"] - removals["total"]["expected"], len(removals["pages"]))
+        for number, row in enumerate(removals["features"]):
+            self.assertEqual(row["urls"] - row["expected"], sum(number in of for _, of, _ in removals["pages"]))
         # The dates cover exactly the pages both browsers pass at the pinned WPT revision.
         self.assertEqual(len(first_added()), totals["priority"])
         for rows in (data["areas"], data["tops"]):
@@ -156,6 +218,16 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(left["priority_left"], left["priority"] - waiting["priority"])
             self.assertEqual([left["two_left"], left["three_left"], left["alone_left"]],
                              [waiting["two_misses"], waiting["three_misses"], waiting["alone_fail"]])
+        speed = data["speed"]
+        ratios = [row["ratio"] for row in speed["suites"]]
+        self.assertEqual(ratios, sorted(ratios, reverse=True))
+        self.assertAlmostEqual(math.exp(sum(map(math.log, ratios)) / len(ratios)), speed["total"]["ratio"], places=3)
+        self.assertEqual(speed["total"]["name"], "Geometric mean of 31")
+        self.assertEqual(PINS["patches"][speed["number"] - 1]["name"], speed["stage"])
+        self.assertFalse(set(speed["unfinished"]) & {row["name"] for row in speed["suites"]})
+        for row in [*speed["suites"], speed["total"]]:
+            self.assertTrue(row["low"] <= row["ratio"] <= row["high"])
+            self.assertLessEqual(row["slower"], row["low"] > 1)
         self.assertEqual(len(data["crashes"]), latest["crashes"])
         self.assertEqual(waiting["patches"], len(list((DATA / "pending").glob("*/"))))
         self.assertEqual(waiting["patches"], sum(row["patches"] for row in waiting["entries"]) + len(waiting["unknown"]))
