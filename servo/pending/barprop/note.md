@@ -1,0 +1,1 @@
+**Add the `BarProp` objects such as `window.locationbar`.** `visible` is false in a popup, which `window.open()` now detects from its features. The flag follows the window to another script thread. `compat_window_bars_enabled` covers two places where WPT and the specification disagree. [Measurements and remaining failures](notes/window-bars.md).

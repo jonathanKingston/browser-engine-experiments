@@ -20,6 +20,8 @@ Most of the preferences are named `compat_*_enabled` and are on by default. Turn
 | `sandboxedblob` | Mixed Content: only a potentially trustworthy URL may load, and an opaque origin is not | Loads a `blob:` URL with an opaque origin, such as a worker of a sandboxed page | WPT | `compat_opaque_blob_enabled` |
 | `authentry` | Fetch: makes an authentication entry whatever the response is | Forgets credentials that the server answers with a 401 | Sending them again would only fail again | `compat_forget_refused_credentials_enabled` |
 | `execcopycut` | [Clipboard API](https://w3c.github.io/clipboard-apis/#copy-action): the copy action always returns true | `execCommand('copy')` returns false when nothing is selected and no listener supplied data. `queryCommandEnabled('copy')` returns false when nothing is selected | The WPT pages expect it | `compat_empty_copy_enabled` |
+| `barprop` | [HTML](https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-barprop-visible): `BarProp.visible` is true for a window without a browsing context | Returns false once the frame of the window is removed | WPT, and Chrome and Safari pass its page | `compat_window_bars_enabled` |
+| `barprop` | [HTML](https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps): `popup` also makes a window opened with `noopener` or `noreferrer` a popup | A window without an opener is never a popup | WPT, and Chrome and Safari pass its page | `compat_window_bars_enabled` |
 
 `compatprefs` adds the beacon and drag preferences. On 279 drag and beacon pages, the defaults change no page result: 249 pass before and after. With both off, 80 of those stop passing, 76 of them drag pages.
 
